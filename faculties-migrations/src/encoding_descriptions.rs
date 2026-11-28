@@ -783,7 +783,6 @@ mod tests {
             s::mail::read::describe,
             s::mail::wire::describe,
             s::memory::archive_import_schema::describe,
-            s::memory::archive_schema::describe,
             s::memory::comb::describe,
             s::memory::ctx::describe,
             s::memory::search_index::describe,
