@@ -14,6 +14,8 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use crate::clock;
 #[cfg(test)]
@@ -32,9 +34,6 @@ use crate::storage::{
 use anyhow::{anyhow, bail, Context, Result};
 #[cfg(test)]
 use hifitime::Epoch;
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
 use triblespace::core::collection::latest::LatestIndex;
 use triblespace::core::collection::{CollectionCommit, CollectionSnapshotExt, CollectionStoreExt};
 use triblespace::core::metadata;
@@ -515,19 +514,19 @@ fn views_in<T>(
     mut prepare: impl FnMut(&KnowledgeView, &[FactArchive]) -> Result<T>,
 ) -> Result<T> {
     let knowledge_succinct = pile
-        .attach::<SuccinctArchiveBlob>(knowledge_source, ())
+        .attach(knowledge_source, simple_to_succinct())
         .context("register Knowledge Succinct collection")?;
     let knowledge_rank9 = pile
-        .attach::<Rank9AcceleratedSuccinctArchiveBlob>(knowledge_source, knowledge_succinct)
+        .attach(knowledge_source, raw_to_rank9(knowledge_succinct))
         .context("register Knowledge Rank9 collection")?;
     let latest = knowledge_model::latest_for_source(pile, knowledge_source)?;
     let mut auxiliaries = Vec::with_capacity(scopes.len());
     for &(source, label) in scopes {
         let succinct = pile
-            .attach::<SuccinctArchiveBlob>(source, ())
+            .attach(source, simple_to_succinct())
             .with_context(|| format!("register {label} Succinct collection"))?;
         let rank9 = pile
-            .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
+            .attach(source, raw_to_rank9(succinct))
             .with_context(|| format!("register {label} Rank9 collection"))?;
         auxiliaries.push((rank9, label));
     }
@@ -568,10 +567,10 @@ fn views_in<T>(
     // Read stored latest membership independently. A revision without a
     // usable attachment stays unread; name its gap separately only when the
     // facts' note does not already cover it (strict reads check both).
-    let (latest, unread_latest) = observed_latest
-        .read_acquiring::<LatestIndex>()
-        .context("read Knowledge supersession index")?
-        .into_parts();
+    let latest = observed_latest
+        .view::<LatestIndex>()
+        .context("read Knowledge supersession index")?;
+    let unread_latest = observed_latest.residual().clone();
     let latest_beyond_facts = unread_latest
         .members()
         .any(|member| !unread_facts.contains(member));
@@ -3278,8 +3277,8 @@ mod tests {
             .with_pile(|pile, signer| {
                 let source =
                     open_configured(pile, schema::DEFAULT_SCOPE_ID, signer.verifying_key())?;
-                let succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-                let rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)?;
+                let succinct = pile.attach(source, simple_to_succinct())?;
+                let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
                 Ok((
                     succinct,
                     rank9,
@@ -3298,10 +3297,7 @@ mod tests {
                     })?;
                     Ok((
                         snapshot.read_facts(rank9)?,
-                        snapshot
-                            .attached(latest)?
-                            .read::<LatestIndex>()?
-                            .into_value(),
+                        snapshot.attached(latest)?.view::<LatestIndex>()?,
                     ))
                 })
                 .unwrap()

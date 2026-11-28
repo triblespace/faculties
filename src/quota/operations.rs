@@ -9,12 +9,11 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use anyhow::{Context, Result};
 use ed25519_dalek::SigningKey;
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
 use triblespace::core::collection::{CollectionCommit, CollectionStoreExt};
 use triblespace::core::metadata;
 use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
@@ -494,8 +493,8 @@ fn maintain_and_observe(
     } else {
         storage.open_collection_read(pile, DEFAULT_SCOPE_ID, signer.verifying_key(), runtime)?
     };
-    let succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-    let rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)?;
+    let succinct = pile.attach(source, simple_to_succinct())?;
+    let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
     // Same resident-only upkeep for ordinary and borrowed callers. Release
     // the backend guard before the frozen reader acquires any missing bytes.
     pile.with_local(|local| {

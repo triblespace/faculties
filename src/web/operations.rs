@@ -2,6 +2,8 @@
 use crate::storage::FactRead;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use crate::clock;
 use crate::schemas::headspace::{
@@ -17,9 +19,6 @@ use reqwest::blocking::Client;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use serde::Deserialize;
 use serde_json::json;
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
 use triblespace::core::collection::CollectionStoreExt;
 use triblespace::core::metadata;
 use triblespace::core::query::TriblePattern;
@@ -312,9 +311,8 @@ impl WebStorage<'_> {
             )?;
             let pile = store;
             let (profiles_rank9, secrets) = runtime.block_on(async {
-                let profiles_succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-                let profiles_rank9 =
-                    pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, profiles_succinct)?;
+                let profiles_succinct = pile.attach(source, simple_to_succinct())?;
+                let profiles_rank9 = pile.attach(source, raw_to_rank9(profiles_succinct))?;
 
                 // Derive this key's own commits into each view; the root is
                 // not acquired, and what the views lack is lag.
@@ -905,9 +903,9 @@ mod tests {
         let source =
             crate::collection_names::open(&mut pile, DEFAULT_SCOPE_ID, signer.verifying_key())
                 .unwrap();
-        let collection_succinct = pile.attach::<SuccinctArchiveBlob>(source, ()).unwrap();
+        let collection_succinct = pile.attach(source, simple_to_succinct()).unwrap();
         let collection_rank9 = pile
-            .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, collection_succinct)
+            .attach(source, raw_to_rank9(collection_succinct))
             .unwrap();
         // Maintenance moved to the reader, so prepare the projection here and
         // then observe exactly what publication wrote.

@@ -3,11 +3,10 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use anyhow::{anyhow, bail, Context, Result};
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
 use triblespace::core::collection::CollectionStoreExt;
 use triblespace::core::metadata;
 use triblespace::core::query::TriblePattern;
@@ -93,9 +92,8 @@ impl Store {
                 signer.verifying_key(),
                 runtime,
             )?;
-            let collection_succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-            let collection_rank9 =
-                pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, collection_succinct)?;
+            let collection_succinct = pile.attach(source, simple_to_succinct())?;
+            let collection_rank9 = pile.attach(source, raw_to_rank9(collection_succinct))?;
             let store_snapshot = AcquiringReader::new(
                 pile.snapshot().context("freeze Schemas fact collection")?,
                 std::sync::Arc::clone(runtime),

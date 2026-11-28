@@ -15,13 +15,13 @@
 //! opening when the open was paid per unit. Pay it once.
 
 use std::sync::Arc;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 use triblespace::core::collection::AttachedSnapshot;
 
 use anyhow::{anyhow, Context, Result};
 use ed25519_dalek::SigningKey;
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
+use triblespace::core::blob::encodings::succinctarchive::Rank9AcceleratedSuccinctArchiveBlob;
 use triblespace::core::blob::encodings::{simplearchive::SimpleArchive, UnknownBlob};
 use triblespace::core::blob::Blob;
 use triblespace::core::collection::{
@@ -315,10 +315,10 @@ pub async fn ensure_facts(
     signer: &SigningKey,
 ) -> Result<AttachedSnapshot<PileSnapshot, Rank9AcceleratedSuccinctArchiveBlob>> {
     let succinct = pile
-        .attach::<SuccinctArchiveBlob>(source, ())
+        .attach(source, simple_to_succinct())
         .context("register Succinct Code fact collection")?;
     let rank9 = pile
-        .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
+        .attach(source, raw_to_rank9(succinct))
         .context("register Rank9 Code fact collection")?;
     // The source is carried and its frontier attached, Succinct first; a
     // commit left unattached is read from its own bytes.

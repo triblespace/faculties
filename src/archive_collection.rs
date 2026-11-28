@@ -13,6 +13,10 @@
 use crate::storage::FactView;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+#[cfg(test)]
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+#[cfg(test)]
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 use triblespace::core::collection::AttachedSnapshot;
 
 use anybytes::Bytes;
@@ -662,7 +666,7 @@ fn bm25_target(
     pile: &mut Pile,
     source: Collection<SimpleArchive>,
 ) -> Result<Collection<PortableBM25Blob>> {
-    pile.attach_with(source, archive_bm25::ArchiveTextBm25Mapping)
+    pile.attach(source, archive_bm25::ArchiveTextBm25Mapping)
         .context("attach the Archive BM25 index")
 }
 
@@ -729,7 +733,7 @@ pub fn ensure_bm25_index_with_storage(
             signer.verifying_key(),
             runtime,
         )?;
-        let target = store.attach_with(source, archive_bm25::ArchiveTextBm25Mapping)?;
+        let target = store.attach(source, archive_bm25::ArchiveTextBm25Mapping)?;
         let (succinct, rank9) = crate::storage::fact_pair(store, source)?;
         runtime.block_on(async {
             crate::storage::tolerate_own_lag(store.maintain_attached(succinct, signer).await)?;
@@ -916,7 +920,7 @@ pub(crate) fn search_views_within(
             signer.verifying_key(),
             runtime,
         )?;
-        let target = store.attach_with(source, archive_bm25::ArchiveTextBm25Mapping)?;
+        let target = store.attach(source, archive_bm25::ArchiveTextBm25Mapping)?;
         let (succinct, rank9) = crate::storage::fact_pair(store, source)?;
         // BM25 hits join back to Archive facts. Publish both prerequisite
         // mappings explicitly; ordinary fact reads must never build them.
@@ -934,9 +938,11 @@ pub(crate) fn search_views_within(
             )
             .context("publish bounded Archive Rank9 attachments")?;
             crate::storage::tolerate_own_lag(
-                store.ensure_attached_limited_with::<archive_bm25::ArchiveTextBm25Mapping>(
-                    target, signer, limit,
-                ).await,
+                store
+                    .ensure_attached_limited_with::<archive_bm25::ArchiveTextBm25Mapping>(
+                        target, signer, limit,
+                    )
+                    .await,
             )
             .context("publish bounded Archive BM25 attachments")
         })?;
@@ -944,14 +950,14 @@ pub(crate) fn search_views_within(
         let after = crate::storage::AcquiringReader::new(store.snapshot()?, runtime.clone());
         let facts = after.attached_acquiring(rank9)?;
         let search = after.attached_acquiring(target)?;
-        let read = search
-            .read_with_acquiring::<archive_bm25::ArchiveTextBm25Mapping, archive_bm25::ArchiveBM25View>()
+        let index = search
+            .view::<archive_bm25::ArchiveBM25View>()
             .map_err(|error| anyhow!("read Archive BM25 cover: {error}"))?;
         let lag = ArchiveSearchLag {
             facts: FactLag::of(&after, source, succinct, rank9)?,
-            index: read.unread().len(),
+            index: search.residual().len(),
         };
-        Ok((facts, read.into_value(), lag))
+        Ok((facts, index, lag))
     })
 }
 
@@ -1440,7 +1446,7 @@ mod tests {
         source: Collection<SimpleArchive>,
     ) -> Collection<PortableBM25Blob> {
         store
-            .attach_with(source, archive_bm25::ArchiveTextBm25Mapping)
+            .attach(source, archive_bm25::ArchiveTextBm25Mapping)
             .unwrap()
     }
 
@@ -1848,11 +1854,11 @@ mod tests {
         // The reader prepares the projection; the writer only commits.
         let succinct = writer
             .pile
-            .attach::<SuccinctArchiveBlob>(writer.collection, ())
+            .attach(writer.collection, simple_to_succinct())
             .unwrap();
         let rank9 = writer
             .pile
-            .attach::<Rank9AcceleratedSuccinctArchiveBlob>(writer.collection, succinct)
+            .attach(writer.collection, raw_to_rank9(succinct))
             .unwrap();
         let prepared = {
             let signer = writer.signer.clone();
@@ -2315,7 +2321,7 @@ mod tests {
 
         let mut pile = open_pile_strict(&pile_path).unwrap();
         let source = test_source(&mut pile, &pile_path, &key);
-        let raw_target = pile.attach::<SuccinctArchiveBlob>(source, ()).unwrap();
+        let raw_target = pile.attach(source, simple_to_succinct()).unwrap();
         let records = {
             let store_snapshot = pile.snapshot().unwrap();
             discovered_records(&store_snapshot).unwrap()
@@ -2760,20 +2766,13 @@ mod tests {
         let target = test_target(&mut reopened, source);
         let frozen = reopened.snapshot().unwrap();
         let before = frozen.records().unwrap().count();
-        let read = frozen
-            .attached(target)
-            .unwrap()
-            .read_with::<archive_bm25::ArchiveTextBm25Mapping, archive_bm25::ArchiveBM25View>()
-            .unwrap();
+        let selected = frozen.attached(target).unwrap();
+        let read = selected.view::<archive_bm25::ArchiveBM25View>().unwrap();
         assert_eq!(
-            read.value()
-                .segments()
-                .iter()
-                .map(|s| s.doc_count())
-                .sum::<usize>(),
+            read.segments().iter().map(|s| s.doc_count()).sum::<usize>(),
             1
         );
-        assert_eq!(read.unread().len(), 2);
+        assert_eq!(selected.residual().len(), 2);
         let (_, rank9) = crate::storage::fact_pair(&mut reopened, source).unwrap();
         let stored_facts = reopened.snapshot().unwrap().attached(rank9).unwrap();
         let fact_read = crate::storage::acquire_attached_facts_read(&stored_facts).unwrap();
@@ -2783,7 +2782,7 @@ mod tests {
             reopened.snapshot().unwrap().records().unwrap().count(),
             before
         );
-        drop((read, frozen));
+        drop((read, selected, frozen));
         reopened.close().unwrap();
 
         let next = crate::storage::Storage::shared_local(pile_path.clone(), Some(key.clone()));
@@ -2893,10 +2892,8 @@ mod tests {
 
         let mut pile = open_pile_strict(&pile_path).unwrap();
         let source = test_source(&mut pile, &pile_path, &key);
-        let succinct = pile.attach::<SuccinctArchiveBlob>(source, ()).unwrap();
-        let rank9 = pile
-            .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
-            .unwrap();
+        let succinct = pile.attach(source, simple_to_succinct()).unwrap();
+        let rank9 = pile.attach(source, raw_to_rank9(succinct)).unwrap();
         let (_, facts, _metadata, blobs) = fragment.into_parts();
         stage_embedded_blobs(&mut pile, embedded_blobs(blobs)).unwrap();
         let data = pile.put::<SimpleArchive, _>(facts).unwrap();

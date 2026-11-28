@@ -10,6 +10,8 @@ use crate::storage::{load_signer, open_pile_strict_as};
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 use triblespace::prelude::Id;
 
 type KnowledgeHealthModel = FrontierModel;
@@ -323,9 +325,7 @@ fn with_model<T>(
     operation: impl FnOnce(&KnowledgeHealthModel) -> Result<T>,
 ) -> Result<Noted<T>> {
     use crate::storage::AcquiringReader;
-    use triblespace::core::blob::encodings::succinctarchive::{
-        Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-    };
+
     use triblespace::core::collection::latest::LatestIndex;
     use triblespace::core::collection::{CollectionSnapshotExt, CollectionStoreExt};
     use triblespace::core::repo::SnapshotSource;
@@ -337,8 +337,8 @@ fn with_model<T>(
             signer.verifying_key(),
             runtime,
         )?;
-        let succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-        let rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)?;
+        let succinct = pile.attach(source, simple_to_succinct())?;
+        let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
         let latest = knowledge_model::latest_for_source(pile, source)?;
         let reader = AcquiringReader::new(
             pile.snapshot()
@@ -347,10 +347,9 @@ fn with_model<T>(
         );
         let (facts, unread_facts) =
             crate::storage::acquire_facts_read(&reader, rank9)?.into_parts();
-        let (latest, unread_latest) = reader
-            .attached_acquiring(latest)?
-            .read_acquiring::<LatestIndex>()?
-            .into_parts();
+        let selected_latest = reader.attached_acquiring(latest)?;
+        let latest = selected_latest.view::<LatestIndex>()?;
+        let unread_latest = selected_latest.residual();
         // The supersession index stands on the facts' foundations: name it
         // only for one the facts did not miss.
         let mut notes: Vec<String> =
@@ -363,7 +362,7 @@ fn with_model<T>(
         {
             notes.extend(crate::storage::unread_foundations_note(
                 "Knowledge supersession index",
-                &unread_latest,
+                unread_latest,
             ));
         }
         let value = KnowledgeHealthModel::load(&reader, &facts, &latest)

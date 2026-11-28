@@ -24,9 +24,8 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 use triblespace::core::collection::{Collection, CollectionCommit, CollectionStoreExt};
 use triblespace::core::metadata;
 use triblespace::core::query::TriblePattern;
@@ -444,10 +443,10 @@ fn files_view_in<T>(
 ) -> Result<T> {
     {
         let succinct = store
-            .attach::<SuccinctArchiveBlob>(collection, ())
+            .attach(collection, simple_to_succinct())
             .context("register Files Succinct collection")?;
         let rank9 = store
-            .attach::<Rank9AcceleratedSuccinctArchiveBlob>(collection, succinct)
+            .attach(collection, raw_to_rank9(succinct))
             .context("register Files Rank9 collection")?;
         let reader = store
             .snapshot()
@@ -2576,11 +2575,8 @@ mod tests {
         let (succinct, rank9) = storage
             .with_pile(|pile, signer| {
                 let source = open(pile, DEFAULT_SCOPE_ID, signer.verifying_key())?;
-                let succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-                Ok((
-                    succinct,
-                    pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)?,
-                ))
+                let succinct = pile.attach(source, simple_to_succinct())?;
+                Ok((succinct, pile.attach(source, raw_to_rank9(succinct))?))
             })
             .unwrap();
         let observe = || {

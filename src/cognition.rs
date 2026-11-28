@@ -12,6 +12,10 @@ pub mod operations;
 pub use operations::{CheckReport, Cognition};
 
 use std::path::Path;
+#[cfg(test)]
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+#[cfg(test)]
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use anybytes::View;
 use anyhow::{anyhow, Context, Result};
@@ -405,9 +409,6 @@ mod tests {
 
     use crate::storage::{load_signer, open_pile_strict_as};
     use crate::test_support::initialize_open_collection_fixture;
-    use triblespace::core::blob::encodings::succinctarchive::{
-        Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-    };
 
     use super::*;
 
@@ -445,10 +446,8 @@ mod tests {
         let signer = load_signer(&pile_path, Some(&key_path)).unwrap();
         let mut pile = open_pile_strict_as(&pile_path, signer.verifying_key()).unwrap();
         let source = open_configured(&mut pile, DEFAULT_SCOPE_ID, signer.verifying_key()).unwrap();
-        let succinct = pile.attach::<SuccinctArchiveBlob>(source, ()).unwrap();
-        let rank9 = pile
-            .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
-            .unwrap();
+        let succinct = pile.attach(source, simple_to_succinct()).unwrap();
+        let rank9 = pile.attach(source, raw_to_rank9(succinct)).unwrap();
         // The reader prepares its own query target; publication only commits.
         let snapshot = pollster::block_on(async {
             drop(pile.maintain_attached(succinct, &signer).await.unwrap());
@@ -484,10 +483,8 @@ mod tests {
         let signer = load_signer(&pile_path, Some(&key_path)).unwrap();
         let mut pile = open_pile_strict_as(&pile_path, signer.verifying_key()).unwrap();
         let source = open_configured(&mut pile, DEFAULT_SCOPE_ID, signer.verifying_key()).unwrap();
-        let succinct = pile.attach::<SuccinctArchiveBlob>(source, ()).unwrap();
-        let rank9 = pile
-            .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
-            .unwrap();
+        let succinct = pile.attach(source, simple_to_succinct()).unwrap();
+        let rank9 = pile.attach(source, raw_to_rank9(succinct)).unwrap();
         let facts = pollster::block_on(async {
             drop(pile.maintain_attached(succinct, &signer).await.unwrap());
             pile.maintain_attached(rank9, &signer).await

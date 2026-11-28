@@ -1,4 +1,6 @@
 use super::*;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 /// The frame shape is not this binary's to choose: it is Soma's wire
 /// format, and a divergence would be two agreeing constants drifting
@@ -190,9 +192,6 @@ fn transcript_lines_round_trip() {
 
 #[test]
 fn recorded_utterance_is_observed_by_a_preparing_voice_read() {
-    use triblespace::core::blob::encodings::succinctarchive::{
-        Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-    };
     use triblespace::core::collection::{CollectionSnapshotExt, CollectionStoreExt};
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("voice.pile");
@@ -206,10 +205,8 @@ fn recorded_utterance_is_observed_by_a_preparing_voice_read() {
         signer.verifying_key(),
     )
     .unwrap();
-    let succinct = pile.attach::<SuccinctArchiveBlob>(source, ()).unwrap();
-    let rank9 = pile
-        .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
-        .unwrap();
+    let succinct = pile.attach(source, simple_to_succinct()).unwrap();
+    let rank9 = pile.attach(source, raw_to_rank9(succinct)).unwrap();
     let view = pollster::block_on(async {
         drop(pile.maintain_attached(succinct, &signer).await.unwrap());
         pile.maintain_attached(rank9, &signer).await

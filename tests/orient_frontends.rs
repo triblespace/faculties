@@ -8,10 +8,9 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
-use triblespace::core::collection::lww_register::LwwRegisterBlob;
+use triblespace::core::collection::lww_register::register_coordinates;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 use triblespace::core::collection::{
     CollectionRead, CollectionRecord, CollectionStore, CollectionStoreExt,
 };
@@ -136,17 +135,15 @@ impl Fixture {
                     signer.verifying_key(),
                 )
                 .unwrap();
-                let succinct = pile.attach::<SuccinctArchiveBlob>(source, ()).unwrap();
-                let rank9 = pile
-                    .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
-                    .unwrap();
+                let succinct = pile.attach(source, simple_to_succinct()).unwrap();
+                let rank9 = pile.attach(source, raw_to_rank9(succinct)).unwrap();
                 drop(pile.maintain_attached(succinct, &signer).await.unwrap());
                 drop(pile.maintain_attached(rank9, &signer).await.unwrap());
                 if scope == health::DEFAULT_SCOPE_ID {
                     let latest = pile
-                        .attach::<LwwRegisterBlob>(
+                        .attach(
                             source,
-                            (
+                            register_coordinates(
                                 health::attrs::node.id(),
                                 triblespace::core::metadata::created_at.id(),
                             ),
@@ -973,10 +970,8 @@ fn distinct_signers_keep_private_receipts_over_shared_domain_views() {
         faculties::orient::presented_fragment(f.persona, [event]),
     )
     .unwrap();
-    let succinct = pile.attach::<SuccinctArchiveBlob>(legacy, ()).unwrap();
-    let rank9 = pile
-        .attach::<Rank9AcceleratedSuccinctArchiveBlob>(legacy, succinct)
-        .unwrap();
+    let succinct = pile.attach(legacy, simple_to_succinct()).unwrap();
+    let rank9 = pile.attach(legacy, raw_to_rank9(succinct)).unwrap();
     pollster::block_on(async {
         drop(pile.maintain_attached(succinct, &owner).await.unwrap());
         drop(pile.maintain_attached(rank9, &owner).await.unwrap());

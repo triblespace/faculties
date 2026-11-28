@@ -87,10 +87,8 @@ impl Fixture {
         self.storage
             .with_pile(|pile, _| {
                 let snapshot = pile.snapshot()?;
-                Ok(
-                    Collection::<blobencodings::SimpleArchive>::open(&snapshot, root)?
-                        .read(&snapshot)?,
-                )
+                let collection = Collection::<blobencodings::SimpleArchive>::open(&snapshot, root)?;
+                Ok(snapshot.collection(collection)?.view()?)
             })
             .unwrap()
     }

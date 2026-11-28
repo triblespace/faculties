@@ -415,7 +415,13 @@ mod tests {
     }
 
     fn held(store: &mut MemoryRepo, root: Root) -> TribleSet {
-        root.read(&store.snapshot().unwrap()).unwrap()
+        store
+            .snapshot()
+            .unwrap()
+            .collection(root)
+            .unwrap()
+            .view()
+            .unwrap()
     }
 
     fn tick(store: &mut MemoryRepo, key: &SigningKey, root: Root, at: i64, sensed: &Sensed) -> Id {

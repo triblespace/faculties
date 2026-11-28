@@ -9,7 +9,7 @@ use anyhow::{anyhow, Context, Result};
 use ed25519_dalek::VerifyingKey;
 use faculties::collection_names::private_policy;
 use faculties::schemas::orient::{presentation, RECEIPT_COLLECTION_NAME};
-use triblespace::core::blob::encodings::entity_id_set::EntityIdSetBlob;
+use triblespace::core::blob::encodings::entity_id_set::genid_attribute_values;
 use triblespace::core::collection::CollectionStoreExt;
 use triblespace::core::repo::memoryrepo::MemoryRepo;
 
@@ -23,7 +23,7 @@ fn main() -> Result<()> {
     let policy = private_policy(VerifyingKey::from_bytes(&bytes)?);
     let mut store = MemoryRepo::default();
     let source = store.collection(RECEIPT_COLLECTION_NAME, policy.clone())?;
-    let target = store.attach::<EntityIdSetBlob>(source, presentation::event.id())?;
+    let target = store.attach(source, genid_attribute_values(presentation::event.id()))?;
     println!("source {}", hex::encode(source.handle().raw));
     println!("target {}", hex::encode(target.handle().raw));
     println!("attribute {:x}", presentation::event.id());

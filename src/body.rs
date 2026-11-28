@@ -5,6 +5,9 @@
 //! the decodable rows they need from a shard-preserving Succinct view.
 
 use crate::storage::FactRead;
+use triblespace::core::collection::lww_register::register_coordinates;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 pub mod cli;
 pub mod device;
@@ -15,9 +18,6 @@ pub use operations::*;
 
 use anyhow::{anyhow, bail, Context, Result};
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
 use triblespace::core::collection::lww_register::{LwwIndex, LwwQuery, LwwRegisterBlob};
 use triblespace::core::collection::{CollectionRead, CollectionSnapshotExt, CollectionStoreExt};
 use triblespace::core::metadata;
@@ -118,8 +118,10 @@ where
     S: CollectionStoreExt + SnapshotSource,
     <S as SnapshotSource>::Snapshot: BlobStoreGet + CapabilityProofRead,
 {
-    let target =
-        store.attach::<LwwRegisterBlob>(source, (metadata::tag.id(), metadata::created_at.id()))?;
+    let target = store.attach(
+        source,
+        register_coordinates(metadata::tag.id(), metadata::created_at.id()),
+    )?;
     Ok(target)
 }
 
@@ -328,8 +330,8 @@ pub async fn materialize_indexed_collection(
     signer: &SigningKey,
 ) -> Result<BodySnapshot> {
     let source = open_configured(pile, DEFAULT_SCOPE_ID, signer.verifying_key())?;
-    let succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-    let rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)?;
+    let succinct = pile.attach(source, simple_to_succinct())?;
+    let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
     let target = intent_register_collection(pile, signer.verifying_key())?;
     let store_snapshot = pile.snapshot().context("freeze resident Body targets")?;
     let facts = store_snapshot
@@ -340,9 +342,8 @@ pub async fn materialize_indexed_collection(
     let intents = store_snapshot
         .attached(target)
         .map_err(|error| anyhow!("observe Body intent register: {error}"))?
-        .read::<LwwIndex>()
+        .view::<LwwIndex>()
         .map_err(|error| anyhow!("read Body intent register: {error}"))?
-        .into_value()
         .query()
         .map_err(|error| anyhow!("prepare Body intent register query: {error}"))?;
     Ok(BodySnapshot {
@@ -412,10 +413,8 @@ mod tests {
                 crate::storage::open_pile_strict_as(&path, signer.verifying_key()).unwrap();
             let source =
                 open_configured(&mut pile, DEFAULT_SCOPE_ID, signer.verifying_key()).unwrap();
-            let succinct = pile.attach::<SuccinctArchiveBlob>(source, ()).unwrap();
-            let rank9 = pile
-                .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
-                .unwrap();
+            let succinct = pile.attach(source, simple_to_succinct()).unwrap();
+            let rank9 = pile.attach(source, raw_to_rank9(succinct)).unwrap();
             let target = intent_register_collection(&mut pile, signer.verifying_key()).unwrap();
             let first = intent_record(&IntentRow {
                 id: KIND_INTENT,
@@ -464,10 +463,10 @@ mod tests {
                 latest_intent(&facts, &lagging).unwrap().unwrap().id,
                 first_id
             );
-            let whole = intent_collection.read::<LwwIndex>().unwrap();
-            assert_eq!(whole.unread().len(), 1);
+            assert_eq!(intent_collection.residual().len(), 1);
+            let whole = intent_collection.view::<LwwIndex>().unwrap();
             assert_eq!(
-                latest_intent(&facts, &whole.into_value().query().unwrap())
+                latest_intent(&facts, &whole.query().unwrap())
                     .unwrap()
                     .unwrap()
                     .id,

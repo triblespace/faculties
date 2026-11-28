@@ -8,6 +8,8 @@ use crate::memory_cover::DEFAULT_SIM_THRESHOLD;
 use crate::out::Out;
 #[cfg(test)]
 use crate::storage::FactRead;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 #[derive(Clone, Debug)]
 pub struct Memory {
@@ -470,9 +472,7 @@ use crate::memory_cover::{
 };
 use crate::{clock, cognition as cognition_model, comb as comb_model, memory as memory_model};
 use hifitime::{Duration, Epoch};
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
+use triblespace::core::blob::encodings::succinctarchive::Rank9AcceleratedSuccinctArchiveBlob;
 use triblespace::core::blob::Bytes;
 use triblespace::core::collection::{CollectionSnapshotExt, CollectionStoreExt, Support};
 use triblespace::core::metadata;
@@ -621,10 +621,10 @@ impl MemoryStorage<'_> {
                     signer.verifying_key(),
                 )?;
                 let succinct = pile
-                    .attach::<SuccinctArchiveBlob>(source, ())
+                    .attach(source, simple_to_succinct())
                     .context("register Succinct Memory collection")?;
                 let collection = pile
-                    .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
+                    .attach(source, raw_to_rank9(succinct))
                     .context("register Rank9 Memory collection")?;
                 // Read the resident target, not a complete historical root.
                 // Carry the source and attach its frontier; a commit left
@@ -657,13 +657,10 @@ impl MemoryStorage<'_> {
                         signer.verifying_key(),
                     )?;
                     let memory_succinct = pile
-                        .attach::<SuccinctArchiveBlob>(memory_source, ())
+                        .attach(memory_source, simple_to_succinct())
                         .context("register Succinct Memory collection")?;
                     let memory_collection = pile
-                        .attach::<Rank9AcceleratedSuccinctArchiveBlob>(
-                            memory_source,
-                            memory_succinct,
-                        )
+                        .attach(memory_source, raw_to_rank9(memory_succinct))
                         .context("register Rank9 Memory collection")?;
                     let comb_source = self.storage.open_collection_local(
                         pile,
@@ -729,31 +726,22 @@ impl MemoryStorage<'_> {
                         signer.verifying_key(),
                     )?;
                     let memory_succinct = pile
-                        .attach::<SuccinctArchiveBlob>(memory_source, ())
+                        .attach(memory_source, simple_to_succinct())
                         .context("register Succinct Memory collection")?;
                     let memory_collection = pile
-                        .attach::<Rank9AcceleratedSuccinctArchiveBlob>(
-                            memory_source,
-                            memory_succinct,
-                        )
+                        .attach(memory_source, raw_to_rank9(memory_succinct))
                         .context("register Rank9 Memory collection")?;
                     let cognition_succinct = pile
-                        .attach::<SuccinctArchiveBlob>(cognition_source, ())
+                        .attach(cognition_source, simple_to_succinct())
                         .context("register Succinct Cognition collection")?;
                     let cognition_collection = pile
-                        .attach::<Rank9AcceleratedSuccinctArchiveBlob>(
-                            cognition_source,
-                            cognition_succinct,
-                        )
+                        .attach(cognition_source, raw_to_rank9(cognition_succinct))
                         .context("register Rank9 Cognition collection")?;
                     let archive_succinct = pile
-                        .attach::<SuccinctArchiveBlob>(archive_source, ())
+                        .attach(archive_source, simple_to_succinct())
                         .context("register Succinct Archive collection")?;
                     let archive_collection = pile
-                        .attach::<Rank9AcceleratedSuccinctArchiveBlob>(
-                            archive_source,
-                            archive_succinct,
-                        )
+                        .attach(archive_source, raw_to_rank9(archive_succinct))
                         .context("register Rank9 Archive collection")?;
                     for (succinct, collection, label) in [
                         (memory_succinct, memory_collection, "Memory"),
@@ -3500,11 +3488,8 @@ mod tests {
             .storage
             .with_pile(|pile, signer| {
                 let source = open_configured(pile, MEMORY_SCOPE_ID, signer.verifying_key())?;
-                let succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-                Ok((
-                    succinct,
-                    pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)?,
-                ))
+                let succinct = pile.attach(source, simple_to_succinct())?;
+                Ok((succinct, pile.attach(source, raw_to_rank9(succinct))?))
             })
             .unwrap();
         let observe = || {

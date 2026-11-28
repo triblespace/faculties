@@ -2,6 +2,8 @@
 //! Storage acquisition and each publication retain the existing shared snapshot
 //! boundaries. Plaintext is exposed only by an explicit show_secrets request.
 use crate::out::Out;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 #[derive(Clone, Debug)]
 pub struct Profiles {
@@ -170,9 +172,6 @@ use crate::storage::{AcquiringReader, FactArchive, FacultySnapshot};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use ed25519_dalek::SigningKey;
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
 use triblespace::core::collection::CollectionStoreExt;
 use triblespace::core::metadata;
 use triblespace::prelude::*;
@@ -226,9 +225,8 @@ impl Storage {
                 self.signer.verifying_key(),
                 runtime,
             )?;
-            let collection_succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-            let collection_rank9 =
-                pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, collection_succinct)?;
+            let collection_succinct = pile.attach(source, simple_to_succinct())?;
+            let collection_rank9 = pile.attach(source, raw_to_rank9(collection_succinct))?;
             let secrets_collection = self.storage.open_secrets_collection(
                 pile,
                 self.signer.verifying_key(),
@@ -1021,8 +1019,8 @@ mod tests {
             .storage
             .with_pile(|pile, signer| {
                 let source = open_configured(pile, DEFAULT_SCOPE_ID, signer.verifying_key())?;
-                let succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-                let rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)?;
+                let succinct = pile.attach(source, simple_to_succinct())?;
+                let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
                 let snapshot = pollster::block_on(async {
                     drop(pile.maintain_attached(succinct, signer).await?);
                     pile.maintain_attached(rank9, signer).await

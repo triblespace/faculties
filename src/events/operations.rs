@@ -3,6 +3,8 @@
 use crate::storage::FactView;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use crate::clock;
 #[cfg(test)]
@@ -19,9 +21,6 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use hifitime::Epoch;
 use rrule::{RRule, RRuleSet, Tz, Unvalidated};
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
 #[cfg(test)]
 use triblespace::core::collection::CollectionSnapshotExt;
 use triblespace::core::collection::{Collection, CollectionStoreExt};
@@ -432,9 +431,8 @@ impl EventsStorage<'_> {
                     signer.verifying_key(),
                     runtime,
                 )?;
-                let collection_succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-                let collection_rank9 = pile
-                    .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, collection_succinct)?;
+                let collection_succinct = pile.attach(source, simple_to_succinct())?;
+                let collection_rank9 = pile.attach(source, raw_to_rank9(collection_succinct))?;
                 // Keep the existing upkeep step, then select one observation
                 // whose missing residual bytes the foreground read can fetch.
                 runtime
@@ -1620,8 +1618,8 @@ fn event_and_initial_note_are_one_commit_a_preparing_reader_observes() {
         .storage
         .with_pile(|pile, signer| {
             let source = open_configured(pile, DEFAULT_SCOPE_ID, signer.verifying_key())?;
-            let succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-            let rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)?;
+            let succinct = pile.attach(source, simple_to_succinct())?;
+            let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
             let snapshot = pollster::block_on(async {
                 drop(pile.maintain_attached(succinct, signer).await?);
                 pile.maintain_attached(rank9, signer).await

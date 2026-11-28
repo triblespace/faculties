@@ -16,7 +16,7 @@ where
     S: CollectionStoreExt + SnapshotSource,
     S::Snapshot: BlobStoreGet + CapabilityProofRead,
 {
-    Ok(store.attach::<PortableBM25Blob>(
+    Ok(store.attach(
         source,
         TextAttributeToBm25 {
             attribute: attrs::content.id(),

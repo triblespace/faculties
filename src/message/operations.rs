@@ -3,6 +3,8 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use crate::clock;
 #[cfg(test)]
@@ -18,9 +20,7 @@ use anyhow::{Context, Result};
 use ed25519_dalek::SigningKey;
 use itertools::Itertools;
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
+use triblespace::core::blob::encodings::succinctarchive::Rank9AcceleratedSuccinctArchiveBlob;
 use triblespace::core::collection::{Collection, CollectionStoreExt};
 use triblespace::core::metadata;
 use triblespace::core::query::intersectionconstraint::and;
@@ -864,10 +864,10 @@ fn register_fact_chain(
     name: &'static str,
 ) -> Result<Collection<Rank9AcceleratedSuccinctArchiveBlob>> {
     let succinct = pile
-        .attach::<SuccinctArchiveBlob>(source, ())
+        .attach(source, simple_to_succinct())
         .with_context(|| format!("register {name} Succinct collection"))?;
     let rank9 = pile
-        .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
+        .attach(source, raw_to_rank9(succinct))
         .with_context(|| format!("register {name} Rank9 collection"))?;
     Ok(rank9)
 }
@@ -995,10 +995,8 @@ mod tests {
         source: Collection<SimpleArchive>,
         signer: &SigningKey,
     ) {
-        let succinct = pile.attach::<SuccinctArchiveBlob>(source, ()).unwrap();
-        let rank9 = pile
-            .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
-            .unwrap();
+        let succinct = pile.attach(source, simple_to_succinct()).unwrap();
+        let rank9 = pile.attach(source, raw_to_rank9(succinct)).unwrap();
         drop(
             runtime
                 .block_on(pile.maintain_attached(succinct, signer))
@@ -1029,10 +1027,8 @@ mod tests {
                 .unwrap();
         let mut selectors = BTreeSet::new();
         for source in [relations_source, message_source] {
-            let succinct = pile.attach::<SuccinctArchiveBlob>(source, ()).unwrap();
-            let rank9 = pile
-                .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
-                .unwrap();
+            let succinct = pile.attach(source, simple_to_succinct()).unwrap();
+            let rank9 = pile.attach(source, raw_to_rank9(succinct)).unwrap();
             for handle in [source.handle(), succinct.handle(), rank9.handle()] {
                 selectors.insert(CollectionRecordSelector::Collection(handle));
             }
@@ -1344,10 +1340,8 @@ mod tests {
         )
         .unwrap();
         for source in [relations_source, message_source] {
-            let succinct = pile.attach::<SuccinctArchiveBlob>(source, ()).unwrap();
-            let rank9 = pile
-                .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
-                .unwrap();
+            let succinct = pile.attach(source, simple_to_succinct()).unwrap();
+            let rank9 = pile.attach(source, raw_to_rank9(succinct)).unwrap();
             let snapshot = pile.snapshot().unwrap();
             assert!(!succinct
                 .writer_is_admitted(&snapshot, sender.verifying_key())
@@ -1416,12 +1410,8 @@ mod tests {
         // The sender's two commits remain named attachment lag.
         let lag = |pile: &mut FacultyStore| {
             let snapshot = pile.snapshot().unwrap();
-            let succinct = pile
-                .attach::<SuccinctArchiveBlob>(message_source, ())
-                .unwrap();
-            let rank9 = pile
-                .attach::<Rank9AcceleratedSuccinctArchiveBlob>(message_source, succinct)
-                .unwrap();
+            let succinct = pile.attach(message_source, simple_to_succinct()).unwrap();
+            let rank9 = pile.attach(message_source, raw_to_rank9(succinct)).unwrap();
             storage::FactLag::of(&snapshot, message_source, succinct, rank9).unwrap()
         };
         assert_eq!(
@@ -2410,14 +2400,8 @@ mod tests {
         )
         .unwrap();
         store.pile.commit(source, &signer, fragment).unwrap();
-        let succinct = store
-            .pile
-            .attach::<SuccinctArchiveBlob>(source, ())
-            .unwrap();
-        let rank9 = store
-            .pile
-            .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
-            .unwrap();
+        let succinct = store.pile.attach(source, simple_to_succinct()).unwrap();
+        let rank9 = store.pile.attach(source, raw_to_rank9(succinct)).unwrap();
         let before = pollster::block_on(async {
             drop(store.pile.ensure(source, &signer).await.unwrap());
             drop(
@@ -2474,10 +2458,8 @@ mod tests {
                 .unwrap();
         let mut selectors = BTreeSet::new();
         for source in [relations_source, message_source] {
-            let succinct = pile.attach::<SuccinctArchiveBlob>(source, ()).unwrap();
-            let rank9 = pile
-                .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
-                .unwrap();
+            let succinct = pile.attach(source, simple_to_succinct()).unwrap();
+            let rank9 = pile.attach(source, raw_to_rank9(succinct)).unwrap();
             for handle in [source.handle(), succinct.handle(), rank9.handle()] {
                 selectors.insert(CollectionRecordSelector::Collection(handle));
             }
@@ -2639,12 +2621,8 @@ mod tests {
         let message_source =
             crate::collection_names::open(&mut pile, DEFAULT_SCOPE_ID, owner.verifying_key())
                 .unwrap();
-        let succinct = pile
-            .attach::<SuccinctArchiveBlob>(message_source, ())
-            .unwrap();
-        let rank9 = pile
-            .attach::<Rank9AcceleratedSuccinctArchiveBlob>(message_source, succinct)
-            .unwrap();
+        let succinct = pile.attach(message_source, simple_to_succinct()).unwrap();
+        let rank9 = pile.attach(message_source, raw_to_rank9(succinct)).unwrap();
         let sender = test_id(81);
         let recipient = test_id(82);
         let mut people = Fragment::empty();

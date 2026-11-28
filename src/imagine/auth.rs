@@ -11,12 +11,11 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use anyhow::{anyhow, bail, Context, Result};
 use ed25519_dalek::SigningKey;
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
 use triblespace::core::collection::{CollectionCommit, CollectionStoreExt};
 use triblespace::core::metadata;
 use triblespace::core::query::TriblePattern;
@@ -347,8 +346,8 @@ fn observe(
 ) -> Result<FactArchive> {
     let source =
         storage.open_collection_read(pile, DEFAULT_SCOPE_ID, signer.verifying_key(), runtime)?;
-    let succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-    let rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)?;
+    let succinct = pile.attach(source, simple_to_succinct())?;
+    let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
     pile.with_local(|local| {
         pollster::block_on(async {
             crate::storage::tolerate_own_lag(local.maintain_attached(succinct, signer).await)?;

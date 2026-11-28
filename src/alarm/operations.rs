@@ -17,12 +17,12 @@
 //! tolerantly and say how much they could not read.
 
 use std::sync::Arc;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use anyhow::{anyhow, bail, Context, Result};
 use ed25519_dalek::SigningKey;
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
+use triblespace::core::blob::encodings::succinctarchive::Rank9AcceleratedSuccinctArchiveBlob;
 use triblespace::core::collection::{CollectionCommit, CollectionStoreExt};
 use triblespace::core::inline::encodings::time::Lower;
 use triblespace::core::metadata;
@@ -972,8 +972,8 @@ fn attach(
     what: &str,
 ) -> Result<triblespace::core::collection::Collection<Rank9AcceleratedSuccinctArchiveBlob>> {
     let source = storage.open_collection_read(pile, scope, signer.verifying_key(), runtime)?;
-    let succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-    let rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)?;
+    let succinct = pile.attach(source, simple_to_succinct())?;
+    let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
     {
         let mut local = pile.store();
         pollster::block_on(async {

@@ -13,9 +13,8 @@ use std::{
     path::PathBuf,
     process::{Command, Output},
 };
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 use triblespace::core::collection::{CollectionSnapshotExt, CollectionStoreExt};
 use triblespace::core::repo::SnapshotSource;
 use triblespace::prelude::*;
@@ -152,10 +151,8 @@ impl Fixture {
                 signer.verifying_key(),
             )
             .unwrap();
-            let succinct = pile.attach::<SuccinctArchiveBlob>(source, ()).unwrap();
-            let rank9 = pile
-                .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
-                .unwrap();
+            let succinct = pile.attach(source, simple_to_succinct()).unwrap();
+            let rank9 = pile.attach(source, raw_to_rank9(succinct)).unwrap();
             pollster::block_on(async {
                 drop(pile.ensure(source, &signer).await.unwrap());
                 drop(pile.maintain_attached(succinct, &signer).await.unwrap());

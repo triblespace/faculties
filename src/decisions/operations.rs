@@ -2,6 +2,8 @@
 #[cfg(test)]
 use crate::storage::FactView;
 use std::path::PathBuf;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use crate::clock;
 #[cfg(test)]
@@ -14,9 +16,6 @@ use crate::storage::{AcquiringReader, FactArchive, FacultySnapshot, FacultyStore
 use anyhow::{anyhow, bail, Context, Result};
 use hifitime::Epoch;
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
 use triblespace::core::collection::{Collection, CollectionStoreExt};
 use triblespace::core::metadata;
 use triblespace::core::repo::SnapshotSource;
@@ -383,11 +382,9 @@ impl DecisionsStorage<'_> {
                     signer.verifying_key(),
                     runtime,
                 )?;
-                let maintained_succinct = pile.attach::<SuccinctArchiveBlob>(collection, ())?;
-                let maintained_rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(
-                    collection,
-                    maintained_succinct,
-                )?;
+                let maintained_succinct = pile.attach(collection, simple_to_succinct())?;
+                let maintained_rank9 =
+                    pile.attach(collection, raw_to_rank9(maintained_succinct))?;
                 let store_snapshot = AcquiringReader::new(
                     pile.snapshot()
                         .context("freeze Decisions fact collection")?,
@@ -587,8 +584,8 @@ fn proposed_decision_is_one_commit_a_preparing_reader_observes() {
         .storage
         .with_pile(|pile, signer| {
             let source = open_configured(pile, DEFAULT_SCOPE_ID, signer.verifying_key())?;
-            let succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-            let rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)?;
+            let succinct = pile.attach(source, simple_to_succinct())?;
+            let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
             // Maintenance is the reader's job now: prepare the projection here,
             // then observe exactly what the action published.
             let snapshot = pollster::block_on(async {

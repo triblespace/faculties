@@ -25,6 +25,10 @@ pub use operations::{
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+#[cfg(test)]
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+#[cfg(test)]
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use anybytes::View;
 use anyhow::{anyhow, bail, Context, Result};
@@ -1644,10 +1648,8 @@ mod tests {
             let mut pile = open_pile_strict_as(&self.pile, signer.verifying_key()).unwrap();
             let source =
                 open_configured(&mut pile, DEFAULT_SCOPE_ID, signer.verifying_key()).unwrap();
-            let succinct = pile.attach::<SuccinctArchiveBlob>(source, ()).unwrap();
-            let rank9 = pile
-                .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
-                .unwrap();
+            let succinct = pile.attach(source, simple_to_succinct()).unwrap();
+            let rank9 = pile.attach(source, raw_to_rank9(succinct)).unwrap();
             pile.close().unwrap();
             (succinct, rank9)
         }

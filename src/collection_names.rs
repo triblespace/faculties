@@ -1152,7 +1152,7 @@ mod tests {
 
     use ed25519_dalek::SigningKey;
     use triblespace::core::capability::{CapabilityProof, CapabilityResource};
-    use triblespace::core::collection::grant_collection_read;
+    use triblespace::core::collection::{grant_collection_read, CollectionSnapshotExt};
     use triblespace::core::metadata;
     use triblespace::core::repo::memoryrepo::MemoryRepo;
     use triblespace::core::repo::{CapabilityProofStore, SnapshotSource};
@@ -1201,12 +1201,20 @@ mod tests {
             .commit(collection, &foreign, evidence.clone())
             .unwrap();
         let store_snapshot = store.snapshot().unwrap();
-        let facts = collection.read::<TribleSet, _>(&store_snapshot).unwrap();
+        let facts: TribleSet = store_snapshot
+            .collection(collection)
+            .unwrap()
+            .view()
+            .unwrap();
         assert!(facts.is_empty());
 
         store.commit(collection, &local, evidence).unwrap();
         let store_snapshot = store.snapshot().unwrap();
-        let facts = collection.read::<TribleSet, _>(&store_snapshot).unwrap();
+        let facts: TribleSet = store_snapshot
+            .collection(collection)
+            .unwrap()
+            .view()
+            .unwrap();
         assert!(expected.difference(&facts).is_empty());
     }
 

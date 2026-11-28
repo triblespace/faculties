@@ -49,6 +49,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use anyhow::{anyhow, Context, Result};
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -64,8 +66,8 @@ use triblespace::core::collection::{
     Collection, CollectionAttachment, CollectionCommit, CollectionData, CollectionDerive,
     CollectionEncoding, CollectionHandle, CollectionMerge, CollectionRead,
     CollectionRealizationError, CollectionRecord, CollectionRecordSelector, CollectionSnapshotExt,
-    CollectionStoreExt, CoreRealizer, Derived, RealizeDerived, Realized, SourceLocator, Support,
-    Upkeep, UpkeepReport,
+    CollectionStoreExt, CoreRealizer, Derived, RealizeDerived, Realized, Support, Upkeep,
+    UpkeepReport,
 };
 use triblespace::core::id::Id;
 use triblespace::core::inline::encodings::hash::Handle;
@@ -1188,9 +1190,9 @@ where
         .coverage(&BTreeSet::from([view.handle()]))
         .context("read a view's leaves")?;
     let mut underived = 0;
-    for foundation in foundations.members() {
+    for locator in foundations.locators().locators() {
         let mut usable = false;
-        for output in coverage.leaf_outputs(view.handle(), SourceLocator::of(foundation.raw)) {
+        for output in coverage.leaf_outputs(view.handle(), locator) {
             if snapshot
                 .metadata(Handle::<UnknownBlob>::from_hash(output))
                 .context("inspect a view leaf's output")?
@@ -1545,14 +1547,15 @@ where
         .context("join selected fact acquisition")?
 }
 
-/// Async counterpart of the core fixed-observation attached read. This never
+/// Async counterpart of the core fixed-observation attached view: the value
+/// of the selected stored cover and the residual it leaves unread. This never
 /// obtains another store snapshot or silently advances an attention watermark.
 pub async fn acquire_attached_read_async<E, V>(
     attached: &AttachedSnapshot<
         impl StoreRead + triblespace::core::repo::async_store::AsyncBlobStoreGet + 'static,
         E,
     >,
-) -> Result<AttachedRead<V>>
+) -> Result<(V, Support<SimpleArchive>)>
 where
     E: CollectionAttachment + Send,
     V: triblespace::core::collection::TryFromCover<E> + Send + 'static,
@@ -1560,10 +1563,11 @@ where
     let attached = attached.clone();
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
-        attached
+        let value = attached
             .acquiring(runtime)
-            .read_acquiring::<V>()
-            .map_err(anyhow::Error::new)
+            .view::<V>()
+            .map_err(anyhow::Error::new)?;
+        Ok((value, attached.residual().clone()))
     })
     .await
     .context("join selected attached acquisition")?
@@ -2902,7 +2906,7 @@ mod tests {
         use triblespace::core::metadata::MetaDescribe;
         use triblespace::core::repo::BlobStorePut;
         use triblespace::core::trible::Fragment;
-        use triblespace_search::portable_bm25::PortableBM25Blob;
+
         use triblespace_search::text_bm25::{Bm25Tokenizer, TextAttributeToBm25};
 
         let owner = SigningKey::from_bytes(&[13; 32]);
@@ -2976,7 +2980,7 @@ mod tests {
         // formed; then a commit whose description is not UTF-8, which its
         // mapping refuses.
         let index = store
-            .attach::<PortableBM25Blob>(
+            .attach(
                 source,
                 TextAttributeToBm25 {
                     attribute: metadata::description.id(),
@@ -3388,7 +3392,7 @@ mod tests {
             .insert(CollectionRecord::Derive(CollectionDerive::sign(
                 &key,
                 view.handle(),
-                SourceLocator::of(waiting.raw),
+                triblespace::core::collection::SourceLocator::of(waiting.raw),
                 Inline::new([0x77; 32]),
             )))
             .unwrap();
@@ -3541,10 +3545,10 @@ where
     S: Store + AsyncBlobStoreAcquire + Send,
 {
     let succinct = pile
-        .attach::<SuccinctArchiveBlob>(source, ())
+        .attach(source, simple_to_succinct())
         .map_err(|error| anyhow!("attach the Succinct collection: {error}"))?;
     let rank9 = pile
-        .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
+        .attach(source, raw_to_rank9(succinct))
         .map_err(|error| anyhow!("attach the Rank9 collection: {error}"))?;
     Ok((succinct, rank9))
 }

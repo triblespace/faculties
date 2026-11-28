@@ -135,7 +135,7 @@ fn register(
     source: Collection<SimpleArchive>,
     attribute: Id,
 ) -> Result<Collection<PortableBM25Blob>> {
-    pile.attach::<PortableBM25Blob>(
+    pile.attach(
         source,
         TextAttributeToBm25 {
             attribute,
@@ -173,26 +173,24 @@ impl Code {
             // Counted over what each cover could read; the notes name the
             // rest. Maintenance above is what writes the covers.
             let mut notes = Vec::new();
-            let (doc_view, doc_unread) = doc_snapshot
-                .attached_acquiring(doc_target)?
-                .read_acquiring::<CodeBM25View>()?
-                .into_parts();
+            let doc_selected = doc_snapshot.attached_acquiring(doc_target)?;
+            let doc_view = doc_selected.view::<CodeBM25View>()?;
+            let doc_unread = doc_selected.residual();
             notes.extend(crate::storage::unread_foundations_note(
                 "Code (prose index)",
-                &doc_unread,
+                doc_unread,
             ));
             let doc_documents = doc_view
                 .segments()
                 .iter()
                 .map(|index| index.doc_count())
                 .sum();
-            let (text_view, text_unread) = text_snapshot
-                .attached_acquiring(text_target)?
-                .read_acquiring::<CodeBM25View>()?
-                .into_parts();
+            let text_selected = text_snapshot.attached_acquiring(text_target)?;
+            let text_view = text_selected.view::<CodeBM25View>()?;
+            let text_unread = text_selected.residual();
             notes.extend(crate::storage::unread_foundations_note(
                 "Code (token index)",
-                &text_unread,
+                text_unread,
             ));
             let text_documents = text_view
                 .segments()
@@ -381,8 +379,8 @@ pub(crate) fn score_texts(
                           scores: &mut BTreeMap<TextHandle, f32>|
      -> Result<()> {
         let attached = reader.attached_acquiring(target)?;
-        let (view, missed) = attached.read_acquiring::<CodeBM25View>()?.into_parts();
-        unread.push(missed);
+        let view = attached.view::<CodeBM25View>()?;
+        unread.push(attached.residual().clone());
         let query = view.query().context("prepare Code BM25 query")?;
         for (document, score) in query.query_multi(&terms).context("score Code BM25 query")? {
             *scores.entry(document).or_insert(0.0) += score * weight;
@@ -547,52 +545,36 @@ mod tests {
             .commit(root, &signer, entity! { attrs::doc: handle })
             .unwrap();
         let frozen = store.snapshot().unwrap();
-        let passive = frozen
-            .attached(target)
-            .unwrap()
-            .read::<CodeBM25View>()
-            .unwrap();
-        assert_eq!(passive.unread().len(), 1);
+        let passive = frozen.attached(target).unwrap();
+        passive.view::<CodeBM25View>().unwrap();
+        assert_eq!(passive.residual().len(), 1);
 
         store.put::<UTF8String, _>(text).unwrap();
         let runtime = std::sync::Arc::new(crate::storage::runtime().unwrap());
         let reader = AcquiringReader::new(frozen, runtime);
         let selected = reader.attached_acquiring(target).unwrap();
-        let read = selected.read_acquiring::<CodeBM25View>().unwrap();
-        assert_eq!(read.unread().len(), 1);
+        let read = selected.view::<CodeBM25View>().unwrap();
+        assert_eq!(selected.residual().len(), 1);
         assert_eq!(
-            read.value()
-                .segments()
-                .iter()
-                .map(|s| s.doc_count())
-                .sum::<usize>(),
+            read.segments().iter().map(|s| s.doc_count()).sum::<usize>(),
             0
         );
         pollster::block_on(store.ensure_attached(target, &signer)).unwrap();
         let fresh = store.snapshot().unwrap();
-        let read = fresh
-            .attached(target)
-            .unwrap()
-            .read::<CodeBM25View>()
-            .unwrap();
-        assert!(read.unread().is_empty());
+        let fresh_selected = fresh.attached(target).unwrap();
+        let read = fresh_selected.view::<CodeBM25View>().unwrap();
+        assert!(fresh_selected.residual().is_empty());
         assert_eq!(
-            read.value()
-                .segments()
+            read.segments()
                 .iter()
                 .map(|segment| segment.doc_count())
                 .sum::<usize>(),
             1
         );
         assert_eq!(selected.residual().len(), 1);
-        assert_eq!(
-            selected
-                .read_acquiring::<CodeBM25View>()
-                .unwrap()
-                .unread()
-                .len(),
-            1
-        );
+        // The fixed selection still views its stored cover without fetching
+        // the residual source text.
+        selected.view::<CodeBM25View>().unwrap();
         assert!(!reader.contains_blob(handle).unwrap());
         assert!(store.health().started_at.is_none());
         store.close().unwrap();

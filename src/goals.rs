@@ -30,6 +30,9 @@ pub use operations::{
 
 use crate::storage::FactRead;
 use std::collections::{BTreeMap, BTreeSet};
+use triblespace::core::collection::lww_register::register_coordinates;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use anybytes::View;
 use anyhow::{bail, Context, Result};
@@ -54,9 +57,6 @@ use crate::schemas::compass::{
     KIND_STATUS_ID,
 };
 use crate::storage::FactArchive;
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
 
 pub type TextHandle = Inline<inlineencodings::Handle<blobencodings::UTF8String>>;
 pub type IntervalValue = Inline<inlineencodings::NsTAIInterval>;
@@ -115,7 +115,10 @@ where
     S: CollectionStoreExt + SnapshotSource,
     <S as SnapshotSource>::Snapshot: BlobStoreGet + CapabilityProofRead,
 {
-    store.attach::<LwwRegisterBlob>(source, (board::status_of.id(), metadata::created_at.id()))
+    store.attach(
+        source,
+        register_coordinates(board::status_of.id(), metadata::created_at.id()),
+    )
 }
 
 fn validate_label(label: &str, value: &str) -> Result<()> {
@@ -926,8 +929,8 @@ async fn materialize_indexed_source<S>(
 where
     S: Store + AsyncBlobStoreAcquire + Send,
 {
-    let succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-    let rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)?;
+    let succinct = pile.attach(source, simple_to_succinct())?;
+    let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
     let status_target = status_register_for_source(pile, source)?;
     let store_snapshot = pile.snapshot().context("freeze resident Goals targets")?;
     let fact_archive = store_snapshot
@@ -938,9 +941,8 @@ where
     let status = store_snapshot
         .attached(status_target)
         .context("observe Goals status register")?
-        .read::<LwwIndex>()
+        .view::<LwwIndex>()
         .context("read Goals status register")?
-        .into_value()
         .query()
         .context("prepare Goals status register query")?;
     Ok(GoalsSnapshot {
@@ -990,10 +992,8 @@ mod tests {
         source: Collection<blobencodings::SimpleArchive>,
         signer: &SigningKey,
     ) {
-        let succinct = store.attach::<SuccinctArchiveBlob>(source, ()).unwrap();
-        let rank9 = store
-            .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
-            .unwrap();
+        let succinct = store.attach(source, simple_to_succinct()).unwrap();
+        let rank9 = store.attach(source, raw_to_rank9(succinct)).unwrap();
         let status = status_register_for_source(store, source).unwrap();
         drop(store.maintain_attached(succinct, signer).await.unwrap());
         drop(store.maintain_attached(rank9, signer).await.unwrap());

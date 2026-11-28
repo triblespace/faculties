@@ -50,9 +50,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 use triblespace::core::collection::{Collection, CollectionStoreExt};
 use triblespace::core::metadata;
 use triblespace::core::repo::SnapshotSource;
@@ -328,11 +327,9 @@ impl RelationsStorage<'_> {
             )?;
             let pile = store;
             let maintained_rank9 = runtime.block_on(async {
-                let maintained_succinct = pile.attach::<SuccinctArchiveBlob>(collection, ())?;
-                let maintained_rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(
-                    collection,
-                    maintained_succinct,
-                )?;
+                let maintained_succinct = pile.attach(collection, simple_to_succinct())?;
+                let maintained_rank9 =
+                    pile.attach(collection, raw_to_rank9(maintained_succinct))?;
                 // Derive this key's own commits into each view; the root is
                 // not acquired, and what the views lack is lag.
                 crate::storage::tolerate_own_lag(
@@ -1459,8 +1456,8 @@ mod tests {
             .storage
             .with_pile(|pile, signer| {
                 let source = open_configured(pile, DEFAULT_SCOPE_ID, signer.verifying_key())?;
-                let succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-                let rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)?;
+                let succinct = pile.attach(source, simple_to_succinct())?;
+                let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
                 let snapshot = pollster::block_on(async {
                     drop(pile.maintain_attached(succinct, signer).await?);
                     pile.maintain_attached(rank9, signer).await

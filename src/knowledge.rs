@@ -33,6 +33,9 @@ pub use operations::{
 
 use crate::storage::FactRead;
 use std::collections::{BTreeMap, BTreeSet};
+use triblespace::core::collection::latest::latest_states;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use anybytes::View;
 use anyhow::{anyhow, bail, Context, Result};
@@ -54,9 +57,6 @@ use crate::schemas::wiki::{
     DEFAULT_SCOPE_ID, KIND_AUTHORSHIP, KIND_REVISION, KIND_VERSION_ID, TAG_ARCHIVED_ID, TAG_SPECS,
 };
 use crate::storage::FactArchive;
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
 
 pub type IntervalValue = Inline<inlineencodings::NsTAIInterval>;
 pub type PublicKeyValue = Inline<inlineencodings::ED25519PublicKey>;
@@ -182,7 +182,7 @@ where
     S: CollectionStoreExt + SnapshotSource,
     <S as SnapshotSource>::Snapshot: BlobStoreGet + CapabilityProofRead,
 {
-    Ok(store.attach::<LatestBlob>(source, metadata::supersedes.id())?)
+    Ok(store.attach(source, latest_states(metadata::supersedes.id()))?)
 }
 
 // TODO: Shadowmodel, this should just be `entity!` calls.
@@ -1212,8 +1212,8 @@ pub async fn query_snapshot(
     signer: &SigningKey,
 ) -> Result<KnowledgeQuerySnapshot> {
     let collection = open_configured(pile, DEFAULT_SCOPE_ID, signer.verifying_key())?;
-    let succinct = pile.attach::<SuccinctArchiveBlob>(collection, ())?;
-    let rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(collection, succinct)?;
+    let succinct = pile.attach(collection, simple_to_succinct())?;
+    let rank9 = pile.attach(collection, raw_to_rank9(succinct))?;
     let target = latest_collection(pile, signer.verifying_key())?;
     let store_snapshot = pile
         .snapshot()
@@ -1226,9 +1226,8 @@ pub async fn query_snapshot(
     let latest = store_snapshot
         .attached(target)
         .map_err(|error| anyhow!("observe Knowledge supersession index: {error}"))?
-        .read::<LatestIndex>()
-        .map_err(|error| anyhow!("read Knowledge supersession index: {error}"))?
-        .into_value();
+        .view::<LatestIndex>()
+        .map_err(|error| anyhow!("read Knowledge supersession index: {error}"))?;
     Ok(KnowledgeQuerySnapshot {
         facts,
         store_snapshot,
@@ -1465,7 +1464,7 @@ mod tests {
                 )
                 .unwrap();
             let target = store
-                .attach::<LatestBlob>(source, metadata::supersedes.id())
+                .attach(source, latest_states(metadata::supersedes.id()))
                 .unwrap();
             store
                 .commit(source, &signer, author_fragment + root_fragment)

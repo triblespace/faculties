@@ -19,6 +19,10 @@ pub use operations::{
 };
 
 use anyhow::{bail, Context, Result};
+#[cfg(test)]
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+#[cfg(test)]
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 use triblespace::core::metadata;
 use triblespace::core::query::TriblePattern;
 use triblespace::core::repo::BlobStoreGet;
@@ -327,9 +331,7 @@ mod tests {
     use crate::storage::{discover_target, open_pile_strict_as};
     use crate::test_support::initialize_open_collection_fixture;
     use hifitime::Epoch;
-    use triblespace::core::blob::encodings::succinctarchive::{
-        Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-    };
+
     use triblespace::core::collection::{CollectionSnapshotExt, CollectionStoreExt};
     use triblespace::macros::{find, pattern};
 
@@ -642,10 +644,8 @@ mod tests {
         let team = signer.verifying_key();
         let messages =
             open_configured(&mut pile, DEFAULT_SCOPE_ID, signer.verifying_key()).unwrap();
-        let succinct = pile.attach::<SuccinctArchiveBlob>(messages, ()).unwrap();
-        let rank9 = pile
-            .attach::<Rank9AcceleratedSuccinctArchiveBlob>(messages, succinct)
-            .unwrap();
+        let succinct = pile.attach(messages, simple_to_succinct()).unwrap();
+        let rank9 = pile.attach(messages, raw_to_rank9(succinct)).unwrap();
         let (fragment, message_id) = message_fragment(
             sender,
             &Recipient::Person(recipient),

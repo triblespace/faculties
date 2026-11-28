@@ -35,6 +35,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use anybytes::Bytes;
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -52,9 +54,7 @@ use crate::schemas::discord::{discord, DEFAULT_SCOPE_ID};
 use crate::schemas::files::file;
 use crate::storage::{AcquiringReader, FactArchive, FacultySnapshot, FacultyStore};
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
+use triblespace::core::blob::encodings::succinctarchive::Rank9AcceleratedSuccinctArchiveBlob;
 use triblespace::core::collection::{
     records::CollectionHandle, Collection, CollectionCommit, CollectionStoreExt, Support,
 };
@@ -1272,11 +1272,11 @@ impl DiscordStorage<'_> {
         )?;
         let succinct = session
             .pile
-            .attach::<SuccinctArchiveBlob>(source, ())
+            .attach(source, simple_to_succinct())
             .context("register Relations Succinct collection")?;
         let rank9 = session
             .pile
-            .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
+            .attach(source, raw_to_rank9(succinct))
             .context("register Relations Rank9 collection")?;
         let reader = AcquiringReader::new(
             session
@@ -1308,11 +1308,11 @@ impl DiscordStorage<'_> {
         )?;
         let succinct = session
             .pile
-            .attach::<SuccinctArchiveBlob>(source, ())
+            .attach(source, simple_to_succinct())
             .context("register Relations Succinct collection")?;
         let rank9 = session
             .pile
-            .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
+            .attach(source, raw_to_rank9(succinct))
             .context("register Relations Rank9 collection")?;
         let reader = AcquiringReader::new(
             session
@@ -1356,11 +1356,9 @@ impl DiscordStorage<'_> {
             let collection = self.open_collection(store, signer.verifying_key(), runtime)?;
             let pile = store;
             let result = (|| {
-                let maintained_succinct = pile.attach::<SuccinctArchiveBlob>(collection, ())?;
-                let maintained_rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(
-                    collection,
-                    maintained_succinct,
-                )?;
+                let maintained_succinct = pile.attach(collection, simple_to_succinct())?;
+                let maintained_rank9 =
+                    pile.attach(collection, raw_to_rank9(maintained_succinct))?;
                 let store_snapshot = AcquiringReader::new(
                     pile.snapshot().context("freeze Discord fact collection")?,
                     runtime.clone(),

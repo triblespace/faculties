@@ -7,6 +7,8 @@ use std::collections::BTreeSet;
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use crate::clock;
 #[cfg(test)]
@@ -29,9 +31,7 @@ use ed25519_dalek::SigningKey;
 use lettre::address::{Address as SmtpAddress, Envelope as LettreEnvelope};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{SmtpTransport, Transport};
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
+use triblespace::core::blob::encodings::succinctarchive::Rank9AcceleratedSuccinctArchiveBlob;
 use triblespace::core::collection::{Collection, CollectionStoreExt};
 use triblespace::core::metadata;
 use triblespace::core::query::TriblePattern;
@@ -458,28 +458,16 @@ impl Storage {
                     self.scopes.relations,
                     self.signer.verifying_key(),
                 )?;
-                let mail_succinct = pile.attach::<SuccinctArchiveBlob>(mail_collection, ())?;
-                let mail_rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(
-                    mail_collection,
-                    mail_succinct,
-                )?;
-                let files_succinct = pile.attach::<SuccinctArchiveBlob>(files_collection, ())?;
-                let files_rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(
-                    files_collection,
-                    files_succinct,
-                )?;
-                let decisions_succinct =
-                    pile.attach::<SuccinctArchiveBlob>(decisions_collection, ())?;
-                let decisions_rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(
-                    decisions_collection,
-                    decisions_succinct,
-                )?;
-                let relations_succinct =
-                    pile.attach::<SuccinctArchiveBlob>(relations_collection, ())?;
-                let relations_rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(
-                    relations_collection,
-                    relations_succinct,
-                )?;
+                let mail_succinct = pile.attach(mail_collection, simple_to_succinct())?;
+                let mail_rank9 = pile.attach(mail_collection, raw_to_rank9(mail_succinct))?;
+                let files_succinct = pile.attach(files_collection, simple_to_succinct())?;
+                let files_rank9 = pile.attach(files_collection, raw_to_rank9(files_succinct))?;
+                let decisions_succinct = pile.attach(decisions_collection, simple_to_succinct())?;
+                let decisions_rank9 =
+                    pile.attach(decisions_collection, raw_to_rank9(decisions_succinct))?;
+                let relations_succinct = pile.attach(relations_collection, simple_to_succinct())?;
+                let relations_rank9 =
+                    pile.attach(relations_collection, raw_to_rank9(relations_succinct))?;
                 // Select the stored Mail/Files/Decide/Relations cover through
                 // the same final snapshot as the explicit Secrets upkeep below.
                 // Raw residual foundations stay pending; writers attach their
@@ -1712,10 +1700,8 @@ mod tests {
         let mut pile = open_pile_strict_as(&fixture.pile, signer.verifying_key()).unwrap();
         for scope in [scopes().mail, scopes().files] {
             let source = open_configured(&mut pile, scope, signer.verifying_key()).unwrap();
-            let succinct = pile.attach::<SuccinctArchiveBlob>(source, ()).unwrap();
-            let rank9 = pile
-                .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
-                .unwrap();
+            let succinct = pile.attach(source, simple_to_succinct()).unwrap();
+            let rank9 = pile.attach(source, raw_to_rank9(succinct)).unwrap();
             let facts = pollster::block_on(async {
                 drop(pile.maintain_attached(succinct, &signer).await.unwrap());
                 pile.maintain_attached(rank9, &signer).await
@@ -1751,10 +1737,8 @@ mod tests {
         let signer = load_signer(&fixture.pile, Some(&fixture.key)).unwrap();
         let mut pile = open_pile_strict_as(&fixture.pile, signer.verifying_key()).unwrap();
         let source = open_configured(&mut pile, scopes().mail, signer.verifying_key()).unwrap();
-        let succinct = pile.attach::<SuccinctArchiveBlob>(source, ()).unwrap();
-        let rank9 = pile
-            .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
-            .unwrap();
+        let succinct = pile.attach(source, simple_to_succinct()).unwrap();
+        let rank9 = pile.attach(source, raw_to_rank9(succinct)).unwrap();
         let facts = pollster::block_on(async {
             drop(pile.maintain_attached(succinct, &signer).await.unwrap());
             pile.maintain_attached(rank9, &signer).await
@@ -1915,10 +1899,8 @@ mod tests {
             crate::storage::open_secrets_collection_read(&mut pile, signer.verifying_key())
                 .unwrap();
         let mail = open_configured(&mut pile, scopes().mail, signer.verifying_key()).unwrap();
-        let succinct = pile.attach::<SuccinctArchiveBlob>(mail, ()).unwrap();
-        let rank9 = pile
-            .attach::<Rank9AcceleratedSuccinctArchiveBlob>(mail, succinct)
-            .unwrap();
+        let succinct = pile.attach(mail, simple_to_succinct()).unwrap();
+        let rank9 = pile.attach(mail, raw_to_rank9(succinct)).unwrap();
         let snapshot = pile.snapshot().unwrap();
         let before = snapshot
             .records()

@@ -10,6 +10,10 @@ pub mod mcp;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+#[cfg(test)]
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+#[cfg(test)]
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use anyhow::{bail, Context, Result};
 use hifitime::Epoch;
@@ -707,9 +711,6 @@ mod tests {
 
     #[test]
     fn imported_seed_reaches_the_fact_and_status_projections_a_reader_prepares() {
-        use triblespace::core::blob::encodings::succinctarchive::{
-            Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-        };
         use triblespace::core::collection::CollectionSnapshotExt;
         use triblespace::core::trible::TribleSet;
         let imported = imported("eager-projections");
@@ -729,10 +730,8 @@ mod tests {
             let source =
                 crate::collection_names::open_configured(&mut pile, scope, signer.verifying_key())
                     .unwrap();
-            let succinct = pile.attach::<SuccinctArchiveBlob>(source, ()).unwrap();
-            let rank9 = pile
-                .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
-                .unwrap();
+            let succinct = pile.attach(source, simple_to_succinct()).unwrap();
+            let rank9 = pile.attach(source, raw_to_rank9(succinct)).unwrap();
             let view = pollster::block_on(async {
                 drop(pile.maintain_attached(succinct, &signer).await.unwrap());
                 pile.maintain_attached(rank9, &signer).await

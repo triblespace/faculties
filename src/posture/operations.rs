@@ -36,9 +36,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 use triblespace::core::collection::{Collection, CollectionCommit, CollectionStoreExt};
 use triblespace::core::metadata;
 use triblespace::core::query::register::{maximal, ObservationOrder};
@@ -2218,13 +2217,10 @@ impl PostureStorage<'_> {
                         self.storage
                             .open_collection_local(pile, *scope, signer.verifying_key())?;
                     let succinct_collection = pile
-                        .attach::<SuccinctArchiveBlob>(collection, ())
+                        .attach(collection, simple_to_succinct())
                         .with_context(|| format!("register succinct Posture {label} collection"))?;
                     let rank9_collection = pile
-                        .attach::<Rank9AcceleratedSuccinctArchiveBlob>(
-                            collection,
-                            succinct_collection,
-                        )
+                        .attach(collection, raw_to_rank9(succinct_collection))
                         .with_context(|| format!("register Rank9 Posture {label} collection"))?;
                     succinct.push(succinct_collection);
                     rank9.push(rank9_collection);
@@ -5948,8 +5944,8 @@ fn policy_and_scan_actions_are_one_commit_a_preparing_reader_observes() {
             .storage
             .with_pile(|pile, signer| {
                 let source = open_configured(pile, scope, signer.verifying_key())?;
-                let succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-                let rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)?;
+                let succinct = pile.attach(source, simple_to_succinct())?;
+                let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
                 let snapshot = pollster::block_on(async {
                     drop(pile.maintain_attached(succinct, signer).await?);
                     pile.maintain_attached(rank9, signer).await

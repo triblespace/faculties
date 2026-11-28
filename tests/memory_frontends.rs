@@ -1,6 +1,8 @@
 use std::fs;
 use std::io::Cursor;
 use std::path::PathBuf;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use anybytes::Bytes;
 use clap::Parser;
@@ -110,9 +112,7 @@ fn distinct_reader_shows_warm_memory_without_writing_or_fetching_a_cold_root() {
     use faculties::memory::{chunk_fragment, ChunkDraft, ChunkDraftContent};
     use faculties::schemas::memory::DEFAULT_SCOPE_ID;
     use faculties::storage::Storage;
-    use triblespace::core::blob::encodings::succinctarchive::{
-        Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-    };
+
     use triblespace::core::collection::{
         CollectionRead, CollectionRecord, CollectionSnapshotExt, CollectionStore,
         CollectionStoreExt,
@@ -147,8 +147,8 @@ fn distinct_reader_shows_warm_memory_without_writing_or_fetching_a_cold_root() {
             })?;
             let warm = pile.commit(source, owner, fragment)?;
             let warm = Handle::<blobencodings::SimpleArchive>::from_hash(warm.data());
-            let succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-            let rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)?;
+            let succinct = pile.attach(source, simple_to_succinct())?;
+            let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
             drop(pollster::block_on(pile.maintain_attached(succinct, owner))?);
             drop(pollster::block_on(pile.maintain_attached(rank9, owner))?);
 

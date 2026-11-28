@@ -17,12 +17,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use anyhow::{Context, Result};
 use hifitime::Epoch;
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
+use triblespace::core::blob::encodings::succinctarchive::Rank9AcceleratedSuccinctArchiveBlob;
 use triblespace::core::collection::lww_register::{LwwIndex, LwwQuery};
 use triblespace::core::collection::{Collection, CollectionStoreExt};
 use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
@@ -570,8 +570,8 @@ fn register(
         spawn
             .storage()
             .open_collection_read(pile, scope, signer.verifying_key(), runtime)?;
-    let succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-    let rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)?;
+    let succinct = pile.attach(source, simple_to_succinct())?;
+    let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
     Ok((source, rank9))
 }
 
@@ -628,10 +628,9 @@ impl Spawn {
                 .collect();
             let status: Result<LwwQuery, String> = register_target.and_then(|target| {
                 (|| -> Result<LwwQuery> {
-                    let (status, unread) = reader
-                        .attached_acquiring(target)?
-                        .read_acquiring::<LwwIndex>()?
-                        .into_parts();
+                    let selected = reader.attached_acquiring(target)?;
+                    let status = selected.view::<LwwIndex>()?;
+                    let unread = selected.residual();
                     // The status register stands on the Goals foundations:
                     // name it only for one the facts did not miss.
                     if unread.members().any(|member| {
@@ -641,7 +640,7 @@ impl Spawn {
                     }) {
                         notes.extend(crate::storage::unread_foundations_note(
                             "Goals status",
-                            &unread,
+                            unread,
                         ));
                     }
                     Ok(status.query()?)

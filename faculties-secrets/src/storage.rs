@@ -14,6 +14,8 @@ use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
 use triblespace::core::blob::encodings::succinctarchive::{
     Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
 };
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use triblespace::core::collection::{
     succinctarchive_union, Collection, CollectionHandle, CollectionPolicy,
@@ -65,10 +67,10 @@ impl SecretsCollection {
         S::Snapshot: BlobStoreGet,
     {
         let succinct = store
-            .attach::<SuccinctArchiveBlob>(source, ())
+            .attach(source, simple_to_succinct())
             .map_err(|error| anyhow!("attach Succinct Secrets collection: {error}"))?;
         let rank9 = store
-            .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
+            .attach(source, raw_to_rank9(succinct))
             .map_err(|error| anyhow!("attach Rank9 Secrets collection: {error}"))?;
         Ok(Self {
             source,

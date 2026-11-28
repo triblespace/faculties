@@ -4,6 +4,8 @@
 use crate::storage::FactRead;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use crate::clock;
 use crate::habits::{self, DeclaredState, Habit, State};
@@ -12,9 +14,6 @@ use crate::storage::{AcquiringReader, FactArchive, FacultySnapshot, FacultyStore
 use anyhow::{anyhow, bail, Context, Result};
 use ed25519_dalek::SigningKey;
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
 use triblespace::core::collection::{Collection, CollectionCommit, CollectionStoreExt};
 use triblespace::core::repo::pile::Pile;
 use triblespace::core::repo::{BlobStoreGet, BlobStoreList, SnapshotSource};
@@ -141,10 +140,8 @@ impl Habits {
                     crate::schemas::relations::DEFAULT_SCOPE_ID,
                     session.signer.verifying_key(),
                 )?;
-                let succinct = session.pile.attach::<SuccinctArchiveBlob>(source, ())?;
-                let rank9 = session
-                    .pile
-                    .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)?;
+                let succinct = session.pile.attach(source, simple_to_succinct())?;
+                let rank9 = session.pile.attach(source, raw_to_rank9(succinct))?;
                 // Derive this key's own commits into each view; the root is
                 // not acquired, and a persona the views lack is lag.
                 session.runtime.block_on(async {
@@ -446,9 +443,8 @@ fn with_habits<T>(
             )?;
         }
         let pile = store;
-        let maintained_succinct = pile.attach::<SuccinctArchiveBlob>(collection, ())?;
-        let maintained_rank9 =
-            pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(collection, maintained_succinct)?;
+        let maintained_succinct = pile.attach(collection, simple_to_succinct())?;
+        let maintained_rank9 = pile.attach(collection, raw_to_rank9(maintained_succinct))?;
         let reader = AcquiringReader::new(
             pile.snapshot().context("freeze Habit fact collection")?,
             runtime.clone(),
@@ -725,10 +721,8 @@ mod tests {
         let (definition, owner_habit) =
             habits::habit_fragment("owner habit", "every 1h", "observe", None, &[], &[]).unwrap();
         commit_habit_fragment(&mut pile, source, &owner, definition).unwrap();
-        let succinct = pile.attach::<SuccinctArchiveBlob>(source, ()).unwrap();
-        let rank9 = pile
-            .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
-            .unwrap();
+        let succinct = pile.attach(source, simple_to_succinct()).unwrap();
+        let rank9 = pile.attach(source, raw_to_rank9(succinct)).unwrap();
         let before = pile.snapshot().unwrap();
         let before_records = before
             .records()

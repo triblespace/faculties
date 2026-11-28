@@ -1,6 +1,8 @@
 //! Workspace routing laws, using scratch piles and no process-global mutation.
 use super::*;
 use anybytes::Bytes;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 use triblespace::core::collection::{AdmissionPolicy, CollectionPolicy};
 use triblespace::core::inline::Inline;
 use triblespace::core::metadata;
@@ -90,7 +92,7 @@ fn every_catalog_role_selects_exactly_one_same_named_root() {
                 let read =
                     storage.open_collection_read(store, scope, signer.verifying_key(), runtime)?;
                 assert_eq!(read.handle(), selected);
-                let facts: TribleSet = read.read(&store.snapshot()?)?;
+                let facts: TribleSet = store.snapshot()?.collection(read)?.view()?;
                 assert_eq!(facts, expected, "a same-name sibling must never be unioned");
                 Ok(())
             })
@@ -218,7 +220,6 @@ fn clones_retained_scopes_and_different_bindings_keep_selection_and_owner_separa
 
 #[test]
 fn resident_only_owner_answers_missing_bytes_as_missing_without_network_startup() {
-    use triblespace::core::blob::encodings::succinctarchive::SuccinctArchiveBlob;
     use triblespace::core::repo::is_missing_blob;
     use triblespace_net::peer::PeerGetError;
 
@@ -254,8 +255,8 @@ fn resident_only_owner_answers_missing_bytes_as_missing_without_network_startup(
                     .storage
                     .open_collection_local(store, scope, signer.verifying_key())?;
             store.commit(source, signer, entity! { metadata::name: "here" })?;
-            let succinct = store.attach::<SuccinctArchiveBlob>(source, ())?;
-            let rank9 = store.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)?;
+            let succinct = store.attach(source, simple_to_succinct())?;
+            let rank9 = store.attach(source, raw_to_rank9(succinct))?;
             let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
             let (facts, unread) = acquire_facts_read(&reader, rank9)?.into_parts();
             assert!(

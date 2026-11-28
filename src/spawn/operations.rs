@@ -19,13 +19,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use anybytes::View;
 use anyhow::{anyhow, bail, Context, Result};
 use hifitime::Epoch;
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
 use triblespace::core::collection::{CollectionHandle, CollectionStoreExt};
 use triblespace::core::metadata;
 use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
@@ -4826,8 +4825,8 @@ pub(super) fn observe_scope<T>(
 ) -> Result<T> {
     storage.with_store(|pile, signer, runtime| {
         let source = storage.open_collection_read(pile, scope, signer.verifying_key(), runtime)?;
-        let succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-        let rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)?;
+        let succinct = pile.attach(source, simple_to_succinct())?;
+        let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
         runtime
             .block_on(async {
                 crate::storage::tolerate_own_lag(pile.maintain_attached(succinct, signer).await)?;
@@ -4855,8 +4854,8 @@ pub(super) fn observe_scope_read<T>(
 ) -> Result<crate::storage::Noted<T>> {
     storage.with_store(|pile, signer, runtime| {
         let source = storage.open_collection_read(pile, scope, signer.verifying_key(), runtime)?;
-        let succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-        let rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)?;
+        let succinct = pile.attach(source, simple_to_succinct())?;
+        let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
         runtime
             .block_on(async {
                 crate::storage::tolerate_own_lag(pile.maintain_attached(succinct, signer).await)?;

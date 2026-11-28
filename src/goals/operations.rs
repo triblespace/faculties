@@ -19,10 +19,9 @@ use hifitime::Epoch;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
 use triblespace::core::collection::lww_register::{LwwIndex, LwwQuery};
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 use triblespace::core::metadata;
 use triblespace::core::query::rangeconstraint::value_range;
 #[cfg(test)]
@@ -584,19 +583,18 @@ impl GoalsStorage<'_> {
                 signer.verifying_key(),
                 runtime,
             )?;
-            let succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-            let rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)?;
+            let succinct = pile.attach(source, simple_to_succinct())?;
+            let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
             let status_target = goals::status_register_for_source(pile, source)?;
             let reader = AcquiringReader::new(
                 pile.snapshot().context("freeze Goals facts and status")?,
                 runtime.clone(),
             );
             let (facts, unread_facts) = storage::acquire_facts_read(&reader, rank9)?.into_parts();
-            let (status, unread_status) = reader
-                .attached_acquiring(status_target)?
-                .read_acquiring::<LwwIndex>()?
-                .into_parts();
-            for unread in [&unread_facts, &unread_status] {
+            let selected_status = reader.attached_acquiring(status_target)?;
+            let status = selected_status.view::<LwwIndex>()?;
+            let unread_status = selected_status.residual();
+            for unread in [&unread_facts, unread_status] {
                 if complete && !unread.is_empty() {
                     return Err(storage::IncompleteAttachedRead {
                         unread: unread.clone(),
@@ -676,10 +674,10 @@ impl GoalsStorage<'_> {
                 runtime,
             )?;
             let goals_succinct = pile
-                .attach::<SuccinctArchiveBlob>(goals_source, ())
+                .attach(goals_source, simple_to_succinct())
                 .context("register Goals Succinct collection")?;
             let goals_rank9 = pile
-                .attach::<Rank9AcceleratedSuccinctArchiveBlob>(goals_source, goals_succinct)
+                .attach(goals_source, raw_to_rank9(goals_succinct))
                 .context("register Goals Rank9 collection")?;
             let relations_rank9 = if persona.is_some() || !mentions.is_empty() {
                 let source = self.storage.open_collection_read(
@@ -689,10 +687,10 @@ impl GoalsStorage<'_> {
                     runtime,
                 )?;
                 let succinct = pile
-                    .attach::<SuccinctArchiveBlob>(source, ())
+                    .attach(source, simple_to_succinct())
                     .context("register Relations Succinct collection")?;
                 let rank9 = pile
-                    .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
+                    .attach(source, raw_to_rank9(succinct))
                     .context("register Relations Rank9 collection")?;
                 Some(rank9)
             } else {
@@ -1941,8 +1939,8 @@ pub async fn prioritize_in(
         signer.verifying_key(),
         collection,
     )?;
-    let succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-    let rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)?;
+    let succinct = pile.attach(source, simple_to_succinct())?;
+    let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
     let reader = pile.snapshot()?;
     let facts = storage::acquire_facts(&reader, rank9)?;
     let prepared = prepare_priority(&facts, &reader, &fmt_id(higher), &fmt_id(lower), None)?;
@@ -2004,8 +2002,8 @@ pub async fn mark_unclear_in(
         signer.verifying_key(),
         collection,
     )?;
-    let succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-    let rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)?;
+    let succinct = pile.attach(source, simple_to_succinct())?;
+    let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
     let reader = pile.snapshot()?;
     let facts = storage::acquire_facts(&reader, rank9)?;
     let goal = resolve_task_id(&fmt_id(goal), &facts)?;
@@ -2330,10 +2328,8 @@ mod tests {
                 source.handle(),
             )
             .unwrap();
-            let succinct = pile.attach::<SuccinctArchiveBlob>(read, ()).unwrap();
-            let rank9 = pile
-                .attach::<Rank9AcceleratedSuccinctArchiveBlob>(read, succinct)
-                .unwrap();
+            let succinct = pile.attach(read, simple_to_succinct()).unwrap();
+            let rank9 = pile.attach(read, raw_to_rank9(succinct)).unwrap();
             storage::acquire_facts(&pile.snapshot().unwrap(), rank9).unwrap()
         };
         let before = count(&mut pile);
@@ -2487,10 +2483,8 @@ mod tests {
     /// the source's commits through the chain and the status register. Reads
     /// attach what was carried and never maintain.
     fn carry(pile: &mut Pile, source: Collection<SimpleArchive>, signer: &SigningKey) {
-        let succinct = pile.attach::<SuccinctArchiveBlob>(source, ()).unwrap();
-        let rank9 = pile
-            .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
-            .unwrap();
+        let succinct = pile.attach(source, simple_to_succinct()).unwrap();
+        let rank9 = pile.attach(source, raw_to_rank9(succinct)).unwrap();
         let status = goals::status_register_collection(pile, signer.verifying_key()).unwrap();
         pollster::block_on(async {
             drop(pile.maintain_attached(succinct, signer).await.unwrap());
@@ -2910,8 +2904,8 @@ mod tests {
         let (succinct, rank9, status) = storage
             .with_pile(|pile, signer| {
                 let source = open_configured(pile, GOALS_SCOPE_ID, signer.verifying_key())?;
-                let succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-                let rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)?;
+                let succinct = pile.attach(source, simple_to_succinct())?;
+                let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
                 let status = goals::status_register_collection(pile, signer.verifying_key())?;
                 Ok((succinct, rank9, status))
             })
@@ -2929,8 +2923,7 @@ mod tests {
                         snapshot.read_facts(rank9)?,
                         snapshot
                             .attached(status)?
-                            .read::<triblespace::core::collection::lww_register::LwwIndex>()?
-                            .into_value()
+                            .view::<triblespace::core::collection::lww_register::LwwIndex>()?
                             .query()?,
                     ))
                 })

@@ -1,6 +1,8 @@
 //! Finite Diagnostics inspections over one maintained immutable multi-collection view.
 //! Domain observations are shared with the existing Diagnostics model and widgets.
 use crate::out::Out;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 #[derive(Clone, Debug)]
 pub struct Diagnostics {
@@ -108,9 +110,6 @@ use anybytes::View;
 use anyhow::{anyhow, bail, Context, Result};
 use hifitime::Epoch;
 use serde::{Deserialize, Serialize};
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
 use triblespace::core::collection::CollectionStoreExt;
 use triblespace::core::query::TriblePattern;
 use triblespace::core::repo::BlobStoreGet;
@@ -169,10 +168,10 @@ impl DiagnosticsSnapshot {
                 .open_collection_read(pile, scope, signer.verifying_key(), runtime)
                 .with_context(|| format!("register {label} collection"))?;
             let succinct_collection = pile
-                .attach::<SuccinctArchiveBlob>(source, ())
+                .attach(source, simple_to_succinct())
                 .with_context(|| format!("register succinct {label} collection"))?;
             let rank9_collection = pile
-                .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct_collection)
+                .attach(source, raw_to_rank9(succinct_collection))
                 .with_context(|| format!("register Rank9 {label} collection"))?;
             registered.push((scope, label));
             succinct.push(succinct_collection);

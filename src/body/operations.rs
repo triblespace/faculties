@@ -16,9 +16,8 @@ use anybytes::Bytes;
 use anyhow::{bail, Context, Result};
 use hifitime::Epoch;
 use std::path::PathBuf;
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 use triblespace::core::collection::{CollectionSnapshotExt, CollectionStoreExt};
 use triblespace::core::metadata;
 use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
@@ -396,9 +395,8 @@ impl BodyStorage<'_> {
                 signer.verifying_key(),
                 runtime,
             )?;
-            let collection_succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-            let collection_rank9 =
-                pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, collection_succinct)?;
+            let collection_succinct = pile.attach(source, simple_to_succinct())?;
+            let collection_rank9 = pile.attach(source, raw_to_rank9(collection_succinct))?;
             let store_snapshot = AcquiringReader::new(
                 pile.snapshot().context("freeze Body fact collection")?,
                 runtime.clone(),
@@ -428,22 +426,21 @@ impl BodyStorage<'_> {
                 signer.verifying_key(),
                 runtime,
             )?;
-            let succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-            let rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)?;
+            let succinct = pile.attach(source, simple_to_succinct())?;
+            let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
             let target = super::intent_register_for_source(pile, source)?;
             let store_snapshot = AcquiringReader::new(pile.snapshot()?, runtime.clone());
             let facts = crate::storage::acquire_facts(&store_snapshot, rank9)?;
-            let intents = store_snapshot
-                .attached_acquiring(target)?
-                .read_acquiring::<triblespace::core::collection::lww_register::LwwIndex>(
-            )?;
-            if !intents.unread().is_empty() {
+            let selected = store_snapshot.attached_acquiring(target)?;
+            let intents =
+                selected.view::<triblespace::core::collection::lww_register::LwwIndex>()?;
+            if !selected.residual().is_empty() {
                 bail!(
                     "Body intent register has {} unread foundations",
-                    intents.unread().len()
+                    selected.residual().len()
                 );
             }
-            let intents = intents.into_value().query()?;
+            let intents = intents.query()?;
             f(&super::BodySnapshot {
                 facts,
                 store_snapshot,
@@ -484,10 +481,8 @@ mod projection_tests {
         let signer = load_signer(&path, Some(&key)).unwrap();
         let mut pile = open_pile_strict_as(&path, signer.verifying_key()).unwrap();
         let source = open_configured(&mut pile, DEFAULT_SCOPE_ID, signer.verifying_key()).unwrap();
-        let succinct = pile.attach::<SuccinctArchiveBlob>(source, ()).unwrap();
-        let rank9 = pile
-            .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
-            .unwrap();
+        let succinct = pile.attach(source, simple_to_succinct()).unwrap();
+        let rank9 = pile.attach(source, raw_to_rank9(succinct)).unwrap();
         let intents =
             crate::body::intent_register_collection(&mut pile, signer.verifying_key()).unwrap();
         // Maintenance is the reader's job: prepare facts and the intent
@@ -508,9 +503,8 @@ mod projection_tests {
         let winners = snapshot
             .attached(intents)
             .unwrap()
-            .read::<LwwIndex>()
+            .view::<LwwIndex>()
             .unwrap()
-            .into_value()
             .query()
             .unwrap();
         assert_eq!(winners.winner(KIND_INTENT), Some(intent.id));

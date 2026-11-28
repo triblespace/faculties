@@ -374,7 +374,7 @@ mod tests {
                 ),
             )
             .unwrap();
-        let target = store.attach_with(root, ArchiveTextBm25Mapping).unwrap();
+        let target = store.attach(root, ArchiveTextBm25Mapping).unwrap();
         let text: Blob<UTF8String> = "late comet comet".to_blob();
         let text_handle = text.get_handle();
         let (node, attachments) = source_and_attachments(text_block(&[(
@@ -410,15 +410,11 @@ mod tests {
             .unwrap(),
             0
         );
-        let pending = frozen
-            .attached(target)
-            .unwrap()
-            .read_with::<ArchiveTextBm25Mapping, ArchiveBM25View>()
-            .unwrap();
-        assert_eq!(pending.unread().len(), 1);
+        let pending_selected = frozen.attached(target).unwrap();
+        let pending = pending_selected.view::<ArchiveBM25View>().unwrap();
+        assert_eq!(pending_selected.residual().len(), 1);
         assert_eq!(
             pending
-                .value()
                 .segments()
                 .iter()
                 .map(|s| s.doc_count())
@@ -435,10 +431,8 @@ mod tests {
         let reader = crate::storage::AcquiringReader::new(frozen, runtime);
         let selected = reader.attached_acquiring(target).unwrap();
         assert_eq!(selected.residual().len(), 1);
-        let before = selected
-            .read_with_acquiring::<ArchiveTextBm25Mapping, ArchiveBM25View>()
-            .unwrap();
-        assert_eq!(before.unread().len(), 1);
+        selected.view::<ArchiveBM25View>().unwrap();
+        assert_eq!(selected.residual().len(), 1);
         assert_eq!(
             triblespace::core::collection::prepare_attached_with::<ArchiveTextBm25Mapping, _>(
                 &reader,
@@ -455,14 +449,9 @@ mod tests {
         );
         // Query a new snapshot only after the writer has stored its image/MAP.
         let fresh = store.snapshot().unwrap();
-        let index = crate::storage::require_complete_attached_read(
-            fresh
-                .attached(target)
-                .unwrap()
-                .read_with::<ArchiveTextBm25Mapping, ArchiveBM25View>()
-                .unwrap(),
-        )
-        .unwrap();
+        let fresh_selected = fresh.attached(target).unwrap();
+        assert!(fresh_selected.residual().is_empty());
+        let index = fresh_selected.view::<ArchiveBM25View>().unwrap();
         assert_eq!(
             index
                 .segments()
@@ -779,7 +768,7 @@ mod tests {
             let root = store
                 .collection(&format!("archive-law-{seed}"), policy)
                 .unwrap();
-            let target = store.attach_with(root, ArchiveTextBm25Mapping).unwrap();
+            let target = store.attach(root, ArchiveTextBm25Mapping).unwrap();
             // Enough commits that a host merge can name eight distinct nodes:
             // the collection algebra accepts exactly eight-way MERGEs.
             for _ in 0..8 + random.below(8) {
@@ -884,10 +873,8 @@ mod tests {
 
             let snapshot = store.snapshot().unwrap();
             let attached = snapshot.attached(target).unwrap();
-            let read = attached
-                .read_with::<ArchiveTextBm25Mapping, ArchiveBM25View>()
-                .unwrap();
-            assert_eq!(read.unread(), attached.residual(), "seed {seed}");
+            let read = attached.view::<ArchiveBM25View>().unwrap();
+            let unread = attached.residual().clone();
             // The index of the union of every foundation the read includes.
             let mut union = TribleSet::new();
             for member in attached
@@ -895,7 +882,7 @@ mod tests {
                 .members()
                 .chain(attached.residual().members())
             {
-                if read.unread().contains(member) {
+                if unread.contains(member) {
                     continue;
                 }
                 let bytes: Blob<SimpleArchive> = snapshot.get(member).unwrap();
@@ -914,19 +901,19 @@ mod tests {
                 TryFromCover::try_from_cover(&target.cover([expected]), &descriptor, &snapshot)
                     .unwrap();
             assert_eq!(
-                read.value().query().unwrap().doc_count(),
+                read.query().unwrap().doc_count(),
                 through_union.query().unwrap().doc_count(),
                 "seed {seed}"
             );
             for word in WORDS {
                 assert_eq!(
-                    scores(read.value(), word),
+                    scores(&read, word),
                     scores(&through_union, word),
                     "seed {seed}, query {word}"
                 );
             }
             assert_eq!(
-                scores(read.value(), "alpha charlie echo"),
+                scores(&read, "alpha charlie echo"),
                 scores(&through_union, "alpha charlie echo"),
                 "seed {seed}"
             );
@@ -1018,7 +1005,7 @@ mod tests {
         let policy =
             CollectionPolicy::new(AdmissionPolicy::direct(host), AdmissionPolicy::direct(host));
         let root = store.collection("archive-parts", policy).unwrap();
-        let target = store.attach_with(root, ArchiveTextBm25Mapping).unwrap();
+        let target = store.attach(root, ArchiveTextBm25Mapping).unwrap();
         for blob in texts {
             store.put::<UnknownBlob, _>(blob).unwrap();
         }
@@ -1033,10 +1020,7 @@ mod tests {
         let snapshot = store.snapshot().unwrap();
         let attached = snapshot.attached(target).unwrap();
         assert!(attached.residual().is_empty(), "every node is attached");
-        let read = attached
-            .read_with::<ArchiveTextBm25Mapping, ArchiveBM25View>()
-            .unwrap();
-        assert!(read.unread().is_empty());
+        let read = attached.view::<ArchiveBM25View>().unwrap();
         let expected = ArchiveTextBm25Mapping
             .map(&union.to_blob(), &[], &snapshot)
             .unwrap();
@@ -1050,7 +1034,7 @@ mod tests {
                 .unwrap();
         queries
             .iter()
-            .map(|query| (scores(read.value(), query), scores(&through_union, query)))
+            .map(|query| (scores(&read, query), scores(&through_union, query)))
             .collect()
     }
 
@@ -1149,5 +1133,35 @@ mod tests {
                 assert_eq!(read, union, "seed {seed}, query {word}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::ArchiveTextBm25Mapping;
+    use triblespace::core::collection::{AdmissionPolicy, CollectionPolicy, CollectionStoreExt};
+    use triblespace::core::repo::memoryrepo::MemoryRepo;
+
+    /// Existing piles already hold the v3 text index, so registering it with
+    /// its recipe must name the same collection as the `attach_with`
+    /// registration it replaces. Both handles were produced by that previous
+    /// registration over the same source.
+    #[test]
+    fn registering_the_recipe_keeps_the_v3_index_handle() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0xA3; 32]);
+        let host = key.verifying_key();
+        let mut store = MemoryRepo::for_host(host);
+        let policy =
+            CollectionPolicy::new(AdmissionPolicy::direct(host), AdmissionPolicy::direct(host));
+        let source = store.collection("archive-v3-registration", policy).unwrap();
+        let target = store.attach(source, ArchiveTextBm25Mapping).unwrap();
+        assert_eq!(
+            hex::encode(source.handle().raw),
+            "21e2e62a321ea2f5345ff2a6337f5898fe74cd35f0f29a4acc2cdc37c6fdcbb8"
+        );
+        assert_eq!(
+            hex::encode(target.handle().raw),
+            "92a75e4e35fe6ba7f3bd5b776522f49480a02a3311b800f2152b83f62f446aa7"
+        );
     }
 }

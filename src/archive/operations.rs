@@ -288,6 +288,8 @@ use std::fmt::Write as _;
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 use triblespace::core::collection::AttachedSnapshot;
 
 use crate::archive_agy::{self, ProjectionSummary as AgyProjectionSummary};
@@ -322,9 +324,7 @@ use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
 use triblespace::core::trible::Fragment;
 
 use anybytes::View;
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
+use triblespace::core::blob::encodings::succinctarchive::Rank9AcceleratedSuccinctArchiveBlob;
 use triblespace::core::metadata;
 use triblespace::prelude::blobencodings::{RawBytes, UTF8String};
 use triblespace::prelude::inlineencodings::Handle;
@@ -380,10 +380,10 @@ impl ArchiveStorage<'_> {
             let pile = store;
             let rank9 = runtime.block_on(async {
                 let succinct = pile
-                    .attach::<SuccinctArchiveBlob>(source, ())
+                    .attach(source, simple_to_succinct())
                     .context("register Succinct Comb cursor collection")?;
                 let rank9 = pile
-                    .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
+                    .attach(source, raw_to_rank9(succinct))
                     .context("register Rank9 Comb cursor collection")?;
                 // The source is carried and its frontier attached; the strict
                 // read below refuses any cursor still left unattached.
@@ -421,16 +421,16 @@ impl ArchiveStorage<'_> {
             let pile = store;
             let (archive_rank9, comb_rank9) = runtime.block_on(async {
                 let archive_succinct = pile
-                    .attach::<SuccinctArchiveBlob>(archive_source, ())
+                    .attach(archive_source, simple_to_succinct())
                     .context("register Succinct Archive fact collection")?;
                 let archive_rank9 = pile
-                    .attach::<Rank9AcceleratedSuccinctArchiveBlob>(archive_source, archive_succinct)
+                    .attach(archive_source, raw_to_rank9(archive_succinct))
                     .context("register Rank9 Archive fact collection")?;
                 let comb_succinct = pile
-                    .attach::<SuccinctArchiveBlob>(comb_source, ())
+                    .attach(comb_source, simple_to_succinct())
                     .context("register Succinct Comb cursor collection")?;
                 let comb_rank9 = pile
-                    .attach::<Rank9AcceleratedSuccinctArchiveBlob>(comb_source, comb_succinct)
+                    .attach(comb_source, raw_to_rank9(comb_succinct))
                     .context("register Rank9 Comb cursor collection")?;
 
                 // Maintain locally, then freeze both views once. Foreground
@@ -3217,7 +3217,7 @@ mod tests {
                         runtime,
                     )?;
                     let target =
-                        store.attach_with(source, crate::archive_bm25::ArchiveTextBm25Mapping)?;
+                        store.attach(source, crate::archive_bm25::ArchiveTextBm25Mapping)?;
                     let snapshot = store.snapshot()?;
                     let named = snapshot.collections()?.contains(&target.handle());
                     let attached = snapshot.attached(target)?;
@@ -3284,7 +3284,6 @@ mod tests {
     /// nothing.
     #[test]
     fn a_pass_alone_leaves_the_attached_index_to_its_owner() {
-        use triblespace::core::collection::CollectionRead;
         let fixture = fixture();
         let source = fixture._directory.path().join("one.jsonl");
         fs::write(
@@ -3304,7 +3303,7 @@ mod tests {
                         runtime,
                     )?;
                     let target =
-                        store.attach_with(source, crate::archive_bm25::ArchiveTextBm25Mapping)?;
+                        store.attach(source, crate::archive_bm25::ArchiveTextBm25Mapping)?;
                     Ok(store.snapshot()?.attached(target)?.residual().len())
                 })
                 .unwrap()
@@ -3351,7 +3350,7 @@ mod tests {
                         runtime,
                     )?;
                     let target =
-                        store.attach_with(source, crate::archive_bm25::ArchiveTextBm25Mapping)?;
+                        store.attach(source, crate::archive_bm25::ArchiveTextBm25Mapping)?;
                     let snapshot = store.snapshot()?;
                     let named = snapshot.collections()?.contains(&target.handle());
                     Ok((named, snapshot.attached(target)?.residual().len()))

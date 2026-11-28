@@ -7,6 +7,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::thread;
 use std::time::Duration as StdDuration;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 #[cfg(test)]
 use crate::storage::initialize_signer;
@@ -23,9 +25,7 @@ use reqwest::header::CONTENT_TYPE;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
+use triblespace::core::blob::encodings::succinctarchive::Rank9AcceleratedSuccinctArchiveBlob;
 use triblespace::core::blob::Bytes;
 use triblespace::core::collection::{
     Collection, CollectionCommit, CollectionSnapshotExt, CollectionStoreExt, Support,
@@ -771,11 +771,9 @@ impl TeamsStorage {
                     signer.verifying_key(),
                     runtime,
                 )?;
-                let maintained_succinct = pile.attach::<SuccinctArchiveBlob>(collection, ())?;
-                let maintained_rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(
-                    collection,
-                    maintained_succinct,
-                )?;
+                let maintained_succinct = pile.attach(collection, simple_to_succinct())?;
+                let maintained_rank9 =
+                    pile.attach(collection, raw_to_rank9(maintained_succinct))?;
                 let secret_collection = self.storage.open_secrets_collection(
                     pile,
                     signer.verifying_key(),

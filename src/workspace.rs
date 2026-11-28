@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{bail, Context, Result};
 use ed25519_dalek::VerifyingKey;
-use triblespace::core::collection::{Collection, CollectionHandle};
+use triblespace::core::collection::{Collection, CollectionHandle, CollectionSnapshotExt};
 use triblespace::core::metadata;
 use triblespace::core::query::register::{maximal, ObservationOrder};
 use triblespace::core::repo::StoreRead;
@@ -51,8 +51,10 @@ pub fn config_in<S: StoreRead>(snapshot: &S, signer: VerifyingKey) -> Result<Tri
     }
     let collection = Collection::<blobencodings::SimpleArchive>::open(snapshot, handle)
         .context("open existing workspace Config")?;
-    collection
-        .read(snapshot)
+    snapshot
+        .collection(collection)
+        .context("observe resident workspace Config")?
+        .view()
         .context("read resident workspace Config")
 }
 

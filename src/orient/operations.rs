@@ -8,6 +8,8 @@
 #[path = "health.rs"]
 mod health;
 use health::HealthSources;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 #[path = "next.rs"]
 mod next;
 #[path = "receipt_import.rs"]
@@ -935,17 +937,17 @@ impl OrientSource {
         S: FacultyAccess,
         S::Snapshot: BlobStoreGet + CapabilityProofRead,
     {
-        let succinct = pile
-            .attach::<SuccinctArchiveBlob>(source, ())
-            .map_err(|cause| OrientRegistrationError {
-                label,
-                projection: "Succinct",
-                cause,
-            })?;
+        let succinct =
+            pile.attach(source, simple_to_succinct())
+                .map_err(|cause| OrientRegistrationError {
+                    label,
+                    projection: "Succinct",
+                    cause,
+                })?;
         #[cfg(test)]
         pile.before_orient_rank9_registration(label)?;
         let rank9 = pile
-            .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
+            .attach(source, raw_to_rank9(succinct))
             .map_err(|cause| OrientRegistrationError {
                 label,
                 projection: "Rank9",
@@ -1043,8 +1045,8 @@ impl ReceiptSource {
             crate::schemas::orient::RECEIPT_COLLECTION_NAME,
             policy.clone(),
         )?;
-        let succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-        let rank9 = pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)?;
+        let succinct = pile.attach(source, simple_to_succinct())?;
+        let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
         Ok(Self {
             source,
             succinct,
@@ -1377,9 +1379,7 @@ fn observe_sources(
     })
     .map_err(|error| anyhow!("observe Goals status register: {error}"))?;
     let status_index = trace_refresh_call("Goals status", "view", || {
-        status_collection
-            .read::<LwwIndex>()
-            .map(|read| read.into_value())
+        status_collection.view::<LwwIndex>()
     })
     .map_err(|error| anyhow!("read Goals status register: {error}"))?;
     let goals_status = trace_refresh_call("Goals status", "query", || status_index.query())
@@ -1520,10 +1520,10 @@ fn start_observation(
         let status_collection = trace_refresh_call("Goals status", "attach", || {
             reader.attached_acquiring(status_target)
         })?;
-        let (status_index, unread_status) = trace_refresh_call("Goals status", "view", || {
-            status_collection.read_acquiring::<LwwIndex>()
-        })?
-        .into_parts();
+        let status_index = trace_refresh_call("Goals status", "view", || {
+            status_collection.view::<LwwIndex>()
+        })?;
+        let unread_status = status_collection.residual().clone();
         let facts = OrientFacts {
             messages: observe(messages)?,
             mail: observe(mail)?,
@@ -1646,10 +1646,9 @@ impl GoalsSources {
             let reader = crate::storage::AcquiringReader::with_handle(frozen, runtime);
             let (facts, unread_facts) =
                 crate::storage::acquire_facts_read(&reader, self.facts.rank9)?.into_parts();
-            let (index, unread_status) = reader
-                .attached_acquiring(self.status)?
-                .read_acquiring::<LwwIndex>()?
-                .into_parts();
+            let status = reader.attached_acquiring(self.status)?;
+            let index = status.view::<LwwIndex>()?;
+            let unread_status = status.residual();
             let mut notes: Vec<String> =
                 crate::storage::unread_foundations_note("Goals", &unread_facts)
                     .into_iter()
@@ -1660,7 +1659,7 @@ impl GoalsSources {
             {
                 notes.extend(crate::storage::unread_foundations_note(
                     "Goals status",
-                    &unread_status,
+                    unread_status,
                 ));
             }
             Ok::<_, anyhow::Error>((facts, index.query()?, notes))
@@ -6626,11 +6625,11 @@ async fn wake_selection(
                 crate::storage::acquire_facts_read(&reader, knowledge_rank9)
                     .context("read selected Knowledge collection")?
                     .into_parts();
-            let (knowledge_order, unread_order) = reader
-                .attached_acquiring(knowledge_latest)?
-                .read_acquiring::<triblespace::core::collection::latest::LatestIndex>()
-                .context("read selected Knowledge supersession index")?
-                .into_parts();
+            let order = reader.attached_acquiring(knowledge_latest)?;
+            let knowledge_order = order
+                .view::<triblespace::core::collection::latest::LatestIndex>()
+                .context("read selected Knowledge supersession index")?;
+            let unread_order = order.residual();
             notes.extend(crate::storage::unread_foundations_note(
                 "Knowledge",
                 &unread_knowledge,
@@ -6643,14 +6642,14 @@ async fn wake_selection(
             {
                 notes.extend(crate::storage::unread_foundations_note(
                     "Knowledge supersession index",
-                    &unread_order,
+                    unread_order,
                 ));
             }
             // Only stored MAPs from the explicit upkeep above are queried.
             let topic_read = topic_index.map(|target| -> Result<_> {
-                Ok(reader
-                    .attached_acquiring(target?)?
-                    .read_acquiring::<knowledge_model::recall::TopicIndex>()?)
+                let selected = reader.attached_acquiring(target?)?;
+                let index = selected.view::<knowledge_model::recall::TopicIndex>()?;
+                Ok((index, selected.residual().clone()))
             });
             Ok::<_, anyhow::Error>((
                 memory_facts,
@@ -6677,14 +6676,13 @@ async fn wake_selection(
     }
     let semantic = tint.and_then(|t| t.knowledge_contents.as_deref());
     let lexical = match (topic, topic_read) {
-        (Some(topic), Some(Ok(index))) => {
-            if !index.unread().is_empty() {
+        (Some(topic), Some(Ok((index, unread)))) => {
+            if !unread.is_empty() {
                 diagnostics.push(format!(
                     "Knowledge topic index: {} source commits pending",
-                    index.unread().len()
+                    unread.len()
                 ));
             }
-            let index = index.into_value();
             let needs_postings = match semantic {
                 Some(cosines) => knowledge_model::recall::has_unscored_terms(&index, cosines)?,
                 None => true,

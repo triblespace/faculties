@@ -20,10 +20,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
+#[cfg(test)]
+use triblespace::core::collection::latest::latest_states;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
+use triblespace::core::blob::encodings::succinctarchive::Rank9AcceleratedSuccinctArchiveBlob;
 use triblespace::core::collection::latest::{LatestBlob, LatestIndex};
 use triblespace::core::collection::lww_register::{LwwIndex, LwwQuery, LwwRegisterBlob};
 use triblespace::core::collection::{
@@ -1236,10 +1238,10 @@ where
             let source =
                 open_source(pile, scope).map_err(|error| format!("open {label}: {error:#}"))?;
             let succinct = pile
-                .attach::<SuccinctArchiveBlob>(source, ())
+                .attach(source, simple_to_succinct())
                 .map_err(|error| format!("attach {label}: {error:#}"))?;
             let rank9 = pile
-                .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
+                .attach(source, raw_to_rank9(succinct))
                 .map_err(|error| format!("attach {label}: {error:#}"))?;
             if scope == GOALS_SCOPE_ID {
                 goals_register = Some(
@@ -1328,10 +1330,8 @@ fn read_inputs(
                     let collection = snapshot
                         .attached_acquiring(target)
                         .map_err(|e| e.to_string())?;
-                    let (index, status_unread) = collection
-                        .read_acquiring::<LwwIndex>()
-                        .map_err(|e| e.to_string())?
-                        .into_parts();
+                    let index = collection.view::<LwwIndex>().map_err(|e| e.to_string())?;
+                    let status_unread = collection.residual().clone();
                     notes.extend(index_note("Goals status", &status_unread, &unread));
                     revision.include_attached(&collection, &status_unread);
                     lww.insert(
@@ -1348,10 +1348,10 @@ fn read_inputs(
                     let collection = snapshot
                         .attached_acquiring(target)
                         .map_err(|e| e.to_string())?;
-                    let (index, latest_unread) = collection
-                        .read_acquiring::<LatestIndex>()
-                        .map_err(|e| e.to_string())?
-                        .into_parts();
+                    let index = collection
+                        .view::<LatestIndex>()
+                        .map_err(|e| e.to_string())?;
+                    let latest_unread = collection.residual().clone();
                     notes.extend(index_note(
                         "Knowledge supersession",
                         &latest_unread,
@@ -2162,8 +2162,6 @@ mod tests {
     #[test]
     fn dataset_revision_changes_when_only_latest_cover_advances() {
         pollster::block_on(async {
-            use triblespace::core::collection::latest::LatestBlob;
-
             let signer = SigningKey::from_bytes(&[35; 32]);
             let mut store = MemoryRepo::for_host(signer.verifying_key());
             let source = store
@@ -2173,7 +2171,7 @@ mod tests {
                 )
                 .unwrap();
             let target = store
-                .attach::<LatestBlob>(source, metadata::supersedes.id())
+                .attach(source, latest_states(metadata::supersedes.id()))
                 .unwrap();
             let root = genid();
             let next = genid();
@@ -2191,13 +2189,13 @@ mod tests {
             let snapshot = store.snapshot().unwrap();
             let facts = snapshot.collection(source).unwrap();
             let lagging = snapshot.attached(target).unwrap();
-            let (lagging_index, unread) = lagging.read::<LatestIndex>().unwrap().into_parts();
-            let before = DatasetRevision::from_attached(&lagging, &unread);
+            let lagging_index = lagging.view::<LatestIndex>().unwrap();
+            let before = DatasetRevision::from_attached(&lagging, lagging.residual());
 
             let ready = store.maintain_attached(target, &signer).await.unwrap();
             let advanced = ready.attached(target).unwrap();
-            let (advanced_index, unread) = advanced.read::<LatestIndex>().unwrap().into_parts();
-            let after = DatasetRevision::from_attached(&advanced, &unread);
+            let advanced_index = advanced.view::<LatestIndex>().unwrap();
+            let after = DatasetRevision::from_attached(&advanced, advanced.residual());
             // Only upkeep makes the successor's stored index visible.
             assert_ne!(
                 lagging_index.states().collect::<BTreeSet<_>>(),

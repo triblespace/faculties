@@ -6,6 +6,8 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use anybytes::Bytes;
 use anyhow::Result;
@@ -23,9 +25,6 @@ use faculties::schemas::relations::DEFAULT_SCOPE_ID as RELATIONS_SCOPE;
 use faculties::storage::{
     initialize_signer, load_signer, open_pile_strict, open_pile_strict_as, publish_fragment,
     FactArchive,
-};
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
 };
 use triblespace::core::metadata;
 use triblespace::macros::{find, pattern};
@@ -102,10 +101,8 @@ impl Fixture {
         let signer = load_signer(&self.pile, Some(&self.key)).unwrap();
         let mut pile = open_pile_strict_as(&self.pile, signer.verifying_key()).unwrap();
         let source = open_configured(&mut pile, DEFAULT_SCOPE_ID, signer.verifying_key()).unwrap();
-        let succinct = pile.attach::<SuccinctArchiveBlob>(source, ()).unwrap();
-        let rank9 = pile
-            .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
-            .unwrap();
+        let succinct = pile.attach(source, simple_to_succinct()).unwrap();
+        let rank9 = pile.attach(source, raw_to_rank9(succinct)).unwrap();
         let snapshot = pile.snapshot().unwrap();
         let selected = snapshot.attached(rank9).unwrap();
         let facts = selected.facts().unwrap();

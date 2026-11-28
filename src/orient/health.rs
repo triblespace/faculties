@@ -13,6 +13,7 @@ use crate::schemas::orient::{
 use crate::schemas::swarm_health::{self as schema, attrs};
 use std::sync::{Arc, Mutex};
 use triblespace::core::collection::descriptor;
+use triblespace::core::collection::lww_register::register_coordinates;
 use triblespace::macros::id_hex;
 use triblespace_net::telemetry;
 
@@ -60,9 +61,9 @@ impl HealthSources {
             OrientSource::open(routing, pile, signer, RELATIONS_SCOPE_ID, "Relations").await?;
         let presentations = ReceiptSource::open(routing, pile, signer).await?;
         let latest = pile.with_local(|local| {
-            Ok(local.attach::<LwwRegisterBlob>(
+            Ok(local.attach(
                 health.source,
-                (attrs::node.id(), metadata::created_at.id()),
+                register_coordinates(attrs::node.id(), metadata::created_at.id()),
             )?)
         })?;
         Ok(Self {
@@ -201,8 +202,8 @@ impl HealthSources {
             let facts = observe(health)?;
             let relations = observe(relations)?;
             let latest_collection = reader.attached_acquiring(latest_target)?;
-            let (latest, unread_latest) =
-                latest_collection.read_acquiring::<LwwIndex>()?.into_parts();
+            let latest = latest_collection.view::<LwwIndex>()?;
+            let unread_latest = latest_collection.residual();
             // The latest register stands on the health foundations: name it
             // only for one the facts did not miss.
             if unread_latest.members().any(|member| {
@@ -215,7 +216,7 @@ impl HealthSources {
                     .borrow_mut()
                     .extend(crate::storage::unread_foundations_note(
                         "Swarm health latest",
-                        &unread_latest,
+                        unread_latest,
                     ));
             }
             let latest = latest.query()?;
@@ -428,9 +429,7 @@ impl HealthSources {
         // Read the stored register independently of the fact cover. A winner
         // absent from those facts cannot contribute a joined report.
         let latest_index = trace_refresh_call("Swarm health latest", "view", || {
-            latest_collection
-                .read::<LwwIndex>()
-                .map(|read| read.into_value())
+            latest_collection.view::<LwwIndex>()
         })?;
         let latest = trace_refresh_call("Swarm health latest", "query", || latest_index.query())?;
         let relations = self.relations.observe(&snapshot)?;
@@ -2041,9 +2040,9 @@ mod tests {
             assert_eq!(
                 sources.latest,
                 store
-                    .attach::<LwwRegisterBlob>(
+                    .attach(
                         sources.health.source,
-                        (attrs::node.id(), metadata::created_at.id()),
+                        register_coordinates(attrs::node.id(), metadata::created_at.id())
                     )
                     .unwrap()
             );

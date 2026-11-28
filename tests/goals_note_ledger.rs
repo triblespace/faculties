@@ -3,10 +3,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
-use triblespace::core::blob::encodings::entity_id_set::EntityIdSetBlob;
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
+use triblespace::core::blob::encodings::entity_id_set::genid_attribute_values;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 use triblespace::core::collection::CollectionStoreExt;
 
 static NEXT_TEST_PILE: AtomicU64 = AtomicU64::new(0);
@@ -57,10 +56,8 @@ impl TestPile {
                     signer.verifying_key(),
                 )
                 .unwrap();
-                let succinct = pile.attach::<SuccinctArchiveBlob>(source, ()).unwrap();
-                let rank9 = pile
-                    .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
-                    .unwrap();
+                let succinct = pile.attach(source, simple_to_succinct()).unwrap();
+                let rank9 = pile.attach(source, raw_to_rank9(succinct)).unwrap();
                 drop(pile.maintain_attached(succinct, &signer).await.unwrap());
                 drop(pile.maintain_attached(rank9, &signer).await.unwrap());
             }
@@ -77,9 +74,9 @@ impl TestPile {
                 )
                 .unwrap();
             let ids = pile
-                .attach::<EntityIdSetBlob>(
+                .attach(
                     receipts,
-                    faculties::schemas::orient::presentation::event.id(),
+                    genid_attribute_values(faculties::schemas::orient::presentation::event.id()),
                 )
                 .unwrap();
             drop(pile.maintain_attached(ids, &signer).await.unwrap());

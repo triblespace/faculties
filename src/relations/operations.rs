@@ -13,6 +13,8 @@ use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use crate::clock;
 #[cfg(test)]
@@ -26,9 +28,6 @@ use crate::storage::{FactArchive, FacultyStore, Noted, Storage};
 use anyhow::{bail, Context, Result};
 use ed25519_dalek::SigningKey;
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
-use triblespace::core::blob::encodings::succinctarchive::{
-    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-};
 use triblespace::core::collection::{Collection, CollectionSnapshotExt, CollectionStoreExt};
 use triblespace::core::repo::SnapshotSource;
 use triblespace::prelude::*;
@@ -1570,9 +1569,8 @@ fn with_relations_view<T>(
     notes: Option<&mut Vec<String>>,
     execute: impl FnOnce(&mut RelationsStorage<'_>) -> Result<T>,
 ) -> Result<T> {
-    let facts_succinct = pile.attach::<SuccinctArchiveBlob>(collection, ())?;
-    let facts_rank9 =
-        pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(collection, facts_succinct)?;
+    let facts_succinct = pile.attach(collection, simple_to_succinct())?;
+    let facts_rank9 = pile.attach(collection, raw_to_rank9(facts_succinct))?;
     // Mutation preparation first derives this key's own commits into the
     // views, so an update reads what this key already wrote. It prepares on
     // the resident views as they then stand: another writer's pending update
@@ -1652,11 +1650,8 @@ mod tests {
         let (succinct, rank9) = storage
             .with_pile(|pile, signer| {
                 let source = open_configured(pile, DEFAULT_SCOPE_ID, signer.verifying_key())?;
-                let succinct = pile.attach::<SuccinctArchiveBlob>(source, ())?;
-                Ok((
-                    succinct,
-                    pile.attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)?,
-                ))
+                let succinct = pile.attach(source, simple_to_succinct())?;
+                Ok((succinct, pile.attach(source, raw_to_rank9(succinct))?))
             })
             .unwrap();
         let observe = || {
@@ -1757,10 +1752,8 @@ mod tests {
         let source =
             crate::collection_names::open(&mut pile, DEFAULT_SCOPE_ID, owner.verifying_key())
                 .unwrap();
-        let succinct = pile.attach::<SuccinctArchiveBlob>(source, ()).unwrap();
-        let rank9 = pile
-            .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
-            .unwrap();
+        let succinct = pile.attach(source, simple_to_succinct()).unwrap();
+        let rank9 = pile.attach(source, raw_to_rank9(succinct)).unwrap();
         let selectors = BTreeSet::from([
             CollectionRecordSelector::Collection(source.handle()),
             CollectionRecordSelector::Collection(succinct.handle()),
@@ -1860,9 +1853,9 @@ mod tests {
         let mut store = open_pile_strict_as(&pile, signer.verifying_key()).unwrap();
         let collection =
             open_configured(&mut store, DEFAULT_SCOPE_ID, signer.verifying_key()).unwrap();
-        let facts_succinct = store.attach::<SuccinctArchiveBlob>(collection, ()).unwrap();
+        let facts_succinct = store.attach(collection, simple_to_succinct()).unwrap();
         let facts_rank9 = store
-            .attach::<Rank9AcceleratedSuccinctArchiveBlob>(collection, facts_succinct)
+            .attach(collection, raw_to_rank9(facts_succinct))
             .unwrap();
 
         let person = genid().id;
@@ -1904,10 +1897,8 @@ mod tests {
         let collection =
             crate::collection_names::open(&mut pile, DEFAULT_SCOPE_ID, signer.verifying_key())
                 .unwrap();
-        let succinct = pile.attach::<SuccinctArchiveBlob>(collection, ()).unwrap();
-        let rank9 = pile
-            .attach::<Rank9AcceleratedSuccinctArchiveBlob>(collection, succinct)
-            .unwrap();
+        let succinct = pile.attach(collection, simple_to_succinct()).unwrap();
+        let rank9 = pile.attach(collection, raw_to_rank9(succinct)).unwrap();
 
         let person = genid().id;
         let (fragment, initial_profile, _) =

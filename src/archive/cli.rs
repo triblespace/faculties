@@ -700,8 +700,8 @@ mod tests {
         storage
             .with_store(|store, _, _| {
                 let snapshot = store.snapshot()?;
-                let legacy_facts: TribleSet = legacy.read(&snapshot)?;
-                let selected_facts: TribleSet = selected.read(&snapshot)?;
+                let legacy_facts: TribleSet = snapshot.collection(legacy)?.view()?;
+                let selected_facts: TribleSet = snapshot.collection(selected)?.view()?;
                 assert!(
                     legacy_facts.is_empty(),
                     "workspace import must not write the legacy root"

@@ -21,11 +21,15 @@ pub mod cli;
 pub mod mcp;
 pub mod operations;
 pub use operations::{
-    AddProfileOptions, Credential, CredentialUpdateError, Profiles, OptionalProfileField,
-    ProfileEdit, SecretRole,
+    AddProfileOptions, Credential, CredentialUpdateError, OptionalProfileField, ProfileEdit,
+    Profiles, SecretRole,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
+use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+#[cfg(test)]
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use anybytes::View;
 use anyhow::{anyhow, bail, Context, Result};
@@ -874,9 +878,7 @@ mod tests {
     use std::path::Path;
 
     use ed25519_dalek::SigningKey;
-    use triblespace::core::blob::encodings::succinctarchive::{
-        Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-    };
+
     use triblespace::core::repo::pile::Pile;
 
     use crate::collection_names::open_configured;
@@ -901,10 +903,8 @@ mod tests {
 
     fn materialize(pile: &mut Pile, scope: Id, signer: &SigningKey) -> (FactArchive, PileSnapshot) {
         let source = open_configured(pile, scope, signer.verifying_key()).unwrap();
-        let succinct = pile.attach::<SuccinctArchiveBlob>(source, ()).unwrap();
-        let rank9 = pile
-            .attach::<Rank9AcceleratedSuccinctArchiveBlob>(source, succinct)
-            .unwrap();
+        let succinct = pile.attach(source, simple_to_succinct()).unwrap();
+        let rank9 = pile.attach(source, raw_to_rank9(succinct)).unwrap();
         let reader = pollster::block_on(async {
             drop(pile.ensure(source, signer).await.unwrap());
             drop(pile.maintain_attached(succinct, signer).await.unwrap());
@@ -1128,11 +1128,10 @@ mod tests {
         let (facts, reader) = materialize(&mut pile, DEFAULT_SCOPE_ID, &signer);
         let config = current_config(&reader, &facts).unwrap();
         assert!(matches!(config, Resolution::Forked(ref heads) if heads.len() == 2));
-        assert!(format!(
-            "{:#}",
-            config.settled_value("Profiles config").unwrap_err()
-        )
-        .contains("forked"));
+        assert!(
+            format!("{:#}", config.settled_value("Profiles config").unwrap_err())
+                .contains("forked")
+        );
         pile.close().unwrap();
     }
 
