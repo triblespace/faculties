@@ -72,14 +72,19 @@ fn read_policy(read: AdmissionPolicy, writer: VerifyingKey) -> CollectionPolicy 
     CollectionPolicy::new(read, AdmissionPolicy::direct(writer))
 }
 
+/// Read as the Secrets writer does: the host's ensure first, so the stored
+/// attachments the read takes cover what was committed.
 fn observe(
     collection: SecretsCollection,
+    host: &SigningKey,
 ) -> impl FnMut(&mut MemoryRepo) -> Result<SecretsSnapshot<MemoryRepoSnapshot>> {
-    move |store| snapshot(store.snapshot().unwrap(), collection)
+    let host = host.clone();
+    move |store| pollster::block_on(ensure_and_snapshot(store, collection, &host))
 }
 
 fn view(colony: &mut Colony) -> SecretsSnapshot<MemoryRepoSnapshot> {
-    snapshot(colony.store.snapshot().unwrap(), colony.collection).unwrap()
+    let collection = colony.collection;
+    observe(collection, &colony.a)(&mut colony.store).unwrap()
 }
 
 fn login() -> [FieldInput<'static>; 1] {
@@ -117,7 +122,7 @@ fn add_raw(colony: &mut Colony, name: &str) -> Result<ColonyAdd> {
         &mut colony.store,
         &colony.a,
         collection,
-        observe(collection),
+        observe(collection, &colony.a),
         name,
         RAW,
         at(1),
@@ -132,7 +137,7 @@ fn add_login(colony: &mut Colony) -> Result<ColonyAdd> {
         &mut colony.store,
         &colony.a,
         collection,
-        observe(collection),
+        observe(collection, &colony.a),
         "synthetic login",
         ItemInput {
             fields: &fields,
@@ -149,7 +154,7 @@ fn adopt(colony: &mut Colony, commit: bool) -> Result<ColonyAdoption> {
         &mut colony.store,
         &colony.a,
         collection,
-        observe(collection),
+        observe(collection, &colony.a),
         now(),
         commit,
     )
@@ -464,7 +469,7 @@ fn an_open_read_policy_refuses_colony_sealing() {
         &mut store,
         &a,
         collection,
-        observe(collection),
+        observe(collection, &a),
         "refused",
         RAW,
         at(1),
@@ -479,7 +484,7 @@ fn an_open_read_policy_refuses_colony_sealing() {
         &mut store,
         &a,
         collection,
-        observe(collection),
+        observe(collection, &a),
         now(),
         false,
     )

@@ -1042,7 +1042,9 @@ mod tests {
             at,
         )
         .unwrap();
-        let observed = storage::snapshot(store.snapshot().unwrap(), collection).unwrap();
+        let observed =
+            pollster::block_on(storage::ensure_and_snapshot(&mut store, collection, &alice))
+                .unwrap();
         let original = envelope::recover(
             observed.store_snapshot(),
             observed.facts().unwrap(),
@@ -1079,7 +1081,9 @@ mod tests {
         )
         .unwrap();
         store.commit(collection.source(), &alice, fragment).unwrap();
-        let observed = storage::snapshot(store.snapshot().unwrap(), collection).unwrap();
+        let observed =
+            pollster::block_on(storage::ensure_and_snapshot(&mut store, collection, &alice))
+                .unwrap();
         assert!(
             observed.open(first, &alice).is_err(),
             "old raw open still reports competing values"
