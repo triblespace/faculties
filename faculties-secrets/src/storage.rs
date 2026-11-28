@@ -1048,12 +1048,12 @@ mod tests {
         });
     }
 
-    /// A key that is not the store's host cannot attach. Its read takes the
-    /// attachments present, reads the rest from its bytes and publishes
-    /// nothing; explicit maintenance by it names the mismatch, and the
-    /// host's next pass attaches what it wrote.
+    /// A key that is not the store's host cannot attach. Its read takes only
+    /// the attachments present, leaves the unattached commit unread and
+    /// publishes nothing; explicit maintenance by it names the mismatch, and
+    /// the host's next pass attaches what it wrote.
     #[test]
-    fn a_key_that_is_not_the_host_reads_the_rest_raw_and_publishes_nothing() {
+    fn a_key_that_is_not_the_host_reads_only_what_is_attached_and_publishes_nothing() {
         pollster::block_on(async {
             let owner = SigningKey::generate(&mut OsRng);
             let writer = SigningKey::generate(&mut OsRng);
@@ -1084,11 +1084,11 @@ mod tests {
                 .await
                 .unwrap();
             assert!(observed.contains(old));
-            assert!(observed.contains(new), "read from its own bytes");
-            // The support is what the facts stand for: the attached commit
-            // and the one read from its bytes.
+            assert!(!observed.contains(new), "not attached, so not read");
+            // The support is what the facts stand for: only the attached
+            // commit; the unattached one stays unread.
             assert!(support.is_subset(observed.support()).unwrap());
-            assert_eq!(observed.support().len(), support.len() + 1);
+            assert_eq!(observed.support().len(), support.len());
             assert_eq!(
                 observed.lag(),
                 SecretsLag {
