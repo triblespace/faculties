@@ -443,6 +443,11 @@ fn observe(
     signer: &SigningKey,
     collection: Option<Collection<blobencodings::SimpleArchive>>,
 ) -> WorkspaceObservation {
+    // Read what the Quota writer leaves behind: its upkeep after a commit
+    // publishes the fact attachments the routed view reads.
+    if let Some(collection) = collection {
+        pollster::block_on(crate::storage::ensure_downstream(pile, collection, signer)).unwrap();
+    }
     let routes = collection
         .into_iter()
         .map(|collection| (DEFAULT_SCOPE_ID, collection.handle()))

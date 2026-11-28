@@ -528,9 +528,20 @@ mod tests {
             .unwrap();
         let routes =
             CollectionRoutes::from([(crate::schemas::wiki::DEFAULT_SCOPE_ID, collection.handle())]);
+        // As the Knowledge writer does after a commit: seed the supersession
+        // index, then publish the views the gauge reads.
+        let upkeep = |pile: &mut Pile| {
+            pollster::block_on(async {
+                let latest = crate::knowledge::latest_for_source(pile, collection)?;
+                crate::storage::seed_attached(pile, latest, &signer).await?;
+                crate::storage::ensure_downstream(pile, collection, &signer).await
+            })
+            .unwrap();
+        };
         let (mut fragment, author) = knowledge::author_record(&signer.verifying_key());
         revision(&mut fragment, author, "first", "first body", &[], &[], 1.0);
         pile.commit(collection, &signer, fragment).unwrap();
+        upkeep(&mut pile);
         let tracker = DependencyTracker::default();
         let observed = Rc::new(RefCell::new(
             pollster::block_on(WorkspaceObservation::observe_tracked(
@@ -599,6 +610,7 @@ mod tests {
             2.0,
         );
         pile.commit(collection, &signer, fragment).unwrap();
+        upkeep(&mut pile);
         *observed.borrow_mut() = pollster::block_on(WorkspaceObservation::observe_tracked(
             &mut pile,
             &signer,

@@ -731,7 +731,7 @@ mod export_tests {
             let storage = Storage::shared_local(pile, Some(key));
             let root = genid();
             let (a, b) = storage
-                .with_store(|store, signer, _| {
+                .with_store(|store, signer, runtime| {
                     let a = store.collection(
                         "files",
                         CollectionPolicy::new(
@@ -763,6 +763,10 @@ mod export_tests {
                             file::children*: children,
                         };
                         store.commit(source, signer, tree)?;
+                        // As the Files writer does, publish the views the
+                        // workspace reads.
+                        runtime
+                            .block_on(crate::storage::ensure_downstream(store, source, signer))?;
                     }
                     Ok((a.handle(), b.handle()))
                 })

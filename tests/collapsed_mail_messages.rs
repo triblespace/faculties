@@ -65,6 +65,11 @@ fn check_section<T: Send + Sync + 'static>(
     )
     .unwrap();
     pile.commit(people, &signer, person).unwrap();
+    // As the Relations writer does, publish the views the workspace reads.
+    pollster::block_on(faculties::storage::ensure_downstream(
+        &mut pile, people, &signer,
+    ))
+    .unwrap();
     let label_blob: Blob<blobencodings::UTF8String> = label.to_blob();
     let label_hash = label_blob.get_handle().raw;
 
