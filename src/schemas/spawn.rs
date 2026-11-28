@@ -348,5 +348,10 @@ pub mod spawn {
         /// less the largest step and the report reserve, as settlement
         /// computed it. Minted with `trible genid` on 2026-11-26.
         "01C54945F4EF9CDC1AAA1173A8D86E9B" as life_limit: inlineencodings::U256BE;
+        /// The resident run whose end started this one by itself: it ended
+        /// cleanly at its recorded life limit, not at rest, and this run is
+        /// its zooid's next life. Absent on a run started by hand. Minted
+        /// with `trible genid` on 2026-11-28.
+        "46E7D724488062A20D08092899D99D57" as previous_life: inlineencodings::GenId;
     }
 }

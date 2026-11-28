@@ -1400,6 +1400,14 @@ impl Relations {
             })
         })
     }
+    /// The current label of the person or other Relations anchor `anchor`,
+    /// or its id when none is settled ([`relations::entry_label`]). Display
+    /// only; never a key.
+    pub fn label(&self, anchor: Id) -> Result<String> {
+        self.with_relations(true, |storage| {
+            storage.with_view(|facts, reader| Ok(relations::entry_label(reader, facts, anchor)))
+        })
+    }
     pub fn retire(&self, person: &str) -> Result<LifecycleChange> {
         self.with_relations(false, |storage| {
             set_retired(storage, EntryKind::Person, person.to_owned(), true)

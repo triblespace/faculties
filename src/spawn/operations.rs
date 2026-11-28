@@ -49,6 +49,9 @@ use crate::storage::{AcquiringReader, FactArchive, FacultySnapshot, Storage};
 pub trait Launcher: Send + Sync {
     /// Start the unit and return once systemd has accepted it.
     fn start(&self, unit: &UnitSpec) -> Result<()>;
+    /// Start the waiter that starts a resident's next life, and return once
+    /// systemd has accepted it.
+    fn start_waiter(&self, waiter: &WaiterSpec) -> Result<()>;
     /// systemd's `ActiveState` for the unit. A collected unit that has ended
     /// reads `inactive`.
     fn state(&self, unit: &str) -> Result<String>;
@@ -135,6 +138,42 @@ impl UnitSpec {
     }
 }
 
+/// The unit settlement starts when a resident's life ended at its limit:
+/// the ended life's own script run as `next`, so it has exactly that unit's
+/// routes, pile, key and PATH, never the user manager's. It waits for the
+/// ended unit to be gone, then starts the next life ([`Spawn::next_life`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WaiterSpec {
+    pub unit: String,
+    pub workdir: PathBuf,
+    pub script: PathBuf,
+    pub log: PathBuf,
+}
+
+impl WaiterSpec {
+    /// The `systemd-run` arguments that start the waiter.
+    pub fn systemd_run_args(&self) -> Vec<String> {
+        let log = self.log.display().to_string();
+        vec![
+            "--user".to_owned(),
+            "--unit".to_owned(),
+            self.unit.clone(),
+            "--collect".to_owned(),
+            "--quiet".to_owned(),
+            "-p".to_owned(),
+            format!("WorkingDirectory={}", self.workdir.display()),
+            "-p".to_owned(),
+            format!("StandardOutput=append:{log}"),
+            "-p".to_owned(),
+            format!("StandardError=append:{log}"),
+            "--".to_owned(),
+            "/bin/bash".to_owned(),
+            self.script.display().to_string(),
+            "next".to_owned(),
+        ]
+    }
+}
+
 /// `systemd-run --user` and `systemctl --user`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemdLauncher;
@@ -147,6 +186,17 @@ impl Launcher for SystemdLauncher {
             .context("run systemd-run")?;
         if !status.success() {
             bail!("systemd-run refused unit {}: {status}", unit.unit);
+        }
+        Ok(())
+    }
+
+    fn start_waiter(&self, waiter: &WaiterSpec) -> Result<()> {
+        let status = Command::new("systemd-run")
+            .args(waiter.systemd_run_args())
+            .status()
+            .context("run systemd-run")?;
+        if !status.success() {
+            bail!("systemd-run refused unit {}: {status}", waiter.unit);
         }
         Ok(())
     }
@@ -895,6 +945,10 @@ pub struct ZooidWish {
     /// only while the zooid's unit runs, and each fresh life wakes into a
     /// window's wake.
     pub resident: bool,
+    /// The life whose end starts this one by itself: set only by
+    /// [`Spawn::next_life`], and recorded on the run
+    /// ([`attrs::previous_life`]).
+    pub previous_life: Option<Id>,
 }
 
 /// What a launch asks of its cover's size: `percent` of the worker's
@@ -1199,6 +1253,9 @@ pub struct RunView {
     /// ended at its limit ([`attrs::life_occupancy`]).
     pub life_occupancy: Vec<u64>,
     pub life_limit: Vec<u64>,
+    /// The life whose end started this one by itself
+    /// ([`attrs::previous_life`]); none for a run started by hand.
+    pub previous_life: Vec<Id>,
 }
 
 /// A BLAKE3 digest as the pile stores it.
@@ -2921,6 +2978,7 @@ impl Spawn {
                 resumes,
                 cover: cover.clone(),
                 resident: zooid.resident,
+                previous_life: zooid.previous_life,
             });
             let claude_session = (provider == Provider::Claude).then(|| claude_session_for(run));
             let text = |path: &Path| path.display().to_string();
@@ -3428,6 +3486,15 @@ impl Spawn {
             }
             _ => String::new(),
         };
+        // A resident's life that ended at its limit goes on by itself: the
+        // waiter is started once, by the settlement that messages, and the
+        // message says what follows.
+        let next_life = match &recorded {
+            Ok(Some(view)) if view.resident && earlier_message.is_none() => {
+                self.start_next_life(&request.name, run)
+            }
+            _ => String::new(),
+        };
         let mut message = earlier_message;
         if message.is_none() {
             let sent = match spawner {
@@ -3445,7 +3512,8 @@ impl Spawn {
                         _ => String::new(),
                     };
                     let text = format!(
-                        "{} finished, {end}, {}. `zooid show {}` reads it.{life}{}{archived}",
+                        "{} finished, {end}, {}. `zooid show {}` reads it.{life}{next_life}{}\
+                         {archived}",
                         request.name,
                         lifecycle_text(local, report, clean),
                         request.name,
@@ -3684,6 +3752,138 @@ impl Spawn {
 
     /// One spawn by its name, over every foundation or refused: declaring
     /// decides on the heads this reads.
+    /// Start the waiter for `name`'s next life when its ended life `run` is
+    /// due one ([`next_life_due`]). Returns the sentence the spawner is told:
+    /// that it follows, or why not. A resident whose life ended before its
+    /// limit, failed or was told to rest is reported, never restarted.
+    fn start_next_life(&self, name: &str, run: Id) -> String {
+        let due = (|| -> Result<std::result::Result<WaiterSpec, String>> {
+            let host = self.local_host()?;
+            let view = self.show(name)?;
+            Ok(
+                next_life_due(&view, run, host).and_then(|life| match life.workdir.as_slice() {
+                    [workdir] => Ok(WaiterSpec {
+                        unit: super::next_life_unit_for(name),
+                        workdir: PathBuf::from(workdir),
+                        script: self.launch.file(name, "sh"),
+                        log: self.launch.file(name, "log"),
+                    }),
+                    _ => Err(format!(
+                        "run {run:x} records {} working directories",
+                        life.workdir.len()
+                    )),
+                }),
+            )
+        })();
+        match due {
+            Ok(Ok(waiter)) => match self.launcher.start_waiter(&waiter) {
+                Ok(()) => format!(
+                    " Its next life starts by itself once this unit is gone (unit {}).",
+                    waiter.unit
+                ),
+                Err(error) => {
+                    format!(" Its next life was not started: the waiter refused ({error:#}).")
+                }
+            },
+            Ok(Err(why)) => format!(" Its next life does not start by itself: {why}."),
+            Err(error) => {
+                format!(" Its next life was not started: whether it is due is unknown ({error:#}).")
+            }
+        }
+    }
+
+    /// `zooid next-life`, the waiter's work: once `name`'s unit is gone
+    /// (waiting at most `wait`, reading it every `poll`), start its next life
+    /// after `after` if that life is still due one ([`next_life_due`]), the
+    /// way `zooid spawn --resident --name <name>` would with its stored
+    /// brief, provider, effort, working directory and spawner. A life after
+    /// `after` that already started is left alone. Whatever stops it is
+    /// messaged to the spawner, from the zooid, and returned.
+    pub fn next_life(
+        &self,
+        name: &str,
+        after: Id,
+        wait: Duration,
+        poll: Duration,
+    ) -> Result<NextLife> {
+        let attempt = (|| -> Result<NextLife> {
+            let unit = super::unit_for(name);
+            let deadline = std::time::Instant::now() + wait;
+            loop {
+                let state = self.launcher.state(&unit);
+                if matches!(&state, Ok(state) if !is_running(state)) {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    match state {
+                        Ok(state) => bail!(
+                            "its unit {unit} is still {state} after {} seconds",
+                            wait.as_secs()
+                        ),
+                        Err(error) => bail!(
+                            "whether its unit {unit} runs is unknown after {} seconds ({error:#})",
+                            wait.as_secs()
+                        ),
+                    }
+                }
+                std::thread::sleep(poll);
+            }
+            let view = self.show(name)?;
+            if let Some(newer) = view.runs.iter().skip_while(|life| life.id != after).nth(1) {
+                return Ok(NextLife::AlreadyStarted(newer.id));
+            }
+            let life =
+                next_life_due(&view, after, self.local_host()?).map_err(|why| anyhow!(why))?;
+            let one = |what: &str, values: &[String]| match values {
+                [value] => Ok(value.clone()),
+                _ => Err(anyhow!("run {after:x} records {} {what}", values.len())),
+            };
+            let spawner = match life.spawner.as_slice() {
+                [spawner] => Relations::with_storage(self.storage.clone()).label(*spawner)?,
+                several => bail!("run {after:x} records {} spawners", several.len()),
+            };
+            let brief = view.brief_text.clone().ok_or_else(|| {
+                anyhow!("its brief {} is not here", super::handle_text(view.brief))
+            })?;
+            let request = RunRequest {
+                brief,
+                workdir: PathBuf::from(one("working directories", &life.workdir)?),
+                effort: one("efforts", &life.effort)?,
+                spawner,
+                provider: Provider::parse(&one("providers", &life.provider)?)?,
+                cover: CoverWish::default(),
+                zooid: ZooidWish {
+                    name: Some(name.to_owned()),
+                    resident: true,
+                    previous_life: Some(after),
+                },
+            };
+            Ok(NextLife::Started(self.run(&request)?))
+        })();
+        attempt.map_err(|error| {
+            let error = error.context(format!("{name}'s next life was not started"));
+            let told = self
+                .show(name)
+                .ok()
+                .and_then(|view| view.runs.into_iter().find(|life| life.id == after))
+                .and_then(|life| life.spawner.first().copied())
+                .ok_or_else(|| anyhow!("run {after:x} names no spawner to message"))
+                .and_then(|spawner| {
+                    crate::message::Message::with_storage(self.storage.clone()).send(
+                        &crate::message::SendOptions {
+                            from: name,
+                            to: &format!("{spawner:x}"),
+                            text: &format!("{error:#}."),
+                        },
+                    )
+                });
+            match told {
+                Ok(_) => error,
+                Err(message) => error.context(format!("also: message the spawner: {message:#}")),
+            }
+        })
+    }
+
     pub fn show(&self, name: &str) -> Result<SpawnView> {
         self.observe(|facts, reader| show_in(facts, reader, name))
     }
@@ -5066,6 +5266,8 @@ fn run_view<R: BlobStoreGet + ?Sized>(
         ),
         resumes: find!(node: Id, pattern!(facts, [{ run @ attrs::resumes: ?node }])).collect(),
         realises: find!(id: Id, pattern!(facts, [{ run @ attrs::realises: ?id }])).collect(),
+        previous_life: find!(id: Id, pattern!(facts, [{ run @ attrs::previous_life: ?id }]))
+            .collect(),
         model: texts(
             find!(handle: TextHandle, pattern!(facts, [{ run @ attrs::model: ?handle }])).collect(),
         ),
@@ -5382,6 +5584,114 @@ pub fn ended_clean(run: &RunView, local: bool) -> bool {
                 .any(|result| result == super::TIMEOUT_RESULT))
 }
 
+/// A life this short counts toward [`QUICK_LIVES`].
+pub const QUICK_LIFE: Duration = Duration::from_secs(180);
+/// This many consecutive lives, each shorter than [`QUICK_LIFE`], and the
+/// next life no longer starts by itself: a wake that fills the life alone,
+/// or a provider that ends at its limit at once, would otherwise loop.
+pub const QUICK_LIVES: usize = 3;
+/// How long the waiter waits for an ended life's unit to be gone. Its
+/// settlement may take up to its unit's `TimeoutStopSec` (15 minutes).
+pub const NEXT_LIFE_WAIT: Duration = Duration::from_secs(20 * 60);
+
+/// The run of `view` that settled, when its zooid's next life starts by
+/// itself after it; why not otherwise. Read from what that life's own
+/// settlement recorded, never re-judged against today's limit: a resident
+/// run that is the zooid's newest, ended cleanly, past its recorded life
+/// limit, whose zooid declares nothing, or one place on `host`, and whose
+/// lives have not kept ending within minutes. Whether its unit is gone is
+/// not read here: settlement runs while it is still deactivating, and the
+/// waiter checks it before the launch.
+pub fn next_life_due(
+    view: &SpawnView,
+    run: Id,
+    host: HostKey,
+) -> std::result::Result<&RunView, String> {
+    let Some(at) = view.runs.iter().position(|life| life.id == run) else {
+        return Err(format!("run {run:x} is not one of {}'s", view.name));
+    };
+    let life = &view.runs[at];
+    if !life.resident {
+        return Err(format!("run {run:x} is not a resident's life"));
+    }
+    if let Some(newer) = view.runs.get(at + 1) {
+        return Err(format!("its life {:x} has already started", newer.id));
+    }
+    if !life.ended() {
+        return Err(format!("run {run:x} has no recorded end"));
+    }
+    if !ended_clean(
+        life,
+        life.provider.iter().any(|p| p == Provider::Local.name()),
+    ) {
+        return Err(format!("it did not end cleanly ({})", describe_end(life)));
+    }
+    match (life.life_occupancy.as_slice(), life.life_limit.as_slice()) {
+        ([occupancy], [limit]) if occupancy > limit => {}
+        ([], []) => return Err("it ended before its life limit".to_owned()),
+        _ => {
+            return Err(format!(
+                "its life limit is recorded oddly (occupancy {}, limit {})",
+                join(&life.life_occupancy),
+                join(&life.life_limit)
+            ))
+        }
+    }
+    match view.declared.heads.as_slice() {
+        [] => {}
+        [head] => match head.single_place() {
+            Ok(super::Place::Rest) => {
+                return Err(format!("it was told to rest (declaration {:x})", head.id))
+            }
+            Ok(super::Place::Host(own)) if own == host => {}
+            Ok(_) => {
+                return Err(format!(
+                    "it declares that it lives on {} (declaration {:x})",
+                    head.describe_place(),
+                    head.id
+                ))
+            }
+            Err(why) => return Err(format!("{why:#}")),
+        },
+        several => {
+            return Err(format!(
+                "{} declarations stand and none follows the others",
+                several.len()
+            ))
+        }
+    }
+    let span = |life: &RunView| {
+        let (from, _) = life.started?.try_from_inline::<(Epoch, Epoch)>().ok()?;
+        let (to, _) = life
+            .finished
+            .first()?
+            .try_from_inline::<(Epoch, Epoch)>()
+            .ok()?;
+        Some((to - from).to_seconds())
+    };
+    let quick = view.runs[..=at]
+        .iter()
+        .rev()
+        .take_while(|life| span(life).is_some_and(|seconds| seconds < QUICK_LIFE.as_secs_f64()))
+        .count();
+    if quick >= QUICK_LIVES {
+        return Err(format!(
+            "its last {quick} lives each ended within {} minutes",
+            QUICK_LIFE.as_secs() / 60
+        ));
+    }
+    Ok(life)
+}
+
+/// What [`Spawn::next_life`] did.
+#[derive(Clone, Debug)]
+pub enum NextLife {
+    /// The next life was started.
+    Started(Launched),
+    /// A life after the ended one had already started: nothing to do.
+    AlreadyStarted(Id),
+}
+
 /// One line per spawn: name, runs, how the latest ended, the brief's first line.
 pub fn render_list(spawns: &[SpawnView]) -> String {
     let mut out = String::new();
@@ -5548,6 +5858,14 @@ pub fn render_show(spawn: &SpawnView, with_brief: bool) -> String {
         if !run.realises.is_empty() {
             writeln!(out, "  realises declaration: {}", ids(&run.realises)).unwrap();
         }
+        if !run.previous_life.is_empty() {
+            writeln!(
+                out,
+                "  started by itself after: {}",
+                ids(&run.previous_life)
+            )
+            .unwrap();
+        }
         for sizing in &run.cover_sizing {
             writeln!(out, "  cover sizing: {sizing}").unwrap();
         }
@@ -5686,6 +6004,7 @@ mod tests {
     #[derive(Default)]
     struct FakeLauncher {
         started: Mutex<Vec<UnitSpec>>,
+        waiters: Mutex<Vec<WaiterSpec>>,
         state: Mutex<String>,
         refuse: bool,
     }
@@ -5697,6 +6016,13 @@ mod tests {
             }
             self.started.lock().unwrap().push(unit.clone());
             *self.state.lock().unwrap() = "active".to_owned();
+            Ok(())
+        }
+        fn start_waiter(&self, waiter: &WaiterSpec) -> Result<()> {
+            if self.refuse {
+                bail!("fake systemd refuses");
+            }
+            self.waiters.lock().unwrap().push(waiter.clone());
             Ok(())
         }
         fn state(&self, _unit: &str) -> Result<String> {
@@ -9874,6 +10200,7 @@ mod tests {
             resumes: None,
             cover: None,
             resident: false,
+            previous_life: None,
         });
         f.spawn.publish(legacy).unwrap();
         let shared_home = f.spawn.launch.file(&current.name, "vibe");
@@ -10344,6 +10671,7 @@ mod tests {
         request.zooid = ZooidWish {
             name: Some(name.to_owned()),
             resident,
+            ..Default::default()
         };
         request
     }
@@ -10591,6 +10919,318 @@ mod tests {
         );
         assert_eq!(f.launcher.started.lock().unwrap().len(), started);
         assert!(!f.persona("res-test").unwrap().retired);
+    }
+
+    // ---- A resident's next life: started by itself when a life ended
+    // cleanly at its recorded limit, reported in every other case.
+
+    /// A resident agy zooid named `name`, launched once, its life run to
+    /// `occupancies` and settled with `exit`.
+    fn resident_life(f: &Fixture, name: &str, occupancies: &[u64], exit: Exit) -> Launched {
+        let mut request = named(f, &format!("Resident {name} going on."), name, true);
+        request.provider = Provider::Agy;
+        let launched = f.spawn.run(&request).unwrap();
+        let home = agy_home_of(f, name);
+        agy_ran(&home, &launched.report, "c-1", occupancies);
+        settle_as(f, &launched, exit).unwrap();
+        launched
+    }
+
+    fn clean() -> Exit {
+        Exit::from_systemd("exited", "0", "success")
+    }
+
+    /// What the zooid told the spawner beside its settlement messages.
+    fn told_otherwise(f: &Fixture, name: &str) -> Vec<String> {
+        f.inbox()
+            .into_iter()
+            .filter_map(|body| match body {
+                crate::message::MessageText::Text(text)
+                    if text.starts_with(&format!("{name}'s next life")) =>
+                {
+                    Some(text)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn next(f: &Fixture, name: &str, after: Id) -> Result<NextLife> {
+        f.spawn
+            .next_life(name, after, Duration::ZERO, Duration::ZERO)
+    }
+
+    #[test]
+    fn a_resident_at_its_limit_starts_its_next_life_by_itself() {
+        let f = fixture();
+        let first = resident_life(&f, "next-test", &[50_000, 400_000], clean());
+        let script = f.launcher.started.lock().unwrap()[0].script.clone();
+        // Settlement told the spawner, and started the waiter in the ended
+        // unit's own script, never a second environment.
+        let told = f.told("next-test");
+        assert!(
+            told.contains("Its next life starts by itself once this unit is gone (unit spawn-next-test:next)."),
+            "{told}"
+        );
+        let waiters = f.launcher.waiters.lock().unwrap().clone();
+        assert_eq!(
+            waiters,
+            [WaiterSpec {
+                unit: "spawn-next-test:next".to_owned(),
+                workdir: std::fs::canonicalize(f.directory.path().join("lane")).unwrap(),
+                script: script.clone(),
+                log: first.log.clone(),
+            }]
+        );
+        assert!(waiters[0].systemd_run_args().ends_with(&[
+            "/bin/bash".to_owned(),
+            script.display().to_string(),
+            "next".to_owned()
+        ]));
+        // The waiter, once the unit is gone: the same zooid, brief, provider,
+        // effort, working directory and spawner, its record naming the life
+        // that started it.
+        set_unit(&f, "inactive");
+        let NextLife::Started(second) = next(&f, "next-test", first.run).unwrap() else {
+            panic!("no next life started");
+        };
+        assert_eq!(second.spawn, first.spawn);
+        let view = f.spawn.show("next-test").unwrap();
+        let [one, two] = view.runs.as_slice() else {
+            panic!("{} runs", view.runs.len());
+        };
+        assert_eq!(two.id, second.run);
+        assert_eq!(two.previous_life, [first.run]);
+        assert!(one.previous_life.is_empty());
+        assert!(two.resident);
+        for (a, b) in [
+            (&one.provider, &two.provider),
+            (&one.effort, &two.effort),
+            (&one.workdir, &two.workdir),
+        ] {
+            assert_eq!(a, b);
+        }
+        assert_eq!(one.spawner, two.spawner);
+        // It woke as a resident started by its spawner's label, not its id,
+        // and its own script carries the waiter for its own end.
+        let prompt = std::fs::read_to_string(f.spawn.launch.file("next-test", "prompt")).unwrap();
+        assert!(prompt.contains("started by agent-cc"), "{prompt}");
+        assert!(f
+            .script(1)
+            .contains(&format!("next-life next-test --after {:x}", second.run)));
+        assert!(render_show(&view, false)
+            .contains(&format!("started by itself after: {:x}", first.run)));
+        // A second waiter for the same end finds that life and starts none.
+        set_unit(&f, "inactive");
+        let started = f.launcher.started.lock().unwrap().len();
+        assert!(matches!(
+            next(&f, "next-test", first.run).unwrap(),
+            NextLife::AlreadyStarted(run) if run == second.run
+        ));
+        assert_eq!(f.launcher.started.lock().unwrap().len(), started);
+        assert!(told_otherwise(&f, "next-test").is_empty());
+    }
+
+    #[test]
+    fn a_resident_told_to_rest_gets_no_next_life() {
+        let f = fixture();
+        let mut request = named(&f, "Resident going on.", "rest-test", true);
+        request.provider = Provider::Agy;
+        let launched = f.spawn.run(&request).unwrap();
+        f.spawn
+            .declare(&super::super::DeclareRequest {
+                name: "rest-test".to_owned(),
+                place: super::super::PlaceWish::At(super::super::Place::Rest),
+                model_spec: None,
+                model_label: None,
+                reason: Some("goodbye".to_owned()),
+                persona: "agent-cc".to_owned(),
+            })
+            .unwrap();
+        agy_ran(
+            &agy_home_of(&f, "rest-test"),
+            &launched.report,
+            "c-1",
+            &[50_000, 400_000],
+        );
+        settle_as(&f, &launched, clean()).unwrap();
+        let told = f.told("rest-test");
+        assert!(
+            told.contains("Its next life does not start by itself: it was told to rest"),
+            "{told}"
+        );
+        assert!(f.launcher.waiters.lock().unwrap().is_empty());
+        // A waiter that runs anyway (the rest came after it started) stops,
+        // and says so.
+        set_unit(&f, "inactive");
+        let started = f.launcher.started.lock().unwrap().len();
+        let error = format!("{:#}", next(&f, "rest-test", launched.run).unwrap_err());
+        assert!(error.contains("it was told to rest"), "{error}");
+        assert_eq!(f.launcher.started.lock().unwrap().len(), started);
+        let said = told_otherwise(&f, "rest-test");
+        assert!(
+            said.len() == 1 && said[0].contains("told to rest"),
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn a_resident_that_failed_or_ended_early_is_reported_not_restarted() {
+        let f = fixture();
+        resident_life(
+            &f,
+            "failed-test",
+            &[50_000, 400_000],
+            Exit::from_systemd("exited", "3", "exit-code"),
+        );
+        let told = f.told("failed-test");
+        assert!(
+            told.contains(
+                "Its next life does not start by itself: it did not end cleanly (exit 3)."
+            ),
+            "{told}"
+        );
+        resident_life(&f, "early-test", &[50_000, 120_000], clean());
+        let told = f.told("early-test");
+        assert!(
+            told.contains(
+                "Its next life does not start by itself: it ended before its life limit."
+            ),
+            "{told}"
+        );
+        resident_life(
+            &f,
+            "killed-test",
+            &[50_000, 400_000],
+            Exit::from_systemd("killed", "TERM", "signal"),
+        );
+        assert!(f
+            .told("killed-test")
+            .contains("Its next life does not start by itself: it did not end cleanly"));
+        assert!(f.launcher.waiters.lock().unwrap().is_empty());
+        // A task zooid at its limit is no resident: its message says nothing
+        // of a next life.
+        let mut request = f.request("Task to its limit.");
+        request.provider = Provider::Agy;
+        let task = f.spawn.run(&request).unwrap();
+        agy_ran(
+            &agy_home_of(&f, &task.name),
+            &task.report,
+            "c-1",
+            &[50_000, 400_000],
+        );
+        settle_as(&f, &task, clean()).unwrap();
+        assert!(!f.told(&task.name).contains("next life"));
+        assert!(f.launcher.waiters.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_waiter_whose_unit_still_runs_starts_nothing_and_says_so() {
+        let f = fixture();
+        let first = resident_life(&f, "busy-test", &[50_000, 400_000], clean());
+        set_unit(&f, "deactivating");
+        let started = f.launcher.started.lock().unwrap().len();
+        let error = format!("{:#}", next(&f, "busy-test", first.run).unwrap_err());
+        assert!(
+            error.contains("its unit spawn-busy-test is still deactivating"),
+            "{error}"
+        );
+        assert_eq!(f.launcher.started.lock().unwrap().len(), started);
+        let said = told_otherwise(&f, "busy-test");
+        assert!(
+            said.len() == 1 && said[0].starts_with("busy-test's next life was not started"),
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn lives_that_keep_ending_within_minutes_stop_starting_by_themselves() {
+        let f = fixture();
+        let mut life = resident_life(&f, "quick-test", &[50_000, 400_000], clean());
+        // Each life in a test lasts milliseconds: the first two go on.
+        for conversation in ["c-2", "c-3"] {
+            set_unit(&f, "inactive");
+            let NextLife::Started(next_life) = next(&f, "quick-test", life.run).unwrap() else {
+                panic!("no next life");
+            };
+            life = next_life;
+            agy_ran(
+                &agy_home_of(&f, "quick-test"),
+                &life.report,
+                conversation,
+                &[50_000, 400_000],
+            );
+            settle_as(&f, &life, clean()).unwrap();
+        }
+        // The inbox is not in time order: count what was said.
+        let told = told_all(&f, "quick-test");
+        assert_eq!(told.len(), 3);
+        let going_on = told
+            .iter()
+            .filter(|text| text.contains("Its next life starts by itself"))
+            .count();
+        assert_eq!(going_on, 2, "{told:?}");
+        let stopped = format!(
+            "Its next life does not start by itself: its last {QUICK_LIVES} lives each ended \
+             within {} minutes.",
+            QUICK_LIFE.as_secs() / 60
+        );
+        let stopping: Vec<_> = told.iter().filter(|text| text.contains(&stopped)).collect();
+        assert!(
+            stopping.len() == 1 && stopping[0].contains("Its conversation c-3"),
+            "{told:?}"
+        );
+        assert_eq!(f.launcher.waiters.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_resident_placed_on_another_host_goes_on_there_not_here() {
+        let f = fixture();
+        let mut request = named(&f, "Resident going on.", "away-test", true);
+        request.provider = Provider::Agy;
+        let launched = f.spawn.run(&request).unwrap();
+        let elsewhere = other_host();
+        f.spawn
+            .declare(&super::super::DeclareRequest {
+                name: "away-test".to_owned(),
+                place: super::super::PlaceWish::At(super::super::Place::Host(elsewhere)),
+                model_spec: None,
+                model_label: None,
+                reason: None,
+                persona: "agent-cc".to_owned(),
+            })
+            .unwrap();
+        agy_ran(
+            &agy_home_of(&f, "away-test"),
+            &launched.report,
+            "c-1",
+            &[50_000, 400_000],
+        );
+        settle_as(&f, &launched, clean()).unwrap();
+        let told = f.told("away-test");
+        assert!(
+            told.contains(
+                "Its next life does not start by itself: it declares that it lives on host"
+            ),
+            "{told}"
+        );
+        assert!(f.launcher.waiters.lock().unwrap().is_empty());
+        // Declared here, it goes on here.
+        f.spawn
+            .declare(&super::super::DeclareRequest {
+                name: "away-test".to_owned(),
+                place: super::super::PlaceWish::Here,
+                model_spec: None,
+                model_label: None,
+                reason: None,
+                persona: "agent-cc".to_owned(),
+            })
+            .unwrap();
+        set_unit(&f, "inactive");
+        assert!(matches!(
+            next(&f, "away-test", launched.run).unwrap(),
+            NextLife::Started(_)
+        ));
     }
 
     #[test]
@@ -11139,6 +11779,7 @@ mod tests {
             resumes: None,
             cover: None,
             resident: true,
+            previous_life: None,
         });
         let home = agy_home_of(&f, "early-test");
         agy_transcript(&home, "c-past", &[agy_line(0, 0), agy_line(1, 450_000)], "");

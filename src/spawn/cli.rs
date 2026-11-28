@@ -10,8 +10,8 @@ use triblespace::prelude::Id;
 use super::operations::{describe_end, render_list, render_show};
 use super::{
     inbox_failure, CoverWish, DeclareRequest, Exit, FeedRequest, GoalRequest, InboxHook,
-    InboxRequest, LaunchConfig, Launched, PlaceWish, Provider, RunRequest, SettleRequest, Spawn,
-    ZooidWish,
+    InboxRequest, LaunchConfig, Launched, NextLife, PlaceWish, Provider, RunRequest, SettleRequest,
+    Spawn, ZooidWish,
 };
 
 #[derive(Parser)]
@@ -265,6 +265,22 @@ enum Command {
         /// recorded with the end.
         #[arg(long, value_name = "PATH")]
         usage: Option<PathBuf>,
+    },
+    /// The waiter a resident's settlement starts when its life ended cleanly
+    /// at its recorded life limit, run by the ended unit's own script as
+    /// `next`: once that unit is gone, start the zooid's next life the way
+    /// `zooid spawn --resident --name NAME` would, with the stored brief,
+    /// provider, effort, working directory and spawner, unless the zooid was
+    /// told to rest, a newer life already started, or its lives keep ending
+    /// within minutes. Whatever stops it is messaged to the spawner.
+    NextLife {
+        name: String,
+        /// The ended life (hex run id), as `zooid spawn` wrote it into the script.
+        #[arg(long, value_name = "ID")]
+        after: String,
+        /// Seconds to wait for the ended life's unit to be gone.
+        #[arg(long, default_value_t = super::operations::NEXT_LIFE_WAIT.as_secs())]
+        wait: u64,
     },
     /// A local executor that launches one zooid into Drive's living loop,
     /// named in SPAWN_LOCAL_EXECUTOR as
@@ -609,7 +625,11 @@ pub fn run() -> Result<()> {
                         percent: cover,
                         window,
                     },
-                    zooid: ZooidWish { name, resident },
+                    zooid: ZooidWish {
+                        name,
+                        resident,
+                        ..Default::default()
+                    },
                 })?;
                 print_launched(&launched)
             }
@@ -636,7 +656,11 @@ pub fn run() -> Result<()> {
                         percent: cover,
                         window,
                     },
-                    zooid: ZooidWish { name, resident },
+                    zooid: ZooidWish {
+                        name,
+                        resident,
+                        ..Default::default()
+                    },
                 })?;
                 print_launched(&launched)
             }
@@ -691,6 +715,25 @@ pub fn run() -> Result<()> {
                     }
                     out.text(render_show(&view, brief))
                 })
+            }
+            Command::NextLife { name, after, wait } => {
+                let after =
+                    Id::from_hex(after.trim()).ok_or_else(|| anyhow!("invalid run id {after}"))?;
+                let line = match spawn.next_life(
+                    &name,
+                    after,
+                    Duration::from_secs(wait),
+                    Duration::from_secs(5),
+                )? {
+                    NextLife::Started(launched) => format!(
+                        "{name}'s next life started after run {after:x}: run {:x}",
+                        launched.run
+                    ),
+                    NextLife::AlreadyStarted(run) => format!(
+                        "{name}'s life after run {after:x} had already started: run {run:x}"
+                    ),
+                };
+                crate::cli::with_output("zooid", |out| out.line(line))
             }
             Command::Wait { .. }
             | Command::Feed { .. }

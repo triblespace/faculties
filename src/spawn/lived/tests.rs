@@ -75,6 +75,7 @@ impl Fixture {
             resumes,
             cover: None,
             resident: false,
+            previous_life: None,
         });
         self.spawn(fragment);
         run

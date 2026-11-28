@@ -34,10 +34,11 @@ pub use declaration::{
     Placed, Placement, Standing,
 };
 pub use operations::{
-    choose_provider, inbox_failure, CoverWish, FeedEnd, FeedRequest, GoalRequest, InboxAnswer,
-    InboxHook, InboxRequest, LaunchConfig, Launched, Launcher, LibraryRenderer, NewsItem,
-    NewsSource, OrientNews, Provider, Renderer, RequestView, RunRequest, RunView, SettleRequest,
-    Settled, Spawn, SpawnView, SystemdLauncher, UnitSpec, ZooidWish,
+    choose_provider, inbox_failure, next_life_due, CoverWish, FeedEnd, FeedRequest, GoalRequest,
+    InboxAnswer, InboxHook, InboxRequest, LaunchConfig, Launched, Launcher, LibraryRenderer,
+    NewsItem, NewsSource, NextLife, OrientNews, Provider, Renderer, RequestView, RunRequest,
+    RunView, SettleRequest, Settled, Spawn, SpawnView, SystemdLauncher, UnitSpec, WaiterSpec,
+    ZooidWish,
 };
 
 use anyhow::{bail, Result};
@@ -58,6 +59,10 @@ pub type HostKey = Inline<inlineencodings::ED25519PublicKey>;
 
 /// Prefix of the unit a zooid runs in, before its name.
 pub const UNIT_PREFIX: &str = "spawn-";
+/// Suffix of the unit that waits for a resident's ended life to be gone and
+/// starts its next one. A persona label has no `:`, so no zooid's own unit
+/// is named like it.
+pub const NEXT_LIFE_SUFFIX: &str = ":next";
 /// Effort levels `claude --effort` accepts.
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// Bytes of topic text that tint the memory cover. WeMM embeds a query of at
@@ -96,6 +101,11 @@ pub fn name_for(brief: TextHandle) -> String {
 /// The unit a zooid runs in.
 pub fn unit_for(name: &str) -> String {
     format!("{UNIT_PREFIX}{name}")
+}
+
+/// The unit that starts a resident zooid's next life ([`NEXT_LIFE_SUFFIX`]).
+pub fn next_life_unit_for(name: &str) -> String {
+    format!("{UNIT_PREFIX}{name}{NEXT_LIFE_SUFFIX}")
 }
 
 /// A host key as 64 hex digits, the way `TRIBLESPACE_PEERS` writes it.
@@ -200,6 +210,8 @@ pub struct RunFacts {
     pub cover: Option<cover::CoverRecord>,
     /// A resident run, tagged [`TAG_RESIDENT_RUN`]: its persona outlives it.
     pub resident: bool,
+    /// The life whose end started this one by itself ([`attrs::previous_life`]).
+    pub previous_life: Option<Id>,
 }
 
 /// A run: the spawn and start time as its intrinsic core, the rest as
@@ -249,6 +261,7 @@ pub fn run_fragment(run: &RunFacts) -> (Fragment, Id) {
         attrs::model?: model,
         attrs::model_unset?: model_unset,
         attrs::resumes?: run.resumes,
+        attrs::previous_life?: run.previous_life,
     };
     if run.resident {
         fragment += entity! { ExclusiveId::force_ref(&id) @ metadata::tag: TAG_RESIDENT_RUN };
@@ -844,7 +857,9 @@ pub struct ScriptFacts<'a> {
 
 /// The unit's script. Run without arguments it is the zooid: the agent on
 /// the prompt, writing the report. Run as `settle` it is the stop-post step,
-/// which systemd runs however the main process ended. Run as `inbox stop` or
+/// which systemd runs however the main process ended. Run as `next` it is the
+/// waiter that starts a resident's next life once this unit is gone
+/// ([`operations::Spawn::next_life`]). Run as `inbox stop` or
 /// `inbox post` it is the agent's Stop or PostToolUse hook, showing the zooid
 /// the messages it has not read (`zooid inbox`). Run as `mcp` it is the
 /// zooid's faculties MCP server: the agent starts it as a child, so it runs
@@ -901,6 +916,16 @@ pub fn unit_script(facts: &ScriptFacts<'_>) -> String {
             .unwrap_or_default()
     ));
     script.push_str("fi\n");
+    // Run as `next` it is the waiter settlement starts when this life ended
+    // at its limit: in this unit's own environment (the routes, pile, key
+    // and PATH exported above, never the user manager's), it waits for this
+    // unit to be gone and then starts the zooid's next life.
+    script.push_str(&format!(
+        "if [ \"${{1:-}}\" = next ]; then exec {} next-life {} --after {:x}; fi\n",
+        q(facts.spawn),
+        q(facts.name),
+        facts.run
+    ));
     // Run as `inbox stop|post` it is the agent's hook: the agent passes the
     // hook's JSON on stdin, which exec keeps. Its stdout is the hook's answer,
     // so only stderr goes to the log.
@@ -1327,6 +1352,16 @@ mod tests {
             .find("if [ \"${1:-}\" = mcp ]; then exec /b/faculties mcp 2>> /s/n.log; fi\n")
             .unwrap();
         assert!(settle < mcp && mcp < script.find("exec /c/claude").unwrap());
+        // Run as `next` it is the waiter for the zooid's next life: after the
+        // pinned routes, pile, key and PATH, before anything of the agent's.
+        let next = script
+            .find(&format!(
+                "if [ \"${{1:-}}\" = next ]; then exec zooid next-life lusab-babad --after {run:x}; fi\n"
+            ))
+            .unwrap();
+        let exported = script.find("export PILE=/p/self.pile").unwrap();
+        assert!(pinned < exported && exported < next);
+        assert!(next < script.find("exec /c/claude").unwrap());
         // Run as `inbox stop|post` it is the agent's hook, answered by
         // `zooid inbox` for this run, its stderr in the log.
         let inbox = script

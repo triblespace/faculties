@@ -939,6 +939,7 @@ mod tests {
                 resumes: None,
                 cover: None,
                 resident: false,
+                previous_life: None,
             });
             Self::add(&mut self.spawn, &mut self.blobs, fragment);
             run
