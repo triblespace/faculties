@@ -162,20 +162,21 @@ impl Memory {
         self.with_operation(|storage| search_hits(storage, query))
     }
     /// Rank chunks by meaning (see [`similar`]), binding the WeMM model the
-    /// environment names.
+    /// environment names, as the resident maintainer embeds the query
+    /// (`crate::wemm::resident`): this process binds no model.
     #[cfg(feature = "wemm")]
     pub fn similar(&self, query: &str, out: &mut Out<'_>) -> Result<()> {
         if query.is_empty() {
             bail!("memory similar requires a query");
         }
         self.storage.require_ambient_models("memory similar")?;
-        self.similar_with(
-            &crate::wemm::Session::from_env(self.storage.path())?,
-            query,
-            out,
-        )
+        let asked =
+            crate::wemm::Asked::text(&self.storage, query, crate::wemm::resident::SIMILAR_WAIT)?;
+        self.with_operation(|storage| {
+            similar(storage, crate::wemm::Scorer::Asked(&asked), query, out)
+        })
     }
-    /// [`Self::similar`] with a model already bound.
+    /// [`Self::similar`] with a model already bound in this process.
     #[cfg(feature = "wemm")]
     pub fn similar_with(
         &self,
@@ -183,7 +184,9 @@ impl Memory {
         query: &str,
         out: &mut Out<'_>,
     ) -> Result<()> {
-        self.with_operation(|storage| similar(storage, session, query, out))
+        self.with_operation(|storage| {
+            similar(storage, crate::wemm::Scorer::Bound(session), query, out)
+        })
     }
     #[cfg(not(feature = "wemm"))]
     pub fn similar(&self, _query: &str, _out: &mut Out<'_>) -> Result<()> {
@@ -318,10 +321,14 @@ impl Memory {
             // be loaded leaves its memories out and says so in the
             // diagnostics, rather than leaving the wake with no cover.
             let (loaded, unread) = storage.load_read()?;
+            #[allow(unused_mut)]
+            let mut unavailable: Option<String> = None;
             #[cfg(feature = "wemm")]
-            let mut session = None;
+            let mut asked = None;
             #[cfg(feature = "wemm")]
-            let mut semantic = |query: &str| semantic_scores(storage, &loaded, &mut session, query);
+            let mut semantic = |query: &str| {
+                semantic_scores(storage, &loaded, &mut asked, &mut unavailable, query)
+            };
             #[cfg(not(feature = "wemm"))]
             let mut semantic =
                 |_: &str| -> Result<Option<std::collections::HashMap<Id, f32>>> { Ok(None) };
@@ -331,6 +338,7 @@ impl Memory {
                 options,
                 &mut semantic,
             )?;
+            report.diagnostics.extend(unavailable);
             report
                 .diagnostics
                 .extend(crate::storage::unread_foundations_note("Memory", &unread));
@@ -349,9 +357,9 @@ impl Memory {
             // not be loaded is simply unscored, and the cover it tints says
             // what it omits.
             let (loaded, _unread) = storage.load_read()?;
-            let mut session = None;
+            let (mut asked, mut unavailable) = (None, None);
             crate::memory_cover::about_scores_if_choice(&loaded.memory.facts, query, &mut |query| {
-                semantic_scores(storage, &loaded, &mut session, query)
+                semantic_scores(storage, &loaded, &mut asked, &mut unavailable, query)
             })
         });
         #[cfg(not(feature = "wemm"))]
@@ -808,7 +816,7 @@ impl MemoryStorage<'_> {
 
     /// Score a text query against the Memory index as it stands.
     #[cfg(feature = "wemm")]
-    fn cosines(&self, session: &crate::wemm::Session, query: &str) -> Result<crate::wemm::Scores> {
+    fn cosines(&self, scorer: crate::wemm::Scorer<'_>, query: &str) -> Result<crate::wemm::Scores> {
         self.with_store(&[MEMORY_SCOPE_ID], |pile, signer, runtime| {
             let source = self.storage.open_collection_local(
                 pile,
@@ -816,7 +824,7 @@ impl MemoryStorage<'_> {
                 signer.verifying_key(),
             )?;
             let query = crate::wemm::Query::Text(query);
-            session.cosines(pile, source, &content_attributes(), runtime, query)
+            scorer.cosines(pile, source, &content_attributes(), runtime, query)
         })
     }
 
@@ -1100,23 +1108,37 @@ pub(crate) fn chunk_cosines<P: TriblePattern>(
 }
 
 /// `memory context`'s scores by meaning: none unless `WEMM_ROOT` names the
-/// model and the index has rows, so the cover falls back to BM25. The model is
-/// bound on the first call and kept for the rest of the cover.
+/// model and the index has rows, so the cover falls back to BM25. The
+/// resident maintainer embeds the query (`crate::wemm::resident`), asked once
+/// for the rest of the cover and waited for a few seconds at most; when it
+/// does not answer the cover uses BM25 too, and `unavailable` says why.
 #[cfg(feature = "wemm")]
 fn semantic_scores(
     storage: MemoryStorage<'_>,
     loaded: &LoadedMemory,
-    session: &mut Option<crate::wemm::Session>,
+    asked: &mut Option<Option<crate::wemm::Asked>>,
+    unavailable: &mut Option<String>,
     query: &str,
 ) -> Result<Option<std::collections::HashMap<Id, f32>>> {
     if std::env::var_os("WEMM_ROOT").is_none() {
         return Ok(None);
     }
-    if session.is_none() {
-        *session = Some(crate::wemm::Session::from_env(storage.storage.path())?);
+    if asked.is_none() {
+        let answer =
+            crate::wemm::Asked::text(storage.storage, query, crate::wemm::resident::WAKE_WAIT);
+        *asked = Some(match answer {
+            Ok(answer) => Some(answer),
+            Err(error) => {
+                *unavailable = Some(format!("WeMM unavailable, --about used BM25: {error:#}"));
+                None
+            }
+        });
     }
+    let Some(Some(asked)) = asked.as_ref() else {
+        return Ok(None);
+    };
     let cosines = storage
-        .cosines(session.as_ref().expect("bound above"), query)?
+        .cosines(crate::wemm::Scorer::Asked(asked), query)?
         .cosines;
     if cosines.is_empty() {
         return Ok(None);
@@ -1134,14 +1156,14 @@ fn semantic_scores(
 #[cfg(feature = "wemm")]
 fn similar(
     storage: MemoryStorage<'_>,
-    session: &crate::wemm::Session,
+    scorer: crate::wemm::Scorer<'_>,
     query: &str,
     out: &mut Out<'_>,
 ) -> Result<()> {
     if query.is_empty() {
         bail!("memory similar requires a query");
     }
-    let scores = storage.cosines(session, query)?;
+    let scores = storage.cosines(scorer, query)?;
     scores.require_rows("Memory")?;
     let cosines = &scores.cosines;
     let (loaded, unread) = storage.load_read()?;

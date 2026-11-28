@@ -85,7 +85,7 @@ static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "memory_similar",
-        description: "Rank memory chunks, prose and images alike, by meaning in the one WeMM space. Requires the wemm build on a GB10 and binds the model per call. `faculties maintain` derives the rows in the background; a partial index says so.",
+        description: "Rank memory chunks, prose and images alike, by meaning in the one WeMM space. Requires the wemm build and the resident `faculties maintain`, which embeds the query (this process loads no model and waits at most 30 s for it). It derives the rows in the background; a partial index says so.",
         input_schema: r#"{"type":"object","properties":{"query":{"type":"string","minLength":1,"description":"Literal query; @ has no host-file meaning."}},"required":["query"],"additionalProperties":false}"#,
     },
     Tool {

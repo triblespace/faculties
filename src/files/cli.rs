@@ -117,7 +117,7 @@ const VERBS: &[Verb] = &[
     },
     Verb {
         name: "similar",
-        about: "Rank stored files by meaning against a file or a --text query, in the one WeMM space for text, images and documents (requires the wemm build and WEMM_ROOT naming the complete root in the models collection). `faculties maintain` derives the rows in the background; a partial index says so",
+        about: "Rank stored files by meaning against a file or a --text query, in the one WeMM space for text, images and documents (requires the wemm build and WEMM_ROOT naming the complete root in the models collection). `faculties maintain` derives the rows in the background; a partial index says so. A --text query is embedded by that resident maintainer (this process loads no model and waits at most 30 s for it); a file query loads the model in this process until a content-query embedding is exposed",
         params: &[
             Param::caller("id", "Entity id/content hash or prefix; omit with --text")
                 .positional()

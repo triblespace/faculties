@@ -59,6 +59,8 @@ impl DeriveMapping for StandIn {
 struct Log {
     binds: Vec<WemmIdentity>,
     maintained: Vec<(WemmIdentity, CollectionHandle)>,
+    /// Query texts embedded, with the model that embedded each.
+    embedded: Vec<(WemmIdentity, String)>,
 }
 
 /// Binds every model but the roots in `unbindable`, and maintains through
@@ -138,6 +140,21 @@ impl Binder for TestBinder {
                 .push((model, target.handle()));
             Ok(after)
         })
+    }
+
+    fn embed_text(
+        &self,
+        model: &WemmIdentity,
+        text: &str,
+    ) -> Result<std::result::Result<Vec<f32>, String>> {
+        self.log
+            .lock()
+            .unwrap()
+            .embedded
+            .push((*model, text.to_owned()));
+        let mut vector = vec![0.0_f32; 4096];
+        vector[text.len() % 4096] = 1.0;
+        Ok(Ok(vector))
     }
 }
 
@@ -1182,4 +1199,54 @@ fn the_registration_finds_and_maintains_a_wemm_index_through_the_seam() {
             .any(|line| line.contains("derived 3 foundation(s)")),
         "{lines:#?}"
     );
+}
+
+/// The daemon answers a text query of a listed model with that model,
+/// binding it if it must, and leaves a query of a model it does not list
+/// (or cannot bind) pending, for its asker's wait to decide.
+#[test]
+fn queries_of_a_listed_model_are_answered_and_others_stay_pending() {
+    let fixture = Fixture::new(1);
+    let listed_model = identity(1, GB10_NATIVE_BF16_PROFILE);
+    let unlisted = identity(2, GB10_NATIVE_BF16_PROFILE);
+    let unbindable = identity(3, GB10_NATIVE_BF16_PROFILE);
+    let (daemon, log) = fixture.maintainer(
+        config(1, &[listed_model, unbindable]),
+        vec![unbindable.model_root],
+    );
+    for (model, text) in [
+        (listed_model, "asked of the listed model"),
+        (unlisted, "asked of another"),
+        (unbindable, "asked of one that will not bind"),
+    ] {
+        let asked = crate::wemm::resident::with_wait(Duration::ZERO, || {
+            crate::wemm::resident::text_embedding(&fixture.storage, model, text, Duration::ZERO)
+        });
+        assert!(asked.is_err(), "nothing answered yet");
+    }
+    let serve = || {
+        fixture
+            .storage
+            .with_store(|store, signer, runtime| {
+                daemon.upkeep.other().serve_queries(store, signer, runtime)
+            })
+            .unwrap()
+    };
+    assert_eq!(serve(), 1);
+    assert_eq!(serve(), 0, "an answered query is not embedded again");
+    assert_eq!(
+        log.lock().unwrap().embedded,
+        vec![(listed_model, "asked of the listed model".to_owned())]
+    );
+    assert_eq!(daemon.bound(), vec![listed_model]);
+    let answer = crate::wemm::resident::with_wait(Duration::ZERO, || {
+        crate::wemm::resident::text_embedding(
+            &fixture.storage,
+            listed_model,
+            "asked of the listed model",
+            Duration::ZERO,
+        )
+    })
+    .unwrap();
+    assert_eq!(answer.iter().position(|v| *v == 1.0), Some(25));
 }

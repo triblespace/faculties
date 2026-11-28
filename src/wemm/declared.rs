@@ -51,7 +51,7 @@
 
 use super::{Derived, Session, Target};
 use crate::maintenance::Sink;
-use crate::storage::underived;
+use crate::storage::{underived, FacultyStore};
 use anyhow::{Context, Result};
 use ed25519_dalek::SigningKey;
 use std::ffi::OsStr;
@@ -322,6 +322,14 @@ pub trait Binder: Send {
     ) -> Maintenance<'a, S>
     where
         S: Store + AsyncBlobStoreAcquire + Send;
+    /// `text`'s embedding by `model`, for a query another process asked
+    /// ([`super::resident`]): `Ok(Err(reason))` when the text itself has
+    /// none.
+    fn embed_text(
+        &self,
+        model: &Self::Model,
+        text: &str,
+    ) -> Result<std::result::Result<Vec<f32>, String>>;
 }
 
 /// The bound WeMM session, with the weight residence and copy margin read
@@ -378,6 +386,14 @@ impl Binder for SessionBinder {
         S: Store + AsyncBlobStoreAcquire + Send,
     {
         Session::maintain_in(model, pile, target, backlog, signer)
+    }
+
+    fn embed_text(
+        &self,
+        model: &Arc<Session>,
+        text: &str,
+    ) -> Result<std::result::Result<Vec<f32>, String>> {
+        model.embed_query_text(text)
     }
 }
 
@@ -649,6 +665,34 @@ impl<B: Binder> Registration<B> {
                 None
             }
         }
+    }
+
+    /// Answer every pending text query of a listed model
+    /// ([`super::resident::serve`]), binding its model if it is not bound
+    /// and can be (the same rules as for an index: [`MAX_BOUND_ENV`], the
+    /// bind retry). A query of a model not listed here, or one that cannot
+    /// be bound now, stays pending; its asker's wait decides. What the
+    /// daemon runs between its upkeep passes whenever the pile grows.
+    pub fn serve_queries(
+        &self,
+        store: &mut FacultyStore,
+        signer: &SigningKey,
+        runtime: &Arc<tokio::runtime::Runtime>,
+    ) -> Result<usize> {
+        super::resident::serve(store, signer, runtime, |identity, text| {
+            if !self.config.lists(&identity) {
+                return Ok(None);
+            }
+            let model = {
+                let mut state = self.state();
+                let Some(slot) = self.ensure_bound(&mut state, identity) else {
+                    return Ok(None);
+                };
+                state.bound[slot].model.clone()
+            };
+            let embedded = self.state().binder.embed_text(&model, text)?;
+            Ok(Some(embedded))
+        })
     }
 
     /// The model and the member this pass found for `index`.

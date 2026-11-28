@@ -92,24 +92,62 @@ pub fn run_until_replaced_or_due(
     path: &Path,
     bound: &BackingIdentity,
     poll: Duration,
-    mut pass: impl FnMut() -> Result<Option<Instant>>,
+    pass: impl FnMut() -> Result<Option<Instant>>,
 ) -> Result<()> {
+    run_until_replaced_serving(path, bound, poll, poll, pass, || Ok(()))
+}
+
+/// [`run_until_replaced_or_due`] that also runs the cheap `between` after
+/// each pass and then whenever the pile has grown since `between` last ran,
+/// looking every `tick`. Passes keep their own cadence: the pile is compared
+/// with the length before the last pass only every `poll`, so a growth
+/// `between` answers (or causes) does not bring the next pass forward. What
+/// the WeMM maintainer answers queries with between its upkeep passes
+/// (`crate::wemm::resident`).
+pub fn run_until_replaced_serving(
+    path: &Path,
+    bound: &BackingIdentity,
+    poll: Duration,
+    tick: Duration,
+    mut pass: impl FnMut() -> Result<Option<Instant>>,
+    mut between: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let tick = tick.min(poll);
     loop {
         let Some(seen) = bound.observe(path)? else {
             return Ok(());
         };
         let due = pass()?;
+        let mut look = Instant::now() + poll;
+        between()?;
+        let Some(mut served) = bound.observe(path)? else {
+            return Ok(());
+        };
         loop {
-            let wait = due.map_or(poll, |due| {
-                poll.min(due.saturating_duration_since(Instant::now()))
-            });
-            std::thread::sleep(wait);
-            match bound.observe(path)? {
-                None => return Ok(()),
-                Some(bytes) if bytes != seen => break,
-                Some(_) => {}
+            let now = Instant::now();
+            let mut until = look.min(now + tick);
+            if let Some(due) = due {
+                until = until.min(due);
             }
-            if due.is_some_and(|due| Instant::now() >= due) {
+            std::thread::sleep(until.saturating_duration_since(now));
+            let Some(bytes) = bound.observe(path)? else {
+                return Ok(());
+            };
+            if bytes != served {
+                between()?;
+                match bound.observe(path)? {
+                    Some(after) => served = after,
+                    None => return Ok(()),
+                }
+            }
+            let now = Instant::now();
+            if now >= look {
+                if bytes != seen {
+                    break;
+                }
+                look = now + poll;
+            }
+            if due.is_some_and(|due| now >= due) {
                 break;
             }
         }
@@ -261,5 +299,50 @@ mod tests {
         })
         .unwrap_err();
         assert!(error.to_string().contains("shrank"), "{error:#}");
+    }
+
+    /// Between passes, another writer's growth runs the cheap step, every
+    /// tick, without bringing the next pass forward: one pass in all here,
+    /// though the pile grew three times within the poll interval. The cheap
+    /// step's own writes do not run it again.
+    #[test]
+    fn growth_between_passes_runs_the_cheap_step_and_not_a_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let pile = dir.path().join("self.pile");
+        std::fs::write(&pile, b"prefix").unwrap();
+        let bound = BackingIdentity::of(&pile).unwrap();
+        let writer = {
+            let (pile, dir) = (pile.clone(), dir.path().to_path_buf());
+            std::thread::spawn(move || {
+                for _ in 0..3 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    append(&pile, b" a query");
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                let compacted = dir.join("compacted.pile");
+                std::fs::write(&compacted, b"compacted").unwrap();
+                std::fs::rename(&compacted, &pile).unwrap();
+            })
+        };
+        let (mut passes, mut betweens) = (0, 0);
+        run_until_replaced_serving(
+            &pile,
+            &bound,
+            Duration::from_secs(3600),
+            Duration::from_millis(5),
+            || {
+                passes += 1;
+                Ok(None)
+            },
+            || {
+                betweens += 1;
+                append(&pile, b" an answer");
+                Ok(())
+            },
+        )
+        .unwrap();
+        writer.join().unwrap();
+        // Right after the pass, then once per append by the other writer.
+        assert_eq!((passes, betweens), (1, 4));
     }
 }
