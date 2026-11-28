@@ -23,8 +23,8 @@ use faculties::widgets::storage::WorkspaceObservation;
 use faculties::widgets::{SourceKey, WidgetContext};
 use faculties::{quota, rules, schemas};
 use triblespace::core::collection::{
-    empty_metadata_handle, AdmissionPolicy, CollectionCommit, CollectionPolicy, CollectionRecord,
-    CollectionStore, CollectionStoreExt,
+    empty_metadata_handle, AdmissionPolicy, Collection, CollectionCommit, CollectionPolicy,
+    CollectionRecord, CollectionStore, CollectionStoreExt,
 };
 use triblespace::core::metadata;
 use triblespace::core::reactive::collection::schema as environment;
@@ -45,6 +45,20 @@ struct Fixture {
     request: Id,
     tick: Id,
     nest: Id,
+}
+
+/// The host's upkeep after a commit: publish the views a workspace
+/// observation reads. The Rules writer leaves this to host maintenance, so
+/// the fixture runs it where a node would.
+fn upkeep(
+    pile: &mut Pile,
+    collection: Collection<blobencodings::SimpleArchive>,
+    signer: &SigningKey,
+) {
+    pollster::block_on(faculties::storage::ensure_downstream(
+        pile, collection, signer,
+    ))
+    .unwrap();
 }
 
 fn name(fragment: &mut Fragment, id: Id, label: &str) {
@@ -137,11 +151,13 @@ impl Fixture {
         pile.commit(rules_full, &signer, program).unwrap();
         pile.commit(rules_full, &signer, tick).unwrap();
         pile.commit(rules_full, &signer, concluded).unwrap();
+        upkeep(&mut pile, rules_full, &signer);
         let mut names = Fragment::empty();
         name(&mut names, IGNITE_REVISION, "ignite");
         name(&mut names, rule_attrs::run_for.id(), "run_for");
         name(&mut names, rule_attrs::eligible.id(), "eligible");
         pile.commit(schemas_full, &signer, names).unwrap();
+        upkeep(&mut pile, schemas_full, &signer);
 
         // Workspace B: two selected contrast rules and one seed fact each,
         // never evaluated: quiet, with nothing concluded.
@@ -162,6 +178,7 @@ impl Fixture {
         pile.commit(rules_quiet, &signer, quiet).unwrap();
         pile.commit(rules_quiet, &signer, Fragment::from(seeds))
             .unwrap();
+        upkeep(&mut pile, rules_quiet, &signer);
         // The contrast controls, checked against the engine itself: the
         // reversed edge settles, the nesting rule keeps constructing.
         let mut reversed = Environment::new();
@@ -190,6 +207,7 @@ impl Fixture {
         )
         .unwrap();
         pile.commit(rules_empty, &signer, lone).unwrap();
+        upkeep(&mut pile, rules_empty, &signer);
 
         // Workspace D: a commit whose archive bytes this pile never received.
         let withheld: Blob<blobencodings::SimpleArchive> =
@@ -665,6 +683,8 @@ impl WebFixture {
         let facts = program.facts().clone();
         pile.commit(rules_root, &signer, program).unwrap();
         pile.commit(schemas_root, &signer, names).unwrap();
+        upkeep(&mut pile, rules_root, &signer);
+        upkeep(&mut pile, schemas_root, &signer);
         let routes = CollectionRoutes::from([
             (schemas::rules::DEFAULT_SCOPE_ID, rules_root.handle()),
             (schemas::atlas::DEFAULT_SCOPE_ID, schemas_root.handle()),
@@ -723,6 +743,7 @@ fn the_web_finds_maximal_overlaps_and_remaining_conditions() {
             )
             .unwrap();
         pile.commit(root, &signer, program).unwrap();
+        upkeep(&mut pile, root, &signer);
         let routes = CollectionRoutes::from([(schemas::rules::DEFAULT_SCOPE_ID, root.handle())]);
         let observation =
             pollster::block_on(WorkspaceObservation::observe(&mut pile, &signer, &routes)).unwrap();
@@ -932,6 +953,7 @@ fn an_omitted_match_prevents_an_unconditional_overlap() {
         };
     }
     pile.commit(root, &signer, program).unwrap();
+    upkeep(&mut pile, root, &signer);
     let routes = CollectionRoutes::from([(schemas::rules::DEFAULT_SCOPE_ID, root.handle())]);
     let observation =
         pollster::block_on(WorkspaceObservation::observe(&mut pile, &signer, &routes)).unwrap();
@@ -983,6 +1005,7 @@ fn a_selected_revision_beyond_the_listing_bound_is_still_analysed() {
         environment::selects*: [high],
     };
     pile.commit(root, &signer, program).unwrap();
+    upkeep(&mut pile, root, &signer);
     let routes = CollectionRoutes::from([(schemas::rules::DEFAULT_SCOPE_ID, root.handle())]);
     let observation =
         pollster::block_on(WorkspaceObservation::observe(&mut pile, &signer, &routes)).unwrap();

@@ -14,13 +14,49 @@ use faculties::widgets::storage::WorkspaceObservation;
 use faculties::widgets::WidgetContext;
 use faculties::{clock, goals, message, relations, schemas, spawn};
 use hifitime::Epoch;
+use triblespace::core::collection::lww_register::register_coordinates;
 use triblespace::core::collection::observed_store::DependencyTracker;
-use triblespace::core::collection::{AdmissionPolicy, CollectionPolicy, CollectionStoreExt};
+use triblespace::core::collection::{
+    AdmissionPolicy, Collection, CollectionPolicy, CollectionStoreExt,
+};
 use triblespace::core::metadata;
 use triblespace::core::repo::pile::Pile;
 use triblespace::core::repo::{SnapshotSource, StoreChanges, StoreSnapshot};
 use triblespace::prelude::*;
 use GORBIE::prelude::CardCtx;
+
+/// What every faculty writer does after its commit: publish the views a
+/// workspace observation reads.
+fn upkeep(
+    pile: &mut Pile,
+    collection: Collection<blobencodings::SimpleArchive>,
+    signer: &SigningKey,
+) {
+    pollster::block_on(faculties::storage::ensure_downstream(
+        pile, collection, signer,
+    ))
+    .unwrap();
+}
+
+/// The Goals writer's upkeep: seed the status register first (the
+/// coordinates `goals::status_register_for_source` attaches), then the views.
+fn goals_upkeep(
+    pile: &mut Pile,
+    collection: Collection<blobencodings::SimpleArchive>,
+    signer: &SigningKey,
+) {
+    let status = pile
+        .attach(
+            collection,
+            register_coordinates(
+                schemas::compass::board::status_of.id(),
+                metadata::created_at.id(),
+            ),
+        )
+        .unwrap();
+    pollster::block_on(faculties::storage::seed_attached(pile, status, signer)).unwrap();
+    upkeep(pile, collection, signer);
+}
 
 /// A prepared opening input larger than a page, Agy's 933,083 bytes.
 fn huge_prompt() -> String {
@@ -124,6 +160,7 @@ impl Fixture {
         .unwrap()
         .0;
         pile.commit(goals, &signer, observations + request).unwrap();
+        goals_upkeep(&mut pile, goals, &signer);
 
         let mut workers = Fragment::empty();
         let mut mail = Fragment::empty();
@@ -252,6 +289,9 @@ impl Fixture {
         pile.commit(messages, &signer, mail).unwrap();
         pile.commit(runs, &signer, workers).unwrap();
         pile.commit(history, &signer, archived).unwrap();
+        for collection in [people, messages, runs, history] {
+            upkeep(&mut pile, collection, &signer);
+        }
         let blob: Blob<blobencodings::UTF8String> = "Inspect the rehearsal audio".to_blob();
         let title_hash = blob.get_handle().raw;
         Self {
@@ -454,6 +494,7 @@ fn routed_colony_reads_on_open_and_replaces_stale_results() {
         .pile
         .commit(runs, &fixture.signer, appended)
         .unwrap();
+    upkeep(&mut fixture.pile, runs, &fixture.signer);
     assert_ne!(
         fixture
             .pile
@@ -601,7 +642,9 @@ fn shape_texts(
                 result.push((t.galley.text().to_owned(), visible));
             }
         }
-        Shape::Vec(v) => v.iter().for_each(|shape| shape_texts(shape, clip, result, geometry)),
+        Shape::Vec(v) => v
+            .iter()
+            .for_each(|shape| shape_texts(shape, clip, result, geometry)),
         _ => {}
     }
 }
@@ -644,14 +687,20 @@ fn the_opening_renders_the_exact_prompt_without_reading_a_separate_wake() {
     let wake: Blob<blobencodings::UTF8String> = WAKE.to_blob();
     let prompt_handle = prompt.get_handle();
     let wake_handle = wake.get_handle();
-    assert!(exists!(pattern!(recorded.facts(), [{ run @
-        schemas::spawn::spawn::prompt: prompt_handle,
-        schemas::spawn::spawn::wake: wake_handle,
-    }])), "the real run fragment must contain both distinct inputs");
+    assert!(
+        exists!(pattern!(recorded.facts(), [{ run @
+            schemas::spawn::spawn::prompt: prompt_handle,
+            schemas::spawn::spawn::wake: wake_handle,
+        }])),
+        "the real run fragment must contain both distinct inputs"
+    );
     facts += recorded;
     let route = runs.handle();
     fixture.pile.commit(runs, &fixture.signer, facts).unwrap();
-    fixture.routes.insert(schemas::spawn::DEFAULT_SCOPE_ID, route);
+    upkeep(&mut fixture.pile, runs, &fixture.signer);
+    fixture
+        .routes
+        .insert(schemas::spawn::DEFAULT_SCOPE_ID, route);
     let (observation, tracker) = fixture.observe(1);
     let host = FixtureHost {
         observation: Rc::new(RefCell::new(observation)),
@@ -660,13 +709,19 @@ fn the_opening_renders_the_exact_prompt_without_reading_a_separate_wake() {
     let ctx = egui::Context::default();
     let mut notebook = GORBIE::NotebookConfig::new("Prompt and wake")
         .without_editor()
-        .embedded(&ctx, move |nb| compose_hosted(nb, Target::Colony, host.clone()));
+        .embedded(&ctx, move |nb| {
+            compose_hosted(nb, Target::Colony, host.clone())
+        });
     ctx.global_style_mut(|style| style.animation_time = 0.0);
     let geometry = FrameDiagnostics::default();
     let mut frame = |events: Vec<egui::Event>| {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 2000.0));
         let output = ctx.run_ui(
-            egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
             |ui| notebook.show(ui, None),
         );
         let mut texts = Vec::new();
@@ -681,12 +736,21 @@ fn the_opening_renders_the_exact_prompt_without_reading_a_separate_wake() {
     let fetched = |text: &str| {
         let blob: Blob<blobencodings::UTF8String> = text.to_blob();
         let raw = blob.get_handle().raw;
-        tracker.lock().unwrap().blobs.iter().any(|hash| hash.raw == raw)
+        tracker
+            .lock()
+            .unwrap()
+            .blobs
+            .iter()
+            .any(|hash| hash.raw == raw)
     };
     let mut events = Vec::new();
     // These are actual UI clicks and bounded asynchronous reads, not calls
     // to a second renderer or a manually selected opening handle.
-    for label in ["What it lived", "Prepared opening input", "End of the prepared opening input."] {
+    for label in [
+        "What it lived",
+        "Prepared opening input",
+        "End of the prepared opening input.",
+    ] {
         let deadline = Instant::now() + Duration::from_secs(20);
         let texts = loop {
             let texts = frame(std::mem::take(&mut events));
@@ -696,14 +760,22 @@ fn the_opening_renders_the_exact_prompt_without_reading_a_separate_wake() {
             assert!(Instant::now() < deadline, "missing {label}: {texts:?}");
             std::thread::sleep(Duration::from_millis(5));
         };
-        assert!(!fetched(WAKE), "opening navigation must not fetch the separate wake");
+        assert!(
+            !fetched(WAKE),
+            "opening navigation must not fetch the separate wake"
+        );
         if label == "End of the prepared opening input." {
             assert!(fetched(PROMPT), "the actual opening render read its prompt");
-            let rendered: Vec<_> = texts.iter()
+            let rendered: Vec<_> = texts
+                .iter()
                 .map(|(text, _)| text.as_str())
                 .filter(|text| text.contains("PROMPT-ONLY") || text.contains("WAKE-ONLY"))
                 .collect();
-            assert_eq!(rendered, [PROMPT], "exact prompt, without substitution or concatenation");
+            assert_eq!(
+                rendered,
+                [PROMPT],
+                "exact prompt, without substitution or concatenation"
+            );
         } else {
             assert!(!fetched(PROMPT), "a closed opening remains lazy");
             let matches: Vec<_> = texts.iter().filter(|(text, _)| text == label).collect();
@@ -712,11 +784,15 @@ fn the_opening_renders_the_exact_prompt_without_reading_a_separate_wake() {
             events = vec![
                 egui::Event::PointerMoved(pos),
                 egui::Event::PointerButton {
-                    pos, button: egui::PointerButton::Primary, pressed: true,
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
                     modifiers: Default::default(),
                 },
                 egui::Event::PointerButton {
-                    pos, button: egui::PointerButton::Primary, pressed: false,
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
                     modifiers: Default::default(),
                 },
             ];
