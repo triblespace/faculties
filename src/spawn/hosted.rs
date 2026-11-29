@@ -310,6 +310,14 @@ mod tests {
         assert!(!matches(&format!("{capacity}{started}")));
         assert!(!matches(&format!("{capacity}{capacity}")));
         assert!(!codex_context_limit(capacity.as_bytes()));
+        let later = event(json!({"type": "task_started", "turn_id": PEER}));
+        for terminal in [
+            String::new(),
+            event(json!({"type": "task_complete", "turn_id": PEER})),
+            event(json!({"type": "turn_aborted", "turn_id": PEER})),
+        ] {
+            assert!(!matches(&format!("{capacity}{later}{terminal}")));
+        }
         let model_text = json!({"type": "response_item", "payload": {
             "type": "message", "role": "assistant", "content": capacity
         }});
