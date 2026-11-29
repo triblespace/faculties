@@ -1673,7 +1673,11 @@ mod tests {
                 &facts,
                 &latest,
                 hits,
-                &crate::memory_cover::CoverOpts::plain(2200),
+                &crate::memory_cover::CoverOpts {
+                    about: Some(String::new()),
+                    ..crate::memory_cover::CoverOpts::plain(2200)
+                },
+                false,
                 &|_| None,
             )
             .unwrap()

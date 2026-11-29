@@ -84,6 +84,74 @@ fn now_observation() -> Result<relations::ObservedAt> {
     clock::point_now()
 }
 
+/// The active Relations person `selector` names, for recording who wrote an
+/// entry (`archive::author` on a memory, a persona authorship on a Knowledge
+/// revision). The persona is a cooperative claim, never inferred here: the
+/// caller passes the label it was given, or writes no author at all. It
+/// cannot name an unknown or retired person. Read over what is here, like
+/// Goals' persona: an absent foundation is named beside the refusal.
+pub fn resolve_writer(storage: &Storage, selector: &str) -> Result<Id> {
+    with_relations_read(storage, |reader, facts, unread| {
+        relations::resolve_person(reader, facts, selector, false)?
+            .require_unique("persona", selector)
+            .map_err(
+                |error| match crate::storage::unread_foundations_note("Relations", unread) {
+                    Some(note) => error.context(note),
+                    None => error,
+                },
+            )
+    })
+}
+
+/// A display label for each recorded writer, in order: its current Relations
+/// label, or its id when Relations cannot say (not here, or not a person this
+/// pile knows). Display only, never a key, and never a reason to refuse.
+pub fn writer_labels(storage: &Storage, writers: &BTreeSet<Id>) -> Vec<String> {
+    if writers.is_empty() {
+        return Vec::new();
+    }
+    with_relations_read(storage, |reader, facts, _| {
+        Ok(writers
+            .iter()
+            .map(|writer| relations::entry_label(reader, facts, *writer))
+            .collect())
+    })
+    .unwrap_or_else(|_| writers.iter().map(|writer| format!("{writer:x}")).collect())
+}
+
+/// Relations read over what is here, through one frozen snapshot.
+fn with_relations_read<T>(
+    storage: &Storage,
+    read: impl FnOnce(
+        &crate::storage::AcquiringReader<crate::storage::FacultySnapshot>,
+        &FactArchive,
+        &triblespace::core::collection::Support<SimpleArchive>,
+    ) -> Result<T>,
+) -> Result<T> {
+    storage.with_store(|pile, signer, runtime| {
+        let source = storage.open_collection_read(
+            pile,
+            DEFAULT_SCOPE_ID,
+            signer.verifying_key(),
+            runtime,
+        )?;
+        let succinct = pile
+            .attach(source, simple_to_succinct())
+            .context("register Relations Succinct collection")?;
+        let rank9 = pile
+            .attach(source, raw_to_rank9(succinct))
+            .context("register Relations Rank9 collection")?;
+        let reader = crate::storage::AcquiringReader::new(
+            pile.snapshot().context("freeze Relations for the writer")?,
+            runtime.clone(),
+        );
+        let (facts, unread) = crate::storage::acquire_facts_read(&reader, rank9)
+            .context("read Relations for the writer")?
+            .into_parts();
+        read(&reader, &facts, &unread)
+    })
+}
+
 fn resolve_person_anchor(
     reader: &RelationsReader,
     facts: &FactArchive,

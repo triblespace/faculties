@@ -288,7 +288,8 @@ fn mcp_rejects_host_configuration_unknown_fields_duplicates_and_wrong_types() {
         ),
         (
             "knowledge_create",
-            r#"{"title":"x","content":"x","persona":"other"}"#,
+            // The writer persona is an explicit string, never host config.
+            r#"{"title":"x","content":"x","persona":3}"#,
         ),
         (
             "knowledge_create",
@@ -437,7 +438,19 @@ fn mcp_tools_are_explicit_finite_and_have_valid_independent_schemas() {
         assert_eq!(schema["additionalProperties"], false);
         assert!(schema["properties"].get("pile").is_none());
         assert!(schema["properties"].get("key").is_none());
-        assert!(schema["properties"].get("persona").is_none());
+        // Only the two revision writers name a writer, explicitly; no tool
+        // takes a persona as ambient host configuration.
+        match tool.name {
+            "knowledge_create" | "knowledge_edit" => {
+                assert_eq!(schema["properties"]["persona"]["type"], "string");
+                assert!(!schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|field| field == "persona"));
+            }
+            _ => assert!(schema["properties"].get("persona").is_none()),
+        }
     }
     let registered: [&dyn Faculty; 1] = [&faculty];
     Server::new(&registered).unwrap();

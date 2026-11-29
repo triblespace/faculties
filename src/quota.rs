@@ -382,7 +382,7 @@ pub fn local_host() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schemas::quota::{PROVIDER_CLAUDE, PROVIDER_CODEX};
+    use crate::schemas::quota::{PROVIDER_CLAUDE, PROVIDER_CODEX, PROVIDER_GEMINI};
 
     fn observation() -> Observation {
         Observation {
@@ -415,6 +415,10 @@ mod tests {
         assert_eq!(
             PROVIDER_CODEX,
             Id::from_hex("A7FA0091FA5E1A63BB8F0449DB8676C0").unwrap()
+        );
+        assert_eq!(
+            PROVIDER_GEMINI,
+            Id::from_hex("6FABE6322F32FCF0E3848CA86EAF1DE3").unwrap()
         );
     }
 
@@ -519,7 +523,27 @@ mod tests {
         blank_bucket.bucket = Some("  ".to_owned());
         assert!(observation_fragment(&blank_bucket).is_err());
         assert!(provider_id("Claude").is_ok());
-        assert!(provider_id("gemini").is_err());
+        assert_eq!(provider_id("Gemini").unwrap(), PROVIDER_GEMINI);
+        assert!(provider_id("unminted-provider").is_err());
+    }
+
+    #[test]
+    fn gemini_observation_records_bucket_and_provider_name() {
+        let mut obs = observation();
+        obs.provider = PROVIDER_GEMINI;
+        obs.window_secs = 604_800;
+        obs.used_percent = 2.59264;
+        obs.bucket = Some("gemini-weekly".to_owned());
+        let (fragment, event) = observation_fragment(&obs).unwrap();
+        let rows = observation_rows(fragment.facts());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].event, event);
+        assert_eq!(rows[0].key.provider, PROVIDER_GEMINI);
+        assert!(rows[0].key.bucket.is_some());
+        let facts = fragment.facts();
+        assert!(exists!(
+            pattern!(facts, [{ PROVIDER_GEMINI @ metadata::name: _?name }])
+        ));
     }
 
     #[test]

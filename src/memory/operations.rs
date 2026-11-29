@@ -245,11 +245,28 @@ impl Memory {
     }
 
     /// Summary/tag strings are literal resident data, including @ prefixes.
+    /// Writes no author; [`Self::create_by`] names one.
     pub fn create(
         &self,
         summary: &str,
         range: Option<(Epoch, Epoch)>,
         tags: &[String],
+    ) -> Result<CreatedMemory> {
+        self.create_by(summary, range, tags, None)
+    }
+
+    /// [`Self::create`], recording who wrote it: `writer` is a Relations
+    /// person selector (the persona label), resolved and written as
+    /// `archive::author` beside the chunk's identity core, so the chunk's id
+    /// is the same with or without it. The memory still belongs to the one
+    /// being; this says only which zooid told it. `None` writes no author:
+    /// it is never guessed from the environment here.
+    pub fn create_by(
+        &self,
+        summary: &str,
+        range: Option<(Epoch, Epoch)>,
+        tags: &[String],
+        writer: Option<&str>,
     ) -> Result<CreatedMemory> {
         if summary.is_empty() {
             bail!("memory summary must not be empty");
@@ -258,6 +275,10 @@ impl Memory {
         let range = range.unwrap_or((now - moment(), now));
         require_duration(range)?;
         self.with_operation(|storage| {
+            let author = writer
+                .map(|writer| crate::relations::operations::resolve_writer(storage.storage, writer))
+                .transpose()
+                .context("resolve the memory's writer")?;
             // Writing an entry reads nothing unless it links to one: the
             // journal stays writable while a foundation is away (2026-11-26).
             // A link resolves against what is here, and a target that could
@@ -273,7 +294,7 @@ impl Memory {
                     }
                 })?
             };
-            let id = publish_text_chunk(storage, references, summary, range, tags, now)?;
+            let id = publish_text_chunk(storage, references, summary, range, tags, now, author)?;
             Ok(CreatedMemory {
                 id,
                 start: range.0,
@@ -425,6 +446,7 @@ fn build_context_cover(
         chunk_overhead,
         raw_memory: false,
         about: about.map(str::to_owned),
+        preferred_author: None,
         filter: filter_q.map(str::to_owned),
         remove: remove_q.map(str::to_owned),
         sim_threshold,
@@ -1523,8 +1545,10 @@ fn respan_seams(storage: MemoryStorage<'_>, dry_run: bool, out: &mut Out<'_>) ->
 /// ctx::reference facts (resolved against the catalog so a dangling hard ref
 /// fails at write time). Soft references `(memory:<from>..<to>)` stay prose.
 /// Neither affects the span: temporal containment is the only hierarchy, and
-/// the given range is stored as typed. Chunks carry no persona or author —
-/// the memory belongs to the one being; only cursors are session-scoped.
+/// the given range is stored as typed. The memory belongs to the one being;
+/// only cursors are session-scoped. Who wrote a chunk is an optional
+/// annotation beside its core ([`memory_model::author_fragment`]); this core
+/// writes none, and `consolidate`'s cursor persona is not taken for one.
 /// `observed_at` is the time of writing ([`memory_model::ChunkDraft`]), never
 /// the range's end: the same text over the same range keeps its id and gains
 /// at most one observation per write.
@@ -1537,7 +1561,15 @@ fn create_chunk(
     observed_at: Epoch,
 ) -> Result<Id> {
     let references = resolve_hard_references(loaded, summary_text)?;
-    publish_text_chunk(storage, references, summary_text, range, tags, observed_at)
+    publish_text_chunk(
+        storage,
+        references,
+        summary_text,
+        range,
+        tags,
+        observed_at,
+        None,
+    )
 }
 
 /// The chunks `summary_text`'s hard references `[text](memory:<hex>)` name.
@@ -1559,6 +1591,7 @@ fn publish_text_chunk(
     range: (Epoch, Epoch),
     tags: &[String],
     observed_at: Epoch,
+    author: Option<Id>,
 ) -> Result<Id> {
     let start_at = clock::point(range.0)?;
     let end_at = clock::point(range.1)?;
@@ -1574,6 +1607,10 @@ fn publish_text_chunk(
         observed_at: BTreeSet::from([observed_at]),
         aliases: BTreeSet::new(),
     })?;
+    let fragment = match author {
+        Some(author) => fragment + memory_model::author_fragment(chunk_id, author),
+        None => fragment,
+    };
     storage.publish_memory(fragment)?;
     Ok(chunk_id)
 }
@@ -2300,6 +2337,16 @@ fn meta(storage: MemoryStorage<'_>, raw: &str, out: &mut Out<'_>) -> Result<()> 
     if !written.is_empty() {
         out.line(format!("written_at: {}", written.join(", ")))?;
     }
+    // Who wrote it, when a writer was recorded. Here and not in ordinary
+    // recall (`memory show`), whose bytes are the summary alone: the wake's
+    // recorded pairs replay that output exactly.
+    let writers = crate::relations::operations::writer_labels(
+        storage.storage,
+        &chunk_writers(space, chunk_id),
+    );
+    if !writers.is_empty() {
+        out.line(format!("written_by: {}", writers.join(", ")))?;
+    }
     // Read-only history. A retraction record or a `supersedes` edge from the
     // old comb is evidence of what was once done; the journal gives neither
     // any ordering or visibility meaning (memories coexist).
@@ -2690,6 +2737,17 @@ fn print_chunk<P: TriblePattern>(
         return emit_image(reader, handle, out);
     }
     bail!("chunk {chunk_id:x} has no summary or image")
+}
+
+/// Who wrote a chunk ([`memory_model::author_fragment`]): every recorded
+/// writer, since two writers of the same text are two observations. Empty
+/// for a chunk that names none, which is as valid as one that does.
+fn chunk_writers<P: TriblePattern>(space: &P, chunk_id: Id) -> BTreeSet<Id> {
+    find!(
+        writer: Id,
+        pattern!(space, [{ chunk_id @ legacy_archive_schema::author: ?writer }])
+    )
+    .collect()
 }
 
 fn fmt_id(id: Id) -> String {
@@ -3354,6 +3412,147 @@ mod tests {
             .into_iter()
             .map(epoch_from_interval)
             .collect()
+    }
+
+    /// A memory written by a persona names that Relations person as its
+    /// `archive::author`, outside the identity core: the id is the one the
+    /// same text gets with no writer, an unnamed writer is never guessed, and
+    /// a chunk without an author still shows, byte for byte as before. Two
+    /// writers of one text are two observations on one chunk (goal 28ea283c).
+    #[test]
+    fn a_memory_records_its_writer_beside_an_unchanged_id() {
+        let pile = TestPile::new();
+        let memory = Memory::with_storage(pile.storage.clone());
+        let person = |label: &str| {
+            crate::relations::operations::Relations::with_storage(pile.storage.clone())
+                .add(
+                    crate::relations::ProfileInput {
+                        label: label.to_owned(),
+                        ..Default::default()
+                    },
+                    None,
+                    &[],
+                )
+                .unwrap()
+                .person
+        };
+        let writer = person("test-writer");
+        let other = person("test-other");
+        let range = parse_time_range("2025-05-01T00:00:00..2025-05-01T01:00:00").unwrap();
+
+        let plain = memory.create("a quiet hour", Some(range), &[]).unwrap().id;
+        let by = memory
+            .create_by("a quiet hour", Some(range), &[], Some("test-writer"))
+            .unwrap()
+            .id;
+        assert_eq!(by, plain, "the writer is not part of the chunk's identity");
+        let alone = memory
+            .create_by("an hour nobody claimed", Some(range), &[], None)
+            .unwrap()
+            .id;
+        memory
+            .create_by("a quiet hour", Some(range), &[], Some("test-other"))
+            .unwrap();
+        assert!(
+            memory
+                .create_by(
+                    "a quiet hour",
+                    Some(range),
+                    &[],
+                    Some("nobody-by-that-name")
+                )
+                .is_err(),
+            "an unknown persona is refused, never written as a guess"
+        );
+
+        let loaded = pile.storage().load().unwrap();
+        assert_eq!(
+            chunk_writers(&loaded.memory.facts, plain),
+            BTreeSet::from([writer, other])
+        );
+        assert!(chunk_writers(&loaded.memory.facts, alone).is_empty());
+
+        // Ordinary recall is the wake pair's output: the summary and one
+        // newline, the same bytes whether or not a writer was recorded. The
+        // writer is metadata, in `memory meta`.
+        for (id, text) in [(plain, "a quiet hour"), (alone, "an hour nobody claimed")] {
+            let shown = run_text(|out| memory.show(&format!("{id:x}"), out));
+            assert_eq!(shown, format!("{text}\n"));
+        }
+        let meta = run_text(|out| memory.meta(&format!("{plain:x}"), out));
+        assert!(
+            meta.lines()
+                .any(|line| line == "written_by: test-writer, test-other"
+                    || line == "written_by: test-other, test-writer"),
+            "{meta}"
+        );
+        let meta = run_text(|out| memory.meta(&format!("{alone:x}"), out));
+        assert!(!meta.contains("written_by"), "{meta}");
+    }
+
+    /// The wake is the reader that matters: two piles that differ only in a
+    /// recorded writer give byte-identical `orient wake --pairs --raw-memory`
+    /// pairs and the same charged diagnostics, for a memory and for a cover
+    /// Knowledge entry (goal 28ea283c).
+    #[test]
+    fn a_recorded_writer_leaves_the_wake_pairs_byte_identical() {
+        let person = Id::new([0x5A; 16]).unwrap();
+        // One signing key for both piles: a Knowledge revision's identity
+        // author is the key, so only the recorded writer may differ.
+        let first = TestPile::new();
+        let second =
+            std::env::temp_dir().join(format!("faculties-memory-cover-{}.pile", ufoid().id));
+        let wake = |authored: bool| {
+            let storage = if authored {
+                File::create(&second).expect("create test pile");
+                crate::storage::Storage::new(second.clone(), Some(first.key.clone()))
+            } else {
+                first.storage.clone()
+            };
+            crate::relations::operations::Relations::with_storage(storage.clone())
+                .add(
+                    crate::relations::ProfileInput {
+                        label: "test-writer".to_owned(),
+                        ..Default::default()
+                    },
+                    Some(person),
+                    &[],
+                )
+                .unwrap();
+            let writer = authored.then_some("test-writer");
+            let range = parse_time_range("2025-06-01T00:00:00..2025-06-01T01:00:00").unwrap();
+            Memory::with_storage(storage.clone())
+                .create_by("an hour worth keeping", Some(range), &[], writer)
+                .unwrap();
+            crate::knowledge::Knowledge::with_storage(storage.clone())
+                .by(writer)
+                .create("a standing page", "Its body.", &["cover".to_owned()], false)
+                .unwrap();
+            let options = crate::orient::WakePairsOptions {
+                raw_memory: true,
+                ..Default::default()
+            };
+            let mut pairs = String::new();
+            let diagnostics = crate::orient::Orient::with_storage(storage.clone())
+                .wake_pairs(
+                    &options,
+                    &mut Out::new(&mut |part| {
+                        if let crate::out::Part::Text { text } = part {
+                            pairs.push_str(&text);
+                        }
+                        Ok(())
+                    }),
+                )
+                .unwrap();
+            (pairs, diagnostics)
+        };
+        let (plain, plain_diagnostics) = wake(false);
+        let (authored, authored_diagnostics) = wake(true);
+        assert!(plain.contains("an hour worth keeping"), "{plain}");
+        assert!(plain.contains("Its body."), "{plain}");
+        assert_eq!(authored, plain);
+        assert_eq!(authored_diagnostics, plain_diagnostics);
+        let _ = std::fs::remove_file(&second);
     }
 
     /// `create` with a range, `image` and `consolidate` record when they were

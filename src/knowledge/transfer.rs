@@ -581,10 +581,12 @@ pub(super) fn transfer(
     let source = KnowledgeStorage {
         storage: source,
         notes: None,
+        writer: None,
     };
     let destination = KnowledgeStorage {
         storage: destination,
         notes: None,
+        writer: None,
     };
     let mut stage = stage_source(source, source_files, revision, options)?;
     if !stage.files.is_empty() && !destination_files {

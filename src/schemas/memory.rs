@@ -69,9 +69,10 @@ pub mod archive_import_schema {
 /// Comb-practice cursor state (replay positions, consolidation edge).
 ///
 /// Cursors are PERSONA-SCOPED bookkeeping for the remembering practice —
-/// the memories themselves are never persona-scoped: chunks carry no author
-/// or persona attribute, and every reader reads all of them. One being, one
-/// memory; many sessions, many cursors.
+/// the memories themselves are never persona-scoped: every reader reads all
+/// of them. One being, one memory; many sessions, many cursors. A chunk may
+/// say which zooid wrote it (`archive::author`, an annotation outside its
+/// identity), but that is authorship, not a scope: it filters nothing.
 ///
 /// Cursor snapshots form an intrinsic `metadata::supersedes` DAG per
 /// (stream, persona). Readers expose concurrent heads until a later snapshot

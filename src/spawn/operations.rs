@@ -31,6 +31,7 @@ use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
 use triblespace::prelude::*;
 
 use super::cover::{self, CoverRecord, MISTRAL_CONTEXT_TOKENS, PLAIN_MEMORY_CHARS};
+use super::hosted;
 use super::{Exit, HostKey, IntervalValue, Reported, RunFacts, ScriptFacts, TextHandle};
 use crate::goals::{Goals, NoteOptions};
 use crate::orient::WakeTint;
@@ -40,7 +41,8 @@ use crate::schemas::archive::archive as archive_attrs;
 use crate::schemas::imagine::imagine as imagine_attrs;
 use crate::schemas::spawn::{
     spawn as attrs, DEFAULT_SCOPE_ID, KIND_OUTCOME, KIND_REQUEST, KIND_RUN, KIND_SPAWN,
-    OUTCOME_ACCEPTED, OUTCOME_REFUSED, OUTCOME_RUNNING, OUTCOME_TERMINAL, TAG_RESIDENT_RUN,
+    OUTCOME_ACCEPTED, OUTCOME_REFUSED, OUTCOME_RUNNING, OUTCOME_TERMINAL, TAG_LIMIT_ENDED_RUN,
+    TAG_RESIDENT_RUN,
 };
 use crate::storage::{AcquiringReader, FactArchive, FacultySnapshot, Storage};
 
@@ -221,15 +223,20 @@ pub trait Renderer: Send + Sync {
     /// Scores the memory cover's recollections against a topic. Its own
     /// step, so a launch can tell a tint that failed from a wake that did.
     fn tint(&self, storage: &Storage, about: &str) -> Result<WakeTint>;
-    /// Render one wake. `memory_chars` is the journal's budget; a task's Knowledge
-    /// readings come beside it, in an allowance of their own. Zero measures the
-    /// fixed sections for cover sizing.
-    /// A personal wake without a tint carries the complete standing beliefs.
+    /// Render one wake. `memory_chars` is the journal's budget. Supplemental
+    /// Knowledge readings have their own allowance. Zero measures the fixed
+    /// sections for cover sizing.
+    /// A wake without a tint carries the complete standing beliefs.
+    /// `preferred_author` is the zooid whose own memories and knowledge a
+    /// successor life's wake prefers (JP, 29 Nov: "tinted towards that
+    /// previous zooid"): `Some` only for a resident's next life, `None`
+    /// for every first wake and every task cover. A preference, never a cut.
     fn wake(
         &self,
         storage: &Storage,
         tint: Option<&WakeTint>,
         memory_chars: usize,
+        preferred_author: Option<Id>,
     ) -> Result<String>;
 }
 
@@ -248,6 +255,7 @@ impl Renderer for LibraryRenderer {
         storage: &Storage,
         tint: Option<&WakeTint>,
         memory_chars: usize,
+        preferred_author: Option<Id>,
     ) -> Result<String> {
         let orient = crate::orient::Orient::with_storage(storage.clone());
         let mut text = String::new();
@@ -257,13 +265,13 @@ impl Renderer for LibraryRenderer {
             }
             Ok(())
         };
-        // No persona: the wake is the shared self, and a launch records no
-        // presentation for anyone.
+        // The launch selects recall without recording a presentation.
         orient.wake_unpresented(
             None,
             &crate::orient::WakeOptions {
                 chars: memory_chars,
                 tint: tint.cloned(),
+                preferred_author,
                 ..Default::default()
             },
             &mut Out::new(&mut collect),
@@ -934,16 +942,18 @@ pub struct RunRequest {
 }
 
 /// Who a launch makes the zooid: the name it is given instead of the one
-/// its brief hashes to, and whether it is resident, its persona outliving
-/// each run. The default asks neither.
+/// its brief hashes to, and whether it asked to be resident. The default
+/// asks neither.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ZooidWish {
     /// `--name`: the name of a zooid that has none stored yet. One that has
     /// a name keeps it; a different one refuses.
     pub name: Option<String>,
-    /// `--resident`: settlement never retires the persona, a launch refuses
-    /// only while the zooid's unit runs, and each fresh life wakes into a
-    /// window's wake.
+    /// `--resident`: recorded on the run (`TAG_RESIDENT_RUN`) and nothing
+    /// more. No lifecycle decision reads it: every zooid's persona is
+    /// retired only at rest (a despawn or `declare --rest`), and every life
+    /// that ends cleanly at its limit, on its provider's recorded capacity
+    /// evidence, gets a next one.
     pub resident: bool,
     /// The life whose end starts this one by itself: set only by
     /// [`Spawn::next_life`], and recorded on the run
@@ -1047,6 +1057,7 @@ fn lived(view: &RunView) -> Option<String> {
         .filter(|bytes| *bytes > 0);
     match bound {
         Some(bytes) => Some(format!("a settlement bound {bytes} bytes of it")),
+        None if view.limit_ended => Some("the provider recorded a capacity end".to_owned()),
         None => (!view.report.is_empty()).then(|| "it replied".to_owned()),
     }
 }
@@ -1256,6 +1267,9 @@ pub struct RunView {
     /// The life whose end started this one by itself
     /// ([`attrs::previous_life`]); none for a run started by hand.
     pub previous_life: Vec<Id>,
+    /// Its own life-limit hook ended it ([`TAG_LIMIT_ENDED_RUN`]): read
+    /// only by [`ended_clean`].
+    pub limit_ended: bool,
 }
 
 /// A BLAKE3 digest as the pile stores it.
@@ -1587,8 +1601,10 @@ pub struct FeedRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FeedEnd {
     /// The life is past its limit: the agent's input is closed, so it ends
-    /// once its last reply is written.
+    /// once its turn under way, if any, has ended. Nothing is asked of it.
     LifeOver,
+    /// The zooid despawned during this life: its input is closed.
+    Despawned,
     /// A write failed: the agent no longer reads.
     AgentGone,
     /// The requested number of reads.
@@ -1829,10 +1845,15 @@ impl Spawn {
         provider: Provider,
         model: Option<&str>,
         tint: Option<&WakeTint>,
+        preferred_author: Option<Id>,
         wish: CoverWish,
         assemble: &dyn Fn(&str) -> String,
     ) -> Result<(String, String, Option<CoverRecord>)> {
-        let wake = |memory_chars: usize| self.renderer.wake(&self.storage, tint, memory_chars);
+        let wake = |memory_chars| {
+            self.renderer
+                .wake(&self.storage, tint, memory_chars, preferred_author)
+        };
+        let has_readings = tint.is_some() || preferred_author.is_some();
         let Some(percent) = wish.percent else {
             let delivered = wake(PLAIN_MEMORY_CHARS)?;
             let prompt = assemble(&delivered);
@@ -1887,9 +1908,10 @@ impl Spawn {
             let smaller = cover::reduced_budget(rendered, estimate, aim, ratio);
             // What was rendered over the fixed sections is journal and
             // readings together; a task's wake has both.
-            let smaller = match tint {
-                Some(_) => cover::journal_budget(smaller),
-                None => smaller,
+            let smaller = if has_readings {
+                cover::journal_budget(smaller)
+            } else {
+                smaller
             };
             let again = wake(smaller)?;
             let again_prompt = assemble(&again);
@@ -1921,12 +1943,13 @@ impl Spawn {
             estimate = again_estimate;
         }
         let cover_chars = delivered.chars().count();
-        let readings = match tint {
-            Some(_) => format!(
+        let readings = if has_readings {
+            format!(
                 " and up to {} for Knowledge readings",
                 crate::knowledge::recall::readings_allowance(budget)
-            ),
-            None => String::new(),
+            )
+        } else {
+            String::new()
         };
         let mut summary = format!(
             "cover {percent}% of a {} token window ({}): target {target} characters at {ratio} \
@@ -2651,13 +2674,6 @@ impl Spawn {
         if cover_wish.window == Some(0) {
             bail!("--window 0 is not a context window");
         }
-        if zooid.resident && cover_wish.percent.is_some() {
-            bail!(
-                "a resident zooid wakes into a window's wake ({} journal characters), never a \
-                 smaller cover: --cover and --resident do not go together",
-                crate::orient::WAKE_CHARS
-            );
-        }
         if let Some(name) = &zooid.name {
             super::given_name(name)?;
         }
@@ -2691,8 +2707,6 @@ impl Spawn {
         let mcp_config = launch.file(&name, "mcp.json");
         let settings = launch.file(&name, "settings.json");
         super::require_unit_safe("settings", &settings.display().to_string())?;
-        let codex_home = launch.file(&name, "codex");
-        super::require_unit_safe("codex home", &codex_home.display().to_string())?;
         let agy_home = launch.file(&name, "agy");
         super::require_unit_safe("agy home", &agy_home.display().to_string())?;
         if provider == Provider::Agy {
@@ -2763,40 +2777,28 @@ impl Spawn {
             );
         }
         // Whether this launch made the persona live: only then does a launch
-        // that never started retire it again. A resident adopts a live one.
+        // that never started retire it again. A launch adopts a live one: no
+        // kind of zooid is special (JP, 29 Nov), so every persona outlives
+        // its runs until the zooid rests.
         let mut revived = true;
         let persona = match relations.person_state(&name)? {
-            Some(state) if !state.retired && zooid.resident => {
-                // A resident's persona is live between its lives: what must
-                // not happen twice is the unit.
+            Some(state) if !state.retired => {
+                // A persona is live between its lives: what must not happen
+                // twice is the unit.
                 match self.launcher.state(&unit) {
                     Ok(unit_state) if !is_running(&unit_state) => {
                         revived = false;
                         state.person
                     }
                     Ok(unit_state) => bail!(
-                        "{name} is running: unit {unit} is {unit_state}. A resident's next life \
-                         starts once this one has ended and settled."
+                        "{name} is running: unit {unit} is {unit_state}. Its next life starts \
+                         once this one has ended and settled."
                     ),
                     Err(error) => bail!(
                         "whether {name}'s unit {unit} runs is unknown ({error:#}); nothing was \
                          started"
                     ),
                 }
-            }
-            Some(state) if !state.retired => {
-                let unit_state = self
-                    .launcher
-                    .state(&unit)
-                    .unwrap_or_else(|error| format!("unreadable ({error:#})"));
-                bail!(
-                    "{name} is still running: its persona {:x} is live (unit {unit} is \
-                     {unit_state}). Settlement retires it once the spawner is messaged; if the \
-                     unit is gone and its settlement failed, run the settle line of {} again, \
-                     or `relations retire {name}`.",
-                    state.person,
-                    script_path.display()
-                );
             }
             Some(state) => {
                 relations.unretire(&name)?;
@@ -2809,8 +2811,7 @@ impl Spawn {
                             label: name.clone(),
                             affinities: vec!["zooid".to_owned()],
                             note: Some(format!(
-                                "{} zooid spawned from brief {}.",
-                                if zooid.resident { "Resident" } else { "Task" },
+                                "Zooid spawned from brief {}.",
                                 super::handle_text(brief_handle)
                             )),
                             ..Default::default()
@@ -2832,7 +2833,7 @@ impl Spawn {
                 scores: None,
                 ..Default::default()
             };
-            let (tint, lexical_fallback) = if about.trim().is_empty() || zooid.resident {
+            let (mut tint, lexical_fallback) = if about.trim().is_empty() {
                 (lexical(), None)
             } else {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2852,44 +2853,56 @@ impl Spawn {
                     ),
                 }
             };
-            // A fed resident hears colony news between its turns.
-            let fed = zooid.resident && provider == Provider::Agy;
+            tint.keep_standing_beliefs = true;
+            let tint = (!about.trim().is_empty()).then_some(&tint);
+            let preferred_author = zooid.previous_life.map(|_| persona);
+            // Every agy zooid is fed: it hears colony news between its
+            // turns, and its life is measured, so it can go on at its limit.
+            let fed = provider == Provider::Agy;
             // Every agy run reads its wake by tools: agy cuts one user event
             // and non-fed agy takes its prompt as one `--print=` argument
             // (under Linux's per-arg limit), whereas a whole wake is several
             // times larger.
             let wake_by_files = provider == Provider::Agy;
-            let preamble = if zooid.resident {
-                super::resident_preamble(&name, spawner_label, fed, wake_by_files)
-            } else {
-                super::preamble(
-                    &name,
-                    spawner_label,
-                    provider == Provider::Local,
-                    wake_by_files,
-                )
+            // A next life is told its predecessor: which run, where its
+            // conversation is archived, and how to read what of it has not
+            // become memories or knowledge.
+            let previous = match zooid.previous_life {
+                Some(previous) => {
+                    let locators = self
+                        .show(&name)?
+                        .runs
+                        .into_iter()
+                        .find(|life| life.id == previous)
+                        .map(|life| life.source_locator)
+                        .unwrap_or_default();
+                    Some(super::PreviousLife {
+                        run: previous,
+                        locators,
+                    })
+                }
+                _ => None,
             };
+            let preamble = super::preamble(
+                &name,
+                spawner_label,
+                provider == Provider::Local,
+                fed,
+                wake_by_files,
+                previous.as_ref(),
+            );
             let assemble = |wake: &str| super::assemble_prompt(wake, &preamble, &brief.text);
             // A local executor reads its own wake: its first input is the rest.
             let first_input = (provider == Provider::Local)
                 .then(|| super::assemble_brief(&preamble, &brief.text));
-            // A resident wakes as a window does: the personal wake, untinted,
-            // at its full size. A task zooid's cover is tinted by its brief.
-            let (wake, prompt, cover) = if zooid.resident {
-                let wake = self
-                    .renderer
-                    .wake(&self.storage, None, crate::orient::WAKE_CHARS)?;
-                let prompt = assemble(&wake);
-                (wake, prompt, None)
-            } else {
-                self.size_cover(
-                    provider,
-                    model.as_deref(),
-                    Some(&tint),
-                    cover_wish,
-                    &assemble,
-                )?
-            };
+            let (wake, prompt, cover) = self.size_cover(
+                provider,
+                model.as_deref(),
+                tint,
+                preferred_author,
+                cover_wish,
+                &assemble,
+            )?;
             // A local executor that names {resume} continues the zooid's own
             // history. Where it ends is read from the archive; a lookup that
             // refuses fails the launch rather than starting the zooid fresh.
@@ -2952,10 +2965,15 @@ impl Spawn {
                 Provider::Agy => format!("{provider_reason}; {}", agy_resume.reason),
                 _ => provider_reason.clone(),
             };
-            // A resident's fresh life starts only once its previous life is
-            // archived: what it lived is in the archive before a new context
-            // forgets it.
-            if zooid.resident && agy_resume.conversation.is_none() {
+            // A zooid that goes on starts a fresh life only once its
+            // previous life is archived: what it lived is in the archive
+            // before a new context forgets it. It goes on when its persona is
+            // live (adopted by this launch), and always when this is a next
+            // life, whose first input names the predecessor's tail to read:
+            // that tail must be archived even if the persona was revived. One
+            // woken from rest by hand (a retired persona revived, no
+            // predecessor named) starts fresh. No kind of zooid plays a part.
+            if (!revived || zooid.previous_life.is_some()) && agy_resume.conversation.is_none() {
                 if let Err(why) = self.previous_life_archived(persona) {
                     bail!("{name}'s next life was not started: {why}");
                 }
@@ -2981,6 +2999,13 @@ impl Spawn {
                 previous_life: zooid.previous_life,
             });
             let claude_session = (provider == Provider::Claude).then(|| claude_session_for(run));
+            let codex_home = if provider == Provider::Codex {
+                let home = hosted::codex_home(&launch.state_dir, &name, run);
+                super::require_unit_safe("codex home", &home.display().to_string())?;
+                home
+            } else {
+                PathBuf::new()
+            };
             let text = |path: &Path| path.display().to_string();
             let vibe_home = if provider == Provider::Mistral {
                 std::fs::create_dir_all(&launch.state_dir)?;
@@ -3264,7 +3289,9 @@ impl Spawn {
                 );
             }
         };
-        let (already_ended, earlier_message, local, agent, resumed_at) =
+        let claude_session = claude_session_for(run);
+        let claude_locator = format!("session/{claude_session}");
+        let (already_ended, earlier_message, local, agent, resumed_at, bound_claude_session) =
             self.observe(|facts, reader| {
                 Ok((
                 find!(at: IntervalValue, pattern!(facts, [{ run @ metadata::finished_at: ?at }]))
@@ -3288,6 +3315,9 @@ impl Spawn {
                 )
                 .next()
                 .and_then(|count| count.try_from_inline::<u64>().ok()),
+                exists!(pattern!(facts, [{ run @
+                    crate::schemas::blockdag::source_projection::source_locator: claude_locator.as_str(),
+                }])),
             ))
             })?;
         let (agent, agent_model) = agent;
@@ -3343,20 +3373,31 @@ impl Spawn {
             ..request.clone()
         };
         // A hosted run's report or a local run's closing message. Either is
-        // optional: no file, or an empty one, records none, and how the run
-        // ended is its exit alone.
+        // optional: no file, or an empty one, records none. A positive
+        // capacity result is end evidence and adds no closing report.
         let mut report_handle = None;
         if !already_ended {
             let mut reported = Reported::default();
+            let mut claude_capacity = false;
             let report = match &request.report {
                 Some(path) => match std::fs::read(path) {
                     Ok(bytes) if bytes.is_empty() => None,
-                    Ok(bytes) => self.read_report(
-                        &bytes,
-                        agent.as_deref(),
-                        agent_model.as_deref(),
-                        &mut reported,
-                    ),
+                    Ok(bytes) => {
+                        claude_capacity = agent.as_deref() == Some(Provider::Claude.name())
+                            && bound_claude_session
+                            && hosted::claude_context_limit(&bytes, &claude_session, &request.exit);
+                        let report = self.read_report(
+                            &bytes,
+                            agent.as_deref(),
+                            agent_model.as_deref(),
+                            &mut reported,
+                        );
+                        if claude_capacity {
+                            None
+                        } else {
+                            report
+                        }
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                     Err(error) => {
                         return Err(error).with_context(|| format!("read {}", path.display()));
@@ -3389,12 +3430,23 @@ impl Spawn {
                 // conversation's transcript: what the cover cost. A run that
                 // continued the conversation counts its own first call, the
                 // first after the bytes the transcript held at its launch.
+                // The conversation its result named; without a result
+                // (a life can end with no result event), the one the run
+                // continued, or the one conversation of the zooid that
+                // changed since the run started, as the feeder reads it.
+                let home = self.launch.file(&request.name, "agy");
                 let conversation = reported
                     .source_locator
                     .as_deref()
-                    .and_then(|locator| locator.strip_prefix("session/"));
-                if let Some(conversation) = conversation {
-                    let home = self.launch.file(&request.name, "agy");
+                    .and_then(|locator| locator.strip_prefix("session/"))
+                    .map(str::to_owned)
+                    .or_else(|| match self.run_started(run) {
+                        Ok(Some((started, continued))) => {
+                            conversation_of(&home, continued.as_deref(), started)
+                        }
+                        _ => None,
+                    });
+                if let Some(conversation) = conversation.as_deref() {
                     if let Ok(path) = super::agy::transcript(&home, conversation) {
                         if let Ok(text) = std::fs::read_to_string(&path) {
                             let own = usize::try_from(resumed_at.unwrap_or(0))
@@ -3415,11 +3467,24 @@ impl Spawn {
                                 self.launch.agy_window,
                             );
                             if life.over {
-                                let observed = entity! { ExclusiveId::force_ref(&run) @
-                                    attrs::life_occupancy: life.occupancy,
-                                    attrs::life_limit: life.limit,
-                                };
-                                if let Err(error) = self.publish(observed.into()) {
+                                let mut observed: Fragment =
+                                    entity! { ExclusiveId::force_ref(&run) @
+                                        attrs::life_occupancy: life.occupancy,
+                                        attrs::life_limit: life.limit,
+                                    }
+                                    .into();
+                                // The limit hook ended it: its marker in
+                                // agy's own result, and an exit, not a
+                                // kill. [`ended_by_its_limit`] reads it.
+                                if reported.limit_marker
+                                    && request.exit.code.is_some()
+                                    && request.exit.signal.is_none()
+                                {
+                                    observed += entity! { ExclusiveId::force_ref(&run) @
+                                        metadata::tag: TAG_LIMIT_ENDED_RUN,
+                                    };
+                                }
+                                if let Err(error) = self.publish(observed) {
                                     failures.push(
                                         error.context("record that the life ended at its limit"),
                                     );
@@ -3429,7 +3494,7 @@ impl Spawn {
                     }
                 }
             }
-            let (fragment, handle) = super::settlement_fragment(
+            let (mut fragment, handle) = super::settlement_fragment(
                 run,
                 crate::clock::point_now()?,
                 &request.exit,
@@ -3437,21 +3502,46 @@ impl Spawn {
                 usage.as_ref(),
                 &reported,
             );
+            if claude_capacity {
+                fragment += entity! { ExclusiveId::force_ref(&run) @
+                    metadata::tag: TAG_LIMIT_ENDED_RUN,
+                };
+            }
             report_handle = handle;
             if let Err(error) = self.publish(fragment) {
                 failures.push(error.context("record the run's end"));
             }
         }
-        // What the pile now says about the run is what the message reports,
-        // so a repeated settlement describes the end that was recorded.
-        let recorded = self.observe(|facts, reader| {
-            let started = find!(
-                at: IntervalValue,
-                pattern!(facts, [{ run @ metadata::started_at: ?at }])
-            )
-            .next();
-            Ok(started.map(|started| run_view(facts, reader, run, started)))
-        });
+        let read_run = || {
+            self.observe(|facts, reader| {
+                let started = find!(
+                    at: IntervalValue,
+                    pattern!(facts, [{ run @ metadata::started_at: ?at }])
+                )
+                .next();
+                Ok(started.map(|started| run_view(facts, reader, run, started)))
+            })
+        };
+        let recorded = read_run();
+        // The run's conversation goes into the archive as it ends, whatever
+        // the end: a failure is its own line, never the run's result.
+        let archived = match (agent.as_deref(), &recorded) {
+            (Some(agent), Ok(Some(view))) => {
+                let (sentence, lost) =
+                    self.archive_run(&request.name, agent, view, newer.as_deref());
+                failures.extend(lost);
+                sentence
+            }
+            _ => String::new(),
+        };
+        // The notice and the waiter use the archive evidence from this
+        // settlement, including a successful retry of a previously missing
+        // source. An already archived run has its evidence in the first read.
+        let recorded = if matches!(&recorded, Ok(Some(view)) if view.archive_imported.is_empty()) {
+            read_run()
+        } else {
+            recorded
+        };
         let (spawner, end, clean, report) = match &recorded {
             Ok(Some(view)) => (
                 view.spawner.first().copied(),
@@ -3475,22 +3565,14 @@ impl Spawn {
                 )
             }
         };
-        // The run's conversation goes into the archive as it ends, whatever
-        // the end: a failure is its own line, never the run's result.
-        let archived = match (agent.as_deref(), &recorded) {
-            (Some(agent), Ok(Some(view))) => {
-                let (sentence, lost) =
-                    self.archive_run(&request.name, agent, view, newer.as_deref());
-                failures.extend(lost);
-                sentence
-            }
-            _ => String::new(),
-        };
-        // A resident's life that ended at its limit goes on by itself: the
-        // waiter is started once, by the settlement that messages, and the
-        // message says what follows.
+        // A retry that completes an archive can make the life due after its
+        // notice has already gone. The fixed-name waiter and next-life's
+        // zooid lock still admit at most one successor.
         let next_life = match &recorded {
-            Ok(Some(view)) if view.resident && earlier_message.is_none() => {
+            Ok(Some(view))
+                if earlier_message.is_none()
+                    || (ended_by_its_limit(view) && !view.archive_imported.is_empty()) =>
+            {
                 self.start_next_life(&request.name, run)
             }
             _ => String::new(),
@@ -3511,11 +3593,17 @@ impl Spawn {
                         }
                         _ => String::new(),
                     };
+                    let at_limit = matches!(&recorded, Ok(Some(view)) if
+                            !view.life_occupancy.is_empty() || view.limit_ended);
+                    let despawned = match &recorded {
+                        Ok(Some(view)) => self.despawn_text(&request.name, view),
+                        _ => String::new(),
+                    };
                     let text = format!(
-                        "{} finished, {end}, {}. `zooid show {}` reads it.{life}{next_life}{}\
-                         {archived}",
+                        "{} finished, {end}, {}. `zooid show {}` reads it.{life}{despawned}\
+                         {next_life}{}{archived}",
                         request.name,
-                        lifecycle_text(local, report, clean),
+                        lifecycle_text(local, report, clean, at_limit),
                         request.name,
                         self.unread_note(&request.name)
                     );
@@ -3555,9 +3643,17 @@ impl Spawn {
                 }
             }
         }
-        // A resident's persona outlives each run; one whose run cannot be
-        // read back is not retired either, as it might be a resident's.
-        let resident = !matches!(&recorded, Ok(Some(view)) if !view.resident);
+        // A persona outlives each run until its zooid rests: settlement
+        // retires it only when the zooid's one standing declaration is at
+        // rest (a despawn, or `declare --rest`). No kind of zooid decides
+        // it, and one whose declarations cannot be read is not retired.
+        let resident =
+            !self
+                .show(&request.name)
+                .is_ok_and(|view| match view.declared.heads.as_slice() {
+                    [head] => matches!(head.single_place(), Ok(super::Place::Rest)),
+                    _ => false,
+                });
         // A replayed settlement (to retry its archive import, say) must not
         // retire a persona that a newer run of the same zooid revived; one
         // that cannot tell does not retire it either.
@@ -3633,6 +3729,12 @@ impl Spawn {
                 .map(|conversation| format!("session/{conversation}"));
             if result.usage != super::Usage::default() {
                 reported.usage = Some(result.usage.clone());
+            }
+            if super::agy::ended_by_limit(&result) {
+                // The hook ended the life: its marker is the enforcer's
+                // record, not the zooid's last reply.
+                reported.limit_marker = true;
+                return None;
             }
             return match (result.response, result.error) {
                 (Some(text), _) if !text.is_empty() => Some(text),
@@ -3750,6 +3852,42 @@ impl Spawn {
         )
     }
 
+    /// The notice's sentence for a life its zooid despawned during: who
+    /// said it and the report, when one was given; nothing otherwise.
+    fn despawn_text(&self, name: &str, run: &RunView) -> String {
+        let Some((since, _)) = run
+            .started
+            .and_then(|at| at.try_from_inline::<(Epoch, Epoch)>().ok())
+        else {
+            return String::new();
+        };
+        let Ok(view) = self.show(name) else {
+            return String::new();
+        };
+        let Some(head) = view.declared.despawned_since(since) else {
+            return String::new();
+        };
+        let who = if head
+            .author
+            .iter()
+            .any(|author| run.persona.contains(author))
+        {
+            "by its own word".to_owned()
+        } else {
+            format!("by {}", ids(&head.author))
+        };
+        let report = match head.report.as_slice() {
+            [] => "with no report.".to_owned(),
+            [report] => format!("with its report:\n{report}\n"),
+            several => format!(
+                "with {} reports:\n{}\n",
+                several.len(),
+                several.join("\n---\n")
+            ),
+        };
+        format!(" It despawned {who} (declaration {:x}), {report}", head.id)
+    }
+
     /// One spawn by its name, over every foundation or refused: declaring
     /// decides on the heads this reads.
     /// Start the waiter for `name`'s next life when its ended life `run` is
@@ -3854,7 +3992,9 @@ impl Spawn {
                 cover: CoverWish::default(),
                 zooid: ZooidWish {
                     name: Some(name.to_owned()),
-                    resident: true,
+                    // The predecessor's historical flag, carried as it was;
+                    // no lifecycle decision reads it.
+                    resident: life.resident,
                     previous_life: Some(after),
                 },
             };
@@ -4247,6 +4387,12 @@ impl Spawn {
                     .rposition(|&byte| byte == b'\n')
                     .map_or(0, |at| at + 1);
                 let withheld = (bytes.len() - end) as u64;
+                if end == 0
+                    && view.limit_ended
+                    && found.source == crate::archive::ImportSource::ClaudeCode
+                {
+                    return Err("The Claude capacity result has no complete transcript record to archive yet.".to_owned());
+                }
                 let end = end as u64;
                 let digest = digest_of(&bytes.as_ref()[..end as usize]);
                 let bound = entity! { ExclusiveId::force_ref(&view.id) @
@@ -4281,9 +4427,13 @@ impl Spawn {
         };
         // What the archive holds is recorded only once it holds it: a fresh
         // life of a resident waits for this.
-        let imported_fact = |end: u64| {
+        let imported_fact = |end: u64, codex_capacity: bool| {
             self.publish(
-                entity! { ExclusiveId::force_ref(&view.id) @ attrs::archive_imported: end }.into(),
+                entity! { ExclusiveId::force_ref(&view.id) @
+                    attrs::archive_imported: end,
+                    metadata::tag?: codex_capacity.then_some(TAG_LIMIT_ENDED_RUN),
+                }
+                .into(),
             )
             .map_err(|error| {
                 format!(
@@ -4293,7 +4443,7 @@ impl Spawn {
             })
         };
         if end == 0 {
-            imported_fact(0)?;
+            imported_fact(0, false)?;
             return Ok(format!(
                 "Its conversation {conversation} has no complete line to archive.{tail}"
             ));
@@ -4316,7 +4466,12 @@ impl Spawn {
         // same pieces, which add nothing new.
         match imported {
             Ok(pieces) => {
-                imported_fact(end)?;
+                let codex_capacity = found.source == crate::archive::ImportSource::Codex
+                    && is_provider_failure(view)
+                    && pieces > 0
+                    && withheld == 0
+                    && hosted::codex_context_limit(&bytes.as_ref()[..end as usize]);
+                imported_fact(end, codex_capacity)?;
                 Ok(format!(
                     "Its conversation {conversation} was archived ({pieces} pieces, {end} bytes).{tail}"
                 ))
@@ -4386,7 +4541,7 @@ impl Spawn {
     ///   claude's projects.
     /// - mistral: uses the launch's Vibe home and a multi-document reader
     ///   ([`Self::archive_vibe_run`]).
-    /// - codex: ingest-sessions locates rollouts.
+    /// - codex: the top-level exec rollout in this run's own CODEX_HOME.
     /// - local: Drive archives as it lives.
     fn run_transcript(
         &self,
@@ -4397,6 +4552,9 @@ impl Spawn {
     ) -> Located {
         if agent == Provider::Mistral.name() {
             return Located::Vibe;
+        }
+        if agent == Provider::Codex.name() {
+            return self.codex_run_transcript(name, view);
         }
         let sessions: Vec<&str> = view
             .source_locator
@@ -4465,6 +4623,47 @@ impl Spawn {
             conversation,
             path,
             source: crate::archive::ImportSource::Agy,
+        })
+    }
+
+    fn codex_run_transcript(&self, name: &str, view: &RunView) -> Located {
+        let home = hosted::codex_home(&self.launch.state_dir, name, view.id);
+        let locate = || -> Result<Located> {
+            // Old launches shared a home and carry no exact run binding.
+            if !home.try_exists().context("inspect this run's Codex home")? {
+                return Ok(Located::Outside);
+            }
+            let Some(rollout) = hosted::codex_rollout(&home)? else {
+                return Ok(if view.source_locator.is_empty() {
+                    Located::Nothing("Its own Codex home contains no exec rollout.".to_owned())
+                } else {
+                    Located::Refused("Its bound Codex rollout could not be found.".to_owned())
+                });
+            };
+            let locator = format!("session/{}", rollout.session);
+            match view.source_locator.as_slice() {
+                [] => {
+                    let mut fragment = Fragment::empty();
+                    let text = fragment.put::<blobencodings::UTF8String, _>(locator);
+                    fragment += entity! { ExclusiveId::force_ref(&view.id) @
+                        crate::schemas::blockdag::source_projection::source_locator: text,
+                    };
+                    self.publish(fragment)
+                        .context("record this run's Codex session")?;
+                }
+                [held] if held == &locator => {}
+                _ => bail!("the Codex rollout differs from this run's recorded session"),
+            }
+            Ok(Located::Found(RunTranscript {
+                conversation: rollout.session,
+                path: rollout.path,
+                source: crate::archive::ImportSource::Codex,
+            }))
+        };
+        locate().unwrap_or_else(|error| {
+            Located::Refused(format!(
+                "Locating the run's Codex rollout failed ({error:#}); settling again retries it."
+            ))
         })
     }
 
@@ -4669,9 +4868,10 @@ impl Spawn {
     /// receipt is written.
     ///
     /// Before every read the life is checked: once the conversation is past
-    /// its limit the feeder tells the life so and ends, closing the agent's
-    /// input. A failed write means the agent is gone. A failed read is
-    /// logged and tried again at the next one.
+    /// its limit, or the zooid despawned after the run started, the feeder
+    /// ends, closing the agent's input, and sends nothing more. A failed
+    /// write means the agent is gone. A failed read is logged and tried
+    /// again at the next one.
     ///
     /// The feeder holds one store for its life, as a long-lived MCP server
     /// does: an open of a live pile costs seconds and takes its lock, and a
@@ -4712,11 +4912,22 @@ impl Spawn {
             if let Some((started, continued)) = &started {
                 let started = *started;
                 if self.life_over(&home, continued.as_deref(), started, &wake) {
-                    // The hooks tell a turn that is under way; a life that
-                    // crossed its limit as a turn ended hears it here, once,
-                    // before its input closes.
-                    let _ = send(out, &super::agy::life_over_input());
+                    // Running out of context is no goodbye: the input
+                    // closes and nothing is asked for. A turn under way is
+                    // ended by the hooks; a life that crossed its limit as
+                    // a turn ended simply ends here.
                     return Ok(FeedEnd::LifeOver);
+                }
+                // A zooid that despawned during this life, by its own word or
+                // its spawner's, is fed nothing more: its input closes, its
+                // turn ends, and no next life starts.
+                match self.despawned_since(&request.name, started) {
+                    Ok(Some(_)) => return Ok(FeedEnd::Despawned),
+                    Ok(None) => {}
+                    Err(error) => eprintln!(
+                        "zooid feed {}: reading whether it despawned failed: {error:#}",
+                        request.name
+                    ),
                 }
                 match self.news.news(&self.storage, &request.name) {
                     Ok(items) => {
@@ -4779,20 +4990,11 @@ impl Spawn {
         })
     }
 
-    /// Whether the conversation of a run is past its life limit: the one
-    /// the run `continued`, or the one conversation in the zooid's home that
-    /// changed since the run started. None found, or several, is not over.
+    /// Whether the conversation of a run is past its life limit
+    /// ([`conversation_of`]). None found, or several, is not over.
     fn life_over(&self, home: &Path, continued: Option<&str>, started: Epoch, wake: &Path) -> bool {
-        let conversation = match continued {
-            Some(conversation) => conversation.to_owned(),
-            None => {
-                let since = std::time::SystemTime::UNIX_EPOCH
-                    + std::time::Duration::from_secs_f64(started.to_unix_seconds().max(0.0));
-                match super::agy::conversations_changed_since(home, |at| at >= since) {
-                    Ok(found) if found.len() == 1 => found.into_iter().next().expect("one"),
-                    _ => return false,
-                }
-            }
+        let Some(conversation) = conversation_of(home, continued, started) else {
+            return false;
         };
         matches!(
             super::agy::read_life(home, Some(&conversation), self.launch.agy_window, wake),
@@ -5385,6 +5587,7 @@ fn run_view<R: BlobStoreGet + ?Sized>(
             .collect(),
         ),
         resident: exists!(pattern!(facts, [{ run @ metadata::tag: TAG_RESIDENT_RUN }])),
+        limit_ended: exists!(pattern!(facts, [{ run @ metadata::tag: TAG_LIMIT_ENDED_RUN }])),
         life_occupancy: counts(
             find!(
                 count: Inline<inlineencodings::U256BE>,
@@ -5547,15 +5750,31 @@ pub fn describe_end(run: &RunView) -> String {
     {
         return format!("{end}, {}", super::RUNTIME_LIMIT_NOTE);
     }
+    if run.limit_ended && has_hosted_capacity_adapter(run) && is_provider_failure(run) {
+        let archive = if reached_its_limit(run).is_ok() {
+            "a clean end"
+        } else {
+            "predecessor archive pending"
+        };
+        return format!("{end}, provider reported exhausted context ({archive})");
+    }
+    if ended_by_its_limit(run) {
+        return format!("{end}, ended by its life-limit hook at its limit (a clean end)");
+    }
     end
 }
 
 /// What the spawner's lifecycle message says the run left: a hosted run's
 /// report, or a local run's closing message, or that there is none.
 /// Whatever a failed or stopped run left is not its finished word.
-fn lifecycle_text(local: bool, report: Option<TextHandle>, clean: bool) -> String {
+/// How a run's final text is named in its notice: a local run's closing
+/// message, the last reply of a life that ended at its limit (running out
+/// of context is no goodbye, so nothing there is a report), or a report.
+fn lifecycle_text(local: bool, report: Option<TextHandle>, clean: bool, at_limit: bool) -> String {
     let (what, none) = if local {
         ("closing message", "no closing message")
+    } else if at_limit {
+        ("last reply", "no last reply")
     } else {
         ("report", "report none")
     };
@@ -5574,14 +5793,82 @@ fn lifecycle_text(local: bool, report: Option<TextHandle>, clean: bool) -> Strin
 /// is interrupted, its limit included, so its exit 0 after the limit is its
 /// ordinary teardown. A local run's closing message is optional and plays
 /// no part.
+///
+/// The other clean end is a confirmed context limit ([`ended_by_its_limit`]).
+/// Agy's hook and the hosted providers can report this as an error exit.
 pub fn ended_clean(run: &RunView, local: bool) -> bool {
-    run.exit_code == [0]
+    (run.exit_code == [0] || ended_by_its_limit(run))
         && run.signal.is_empty()
         && (local
             || !run
                 .result
                 .iter()
                 .any(|result| result == super::TIMEOUT_RESULT))
+}
+
+/// A confirmed capacity end carries the settlement's positive tag and a
+/// process exit without a signal. The provider's evidence is checked by
+/// [`reached_its_limit`].
+pub fn ended_by_its_limit(run: &RunView) -> bool {
+    run.limit_ended
+        && run.exit_code.len() == 1
+        && run.signal.is_empty()
+        && reached_its_limit(run).is_ok()
+}
+
+/// Whether settlement recorded a context limit. Agy measures occupancy in
+/// its transcript. Claude and Codex report typed terminal errors and need
+/// an exact, nonempty predecessor archive before a successor can start.
+pub fn reached_its_limit(run: &RunView) -> std::result::Result<(), String> {
+    if has_hosted_capacity_adapter(run) {
+        if !run.limit_ended || !is_provider_failure(run) {
+            return Err("it recorded no hosted capacity end".to_owned());
+        }
+        return match (
+            run.source_locator.as_slice(),
+            run.archive_end.as_slice(),
+            run.archive_imported.as_slice(),
+        ) {
+            ([locator], [end], [imported])
+                if locator.starts_with("session/") && *end > 0 && end == imported =>
+            {
+                Ok(())
+            }
+            _ => Err("its capacity end has no archived predecessor".to_owned()),
+        };
+    }
+    match (run.life_occupancy.as_slice(), run.life_limit.as_slice()) {
+        ([occupancy], [limit]) if occupancy > limit => Ok(()),
+        ([], []) => Err("it ended before its life limit".to_owned()),
+        _ => Err(format!(
+            "its life limit is recorded oddly (occupancy {}, limit {})",
+            join(&run.life_occupancy),
+            join(&run.life_limit)
+        )),
+    }
+}
+
+fn has_hosted_capacity_adapter(run: &RunView) -> bool {
+    matches!(run.provider.as_slice(), [provider] if provider == "claude" || provider == "codex")
+}
+
+fn is_provider_failure(run: &RunView) -> bool {
+    run.exit_code == [1] && run.signal.is_empty() && run.result == ["exit-code"]
+}
+
+/// The agy conversation a run lives in: the one it `continued`, or the one
+/// conversation in the zooid's `home` that changed since the run started.
+/// None found, or several, is none.
+fn conversation_of(home: &Path, continued: Option<&str>, started: Epoch) -> Option<String> {
+    if let Some(conversation) = continued {
+        return Some(conversation.to_owned());
+    }
+    let since = std::time::SystemTime::UNIX_EPOCH
+        + std::time::Duration::from_secs_f64(started.to_unix_seconds().max(0.0));
+    match super::agy::conversations_changed_since(home, |at| at >= since) {
+        Ok(found) if found.len() == 1 => found.into_iter().next(),
+        _ => None,
+    }
 }
 
 /// A life this short counts toward [`QUICK_LIVES`].
@@ -5611,9 +5898,6 @@ pub fn next_life_due(
         return Err(format!("run {run:x} is not one of {}'s", view.name));
     };
     let life = &view.runs[at];
-    if !life.resident {
-        return Err(format!("run {run:x} is not a resident's life"));
-    }
     if let Some(newer) = view.runs.get(at + 1) {
         return Err(format!("its life {:x} has already started", newer.id));
     }
@@ -5626,20 +5910,13 @@ pub fn next_life_due(
     ) {
         return Err(format!("it did not end cleanly ({})", describe_end(life)));
     }
-    match (life.life_occupancy.as_slice(), life.life_limit.as_slice()) {
-        ([occupancy], [limit]) if occupancy > limit => {}
-        ([], []) => return Err("it ended before its life limit".to_owned()),
-        _ => {
-            return Err(format!(
-                "its life limit is recorded oddly (occupancy {}, limit {})",
-                join(&life.life_occupancy),
-                join(&life.life_limit)
-            ))
-        }
-    }
+    reached_its_limit(life)?;
     match view.declared.heads.as_slice() {
         [] => {}
         [head] => match head.single_place() {
+            Ok(super::Place::Rest) if head.despawn => {
+                return Err(format!("it despawned (declaration {:x})", head.id))
+            }
             Ok(super::Place::Rest) => {
                 return Err(format!("it was told to rest (declaration {:x})", head.id))
             }
@@ -5970,9 +6247,16 @@ pub fn render_show(spawn: &SpawnView, with_brief: bool) -> String {
         if !run.wake.is_empty() {
             writeln!(out, "  wake read by tools: {}", handles(&run.wake)).unwrap();
         }
-        writeln!(out, "  report: {}", handles(&run.report)).unwrap();
+        // A life that ended at its limit said no goodbye: its final text is
+        // its last reply, not a report.
+        let what = if run.life_occupancy.is_empty() {
+            "report"
+        } else {
+            "last reply"
+        };
+        writeln!(out, "  {what}: {}", handles(&run.report)).unwrap();
         if let Some(report) = &run.report_text {
-            writeln!(out, "  --- report").unwrap();
+            writeln!(out, "  --- {what}").unwrap();
             for line in report.lines() {
                 writeln!(out, "  {line}").unwrap();
             }
@@ -5996,6 +6280,8 @@ pub fn render_show(spawn: &SpawnView, with_brief: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod hosted_rollover;
+
     use super::*;
     use crate::storage::initialize_signer;
     use std::fs::File;
@@ -6046,6 +6332,8 @@ mod tests {
         fixed: String,
         /// The memory budget of every wake, in order.
         calls: Arc<Mutex<Vec<usize>>>,
+        /// The preferred author of every wake, in order.
+        authors: Arc<Mutex<Vec<Option<Id>>>>,
     }
 
     impl Renderer for StubRenderer {
@@ -6067,8 +6355,10 @@ mod tests {
             _storage: &Storage,
             tint: Option<&WakeTint>,
             memory_chars: usize,
+            preferred_author: Option<Id>,
         ) -> Result<String> {
             self.calls.lock().unwrap().push(memory_chars);
+            self.authors.lock().unwrap().push(preferred_author);
             if self.refuse_wake {
                 bail!("read selected Memory collection: unreadable");
             }
@@ -6669,7 +6959,7 @@ mod tests {
             "{told}"
         );
         assert!(!told.contains("report"), "{told}");
-        assert!(f.persona(&launched.name).unwrap().retired);
+        assert!(!f.persona(&launched.name).unwrap().retired);
     }
 
     #[test]
@@ -6854,7 +7144,7 @@ mod tests {
         assert_eq!(
             text,
             super::super::assemble_brief(
-                &super::super::preamble(&launched.name, "agent-cc", true, false),
+                &super::super::preamble(&launched.name, "agent-cc", true, false, false, None),
                 &task
             )
         );
@@ -7087,6 +7377,7 @@ mod tests {
         archive.named(lived, &first.name);
         let tail = archive.chain(None, lived, 4);
         publish_archive(&f, archive.facts);
+        set_unit(&f, "inactive");
         let again = spawn.run(&local_request(&f, "Lives twice.")).unwrap();
         assert_eq!(again.name, first.name);
         let script = f.script(1);
@@ -7126,6 +7417,7 @@ mod tests {
         archive.chain(None, one, 2);
         archive.chain(None, two, 2);
         publish_archive(&f, archive.facts);
+        set_unit(&f, "inactive");
         let error = format!(
             "{:#}",
             spawn.run(&local_request(&f, "Diverged.")).unwrap_err()
@@ -7385,7 +7677,7 @@ mod tests {
         assert_eq!(f.spawn.list().unwrap().len(), 1);
 
         let error = f.spawn.run(&f.request(brief)).unwrap_err();
-        assert!(format!("{error:#}").contains("still running"), "{error:#}");
+        assert!(format!("{error:#}").contains("is running"), "{error:#}");
         assert_eq!(f.launcher.started.lock().unwrap().len(), 1);
         assert_eq!(f.spawn.show(&name).unwrap().runs.len(), 1);
         // A different brief is a different zooid and starts beside it.
@@ -7411,7 +7703,7 @@ mod tests {
             "no second memory pass"
         );
         assert!(!prompt.contains("# Recollection for this task"));
-        assert!(at("spawned by agent-cc") < brief_at);
+        assert!(at("started by agent-cc") < brief_at);
         assert!(prompt.trim_end().ends_with(brief));
         assert!(prompt.contains("Do not arm a colony watcher"));
         assert!(launched.untinted.is_none() && launched.lexical_fallback.is_none());
@@ -7470,7 +7762,7 @@ mod tests {
         let launched = f.spawn.run(&f.request(brief)).unwrap();
         let expected = super::super::assemble_prompt(
             &format!("STUB-WAKE about {brief}"),
-            &super::super::preamble(&launched.name, "agent-cc", false, false),
+            &super::super::preamble(&launched.name, "agent-cc", false, false, false, None),
             brief,
         );
         assert_eq!(prompt_of(&f, 0), expected);
@@ -7784,10 +8076,13 @@ mod tests {
     }
 
     #[test]
-    fn settle_records_the_end_messages_the_spawner_and_retires_the_persona() {
+    fn settle_records_the_end_messages_the_spawner_and_keeps_the_persona() {
         let f = fixture();
         let launched = f.spawn.run(&f.request("Settle me.")).unwrap();
         std::fs::write(&launched.report, "All done.\n").unwrap();
+        // Its conversation, so its life is archived before the next.
+        let session = claude_session_in_script(&f, &launched).unwrap();
+        claude_transcript(&f, &session, "All done.");
         let settled = f
             .spawn
             .settle(&SettleRequest {
@@ -7810,7 +8105,7 @@ mod tests {
         assert_eq!(run.exit_code, [0]);
         assert_eq!(run.result, ["success"]);
         assert_eq!(run.report_text.as_deref(), Some("All done.\n"));
-        assert!(f.persona(&launched.name).unwrap().retired);
+        assert!(!f.persona(&launched.name).unwrap().retired);
 
         let inbox = crate::message::Message::with_storage(f.storage.clone())
             .list(&crate::message::ListOptions::new("agent-cc"))
@@ -7835,7 +8130,10 @@ mod tests {
             other => panic!("unexpected body {other:?}"),
         }
 
-        // Retired, the same brief relaunches as the same zooid, with a new run.
+        // Its persona outlives the run (no kind of zooid is retired at its
+        // end, only one that rests): once its unit is gone the same brief
+        // relaunches as the same zooid, with a new run.
+        set_unit(&f, "inactive");
         let again = f.spawn.run(&f.request("Settle me.")).unwrap();
         assert_eq!(again.name, launched.name);
         assert_eq!(again.persona, launched.persona);
@@ -7969,7 +8267,7 @@ mod tests {
         assert_eq!(run.exit_code, [0]);
         assert_eq!(run.message, [first.message.unwrap()]);
         assert_eq!(f.inbox().len(), 1);
-        assert!(f.persona(&launched.name).unwrap().retired);
+        assert!(!f.persona(&launched.name).unwrap().retired);
     }
 
     #[test]
@@ -7992,12 +8290,9 @@ mod tests {
         assert_eq!(run.settle_failure.len(), 1, "{:?}", run.settle_failure);
         assert!(!f.persona(&launched.name).unwrap().retired);
         assert!(f.inbox().is_empty());
-        // The relaunch refusal says how to finish it.
+        // While its unit runs, a relaunch is refused.
         let refusal = f.spawn.run(&f.request("Message fails first.")).unwrap_err();
-        assert!(
-            format!("{refusal:#}").contains("settle line"),
-            "{refusal:#}"
-        );
+        assert!(format!("{refusal:#}").contains("is running"), "{refusal:#}");
 
         let repaired = f.settle(&launched.name, &launched).unwrap();
         assert!(repaired.already_ended && !repaired.already_messaged);
@@ -8005,7 +8300,7 @@ mod tests {
         assert_eq!(run.finished.len(), 1, "the end is not recorded twice");
         assert_eq!(run.message.len(), 1);
         assert_eq!(f.inbox().len(), 1);
-        assert!(f.persona(&launched.name).unwrap().retired);
+        assert!(!f.persona(&launched.name).unwrap().retired);
     }
 
     /// The distinguishing control: an ended run whose spawner was never messaged
@@ -8049,7 +8344,7 @@ mod tests {
         let repaired = f.settle(&launched.name, &launched).unwrap();
         assert!(repaired.already_ended && !repaired.already_messaged);
         assert_eq!(f.inbox().len(), 1);
-        assert!(f.persona(&launched.name).unwrap().retired);
+        assert!(!f.persona(&launched.name).unwrap().retired);
     }
 
     #[test]
@@ -8090,7 +8385,7 @@ mod tests {
                 ..Default::default()
             };
             renderer
-                .wake(&f.storage, Some(&tint), PLAIN_MEMORY_CHARS)
+                .wake(&f.storage, Some(&tint), PLAIN_MEMORY_CHARS, None)
                 .unwrap()
         };
         let tinted = wake("amber lamp piano");
@@ -8099,7 +8394,7 @@ mod tests {
         assert!(tinted.contains(walk) && !tinted.contains(amber), "{tinted}");
         // With no memory budget the wake is beliefs and goals alone: how a
         // --cover launch measures them.
-        let fixed = renderer.wake(&f.storage, None, 0).unwrap();
+        let fixed = renderer.wake(&f.storage, None, 0, None).unwrap();
         assert!(fixed.contains("Beliefs (cover):"), "{fixed}");
         assert!(!fixed.contains(amber) && !fixed.contains(walk), "{fixed}");
     }
@@ -8133,6 +8428,7 @@ mod tests {
                         ..Default::default()
                     }),
                     chars,
+                    None,
                 )
                 .unwrap()
         };
@@ -8232,7 +8528,7 @@ mod tests {
             ..Default::default()
         };
         let semantic = LibraryRenderer
-            .wake(&f.storage, Some(&tint), budget)
+            .wake(&f.storage, Some(&tint), budget, None)
             .unwrap();
         assert!(semantic.contains(&knowledge.show(&format!("{orchard:x}"), true).unwrap().value));
         assert!(semantic.contains("Knowledge topic scorer: WeMM"));
@@ -8247,7 +8543,7 @@ mod tests {
             ..Default::default()
         };
         let supplemented = LibraryRenderer
-            .wake(&f.storage, Some(&coverage_gap), budget)
+            .wake(&f.storage, Some(&coverage_gap), budget, None)
             .unwrap();
         assert!(supplemented.contains(&knowledge.show(&format!("{fresh:x}"), true).unwrap().value));
         assert!(supplemented.contains("lexical matches without semantic rows"));
@@ -8256,7 +8552,7 @@ mod tests {
             let broad = wake(cue, budget);
             assert!(broad.contains(curated) && !broad.contains("one tile per block"));
         }
-        let personal = LibraryRenderer.wake(&f.storage, None, 0).unwrap();
+        let personal = LibraryRenderer.wake(&f.storage, None, 0, None).unwrap();
         assert!(personal.contains(curated) && personal.contains("Beliefs (cover):"));
         let zero = wake("warp", 0);
         assert!(!zero.contains(curated) && zero.contains("Goals:"));
@@ -8735,12 +9031,8 @@ mod tests {
             .join("state")
             .join(format!("{}.settings.json", launched.name))
             .exists());
-        // Its own CODEX_HOME: the login linked in, nothing ambient copied.
-        let home = f
-            .directory
-            .path()
-            .join("state")
-            .join(format!("{}.codex", launched.name));
+        // Its run's CODEX_HOME: the login linked in, nothing ambient copied.
+        let home = hosted::codex_home(&f.spawn.launch.state_dir, &launched.name, launched.run);
         assert!(
             script.contains(&format!("export CODEX_HOME={}\n", home.display())),
             "{script}"
@@ -9422,20 +9714,18 @@ mod tests {
         let script = f.script(0);
         let workdir = std::fs::canonicalize(f.directory.path().join("lane")).unwrap();
         let settings = state.join(format!("{name}.settings.json"));
+        // Every agy zooid is fed (no kinds of zooid): its input is the
+        // feeder's stream, never a `--print=` argument.
         assert!(
             script.contains(&format!(
-                "exec 3< {} || exit 78\n\
-                 IFS= read -r -d '' _prompt <&3 || true\n\
-                 exec 3<&-\n\
-                 exec /fake/agy --output-format json --dangerously-skip-permissions \
-                 --disable-slash-commands --effort high --settings {} --print=\"$_prompt\" \
-                 < /dev/null > {}\n",
-                launched.report.with_extension("prompt").display(),
+                "exec /fake/agy --input-format stream-json --output-format stream-json \
+                 --dangerously-skip-permissions --disable-slash-commands --effort high \
+                 --settings {} ",
                 settings.display(),
-                launched.report.display()
             )),
             "{script}"
         );
+        assert!(!script.contains("--print="), "{script}");
         // The real home first, for settlement, the inbox and the MCP
         // server; the zooid's own only for agy.
         let real = f.directory.path().display().to_string();
@@ -9456,7 +9746,7 @@ mod tests {
         let unit = f.launcher.started.lock().unwrap()[0].clone();
         assert_eq!(
             std::fs::read_to_string(home.join(".gemini/config/hooks.json")).unwrap(),
-            super::super::agy::hooks_config(&unit.script, false)
+            super::super::agy::hooks_config(&unit.script, true)
         );
         assert_eq!(
             std::fs::read_link(home.join(".gitconfig")).unwrap(),
@@ -9492,15 +9782,14 @@ mod tests {
         let thread = archive_thread(&f, "session/c-1");
         assert!(thread.contains("reply at 120000"), "{thread}");
 
-        // The same zooid again: its life has room, so it continues.
+        // The same zooid again, once its unit is gone: its life has room,
+        // so it continues.
+        set_unit(&f, "inactive");
         let again = f.spawn.run(&request).unwrap();
         assert_eq!(again.name, name);
         assert_eq!(again.agy_resume.conversation.as_deref(), Some("c-1"));
         let script = f.script(1);
-        assert!(
-            script.contains("--conversation c-1 --print=\"$_prompt\" < /dev/null"),
-            "{script}"
-        );
+        assert!(script.contains("--conversation c-1 < <("), "{script}");
         let prompt = std::fs::read_to_string(launched.report.with_extension("prompt")).unwrap();
         assert!(
             prompt.contains("your own conversation c-1, continued"),
@@ -9529,15 +9818,7 @@ mod tests {
             !state.retired,
             "a replayed settlement retired the live successor"
         );
-        let first = &f.spawn.show(&name).unwrap().runs[0];
-        assert!(
-            first
-                .settle_failure
-                .iter()
-                .any(|why| why.contains("not retiring")),
-            "{:?}",
-            first.settle_failure
-        );
+        // Not at rest, so nothing would retire it: no guard was needed.
         assert!(archive_thread(&f, "session/c-1").contains("reply at 120000"));
 
         // That life ends at its limit: the next run wakes fresh.
@@ -9553,6 +9834,7 @@ mod tests {
             .unwrap();
         let thread = archive_thread(&f, "session/c-1");
         assert!(thread.contains("reply at 400000"), "{thread}");
+        set_unit(&f, "inactive");
         let third = f.spawn.run(&request).unwrap();
         assert_eq!(third.agy_resume.conversation, None);
         assert!(
@@ -9728,6 +10010,7 @@ mod tests {
 
         // B continues c-1 and has appended a call when A's settlement is
         // replayed. A imports its own bytes and nothing of B's.
+        set_unit(&f, "inactive");
         let b = f.spawn.run(&request).unwrap();
         assert_eq!(b.agy_resume.conversation.as_deref(), Some("c-1"));
         assert_eq!(b.agy_resume.start, Some(a_bytes));
@@ -9809,6 +10092,7 @@ mod tests {
 
         // B starts fresh and writes its own conversation. A's settlement,
         // replayed, does not take it.
+        set_unit(&f, "inactive");
         let b = f.spawn.run(&request).unwrap();
         assert_eq!(b.agy_resume.conversation, None);
         agy_transcript(&home, "c-b", &[agy_line(0, 0), agy_line(1, 60_000)], "");
@@ -9913,6 +10197,7 @@ mod tests {
         Relations::with_storage(f.spawn.storage.clone())
             .retire(&name)
             .unwrap();
+        set_unit(&f, "inactive");
         let b = f.spawn.run(&request).unwrap();
         assert_eq!(b.report, a.report, "the report file is the zooid's");
         agy_ran(&home, &b.report, "c-b", &[60_000]);
@@ -9997,9 +10282,8 @@ mod tests {
             let replay = scope
                 .spawn(|| settle_as(&f, &a, Exit::from_systemd("exited", "0", "success")).unwrap());
             std::thread::sleep(Duration::from_millis(300));
-            Relations::with_storage(f.spawn.storage.clone())
-                .unretire(&name)
-                .unwrap();
+            // Its persona was never retired (it does not rest): a launch
+            // adopts it as it is.
             f.spawn
                 .publish(
                     entity! { _ @
@@ -10017,15 +10301,7 @@ mod tests {
             !is_retired(&f, &name),
             "the replay retired a launching run's persona"
         );
-        let first = &f.spawn.show(&name).unwrap().runs[0];
-        assert!(
-            first
-                .settle_failure
-                .iter()
-                .any(|why| why.contains("not retiring")),
-            "{:?}",
-            first.settle_failure
-        );
+        // Not at rest, so nothing would retire it: no guard was needed.
     }
 
     #[test]
@@ -10092,6 +10368,7 @@ mod tests {
         assert!(run.settle_failure.is_empty(), "{:?}", run.settle_failure);
 
         // Its life had room, but a cut transcript is not continued.
+        set_unit(&f, "inactive");
         let b = f.spawn.run(&request).unwrap();
         assert_eq!(b.agy_resume.conversation, None);
         assert!(
@@ -10563,6 +10840,7 @@ mod tests {
         let relations = Relations::with_storage(f.storage.clone());
         relations.group_rename("aurora", "sol").unwrap();
         relations.group_remove("sol", "agent-cc").unwrap();
+        set_unit(&f, "inactive");
         let again = f.spawn.run(&f.request("Twice task.")).unwrap();
         assert_eq!(again.name, first.name);
         assert_eq!(again.persona, first.persona);
@@ -10580,6 +10858,7 @@ mod tests {
         assert_eq!(old.name, proquints_of("Old task."));
         retire(&f, &old.name);
         colony(&f, "aurora", &["agent-cc"]);
+        set_unit(&f, "inactive");
         let again = f.spawn.run(&f.request("Old task.")).unwrap();
         assert_eq!(again.name, old.name);
         assert_eq!(again.unprefixed, None);
@@ -10706,7 +10985,7 @@ mod tests {
         assert_eq!(launched.unprefixed, None);
         set_unit(&f, "inactive");
         f.settle("solo-test", &launched).unwrap();
-        assert!(f.persona("solo-test").unwrap().retired);
+        assert!(!f.persona("solo-test").unwrap().retired);
         // The stored name is the zooid's: without --name it keeps it.
         let again = f.spawn.run(&f.request("Named task.")).unwrap();
         assert_eq!(again.name, "solo-test");
@@ -10749,17 +11028,8 @@ mod tests {
     fn a_resident_adopts_a_live_persona_wakes_whole_and_settlement_keeps_it() {
         let f = fixture();
         let existing = add_person(&f, "agy-test");
-        // Not resident: a live persona of the name refuses, as it always did.
-        let error = f
-            .spawn
-            .run(&named(&f, "Live as agy.", "agy-test", false))
-            .unwrap_err();
-        assert!(
-            format!("{error:#}").contains("is still running"),
-            "{error:#}"
-        );
-        assert!(!f.persona("agy-test").unwrap().retired);
-        // Resident and no unit running: the live persona is the zooid's.
+        // No unit running: the live persona is the zooid's, with or without
+        // the old flag (no kinds of zooid).
         let launched = f
             .spawn
             .run(&named(&f, "Live as agy.", "agy-test", true))
@@ -10773,12 +11043,12 @@ mod tests {
             .run(&named(&f, "Live as agy.", "agy-test", true))
             .unwrap_err();
         assert!(format!("{error:#}").contains("is running"), "{error:#}");
-        // It woke as a window does: the untinted wake at the window's size,
-        // and it was told it is resident.
+        // Its brief colors the wake, and it was told the one lifecycle every
+        // zooid has.
         let prompt = prompt_of(&f, 0);
-        assert!(prompt.contains("STUB-WAKE untinted"), "{prompt}");
+        assert!(prompt.contains("STUB-WAKE about Live as agy."), "{prompt}");
         assert!(
-            prompt.contains("a resident zooid of this colony"),
+            prompt.contains("Your persona outlives this run"),
             "{prompt}"
         );
         assert!(
@@ -10798,33 +11068,34 @@ mod tests {
             .run(&named(&f, "Live as agy.", "agy-test", true))
             .unwrap();
         assert_eq!(next.persona, existing);
-        // A smaller cover is refused.
-        let mut covered = named(&f, "Live as agy.", "agy-test", true);
-        covered.cover = CoverWish {
-            percent: Some(20.0),
-            window: Some(200_000),
-        };
-        set_unit(&f, "inactive");
-        let error = f.spawn.run(&covered).unwrap_err();
-        assert!(
-            format!("{error:#}").contains("never a smaller cover"),
-            "{error:#}"
-        );
     }
 
     #[test]
-    fn a_resident_wakes_at_the_window_size() {
-        let renderer = StubRenderer::default();
-        let calls = renderer.calls.clone();
-        let f = fixture_full(
-            FakeLauncher::default(),
-            renderer,
-            "export TRIBLESPACE_PEERS=none\n",
-        );
-        f.spawn
-            .run(&named(&f, "Whole wake.", "whole-test", true))
-            .unwrap();
-        assert_eq!(*calls.lock().unwrap(), [crate::orient::WAKE_CHARS]);
+    fn both_launch_declarations_use_the_same_default_and_explicit_wake_budget() {
+        let [task, resident] = [false, true].map(|resident| {
+            let renderer = StubRenderer::default();
+            let calls = renderer.calls.clone();
+            let f = fixture_full(
+                FakeLauncher::default(),
+                renderer,
+                "export TRIBLESPACE_PEERS=none\n",
+            );
+            f.spawn
+                .run(&named(&f, "Whole wake.", "whole-test", resident))
+                .unwrap();
+            assert_eq!(*calls.lock().unwrap(), [PLAIN_MEMORY_CHARS]);
+            calls.lock().unwrap().clear();
+            let mut covered = named(&f, "Sized wake.", "cover-test", resident);
+            covered.cover = CoverWish {
+                percent: Some(20.0),
+                window: Some(200_000),
+            };
+            f.spawn.run(&covered).unwrap();
+            let budgets = calls.lock().unwrap().clone();
+            assert!(matches!(budgets.as_slice(), [0, _]));
+            budgets
+        });
+        assert_eq!(task, resident);
     }
 
     #[test]
@@ -11067,11 +11338,375 @@ mod tests {
         let error = format!("{:#}", next(&f, "rest-test", launched.run).unwrap_err());
         assert!(error.contains("it was told to rest"), "{error}");
         assert_eq!(f.launcher.started.lock().unwrap().len(), started);
-        let said = told_otherwise(&f, "rest-test");
-        assert!(
-            said.len() == 1 && said[0].contains("told to rest"),
-            "{said:?}"
+        // Its persona rests with it (settlement retired it), so the waiter's
+        // refusal is returned, not sent: settlement's notice already said
+        // it was told to rest.
+        assert!(told_otherwise(&f, "rest-test").is_empty());
+    }
+
+    /// A fed agy resident whose conversation is past its limit, transcript
+    /// only: no result event was written for its last turn.
+    fn agy_at_limit_without_result(f: &Fixture, name: &str) -> Launched {
+        let mut request = named(f, &format!("Resident {name} going on."), name, true);
+        request.provider = Provider::Agy;
+        let launched = f.spawn.run(&request).unwrap();
+        let _ = std::fs::remove_file(&launched.report);
+        let path = agy_transcript(
+            &agy_home_of(f, name),
+            "c-1",
+            &[agy_line(0, 0), agy_line(1, 50_000), agy_line(2, 400_000)],
+            "",
         );
+        // Changed after the run started, as a live conversation is.
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() + Duration::from_secs(1))
+            .unwrap();
+        launched
+    }
+
+    #[test]
+    fn a_life_at_its_limit_with_no_result_event_still_goes_on() {
+        let f = fixture();
+        let first = agy_at_limit_without_result(&f, "noresult-test");
+        set_unit(&f, "deactivating");
+        settle_as(&f, &first, clean()).unwrap();
+        let run = newest_run(&f.spawn, &first);
+        assert_eq!(run.life_occupancy, [400_000]);
+        assert_eq!(run.source_locator, ["session/c-1"]);
+        assert_eq!(f.launcher.waiters.lock().unwrap().len(), 1);
+        set_unit(&f, "inactive");
+        let NextLife::Started(second) = next(&f, "noresult-test", first.run).unwrap() else {
+            panic!("no next life started");
+        };
+        assert_eq!(second.persona, first.persona);
+        assert_eq!(newest_run(&f.spawn, &second).previous_life, [first.run]);
+    }
+
+    /// agy's own result when the life-limit hook ended the turn (agy 1.5.20,
+    /// probed on sky 29 Nov 2026: status ERROR, the hook's message as the
+    /// error, exit 3).
+    fn hook_ended(error: &str) -> String {
+        serde_json::json!({"event": "result", "result": {
+            "conversation_id": "c-1", "status": "ERROR", "response": "",
+            "error": error, "num_turns": 3, "finished_reason": "error",
+            "usage": {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0,
+                      "cache_read_tokens": 0, "total_tokens": 0}}})
+        .to_string()
+            + "\n"
+    }
+
+    #[test]
+    fn a_life_the_limit_hook_ended_is_a_clean_end_at_its_limit() {
+        let f = fixture();
+        let first = agy_at_limit_without_result(&f, "hookend-test");
+        std::fs::write(
+            &first.report,
+            hook_ended("zooid life limit: this life ends here, its conversation archived"),
+        )
+        .unwrap();
+        set_unit(&f, "deactivating");
+        settle_as(&f, &first, Exit::from_systemd("exited", "3", "exit-code")).unwrap();
+        let run = newest_run(&f.spawn, &first);
+        assert_eq!(run.exit_code, [3], "the exit is kept as it was");
+        assert!(ended_clean(&run, false), "{}", describe_end(&run));
+        assert_eq!(f.launcher.waiters.lock().unwrap().len(), 1);
+        let told = f.told("hookend-test");
+        assert!(told.contains("Its next life starts by itself"), "{told}");
+        set_unit(&f, "inactive");
+        assert!(matches!(
+            next(&f, "hookend-test", first.run).unwrap(),
+            NextLife::Started(_)
+        ));
+    }
+
+    #[test]
+    fn an_exit_without_the_limit_marker_or_below_the_limit_stays_an_unclean_end() {
+        for (case, error, over, exit) in [
+            (
+                "other-error",
+                "quota exhausted",
+                true,
+                Exit::from_systemd("exited", "3", "exit-code"),
+            ),
+            (
+                "signal",
+                "zooid life limit: this life ends here",
+                true,
+                Exit::from_systemd("killed", "TERM", "signal"),
+            ),
+            (
+                "under-limit",
+                "zooid life limit: this life ends here",
+                false,
+                Exit::from_systemd("exited", "3", "exit-code"),
+            ),
+        ] {
+            let f = fixture();
+            let name = format!("{case}-test");
+            let first = agy_at_limit_without_result(&f, &name);
+            if !over {
+                agy_transcript(
+                    &agy_home_of(&f, &name),
+                    "c-1",
+                    &[agy_line(0, 0), agy_line(1, 50_000)],
+                    "",
+                );
+            }
+            std::fs::write(&first.report, hook_ended(error)).unwrap();
+            set_unit(&f, "inactive");
+            settle_as(&f, &first, exit).unwrap();
+            let run = newest_run(&f.spawn, &first);
+            assert!(!ended_clean(&run, false), "{case}: {}", describe_end(&run));
+            assert!(f.launcher.waiters.lock().unwrap().is_empty(), "{case}");
+            assert!(next(&f, &name, first.run).is_err(), "{case}");
+            assert_eq!(f.launcher.started.lock().unwrap().len(), 1, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_next_life_is_told_its_predecessor_and_how_to_read_it() {
+        let f = fixture();
+        let first = resident_life(&f, "pred-test", &[50_000, 400_000], clean());
+        let opening = std::fs::read_to_string(f.spawn.launch.file("pred-test", "prompt")).unwrap();
+        assert!(!opening.contains("Your previous life"), "{opening}");
+        set_unit(&f, "inactive");
+        let NextLife::Started(second) = next(&f, "pred-test", first.run).unwrap() else {
+            panic!("no next life started");
+        };
+        let prompt = std::fs::read_to_string(f.spawn.launch.file("pred-test", "prompt")).unwrap();
+        assert_eq!(
+            newest_run(&f.spawn, &second).prompt,
+            [super::super::text_handle(&prompt)]
+        );
+        assert!(prompt.contains(&format!("run {:x}", first.run)), "{prompt}");
+        assert!(
+            prompt.contains("`archive thread session/c-1 --tail "),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("memories") && prompt.contains("knowledge"),
+            "{prompt}"
+        );
+        // Who it is comes first, then its previous life, then the brief.
+        let at = |needle: &str| prompt.find(needle).unwrap();
+        assert!(at("# Who you are") < at("Your previous life"));
+        assert!(at("Your previous life") < at("# Brief"));
+        // Nothing asks it to report on the ended life.
+        assert!(!prompt.contains("closing reply"), "{prompt}");
+    }
+
+    #[test]
+    fn a_rest_recorded_after_a_clean_end_still_stops_the_next_life() {
+        let f = fixture();
+        let first = resident_life(&f, "late-rest", &[50_000, 400_000], clean());
+        assert_eq!(f.launcher.waiters.lock().unwrap().len(), 1);
+        f.spawn
+            .declare(&super::super::DeclareRequest {
+                name: "late-rest".to_owned(),
+                place: super::super::PlaceWish::At(super::super::Place::Rest),
+                model_spec: None,
+                model_label: None,
+                reason: None,
+                persona: "agent-cc".to_owned(),
+            })
+            .unwrap();
+        set_unit(&f, "inactive");
+        let error = format!("{:#}", next(&f, "late-rest", first.run).unwrap_err());
+        assert!(error.contains("told to rest"), "{error}");
+        assert_eq!(f.launcher.started.lock().unwrap().len(), 1);
+    }
+
+    fn despawn(
+        f: &Fixture,
+        name: &str,
+        persona: &str,
+        report: Option<&str>,
+    ) -> Result<super::super::Despawning> {
+        f.spawn.despawn(&super::super::DespawnRequest {
+            name: name.to_owned(),
+            persona: persona.to_owned(),
+            report: report.map(str::to_owned),
+        })
+    }
+
+    #[test]
+    fn a_bare_despawn_by_the_zooid_ends_it_with_no_next_life_even_at_its_limit() {
+        let f = fixture();
+        let mut request = named(&f, "Resident despawning.", "bye-test", true);
+        request.provider = Provider::Agy;
+        let launched = f.spawn.run(&request).unwrap();
+        // The zooid's own word, with nothing more asked of it.
+        let said = despawn(&f, "bye-test", "bye-test", None).unwrap();
+        assert!(!said.already && !said.report);
+        assert!(said.line("bye-test").contains("no report"));
+        // Asked again, nothing new is written.
+        assert!(despawn(&f, "bye-test", "bye-test", None).unwrap().already);
+        // The feeder of the life under way feeds nothing more.
+        let (end, texts) = feed_once(&f.spawn, "bye-test", launched.run, 3);
+        assert_eq!(end, FeedEnd::Despawned);
+        assert_eq!(texts.len(), 1, "only the prompt: {texts:?}");
+        // The life then ends at its limit, cleanly: still no next life.
+        agy_ran(
+            &agy_home_of(&f, "bye-test"),
+            &launched.report,
+            "c-1",
+            &[50_000, 400_000],
+        );
+        set_unit(&f, "deactivating");
+        settle_as(&f, &launched, clean()).unwrap();
+        let told = f.told("bye-test");
+        assert!(
+            told.contains(&format!(
+                "It despawned by its own word (declaration {:x}), with no report",
+                said.declaration
+            )),
+            "{told}"
+        );
+        assert!(
+            told.contains("Its next life does not start by itself: it despawned"),
+            "{told}"
+        );
+        assert!(f.launcher.waiters.lock().unwrap().is_empty());
+        set_unit(&f, "inactive");
+        let error = format!("{:#}", next(&f, "bye-test", launched.run).unwrap_err());
+        assert!(error.contains("it despawned"), "{error}");
+        assert_eq!(f.launcher.started.lock().unwrap().len(), 1);
+        let shown = render_show(&f.spawn.show("bye-test").unwrap(), false);
+        assert!(shown.contains("declares: despawned, at rest"), "{shown}");
+        assert!(shown.contains("  no report"), "{shown}");
+    }
+
+    #[test]
+    fn a_spawner_may_despawn_its_zooid_with_a_report_and_no_one_else_may() {
+        let f = fixture();
+        let first = resident_life(&f, "spawned-bye", &[50_000], clean());
+        add_person(&f, "stranger");
+        let error = format!(
+            "{:#}",
+            despawn(&f, "spawned-bye", "stranger", Some("no")).unwrap_err()
+        );
+        assert!(
+            error.contains("neither spawned-bye nor the spawner"),
+            "{error}"
+        );
+        assert!(f
+            .spawn
+            .show("spawned-bye")
+            .unwrap()
+            .declared
+            .heads
+            .is_empty());
+        let said = despawn(
+            &f,
+            "spawned-bye",
+            "agent-cc",
+            Some("Its purpose is fulfilled."),
+        )
+        .unwrap();
+        assert!(said.report && !said.already);
+        let view = f.spawn.show("spawned-bye").unwrap();
+        let [head] = view.declared.heads.as_slice() else {
+            panic!("{:?}", view.declared);
+        };
+        assert!(head.despawn);
+        assert_eq!(head.report, ["Its purpose is fulfilled."]);
+        assert!(
+            render_show(&view, false).contains("--- despawn report\n  Its purpose is fulfilled.")
+        );
+        // The life it ended was over before the despawn: its notice says nothing of it.
+        assert!(!f.told("spawned-bye").contains("despawned"));
+        assert!(next(&f, "spawned-bye", first.run).is_err());
+    }
+
+    #[test]
+    fn a_despawn_followed_by_a_new_place_no_longer_ends_the_feeder() {
+        let f = fixture();
+        let mut request = named(&f, "Resident placed again.", "back-test", true);
+        request.provider = Provider::Agy;
+        let launched = f.spawn.run(&request).unwrap();
+        despawn(&f, "back-test", "back-test", None).unwrap();
+        f.spawn
+            .declare(&super::super::DeclareRequest {
+                name: "back-test".to_owned(),
+                place: super::super::PlaceWish::Here,
+                model_spec: None,
+                model_label: None,
+                reason: None,
+                persona: "agent-cc".to_owned(),
+            })
+            .unwrap();
+        let (end, _) = feed_once(&f.spawn, "back-test", launched.run, 2);
+        assert_eq!(end, FeedEnd::Rounds);
+    }
+
+    /// No kinds of zooid (JP, 29 Nov): a zooid spawned with no resident
+    /// flag that runs out of context goes on exactly as any other.
+    #[test]
+    fn a_plain_zooid_at_its_limit_goes_on_like_any_other() {
+        let f = fixture();
+        let mut request = f.request("A plain agy zooid, spawned with no flag.");
+        request.provider = Provider::Agy;
+        let first = f.spawn.run(&request).unwrap();
+        agy_ran(
+            &agy_home_of(&f, &first.name),
+            &first.report,
+            "c-1",
+            &[50_000, 400_000],
+        );
+        set_unit(&f, "deactivating");
+        settle_as(&f, &first, clean()).unwrap();
+        assert!(!f.persona(&first.name).unwrap().retired);
+        assert_eq!(f.launcher.waiters.lock().unwrap().len(), 1);
+        set_unit(&f, "inactive");
+        let NextLife::Started(second) = next(&f, &first.name, first.run).unwrap() else {
+            panic!("no next life started");
+        };
+        assert_eq!((second.spawn, second.persona), (first.spawn, first.persona));
+        let prompt = std::fs::read_to_string(second.report.with_extension("prompt")).unwrap();
+        assert!(
+            prompt.contains("`archive thread session/c-1 --tail "),
+            "{prompt}"
+        );
+    }
+
+    /// A next life names its predecessor's tail, so it waits for that tail
+    /// in the archive even when its persona was retired by hand.
+    #[test]
+    fn a_next_life_waits_for_its_predecessors_archive_even_when_revived() {
+        let f = fixture();
+        let mut request = named(&f, "Revived by hand.", "revived-test", false);
+        request.provider = Provider::Agy;
+        let first = f.spawn.run(&request).unwrap();
+        let home = agy_home_of(&f, "revived-test");
+        agy_ran(&home, &first.report, "c-1", &[50_000, 400_000]);
+        // Its life measures past its limit, but its conversation will not
+        // import: one line in it is not JSON.
+        let path = super::super::agy::transcript(&home, "c-1").unwrap();
+        append(&path, "{not json");
+        set_unit(&f, "deactivating");
+        settle_as(&f, &first, clean()).unwrap();
+        let ended = newest_run(&f.spawn, &first);
+        assert_eq!(ended.life_occupancy, [400_000]);
+        assert!(
+            ended.archive_imported.is_empty(),
+            "{:?}",
+            ended.archive_outcome
+        );
+        retire(&f, "revived-test");
+        set_unit(&f, "inactive");
+        let error = format!("{:#}", next(&f, "revived-test", first.run).unwrap_err());
+        assert!(error.contains("not in the archive yet"), "{error}");
+        assert_eq!(f.launcher.started.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn settlement_retires_a_zooid_only_once_it_rests() {
+        let f = fixture();
+        let launched = f.spawn.run(&f.request("It rests at its end.")).unwrap();
+        despawn(&f, &launched.name, "agent-cc", None).unwrap();
+        set_unit(&f, "inactive");
+        f.settle(&launched.name, &launched).unwrap();
+        assert!(f.persona(&launched.name).unwrap().retired);
     }
 
     #[test]
@@ -11108,20 +11743,8 @@ mod tests {
             .told("killed-test")
             .contains("Its next life does not start by itself: it did not end cleanly"));
         assert!(f.launcher.waiters.lock().unwrap().is_empty());
-        // A task zooid at its limit is no resident: its message says nothing
-        // of a next life.
-        let mut request = f.request("Task to its limit.");
-        request.provider = Provider::Agy;
-        let task = f.spawn.run(&request).unwrap();
-        agy_ran(
-            &agy_home_of(&f, &task.name),
-            &task.report,
-            "c-1",
-            &[50_000, 400_000],
-        );
-        settle_as(&f, &task, clean()).unwrap();
-        assert!(!f.told(&task.name).contains("next life"));
-        assert!(f.launcher.waiters.lock().unwrap().is_empty());
+        // A zooid spawned without the old flag that reaches its limit goes
+        // on like any other: a_plain_zooid_at_its_limit_goes_on_like_any_other.
     }
 
     #[test]
@@ -11280,7 +11903,6 @@ mod tests {
             "{hooks:#}"
         );
         assert!(hooks["zooid-life"].get("PreToolUse").is_some(), "{hooks:#}");
-        // An unfed one is as it was.
         let mut request = f.request("Plain agy.");
         request.provider = Provider::Agy;
         let plain_run = f.spawn.run(&request).unwrap();
@@ -11291,11 +11913,12 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert!(hooks["zooid-inbox"].get("Stop").is_some(), "{hooks:#}");
+        // No kinds of zooid: one spawned without the old flag is fed alike.
+        assert!(hooks["zooid-inbox"].get("Stop").is_none(), "{hooks:#}");
         let plain = f.script(1);
-        assert!(!plain.contains(" feed "), "{plain}");
+        assert!(plain.contains(" feed "), "{plain}");
         assert!(
-            plain.contains("exec /fake/agy --output-format json "),
+            plain.contains("exec /fake/agy --input-format stream-json "),
             "{plain}"
         );
     }
@@ -11486,9 +12109,8 @@ mod tests {
         agy_transcript(&home, "c-now", &[agy_line(0, 0), agy_line(1, 450_000)], "");
         let (end, texts) = feed_once(&spawn, "life-test", launched.run, 5);
         assert_eq!(end, FeedEnd::LifeOver);
-        // The prompt, then the life's end, and no news.
-        assert_eq!(texts.len(), 2, "{texts:?}");
-        assert_eq!(texts[1], super::super::agy::life_over_input());
+        // The prompt, and nothing after it: no closing turn, no news.
+        assert_eq!(texts.len(), 1, "{texts:?}");
 
         // The agent is gone: the first write fails.
         struct Closed;
@@ -12093,7 +12715,7 @@ mod tests {
         // It has ended and settled: only the name stands in the way.
         set_unit(&f, "inactive");
         f.settle(&automatic, &given).unwrap();
-        assert!(f.persona(&automatic).unwrap().retired);
+        assert!(!f.persona(&automatic).unwrap().retired);
         let error = f.spawn.run(&f.request(brief)).unwrap_err();
         assert!(
             format!("{error:#}").contains("already the name of zooid"),
@@ -12113,13 +12735,12 @@ mod tests {
         fixed.push_str(&"long-line-ö".repeat(5_000));
         fixed.push('\n');
         fixed.push_str("WAKE-END-MARKER\n");
-        let wake = format!("STUB-WAKE untinted{fixed}");
         (
             StubRenderer {
-                fixed,
+                fixed: fixed.clone(),
                 ..Default::default()
             },
-            wake,
+            fixed,
         )
     }
 
@@ -12128,14 +12749,15 @@ mod tests {
     /// parts one file read each takes whole, joined byte for byte.
     #[test]
     fn a_fed_residents_wake_is_read_from_parts_and_its_first_input_is_small() {
-        let (renderer, wake) = large_wake_renderer();
+        let brief = "Live as agy, reading the wake from parts.";
+        let (renderer, fixed) = large_wake_renderer();
+        let wake = format!("STUB-WAKE about {brief}{fixed}");
         assert!(wake.len() > 400_000, "{}", wake.len());
         let f = fixture_full(
             FakeLauncher::default(),
             renderer,
             "export TRIBLESPACE_PEERS=none\n",
         );
-        let brief = "Live as agy, reading the wake from parts.";
         let mut request = named(&f, brief, "parts-test", true);
         request.provider = Provider::Agy;
         let launched = f.spawn.run(&request).unwrap();
@@ -12376,183 +12998,11 @@ mod tests {
         assert_eq!(end, FeedEnd::Rounds);
     }
 
-    /// A non-fed agy task zooid receives who it is, its brief and its wake part
-    /// paths verbatim via `--print="$_prompt"` with `/dev/null` on stdin, while
-    /// the wake parts on disk join byte-for-byte to the wake. A resumed run
-    /// delivers `agy_resume_prompt` the same way without rewriting wake parts.
+    /// An agy zooid whose first input exceeds one event is refused before
+    /// launching anything. Every agy zooid is fed, so a NUL byte, which no
+    /// `--print` argument could carry, travels in its JSON event.
     #[test]
-    fn a_non_fed_agy_task_zooid_receives_its_brief_and_wake_parts_via_print_arg() {
-        use std::io::Write as _;
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let (renderer, _) = large_wake_renderer();
-        let brief = "Task brief with tricky text.\n--help\n'single' \"double\" $HOME\n\n";
-        let wake = format!(
-            "STUB-WAKE about {}{}",
-            super::super::about(brief),
-            renderer.fixed
-        );
-        assert!(wake.len() > 400_000, "{}", wake.len());
-        let f = fixture_full(
-            FakeLauncher::default(),
-            StubRenderer::default(),
-            "export TRIBLESPACE_PEERS=none\n",
-        );
-        let bin = f.directory.path().join("bin");
-        let agent = bin.join("task-agy");
-        let capture = f.directory.path().join("captured-print-arg.txt");
-        let capture_word = super::super::shell_word(&capture.display().to_string());
-        std::fs::write(
-            &agent,
-            format!(
-                "#!/bin/bash\n\
-                 got_print=0\n\
-                 print_val=\"\"\n\
-                 for a in \"$@\"; do\n\
-                   if [ \"$a\" = \"-p\" ]; then\n\
-                     echo 'unexpected -p flag' >&2\n\
-                     exit 3\n\
-                   fi\n\
-                   case \"$a\" in\n\
-                     --print=*)\n\
-                       got_print=1\n\
-                       print_val=\"${{a#--print=}}\"\n\
-                       ;;\n\
-                   esac\n\
-                 done\n\
-                 if [ \"$got_print\" -ne 1 ] || [ \"$print_val\" = \"-\" ] || [ -z \"$print_val\" ]; then\n\
-                   echo \"bad --print= arg: $print_val\" >&2\n\
-                   exit 4\n\
-                 fi\n\
-                 if IFS= read -r -n 1 _extra; then\n\
-                   echo \"expected /dev/null stdin\" >&2\n\
-                   exit 5\n\
-                 fi\n\
-                 printf '%s' \"$print_val\" > {capture_word}\n\
-                 echo '{{\"conversation_id\":\"c-task\",\"status\":\"SUCCESS\",\"response\":\"brief received\",\"usage\":{{}}}}'\n"
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let spawn = f
-            .relaunch(|launch| {
-                launch.agy = agent.clone();
-            })
-            .with_renderer(Arc::new(renderer));
-
-        let mut request = f.request(brief);
-        request.provider = Provider::Agy;
-        let launched = spawn.run(&request).unwrap();
-        let prompt_path = launched.report.with_extension("prompt");
-        let first = std::fs::read_to_string(&prompt_path).unwrap();
-        assert!(first.len() <= super::super::wake_files::EVENT_BYTES);
-        assert!(!first.contains("WAKE-END-MARKER"));
-
-        let run_script = |script: &Path| {
-            let mut child = std::process::Command::new("/bin/bash")
-                .arg(script)
-                .current_dir(f.directory.path().join("lane"))
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .unwrap();
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(b"UNEXPECTED-STDIN\n")
-                .unwrap();
-            let output = child.wait_with_output().unwrap();
-            assert!(
-                output.status.success(),
-                "script failed ({}): stdout={} stderr={}",
-                output.status,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-        };
-
-        let script0 = f.launcher.started.lock().unwrap()[0].script.clone();
-        run_script(&script0);
-
-        let captured = std::fs::read_to_string(&capture).unwrap();
-        assert_eq!(captured, first);
-        assert!(captured.contains("# Who you are"), "{captured}");
-        assert!(captured.contains("# Brief"), "{captured}");
-        assert!(captured.contains(brief.trim_end()), "{captured}");
-        assert!(
-            captured.contains("files named under # Wake below"),
-            "{captured}"
-        );
-        assert!(std::fs::read_to_string(&launched.report)
-            .unwrap()
-            .contains("brief received"));
-
-        let dir = f
-            .directory
-            .path()
-            .join("state")
-            .join(format!("{}.wake", launched.name));
-        let mut parts: Vec<PathBuf> = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .collect();
-        parts.sort();
-        assert!(parts.len() > 10, "{parts:?}");
-        let mut joined = String::new();
-        for (index, part) in parts.iter().enumerate() {
-            let text = std::fs::read_to_string(part).unwrap();
-            assert!(
-                captured.contains(&part.display().to_string()),
-                "{}",
-                part.display()
-            );
-            if index > 0 {
-                let before = parts[index - 1].display().to_string();
-                assert!(captured.find(&before) < captured.find(&part.display().to_string()));
-            }
-            joined.push_str(&text);
-        }
-        assert_eq!(joined, wake);
-        let run0 = &spawn.show(&launched.name).unwrap().runs[0];
-        assert_eq!(run0.prompt, [super::super::text_handle(&first)]);
-        assert_eq!(run0.wake, [super::super::text_handle(&wake)]);
-
-        // Settle with room remaining so the next run resumes c-task.
-        let home = agy_home_of(&f, &launched.name);
-        agy_ran(&home, &launched.report, "c-task", &[40_000, 90_000]);
-        spawn
-            .settle(&SettleRequest {
-                name: launched.name.clone(),
-                run: launched.run,
-                exit: Exit::from_systemd("exited", "0", "success"),
-                report: Some(launched.report.clone()),
-                usage: None,
-            })
-            .unwrap();
-
-        let again = spawn.run(&request).unwrap();
-        assert_eq!(again.agy_resume.conversation.as_deref(), Some("c-task"));
-        let script1 = f.launcher.started.lock().unwrap()[1].script.clone();
-        run_script(&script1);
-        let resumed_expected =
-            std::fs::read_to_string(again.report.with_extension("prompt")).unwrap();
-        let resumed_captured = std::fs::read_to_string(&capture).unwrap();
-        assert_eq!(resumed_captured, resumed_expected);
-        assert!(
-            resumed_captured.contains("your own conversation c-task, continued"),
-            "{resumed_captured}"
-        );
-        assert!(!resumed_captured.contains("# Wake"), "{resumed_captured}");
-        let run1 = &spawn.show(&launched.name).unwrap().runs[1];
-        assert!(run1.wake.is_empty(), "{:?}", run1.wake);
-    }
-
-    /// A non-fed agy task whose first input exceeds one event or contains a NUL
-    /// byte is refused before launching anything.
-    #[test]
-    fn a_non_fed_agy_task_over_one_event_or_with_nul_is_not_started() {
+    fn an_agy_zooid_over_one_event_is_not_started_and_a_nul_is_fed() {
         let f = fixture();
         let mut huge = f.request(&format!("Agy task. {}", "x".repeat(130_000)));
         huge.provider = Provider::Agy;
@@ -12565,12 +13015,7 @@ mod tests {
 
         let mut with_nul = f.request("Agy task with \0 NUL.");
         with_nul.provider = Provider::Agy;
-        let error = f.spawn.run(&with_nul).unwrap_err();
-        let text = format!("{error:#}");
-        assert!(
-            text.contains("NUL byte") && text.contains("nothing was started"),
-            "{text}"
-        );
-        assert!(f.launcher.started.lock().unwrap().is_empty());
+        f.spawn.run(&with_nul).unwrap();
+        assert_eq!(f.launcher.started.lock().unwrap().len(), 1);
     }
 }

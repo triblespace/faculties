@@ -420,7 +420,12 @@ fn execute(cli: Cli, out: &mut Out<'_>) -> Result<()> {
         return Ok(());
     };
     let storage = cli.workspace.storage(cli.pile, cli.key)?;
-    let knowledge = Knowledge::with_storage(storage.clone());
+    // Each revision this writes records the acting persona as its writer,
+    // beside the signing key. Unset or empty records none.
+    let writer = std::env::var("PERSONA")
+        .ok()
+        .filter(|persona| !persona.trim().is_empty());
+    let knowledge = Knowledge::with_storage(storage.clone()).by(writer.as_deref());
     match command {
         Command::Health(command) => super::health::cli::execute(command, storage, out),
         Command::Create {

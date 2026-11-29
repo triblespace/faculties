@@ -1,5 +1,5 @@
-//! Zooid MCP: launch from brief text, declare where a zooid lives, read what
-//! was spawned. No waiting tool:
+//! Zooid MCP: launch from brief text, declare where a zooid lives, despawn
+//! one, read what was spawned. No waiting tool:
 //! a call must be finite, and a launched zooid messages its spawner itself.
 
 use std::path::PathBuf;
@@ -11,7 +11,8 @@ use triblespace::prelude::Id;
 
 use super::operations::{render_list, render_show};
 use super::{
-    CoverWish, DeclareRequest, GoalRequest, LaunchConfig, Launched, PlaceWish, Provider, RunRequest,
+    CoverWish, DeclareRequest, DespawnRequest, GoalRequest, LaunchConfig, Launched, PlaceWish,
+    Provider, RunRequest,
 };
 use crate::mcp::{decode_arguments, invalid_arguments, Faculty, Tool};
 use crate::out::Out;
@@ -31,6 +32,11 @@ const TOOLS: &[Tool] = &[
         name: "zooid_declare",
         description: "Record where and how a zooid lives: here (the MCP server's host), on one host, on any host, or at rest. Name exactly one of them. The declaration follows every one standing in this observation; zooid_show shows it. It starts, stops and asks nothing, and is valid whether or not anything realises it. When the one standing declaration already says the same place and model, nothing is written. persona is who records it; a zooid may declare for itself. Recording needs WRITE on the Spawn collection, as every Spawn fact does: that shows who may record, not who may speak for a zooid.",
         input_schema: r#"{"type":"object","properties":{"name":{"type":"string","minLength":1,"description":"The zooid's name."},"persona":{"type":"string","minLength":1,"description":"The active persona recording it (label or id). No PERSONA fallback."},"here":{"type":"boolean","description":"On the MCP server's host."},"host":{"type":"string","minLength":1,"description":"On the host with this node key (64 hex digits)."},"any_host":{"type":"boolean","description":"On whichever host takes it up."},"rest":{"type":"boolean","description":"Nowhere: the zooid exists and rests. Binds no model."},"model_spec":{"type":"string","minLength":1,"description":"Bind this model (hex id): the immutable entity a native runtime names it by in the archive, for these exact weights, configuration and tokenizer. Without it the node chooses."},"model_label":{"type":"string","minLength":1,"description":"A model label to show. It binds nothing."},"why":{"type":"string","minLength":1}},"required":["name","persona"],"additionalProperties":false}"#,
+    },
+    Tool {
+        name: "zooid_despawn",
+        description: "A zooid's own goodbye when it feels its purpose is fulfilled, or its spawner's for it: records the durable rest zooid_declare's rest records, marked a despawn, with the optional report. A report is never required; despawning without one is complete. The life under way ends at its turn's end (a fed resident's input closes) and no next life starts. persona must be the zooid itself or a spawner of one of its runs; anyone else records a rest with zooid_declare.",
+        input_schema: r#"{"type":"object","properties":{"name":{"type":"string","minLength":1,"description":"The zooid's name."},"persona":{"type":"string","minLength":1,"description":"Who says it (label or id): the zooid itself or a spawner of one of its runs. No PERSONA fallback."},"report":{"type":"string","description":"An optional report, as text."}},"required":["name","persona"],"additionalProperties":false}"#,
     },
     Tool {
         name: "zooid_list",
@@ -134,6 +140,15 @@ struct Declare {
     model_label: Option<String>,
     #[serde(default)]
     why: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Despawn {
+    name: String,
+    persona: String,
+    #[serde(default)]
+    report: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -248,6 +263,15 @@ impl Faculty for Spawn {
                     persona: args.persona,
                 })?;
                 out.line(declaring.line(&args.name))
+            }
+            "zooid_despawn" => {
+                let args: Despawn = decode_arguments(arguments)?;
+                let despawning = self.operations()?.despawn(&DespawnRequest {
+                    name: args.name.clone(),
+                    persona: args.persona,
+                    report: args.report,
+                })?;
+                out.line(despawning.line(&args.name))
             }
             "zooid_list" => {
                 let Empty {} = decode_arguments(arguments)?;

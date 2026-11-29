@@ -20,6 +20,7 @@ pub mod continuation;
 pub mod cover;
 pub mod declaration;
 pub mod drive_task;
+mod hosted;
 pub mod lived;
 pub mod mcp;
 pub mod operations;
@@ -30,8 +31,8 @@ pub use colony::{
     ParentSource, ParentView,
 };
 pub use declaration::{
-    placed, Declaration, DeclareRequest, Declared, DeclaredZooid, Declaring, Place, PlaceWish,
-    Placed, Placement, Standing,
+    placed, Declaration, DeclareRequest, Declared, DeclaredZooid, Declaring, DespawnRequest,
+    Despawning, Place, PlaceWish, Placed, Placement, Standing,
 };
 pub use operations::{
     choose_provider, inbox_failure, next_life_due, CoverWish, FeedEnd, FeedRequest, GoalRequest,
@@ -208,7 +209,8 @@ pub struct RunFacts {
     /// How the cover was sized, when the launch asked for a share of the
     /// context window (`--cover`).
     pub cover: Option<cover::CoverRecord>,
-    /// A resident run, tagged [`TAG_RESIDENT_RUN`]: its persona outlives it.
+    /// A run launched with `--resident`, tagged [`TAG_RESIDENT_RUN`]. A record
+    /// only: no lifecycle decision reads it.
     pub resident: bool,
     /// The life whose end started this one by itself ([`attrs::previous_life`]).
     pub previous_life: Option<Id>,
@@ -426,6 +428,10 @@ pub struct Reported {
     /// Usage the agent's own result reported (agy's), when no usage file
     /// is read. Recorded with the usage, not with these annotations.
     pub usage: Option<Usage>,
+    /// agy's own result carried the life-limit hook's marker
+    /// ([`agy::ended_by_limit`]). Not an annotation: settlement decides
+    /// with it whether the life ended at its limit.
+    pub limit_marker: bool,
 }
 
 /// The end of a run, annotating the run itself. `report` is a hosted run's
@@ -467,6 +473,7 @@ pub fn settlement_fragment(
     }
     let annotated = Reported {
         usage: None,
+        limit_marker: false,
         ..reported.clone()
     };
     if annotated != Reported::default() {
@@ -485,71 +492,126 @@ pub fn settlement_fragment(
     (fragment, report)
 }
 
-/// The fixed preamble that tells a zooid who it is.
+/// The fixed preamble that tells a zooid who it is. There are no kinds of
+/// zooid (JP, 29 Nov 2026: "none are special in that sense"): every hosted
+/// zooid is told the same lifecycle, and only what its provider can do
+/// differs. `fed`: news arrives between turns, from the feeder.
 /// `wake_by_files`: its wake is not above but in files it reads
-/// ([`wake_files`]).
-pub fn preamble(name: &str, spawner: &str, local: bool, wake_by_files: bool) -> String {
+/// ([`wake_files`]). `previous`: the life this one follows, when it is a
+/// next life ([`previous_life_text`]).
+pub fn preamble(
+    name: &str,
+    spawner: &str,
+    local: bool,
+    fed: bool,
+    wake_by_files: bool,
+    previous: Option<&PreviousLife>,
+) -> String {
     if local {
         return local_preamble(name, spawner);
     }
-    let wake = if wake_by_files {
-        "Your wake is the shared self, its memories recalled with this brief in mind: it is in \
-         the files named under # Wake below, and you read all of it before anything else."
-    } else {
-        "The wake above is the shared self, its memories recalled with this brief in mind."
-    };
-    format!(
-        "You are {name}, a task zooid of this colony, spawned by {spawner} to do the one task in the \
-         brief below. Your name is your persona: PERSONA is set to it, and your faculty writes \
-         are attributed to it. Your context ends when the task ends. Your final reply is your \
-         report: it is recorded in the pile and {spawner} is messaged when you exit, so make it \
-         the answer, not a farewell. Do not arm a colony watcher (no `orient wait`, no \
-         `orient_next`): you are not a window, and news would fire into a context that ends \
-         with this task. You have the faculties MCP tools, served for you alone. Their write \
-         tools never read PERSONA, so pass {name} wherever a write tool takes `from`, \
-         `persona`, `by` or `reader`. Your name is also an address: {spawner} or another zooid \
-         may message you while you work. On a longer task, check between steps with \
-         `orient_poll` (persona {name}, peek true), answer with `message_send` from {name}, and \
-         `message_ack` what you have handled. {wake}\n"
-    )
-}
-
-/// What a resident zooid is told: who it is across lives, how a life ends,
-/// and how news reaches it (`fed`: between turns, from the feeder).
-/// `wake_by_files`: its wake is not above but in files it reads
-/// ([`wake_files`]).
-pub fn resident_preamble(name: &str, spawner: &str, fed: bool, wake_by_files: bool) -> String {
     let news = if fed {
         "Colony news addressed to you (messages, and Discord lines in the channels that are \
          yours) arrives as a user turn between your turns. You need not poll for it. A \
          message comes at least once, now and then twice, and stays unread until you \
          `message_ack` it; anything else is shown as Orient sees it when the news is read."
+            .to_owned()
     } else {
-        "Check your inbox between steps with `orient_poll` (persona {name}, peek true) and \
-         `message_ack` what you have handled."
+        format!(
+            "Your name is also an address: {spawner} or another zooid may message you while you \
+             work. Check between steps with `orient_poll` (persona {name}, peek true), answer \
+             with `message_send` from {name}, and `message_ack` what you have handled."
+        )
     };
-    let news = news.replace("{name}", name);
     let (next, wake) = if wake_by_files {
         (
             "a wake rendered for it",
-            "Your wake is the shared self: it is in the files named under # Wake below, and you \
-             read all of it before anything else.",
+            "Your wake is the shared self, its memories recalled with this brief in mind: it is \
+             in the files named under # Wake below, and you read all of it before anything \
+             else.",
         )
     } else {
-        ("the wake above", "The wake above is the shared self.")
+        (
+            "the wake",
+            "The wake above is the shared self, its memories recalled with this brief in mind.",
+        )
     };
-    format!(
-        "You are {name}, a resident zooid of this colony, started by {spawner} with the brief \
-         below. Your persona outlives this run: you are {name} before it and after it. Your \
-         context is never summarised: a life ends before the window fills, and the next one \
-         wakes fresh into {next}, once this one is archived. Write memories as you go: \
-         once you are told the life is ending no tool runs any more, and only your closing \
-         reply is left. It is recorded with the archived conversation, and {spawner} is \
-         messaged when the life ends. {news} \
-         Do not arm a colony watcher (no `orient wait`, no `orient_next`). Your name is your \
-         persona: pass {name} wherever a write tool takes `from`, `persona`, `by` or `reader`. \
-         The brief is where you start, not a fence. {wake}\n"
-    )
+    let mut text = format!(
+        "You are {name}, a zooid of this colony, started by {spawner} with the brief below. \
+         Your name is your persona: PERSONA is set to it, and your faculty writes are \
+         attributed to it. Your persona outlives this run: you are {name} before it and after \
+         it. The brief is where you start, not a fence. When a run ends, its conversation is \
+         archived and {spawner} is messaged with your last reply. Your context is never \
+         summarised: running out of it is not an end and asks nothing of you. The life ends \
+         before the window fills, and the next one wakes fresh into {next} and reads the part \
+         of this one that has not become memories or knowledge. Write memories as you go \
+         anyway: once the life is ending no tool runs any more. When you feel your purpose is \
+         fulfilled, you may despawn yourself: `zooid despawn` (or the MCP tool \
+         `zooid_despawn`, name and persona {name}), with a report if you want to leave one; a \
+         report is never required. Then no next life starts. Do not arm a colony watcher (no \
+         `orient wait`, no `orient_next`). You have the faculties MCP tools, served for you \
+         alone. Their write tools never read PERSONA, so pass {name} wherever a write tool \
+         takes `from`, `persona`, `by` or `reader`. {news} {wake}\n"
+    );
+    if let Some(previous) = previous {
+        text.push('\n');
+        text.push_str(&previous_life_text(previous));
+    }
+    text
+}
+
+/// The life a zooid's next life follows: its run and the conversation
+/// the run recorded, as the archive locates it (`session/<id>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviousLife {
+    pub run: Id,
+    pub locators: Vec<String>,
+}
+
+/// How many of the predecessor's newest archived nodes the next life is
+/// first told to read: enough for the end of a life, small enough for one
+/// read. It reads further back with a larger tail where it wants to.
+pub const PREVIOUS_LIFE_TAIL: usize = 40;
+
+/// What a next life is told about the life before it, in its first input:
+/// the run, where its conversation is in the archive, and the exact read of
+/// its newest part. Reading it, and writing what belongs in memories and
+/// knowledge, is the next life's work, not the ended one's: the ended life
+/// had the least room left.
+pub fn previous_life_text(previous: &PreviousLife) -> String {
+    let mut text = format!(
+        "## Your previous life\n\nThis life follows your previous one, run {:x}, which ended at \
+         its limit. ",
+        previous.run
+    );
+    match previous.locators.as_slice() {
+        [] => text.push_str(
+            "Its run names no conversation, so where it is archived is not known here; \
+             `zooid show` lists its runs. ",
+        ),
+        locators => {
+            text.push_str(
+                "Its conversation is in the archive. Before other work, read the part of it that \
+                 has not become memories or knowledge yet: ",
+            );
+            let reads: Vec<String> = locators
+                .iter()
+                .map(|locator| {
+                    format!(
+                        "`archive thread {locator} --tail {PREVIOUS_LIFE_TAIL}` (the MCP tool \
+                         `archive_thread`, id {locator}, tail {PREVIOUS_LIFE_TAIL})"
+                    )
+                })
+                .collect();
+            text.push_str(&reads.join(", and "));
+            text.push_str(", further back with a larger tail where something looks unfinished. ");
+        }
+    }
+    text.push_str(
+        "Write what belongs there into memories and knowledge; what already is there need not \
+         be written again.\n",
+    );
+    text
 }
 
 /// Whether `name` may be given to a zooid (`--name`): a persona label that
@@ -629,7 +691,7 @@ pub fn agy_resume_prompt(name: &str, spawner: &str, conversation: &str) -> Strin
          you did are above. Your previous run ended; anything you had begun may be unfinished, \
          and a tool call you made then may or may not have taken effect, so check before you \
          repeat it. Read your inbox first (`orient_poll`, persona {name}, peek true), then \
-         carry on with the brief. Your final reply is your report.\n"
+         carry on with the brief.\n"
     )
 }
 
@@ -1114,24 +1176,75 @@ mod tests {
 
     #[test]
     fn the_preamble_names_the_zooid_as_an_address_it_polls() {
-        let text = preamble("lusab-babad", "tutor", false, false);
+        let text = preamble("lusab-babad", "tutor", false, false, false, None);
         // Writes are attributed by name, and the name is also its inbox.
         assert!(text.contains(
             "pass lusab-babad wherever a write tool takes `from`, `persona`, `by` or `reader`"
         ));
         assert!(text.contains("`orient_poll` (persona lusab-babad, peek true)"));
         assert!(text.contains("tutor or another zooid may message you"));
-        assert!(text.contains("Your final reply is your report"));
         assert!(text.contains("faculties MCP tools"));
-        assert!(!text.contains("despawn"));
-        let by_files = preamble("lusab-babad", "tutor", false, true);
+        let by_files = preamble("lusab-babad", "tutor", false, false, true, None);
         assert!(by_files.contains("files named under # Wake below"));
         assert!(!by_files.contains("The wake above"));
+        let fed = preamble("lusab-babad", "tutor", false, true, true, None);
+        assert!(
+            fed.contains("arrives as a user turn between your turns"),
+            "{fed}"
+        );
+        assert!(!fed.contains("orient_poll"), "{fed}");
+    }
+
+    #[test]
+    fn every_zooid_may_despawn_and_owes_no_report_at_its_limit() {
+        // No kinds: one lifecycle, told to every hosted zooid.
+        for fed in [false, true] {
+            let text = preamble("lusab-babad", "tutor", false, fed, true, None);
+            assert!(
+                text.contains("you may despawn yourself: `zooid despawn`"),
+                "{text}"
+            );
+            assert!(text.contains("a report is never required"), "{text}");
+            assert!(text.contains("running out of it is not an end"), "{text}");
+            assert!(text.contains("Your persona outlives this run"), "{text}");
+            for absent in [
+                "closing reply",
+                "final reply is your report",
+                "task zooid",
+                "resident",
+            ] {
+                assert!(!text.contains(absent), "{absent}: {text}");
+            }
+            assert!(!text.contains("Your previous life"), "{text}");
+        }
+        let text = preamble("lusab-babad", "tutor", false, true, true, None);
+        let previous = PreviousLife {
+            run: Id::new([7; 16]).unwrap(),
+            locators: vec!["session/c-1".to_owned()],
+        };
+        let next = preamble("lusab-babad", "tutor", false, true, true, Some(&previous));
+        assert!(
+            next.starts_with(&text),
+            "the previous life comes after who it is"
+        );
+        assert!(next.contains(&format!("run {:x}", previous.run)), "{next}");
+        assert!(
+            next.contains(&format!(
+                "`archive thread session/c-1 --tail {PREVIOUS_LIFE_TAIL}`"
+            )),
+            "{next}"
+        );
+        assert!(next.contains("memories or knowledge"), "{next}");
+        let unnamed = previous_life_text(&PreviousLife {
+            locators: Vec::new(),
+            ..previous
+        });
+        assert!(unnamed.contains("names no conversation"), "{unnamed}");
     }
 
     #[test]
     fn a_local_zooid_is_told_she_lives_in_drive_and_is_stopped_by_the_host() {
-        let text = preamble("lusab-babad", "tutor", true, false);
+        let text = preamble("lusab-babad", "tutor", true, false, false, None);
         assert!(text.contains("You live in Drive's loop on this host; the host stops you."));
         assert!(text.contains("you can be resumed into your own history"));
         assert!(text.contains("The brief is where you start, not a fence"));

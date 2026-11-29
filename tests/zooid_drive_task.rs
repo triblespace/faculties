@@ -16,6 +16,7 @@ use faculties::spawn::{
     WaiterSpec,
 };
 use faculties::storage::{initialize_signer, Storage};
+use triblespace::prelude::Id;
 
 const SPAWN: &str = env!("CARGO_BIN_EXE_zooid");
 const DESCRIPTOR: &str = "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -401,6 +402,7 @@ impl Renderer for StubRenderer {
         _storage: &Storage,
         _tint: Option<&WakeTint>,
         _memory_chars: usize,
+        _preferred_author: Option<Id>,
     ) -> Result<String> {
         Ok("STUB-WAKE".to_owned())
     }

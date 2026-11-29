@@ -1164,4 +1164,101 @@ mod tests {
         assert!(is_fault(&error), "{error:#}");
         storage.close().unwrap();
     }
+
+    #[test]
+    fn codex_and_gemini_record_history_and_show_alongside_claude() {
+        use crate::schemas::quota::PROVIDER_GEMINI;
+        let fixture = fixture();
+        fixture
+            .quota
+            .record(Observation {
+                provider: PROVIDER_CLAUDE,
+                account: "1111111111111111".to_owned(),
+                window_secs: 604_800,
+                used_percent: 10.0,
+                resets_at: NOW + 4 * 24 * HOUR,
+                observed_at: NOW - 60,
+                host: "sky".to_owned(),
+                bucket: None,
+            })
+            .unwrap();
+        fixture
+            .quota
+            .record(Observation {
+                provider: PROVIDER_CODEX,
+                account: "2222222222222222".to_owned(),
+                window_secs: 604_800,
+                used_percent: 6.0,
+                resets_at: NOW + 5 * 24 * HOUR,
+                observed_at: NOW - 60,
+                host: "sky".to_owned(),
+                bucket: Some("codex".to_owned()),
+            })
+            .unwrap();
+        fixture
+            .quota
+            .record(Observation {
+                provider: PROVIDER_CODEX,
+                account: "3333333333333333".to_owned(),
+                window_secs: 604_800,
+                used_percent: 42.0,
+                resets_at: NOW + 3 * 24 * HOUR,
+                observed_at: NOW - 60,
+                host: "stars".to_owned(),
+                bucket: Some("codex".to_owned()),
+            })
+            .unwrap();
+        fixture
+            .quota
+            .record(Observation {
+                provider: PROVIDER_GEMINI,
+                account: "4444444444444444".to_owned(),
+                window_secs: 18_000,
+                used_percent: 11.1261,
+                resets_at: NOW + 2 * HOUR,
+                observed_at: NOW - 30,
+                host: "sky".to_owned(),
+                bucket: Some("gemini-5h".to_owned()),
+            })
+            .unwrap();
+        fixture
+            .quota
+            .record(Observation {
+                provider: PROVIDER_GEMINI,
+                account: "4444444444444444".to_owned(),
+                window_secs: 604_800,
+                used_percent: 20.808196,
+                resets_at: NOW + 4 * 24 * HOUR,
+                observed_at: NOW - 30,
+                host: "sky".to_owned(),
+                bucket: Some("gemini-weekly".to_owned()),
+            })
+            .unwrap();
+
+        let history = fixture.quota.history(NOW - 120, NOW).unwrap();
+        assert_eq!(history.observations, 5);
+        assert_eq!(history.rows.len(), 5);
+
+        let view = fixture.quota.show_at(now()).unwrap();
+        assert_eq!(view.examined, 5);
+        assert_eq!(view.groups.len(), 5);
+        let text = rendered(&view);
+        assert!(text.contains("claude 7d acct 111111111111…"), "{text}");
+        assert!(
+            text.contains("codex 7d bucket codex acct 222222222222…"),
+            "{text}"
+        );
+        assert!(
+            text.contains("codex 7d bucket codex acct 333333333333…"),
+            "{text}"
+        );
+        assert!(
+            text.contains("gemini 5h bucket gemini-5h acct 444444444444…"),
+            "{text}"
+        );
+        assert!(
+            text.contains("gemini 7d bucket gemini-weekly acct 444444444444…"),
+            "{text}"
+        );
+    }
 }
