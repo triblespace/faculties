@@ -178,6 +178,7 @@ impl Fixture {
             workers += spawn::goal_fragment(spawn_id, task, &[]);
             let (start, run) = spawn::run_fragment(&spawn::RunFacts {
                 spawn: spawn_id,
+                previous_life: None,
                 started_at: time(4 + index as u8),
                 persona,
                 spawner: rowan,
@@ -450,6 +451,7 @@ fn routed_colony_reads_on_open_and_replaces_stale_results() {
         spawn::spawn_fragment("A new fixture brief after the observation").unwrap();
     appended += spawn::run_fragment(&spawn::RunFacts {
         spawn: worker,
+        previous_life: None,
         started_at: clock::point_now().unwrap(),
         persona: genid().id,
         spawner: fixture.spawner,
@@ -666,6 +668,7 @@ fn the_opening_renders_the_exact_prompt_without_reading_a_separate_wake() {
     let (mut facts, spawn_id, _, _) = spawn::spawn_fragment("Separate prompt and wake").unwrap();
     let (recorded, run) = spawn::run_fragment(&spawn::RunFacts {
         spawn: spawn_id,
+        previous_life: None,
         started_at: clock::point_now().unwrap(),
         persona: genid().id,
         spawner: fixture.spawner,

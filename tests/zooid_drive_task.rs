@@ -13,6 +13,7 @@ use faculties::relations::{ProfileInput, Relations};
 use faculties::spawn::operations::{describe_end, ended_clean};
 use faculties::spawn::{
     Exit, LaunchConfig, Launcher, Provider, Renderer, RunRequest, SettleRequest, Spawn, UnitSpec,
+    WaiterSpec,
 };
 use faculties::storage::{initialize_signer, Storage};
 
@@ -368,11 +369,16 @@ fn an_oversized_or_empty_brief_a_bad_resume_or_no_key_refuses() {
 #[derive(Default)]
 struct FakeLauncher {
     started: Mutex<Vec<UnitSpec>>,
+    waiters: Mutex<Vec<WaiterSpec>>,
 }
 
 impl Launcher for FakeLauncher {
     fn start(&self, unit: &UnitSpec) -> Result<()> {
         self.started.lock().unwrap().push(unit.clone());
+        Ok(())
+    }
+    fn start_waiter(&self, waiter: &WaiterSpec) -> Result<()> {
+        self.waiters.lock().unwrap().push(waiter.clone());
         Ok(())
     }
     fn state(&self, _unit: &str) -> Result<String> {
