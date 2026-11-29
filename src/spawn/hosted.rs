@@ -155,8 +155,12 @@ pub(super) fn codex_rollout(home: &Path) -> Result<Option<CodexRollout>> {
             if !line.ends_with('\n') {
                 bail!("a Codex rollout header is incomplete");
             }
-            let header: CodexHeader =
-                serde_json::from_str(&line).context("decode Codex rollout header")?;
+            let header: CodexHeader = serde_json::from_str(&line).map_err(|error| {
+                anyhow::anyhow!(
+                    "malformed Codex rollout header at column {}",
+                    error.column()
+                )
+            })?;
             if header.kind != "session_meta" {
                 bail!("a Codex rollout does not open with session metadata");
             }
