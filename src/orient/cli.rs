@@ -7,11 +7,11 @@ use chrono::{
 use clap::{CommandFactory, Parser, Subcommand};
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 use triblespace::core::collection::records::CollectionHandle;
 
 #[path = "callback.rs"]
-mod callback;
+pub(super) mod callback;
 
 #[derive(Parser)]
 #[command(
@@ -220,6 +220,11 @@ enum Command {
         /// Poll interval for the append-only pile growth gate
         #[arg(long, default_value_t = 1000)]
         poll_ms: u64,
+        /// Directory of the per-persona owner lock (default
+        /// $XDG_STATE_HOME/orient, else ~/.local/state/orient). A second owner
+        /// of the same persona and pile is refused before it observes anything.
+        #[arg(long, env = "TRIBLESPACE_ORIENT_OWNER_DIR", value_name = "DIR")]
+        owner_dir: Option<PathBuf>,
     },
     /// Non-blocking news check for per-turn hooks: if there are unpresented
     /// directed events, print the same terse report `wait` prints (News:
@@ -548,6 +553,7 @@ pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
                 timeout: parse_wait_target(target.as_ref())?,
                 poll_interval: Duration::from_millis(poll_ms.max(1)),
                 form: NewsForm::Report,
+                evaluate_habits: true,
             },
             out,
         ),
@@ -570,6 +576,7 @@ pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
                     timeout: parse_wait_target(target.as_ref())?,
                     poll_interval: Duration::from_millis(poll_ms.max(1)),
                     form: NewsForm::Stream,
+                    evaluate_habits: true,
                 },
                 out,
             )
@@ -581,63 +588,33 @@ pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
             retry_known_not_submitted,
             run_for,
             poll_ms,
+            owner_dir,
         } => {
             let persona = cli.persona.as_deref().ok_or_else(|| {
                 anyhow!("daemon requires a persona (pass --persona <label-or-hex> or set $PERSONA)")
             })?;
-            let deadline = run_for
-                .map(|duration| {
-                    Instant::now()
-                        .checked_add(duration)
-                        .ok_or_else(|| anyhow!("Orient run-for deadline is out of range"))
-                })
-                .transpose()?;
-            let mut retry = super::delivery::RetryPolicy::new(retry_known_not_submitted, deadline);
-            // Only this daemon sink decorates reports. One ephemeral immutable
-            // buffer survives known-unsent attempts; ordinary CLI/wake is unchanged.
-            let mut pending_report: Option<String> = None;
-            let mut deliver = |part| match part {
-                crate::out::Part::Text { text } => {
-                    let timeout = retry.attempt_timeout(callback_timeout)?;
-                    if pending_report.is_none() {
-                        pending_report = Some(prepare_daemon_report(&text, crate::clock::now()?)?);
-                    }
-                    let result = retry.observed(callback::deliver(
-                        &callback,
-                        &callback_args,
-                        timeout,
-                        pending_report.as_deref().unwrap(),
-                    ));
-                    if result.is_ok() {
-                        pending_report = None;
-                    }
-                    result
-                }
-                crate::out::Part::Note { text } => {
-                    // A note about the output (such as maintenance that
-                    // failed) is not a report and must not become another
-                    // queued user message.
-                    use std::io::Write;
-                    let note = crate::out::labelled_note(&text);
-                    writeln!(std::io::stderr().lock(), "{note}")?;
-                    Ok(())
-                }
-                crate::out::Part::Image { .. }
-                | crate::out::Part::Audio { .. }
-                | crate::out::Part::Blob { .. } => {
-                    bail!("Orient daemon callback requires a complete text report")
-                }
+            let owner_dir = match owner_dir {
+                Some(dir) => dir,
+                None => super::delivery::default_owner_dir()?,
             };
-            orient.daemon_until(
+            super::delivery::run_callback_owner(
+                &orient,
                 persona,
-                &WaitOptions {
-                    timeout: run_for,
-                    poll_interval: Duration::from_millis(poll_ms.max(1)),
-                    form: NewsForm::Report,
+                &super::delivery::Callback {
+                    executable: callback,
+                    args: callback_args,
+                    timeout: callback_timeout,
+                    retry_known_not_submitted,
                 },
-                deadline,
-                &mut crate::out::Out::new(&mut deliver),
+                &super::delivery::OwnerOptions {
+                    poll_interval: Duration::from_millis(poll_ms.max(1)),
+                    run_for,
+                    evaluate_habits: true,
+                },
+                &owner_dir,
+                super::delivery::OwnerStop::Signals,
             )
+            .map(drop)
         }
     }
 }
@@ -652,7 +629,7 @@ pub fn run() -> Result<()> {
     crate::cli::with_output("orient", |out| execute(cli, out))
 }
 
-fn prepare_daemon_report(text: &str, prepared: hifitime::Epoch) -> Result<String> {
+pub(super) fn prepare_daemon_report(text: &str, prepared: hifitime::Epoch) -> Result<String> {
     let seconds = prepared.to_unix_seconds();
     if !seconds.is_finite() || seconds < i64::MIN as f64 || seconds > i64::MAX as f64 {
         bail!("Orient report preparation time is outside the UTC display range");
@@ -954,6 +931,7 @@ mod tests {
             retry_known_not_submitted,
             run_for,
             poll_ms,
+            owner_dir: _,
         }) = cli.command
         else {
             panic!("expected daemon command");

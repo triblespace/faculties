@@ -1526,9 +1526,10 @@ impl HealthObservation {
     }
 
     pub(super) fn news(&self, persona: Id, report: &HealthReport) -> News {
-        let mut pending = report
-            .attention
-            .pending_health(self.facts.view(), self.presentations.view());
+        let mut pending =
+            report
+                .attention
+                .pending_health(self.facts.view(), self.presentations.view(), persona);
         // A window is not told about its own news path: it is the one party
         // that cannot hear it, and its peers are the ones who can act.
         let own = IdentityIndex::from_relations(self.relations.view())
@@ -1573,6 +1574,7 @@ impl HealthObservation {
             push_stream_line(&mut stream, &reason);
         }
         News::Report {
+            recipient: persona,
             text,
             stream,
             events: pending.ids().collect(),
@@ -1659,8 +1661,13 @@ fn attention_state_name(component: Id, state: Id, recovered: bool) -> &'static s
 /// two collections on the stable episode fields and deliberately leave those
 /// counters out. This is why receipts are a queryable Rank9 projection rather
 /// than an entity-id membership set.
-fn health_episode_presented(facts: &FactArchive, presented: &FactArchive, event: Id) -> bool {
-    if event_presented(presented, event) {
+fn health_episode_presented(
+    facts: &FactArchive,
+    presented: &FactArchive,
+    recipient: Id,
+    event: Id,
+) -> bool {
+    if event_presented(presented, recipient, event) {
         return true;
     }
 
@@ -1683,7 +1690,8 @@ fn health_episode_presented(facts: &FactArchive, presented: &FactArchive, event:
                     continue;
                 }
                 if component != schema::COLLECTION {
-                    if exists!((prior: Id), and!(
+                    if find!(
+                        prior: Id,
                         pattern!(facts, [{ ?prior @
                             metadata::tag: &schema::KIND_CONDITION,
                             metadata::tag: &component,
@@ -1692,9 +1700,10 @@ fn health_episode_presented(facts: &FactArchive, presented: &FactArchive, event:
                             attrs::session: &session,
                             attrs::state: &state,
                             metadata::started_at: &started_at,
-                        }]),
-                        pattern!(presented, [{ _?receipt @ presentation::event: ?prior }]),
-                    )) {
+                        }])
+                    )
+                    .any(|prior| event_presented(presented, recipient, prior))
+                    {
                         return true;
                     }
                     continue;
@@ -1712,27 +1721,27 @@ fn health_episode_presented(facts: &FactArchive, presented: &FactArchive, event:
                     if peers.is_empty() {
                         for prior in find!(
                             prior: Id,
-                            and!(
-                                pattern!(facts, [{ ?prior @
-                                    metadata::tag: &schema::KIND_CONDITION,
-                                    metadata::tag: &component,
-                                    metadata::tag: &lifecycle,
-                                    attrs::node: &node,
-                                    attrs::session: &session,
-                                    attrs::state: &state,
-                                    attrs::collection: &collection,
-                                    metadata::started_at: &started_at,
-                                }]),
-                                pattern!(presented, [{ _?receipt @ presentation::event: ?prior }]),
-                            )
+                            pattern!(facts, [{ ?prior @
+                                metadata::tag: &schema::KIND_CONDITION,
+                                metadata::tag: &component,
+                                metadata::tag: &lifecycle,
+                                attrs::node: &node,
+                                attrs::session: &session,
+                                attrs::state: &state,
+                                attrs::collection: &collection,
+                                metadata::started_at: &started_at,
+                            }])
                         ) {
-                            if !exists!(pattern!(facts, [{ prior @ attrs::peer: _?peer }])) {
+                            if event_presented(presented, recipient, prior)
+                                && !exists!(pattern!(facts, [{ prior @ attrs::peer: _?peer }]))
+                            {
                                 return true;
                             }
                         }
                     } else {
                         for peer in peers {
-                            if exists!((prior: Id), and!(
+                            if find!(
+                                prior: Id,
                                 pattern!(facts, [{ ?prior @
                                     metadata::tag: &schema::KIND_CONDITION,
                                     metadata::tag: &component,
@@ -1743,9 +1752,10 @@ fn health_episode_presented(facts: &FactArchive, presented: &FactArchive, event:
                                     attrs::collection: &collection,
                                     attrs::peer: peer,
                                     metadata::started_at: &started_at,
-                                }]),
-                                pattern!(presented, [{ _?receipt @ presentation::event: ?prior }]),
-                            )) {
+                                }])
+                            )
+                            .any(|prior| event_presented(presented, recipient, prior))
+                            {
                                 return true;
                             }
                         }
@@ -1758,12 +1768,14 @@ fn health_episode_presented(facts: &FactArchive, presented: &FactArchive, event:
 }
 
 impl AttentionView {
-    fn pending_health(&self, facts: &FactArchive, presented: &FactArchive) -> Self {
+    fn pending_health(&self, facts: &FactArchive, presented: &FactArchive, recipient: Id) -> Self {
         Self {
             events: self
                 .events
                 .iter()
-                .filter(|(event, _)| !health_episode_presented(facts, presented, **event))
+                .filter(|(event, _)| {
+                    !health_episode_presented(facts, presented, recipient, **event)
+                })
                 .map(|(event, detail)| (*event, detail.clone()))
                 .collect(),
         }
@@ -2214,7 +2226,7 @@ mod tests {
             .commit(
                 f.sources.presentations.source,
                 &f.signer,
-                orient_model::receipt_fragment(events, clock::point_now().unwrap()),
+                super::super::tests::unscoped_receipt_fragment(events, clock::point_now().unwrap()),
             )
             .unwrap();
         let later = f.observe_at(at(40.0 * 60.0));
@@ -2600,7 +2612,7 @@ mod tests {
             .commit(
                 f.sources.presentations.source,
                 &f.signer,
-                orient_model::receipt_fragment(events, clock::point_now().unwrap()),
+                super::super::tests::unscoped_receipt_fragment(events, clock::point_now().unwrap()),
             )
             .unwrap();
     }
@@ -3969,7 +3981,8 @@ mod tests {
                 .unwrap(),
         );
         // A receipt of this signer's arrives without its archive.
-        let cold = orient_model::receipt_fragment([*fucid()], clock::point_now().unwrap());
+        let cold =
+            super::super::tests::unscoped_receipt_fragment([*fucid()], clock::point_now().unwrap());
         let cold = IntoBlob::<SimpleArchive>::to_blob(cold.facts().clone());
         f.store
             .insert(CollectionRecord::Commit(CollectionCommit::sign(

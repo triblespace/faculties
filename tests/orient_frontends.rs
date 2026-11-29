@@ -316,6 +316,7 @@ fn daemon_keeps_observing_after_delivery_and_records_only_accepted_reports() {
                 timeout: Some(DAEMON_WINDOW),
                 poll_interval: Duration::from_millis(10),
                 form: NewsForm::Report,
+                evaluate_habits: true,
             },
             &mut Out::new(&mut |part| {
                 let Part::Text { text } = &part else {
@@ -397,6 +398,7 @@ fn daemon_retains_due_habit_baseline_across_other_news_and_own_receipts() {
                 timeout: Some(DAEMON_WINDOW),
                 poll_interval: Duration::from_millis(10),
                 form: NewsForm::Report,
+                evaluate_habits: true,
             },
             &mut Out::new(&mut |part| {
                 if parts.is_empty() {
@@ -737,6 +739,7 @@ fn authorized_reporting_frontends_maintain_lagging_targets_without_a_daemon() {
                             timeout: Some(Duration::from_secs(5)),
                             poll_interval: Duration::from_millis(2),
                             form: NewsForm::Report,
+                            evaluate_habits: true,
                         },
                         &mut Out::new(&mut |part| {
                             parts.push(part);
@@ -875,8 +878,12 @@ fn rejected_complete_report_is_retryable_and_does_not_present() {
     assert!(f.call("orient_poll", json!({"persona":f.who()})).is_empty());
 }
 
+/// Two recipients under one signer each hear a health episode once. Receipts
+/// name their recipient, so the first reader's receipt does not silence the
+/// second (on main it did: they were keyed by signer and event only). Each
+/// reader's own receipt is still observed by eager upkeep without a daemon.
 #[test]
-fn routing_aliases_under_one_signer_share_projected_health_receipts() {
+fn recipients_under_one_signer_each_receive_projected_health_once() {
     let f = Fixture::new();
     let other = *fucid();
     f.person(other);
@@ -897,13 +904,19 @@ fn routing_aliases_under_one_signer_share_projected_health_receipts() {
         text(&f.call("orient_poll", json!({"persona": f.who(), "peek": false})))
             .contains("DHT publication: stalled")
     );
-    // The other routing alias is the first reader after acceptance. Its eager
-    // upkeep must observe the same signer-owned receipt without a daemon.
+    // The first reader's receipt is observed by its own eager upkeep.
+    assert!(f
+        .call("orient_poll", json!({"persona": f.who()}))
+        .is_empty());
+    // The second recipient has not been presented it yet.
+    assert!(
+        text(&f.call("orient_poll", json!({"persona": alias, "peek": false})))
+            .contains("DHT publication: stalled")
+    );
     assert!(f.call("orient_poll", json!({"persona": alias})).is_empty());
     assert!(f
         .call("orient_poll", json!({"persona": f.who()}))
         .is_empty());
-    assert!(f.call("orient_poll", json!({"persona": alias})).is_empty());
 }
 
 #[test]
@@ -1036,14 +1049,21 @@ fn missing_historical_receipt_payload_does_not_block_accepted_news() {
     pile.commit(
         receipts,
         &signer,
-        faculties::orient::receipt_fragment([earlier], faculties::clock::point_now().unwrap()),
+        faculties::orient::receipt_fragment(
+            f.persona,
+            [earlier],
+            faculties::clock::point_now().unwrap(),
+        ),
     )
     .unwrap();
     pile.close().unwrap();
     f.maintain();
 
-    let cold =
-        faculties::orient::receipt_fragment([*fucid()], faculties::clock::point_now().unwrap());
+    let cold = faculties::orient::receipt_fragment(
+        f.persona,
+        [*fucid()],
+        faculties::clock::point_now().unwrap(),
+    );
     let cold = IntoBlob::<blobencodings::SimpleArchive>::to_blob(cold.facts().clone());
     let mut pile = faculties::storage::open_pile_strict(&f.pile).unwrap();
     pile.insert(CollectionRecord::Commit(CollectionCommit::sign(
@@ -1222,6 +1242,7 @@ fn a_one_shot_wait_reports_once_and_missing_persona_poll_remains_quiet() {
                 timeout: Some(Duration::from_secs(10)),
                 poll_interval: Duration::from_millis(1),
                 form: NewsForm::Report,
+                evaluate_habits: true,
             },
             &mut Out::new(&mut |p| {
                 parts.push(p);
@@ -1387,6 +1408,7 @@ fn health_is_visible_before_unavailable_message_bodies_and_wait_records_only_wha
                 timeout: Some(Duration::ZERO),
                 poll_interval: Duration::from_millis(1),
                 form: NewsForm::Report,
+                evaluate_habits: true,
             },
             &mut Out::new(&mut |part| {
                 parts.push(part);
@@ -1499,6 +1521,7 @@ fn wait_uses_the_same_reader_max_age_as_poll_and_show() {
         timeout: Some(Duration::ZERO),
         poll_interval: Duration::from_millis(1),
         form: NewsForm::Report,
+        evaluate_habits: true,
     };
     let mut parts = Vec::new();
     f.orient()
@@ -1548,6 +1571,7 @@ fn quiet_health_does_not_wake_wait_and_show_acceptance_owns_its_alert_receipt() 
                 timeout: Some(Duration::from_secs(2)),
                 poll_interval: Duration::from_millis(1),
                 form: NewsForm::Report,
+                evaluate_habits: true,
             },
             &mut Out::new(&mut |part| {
                 parts.push(part);

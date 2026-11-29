@@ -175,7 +175,12 @@ mod tests {
             let facts = FactArchive::new(vec![
                 triblespace::core::blob::encodings::succinctarchive::SuccinctArchive::from(&facts),
             ]);
-            assert!(event_presented(&facts, *event));
+            // Imported receipts name nobody, so they count for any reader.
+            assert!(event_presented(
+                &facts,
+                super::super::tests::anyone(),
+                *event
+            ));
             assert!(
                 f.imported().is_empty(),
                 "the private CLI destination remains untouched"

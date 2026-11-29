@@ -162,7 +162,10 @@ mod tests {
             let observation = self.sources.observe(&mut self.store, &self.signer).unwrap();
             let report = observation.report();
             assert_eq!(report.attention, observation.attention().attention);
-            let news = observation.news(genid().id, &report);
+            // One reader across the fixture: receipts name their recipient,
+            // so "already Presented" means presented to this same reader.
+            let reader = Id::new([0x5E; 16]).unwrap();
+            let news = observation.news(reader, &report);
             (report, news)
         }
 
@@ -174,7 +177,12 @@ mod tests {
                 .presentations
                 .observe(&self.store.snapshot().unwrap())
                 .unwrap();
-            event_presented(receipts.view(), event)
+            // Any receipt for the event, whichever recipient it names.
+            let present =
+                triblespace::macros::exists!(triblespace::macros::pattern!(receipts.view(), [{
+                    _?receipt @ crate::schemas::orient::presentation::event: &event
+                }]));
+            present
         }
     }
 
@@ -582,6 +590,7 @@ mod tests {
         };
         let delivered = f.directory.path().join("callback-stdin");
         let metrics = hex::encode(f.metrics.handle().raw);
+        let owners = f.directory.path().join("owners");
         let who = fmt_id(persona);
         f.store.close().unwrap();
         let cli = crate::orient::cli::Cli::try_parse_from([
@@ -605,6 +614,8 @@ mod tests {
             "2s",
             "--poll-ms",
             "10",
+            "--owner-dir",
+            owners.to_str().unwrap(),
         ])
         .unwrap();
         let mut side_output = Vec::new();
@@ -644,7 +655,7 @@ mod tests {
             .presentations
             .observe(&reopened.snapshot().unwrap())
             .unwrap();
-        assert!(event_presented(receipts.view(), event.id));
+        assert!(event_presented(receipts.view(), persona, event.id));
         reopened.close().unwrap();
     }
 }
