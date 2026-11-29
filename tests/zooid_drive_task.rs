@@ -401,6 +401,7 @@ impl Renderer for StubRenderer {
         _storage: &Storage,
         _tint: Option<&WakeTint>,
         _memory_chars: usize,
+        _preferred_author: Option<triblespace::prelude::Id>,
     ) -> Result<String> {
         Ok("STUB-WAKE".to_owned())
     }
