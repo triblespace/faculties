@@ -612,3 +612,100 @@ fn a_stranded_foundation_shows_what_is_here_and_never_an_empty_history() {
         .any(|text| text == "No quota observations in this range."));
     pile.close().unwrap();
 }
+
+#[test]
+fn codex_and_gemini_project_alongside_claude_without_leaking_digests() {
+    use crate::schemas::quota::{PROVIDER_CODEX, PROVIDER_GEMINI};
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let signer = SigningKey::from_bytes(&[52; 32]);
+    let mut pile = Pile::open_as(file.path(), signer.verifying_key()).unwrap();
+    let collection = pile.collection("quota", open()).unwrap();
+    let now = 1_795_970_000;
+    for obs in [
+        Observation {
+            provider: PROVIDER_CLAUDE,
+            account: "claude-secret-digest".into(),
+            window_secs: 604_800,
+            used_percent: 10.0,
+            resets_at: now + 5 * DAY,
+            observed_at: now - 60,
+            host: "sky".into(),
+            bucket: None,
+        },
+        Observation {
+            provider: PROVIDER_CODEX,
+            account: "codex-home-a-digest".into(),
+            window_secs: 604_800,
+            used_percent: 6.0,
+            resets_at: now + 6 * DAY,
+            observed_at: now - 60,
+            host: "sky".into(),
+            bucket: Some("codex".into()),
+        },
+        Observation {
+            provider: PROVIDER_CODEX,
+            account: "codex-home-b-digest".into(),
+            window_secs: 604_800,
+            used_percent: 54.0,
+            resets_at: now + 2 * DAY,
+            observed_at: now - 60,
+            host: "stars".into(),
+            bucket: Some("codex".into()),
+        },
+        Observation {
+            provider: PROVIDER_GEMINI,
+            account: "gemini-secret-digest".into(),
+            window_secs: 18_000,
+            used_percent: 11.1261,
+            resets_at: now + 5_533,
+            observed_at: now - 30,
+            host: "sky".into(),
+            bucket: Some("gemini-5h".into()),
+        },
+        Observation {
+            provider: PROVIDER_GEMINI,
+            account: "gemini-secret-digest".into(),
+            window_secs: 604_800,
+            used_percent: 20.808196,
+            resets_at: now + 326_641,
+            observed_at: now - 30,
+            host: "sky".into(),
+            bucket: Some("gemini-weekly".into()),
+        },
+    ] {
+        publish(&mut pile, &signer, collection, obs);
+    }
+    let observed = observe(&mut pile, &signer, Some(collection));
+    let view = observed.loaded_context().dataset(SourceKey::Quota).unwrap();
+    let Projection::Ready(history) = project(view, unix_to_tai_ns(now), DAY) else {
+        panic!("projection should be ready");
+    };
+    assert_eq!(history.allowances.len(), 5);
+    assert!(history
+        .allowances
+        .iter()
+        .all(|a| !a.label.contains("secret-digest") && !a.label.contains("home-")));
+    assert!(history.allowances.iter().any(
+        |a| a.label.starts_with("Claude · Account ") && a.label.ends_with(" · 7d · No bucket")
+    ));
+    assert_eq!(
+        history
+            .allowances
+            .iter()
+            .filter(
+                |a| a.label.starts_with("Codex · Account ") && a.label.ends_with(" · 7d · codex")
+            )
+            .count(),
+        2
+    );
+    assert!(history.allowances.iter().any(
+        |a| a.label.starts_with("Gemini · Account ") && a.label.ends_with(" · 5h · gemini-5h")
+    ));
+    assert!(history
+        .allowances
+        .iter()
+        .any(|a| a.label.starts_with("Gemini · Account ")
+            && a.label.ends_with(" · 7d · gemini-weekly")));
+    drop(observed);
+    pile.close().unwrap();
+}

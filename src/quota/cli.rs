@@ -30,7 +30,7 @@ pub struct Cli {
 enum Command {
     /// Record one provider-reported reading of one rate-limit window.
     Record {
-        /// Provider name: claude or codex.
+        /// Provider name: claude, codex or gemini.
         #[arg(long)]
         provider: String,
         /// Opaque account digest (e.g. SHA-256 hex of the provider's account

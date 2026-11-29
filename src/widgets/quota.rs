@@ -200,6 +200,7 @@ fn allowance_label(view: DatasetView<'_>, key: GroupKey) -> String {
     let provider = match name.as_deref() {
         Some("claude") => "Claude".into(),
         Some("codex") => "Codex".into(),
+        Some("gemini") => "Gemini".into(),
         Some(name) => name.to_owned(),
         None => format!("Provider {}", &format!("{:x}", key.provider)[..8]),
     };
