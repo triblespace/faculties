@@ -12,8 +12,8 @@ use std::path::PathBuf;
 const TOOLS: &[Tool] = &[
     Tool {
         name: "quota_record",
-        description: "Record one provider-reported reading of one rate-limit window. provider is claude or codex; account is an opaque digest (never a raw account id or email); window_secs is the window length; used is the used percentage as reported; resets_at and observed_at are unix seconds (observed_at defaults to now). host is explicit: the server's own host name is not assumed to be the observer's. bucket is optional: the provider-side allowance name (e.g. a Codex rateLimitsByLimitId key), so two allowances with the same window length stay apart; omit it when the provider has none.",
-        input_schema: r#"{"type":"object","properties":{"provider":{"type":"string","enum":["claude","codex"]},"account":{"type":"string"},"window_secs":{"type":"integer","minimum":1},"used":{"type":"number","minimum":0},"resets_at":{"type":"integer"},"observed_at":{"type":"integer"},"host":{"type":"string"},"bucket":{"type":"string","minLength":1}},"required":["provider","account","window_secs","used","resets_at","host"],"additionalProperties":false}"#,
+        description: "Record one provider-reported reading of one rate-limit window. provider is claude, codex or gemini; account is an opaque digest (never a raw account id or email); window_secs is the window length; used is the used percentage as reported; resets_at and observed_at are unix seconds (observed_at defaults to now). host is explicit: the server's own host name is not assumed to be the observer's. bucket is optional: the provider-side allowance name (e.g. a Codex rateLimitsByLimitId key or Gemini bucket name), so two allowances with the same window length stay apart; omit it when the provider has none.",
+        input_schema: r#"{"type":"object","properties":{"provider":{"type":"string","enum":["claude","codex","gemini"]},"account":{"type":"string"},"window_secs":{"type":"integer","minimum":1},"used":{"type":"number","minimum":0},"resets_at":{"type":"integer"},"observed_at":{"type":"integer"},"host":{"type":"string"},"bucket":{"type":"string","minLength":1}},"required":["provider","account","window_secs","used","resets_at","host"],"additionalProperties":false}"#,
     },
     Tool {
         name: "quota_show",
@@ -140,5 +140,20 @@ mod tests {
             r#"{"since":100,"until":200,"pile":"elsewhere"}"#,
         )
         .is_err());
+    }
+
+    #[test]
+    fn record_tool_schema_accepts_gemini() {
+        let adapter = Quota::new(PathBuf::from("unused.pile"), None);
+        let record = adapter
+            .tools()
+            .iter()
+            .find(|tool| tool.name == "quota_record")
+            .unwrap();
+        let schema: serde_json::Value = serde_json::from_str(record.input_schema).unwrap();
+        let providers = schema["properties"]["provider"]["enum"].as_array().unwrap();
+        assert!(providers.iter().any(|value| value == "claude"));
+        assert!(providers.iter().any(|value| value == "codex"));
+        assert!(providers.iter().any(|value| value == "gemini"));
     }
 }

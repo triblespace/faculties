@@ -62,12 +62,23 @@ pub const PROVIDER_CLAUDE: Id = id_hex!("99B579DE6F864BDD2007148BCCDAC2A0");
 /// `A7FA0091FA5E1A63BB8F0449DB8676C0`.
 pub const PROVIDER_CODEX: Id = id_hex!("A7FA0091FA5E1A63BB8F0449DB8676C0");
 
+/// The Google Gemini / Antigravity subscription (Antigravity CLI status-line
+/// `quota` buckets).
+///
+/// Minted with `trible genid` on 2026-11-29:
+/// `6FABE6322F32FCF0E3848CA86EAF1DE3`.
+pub const PROVIDER_GEMINI: Id = id_hex!("6FABE6322F32FCF0E3848CA86EAF1DE3");
+
 /// The providers this build can author, with the name each is written under
 /// (`metadata::name` on the provider entity) and accepted as on the CLI.
 ///
 /// Writing is closed over this table; reading is not. A provider minted by a
 /// newer build renders by the name the pile carries for it, or by its id.
-pub const PROVIDERS: [(Id, &str); 2] = [(PROVIDER_CLAUDE, "claude"), (PROVIDER_CODEX, "codex")];
+pub const PROVIDERS: [(Id, &str); 3] = [
+    (PROVIDER_CLAUDE, "claude"),
+    (PROVIDER_CODEX, "codex"),
+    (PROVIDER_GEMINI, "gemini"),
+];
 
 pub mod quota {
     use super::*;
