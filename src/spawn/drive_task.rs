@@ -1,5 +1,6 @@
 //! `zooid drive-task`: the local executor that launches one zooid into
-//! Drive's living loop, `drive run --mind mini`.
+//! Drive's living loop, `drive run --mind mini` or `--mind nemotron`, as the
+//! binding's `mind` says ([`Mind`]).
 //!
 //! A local run's unit script exports the run's pinned collection routes and
 //! then execs the host's executor template. This turns that run into exactly
@@ -42,16 +43,24 @@ use triblespace::prelude::Id;
 /// Drive writes the zooid's own history to.
 pub const ARCHIVE_ROLE: &str = "archive";
 
-/// Everything a host provisions for its local zooids. Only `memory-chars`
-/// may be omitted and no other key is accepted.
+/// Everything a host provisions for its local zooids. Only `mind` and
+/// `memory-chars` may be omitted and no other key is accepted.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Binding {
-    /// The `drive` executable, built with the `mini-native` feature.
+    /// Which of Drive's minds the zooid lives in. Omitted, Mini, as every
+    /// binding before Nemotron was.
+    #[serde(default)]
+    pub mind: Mind,
+    /// The `drive` executable: built with the `mini-native` feature for
+    /// Mini, `nemotron-native` for Nemotron.
     pub drive: PathBuf,
     pub tenant: String,
     /// The durable home pile: the zooid's Memory, Archive and cognition, and
-    /// the wake Drive reads.
+    /// the wake Drive reads. For Nemotron it is the run's own pile, the
+    /// same file `PILE` names, and `home-key` the run's own key, the same
+    /// file `TRIBLESPACE_KEY` names: the zooid's wake is read from, and its
+    /// memories and history are signed into, the pile hosted zooids share.
     pub home: PathBuf,
     pub home_key: PathBuf,
     pub model: PathBuf,
@@ -65,6 +74,30 @@ pub struct Binding {
     pub max_brief_bytes: u64,
     pub telemetry: Telemetry,
     pub provider: DriveProvider,
+}
+
+/// `"mini"`, or `{"nemotron": {"resident-bytes": N, "chunk-bytes": N}}`:
+/// Drive's `--mind`. Mini is Drive's Mini assembly, whose wake Drive tints
+/// with the brief file itself. Nemotron (Drive from f141a5e5) takes its
+/// logical admission budgets explicitly and its wake selection from the
+/// launch: the cue spawn computed (`--about`), and on a next life the
+/// writer whose work its wake prefers (`--author`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub enum Mind {
+    #[default]
+    Mini,
+    Nemotron(NemotronAdmission),
+}
+
+/// Drive's `--resident-bytes` and `--chunk-bytes`: the logical budgets of
+/// weights, KV and expert cache, and of one call's transient work. They
+/// reserve no device memory.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct NemotronAdmission {
+    pub resident_bytes: u64,
+    pub chunk_bytes: u64,
 }
 
 /// `"off"`, or `{"pile": PATH}`: Drive's `--no-telemetry` or
@@ -141,6 +174,17 @@ impl Binding {
         ] {
             ensure!(value > 0, "binding key {key} must be positive");
         }
+        if let Mind::Nemotron(admission) = &self.mind {
+            for (key, value) in [
+                ("resident-bytes", admission.resident_bytes),
+                ("chunk-bytes", admission.chunk_bytes),
+            ] {
+                ensure!(
+                    value > 0,
+                    "binding key mind.nemotron.{key} must be positive"
+                );
+            }
+        }
         if let Telemetry::Pile(pile) = &self.telemetry {
             ensure!(
                 !pile.as_os_str().is_empty(),
@@ -186,6 +230,83 @@ pub struct RunInputs<'a> {
     /// `--native-resume`; `None` for a zooid with no history, which Drive
     /// starts fresh.
     pub resume: Option<Id>,
+    /// The wake cue spawn computed for this life and tinted its own wake
+    /// with, checked against the brief file ([`cue`]): Nemotron's
+    /// `--about`, on a fresh start and a resume alike. Mini reads its tint
+    /// from the brief file and is not given it.
+    pub cue: Option<&'a str>,
+    /// The writer whose work a next life's wake prefers
+    /// ([`AUTHOR_ENV`]): Nemotron's `--author`, for the whole life.
+    pub author: Option<Id>,
+    /// The journal budget the run's cover recorded ([`MEMORY_CHARS_ENV`]):
+    /// `--memory-chars`, before the binding's default.
+    pub memory_chars: Option<usize>,
+}
+
+/// Spawn's wake cue for a local launch, bound to its brief file: a JSON
+/// `[brief path, text handle, cue, scope]`.
+pub const TOPIC_ENV: &str = "SPAWN_BRIEF_TOPIC";
+/// The writer whose work a next life's wake prefers, 32 hex digits; set by
+/// spawn only for a next life.
+pub const AUTHOR_ENV: &str = "SPAWN_PREFERRED_AUTHOR";
+/// The journal budget the run's cover recorded; set by spawn only when the
+/// launch sized its cover.
+pub const MEMORY_CHARS_ENV: &str = "SPAWN_MEMORY_CHARS";
+
+/// The cue [`TOPIC_ENV`] carries, once it is shown to be for this brief:
+/// the path it names is the brief file, and its handle is that of the
+/// file's text. Spawn writes the brief file and this variable for the same
+/// launch, so a mismatch is a stale or foreign cue and refuses.
+pub fn cue(topic: &str, brief: &Path, text: &[u8]) -> Result<String> {
+    let (path, handle, cue, _scope): (PathBuf, String, String, serde_json::Value) =
+        serde_json::from_str(topic).with_context(|| {
+            format!(
+                "refusing to start Drive: {TOPIC_ENV} is not spawn's [brief, handle, cue, scope]"
+            )
+        })?;
+    ensure!(
+        path == brief,
+        "refusing to start Drive: {TOPIC_ENV} is the cue of the brief {}, not of {}",
+        path.display(),
+        brief.display()
+    );
+    let text = std::str::from_utf8(text).map_err(|_| {
+        anyhow!(
+            "refusing to start Drive: the brief {} is not UTF-8",
+            brief.display()
+        )
+    })?;
+    let found = super::handle_text(super::text_handle(text));
+    ensure!(
+        handle == found,
+        "refusing to start Drive: {TOPIC_ENV} is the cue of the text {handle}, and the brief {} \
+         holds {found}",
+        brief.display()
+    );
+    Ok(cue)
+}
+
+/// [`AUTHOR_ENV`] as spawn wrote it, if set: a full 32-hex id.
+pub fn parse_author(word: Option<&str>) -> Result<Option<Id>> {
+    let Some(word) = word else {
+        return Ok(None);
+    };
+    ensure!(
+        word.len() == 32 && word.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{AUTHOR_ENV} takes the 32-hex writer id spawn exports; got {word:?}"
+    );
+    Id::from_hex(word)
+        .map(Some)
+        .ok_or_else(|| anyhow!("{AUTHOR_ENV} {word} is not an id"))
+}
+
+/// [`MEMORY_CHARS_ENV`] as spawn wrote it, if set.
+pub fn parse_memory_chars(word: Option<&str>) -> Result<Option<usize>> {
+    word.map(|word| {
+        word.parse()
+            .with_context(|| format!("{MEMORY_CHARS_ENV} takes a character count; got {word:?}"))
+    })
+    .transpose()
 }
 
 /// `{resume}` as spawn substituted it: 32 hex digits, or empty for a zooid
@@ -400,7 +521,11 @@ pub fn plan(
     ensure!(!run.spawner.is_empty(), "the spawner is empty");
     let roles = route_roles(run.routes)?;
 
-    let mut args: Vec<OsString> = vec!["run".into(), "--mind".into(), "mini".into()];
+    let mind = match binding.mind {
+        Mind::Mini => "mini",
+        Mind::Nemotron(_) => "nemotron",
+    };
+    let mut args: Vec<OsString> = vec!["run".into(), "--mind".into(), mind.into()];
     let mut flag = |name: &str, value: OsString| {
         args.push(OsString::from(name));
         args.push(value);
@@ -415,10 +540,48 @@ pub fn plan(
     if let Some(node) = run.resume {
         flag("--native-resume", format!("{node:x}").into());
     }
-    flag("--brief-file", run.brief.into());
-    flag("--brief-from", run.spawner.into());
-    flag("--home", binding.home.clone().into());
-    flag("--home-key", binding.home_key.clone().into());
+    match binding.mind {
+        // Mini tints its wake with the brief file, on a resume too, where it
+        // does not deliver it again.
+        Mind::Mini => {
+            flag("--brief-file", run.brief.into());
+            flag("--brief-from", run.spawner.into());
+            flag("--home", binding.home.clone().into());
+            flag("--home-key", binding.home_key.clone().into());
+        }
+        // Nemotron's selection inputs hold for the whole life, so a resume
+        // gets them too; only a fresh start is given the brief, which a
+        // resume replays from its own history. Each is one argv word, so a
+        // cue that begins with a dash is still the cue. Its home is the
+        // run's own pile and key ([`exec`] checks they are the same files),
+        // the one path Drive also gives Orient.
+        Mind::Nemotron(_) => {
+            if let Some(cue) = run.cue.filter(|cue| !cue.trim().is_empty()) {
+                args.push(format!("--about={cue}").into());
+            }
+            if let Some(author) = run.author {
+                args.push(format!("--author={author:x}").into());
+            }
+            if run.resume.is_none() {
+                args.extend([
+                    "--brief-file".into(),
+                    run.brief.into(),
+                    "--brief-from".into(),
+                    run.spawner.into(),
+                ]);
+            }
+            args.extend([
+                "--home".into(),
+                run.pile.into(),
+                "--home-key".into(),
+                run.key.into(),
+            ]);
+        }
+    }
+    let mut flag = |name: &str, value: OsString| {
+        args.push(OsString::from(name));
+        args.push(value);
+    };
     flag("--tenant", binding.tenant.clone().into());
     flag("--model", binding.model.clone().into());
     flag("--model-root", binding.model_root.clone().into());
@@ -426,11 +589,19 @@ pub fn plan(
         "--model-collection",
         binding.model_collection.clone().into(),
     );
+    if let Mind::Nemotron(admission) = binding.mind {
+        flag(
+            "--resident-bytes",
+            admission.resident_bytes.to_string().into(),
+        );
+        flag("--chunk-bytes", admission.chunk_bytes.to_string().into());
+    }
     flag(
         "--context-window",
         binding.context_window.to_string().into(),
     );
-    if let Some(chars) = binding.memory_chars {
+    // The budget the run's cover recorded, then the host's default.
+    if let Some(chars) = run.memory_chars.or(binding.memory_chars) {
         flag("--memory-chars", chars.to_string().into());
     }
     match &binding.telemetry {
@@ -484,11 +655,38 @@ pub fn routes_from_env() -> Result<Vec<(String, String)>> {
     Ok(routes)
 }
 
+/// Whether two paths name one file once every symlink is resolved, as the
+/// custody path compares piles. A path that does not resolve refuses.
+fn same_file(what: &str, binding: &Path, run: &Path, variable: &str) -> Result<()> {
+    let resolve = |path: &Path| {
+        std::fs::canonicalize(path)
+            .with_context(|| format!("refusing to start Drive: resolve {what} {}", path.display()))
+    };
+    let (bound, ran) = (resolve(binding)?, resolve(run)?);
+    ensure!(
+        bound == ran,
+        "refusing to start Drive: the binding's {what} {} is {}, and the run's {variable} {} is \
+         {}; a Nemotron zooid's home is the run's own {what}",
+        binding.display(),
+        bound.display(),
+        run.display(),
+        ran.display()
+    );
+    Ok(())
+}
+
 /// Plan the run from the binding file, the placeholders and the
 /// environment, say on stderr what Drive is given, and exec Drive. Returns
 /// only on a refusal or a failed exec. Stdin passes through; Drive never
-/// reads it.
-pub fn exec(binding: &Path, run: &RunInputs<'_>) -> Result<std::convert::Infallible> {
+/// reads it, and Drive inherits this process's whole environment, the run's
+/// `TRIBLESPACE_KEY` and routes among it, for the Orient it runs. `topic` is
+/// [`TOPIC_ENV`]: a Nemotron life needs it, checked against the brief, for
+/// its cue; Mini does not read it.
+pub fn exec(
+    binding: &Path,
+    run: &RunInputs<'_>,
+    topic: Option<&str>,
+) -> Result<std::convert::Infallible> {
     use std::os::unix::process::CommandExt as _;
     let bytes = std::fs::read(binding)
         .with_context(|| format!("read the Drive binding {}", binding.display()))?;
@@ -500,6 +698,26 @@ pub fn exec(binding: &Path, run: &RunInputs<'_>) -> Result<std::convert::Infalli
         "the brief {} is not a regular file",
         run.brief.display()
     );
+    let cue = match parsed.mind {
+        Mind::Mini => None,
+        Mind::Nemotron(_) => {
+            same_file("pile", &parsed.home, run.pile, "PILE")?;
+            same_file("key", &parsed.home_key, run.key, "TRIBLESPACE_KEY")?;
+            let topic = topic.ok_or_else(|| {
+                anyhow!(
+                    "refusing to start Drive: a Nemotron life's wake is tinted by the cue spawn \
+                     computed, and {TOPIC_ENV} is not set"
+                )
+            })?;
+            let text = std::fs::read(run.brief)
+                .with_context(|| format!("read the brief {}", run.brief.display()))?;
+            Some(cue(topic, run.brief, &text)?)
+        }
+    };
+    let run = &RunInputs {
+        cue: cue.as_deref(),
+        ..run.clone()
+    };
     let cgroup = if wants_cgroup(&parsed) {
         let own = std::fs::read_to_string("/proc/self/cgroup").context("read /proc/self/cgroup")?;
         Some(delegated_cgroup(&own, Path::new("/sys/fs/cgroup"))?)
@@ -508,7 +726,7 @@ pub fn exec(binding: &Path, run: &RunInputs<'_>) -> Result<std::convert::Infalli
     };
     let plan = plan(&parsed, run, brief.len(), cgroup.as_deref())?;
     eprintln!(
-        "zooid drive-task: binding {} blake3:{}; brief {} bytes from {}; {}",
+        "zooid drive-task: binding {} blake3:{}; brief {} bytes from {}; {}{}",
         binding.display(),
         blake3::hash(&bytes).to_hex(),
         brief.len(),
@@ -516,6 +734,10 @@ pub fn exec(binding: &Path, run: &RunInputs<'_>) -> Result<std::convert::Infalli
         match run.resume {
             Some(node) => format!("resuming at {node:x}"),
             None => "fresh".to_owned(),
+        },
+        match (parsed.mind, run.author) {
+            (Mind::Nemotron(_), Some(author)) => format!("; a next life of {author:x}'s"),
+            _ => String::new(),
         }
     );
     eprintln!(
@@ -586,6 +808,9 @@ mod tests {
             pile: Path::new("/piles/colony pile.pile"),
             key: Path::new("/piles/colony.key"),
             resume: None,
+            cue: None,
+            author: None,
+            memory_chars: None,
         }
     }
 

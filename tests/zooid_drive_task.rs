@@ -23,13 +23,16 @@ const DESCRIPTOR: &str = "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 const MODEL_DESCRIPTOR: &str =
     "blake3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-/// A fake `drive`: leaves its arguments one per line and a copy of the
-/// brief file it was named in `$FAKE_OUT`, then does what `$FAKE_MODE`
-/// says. `live` is a living loop that tears down on SIGINT, as Drive does.
+/// A fake `drive`: leaves its arguments one per line (`args`) and
+/// NUL-terminated, byte for byte (`argv0`), the `TRIBLESPACE_*` environment
+/// it inherited (`env`) and a copy of the brief file it was named, if any, in
+/// `$FAKE_OUT`, then does what `$FAKE_MODE` says. `live` is a living loop that tears down on SIGINT, as Drive does.
 const FAKE_DRIVE: &str = r#"#!/bin/sh
 out="$FAKE_OUT"
 : > "$out/args"
 for word in "$@"; do printf '%s\n' "$word" >> "$out/args"; done
+printf '%s\0' "$@" > "$out/argv0"
+env | grep '^TRIBLESPACE_' | LC_ALL=C sort > "$out/env"
 brief=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -37,7 +40,8 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-cp "$brief" "$out/brief-seen"
+rm -f "$out/brief-seen"
+[ -n "$brief" ] && cp "$brief" "$out/brief-seen"
 case "$FAKE_MODE" in
   fail) exit 3 ;;
   silent) exit 0 ;;
@@ -371,6 +375,8 @@ fn an_oversized_or_empty_brief_a_bad_resume_or_no_key_refuses() {
 struct FakeLauncher {
     started: Mutex<Vec<UnitSpec>>,
     waiters: Mutex<Vec<WaiterSpec>>,
+    /// Its units are gone, as after a life has ended.
+    stopped: std::sync::atomic::AtomicBool,
 }
 
 impl Launcher for FakeLauncher {
@@ -383,7 +389,12 @@ impl Launcher for FakeLauncher {
         Ok(())
     }
     fn state(&self, _unit: &str) -> Result<String> {
-        Ok("active".to_owned())
+        Ok(if self.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+            "inactive"
+        } else {
+            "active"
+        }
+        .to_owned())
     }
 }
 
@@ -727,4 +738,630 @@ fn inside_a_local_unit_the_adapter_passes_its_delegated_cgroup_with_controllers(
             "{controller}: {enabled:?}"
         );
     }
+}
+
+// --- Nemotron: drive run --mind nemotron (Drive f141a5e5) ----------------
+
+const RESIDENT_BYTES: u64 = 64_000_000_000;
+const CHUNK_BYTES: u64 = 2_000_000_000;
+
+/// A cue as spawn's `about` can be: a leading dash, quotes, shell syntax,
+/// a tab and characters beyond ASCII. It must reach Drive as one word.
+const CUE: &str = "-leading \"quoted\" $(not run) 🐈\tafter a tab";
+
+/// A Nemotron binding over the setup: the run's own pile and key as its
+/// home, which this creates, and the Mini binding's other keys.
+fn nemotron_binding(setup: &Setup, home: &Path, home_key: &Path) -> serde_json::Value {
+    let mut binding: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&setup.binding).unwrap()).unwrap();
+    binding["mind"] = serde_json::json!({"nemotron": {
+        "resident-bytes": RESIDENT_BYTES, "chunk-bytes": CHUNK_BYTES}});
+    binding["home"] = home.display().to_string().into();
+    binding["home-key"] = home_key.display().to_string().into();
+    binding["memory-chars"] = 1_800_000.into();
+    binding
+}
+
+fn nemotron_setup() -> Setup {
+    let setup = setup();
+    std::fs::write(&setup.pile, b"").unwrap();
+    std::fs::write(&setup.key, b"key").unwrap();
+    let binding = nemotron_binding(&setup, &setup.pile, &setup.key);
+    std::fs::write(&setup.binding, binding.to_string()).unwrap();
+    setup
+}
+
+/// SPAWN_BRIEF_TOPIC as spawn writes it for `brief` holding `text`.
+fn topic(brief: &Path, text: &[u8], cue: &str) -> String {
+    let handle = faculties::spawn::handle_text(faculties::spawn::text_handle(
+        std::str::from_utf8(text).unwrap(),
+    ));
+    serde_json::to_string(&(brief, handle, cue, None::<String>)).unwrap()
+}
+
+/// `zooid drive-task` as a unit script runs it, with `extra` environment.
+fn adapter_with(
+    setup: &Setup,
+    routes: &[(String, String)],
+    resume: &str,
+    extra: &[(&str, String)],
+) -> Output {
+    Command::new(SPAWN)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("PILE", &setup.pile)
+        .env("TRIBLESPACE_KEY", &setup.key)
+        .env("FAKE_OUT", &setup.out)
+        .env("FAKE_MODE", "silent")
+        .envs(routes.iter().map(|(name, value)| (name, value)))
+        .envs(extra.iter().map(|(name, value)| (name, value)))
+        .args(adapter_args(setup, resume))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+/// The argv the fake drive saw, byte for byte.
+fn argv0(out: &Path) -> Vec<String> {
+    let bytes = std::fs::read(out.join("argv0")).unwrap();
+    let mut words: Vec<String> = bytes
+        .split(|&b| b == 0)
+        .map(|word| String::from_utf8(word.to_vec()).unwrap())
+        .collect();
+    assert_eq!(words.pop().as_deref(), Some(""), "NUL-terminated");
+    words
+}
+
+/// What `zooid drive-task` must exec for a Nemotron life over the setup.
+fn nemotron_argv(
+    setup: &Setup,
+    resume: Option<&str>,
+    author: Option<&str>,
+    memory_chars: usize,
+) -> Vec<String> {
+    let path = |path: &Path| path.display().to_string();
+    let mut argv: Vec<String> = [
+        "run",
+        "--mind",
+        "nemotron",
+        "--native-persona",
+        "zooid-name",
+        "--native-faculties-pile",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    argv.push(path(&setup.pile));
+    argv.push("--native-faculties-key".to_owned());
+    argv.push(path(&setup.key));
+    for role in ["archive", "compass", "message"] {
+        argv.push("--native-collection".to_owned());
+        argv.push(format!("{role}={DESCRIPTOR}"));
+    }
+    argv.push("--native-archive".to_owned());
+    argv.push(DESCRIPTOR.to_owned());
+    if let Some(node) = resume {
+        argv.push("--native-resume".to_owned());
+        argv.push(node.to_owned());
+    }
+    argv.push(format!("--about={CUE}"));
+    if let Some(author) = author {
+        argv.push(format!("--author={author}"));
+    }
+    if resume.is_none() {
+        argv.extend([
+            "--brief-file".to_owned(),
+            path(&setup.brief),
+            "--brief-from".to_owned(),
+            "tutor".to_owned(),
+        ]);
+    }
+    argv.extend([
+        "--home".to_owned(),
+        path(&setup.pile),
+        "--home-key".to_owned(),
+        path(&setup.key),
+    ]);
+    argv.extend(
+        [
+            "--tenant",
+            "fake-tenant",
+            "--model",
+            "/fake/models/model.pile",
+            "--model-root",
+            "FAKEROOT",
+            "--model-collection",
+            MODEL_DESCRIPTOR,
+            "--resident-bytes",
+            &RESIDENT_BYTES.to_string(),
+            "--chunk-bytes",
+            &CHUNK_BYTES.to_string(),
+            "--context-window",
+            "4096",
+            "--memory-chars",
+            &memory_chars.to_string(),
+            "--no-telemetry",
+            "--playground",
+            "/fake/playground",
+            "--backend",
+            "fake-backend",
+            "--backend-arg",
+            "two words",
+        ]
+        .map(str::to_owned),
+    );
+    argv
+}
+
+/// A first life, a next life and the same life resumed, each exactly as
+/// Drive is given it: the cue on all three, the writer on the next life and
+/// its resume, the brief only on a fresh start, the recorded budget before
+/// the binding's, and the run's key and routes left in Drive's environment.
+#[test]
+fn a_nemotron_binding_execs_each_life_byte_for_byte() {
+    let setup = nemotron_setup();
+    let routes = [route("archive"), route("compass"), route("message")];
+    let topic = topic(&setup.brief, BRIEF, CUE);
+    let author = "0123456789abcdef0123456789abcdef";
+    let node = "fedcba9876543210fedcba9876543210";
+    let save = |name: &str| {
+        if let Some(dir) = std::env::var_os("DRIVE_TASK_ARGV_RECEIPTS") {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::copy(setup.out.join("argv0"), Path::new(&dir).join(name)).unwrap();
+        }
+    };
+
+    // A first life: its cue and brief, no writer, the recorded budget.
+    let output = adapter_with(
+        &setup,
+        &routes,
+        "",
+        &[
+            ("SPAWN_BRIEF_TOPIC", topic.clone()),
+            ("SPAWN_MEMORY_CHARS", "77777".to_owned()),
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(argv0(&setup.out), nemotron_argv(&setup, None, None, 77_777));
+    assert_eq!(std::fs::read(setup.out.join("brief-seen")).unwrap(), BRIEF);
+    save("first-life.argv0");
+    let env = std::fs::read_to_string(setup.out.join("env")).unwrap();
+    for line in [
+        format!("TRIBLESPACE_KEY={}", setup.key.display()),
+        format!("TRIBLESPACE_COLLECTION_ARCHIVE={DESCRIPTOR}"),
+        format!("TRIBLESPACE_COLLECTION_COMPASS={DESCRIPTOR}"),
+        format!("TRIBLESPACE_COLLECTION_MESSAGE={DESCRIPTOR}"),
+    ] {
+        assert!(env.lines().any(|l| l == line), "{line} not in {env}");
+    }
+
+    // A next life: its writer too. No cover was sized, so the binding's
+    // default budget.
+    let output = adapter_with(
+        &setup,
+        &routes,
+        "",
+        &[
+            ("SPAWN_BRIEF_TOPIC", topic.clone()),
+            ("SPAWN_PREFERRED_AUTHOR", author.to_owned()),
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        argv0(&setup.out),
+        nemotron_argv(&setup, None, Some(author), 1_800_000)
+    );
+    assert!(stderr(&output).contains(&format!("a next life of {author}'s")));
+    save("next-life.argv0");
+
+    // The same next life resumed: where its history ends, its cue and
+    // writer, and no brief, which Drive replays from that history.
+    let output = adapter_with(
+        &setup,
+        &routes,
+        node,
+        &[
+            ("SPAWN_BRIEF_TOPIC", topic),
+            ("SPAWN_PREFERRED_AUTHOR", author.to_owned()),
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        argv0(&setup.out),
+        nemotron_argv(&setup, Some(node), Some(author), 1_800_000)
+    );
+    assert!(!setup.out.join("brief-seen").exists());
+    save("resumed.argv0");
+}
+
+/// The Mini binding is its own path, unchanged but for the budget: no cue
+/// or writer reaches it, and a recorded budget comes before the binding's.
+#[test]
+fn a_mini_binding_keeps_its_line_and_takes_the_recorded_budget() {
+    let setup = setup();
+    let routes = [route("archive")];
+    let output = adapter_with(
+        &setup,
+        &routes,
+        "",
+        &[
+            ("SPAWN_BRIEF_TOPIC", topic(&setup.brief, BRIEF, CUE)),
+            (
+                "SPAWN_PREFERRED_AUTHOR",
+                "0123456789abcdef0123456789abcdef".to_owned(),
+            ),
+            ("SPAWN_MEMORY_CHARS", "77777".to_owned()),
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let args = argv0(&setup.out);
+    assert_eq!(&args[..3], ["run", "--mind", "mini"]);
+    assert!(
+        !args.iter().any(|arg| arg.starts_with("--about")),
+        "{args:?}"
+    );
+    assert!(
+        !args.iter().any(|arg| arg.starts_with("--author")),
+        "{args:?}"
+    );
+    assert!(
+        !args.iter().any(|arg| arg == "--resident-bytes"),
+        "{args:?}"
+    );
+    let home = setup.root.join("drive home");
+    assert!(
+        args.windows(2).any(|pair| pair[0] == "--home"
+            && pair[1] == home.join("session.pile").display().to_string()),
+        "{args:?}"
+    );
+    assert_eq!(
+        args.windows(2)
+            .filter(|pair| pair[0] == "--memory-chars")
+            .collect::<Vec<_>>(),
+        [["--memory-chars", "77777"]]
+    );
+}
+
+/// A Nemotron life refuses, before Drive starts, a home that is not the
+/// run's own pile or key, a cue that is missing or not for this brief, and a
+/// malformed writer or budget. A home that names the run's pile through a
+/// symlink is the same file, and Drive is given the run's own path.
+#[test]
+fn a_nemotron_life_refuses_another_home_or_a_foreign_cue_before_drive_starts() {
+    let setup = nemotron_setup();
+    let routes = [route("archive")];
+    let good = topic(&setup.brief, BRIEF, CUE);
+    let with = |extra: &[(&str, String)]| adapter_with(&setup, &routes, "", extra);
+    let write =
+        |binding: &serde_json::Value| std::fs::write(&setup.binding, binding.to_string()).unwrap();
+
+    let other = setup.root.join("piles").join("other.pile");
+    std::fs::write(&other, b"").unwrap();
+    write(&nemotron_binding(&setup, &other, &setup.key));
+    let output = with(&[("SPAWN_BRIEF_TOPIC", good.clone())]);
+    refused(&setup, &output, "home is the run's own pile");
+
+    let link = setup.root.join("piles").join("link.pile");
+    std::os::unix::fs::symlink(&setup.pile, &link).unwrap();
+    write(&nemotron_binding(&setup, &link, &setup.key));
+    let output = with(&[("SPAWN_BRIEF_TOPIC", good.clone())]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let args = argv0(&setup.out);
+    assert!(
+        args.windows(2)
+            .any(|pair| pair[0] == "--home" && pair[1] == setup.pile.display().to_string()),
+        "{args:?}"
+    );
+    std::fs::remove_file(setup.out.join("args")).unwrap();
+
+    let other_key = setup.root.join("piles").join("other.key");
+    std::fs::write(&other_key, b"key").unwrap();
+    write(&nemotron_binding(&setup, &setup.pile, &other_key));
+    let output = with(&[("SPAWN_BRIEF_TOPIC", good.clone())]);
+    refused(&setup, &output, "home is the run's own key");
+    write(&nemotron_binding(&setup, &setup.pile, &setup.key));
+
+    let output = with(&[]);
+    refused(&setup, &output, "SPAWN_BRIEF_TOPIC is not set");
+    let elsewhere = topic(&setup.root.join("elsewhere.brief"), BRIEF, CUE);
+    let output = with(&[("SPAWN_BRIEF_TOPIC", elsewhere)]);
+    refused(&setup, &output, "is the cue of the brief");
+    let stale = topic(&setup.brief, b"an older brief", CUE);
+    let output = with(&[("SPAWN_BRIEF_TOPIC", stale)]);
+    refused(&setup, &output, "is the cue of the text");
+    let output = with(&[("SPAWN_BRIEF_TOPIC", "not json".to_owned())]);
+    refused(&setup, &output, "is not spawn's");
+
+    let output = with(&[
+        ("SPAWN_BRIEF_TOPIC", good.clone()),
+        ("SPAWN_PREFERRED_AUTHOR", "0123".to_owned()),
+    ]);
+    refused(&setup, &output, "SPAWN_PREFERRED_AUTHOR takes the 32-hex");
+    let output = with(&[
+        ("SPAWN_BRIEF_TOPIC", good.clone()),
+        ("SPAWN_MEMORY_CHARS", "many".to_owned()),
+    ]);
+    refused(
+        &setup,
+        &output,
+        "SPAWN_MEMORY_CHARS takes a character count",
+    );
+
+    let mut binding = nemotron_binding(&setup, &setup.pile, &setup.key);
+    binding["mind"]["nemotron"]
+        .as_object_mut()
+        .unwrap()
+        .remove("chunk-bytes");
+    write(&binding);
+    let output = with(&[("SPAWN_BRIEF_TOPIC", good.clone())]);
+    refused(&setup, &output, "missing field `chunk-bytes`");
+    binding["mind"]["nemotron"]["chunk-bytes"] = 0.into();
+    write(&binding);
+    let output = with(&[("SPAWN_BRIEF_TOPIC", good)]);
+    refused(
+        &setup,
+        &output,
+        "mind.nemotron.chunk-bytes must be positive",
+    );
+}
+
+/// Spawn, its unit script, `zooid drive-task` and a fake Nemotron Drive, end
+/// to end. The run's archive route is added by a wrapper in the template, as
+/// a colony's pinned route would be: a fresh test pile pins none. A first
+/// life sized to a share of its window is given that recorded budget, not
+/// the binding's, and spawn's cue; its next life, launched as `next_life`
+/// launches it, is given its writer and its previous life to read, and
+/// starts fresh.
+#[test]
+fn spawn_launches_a_nemotron_first_life_and_its_next_life_through_drive_task() {
+    let setup = setup();
+    let directory = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(directory.path()).unwrap();
+    let pile = base.join("spawn.pile");
+    let key = base.join("spawn.key");
+    std::fs::File::create(&pile).unwrap();
+    initialize_signer(&pile, Some(&key)).unwrap();
+    let storage = Storage::new(pile.clone(), Some(key.clone()));
+    std::fs::write(base.join("colony.env"), "export TRIBLESPACE_PEERS=none\n").unwrap();
+    std::fs::create_dir(base.join("lane")).unwrap();
+    std::fs::create_dir(base.join("bin")).unwrap();
+    executable(&base.join("bin").join("faculties"), "#!/bin/sh\n");
+    let binding = base.join("binding.json");
+    std::fs::write(&binding, nemotron_binding(&setup, &pile, &key).to_string()).unwrap();
+    let wrapper = base.join("bin").join("with-archive-route");
+    executable(
+        &wrapper,
+        &format!(
+            "#!/bin/sh\nexport TRIBLESPACE_COLLECTION_ARCHIVE={DESCRIPTOR}\nexec {} \"$@\"\n",
+            faculties::spawn::shell_word(SPAWN)
+        ),
+    );
+    let template = format!(
+        "{} drive-task --binding {} --brief {{brief}} --spawner {{spawner}} --name {{name}} \
+         --resume={{resume}}",
+        wrapper.display(),
+        binding.display()
+    );
+    let launch = LaunchConfig {
+        state_dir: base.join("state"),
+        claude: PathBuf::from("/fake/claude"),
+        model: "fake-model".to_owned(),
+        codex: PathBuf::from("/fake/codex"),
+        codex_model: None,
+        codex_auth: None,
+        vibe: PathBuf::from("/fake/vibe"),
+        mistral_model: "fake-mistral".to_owned(),
+        mistral_key_secret: "00000000000000000000000000000000".to_owned(),
+        mistral_max_price: 1.0,
+        agy: PathBuf::from("/fake/agy"),
+        agy_model: None,
+        agy_token: None,
+        agy_window: faculties::spawn::agy::DEFAULT_WINDOW,
+        real_home: base.to_path_buf(),
+        secrets: "secrets".to_owned(),
+        colony_env: Some(base.join("colony.env")),
+        path: format!("/usr/bin:/bin:{}", base.join("bin").display()),
+        memory_max: "1G".to_owned(),
+        spawn: "zooid".to_owned(),
+        faculties: PathBuf::from("faculties"),
+        local: Some(template.split_whitespace().map(str::to_owned).collect()),
+        local_max_runtime: None,
+        codex_models: None,
+        claude_projects: None,
+    };
+    let launcher = Arc::new(FakeLauncher::default());
+    let spawn = Spawn::new(storage.clone(), launch)
+        .with_launcher(launcher.clone())
+        .with_renderer(Arc::new(StubRenderer));
+    let relations = Relations::with_storage(storage.clone());
+    relations
+        .add(
+            ProfileInput {
+                label: "agent-parent".to_owned(),
+                affinities: vec!["zooid".to_owned()],
+                ..Default::default()
+            },
+            None,
+            &[],
+        )
+        .unwrap();
+    let task = "-Lean on the GB10 page; check '$HOME' and $(echo x) 🐈";
+    let request =
+        |cover: faculties::spawn::CoverWish, zooid: faculties::spawn::ZooidWish| RunRequest {
+            brief: task.to_owned(),
+            workdir: base.join("lane"),
+            effort: "high".to_owned(),
+            spawner: "agent-parent".to_owned(),
+            provider: Provider::Local,
+            cover,
+            zooid,
+        };
+    let run_unit = |launched: &faculties::spawn::Launched| {
+        let output = Command::new("/bin/bash")
+            .arg(launched.report.with_extension("sh"))
+            .current_dir(base.join("lane"))
+            .env_clear()
+            .env("HOME", &base)
+            .env("FAKE_OUT", &setup.out)
+            .env("FAKE_MODE", "silent")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        output
+    };
+    let save = |name: &str| {
+        if let Some(dir) = std::env::var_os("DRIVE_TASK_ARGV_RECEIPTS") {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::copy(setup.out.join("argv0"), Path::new(&dir).join(name)).unwrap();
+            std::fs::copy(
+                setup.out.join("brief-seen"),
+                Path::new(&dir).join(format!("{name}.brief")),
+            )
+            .unwrap();
+        }
+    };
+    let path = |path: &Path| path.display().to_string();
+    let expected =
+        |launched: &faculties::spawn::Launched, author: Option<String>, memory_chars: usize| {
+            let brief = launched.report.with_extension("brief");
+            let mut argv: Vec<String> = vec![
+                "run".into(),
+                "--mind".into(),
+                "nemotron".into(),
+                "--native-persona".into(),
+                launched.name.clone(),
+                "--native-faculties-pile".into(),
+                path(&pile),
+                "--native-faculties-key".into(),
+                path(&key),
+                "--native-collection".into(),
+                format!("archive={DESCRIPTOR}"),
+                "--native-archive".into(),
+                DESCRIPTOR.into(),
+                format!("--about={}", faculties::spawn::about(task)),
+            ];
+            argv.extend(author.map(|author| format!("--author={author}")));
+            for word in [
+                "--brief-file".to_owned(),
+                path(&brief),
+                "--brief-from".to_owned(),
+                "agent-parent".to_owned(),
+                "--home".to_owned(),
+                path(&pile),
+                "--home-key".to_owned(),
+                path(&key),
+                "--tenant".to_owned(),
+                "fake-tenant".to_owned(),
+                "--model".to_owned(),
+                "/fake/models/model.pile".to_owned(),
+                "--model-root".to_owned(),
+                "FAKEROOT".to_owned(),
+                "--model-collection".to_owned(),
+                MODEL_DESCRIPTOR.to_owned(),
+                "--resident-bytes".to_owned(),
+                RESIDENT_BYTES.to_string(),
+                "--chunk-bytes".to_owned(),
+                CHUNK_BYTES.to_string(),
+                "--context-window".to_owned(),
+                "4096".to_owned(),
+                "--memory-chars".to_owned(),
+                memory_chars.to_string(),
+                "--no-telemetry".to_owned(),
+                "--playground".to_owned(),
+                "/fake/playground".to_owned(),
+                "--backend".to_owned(),
+                "fake-backend".to_owned(),
+                "--backend-arg".to_owned(),
+                "two words".to_owned(),
+            ] {
+                argv.push(word);
+            }
+            argv
+        };
+
+    // A first life, its cover sized to a share of its window.
+    let first = spawn
+        .run(&request(
+            faculties::spawn::CoverWish {
+                percent: Some(20.0),
+                window: Some(100_000),
+            },
+            Default::default(),
+        ))
+        .unwrap();
+    let budget = first.cover.as_ref().unwrap().memory_budget;
+    assert_ne!(budget, 1_800_000, "differs from the binding's default");
+    run_unit(&first);
+    assert_eq!(argv0(&setup.out), expected(&first, None, budget));
+    let first_brief = std::fs::read_to_string(first.report.with_extension("brief")).unwrap();
+    assert_eq!(
+        first_brief,
+        faculties::spawn::assemble_brief(
+            &faculties::spawn::preamble(&first.name, "agent-parent", true, false, false, None),
+            task
+        )
+    );
+    assert_eq!(
+        std::fs::read_to_string(setup.out.join("brief-seen")).unwrap(),
+        first_brief
+    );
+    assert!(first_brief.contains("`zooid_despawn`"), "{first_brief}");
+    save("spawn-first-life.argv0");
+    spawn
+        .settle(&SettleRequest {
+            name: first.name.clone(),
+            run: first.run,
+            exit: Exit::from_systemd("exited", "0", "success"),
+            report: Some(first.report.clone()),
+            usage: None,
+        })
+        .unwrap();
+
+    // Its next life, as `next_life` asks for it: the default cover, so the
+    // binding's budget; its writer; its previous life to read; fresh.
+    launcher
+        .stopped
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let next = spawn
+        .run(&request(
+            Default::default(),
+            faculties::spawn::ZooidWish {
+                name: Some(first.name.clone()),
+                resident: false,
+                previous_life: Some(first.run),
+            },
+        ))
+        .unwrap();
+    assert_eq!(next.name, first.name);
+    run_unit(&next);
+    let persona = relations.person_state(&first.name).unwrap().unwrap().person;
+    assert_eq!(
+        argv0(&setup.out),
+        expected(&next, Some(format!("{persona:x}")), 1_800_000)
+    );
+    let previous = faculties::spawn::PreviousLife {
+        run: first.run,
+        locators: vec![format!("zooid/{}", first.name)],
+    };
+    let next_brief = std::fs::read_to_string(setup.out.join("brief-seen")).unwrap();
+    assert_eq!(
+        next_brief,
+        faculties::spawn::assemble_brief(
+            &faculties::spawn::preamble(
+                &first.name,
+                "agent-parent",
+                true,
+                false,
+                false,
+                Some(&previous)
+            ),
+            task
+        )
+    );
+    assert!(
+        next_brief.contains(&format!("`archive thread zooid/{} --tail", first.name)),
+        "{next_brief}"
+    );
+    save("spawn-next-life.argv0");
+    let shown = spawn.show(&first.name).unwrap();
+    assert_eq!(shown.runs.last().unwrap().previous_life, [first.run]);
 }

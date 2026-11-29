@@ -508,7 +508,7 @@ pub fn preamble(
     previous: Option<&PreviousLife>,
 ) -> String {
     if local {
-        return local_preamble(name, spawner);
+        return local_preamble(name, spawner, previous);
     }
     let news = if fed {
         "Colony news addressed to you (messages, and Discord lines in the channels that are \
@@ -636,9 +636,11 @@ pub fn given_name(name: &str) -> Result<()> {
 
 /// A local zooid lives in Drive's loop on this host, which reads its own
 /// wake: only what is true there. No task end, no closing tool; the host
-/// stops her, and her history lets her be resumed.
-fn local_preamble(name: &str, spawner: &str) -> String {
-    format!(
+/// stops her, and her history lets her be resumed. A local zooid may
+/// despawn, as every zooid may, and a next life is told its previous one
+/// exactly as a hosted next life is ([`previous_life_text`]).
+fn local_preamble(name: &str, spawner: &str, previous: Option<&PreviousLife>) -> String {
+    let mut text = format!(
         "You are {name}, a zooid of this colony, started by {spawner} with the brief below. You \
          live in Drive's loop on this host; the host stops you. Everything you perceive and do \
          is archived, so you can be resumed into your own history later. The brief is where you \
@@ -648,9 +650,16 @@ fn local_preamble(name: &str, spawner: &str) -> String {
          takes `from`, `persona`, `by` or `reader`. Your name is also an address: you reach \
          {spawner} and the colony with `message_send` from {name}, and news for you arrives \
          through Orient; check with `orient_poll` (persona {name}, peek true) and \
-         `message_ack` what you have handled. The wake before this is the shared self, its \
-         memories recalled with this brief in mind.\n"
-    )
+         `message_ack` what you have handled. When you feel your purpose is fulfilled, you may \
+         despawn yourself with `zooid_despawn` (name and persona {name}), with a report if you \
+         want to leave one; a report is never required. Then no next life starts. The wake \
+         before this is the shared self, its memories recalled with this brief in mind.\n"
+    );
+    if let Some(previous) = previous {
+        text.push('\n');
+        text.push_str(&previous_life_text(previous));
+    }
+    text
 }
 
 /// The opening context in its fixed order: wake (one cover, tinted by the
@@ -1251,14 +1260,13 @@ mod tests {
         assert!(
             text.contains("you reach tutor and the colony with `message_send` from lusab-babad")
         );
+        // Despawn is a tool of Drive's native catalog, as of every zooid's.
+        assert!(text.contains(
+            "you may despawn yourself with `zooid_despawn` (name and persona lusab-babad)"
+        ));
+        assert!(text.contains("a report is never required"));
         // Nothing Drive does not have, and no ban on the Orient it arms.
-        for absent in [
-            "despawn",
-            "task_finish",
-            "no `orient_next`",
-            "final reply",
-            "MCP",
-        ] {
+        for absent in ["task_finish", "no `orient_next`", "final reply", "MCP"] {
             assert!(!text.contains(absent), "{absent}: {text}");
         }
         assert!(text.contains(

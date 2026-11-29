@@ -370,8 +370,18 @@ pub mod spawn {
         "01C54945F4EF9CDC1AAA1173A8D86E9B" as life_limit: inlineencodings::U256BE;
         /// The resident run whose end started this one by itself: it ended
         /// cleanly at its recorded life limit, not at rest, and this run is
-        /// its zooid's next life. Absent on a run started by hand. Minted
+        /// its zooid's next life. Absent on a run started by hand, except a
+        /// local relaunch of a next life that had archived nothing yet
+        /// ([`predecessor_end`]), which starts that next life again. Minted
         /// with `trible genid` on 2026-11-28.
         "46E7D724488062A20D08092899D99D57" as previous_life: inlineencodings::GenId;
+        /// Where a local next life's zooid's archived history ended when that
+        /// life was started: its predecessor's tail, which the next life
+        /// itself never resumes. A relaunch that finds the zooid's history
+        /// still ending there finds nothing of this life to continue, and
+        /// starts it again as the next life it is. Absent when the
+        /// predecessor left no history, or the launch looked for none.
+        /// Minted with `trible genid` on 2026-11-29.
+        "A7412745127D9D7E57D6F03BB889491A" as predecessor_end: inlineencodings::GenId;
     }
 }

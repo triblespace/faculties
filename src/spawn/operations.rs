@@ -1082,6 +1082,28 @@ struct RunTranscript {
     source: crate::archive::ImportSource,
 }
 
+/// Which life a launch starts or continues, for a local executor that
+/// continues a zooid's archived history (`{resume}`). The launch that starts
+/// a next life ([`ZooidWish::previous_life`], set only by
+/// [`Spawn::next_life`]) never resumes: it starts fresh, and records where
+/// its predecessor's history ended. A relaunch resumes the life where its
+/// history ends, unless that is still its predecessor's end: then nothing of
+/// this life is archived, and the relaunch starts that next life again.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct LocalLife {
+    /// The life this one follows when this launch starts a next life: told
+    /// in its first input and recorded as its `previous_life`.
+    starts_after: Option<Id>,
+    /// The archived node this launch continues the zooid's life from.
+    resumes: Option<Id>,
+    /// Where the predecessor's history ended, when this launch starts a
+    /// next life ([`attrs::predecessor_end`]).
+    predecessor_end: Option<Id>,
+    /// Whether the life is a next life, started or continued: its wake
+    /// prefers the zooid's own writing for the whole life.
+    next_life: bool,
+}
+
 /// The files of one run that an agent's command line names.
 struct RunFiles {
     /// The zooid's name.
@@ -1267,6 +1289,9 @@ pub struct RunView {
     /// The life whose end started this one by itself
     /// ([`attrs::previous_life`]); none for a run started by hand.
     pub previous_life: Vec<Id>,
+    /// Where its predecessor's archived history ended when this local next
+    /// life started ([`attrs::predecessor_end`]).
+    pub predecessor_end: Vec<Id>,
     /// Its own life-limit hook ended it ([`TAG_LIMIT_ENDED_RUN`]): read
     /// only by [`ended_clean`].
     pub limit_ended: bool,
@@ -2855,7 +2880,19 @@ impl Spawn {
             };
             tint.keep_standing_beliefs = true;
             let tint = (!about.trim().is_empty()).then_some(&tint);
-            let preferred_author = zooid.previous_life.map(|_| persona);
+            // Which life this launch starts or continues ([`LocalLife`]).
+            let life = match &self.launch.local {
+                Some(template) if provider == Provider::Local && names_resume(template) => {
+                    self.local_life(&name, zooid.previous_life)?
+                }
+                _ => LocalLife {
+                    starts_after: zooid.previous_life,
+                    next_life: zooid.previous_life.is_some(),
+                    ..LocalLife::default()
+                },
+            };
+            // A next life's wake prefers its own writing, for the whole life.
+            let preferred_author = life.next_life.then_some(persona);
             // Every agy zooid is fed: it hears colony news between its
             // turns, and its life is measured, so it can go on at its limit.
             let fed = provider == Provider::Agy;
@@ -2867,14 +2904,23 @@ impl Spawn {
             // A next life is told its predecessor: which run, where its
             // conversation is archived, and how to read what of it has not
             // become memories or knowledge.
-            let previous = match zooid.previous_life {
+            // A local predecessor lived in Drive, whose history is the
+            // zooid's own (`zooid/<name>`): the next life has not written
+            // yet, so that is where its predecessor ended.
+            let previous = match life.starts_after {
                 Some(previous) => {
                     let locators = self
                         .show(&name)?
                         .runs
                         .into_iter()
                         .find(|life| life.id == previous)
-                        .map(|life| life.source_locator)
+                        .map(|life| {
+                            if life.provider.iter().any(|p| p == Provider::Local.name()) {
+                                vec![format!("zooid/{name}")]
+                            } else {
+                                life.source_locator
+                            }
+                        })
                         .unwrap_or_default();
                     Some(super::PreviousLife {
                         run: previous,
@@ -2903,15 +2949,7 @@ impl Spawn {
                 cover_wish,
                 &assemble,
             )?;
-            // A local executor that names {resume} continues the zooid's own
-            // history. Where it ends is read from the archive; a lookup that
-            // refuses fails the launch rather than starting the zooid fresh.
-            let resumes = match &self.launch.local {
-                Some(template) if provider == Provider::Local && names_resume(template) => {
-                    self.continuation(&name)?
-                }
-                _ => None,
-            };
+            let resumes = life.resumes;
             // An agy zooid continues its own conversation while that life
             // has room; a life that ended at its limit, or none, starts
             // fresh into the cover.
@@ -2996,7 +3034,7 @@ impl Spawn {
                 resumes,
                 cover: cover.clone(),
                 resident: zooid.resident,
-                previous_life: zooid.previous_life,
+                previous_life: life.starts_after,
             });
             let claude_session = (provider == Provider::Claude).then(|| claude_session_for(run));
             let codex_home = if provider == Provider::Codex {
@@ -3066,6 +3104,21 @@ impl Spawn {
                     "SPAWN_BRIEF_TOPIC".to_owned(),
                     serde_json::to_string(&(&brief_path, handle, about, scope))?,
                 ));
+                // Whose writing the executor's own wake prefers, the same
+                // author this launch's wake was rendered with.
+                if let Some(author) = preferred_author {
+                    agent
+                        .env
+                        .push(("SPAWN_PREFERRED_AUTHOR".to_owned(), format!("{author:x}")));
+                }
+                // The journal budget the run records, so what the executor's
+                // wake selection is given is what the run says it was sized at.
+                if let Some(cover) = &cover {
+                    agent.env.push((
+                        "SPAWN_MEMORY_CHARS".to_owned(),
+                        cover.memory_budget.to_string(),
+                    ));
+                }
             }
             let script = super::unit_script(&ScriptFacts {
                 name: &name,
@@ -3180,6 +3233,9 @@ impl Spawn {
             if let Some(why) = &lexical_fallback {
                 record +=
                     entity! { ExclusiveId::force_ref(&run) @ attrs::lexical_fallback: why.clone() };
+            }
+            if let Some(end) = life.predecessor_end {
+                record += entity! { ExclusiveId::force_ref(&run) @ attrs::predecessor_end: end };
             }
             if let Some((goal, revision)) = &brief.goal {
                 record += super::goal_fragment(spawn, *goal, revision);
@@ -5178,6 +5234,48 @@ impl Spawn {
     /// continues it: read from the archive collection's own facts
     /// ([`super::continuation::zooid_tail`]). `None` when no context names
     /// it; an archive that cannot say refuses.
+    /// Which life a local launch of `name` starts or continues
+    /// ([`LocalLife`]). Where the zooid's history ends is read from the
+    /// archive; a lookup that refuses fails the launch rather than starting
+    /// the zooid fresh.
+    fn local_life(&self, name: &str, previous_life: Option<Id>) -> Result<LocalLife> {
+        let tail = self.continuation(name)?;
+        if let Some(after) = previous_life {
+            return Ok(LocalLife {
+                starts_after: Some(after),
+                resumes: None,
+                predecessor_end: tail,
+                next_life: true,
+            });
+        }
+        let Some(tail) = tail else {
+            return Ok(LocalLife::default());
+        };
+        // The run that started the life this one relaunches: the newest
+        // run, back past the runs that resumed it.
+        let view = self.show(name)?;
+        let start = view.runs.iter().rev().find(|run| run.resumes.is_empty());
+        let after = start.and_then(|run| run.previous_life.first().copied());
+        let end = start.and_then(|run| run.predecessor_end.first().copied());
+        Ok(match after {
+            Some(after) if end == Some(tail) => LocalLife {
+                starts_after: Some(after),
+                resumes: None,
+                predecessor_end: Some(tail),
+                next_life: true,
+            },
+            Some(_) => LocalLife {
+                resumes: Some(tail),
+                next_life: true,
+                ..LocalLife::default()
+            },
+            None => LocalLife {
+                resumes: Some(tail),
+                ..LocalLife::default()
+            },
+        })
+    }
+
     pub fn continuation(&self, name: &str) -> Result<Option<Id>> {
         observe_scope(
             &self.storage,
@@ -5469,6 +5567,8 @@ fn run_view<R: BlobStoreGet + ?Sized>(
         resumes: find!(node: Id, pattern!(facts, [{ run @ attrs::resumes: ?node }])).collect(),
         realises: find!(id: Id, pattern!(facts, [{ run @ attrs::realises: ?id }])).collect(),
         previous_life: find!(id: Id, pattern!(facts, [{ run @ attrs::previous_life: ?id }]))
+            .collect(),
+        predecessor_end: find!(node: Id, pattern!(facts, [{ run @ attrs::predecessor_end: ?node }]))
             .collect(),
         model: texts(
             find!(handle: TextHandle, pattern!(facts, [{ run @ attrs::model: ?handle }])).collect(),
@@ -7383,6 +7483,8 @@ mod tests {
         let script = f.script(1);
         let word = format!("--resume={tail:x}");
         assert!(script.split_whitespace().any(|w| w == word), "{script}");
+        // A first life continued is not a next life: no author is preferred.
+        assert!(!script.contains("SPAWN_PREFERRED_AUTHOR"), "{script}");
         let view = spawn.show(&first.name).unwrap();
         let resumed: Vec<_> = view
             .runs
@@ -7390,6 +7492,212 @@ mod tests {
             .flat_map(|run| run.resumes.clone())
             .collect();
         assert_eq!(resumed, [tail]);
+    }
+
+    /// A next life of a local zooid starts fresh, even when its predecessor's
+    /// history is archived under the same name: `{resume}` is for the same
+    /// life continued, never for the life after it. Its first input tells it
+    /// its previous life, exactly as a hosted next life is told, and the
+    /// executor is told whose work its wake prefers. A first life is told
+    /// neither.
+    #[test]
+    fn a_local_next_life_starts_fresh_told_its_previous_life_and_its_author() {
+        use crate::spawn::continuation::tests::{ctx, Archive};
+        let f = fixture();
+        let spawn = f.relaunch(|launch| {
+            launch.local = Some(
+                parse_local_executor(
+                    "/opt/drive/zooid {message} --brief {brief} --resume={resume}",
+                )
+                .unwrap(),
+            )
+        });
+        let first = spawn.run(&local_request(&f, "Lives twice.")).unwrap();
+        let first_script = f.script(0);
+        assert!(
+            !first_script.contains("SPAWN_PREFERRED_AUTHOR"),
+            "{first_script}"
+        );
+        let first_brief = std::fs::read_to_string(first.report.with_extension("brief")).unwrap();
+        assert!(
+            !first_brief.contains("## Your previous life"),
+            "{first_brief}"
+        );
+        spawn
+            .settle(&SettleRequest {
+                name: first.name.clone(),
+                run: first.run,
+                exit: Exit::from_systemd("exited", "0", "success"),
+                report: Some(first.report.clone()),
+                usage: None,
+            })
+            .unwrap();
+        // The first life is archived under the zooid's name.
+        let mut archive = Archive::default();
+        let lived = ctx();
+        archive.named(lived, &first.name);
+        let tail = archive.chain(None, lived, 4);
+        publish_archive(&f, archive.facts);
+        set_unit(&f, "inactive");
+
+        let mut request = local_request(&f, "Lives twice.");
+        request.zooid = ZooidWish {
+            name: Some(first.name.clone()),
+            resident: false,
+            previous_life: Some(first.run),
+        };
+        let next = spawn.run(&request).unwrap();
+        assert_eq!(next.name, first.name);
+        assert_eq!(next.resumes, None);
+        let script = f.script(1);
+        assert!(
+            script.split_whitespace().any(|word| word == "--resume="),
+            "{script}"
+        );
+        assert!(!script.contains(&format!("{tail:x}")), "{script}");
+        assert!(newest_run(&spawn, &next).resumes.is_empty());
+        let persona = f.persona(&first.name).unwrap().person;
+        assert!(
+            script.contains(&format!("export SPAWN_PREFERRED_AUTHOR={persona:x}\n")),
+            "{script}"
+        );
+        let brief = std::fs::read_to_string(next.report.with_extension("brief")).unwrap();
+        // A native life's history is where its zooid's archived history
+        // ends: the successor has not written yet, so that is its
+        // predecessor's tail.
+        let previous = super::super::PreviousLife {
+            run: first.run,
+            locators: vec![format!("zooid/{}", first.name)],
+        };
+        assert_eq!(
+            brief,
+            super::super::assemble_brief(
+                &super::super::preamble(
+                    &first.name,
+                    "agent-cc",
+                    true,
+                    false,
+                    false,
+                    Some(&previous)
+                ),
+                "Lives twice."
+            )
+        );
+        assert!(
+            brief.contains(&super::super::previous_life_text(&previous)),
+            "{brief}"
+        );
+        assert!(
+            brief.contains(&format!("`archive thread zooid/{} --tail", first.name)),
+            "{brief}"
+        );
+
+        assert_eq!(newest_run(&spawn, &next).previous_life, [first.run]);
+
+        let interrupted = |launched: &Launched| {
+            spawn
+                .settle(&SettleRequest {
+                    name: launched.name.clone(),
+                    run: launched.run,
+                    exit: Exit::from_systemd("killed", "9", "signal"),
+                    report: Some(launched.report.clone()),
+                    usage: None,
+                })
+                .unwrap()
+        };
+        // Interrupted before it archived anything: the zooid's history still
+        // ends at its predecessor's end, so a relaunch has nothing of this
+        // life to resume. It starts the same next life again, fresh, never
+        // into the life before it.
+        interrupted(&next);
+        set_unit(&f, "inactive");
+        let mut request = local_request(&f, "Lives twice.");
+        request.zooid.name = Some(first.name.clone());
+        let fresh = spawn.run(&request).unwrap();
+        assert_eq!(fresh.resumes, None);
+        let script = f.script(2);
+        assert!(
+            script.split_whitespace().any(|word| word == "--resume="),
+            "{script}"
+        );
+        assert!(!script.contains(&format!("{tail:x}")), "{script}");
+        assert!(
+            script.contains(&format!("export SPAWN_PREFERRED_AUTHOR={persona:x}\n")),
+            "{script}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fresh.report.with_extension("brief")).unwrap(),
+            brief
+        );
+        assert_eq!(newest_run(&spawn, &fresh).previous_life, [first.run]);
+
+        // It lives a little and is interrupted again; relaunching that same
+        // life continues it, and it is still a next life: its wake goes on
+        // preferring its own writing. (How a fresh native life's history
+        // relates to its predecessor's is Drive's; here it descends from it,
+        // which the archive reads as one history.)
+        interrupted(&fresh);
+        set_unit(&f, "inactive");
+        let mut archive = Archive::default();
+        let second = ctx();
+        archive.named(second, &first.name);
+        let resumed_tail = archive.chain(Some(tail), second, 3);
+        publish_archive(&f, archive.facts);
+        let again = spawn.run(&request).unwrap();
+        assert_eq!(again.resumes, Some(resumed_tail));
+        let script = f.script(3);
+        let word = format!("--resume={resumed_tail:x}");
+        assert!(script.split_whitespace().any(|w| w == word), "{script}");
+        assert!(
+            script.contains(&format!("export SPAWN_PREFERRED_AUTHOR={persona:x}\n")),
+            "{script}"
+        );
+    }
+
+    /// The journal budget a local run's cover records is the one its
+    /// executor is given, so the recorded sizing and what the executor's own
+    /// wake selection receives agree. A launch that sized no cover exports
+    /// none, and the executor keeps its host's default.
+    #[test]
+    fn a_local_run_exports_the_journal_budget_its_cover_records() {
+        let renderer = filled(1_000);
+        let f = fixture_rendering(renderer);
+        let spawn = f.relaunch(|launch| {
+            launch.local =
+                Some(parse_local_executor("/opt/drive/zooid {message} --brief {brief}").unwrap())
+        });
+        let mut request = local_request(&f, "Sized.");
+        request.cover = CoverWish {
+            percent: Some(20.0),
+            window: Some(100_000),
+        };
+        let launched = spawn.run(&request).unwrap();
+        let budget = launched.cover.as_ref().unwrap().memory_budget;
+        assert!(budget > 0);
+        let script = f.script(0);
+        assert!(
+            script.contains(&format!("export SPAWN_MEMORY_CHARS={budget}\n")),
+            "{script}"
+        );
+        set_unit(&f, "inactive");
+        let plain = spawn.run(&local_request(&f, "Unsized.")).unwrap();
+        assert!(plain.cover.is_none());
+        assert!(
+            !f.script(1).contains("SPAWN_MEMORY_CHARS"),
+            "{}",
+            f.script(1)
+        );
+    }
+
+    /// A local zooid is told it may despawn, as a hosted one is.
+    #[test]
+    fn a_local_zooid_is_told_it_may_despawn() {
+        let text = super::super::preamble("z", "agent-cc", true, false, false, None);
+        assert!(
+            text.contains("`zooid_despawn` (name and persona z)"),
+            "{text}"
+        );
+        assert!(text.contains("a report is never required"), "{text}");
     }
 
     #[test]

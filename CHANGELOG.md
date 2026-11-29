@@ -33,6 +33,22 @@ All notable changes to this project will be documented in this file.
   optional report; nothing asks for one. A fed life's input closes on a
   despawn made during it, and no next life starts. `declare --rest` is
   unchanged.
+- `zooid drive-task` launches Drive's Nemotron mind as well as Mini. A
+  binding's optional `mind` is `"mini"` (the default, unchanged) or
+  `{"nemotron": {"resident-bytes": N, "chunk-bytes": N}}`. A Nemotron life
+  is given spawn's wake cue as `--about=<cue>` (from `SPAWN_BRIEF_TOPIC`,
+  checked against the brief file), a next life its writer as `--author`
+  (`SPAWN_PREFERRED_AUTHOR`), and only a fresh start its brief. Its binding's
+  home and home-key must resolve to the run's `PILE` and `TRIBLESPACE_KEY`,
+  and Drive inherits the run's key and routes. A cover sized with `--cover`
+  passes its recorded journal budget on as `--memory-chars`
+  (`SPAWN_MEMORY_CHARS`) for either mind, ahead of the binding's default.
+  Spawn's local side changes to match: the launch that starts a next life
+  never resumes, and records where its predecessor's history ended; a
+  relaunch that finds the history still ending there starts that next life
+  again rather than resuming the one before it. A local next life's first
+  input names its previous life and the `archive thread zooid/<name>` read,
+  and a local zooid is told it may despawn with `zooid_despawn`.
 
 - Dashboard capture metadata includes the existing Priority game card, so
   subsequent pages keep their actual card names and the final Schemas page

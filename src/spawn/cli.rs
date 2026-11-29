@@ -3,7 +3,7 @@ use std::io::Read as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use triblespace::prelude::Id;
 
@@ -307,7 +307,12 @@ enum Command {
     /// --name {name} --resume={resume}`. It turns the run's pinned
     /// TRIBLESPACE_COLLECTION_* routes into Drive's --native-collection
     /// arguments, takes everything else from the binding file, and execs
-    /// `drive run --mind mini`. It opens no pile. A route variable naming no
+    /// `drive run` with the binding's mind, Mini or Nemotron. A Nemotron life
+    /// also gets spawn's wake cue (SPAWN_BRIEF_TOPIC) as --about, a next
+    /// life its writer (SPAWN_PREFERRED_AUTHOR) as --author, and a fresh one
+    /// its brief; the binding's home must be the run's PILE and its home-key
+    /// the run's TRIBLESPACE_KEY. A sized cover's budget (SPAWN_MEMORY_CHARS)
+    /// is the --memory-chars of either mind. It opens no pile. A route variable naming no
     /// faculties collection, a malformed or repeated route, a missing archive
     /// route, a missing or extra binding key, or an empty brief or one over
     /// the bound refuses before Drive starts. A role Drive does not accept is
@@ -571,6 +576,19 @@ pub fn run() -> Result<()> {
             .ok_or_else(|| anyhow!("drive-task needs the run's TRIBLESPACE_KEY"))?;
         let routes = super::drive_task::routes_from_env()?;
         let resume = super::drive_task::parse_resume(resume.as_deref().unwrap_or(""))?;
+        let env = |name: &str| -> Result<Option<String>> {
+            match std::env::var(name) {
+                Ok(value) => Ok(Some(value)),
+                Err(std::env::VarError::NotPresent) => Ok(None),
+                Err(std::env::VarError::NotUnicode(_)) => bail!("{name} is not UTF-8"),
+            }
+        };
+        let topic = env(super::drive_task::TOPIC_ENV)?;
+        let author =
+            super::drive_task::parse_author(env(super::drive_task::AUTHOR_ENV)?.as_deref())?;
+        let memory_chars = super::drive_task::parse_memory_chars(
+            env(super::drive_task::MEMORY_CHARS_ENV)?.as_deref(),
+        )?;
         let never = super::drive_task::exec(
             binding,
             &super::drive_task::RunInputs {
@@ -581,7 +599,11 @@ pub fn run() -> Result<()> {
                 pile: &cli.pile,
                 key,
                 resume,
+                cue: None,
+                author,
+                memory_chars,
             },
+            topic.as_deref(),
         )?;
         match never {}
     }
