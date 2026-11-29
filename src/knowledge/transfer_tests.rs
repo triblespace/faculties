@@ -281,6 +281,7 @@ impl Fixture {
         KnowledgeStorage {
             storage: &self.storage(workspace).unwrap(),
             notes: None,
+            writer: None,
         }
         .view(|view| Ok(view.facts.clone()))
         .unwrap()
@@ -290,6 +291,7 @@ impl Fixture {
         KnowledgeStorage {
             storage: &self.storage(workspace).unwrap(),
             notes: None,
+            writer: None,
         }
         .view_with_scope(FILES_SCOPE_ID, "Files", |_, files| {
             Ok(find!(id: Id, pattern!(files, [{ ?id @ metadata::tag: &KIND_FILE }])).collect())

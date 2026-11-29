@@ -55,8 +55,8 @@ static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "memory_create",
-        description: "Journal literal resident text, optionally over an explicit positive-duration TAI range; no host file/stdin expansion.",
-        input_schema: r#"{"type":"object","properties":{"summary":{"type":"string","minLength":1},"range":{"type":"string"},"tags":{"type":"array","items":{"type":"string","minLength":1}}},"required":["summary"],"additionalProperties":false}"#,
+        description: "Journal literal resident text, optionally over an explicit positive-duration TAI range; no host file/stdin expansion. An explicit persona records who wrote it; without one no writer is recorded.",
+        input_schema: r#"{"type":"object","properties":{"summary":{"type":"string","minLength":1},"range":{"type":"string"},"tags":{"type":"array","items":{"type":"string","minLength":1}},"persona":{"type":"string","minLength":1,"description":"The writing persona (an active Relations label or id), recorded as the memory's author outside its identity. Never inherited from the host."}},"required":["summary"],"additionalProperties":false}"#,
     },
     Tool {
         name: "memory_image",
@@ -160,7 +160,7 @@ macro_rules! arguments {
 arguments!(Selector { selector: String });
 arguments!(Id { id: String });
 arguments!(Query { query: String });
-arguments!(Create { summary: String, range: Option<String>, tags: Option<Vec<String>> });
+arguments!(Create { summary: String, range: Option<String>, tags: Option<Vec<String>>, persona: Option<String> });
 arguments!(Image {
     when: String,
     file_id: Option<String>,
@@ -228,7 +228,12 @@ impl Faculty for Memory {
                     .transpose()
                     .map_err(invalid_arguments)?;
                 memory
-                    .create(&args.summary, range, &args.tags.unwrap_or_default())?
+                    .create_by(
+                        &args.summary,
+                        range,
+                        &args.tags.unwrap_or_default(),
+                        args.persona.as_deref(),
+                    )?
                     .emit(out)
             }
             "memory_image" => {

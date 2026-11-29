@@ -38,8 +38,8 @@ const ID: &str = r#"{"type":"object","properties":{"id":{"type":"string","descri
 const READ: &str = r#"{"type":"object","properties":{"id":{"type":"string"},"exact":{"type":"boolean","default":false}},"required":["id"],"additionalProperties":false}"#;
 const TAG: &str = r#"{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"}},"required":["id","name"],"additionalProperties":false}"#;
 const TOOLS: &[Tool] = &[
-    Tool { name: "knowledge_create", description: "Create a revision from literal title/content and optional tags. Performs normal Typst/link validation; content is not a host path.", input_schema: r#"{"type":"object","properties":{"title":{"type":"string"},"content":{"type":"string"},"tags":{"type":"array","items":{"type":"string"},"default":[]},"force":{"type":"boolean","default":false}},"required":["title","content"],"additionalProperties":false}"# },
-    Tool { name: "knowledge_edit", description: "Join the complete current frontier with a successor. Omitted fields inherit only when the frontier agrees; tags omitted or empty inherit existing tags. Content is literal and validated.", input_schema: r#"{"type":"object","properties":{"id":{"type":"string"},"content":{"type":"string"},"title":{"type":"string"},"tags":{"type":"array","items":{"type":"string"},"default":[]},"force":{"type":"boolean","default":false}},"required":["id"],"additionalProperties":false}"# },
+    Tool { name: "knowledge_create", description: "Create a revision from literal title/content and optional tags. Performs normal Typst/link validation; content is not a host path.", input_schema: r#"{"type":"object","properties":{"title":{"type":"string"},"content":{"type":"string"},"tags":{"type":"array","items":{"type":"string"},"default":[]},"force":{"type":"boolean","default":false},"persona":{"type":"string","minLength":1,"description":"The writing persona (an active Relations label or id), recorded as an authorship of the revision beside the signer, outside its identity. Never inherited from the host."}},"required":["title","content"],"additionalProperties":false}"# },
+    Tool { name: "knowledge_edit", description: "Join the complete current frontier with a successor. Omitted fields inherit only when the frontier agrees; tags omitted or empty inherit existing tags. Content is literal and validated.", input_schema: r#"{"type":"object","properties":{"id":{"type":"string"},"content":{"type":"string"},"title":{"type":"string"},"tags":{"type":"array","items":{"type":"string"},"default":[]},"force":{"type":"boolean","default":false},"persona":{"type":"string","minLength":1,"description":"The writing persona (an active Relations label or id), recorded as an authorship of the revision beside the signer, outside its identity. Never inherited from the host."}},"required":["id"],"additionalProperties":false}"# },
     Tool { name: "knowledge_show", description: "Display the current frontier, including every fork head. exact=true pins the named immutable revision.", input_schema: READ },
     Tool { name: "knowledge_export", description: "Export exact stored UTF-8 content bytes as a binary resource, without headers or added newlines. Follows the current frontier unless exact=true; an unresolved fork is an error. Never writes a host path.", input_schema: READ },
     Tool { name: "knowledge_diff", description: "Compare revisions at one-based causal-history positions; defaults to the last two.", input_schema: r#"{"type":"object","properties":{"id":{"type":"string"},"from":{"type":"integer","minimum":1},"to":{"type":"integer","minimum":1}},"required":["id"],"additionalProperties":false}"# },
@@ -85,6 +85,7 @@ struct Create {
     tags: Vec<String>,
     #[serde(default)]
     force: bool,
+    persona: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -96,6 +97,7 @@ struct Edit {
     tags: Vec<String>,
     #[serde(default)]
     force: bool,
+    persona: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -215,8 +217,12 @@ impl Faculty for Knowledge {
         match name {
             "knowledge_create" => {
                 let args: Create = decode_arguments(arguments)?;
-                let created =
-                    knowledge.create_noted(&args.title, &args.content, &args.tags, args.force)?;
+                let created = knowledge.by(args.persona.as_deref()).create_noted(
+                    &args.title,
+                    &args.content,
+                    &args.tags,
+                    args.force,
+                )?;
                 super::operations::deliver_notes(&created.notes, out)?;
                 revision(out, created.value)
             }
@@ -224,7 +230,7 @@ impl Faculty for Knowledge {
                 let args: Edit = decode_arguments(arguments)?;
                 revision(
                     out,
-                    knowledge.edit(
+                    knowledge.by(args.persona.as_deref()).edit(
                         &args.id,
                         args.content.as_deref(),
                         args.title.as_deref(),

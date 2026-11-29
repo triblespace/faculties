@@ -162,6 +162,17 @@ pub fn tag_fragment(chunk: Id, name: &str) -> Result<Fragment> {
     Ok(fragment)
 }
 
+/// Who wrote a chunk: the writing persona's Relations person, as the one
+/// generic `archive::author` relation, annotating the chunk outside its
+/// identity core. The chunk's id is the same with or without it, and two
+/// writers of the same text are two observations on one chunk. The memory
+/// still belongs to the one being; this records authorship, not ownership,
+/// and a chunk without it is as valid as one with it.
+pub fn author_fragment(chunk: Id, author: Id) -> Fragment {
+    use crate::schemas::archive::archive;
+    entity! { ExclusiveId::force_ref(&chunk) @ archive::author: author }
+}
+
 /// The edge a respan writes: `newer` is the same memory as `older`, over
 /// corrected time coordinates. The cover honours it only when the two texts
 /// are identical (see [`crate::memory_cover::collect_chunk_spans`]).
