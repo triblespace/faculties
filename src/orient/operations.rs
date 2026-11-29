@@ -128,6 +128,10 @@ pub struct WaitOptions {
     /// How each report is written. What is news, and when it is recorded as
     /// presented, is the same in either form.
     pub form: NewsForm,
+    /// Open the Habit source and run its condition scripts. Ordinary waits
+    /// do; a passive notification owner (`false`) runs no command selected by
+    /// pile data, and presents no habit news.
+    pub evaluate_habits: bool,
 }
 impl Default for WaitOptions {
     fn default() -> Self {
@@ -135,6 +139,7 @@ impl Default for WaitOptions {
             timeout: None,
             poll_interval: Duration::from_secs(1),
             form: NewsForm::Report,
+            evaluate_habits: true,
         }
     }
 }
@@ -407,7 +412,14 @@ impl Orient {
                     .ok_or_else(|| anyhow!("Orient run-for deadline is out of range"))
             })
             .transpose()?;
-        self.daemon_until(persona, options, deadline, out)
+        self.daemon_until(
+            persona,
+            options,
+            deadline,
+            &super::delivery::OwnerStop::Signals,
+            out,
+        )
+        .map(drop)
     }
 
     /// Share one monotonic deadline with the callback, including its backoff.
@@ -416,39 +428,78 @@ impl Orient {
         persona: &str,
         options: &WaitOptions,
         deadline: Option<Instant>,
+        stop: &super::delivery::OwnerStop,
         out: &mut Out<'_>,
-    ) -> Result<()> {
+    ) -> Result<super::delivery::OwnerExit> {
+        use super::delivery::{OwnerExit, OwnerStop};
         self.storage.with_store(|pile, signer, runtime| {
             runtime.block_on(async {
-                #[cfg(unix)]
-                let mut terminate =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
                 let stop = async {
-                    #[cfg(unix)]
-                    tokio::select! {
-                        result = tokio::signal::ctrl_c() => result?,
-                        _ = terminate.recv() => {},
+                    match stop {
+                        OwnerStop::Signals => {
+                            #[cfg(unix)]
+                            {
+                                let mut terminate = tokio::signal::unix::signal(
+                                    tokio::signal::unix::SignalKind::terminate(),
+                                )?;
+                                tokio::select! {
+                                    result = tokio::signal::ctrl_c() => result?,
+                                    _ = terminate.recv() => {},
+                                }
+                            }
+                            #[cfg(not(unix))]
+                            tokio::signal::ctrl_c().await?;
+                        }
+                        OwnerStop::Cancel(cancel) => cancel.cancelled().await,
                     }
-                    #[cfg(not(unix))]
-                    tokio::signal::ctrl_c().await?;
                     Ok::<(), anyhow::Error>(())
                 };
                 let result = tokio::select! {
-                    result = stop => result,
+                    result = stop => result.map(|()| OwnerExit::Stopped),
                     result = cmd_observe(
                         &self.storage, pile, signer, self.storage.path(), Some(persona), options,
                         self.health_max_age, self.service_events_collection, true, deadline, out,
-                    ) => result,
+                    ) => result.map(|()| OwnerExit::Deadline),
                 };
                 match result {
                     Err(error) if error.is::<super::delivery::DeliveryDeadline>() => {
                         eprintln!("{error}");
-                        Ok(())
+                        Ok(OwnerExit::Deadline)
                     }
                     result => result,
                 }
             })
         })
+    }
+
+    /// The Relations persona a selector names: a 32-hex id as itself, a label
+    /// through the resident Relations as `wait` resolves it. Errors when the
+    /// label is unknown, ambiguous or its profile payload is not resident.
+    pub fn resolve_persona(&self, selector: &str) -> Result<Id> {
+        if let Some(id) = Id::from_hex(selector.trim()) {
+            return Ok(id);
+        }
+        self.storage.with_store(|pile, signer, runtime| {
+            runtime.block_on(async {
+                let relations = OrientSource::open(
+                    &self.storage,
+                    pile,
+                    signer,
+                    RELATIONS_SCOPE_ID,
+                    "Relations",
+                )
+                .await?;
+                relations.maintain(pile, signer).await?;
+                let snapshot = pile.snapshot().context("freeze Relations for persona")?;
+                let relations = relations.observe(&snapshot)?;
+                resolve_resident_persona(relations.view(), &snapshot, selector)
+            })
+        })
+    }
+
+    /// The pile this Orient reads, as it was given.
+    pub fn pile_path(&self) -> &Path {
+        self.storage.path()
     }
 }
 
@@ -1126,9 +1177,10 @@ impl ReceiptObservation {
         &self.view
     }
 
+    /// Whether any receipt, for any recipient, names this event.
     #[cfg(test)]
     fn contains(&self, event: Id) -> bool {
-        event_presented(&self.view, event)
+        exists!(pattern!(&self.view, [{ _?receipt @ presentation::event: &event }]))
     }
 
     /// Every event id this signer holds a receipt for.
@@ -3641,9 +3693,11 @@ fn render_habit_transitions(
     previous: &HabitObservation,
     current: &HabitObservation,
     presented: &FactArchive,
+    recipient: Id,
 ) -> Option<(Rendered, Vec<(Id, i64)>)> {
     use std::fmt::Write as _;
-    let (due, events) = render_due_habits_unreceipted(current, presented).unwrap_or_default();
+    let (due, events) =
+        render_due_habits_unreceipted(current, presented, recipient).unwrap_or_default();
     let attention = newly_needing_attention(previous, current);
     if due.is_empty() && attention.is_empty() {
         return None;
@@ -3686,11 +3740,12 @@ fn render_habit_transitions(
 fn render_due_habits_unreceipted(
     current: &HabitObservation,
     presented: &FactArchive,
+    recipient: Id,
 ) -> Option<(Rendered, Vec<(Id, i64)>)> {
     let due: Vec<(Id, DueHabit)> = current
         .due
         .iter()
-        .filter(|(id, habit)| !habit_due_presented(presented, **id, habit.since))
+        .filter(|(id, habit)| !habit_due_presented(presented, recipient, **id, habit.since))
         .map(|(id, habit)| (*id, habit.clone()))
         .collect();
     if due.is_empty() {
@@ -3714,18 +3769,36 @@ fn render_due_habits_unreceipted(
 /// An ordinary join on what identifies the occurrence -- the intention and the
 /// instant its due began. The receipt collection is private to this signing
 /// key, so the observer is the descriptor's authority and needs no clause.
-fn event_presented(presented: &FactArchive, event: Id) -> bool {
-    exists!(pattern!(presented, [{ _?receipt @ presentation::event: &event }]))
+fn event_presented(presented: &FactArchive, recipient: Id, event: Id) -> bool {
+    find!(
+        receipt: Id,
+        pattern!(presented, [{ ?receipt @ presentation::event: &event }])
+    )
+    .any(|receipt| receipt_counts_for(presented, receipt, recipient))
 }
 
-fn habit_due_presented(presented: &FactArchive, habit: Id, since: i64) -> bool {
+/// Does this receipt speak for `recipient`? A receipt names the persona it was
+/// presented to. One naming nobody was written before receipts named their
+/// recipient, or imported from the legacy ledger: it cannot say whom it was
+/// for, so it counts for every persona of this signer, exactly as it did when
+/// it was written. Nobody is presented an old history again.
+fn receipt_counts_for(presented: &FactArchive, receipt: Id, recipient: Id) -> bool {
+    exists!(pattern!(presented, [{ receipt @ presentation::persona: &recipient }]))
+        || !exists!(pattern!(presented, [{ receipt @ presentation::persona: _?anyone }]))
+}
+
+fn habit_due_presented(presented: &FactArchive, recipient: Id, habit: Id, since: i64) -> bool {
     let Ok(due_at) = clock::point(Epoch::from_tai_seconds(since as f64)) else {
         return false;
     };
-    exists!(pattern!(presented, [{ _?receipt @
-        presentation::habit: &habit,
-        presentation::due_at: &due_at,
-    }]))
+    find!(
+        receipt: Id,
+        pattern!(presented, [{ ?receipt @
+            presentation::habit: &habit,
+            presentation::due_at: &due_at,
+        }])
+    )
+    .any(|receipt| receipt_counts_for(presented, receipt, recipient))
 }
 
 #[derive(Debug)]
@@ -4016,12 +4089,12 @@ impl AttentionView {
     /// so obliged every caller to have an id in hand before it could ask --
     /// fine for a message, which is a record with an identity, and the reason
     /// a habit's due occurrence had to be given a derived one it did not want.
-    fn pending(&self, presented: &FactArchive) -> Self {
+    fn pending(&self, presented: &FactArchive, recipient: Id) -> Self {
         Self {
             events: self
                 .events
                 .iter()
-                .filter(|(event, _)| !event_presented(presented, **event))
+                .filter(|(event, _)| !event_presented(presented, recipient, **event))
                 .map(|(event, detail)| (*event, detail.clone()))
                 .collect(),
         }
@@ -4172,9 +4245,10 @@ fn save_presentations(
     pile: &mut impl FacultyAccess,
     signer: &SigningKey,
     collection: Collection<SimpleArchive>,
+    recipient: Id,
     events: impl IntoIterator<Item = Id>,
 ) -> Result<()> {
-    let fragment = orient_model::receipt_fragment(events, clock::point_now()?);
+    let fragment = orient_model::receipt_fragment(recipient, events, clock::point_now()?);
     if fragment.facts().is_empty() {
         return Ok(());
     }
@@ -4223,6 +4297,7 @@ async fn cmd_baseline(
             pile,
             signer,
             sources.presentations.source,
+            persona,
             events.iter().copied(),
         )?;
         Ok(BaselineReceipt {
@@ -4270,10 +4345,11 @@ async fn cmd_show(
         .await?;
         if let Some(input) = persona.filter(|_| record_presented) {
             match health.persona_acquiring(pile, input).await {
-                Ok(_) => save_presentations(
+                Ok(recipient) => save_presentations(
                     pile,
                     signer,
                     health_sources.presentations.source,
+                    recipient,
                     health_report.attention.ids(),
                 )?,
                 Err(error) if is_payload_pending(&error) || is_persona_not_found(&error) => {}
@@ -4355,8 +4431,8 @@ async fn cmd_show(
 
         write_complete_report(output, &report, "Orient overview", &mut |_| {}).await?;
 
-        if record_presented && persona_id.is_some() {
-            save_presentations(pile, signer, sources.presentations.source, shown)?;
+        if let Some(recipient) = persona_id.filter(|_| record_presented) {
+            save_presentations(pile, signer, sources.presentations.source, recipient, shown)?;
         }
         Ok(())
     }
@@ -4676,6 +4752,8 @@ enum News {
     /// `text` is the [`NewsForm::Report`] form, `stream` the
     /// [`NewsForm::Stream`] form of the same events.
     Report {
+        /// The persona these events were prepared for, named by their receipts.
+        recipient: Id,
         text: String,
         stream: String,
         events: Vec<Id>,
@@ -4812,7 +4890,7 @@ async fn write_complete_report(
 
 fn prepare_news_once(query: &OrientQuery<'_>, persona_id: Id) -> Result<News> {
     let candidates = load_attention_view(query, persona_id)?;
-    let pending = candidates.pending(query.presentations);
+    let pending = candidates.pending(query.presentations, persona_id);
     if pending.is_empty() {
         return Ok(News::Quiet);
     }
@@ -4839,6 +4917,7 @@ fn prepare_news_once(query: &OrientQuery<'_>, persona_id: Id) -> Result<News> {
     }
     let stream = render_news_stream(query, &ordered, persona_id)?;
     Ok(News::Report {
+        recipient: persona_id,
         text,
         stream,
         events: pending.ids().collect(),
@@ -4855,6 +4934,7 @@ fn commit_habit_receipts(
     pile: &mut impl FacultyAccess,
     signer: &SigningKey,
     collection: Collection<SimpleArchive>,
+    recipient: Id,
     due: &[(Id, i64)],
 ) -> Result<()> {
     if due.is_empty() {
@@ -4868,7 +4948,7 @@ fn commit_habit_receipts(
         ));
     }
     let collection = presentation_collection_for_write(pile, signer, collection)?;
-    let fragment = orient_model::habit_receipt_fragment(pairs, clock::point_now()?);
+    let fragment = orient_model::habit_receipt_fragment(recipient, pairs, clock::point_now()?);
     pile.commit(collection, signer, fragment)
         .map_err(|error| anyhow!("commit Orient habit presentation facts: {error}"))?;
     Ok(())
@@ -4887,6 +4967,7 @@ async fn apply_prepared_news<S: FacultyAccess>(
 ) -> Result<()> {
     match prepared {
         News::Report {
+            recipient,
             text,
             stream,
             events,
@@ -4912,8 +4993,11 @@ async fn apply_prepared_news<S: FacultyAccess>(
             if let Some(collection) = receipt_collection {
                 // Observation bytes stay frozen; Presented time is after the
                 // accepted output. A failed receipt commit never replays here.
-                let fragment =
-                    orient_model::receipt_fragment(events.iter().copied(), clock::point_now()?);
+                let fragment = orient_model::receipt_fragment(
+                    *recipient,
+                    events.iter().copied(),
+                    clock::point_now()?,
+                );
                 pile.commit(collection, signer, fragment)
                     .map_err(|error| anyhow!("commit Orient presentation facts: {error}"))?;
             }
@@ -5281,7 +5365,11 @@ where
     pending.persona = Some(persona);
     // Habit readiness comes first and depends on the Habit source alone.
     // Evaluate it once at this watermark; a pure body retry reuses it and
-    // reruns no condition script.
+    // reruns no condition script. An observer that opened no Habit source
+    // (a passive notification owner) runs no condition and has nothing due.
+    if pending.habits.is_none() && observation.facts.habits.is_none() {
+        pending.habits = Some(HabitObservation::default());
+    }
     if pending.habits.is_none() {
         let prepared = read(pile, &observation.snapshot, |reader| {
             let query = observation.query(reader);
@@ -5349,11 +5437,10 @@ fn observe_habits_in_observation(
     now_secs: i64,
     persona: Id,
 ) -> Result<HabitObservation> {
-    let facts = observation
-        .facts
-        .habits
-        .as_ref()
-        .expect("a wait observation includes Habit");
+    let Some(facts) = observation.facts.habits.as_ref() else {
+        // No Habit source was opened: no condition runs, nothing is due.
+        return Ok(HabitObservation::default());
+    };
     observe_habits(
         prepare_habits(&observation.snapshot, facts.view(), Some(persona))?,
         pile_path,
@@ -5709,7 +5796,7 @@ async fn observe_wait(
                     had_ready_frame: false,
                 }),
                 boundary = health::deadline(next_health_change) => { boundary?; }
-                sources = OrientSources::open(routing, pile, signer, true) => break sources?,
+                sources = OrientSources::open(routing, pile, signer, options.evaluate_habits) => break sources?,
             }
         };
         // Keep the prefix which selected these target views as the polling
@@ -5818,7 +5905,7 @@ async fn observe_wait(
             }
             // Whether the read returned pending or was cut at the boundary,
             // the retained frame is what the persona's clocks run against.
-            let mut swept: Option<(HabitObservation, Rendered, Vec<(Id, i64)>)> = None;
+            let mut swept: Option<(HabitObservation, Rendered, Vec<(Id, i64)>, Id)> = None;
             if let Some(pending) = pending_frame.as_ref() {
                 if let (Some(persona), Some(habits), Some(observation)) = (
                     pending.persona,
@@ -5835,6 +5922,7 @@ async fn observe_wait(
                             let (due_report, due_events) = render_due_habits_unreceipted(
                                 habits,
                                 observation.facts.presentations.view(),
+                                persona,
                             )
                             .unwrap_or_default();
                             pending_habits_seen = Some(habits.clone());
@@ -5852,6 +5940,7 @@ async fn observe_wait(
                                     pile,
                                     signer,
                                     sources.presentations.source,
+                                    persona,
                                     &due_events,
                                 )?;
                                 if !continuous {
@@ -5881,9 +5970,10 @@ async fn observe_wait(
                                     seen,
                                     &current_habits,
                                     observation.facts.presentations.view(),
+                                    persona,
                                 )
                                 .unwrap_or_default();
-                                swept = Some((current_habits, habit_report, due_events));
+                                swept = Some((current_habits, habit_report, due_events, persona));
                             } else if continuous {
                                 // A newly readable pending frame may contain
                                 // a completion or a new due occurrence even
@@ -5892,17 +5982,18 @@ async fn observe_wait(
                                     seen,
                                     habits,
                                     observation.facts.presentations.view(),
+                                    persona,
                                 )
                                 .unwrap_or_default();
                                 if seen != habits {
-                                    swept = Some((habits.clone(), report, due_events));
+                                    swept = Some((habits.clone(), report, due_events, persona));
                                 }
                             }
                         }
                     }
                 }
             }
-            if let Some((current_habits, habit_report, swept_events)) = swept {
+            if let Some((current_habits, habit_report, swept_events, recipient)) = swept {
                 // The sweep's observation is what the retained frame carries
                 // into Ready, so Ready compares against what was last seen and
                 // never against the observation its first preparation cached.
@@ -5925,6 +6016,7 @@ async fn observe_wait(
                         pile,
                         signer,
                         sources.presentations.source,
+                        recipient,
                         &swept_events,
                     )?;
                     if !continuous {
@@ -5987,8 +6079,8 @@ async fn observe_wait(
         // an owned intention already due is reported at arm.
         let presented = current.facts.presentations.view();
         let (arm_report, arm_due_events) = match pending_habits_seen.take() {
-            Some(seen) => render_habit_transitions(&seen, &habit_seen, presented),
-            None => render_due_habits_unreceipted(&habit_seen, presented),
+            Some(seen) => render_habit_transitions(&seen, &habit_seen, presented, persona_id),
+            None => render_due_habits_unreceipted(&habit_seen, presented, persona_id),
         }
         .unwrap_or_default();
         let arm_fired = !arm_report.is_empty();
@@ -6010,7 +6102,13 @@ async fn observe_wait(
             &mut health::path_observer(health.news_path_target()),
         )
         .await?;
-        commit_habit_receipts(pile, signer, sources.presentations.source, &arm_due_events)?;
+        commit_habit_receipts(
+            pile,
+            signer,
+            sources.presentations.source,
+            persona_id,
+            &arm_due_events,
+        )?;
         if (initial_report || arm_fired) && !continuous {
             return Ok(WaitOutcome {
                 news_printed: true,
@@ -6143,6 +6241,7 @@ async fn observe_wait(
                             &habit_seen,
                             &candidate.habits,
                             candidate.observation.facts.presentations.view(),
+                            candidate.persona,
                         )
                         .unwrap_or_default();
                         let habit_fired = !habit_report.is_empty();
@@ -6168,6 +6267,7 @@ async fn observe_wait(
                             pile,
                             signer,
                             sources.presentations.source,
+                            candidate.persona,
                             &due_events,
                         )?;
                         if (habit_fired || ordinary_fired) && !continuous {
@@ -6242,6 +6342,7 @@ async fn observe_wait(
                 &habit_seen,
                 &current_habits,
                 current.facts.presentations.view(),
+                persona_id,
             )
             .unwrap_or_default();
             let habit_fired = !habit_report.is_empty();
@@ -6254,7 +6355,13 @@ async fn observe_wait(
                     &mut |notice| observe(&mut *pile, signer, notice),
                 )
                 .await?;
-                commit_habit_receipts(pile, signer, sources.presentations.source, &due_events)?;
+                commit_habit_receipts(
+                    pile,
+                    signer,
+                    sources.presentations.source,
+                    persona_id,
+                    &due_events,
+                )?;
             }
             habit_seen = current_habits;
             last_habit_sweep = Instant::now();
@@ -6516,7 +6623,7 @@ struct WakeSelection {
     /// The Goals section exactly as `orient goals` prints it.
     goals: String,
     /// Presentations to record: only for a persona, and only after output.
-    presented: Option<(Collection<SimpleArchive>, Vec<Id>)>,
+    presented: Option<(Collection<SimpleArchive>, Id, Vec<Id>)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6829,7 +6936,7 @@ async fn wake_selection(
 
                 Ok((
                     goals,
-                    persona_id.map(|_| (sources.presentations.source, shown)),
+                    persona_id.map(|persona| (sources.presentations.source, persona, shown)),
                 ))
             })
             .await?
@@ -6934,8 +7041,8 @@ async fn cmd_wake(
     }
 
     if record_presented {
-        if let Some((receipts, shown)) = selection.presented {
-            save_presentations(storage, signer, receipts, shown)?;
+        if let Some((receipts, recipient, shown)) = selection.presented {
+            save_presentations(storage, signer, receipts, recipient, shown)?;
         }
     }
     Ok(())
@@ -7164,8 +7271,17 @@ fn save_test_presentations(
     signer: &SigningKey,
     events: impl IntoIterator<Item = Id>,
 ) -> Result<()> {
+    // Receipts naming no recipient: they count for every persona, which is
+    // what each test using this helper relied on before receipts named one.
     let collection = ReceiptSource::register(pile, signer)?.source;
-    save_presentations(pile, signer, collection, events)
+    let fragment = tests::unscoped_receipt_fragment(events, clock::point_now()?);
+    if fragment.facts().is_empty() {
+        return Ok(());
+    }
+    let collection = presentation_collection_for_write(pile, signer, collection)?;
+    pile.commit(collection, signer, fragment)
+        .map_err(|error| anyhow!("commit Orient presentation facts: {error}"))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -7380,6 +7496,49 @@ mod tests {
         receipts_archive(&TribleSet::new())
     }
 
+    /// A reader for tests whose receipts name no recipient: such receipts
+    /// count for every persona, so any recipient reads them the same way.
+    pub(super) fn anyone() -> Id {
+        Id::new([0xA7; 16]).unwrap()
+    }
+
+    /// Receipts as main wrote them, naming no recipient. Tests written before
+    /// receipts named their recipient keep exactly their old meaning.
+    pub(super) fn unscoped_receipt_fragment(
+        events: impl IntoIterator<Item = Id>,
+        created_at: Inline<inlineencodings::NsTAIInterval>,
+    ) -> Fragment {
+        let mut fragment = Fragment::empty();
+        for event in events {
+            let receipt = entity! {
+                metadata::tag: &KIND_PRESENTED,
+                presentation::event: &event,
+            };
+            let id = receipt.root().expect("one receipt entity");
+            fragment += receipt;
+            fragment += entity! { ExclusiveId::force_ref(&id) @ metadata::created_at: &created_at };
+        }
+        fragment
+    }
+
+    pub(super) fn unscoped_habit_receipt_fragment(
+        due: impl IntoIterator<Item = (Id, Inline<inlineencodings::NsTAIInterval>)>,
+        created_at: Inline<inlineencodings::NsTAIInterval>,
+    ) -> Fragment {
+        let mut fragment = Fragment::empty();
+        for (habit, due_at) in due {
+            let receipt = entity! {
+                metadata::tag: &KIND_PRESENTED,
+                presentation::habit: &habit,
+                presentation::due_at: &due_at,
+            };
+            let id = receipt.root().expect("one habit receipt entity");
+            fragment += receipt;
+            fragment += entity! { ExclusiveId::force_ref(&id) @ metadata::created_at: &created_at };
+        }
+        fragment
+    }
+
     fn presented_habit_due(due: impl IntoIterator<Item = (Id, i64)>) -> FactArchive {
         let pairs: Vec<_> = due
             .into_iter()
@@ -7390,12 +7549,12 @@ mod tests {
                 )
             })
             .collect();
-        let fragment = orient_model::habit_receipt_fragment(pairs, clock::point_now().unwrap());
+        let fragment = unscoped_habit_receipt_fragment(pairs, clock::point_now().unwrap());
         receipts_archive(&TribleSet::from(fragment))
     }
 
     fn presented(events: impl IntoIterator<Item = Id>) -> FactArchive {
-        let fragment = orient_model::receipt_fragment(events, clock::point_now().unwrap());
+        let fragment = unscoped_receipt_fragment(events, clock::point_now().unwrap());
         receipts_archive(&TribleSet::from(fragment))
     }
 
@@ -7415,7 +7574,7 @@ mod tests {
         due.due
             .insert(habit, due_habit("owned reminder", 100, true));
         due.next_cooldown_at = Some(200);
-        assert!(render_due_habits_unreceipted(&due, &nothing_presented()).is_some());
+        assert!(render_due_habits_unreceipted(&due, &nothing_presented(), anyone()).is_some());
         let mut seen = Some(due.clone());
         // All initial-pending invalidation sites use this boundary. Losing
         // inputs must stop their clock, not turn recovery into another arm.
@@ -7425,9 +7584,13 @@ mod tests {
         // reported: what decides is whether this observer has been SHOWN the
         // occurrence, not whether it changed since something it happens to
         // hold in memory.
-        assert!(
-            render_habit_transitions(seen.as_ref().unwrap(), &due, &nothing_presented()).is_some()
-        );
+        assert!(render_habit_transitions(
+            seen.as_ref().unwrap(),
+            &due,
+            &nothing_presented(),
+            anyone()
+        )
+        .is_some());
         assert_eq!(
             pending_habit_deadline(true, Some(&due), &seen),
             Some(Epoch::from_tai_seconds(200.0))
@@ -7435,9 +7598,13 @@ mod tests {
         let mut next = due.clone();
         next.due
             .insert(habit, due_habit("owned reminder", 300, true));
-        assert!(
-            render_habit_transitions(seen.as_ref().unwrap(), &next, &nothing_presented()).is_some()
-        );
+        assert!(render_habit_transitions(
+            seen.as_ref().unwrap(),
+            &next,
+            &nothing_presented(),
+            anyone()
+        )
+        .is_some());
         invalidate_pending_habit_context(false, &mut seen);
         assert!(seen.is_none(), "one-shot rearm semantics remain unchanged");
     }
@@ -7477,13 +7644,13 @@ mod tests {
             .due
             .insert(shared, due_habit("work-ledger-grooming", 700, false));
         let (shared_report, shared_events) =
-            render_due_habits_unreceipted(&armed, &nothing_presented())
+            render_due_habits_unreceipted(&armed, &nothing_presented(), anyone())
                 .expect("a shared due occurrence is reported");
         assert!(shared_report.text.contains("work-ledger-grooming"));
         assert_eq!(shared_events, vec![(shared, 700)]);
 
         armed.due.insert(owned, due_habit("cc-tick", 1300, true));
-        let (both, events) = render_due_habits_unreceipted(&armed, &nothing_presented())
+        let (both, events) = render_due_habits_unreceipted(&armed, &nothing_presented(), anyone())
             .expect("both due occurrences are reported");
         assert!(both.text.contains("News: habit became due: cc-tick"));
         assert!(both.text.contains("work-ledger-grooming"));
@@ -7498,22 +7665,23 @@ mod tests {
         // Receipting ONE occurrence silences exactly that one. Targeting has
         // nothing to do with it; being shown does.
         let seen_shared = presented_habit_due([(shared, 700)]);
-        let (only_owned, owned_events) = render_due_habits_unreceipted(&armed, &seen_shared)
-            .expect("the unreceipted occurrence is still reported");
+        let (only_owned, owned_events) =
+            render_due_habits_unreceipted(&armed, &seen_shared, anyone())
+                .expect("the unreceipted occurrence is still reported");
         assert!(only_owned.text.contains("cc-tick"));
         assert!(!only_owned.text.contains("work-ledger-grooming"));
         assert_eq!(owned_events, vec![(owned, 1300)]);
 
         // Receipt both and the watcher is quiet, however often it rearms.
         let seen_both = presented_habit_due([(shared, 700), (owned, 1300)]);
-        assert!(render_due_habits_unreceipted(&armed, &seen_both).is_none());
-        assert!(render_due_habits_unreceipted(&armed, &seen_both).is_none());
+        assert!(render_due_habits_unreceipted(&armed, &seen_both, anyone()).is_none());
+        assert!(render_due_habits_unreceipted(&armed, &seen_both, anyone()).is_none());
 
         // A fresh due of the SAME habit is a different occurrence: later
         // `since`, so the old receipt does not cover it.
         let mut again = HabitObservation::default();
         again.due.insert(owned, due_habit("cc-tick", 1900, true));
-        let (recurred, _) = render_due_habits_unreceipted(&again, &seen_both)
+        let (recurred, _) = render_due_habits_unreceipted(&again, &seen_both, anyone())
             .expect("a later due occurrence is presented again");
         assert!(recurred.text.contains("cc-tick"));
     }
@@ -7974,14 +8142,22 @@ mod tests {
             );
 
             let receipts = sources.presentations.source;
-            save_presentations(&mut pile, &fixture.signer, receipts, [id(91)]).unwrap();
-            commit_habit_receipts(&mut pile, &fixture.signer, receipts, &[(id(92), 100)]).unwrap();
+            save_presentations(&mut pile, &fixture.signer, receipts, anyone(), [id(91)]).unwrap();
+            commit_habit_receipts(
+                &mut pile,
+                &fixture.signer,
+                receipts,
+                anyone(),
+                &[(id(92), 100)],
+            )
+            .unwrap();
             apply_prepared_news(
                 &mut pile,
                 &fixture.signer,
                 receipts,
                 false,
                 &News::Report {
+                    recipient: anyone(),
                     text: "Selected workspace news\n".to_owned(),
                     stream: "Selected workspace news\n".to_owned(),
                     events: vec![id(93)],
@@ -8258,8 +8434,14 @@ mod tests {
             let receipts = ReceiptSource::open(&routing, &mut pile, &fixture.signer)
                 .await
                 .unwrap();
-            let error = save_presentations(&mut pile, &fixture.signer, receipts.source, [id(94)])
-                .unwrap_err();
+            let error = save_presentations(
+                &mut pile,
+                &fixture.signer,
+                receipts.source,
+                anyone(),
+                [id(94)],
+            )
+            .unwrap_err();
             assert!(format!("{error:#}").contains("WRITE"));
             let missing = test_storage().with_collections(BTreeMap::new());
             let before = pile.snapshot().unwrap().blobs().count();
@@ -8663,7 +8845,7 @@ mod tests {
             pile.commit(
                 sources.presentations.source,
                 &fixture.signer,
-                orient_model::receipt_fragment([id(76)], clock::point_now().unwrap()),
+                unscoped_receipt_fragment([id(76)], clock::point_now().unwrap()),
             )
             .unwrap();
             let before = pile.snapshot().unwrap();
@@ -8710,6 +8892,7 @@ mod tests {
             let persona = id(77);
             let event = id(78);
             let news = News::Report {
+                recipient: persona,
                 text: "News: one delivery\n".to_owned(),
                 stream: "News: one delivery\n".to_owned(),
                 events: vec![event],
@@ -8733,7 +8916,7 @@ mod tests {
             let mut attention = AttentionView::default();
             attention.insert(AttentionEvent::Message(event));
             assert!(!attention
-                .pending(unattached.facts.presentations.view())
+                .pending(unattached.facts.presentations.view(), persona)
                 .is_empty());
             assert_eq!(
                 pile.snapshot()
@@ -8752,7 +8935,7 @@ mod tests {
                 .unwrap();
             let projected = observe_current_sources(&mut pile, &restarted).unwrap();
             assert!(attention
-                .pending(projected.facts.presentations.view())
+                .pending(projected.facts.presentations.view(), persona)
                 .is_empty());
 
             // Routing aliases do not split one zooid's receipt authority.
@@ -8785,6 +8968,7 @@ mod tests {
             let persona = id(77);
             let event = id(78);
             let news = News::Report {
+                recipient: persona,
                 text: "News: one delivery\n".to_owned(),
                 stream: "News: one delivery\n".to_owned(),
                 events: vec![event],
@@ -8797,7 +8981,7 @@ mod tests {
             attention.insert(AttentionEvent::Message(event));
             let unattached = observe_current_sources(&mut pile, &sources).unwrap();
             assert!(!attention
-                .pending(unattached.facts.presentations.view())
+                .pending(unattached.facts.presentations.view(), persona)
                 .is_empty());
 
             let mut text = String::new();
@@ -8821,7 +9005,7 @@ mod tests {
             let refreshed = observe_current_sources(&mut pile, &sources).unwrap();
             assert!(
                 attention
-                    .pending(refreshed.facts.presentations.view())
+                    .pending(refreshed.facts.presentations.view(), persona)
                     .is_empty(),
                 "after the refresh the event is presented and must not repeat",
             );
@@ -8912,7 +9096,7 @@ mod tests {
             pile.commit(
                 sources.presentations.source,
                 &fixture.signer,
-                orient_model::receipt_fragment([prior_event], clock::point_now().unwrap()),
+                unscoped_receipt_fragment([prior_event], clock::point_now().unwrap()),
             )
             .unwrap();
             maintain_sources(&mut pile, &fixture.signer, &sources)
@@ -8921,7 +9105,7 @@ mod tests {
 
             // An unrelated historical receipt record arrives without its
             // archive. Its absence cannot hide the existing projection.
-            let cold = orient_model::receipt_fragment([id(89)], clock::point_now().unwrap());
+            let cold = unscoped_receipt_fragment([id(89)], clock::point_now().unwrap());
             let cold = IntoBlob::<SimpleArchive>::to_blob(cold.facts().clone());
             let arriving = CollectionCommit::sign(
                 &fixture.signer,
@@ -9013,7 +9197,7 @@ mod tests {
                     .commit(
                         sources.presentations.source,
                         &fixture.signer,
-                        orient_model::receipt_fragment([event], clock::point_now().unwrap()),
+                        unscoped_receipt_fragment([event], clock::point_now().unwrap()),
                     )
                     .unwrap();
                 omitted.insert(commit.data().raw);
@@ -9091,7 +9275,7 @@ mod tests {
         let source = ReceiptSource::register(&mut pile, &fixture.signer)
             .unwrap()
             .source;
-        let fragment = orient_model::receipt_fragment([id(85)], clock::point_now().unwrap());
+        let fragment = unscoped_receipt_fragment([id(85)], clock::point_now().unwrap());
         let blob = IntoBlob::<SimpleArchive>::to_blob(fragment.facts().clone());
         let commit = CollectionCommit::sign(
             &fixture.signer,
@@ -9104,6 +9288,7 @@ mod tests {
             timeout: Some(Duration::from_millis(25)),
             poll_interval: Duration::from_secs(1),
             form: NewsForm::Report,
+            evaluate_habits: true,
         };
         let mut text = String::new();
         let mut emit = |part| {
@@ -9356,7 +9541,7 @@ mod tests {
                 .await
                 .unwrap();
             let observation = observe_current_sources(&mut pile, &sources).unwrap();
-            let receipt = orient_model::receipt_fragment([id(87)], clock::point_now().unwrap());
+            let receipt = unscoped_receipt_fragment([id(87)], clock::point_now().unwrap());
             let bytes = IntoBlob::<SimpleArchive>::to_blob(receipt.facts().clone());
             let commit = CollectionCommit::sign(
                 &fixture.signer,
@@ -10035,15 +10220,17 @@ mod tests {
         assert!(pending.due.is_empty() && pending.attention.is_empty());
         assert!(render_native_habits(&pending).contains("refresh pending"));
         let presented = archive(&TribleSet::new());
-        assert!(render_habit_transitions(&before, &pending, &presented).is_none());
-        assert!(render_due_habits_unreceipted(&pending, &presented).is_none());
+        assert!(render_habit_transitions(&before, &pending, &presented, anyone()).is_none());
+        assert!(render_due_habits_unreceipted(&pending, &presented, anyone()).is_none());
         let mut changed_detail = pending.clone();
         changed_detail.deferred.push_str("changed detail\n");
         assert_ne!(
             pending, changed_detail,
             "rendered values participate in equality"
         );
-        assert!(render_habit_transitions(&pending, &changed_detail, &presented).is_none());
+        assert!(
+            render_habit_transitions(&pending, &changed_detail, &presented, anyone()).is_none()
+        );
 
         let mut due_row = row.clone();
         due_row.condition =
@@ -10064,7 +10251,8 @@ mod tests {
         assert!(mixed.due.contains_key(&row.id));
         assert!(mixed.attention[&row.id].contains("genuine-failure"));
         assert!(!mixed.deferred.is_empty());
-        let (report, receipts) = render_habit_transitions(&pending, &mixed, &presented).unwrap();
+        let (report, receipts) =
+            render_habit_transitions(&pending, &mixed, &presented, anyone()).unwrap();
         assert!(
             report.text.contains("confirmed action") && report.text.contains("genuine-failure")
         );
@@ -10077,15 +10265,16 @@ mod tests {
         let waiting =
             observe_habits((vec![false_row], before.clone()), &fixture.path, 100).unwrap();
         assert!(waiting.deferred.is_empty());
-        assert!(render_habit_transitions(&pending, &waiting, &presented).is_none());
+        assert!(render_habit_transitions(&pending, &waiting, &presented, anyone()).is_none());
         let failed = observe_habits((vec![error_row], before.clone()), &fixture.path, 100).unwrap();
-        let (_, receipts) = render_habit_transitions(&pending, &failed, &presented).unwrap();
+        let (_, receipts) =
+            render_habit_transitions(&pending, &failed, &presented, anyone()).unwrap();
         assert!(receipts.is_empty());
         let due = observe_habits((vec![due_row], before), &fixture.path, 100).unwrap();
-        let (_, receipts) = render_habit_transitions(&pending, &due, &presented).unwrap();
+        let (_, receipts) = render_habit_transitions(&pending, &due, &presented, anyone()).unwrap();
         assert_eq!(receipts, vec![(row.id, 0)]);
         let already_presented = presented_habit_due(receipts);
-        assert!(render_habit_transitions(&pending, &due, &already_presented).is_none());
+        assert!(render_habit_transitions(&pending, &due, &already_presented, anyone()).is_none());
     }
 
     /// Only a complete, understood state assertion supersedes another. A
@@ -10346,6 +10535,7 @@ mod tests {
             timeout: Some(timeout),
             poll_interval: poll,
             form: NewsForm::Report,
+            evaluate_habits: true,
         };
         let mut text = String::new();
         let mut emit = |part| {
@@ -10570,6 +10760,7 @@ mod tests {
                 }),
                 poll_interval: Duration::from_millis(20),
                 form: NewsForm::Report,
+                evaluate_habits: true,
             };
             let result = runtime().unwrap().block_on(async {
                 tokio::time::timeout(
@@ -10731,6 +10922,7 @@ mod tests {
             timeout: Some(Duration::from_secs(3)),
             poll_interval: Duration::from_millis(20),
             form: NewsForm::Stream,
+            evaluate_habits: true,
         };
         runtime().unwrap().block_on(async {
             tokio::time::timeout(
@@ -11197,7 +11389,7 @@ mod tests {
         // owned clock getting its turn while a body fetch stalls, rather than
         // a one-shot wait returning on the first thing that happens to be
         // reportable. An intention never completed has `since` 0.
-        let seen_probe = orient_model::habit_receipt_fragment(
+        let seen_probe = unscoped_habit_receipt_fragment(
             [(
                 probe_id,
                 clock::point(Epoch::from_tai_seconds(0.0)).unwrap(),
@@ -11367,7 +11559,10 @@ mod tests {
             // stayed silent because the intention was not addressed to this
             // persona -- which is exactly how a shared intention that fell due
             // unobserved was lost.
-            assert!(render_due_habits_unreceipted(&current.habits, &nothing_presented()).is_some());
+            assert!(
+                render_due_habits_unreceipted(&current.habits, &nothing_presented(), anyone())
+                    .is_some()
+            );
 
             // A later selected frame has a missing body and a genuinely newer
             // Habit context. Its cooling row is absent from `current`, so a
@@ -11455,9 +11650,13 @@ mod tests {
             )
             .unwrap();
             assert!(!seen.due.contains_key(&probe_id));
-            assert!(
-                render_habit_transitions(&current.habits, &seen, &nothing_presented()).is_none()
-            );
+            assert!(render_habit_transitions(
+                &current.habits,
+                &seen,
+                &nothing_presented(),
+                anyone()
+            )
+            .is_none());
             assert_eq!(fs::read(&evaluations).unwrap(), b"xxx");
             assert!(stored_presentations(&mut pile, &fixture.signer, persona).is_empty());
 
@@ -11484,7 +11683,8 @@ mod tests {
             };
             assert_eq!(ready.persona, persona);
             assert!(
-                render_habit_transitions(&seen, &ready.habits, &nothing_presented()).is_none(),
+                render_habit_transitions(&seen, &ready.habits, &nothing_presented(), anyone())
+                    .is_none(),
                 "Ready must not resurrect the Due result cached before the timer sweep"
             );
             assert_eq!(ready.habits, seen);
@@ -12139,7 +12339,7 @@ mod tests {
 
         let presented = presented([first]);
         assert_eq!(
-            view.pending(&presented).ids().collect::<Vec<_>>(),
+            view.pending(&presented, anyone()).ids().collect::<Vec<_>>(),
             vec![second]
         );
     }
@@ -12464,6 +12664,7 @@ mod tests {
             .source;
         let event = id(4);
         let news = News::Report {
+            recipient: anyone(),
             text: "frozen report\n".to_owned(),
             stream: "frozen report\n".to_owned(),
             events: vec![event],
@@ -12520,6 +12721,7 @@ mod tests {
             .unwrap()
             .source;
         let news = News::Report {
+            recipient: anyone(),
             text: "fixed\n".to_owned(),
             stream: "fixed\n".to_owned(),
             events: vec![id(4)],
@@ -12568,6 +12770,7 @@ mod tests {
         let persona = id(3);
         let event = id(4);
         let news = News::Report {
+            recipient: persona,
             text: "News: retry me\n".to_owned(),
             stream: "News: retry me\n".to_owned(),
             events: vec![event],
@@ -12611,6 +12814,7 @@ mod tests {
         let persona = id(5);
         let event = id(6);
         let news = News::Report {
+            recipient: persona,
             text: "News: peek\n".to_owned(),
             stream: "News: peek\n".to_owned(),
             events: vec![event],
@@ -12765,7 +12969,7 @@ mod tests {
         let presented = stored_presentations(&mut pile, &fixture.signer, persona);
         assert_eq!(presented, BTreeSet::from([first, second]));
         let projected = super::tests::presented(presented);
-        assert!(view.pending(&projected).is_empty());
+        assert!(view.pending(&projected, anyone()).is_empty());
         pile.close().unwrap();
     }
 
@@ -12782,7 +12986,10 @@ mod tests {
             mention: false,
         });
         assert_eq!(
-            later.pending(&presented).ids().collect::<Vec<_>>(),
+            later
+                .pending(&presented, anyone())
+                .ids()
+                .collect::<Vec<_>>(),
             vec![event]
         );
     }
@@ -14224,6 +14431,7 @@ mod tests {
             text,
             stream,
             events,
+            ..
         } = news.news()
         else {
             panic!("somebody joining the voice channel is news");

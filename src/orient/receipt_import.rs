@@ -175,7 +175,12 @@ mod tests {
             let facts = FactArchive::new(vec![
                 triblespace::core::blob::encodings::succinctarchive::SuccinctArchive::from(&facts),
             ]);
-            assert!(event_presented(&facts, *event));
+            // Imported receipts name nobody, so they count for any reader.
+            assert!(event_presented(
+                &facts,
+                super::super::tests::anyone(),
+                *event
+            ));
             assert!(
                 f.imported().is_empty(),
                 "the private CLI destination remains untouched"
@@ -380,5 +385,26 @@ mod tests {
                 .changes_since(&before)
                 .is_empty());
         });
+    }
+}
+
+/// Scratch-pile tests stand in for the background maintainer: attach the
+/// legacy ledger's projection, which `import` reads and never maintains.
+#[cfg(test)]
+impl Orient {
+    pub(crate) fn maintain_legacy_receipts_for_test(&self) -> Result<()> {
+        self.storage.with_store(|pile, signer, runtime| {
+            runtime.block_on(async {
+                let legacy = OrientSource::open(
+                    &self.storage,
+                    pile,
+                    signer,
+                    crate::schemas::orient::DEFAULT_SCOPE_ID,
+                    "Legacy Orient",
+                )
+                .await?;
+                legacy.maintain(pile, signer).await
+            })
+        })
     }
 }

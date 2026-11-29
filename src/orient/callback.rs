@@ -10,12 +10,18 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::time::Duration;
 
+/// `cancel`, when given and set, kills the callback's process group at the
+/// next 5 ms check and fails with [`CallbackCancelled`]: the report is then
+/// uncertain, never accepted.
+///
+/// [`CallbackCancelled`]: super::super::delivery::CallbackCancelled
 #[cfg(unix)]
-pub(super) fn deliver(
+pub(in crate::orient) fn deliver(
     executable: &Path,
     args: &[OsString],
     timeout: Duration,
     report: &str,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<()> {
     use anyhow::Context;
     use std::io::{ErrorKind, Write};
@@ -101,13 +107,17 @@ pub(super) fn deliver(
                 {
                     return Err(super::super::delivery::KnownNotSubmitted.into());
                 }
-                bail!("Orient delivery callback failed ({status})");
+                return Err(super::super::delivery::CallbackFailed { status }.into());
             }
             if written != bytes.len() {
                 bail!("Orient delivery callback exited before its complete input was written");
             }
             owned.accepted = true;
             return Ok(());
+        }
+        if cancel.is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::SeqCst)) {
+            // Dropping the unaccepted child kills its process group.
+            return Err(super::super::delivery::CallbackCancelled.into());
         }
         let now = Instant::now();
         if now >= deadline {
@@ -130,7 +140,13 @@ pub(super) fn deliver(
 }
 
 #[cfg(not(unix))]
-pub(super) fn deliver(_: &Path, _: &[OsString], _: Duration, _: &str) -> Result<()> {
+pub(in crate::orient) fn deliver(
+    _: &Path,
+    _: &[OsString],
+    _: Duration,
+    _: &str,
+    _: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<()> {
     bail!("Orient daemon callbacks currently require a Unix host");
 }
 
@@ -146,7 +162,7 @@ mod tests {
             OsString::from("callback"),
         ];
         argv.extend_from_slice(args);
-        deliver(Path::new("/bin/sh"), &argv, timeout, report)
+        deliver(Path::new("/bin/sh"), &argv, timeout, report, None)
     }
 
     #[test]
@@ -188,29 +204,121 @@ mod tests {
             &dir.path().join("missing"),
             &[],
             Duration::from_secs(1),
-            "news"
+            "news",
+            None,
         )
         .is_err());
     }
 
     #[test]
     fn callback_75_is_typed_only_after_complete_stdin() {
-        let error = shell("cat >/dev/null; exit 75", &[], Duration::from_secs(3), "fixed report").unwrap_err();
+        let error = shell(
+            "cat >/dev/null; exit 75",
+            &[],
+            Duration::from_secs(3),
+            "fixed report",
+        )
+        .unwrap_err();
         assert!(error.is::<super::super::super::delivery::KnownNotSubmitted>());
-        let error = shell("exit 75", &[], Duration::from_secs(3), &"x".repeat(4 * 1024 * 1024)).unwrap_err();
+        let error = shell(
+            "exit 75",
+            &[],
+            Duration::from_secs(3),
+            &"x".repeat(4 * 1024 * 1024),
+        )
+        .unwrap_err();
         assert!(!error.is::<super::super::super::delivery::KnownNotSubmitted>());
     }
 
     #[test]
     fn callback_epipe_timeout_and_signal_are_never_typed_75() {
         for (script, timeout, report) in [
-            ("exec 0<&-; sleep 1; exit 75", Duration::from_secs(3), "x".repeat(4 * 1024 * 1024)),
-            ("cat >/dev/null; sleep 1; exit 75", Duration::from_millis(50), "fixed".to_owned()),
-            ("cat >/dev/null; kill -TERM $$", Duration::from_secs(3), "fixed".to_owned()),
+            (
+                "exec 0<&-; sleep 1; exit 75",
+                Duration::from_secs(3),
+                "x".repeat(4 * 1024 * 1024),
+            ),
+            (
+                "cat >/dev/null; sleep 1; exit 75",
+                Duration::from_millis(50),
+                "fixed".to_owned(),
+            ),
+            (
+                "cat >/dev/null; kill -TERM $$",
+                Duration::from_secs(3),
+                "fixed".to_owned(),
+            ),
         ] {
             let error = shell(script, &[], timeout, &report).unwrap_err();
             assert!(!error.is::<super::super::super::delivery::KnownNotSubmitted>());
         }
+    }
+
+    #[test]
+    fn callback_failure_carries_its_exact_exit_status() {
+        let error = shell(
+            "cat >/dev/null; exit 78",
+            &[],
+            Duration::from_secs(3),
+            "news",
+        )
+        .unwrap_err();
+        let failed = error
+            .downcast_ref::<super::super::super::delivery::CallbackFailed>()
+            .expect("a nonzero exit is typed");
+        assert_eq!(failed.code(), Some(78));
+        assert_eq!(
+            error.to_string(),
+            "Orient delivery callback failed (exit status: 78)"
+        );
+        let error = shell(
+            "cat >/dev/null; kill -TERM $$",
+            &[],
+            Duration::from_secs(3),
+            "news",
+        )
+        .unwrap_err();
+        let failed = error
+            .downcast_ref::<super::super::super::delivery::CallbackFailed>()
+            .expect("a signal is typed too");
+        assert_eq!(failed.code(), None);
+    }
+
+    #[test]
+    fn cancel_kills_a_hung_callback_well_inside_its_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let setter = {
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let started = Instant::now();
+        let mut argv = vec![
+            OsString::from("-c"),
+            OsString::from("printf %s $$ > \"$1\"; cat >/dev/null; exec sleep 60"),
+            OsString::from("callback"),
+        ];
+        argv.push(pid_file.clone().into_os_string());
+        let error = deliver(
+            Path::new("/bin/sh"),
+            &argv,
+            Duration::from_secs(60),
+            "news",
+            Some(&cancel),
+        )
+        .unwrap_err();
+        setter.join().unwrap();
+        assert!(
+            error.is::<super::super::super::delivery::CallbackCancelled>(),
+            "{error:#}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let pid: i32 = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "callback must be reaped");
     }
 
     #[test]

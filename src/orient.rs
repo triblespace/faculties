@@ -1,9 +1,13 @@
 //! Orient's grow-only presentation ledger.
 //!
 //! Source faculties define which events deserve attention. Orient records only
-//! the irreducible observer state: whether one signing zooid has already been
+//! the irreducible observer state: whether one recipient has already been
 //! presented one exact event. New receipts belong to the signing zooid's private
-//! collection; the persona field below is only the legacy import vocabulary.
+//! collection and name the recipient persona they were presented to, because
+//! several personas may share one signing key. A receipt naming no persona
+//! (written before recipients were named, or imported from the legacy mixed
+//! ledger) cannot say whom it was for, so it counts for every persona of its
+//! signer: that keeps every existing history from being presented again.
 //! Store snapshots and collection covers are local
 //! continuation tokens, not durable facts, and therefore do not live here.
 
@@ -20,6 +24,8 @@ pub mod delivery;
 pub mod mcp;
 mod operations;
 #[cfg(all(test, unix))]
+mod owner_tests;
+#[cfg(all(test, unix))]
 mod process_tests;
 pub use operations::{
     AttentionItem, BaselineReceipt, NewsForm, Next, NextCompletion, NextKind, Orient, PendingNext,
@@ -31,8 +37,11 @@ pub const WAKE_CHARS: usize = 800_000;
 
 /// Receipt facts for a key-private source collection. Event identity is stable
 /// across retries; observation times annotate that identity, never qualify the
-/// derived ID set. The collection descriptor identifies the observing zooid.
+/// derived ID set. The collection descriptor identifies the signing zooid and
+/// `recipient` the persona the events were presented to, so one recipient's
+/// receipt is a different entity from another's and never stands in for it.
 pub fn receipt_fragment(
+    recipient: Id,
     events: impl IntoIterator<Item = Id>,
     created_at: Inline<inlineencodings::NsTAIInterval>,
 ) -> Fragment {
@@ -40,6 +49,7 @@ pub fn receipt_fragment(
     for event in events {
         let receipt = entity! {
             metadata::tag: &KIND_PRESENTED,
+            presentation::persona: &recipient,
             presentation::event: &event,
         };
         let id = receipt.root().expect("one receipt entity");
@@ -57,6 +67,7 @@ pub fn receipt_fragment(
 /// be computed before it can be looked up is a hash-join, and only a set of ids
 /// ever made one necessary here.
 pub fn habit_receipt_fragment(
+    recipient: Id,
     due: impl IntoIterator<Item = (Id, Inline<inlineencodings::NsTAIInterval>)>,
     created_at: Inline<inlineencodings::NsTAIInterval>,
 ) -> Fragment {
@@ -64,6 +75,7 @@ pub fn habit_receipt_fragment(
     for (habit, due_at) in due {
         let receipt = entity! {
             metadata::tag: &KIND_PRESENTED,
+            presentation::persona: &recipient,
             presentation::habit: &habit,
             presentation::due_at: &due_at,
         };
@@ -118,10 +130,11 @@ mod tests {
     #[test]
     fn receipt_time_annotates_identity_without_qualifying_membership() {
         let event = Id::new([8; 16]).unwrap();
+        let recipient = Id::new([9; 16]).unwrap();
         let first_time = crate::clock::point(hifitime::Epoch::from_unix_seconds(10.0)).unwrap();
         let next_time = crate::clock::point(hifitime::Epoch::from_unix_seconds(20.0)).unwrap();
-        let first = receipt_fragment([event], first_time);
-        let next = receipt_fragment([event, event], next_time);
+        let first = receipt_fragment(recipient, [event], first_time);
+        let next = receipt_fragment(recipient, [event, event], next_time);
         let subjects = |facts: &TribleSet| {
             find!(id: Id, pattern!(facts, [{ ?id @ presentation::event: &event }]))
                 .collect::<BTreeSet<_>>()
@@ -138,9 +151,29 @@ mod tests {
         )
         .collect();
         assert_eq!(times, BTreeSet::from([first_time, next_time]));
-        assert!(!exists!(
-            pattern!(both.facts(), [{ _?receipt @ presentation::persona: _?persona }])
-        ));
+        let named: BTreeSet<Id> = find!(
+            persona: Id,
+            pattern!(both.facts(), [{ receipt @ presentation::persona: ?persona }])
+        )
+        .collect();
+        assert_eq!(named, BTreeSet::from([recipient]));
+    }
+
+    #[test]
+    fn two_recipients_receipts_for_one_event_are_different_entities() {
+        let event = Id::new([8; 16]).unwrap();
+        let at = crate::clock::point(hifitime::Epoch::from_unix_seconds(10.0)).unwrap();
+        let first = receipt_fragment(Id::new([1; 16]).unwrap(), [event], at);
+        let second = receipt_fragment(Id::new([2; 16]).unwrap(), [event], at);
+        let subjects = |facts: &TribleSet| {
+            find!(id: Id, pattern!(facts, [{ ?id @ presentation::event: &event }]))
+                .collect::<BTreeSet<_>>()
+        };
+        let (first_ids, second_ids) = (subjects(first.facts()), subjects(second.facts()));
+        let mut both = first;
+        both += second;
+        assert_eq!((first_ids.len(), second_ids.len()), (1, 1));
+        assert_eq!(subjects(both.facts()).len(), 2);
     }
 
     #[test]
