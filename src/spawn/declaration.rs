@@ -37,6 +37,7 @@ use crate::relations::Relations;
 use crate::schemas::archive::archive as archive_attrs;
 use crate::schemas::spawn::{
     spawn as attrs, DEFAULT_SCOPE_ID, KIND_DECLARATION, KIND_SPAWN, PLACE_ANY_HOST, PLACE_AT_REST,
+    TAG_DESPAWN,
 };
 use crate::storage::{FactArchive, Storage};
 
@@ -92,6 +93,11 @@ pub struct DeclarationFacts {
     pub host_label: Option<String>,
     pub model_label: Option<String>,
     pub reason: Option<String>,
+    /// A despawn: the zooid at rest because its purpose is fulfilled
+    /// ([`TAG_DESPAWN`]). Only a declaration at rest is one.
+    pub despawn: bool,
+    /// The despawn's optional report.
+    pub report: Option<String>,
 }
 
 /// A declaration: zooid, place, bound model and what it follows as its
@@ -116,12 +122,16 @@ pub fn declaration_fragment(declaration: &DeclarationFacts) -> (Fragment, Id) {
     let host_label = text(&declaration.host_label);
     let model_label = text(&declaration.model_label);
     let reason = text(&declaration.reason);
+    let report = text(&declaration.report);
+    let despawn = (declaration.despawn && declaration.place == Place::Rest).then_some(TAG_DESPAWN);
     fragment += entity! { ExclusiveId::force_ref(&id) @
         archive_attrs::author?: declaration.author,
         metadata::created_at?: declaration.declared_at,
         attrs::host_label?: host_label,
         attrs::model?: model_label,
         attrs::reason?: reason,
+        metadata::tag?: despawn,
+        attrs::report?: report,
     };
     (fragment, id)
 }
@@ -181,9 +191,24 @@ pub struct Declaration {
     pub host_label: Vec<String>,
     pub model_label: Vec<String>,
     pub reason: Vec<String>,
+    /// Tagged a despawn ([`TAG_DESPAWN`]).
+    pub despawn: bool,
+    /// The despawn's report, when it gave one.
+    pub report: Vec<String>,
 }
 
 impl Declaration {
+    /// A despawn at rest, declared at or after `since`: the despawn that
+    /// ends a life which started then.
+    pub fn despawned_since(&self, since: hifitime::Epoch) -> bool {
+        self.despawn
+            && matches!(self.single_place(), Ok(Place::Rest))
+            && self.declared_at.iter().any(|at| {
+                at.try_from_inline::<(hifitime::Epoch, hifitime::Epoch)>()
+                    .is_ok_and(|(from, _)| from >= since)
+            })
+    }
+
     /// Its one place. Several, none, or one this build does not know is an
     /// error saying which.
     pub fn single_place(&self) -> Result<Place> {
@@ -262,6 +287,10 @@ pub(super) fn declaration_view<R: BlobStoreGet + ?Sized>(
         reason: texts(
             find!(text: TextHandle, pattern!(facts, [{ id @ attrs::reason: ?text }])).collect(),
         ),
+        despawn: exists!(pattern!(facts, [{ id @ metadata::tag: TAG_DESPAWN }])),
+        report: texts(
+            find!(text: TextHandle, pattern!(facts, [{ id @ attrs::report: ?text }])).collect(),
+        ),
     }
 }
 
@@ -309,9 +338,10 @@ impl Declared {
             .unwrap();
         }
         for head in &self.heads {
+            let despawned = if head.despawn { "despawned, " } else { "" };
             write!(
                 out,
-                "declares: {} (declaration {:x}",
+                "declares: {despawned}{} (declaration {:x}",
                 head.describe_place(),
                 head.id
             )
@@ -332,7 +362,24 @@ impl Declared {
             for why in &head.reason {
                 writeln!(out, "  why: {why}").unwrap();
             }
+            match head.report.as_slice() {
+                [] if head.despawn => writeln!(out, "  no report").unwrap(),
+                [] => {}
+                reports => {
+                    for report in reports {
+                        writeln!(out, "  --- despawn report").unwrap();
+                        for line in report.lines() {
+                            writeln!(out, "  {line}").unwrap();
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    /// The head that despawned the zooid at or after `since`, if one did.
+    pub fn despawned_since(&self, since: hifitime::Epoch) -> Option<&Declaration> {
+        self.heads.iter().find(|head| head.despawned_since(since))
     }
 }
 
@@ -626,6 +673,51 @@ impl Declaring {
     }
 }
 
+/// What to despawn, and who says so.
+#[derive(Clone, Debug)]
+pub struct DespawnRequest {
+    /// The zooid's name.
+    pub name: String,
+    /// The persona saying it (label or id): the zooid itself or a spawner
+    /// of one of its runs.
+    pub persona: String,
+    /// The optional report.
+    pub report: Option<String>,
+}
+
+/// What a despawn recorded.
+#[derive(Clone, Debug)]
+pub struct Despawning {
+    pub declaration: Id,
+    /// The heads the despawn follows.
+    pub follows: Vec<Id>,
+    /// It carries a report.
+    pub report: bool,
+    /// The one visible head already was a despawn: nothing was written.
+    pub already: bool,
+}
+
+impl Despawning {
+    pub(super) fn line(&self, name: &str) -> String {
+        if self.already {
+            return format!(
+                "{name} has already despawned (declaration {:x}); nothing written",
+                self.declaration
+            );
+        }
+        format!(
+            "{name} despawned (declaration {:x}, at rest, {}). Its life ends at its turn's end, \
+             and no next life starts",
+            self.declaration,
+            if self.report {
+                "with its report"
+            } else {
+                "no report"
+            }
+        )
+    }
+}
+
 impl Spawn {
     /// Record where and how a zooid lives, following every head visible
     /// here. Starts, stops and asks nothing. A single head that already says
@@ -666,6 +758,8 @@ impl Spawn {
             host_label,
             model_label: request.model_label.clone(),
             reason: request.reason.clone(),
+            despawn: false,
+            report: None,
         });
         self.publish(fragment)?;
         Ok(Declaring {
@@ -674,6 +768,82 @@ impl Spawn {
             follows,
             already: false,
         })
+    }
+
+    /// `zooid despawn`: the zooid's own goodbye, or its spawner's for it. It
+    /// records the durable stop `declare --rest` records, a declaration at
+    /// rest following every head here, tagged a despawn ([`TAG_DESPAWN`]),
+    /// with the report when one is given. A report is never required. The
+    /// running life, if any, ends at its next turn's end (a fed resident's
+    /// input closes), and no next life starts. Only the zooid's own persona
+    /// or a spawner of one of its runs may despawn it; anyone else has
+    /// `declare --rest`. A single head that already is a despawn, asked
+    /// again with no report, writes nothing.
+    pub fn despawn(&self, request: &DespawnRequest) -> Result<Despawning> {
+        let author =
+            match Relations::with_storage(self.storage().clone()).person_state(&request.persona)? {
+                Some(state) if !state.retired => state.person,
+                Some(_) => bail!("persona {} is retired", request.persona),
+                None => bail!("no persona matches {}", request.persona),
+            };
+        let view = self.show(&request.name)?;
+        let own = view.runs.iter().any(|run| run.persona.contains(&author));
+        let spawned = view.runs.iter().any(|run| run.spawner.contains(&author));
+        if !own && !spawned {
+            bail!(
+                "{} is neither {} nor the spawner of any of its runs, so it cannot despawn it; \
+                 `zooid declare {} --rest` records a rest",
+                request.persona,
+                request.name,
+                request.name
+            );
+        }
+        let report = request
+            .report
+            .as_ref()
+            .filter(|text| !text.trim().is_empty())
+            .cloned();
+        if let [head] = view.declared.heads.as_slice() {
+            if head.despawn && report.is_none() && head.says(Place::Rest, None) {
+                return Ok(Despawning {
+                    declaration: head.id,
+                    follows: head.follows.clone(),
+                    report: false,
+                    already: true,
+                });
+            }
+        }
+        let follows: Vec<Id> = view.declared.heads.iter().map(|head| head.id).collect();
+        let (fragment, declaration) = declaration_fragment(&DeclarationFacts {
+            zooid: view.id,
+            place: Place::Rest,
+            model_spec: None,
+            follows: follows.clone(),
+            author: Some(author),
+            declared_at: Some(crate::clock::point_now()?),
+            host_label: None,
+            model_label: None,
+            reason: None,
+            despawn: true,
+            report: report.clone(),
+        });
+        self.publish(fragment)?;
+        Ok(Despawning {
+            declaration,
+            follows,
+            report: report.is_some(),
+            already: false,
+        })
+    }
+
+    /// The despawn that ended `name`'s life which started at `since`, when
+    /// one stands: a head at rest tagged a despawn and declared since then.
+    pub fn despawned_since(&self, name: &str, since: hifitime::Epoch) -> Result<Option<Id>> {
+        Ok(self
+            .show(name)?
+            .declared
+            .despawned_since(since)
+            .map(|head| head.id))
     }
 
     /// This host's node key: the key this store signs with.
@@ -805,6 +975,8 @@ mod tests {
             host_label: None,
             model_label: None,
             reason: None,
+            despawn: false,
+            report: None,
         })
     }
 
@@ -981,6 +1153,8 @@ mod tests {
             host_label: None,
             model_label: None,
             reason: None,
+            despawn: false,
+            report: None,
         };
         let annotated = DeclarationFacts {
             follows: vec![byte_id(8), byte_id(9)],
@@ -989,6 +1163,8 @@ mod tests {
             host_label: Some("testhost".to_owned()),
             model_label: Some("a label".to_owned()),
             reason: Some("why".to_owned()),
+            despawn: true,
+            report: Some("done".to_owned()),
             ..plain.clone()
         };
         assert_eq!(

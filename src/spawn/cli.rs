@@ -9,9 +9,9 @@ use triblespace::prelude::Id;
 
 use super::operations::{describe_end, render_list, render_show};
 use super::{
-    inbox_failure, CoverWish, DeclareRequest, Exit, FeedRequest, GoalRequest, InboxHook,
-    InboxRequest, LaunchConfig, Launched, NextLife, PlaceWish, Provider, RunRequest, SettleRequest,
-    Spawn, ZooidWish,
+    inbox_failure, CoverWish, DeclareRequest, DespawnRequest, Exit, FeedRequest, GoalRequest,
+    InboxHook, InboxRequest, LaunchConfig, Launched, NextLife, PlaceWish, Provider, RunRequest,
+    SettleRequest, Spawn, ZooidWish,
 };
 
 #[derive(Parser)]
@@ -83,13 +83,13 @@ enum Command {
         /// zooid's. A zooid that has a name keeps it; a different one refuses.
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
-        /// The persona outlives each run: settlement never retires it, the
-        /// launch refuses only while the zooid's unit runs, and a fresh life
-        /// wakes into a window's wake (never a smaller cover; refused with
-        /// --cover) once its previous life is archived. An agy resident is
-        /// fed colony news between turns. `zooid declare --rest` is the
-        /// durable stop; nothing here starts the next life.
-        #[arg(long, conflicts_with = "cover")]
+        /// Kept for older callers: it tags the run as it always did, and its
+        /// wake is a window's (Orient's wake sizing reads it until the wake
+        /// lane replaces that). No lifecycle decision depends on it: every
+        /// zooid's persona outlives its runs, every agy zooid is fed, a life
+        /// that ends at its limit starts the next by itself, and `zooid
+        /// despawn` or `zooid declare --rest` is the durable stop.
+        #[arg(long)]
         resident: bool,
     },
     /// Launch a zooid for a goal: the brief is rendered from the
@@ -144,13 +144,13 @@ enum Command {
         /// zooid's. A zooid that has a name keeps it; a different one refuses.
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
-        /// The persona outlives each run: settlement never retires it, the
-        /// launch refuses only while the zooid's unit runs, and a fresh life
-        /// wakes into a window's wake (never a smaller cover; refused with
-        /// --cover) once its previous life is archived. An agy resident is
-        /// fed colony news between turns. `zooid declare --rest` is the
-        /// durable stop; nothing here starts the next life.
-        #[arg(long, conflicts_with = "cover")]
+        /// Kept for older callers: it tags the run as it always did, and its
+        /// wake is a window's (Orient's wake sizing reads it until the wake
+        /// lane replaces that). No lifecycle decision depends on it: every
+        /// zooid's persona outlives its runs, every agy zooid is fed, a life
+        /// that ends at its limit starts the next by itself, and `zooid
+        /// despawn` or `zooid declare --rest` is the durable stop.
+        #[arg(long)]
         resident: bool,
     },
     /// Record where and how a zooid lives: on one host, on any host, or at
@@ -190,6 +190,25 @@ enum Command {
         #[arg(long, value_name = "TEXT")]
         why: Option<String>,
         /// The persona recording it. Defaults to $PERSONA.
+        #[arg(long, value_name = "PERSONA")]
+        persona: Option<String>,
+    },
+    /// A zooid's own goodbye, when it feels its purpose is fulfilled, or its
+    /// spawner's for it.
+    ///
+    /// It records the same durable rest `zooid declare --rest` records,
+    /// marked a despawn, with the report when one is given. A report is
+    /// never required: `zooid despawn` alone is complete. The life under way
+    /// ends at its turn's end (a fed resident's input closes), and no next
+    /// life starts. Only the zooid itself or a spawner of one of its runs
+    /// may despawn it; anyone else records a rest with `zooid declare`.
+    Despawn {
+        /// The zooid. Defaults to $PERSONA: the zooid itself.
+        name: Option<String>,
+        /// An optional report: text, or @PATH, or @- for stdin.
+        #[arg(long, value_name = "TEXT|@PATH")]
+        report: Option<String>,
+        /// Who says it. Defaults to $PERSONA.
         #[arg(long, value_name = "PERSONA")]
         persona: Option<String>,
     },
@@ -698,6 +717,32 @@ pub fn run() -> Result<()> {
                 })?;
                 crate::cli::with_output("zooid", |out| out.line(declaring.line(&name)))
             }
+            Command::Despawn {
+                name,
+                report,
+                persona,
+            } => {
+                let ambient = || {
+                    std::env::var("PERSONA")
+                        .ok()
+                        .filter(|value| !value.trim().is_empty())
+                };
+                let persona = persona
+                    .or_else(ambient)
+                    .ok_or_else(|| anyhow!("pass --persona or set PERSONA"))?;
+                let name = name
+                    .or_else(ambient)
+                    .ok_or_else(|| anyhow!("name the zooid or set PERSONA"))?;
+                let report = report
+                    .map(|raw| crate::text_arg(&raw, "the report"))
+                    .transpose()?;
+                let despawning = spawn.despawn(&DespawnRequest {
+                    name: name.clone(),
+                    persona,
+                    report,
+                })?;
+                crate::cli::with_output("zooid", |out| out.line(despawning.line(&name)))
+            }
             Command::List => {
                 let spawns = spawn.list_read()?;
                 crate::cli::with_output("zooid", |out| {
@@ -821,6 +866,19 @@ mod tests {
             &["--rest", "--model-label", "m"],
         ] {
             assert!(!parses(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn despawn_takes_an_optional_name_and_an_optional_report() {
+        for arguments in [
+            &[][..],
+            &["a-name"],
+            &["--report", "The purpose is fulfilled."],
+            &["a-name", "--report", "@report.txt", "--persona", "agent-cc"],
+        ] {
+            Cli::try_parse_from(["zooid", "--pile", "p", "despawn"].iter().chain(arguments))
+                .unwrap_or_else(|error| panic!("{arguments:?}: {error}"));
         }
     }
 

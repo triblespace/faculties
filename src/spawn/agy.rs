@@ -31,8 +31,8 @@ pub const COMPACT_AT: &str = "100%";
 /// `SPAWN_AGY_WINDOW` overrides it.
 pub const DEFAULT_WINDOW: u64 = 512_000;
 
-/// Tokens kept free at the end of a life for the zooid's last reply: its
-/// report, and the refusals of the tool calls it asked for after the limit.
+/// Tokens kept free at the end of a life: the refusals of the tool calls a
+/// step asked for after the limit, and the reply that ends its turn.
 pub const REPORT_RESERVE: u64 = 32_000;
 
 /// The largest step of the first two lives of an agy resident (26 Nov 2026,
@@ -217,16 +217,16 @@ pub struct Life {
     /// a call that only read the wake is not counted.
     pub growth: u64,
     pub window: u64,
-    /// The latest occupancy at which one more step still leaves the
-    /// report its reserve: `window - growth - REPORT_RESERVE`.
+    /// The latest occupancy at which one more step still leaves its
+    /// reserve: `window - growth - REPORT_RESERVE`.
     pub limit: u64,
-    /// The life is over: no more tool calls, only the report.
+    /// The life is over: no more tool calls, and no more model calls.
     pub over: bool,
 }
 
 /// Whether one more step fits. A step may add as much as the largest step
 /// seen so far (never less than [`GROWTH_FLOOR`]), and after it the zooid
-/// must still have [`REPORT_RESERVE`] tokens for its report. Measured only
+/// must still have [`REPORT_RESERVE`] tokens left. Measured only
 /// from the provider's own per-call usage: nothing estimates characters.
 pub fn life(calls: &[Call], window: u64) -> Life {
     let occupancy = calls.last().map_or(0, |call| call.occupancy);
@@ -247,25 +247,35 @@ pub fn life(calls: &[Call], window: u64) -> Life {
     }
 }
 
+/// How every message that ends a life at its limit begins. The
+/// PreInvocation hook ends the turn with it ([`hook_answer`]), agy writes
+/// it as its result's error and exits 3 (agy 1.5.20, probed on sky 29 Nov
+/// 2026), and settlement reads that error as the enforcer's own record that
+/// it ended the life ([`ended_by_limit`]). Change it in one place only.
+pub const LIFE_LIMIT_MARKER: &str = "zooid life limit:";
+
 /// What the zooid is told when its life is over, as the reason a tool call
-/// is refused.
+/// is refused. Running out of context is not a goodbye: nothing is asked of
+/// it, and its next life reads what this one did from the archive.
 pub fn life_over_reason(life: &Life) -> String {
     format!(
-        "Your context holds {} of {} tokens, and one more step could add {}: this life ends \
-         here, before the window fills (it is never summarised). No more tool calls will run. \
-         Write your report now as your final reply: what you did, what is left, and where it \
-         stands. The next run of this zooid wakes fresh into the cover.",
+        "{LIFE_LIMIT_MARKER} your context holds {} of {} tokens, and one more step could add {}: \
+         this life ends here, before the window fills (it is never summarised). No more tool \
+         calls will run, and nothing more is asked of you. The conversation is archived, and \
+         your next life reads the part of it that has not become memories or knowledge.",
         life.occupancy, life.window, life.growth
     )
 }
 
-/// The feeder's last input to a life past its limit: what the hooks say to
-/// a turn, for a life that crossed the limit between turns.
-pub fn life_over_input() -> String {
-    "This life has reached its limit, before the window fills (it is never summarised). No \
-     more tool calls will run. Give your closing reply now: what you did, what is left, and \
-     what your next life should know. The next life wakes fresh into the wake."
-        .to_owned()
+/// Whether agy's own result says the life-limit hook ended the run: its
+/// error begins with [`LIFE_LIMIT_MARKER`]. Only a result agy wrote counts;
+/// any other error is the provider's or the zooid's, never the limit's.
+pub fn ended_by_limit(result: &AgyResult) -> bool {
+    result.status.as_deref() == Some("ERROR")
+        && result
+            .error
+            .as_deref()
+            .is_some_and(|error| error.starts_with(LIFE_LIMIT_MARKER))
 }
 
 /// The zooid's own MCP server, as agy's `mcp_config.json`: its unit script
@@ -517,9 +527,9 @@ pub fn hooks_config(script: &Path, fed: bool) -> String {
 pub enum AgyHook {
     /// PreToolUse: refuses every tool call once the life is over.
     Tool,
-    /// PreInvocation: before each model call, shows new unread messages and,
-    /// once the life is over, says so; stops the run before a call that
-    /// would leave no room for the report.
+    /// PreInvocation: before each model call, shows new unread messages;
+    /// once the life is over, ends the run before that call, with
+    /// [`LIFE_LIMIT_MARKER`].
     Invocation,
     /// Stop: continues once while messages are unread, as a claude zooid's
     /// Stop hook blocks; never once the life is over.
@@ -605,22 +615,17 @@ pub fn hook_answer(
             |life| serde_json::json!({ "decision": "deny", "reason": life_over_reason(life) }),
         ),
         AgyHook::Invocation => {
-            let mut steps = Vec::new();
             if let Some(life) = over {
-                if life.occupancy.saturating_add(REPORT_RESERVE) >= life.window {
-                    // Not even the report fits: end before the model reads
-                    // an input the CLI would have to compact.
-                    return Some(serde_json::json!({
-                        "injectSteps": [{ "errorMessage": { "userMessage": format!(
-                            "zooid life limit: the context holds {} of {} tokens, too full \
-                             for a report; the run ends before the next model call",
-                            life.occupancy, life.window
-                        ) } }],
-                        "terminationBehavior": "terminate",
-                    }));
-                }
-                steps.push(system_step(&life_over_reason(life)));
+                // The life ends before the next model call: no closing
+                // reply is asked for, so none is spent, and the context is
+                // never read to its end and compacted. The message is the
+                // record settlement reads ([`ended_by_limit`]).
+                return Some(serde_json::json!({
+                    "injectSteps": [{ "errorMessage": { "userMessage": life_over_reason(life) } }],
+                    "terminationBehavior": "terminate",
+                }));
             }
+            let mut steps = Vec::new();
             if let Some(context) = inbox().and_then(|value| {
                 value["hookSpecificOutput"]["additionalContext"]
                     .as_str()
