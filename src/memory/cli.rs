@@ -545,6 +545,7 @@ fn context_options(args: &[String]) -> Result<CoverOpts> {
         chunk_overhead,
         raw_memory: false,
         about,
+        preferred_author: None,
         filter: filter_q,
         remove: remove_q,
         sim_threshold,

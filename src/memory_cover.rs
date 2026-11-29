@@ -11,6 +11,8 @@
 //! Context never gets to rewrite the temporal structure:
 //! `--about` may choose one recollection among entries with the exact same
 //! temporal coverage, but cannot change which spans the cover refines.
+//! A successor can also prefer its own telling of an equal span or substitute
+//! a comparably fitting overlapping recollection within a finished piece.
 //!
 //! Callers hand this module a maintained Memory view frozen from one pile
 //! snapshot, its attachment reader, parsed [`CoverOpts`] and a [`Semantic`]
@@ -31,6 +33,7 @@ use triblespace::prelude::*;
 use triblespace_search::bm25::BM25Builder;
 use triblespace_search::tokens::hash_tokens;
 
+use crate::schemas::archive::archive;
 use crate::schemas::memory::{ctx, KIND_CHUNK_ID};
 
 mod fill;
@@ -445,6 +448,8 @@ pub struct CoverOpts {
     /// `--about <query>`: choose the most relevant recollection whenever
     /// multiple memories have identical temporal coverage.
     pub about: Option<String>,
+    /// Prefer this explicit writer among comparable recollections in a successor wake.
+    pub preferred_author: Option<Id>,
     /// `--filter <query>`: keep ONLY chunks whose similarity exceeds the threshold.
     pub filter: Option<String>,
     /// `--remove <query>`: the anti-filter — drop chunks whose similarity exceeds it.
@@ -468,6 +473,7 @@ impl CoverOpts {
             chunk_overhead: 0,
             raw_memory: false,
             about: None,
+            preferred_author: None,
             filter: None,
             remove: None,
             sim_threshold: DEFAULT_SIM_THRESHOLD,
@@ -649,9 +655,9 @@ fn recollection_class_observations<P: TriblePattern>(
 }
 
 /// Pick one recollection for a structural position. Eligibility is decided
-/// before contextual ranking, so `--about` cannot accidentally hide a span by
-/// choosing a filtered-out alternative when an eligible one exists, and an
-/// `--about` score decides before length does.
+/// before contextual ranking, so a preference cannot hide a span by choosing
+/// a filtered-out alternative when an eligible one exists. The successor's
+/// author preference and the topic score decide before length does.
 ///
 /// With nothing asked for, the longest telling stands: the member with the
 /// largest `costs` entry, the measure [`recollection_class_cost`] charges the
@@ -671,6 +677,7 @@ fn select_recollection(
     costs: &[usize],
     about_scores: Option<&HashMap<Id, f32>>,
     eligible: &[bool],
+    authored: Option<&BTreeSet<Id>>,
 ) -> usize {
     let has_eligible = members.iter().any(|&raw| eligible[raw]);
     members
@@ -678,16 +685,20 @@ fn select_recollection(
         .copied()
         .filter(|&raw| !has_eligible || eligible[raw])
         .max_by(|&a, &b| {
-            let a_score = about_scores
-                .and_then(|scores| scores.get(&raw_spans[a].2))
-                .copied()
-                .unwrap_or(0.0);
-            let b_score = about_scores
-                .and_then(|scores| scores.get(&raw_spans[b].2))
-                .copied()
-                .unwrap_or(0.0);
-            a_score
-                .total_cmp(&b_score)
+            let rank = |raw: usize| {
+                let id = &raw_spans[raw].2;
+                let own = authored.is_some_and(|authored| authored.contains(id));
+                let topic = about_scores
+                    .and_then(|scores| scores.get(id))
+                    .copied()
+                    .unwrap_or(0.0);
+                (own, topic)
+            };
+            let (a_own, a_topic) = rank(a);
+            let (b_own, b_topic) = rank(b);
+            a_own
+                .cmp(&b_own)
+                .then_with(|| a_topic.total_cmp(&b_topic))
                 .then_with(|| costs[a].cmp(&costs[b]))
                 // `max_by` should select the lexicographically least id on a
                 // tie, hence the deliberately reversed id comparison.
@@ -1112,10 +1123,8 @@ where
         .map(|members| members.iter().any(|&raw| member_eligible[raw]))
         .collect();
 
-    // Contextual similarity is deliberately *not* a structural score. It may
-    // select one member of an exact-span class, but never changes the sampled
-    // spans. This is the crucial boundary between situated recollection
-    // and a context-dependent autobiography.
+    // Topic similarity chooses one member of an exact-span class. The
+    // sampler still receives the same spans, costs and eligibility.
     let about_scores = if classes.iter().any(|class| class.len() > 1) {
         about
             .map(|query| about_relevance_scores(space, reader, query, semantic))
@@ -1151,6 +1160,14 @@ where
         .into_iter()
         .map(|cost| cost.expect("every member was measured for its class"))
         .collect();
+    // Only touch the preferred writer's indexed facts, once per render.
+    let authored: Option<BTreeSet<Id>> = opts.preferred_author.map(|author| {
+        find!(id: Id, pattern!(space, [{
+            ?id @ metadata::tag: &KIND_CHUNK_ID,
+            archive::author: author,
+        }]))
+        .collect()
+    });
     let representatives: Vec<usize> = classes
         .iter()
         .map(|members| {
@@ -1160,10 +1177,23 @@ where
                 &member_costs,
                 about_scores.as_ref(),
                 &member_eligible,
+                authored.as_ref(),
             )
         })
         .collect();
-    let cut = select_recollection_cut(&spans, &costs, &class_eligible, budget_chars);
+    let preferred: Option<Vec<_>> = authored.as_ref().filter(|ids| !ids.is_empty()).map(|ids| {
+        representatives
+            .iter()
+            .map(|&raw| ids.contains(&raw_spans[raw].2))
+            .collect()
+    });
+    let cut = fill::select_recollection_cut_with_preference(
+        &spans,
+        &costs,
+        &class_eligible,
+        budget_chars,
+        preferred.as_deref(),
+    );
     let used = cut.used;
     let finished = cut.finished;
     let finished_levels = cut.finished_levels;
@@ -1765,7 +1795,7 @@ mod recollection_tests {
         let costs = [30, 10, 20];
         let scores = HashMap::from([(A, 0.1), (B, 0.8), (C, 0.5)]);
         assert_eq!(
-            select_recollection(&spans, &members, &costs, Some(&scores), &[true; 3]),
+            select_recollection(&spans, &members, &costs, Some(&scores), &[true; 3], None),
             1,
             "the most relevant equal-span recollection wins, though it is the shortest"
         );
@@ -1775,7 +1805,8 @@ mod recollection_tests {
                 &members,
                 &costs,
                 Some(&scores),
-                &[true, false, true]
+                &[true, false, true],
+                None,
             ),
             2,
             "context cannot select an ineligible recollection"
@@ -1794,7 +1825,7 @@ mod recollection_tests {
             [2, 1, 0],
         ] {
             let pick = |costs: &[usize; 3], eligible: &[bool; 3]| {
-                select_recollection(&spans, &members, costs, None, eligible)
+                select_recollection(&spans, &members, costs, None, eligible, None)
             };
             assert_eq!(pick(&[10, 30, 20], &[true; 3]), 1, "the longest");
             assert_eq!(pick(&[30, 10, 20], &[true; 3]), 0);
@@ -1812,7 +1843,14 @@ mod recollection_tests {
             );
             let even = HashMap::from([(A, 0.5), (B, 0.5), (C, 0.5)]);
             assert_eq!(
-                select_recollection(&spans, &members, &[10, 20, 30], Some(&even), &[true; 3]),
+                select_recollection(
+                    &spans,
+                    &members,
+                    &[10, 20, 30],
+                    Some(&even),
+                    &[true; 3],
+                    None
+                ),
                 2,
                 "equal scores leave the choice to length"
             );

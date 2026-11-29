@@ -49,6 +49,8 @@ pub struct WakeOptions {
     pub todo_limit: usize,
     /// Tints the memory cover. `None` is the untinted wake.
     pub tint: Option<WakeTint>,
+    /// The successor's authenticated Relations persona. This ranks recall only.
+    pub preferred_author: Option<Id>,
 }
 impl Default for WakeOptions {
     fn default() -> Self {
@@ -57,6 +59,7 @@ impl Default for WakeOptions {
             doing_limit: 5,
             todo_limit: 5,
             tint: None,
+            preferred_author: None,
         }
     }
 }
@@ -73,6 +76,8 @@ pub struct WakeTint {
     pub memory_contents: Option<std::sync::Arc<triblespace_search::nvfp4::ReconstructedCosines>>,
     pub knowledge_contents: Option<std::sync::Arc<Vec<(crate::schemas::wiki::TextHandle, f32)>>>,
     pub diagnostics: Vec<String>,
+    /// A resident adds topical readings beside its full standing beliefs.
+    pub keep_standing_beliefs: bool,
 }
 impl WakeTint {
     pub(crate) fn has_memory_scores(&self) -> bool {
@@ -96,6 +101,10 @@ pub struct WakePairsOptions {
     /// A task cue ranks alternative journal tellings and current Knowledge pages.
     /// The two domains share one WeMM query when its index is available.
     pub about: Option<String>,
+    /// Include all standing beliefs alongside the topic's supplemental readings.
+    pub keep_standing_beliefs: bool,
+    /// The successor's authenticated Relations persona. No attention is recorded.
+    pub preferred_author: Option<Id>,
 }
 impl Default for WakePairsOptions {
     fn default() -> Self {
@@ -107,6 +116,8 @@ impl Default for WakePairsOptions {
             doing_limit: wake.doing_limit,
             todo_limit: wake.todo_limit,
             about: None,
+            keep_standing_beliefs: false,
+            preferred_author: None,
         }
     }
 }
@@ -247,10 +258,7 @@ impl Orient {
                 pile,
                 signer,
                 persona,
-                options.chars,
-                options.tint.as_ref(),
-                options.doing_limit,
-                options.todo_limit,
+                options,
                 record_presented,
                 out,
             ))
@@ -259,10 +267,11 @@ impl Orient {
     /// `orient wake --pairs`: the plain wake as command/result JSON lines.
     /// Returns the memory diagnostics outside the charged cover.
     pub fn wake_pairs(&self, options: &WakePairsOptions, out: &mut Out<'_>) -> Result<Vec<String>> {
-        let tint = options
-            .about
-            .as_ref()
-            .map(|about| self.topic(about, options.chars));
+        let tint = options.about.as_ref().map(|about| {
+            let mut tint = self.topic(about, options.chars);
+            tint.keep_standing_beliefs = options.keep_standing_beliefs;
+            tint
+        });
         self.storage.with_store(|pile, signer, runtime| {
             runtime.block_on(cmd_wake_pairs(
                 &self.storage,
@@ -6527,6 +6536,7 @@ async fn wake_selection(
         Overview(GoalsSources),
         Attention(OrientSources),
     }
+    let keep_standing_beliefs = tint.is_some_and(|tint| tint.keep_standing_beliefs);
     let goals_source = if cover_opts.about.is_some() && persona.is_none() {
         GoalSources::Overview(GoalsSources::prepare(routing, storage, signer).await?)
     } else {
@@ -6736,30 +6746,33 @@ async fn wake_selection(
             let Some((knowledge_facts, knowledge_order)) = &knowledge_view else {
                 return Ok((None, Default::default()));
             };
-            if cover_opts.about.is_some() {
-                let pages = knowledge_model::recall::TopicReadings::select(
+            let beliefs = if cover_opts.about.is_none() || keep_standing_beliefs {
+                Some(knowledge_model::cover_fragments(
+                    reader,
+                    knowledge_facts,
+                    knowledge_order,
+                    unreadable,
+                )?)
+            } else {
+                None
+            };
+            let pages = if cover_opts.about.is_some() || cover_opts.preferred_author.is_some() {
+                knowledge_model::recall::TopicReadings::select(
                     reader,
                     knowledge_facts,
                     knowledge_order,
                     &ranked,
                     &cover_opts,
+                    beliefs.is_some(),
                     unreadable,
-                )?;
-                Ok((None, pages))
+                )?
             } else {
-                Ok((
-                    Some(knowledge_model::cover_fragments(
-                        reader,
-                        knowledge_facts,
-                        knowledge_order,
-                        unreadable,
-                    )?),
-                    Default::default(),
-                ))
-            }
+                Default::default()
+            };
+            Ok((beliefs, pages))
         })
         .await?;
-    if topic_wanted {
+    if topic_wanted || (cover_opts.preferred_author.is_some() && !topic.pages.is_empty()) {
         diagnostics.push(format!(
             "Knowledge readings: {} of up to {} characters, beside the memory cover's own budget",
             topic.charge,
@@ -6848,17 +6861,16 @@ async fn cmd_wake(
     storage: &mut FacultyStore,
     signer: &SigningKey,
     persona: Option<&str>,
-    chars: usize,
-    tint: Option<&WakeTint>,
-    doing_limit: usize,
-    todo_limit: usize,
+    options: &WakeOptions,
     record_presented: bool,
     output: &mut Out<'_>,
 ) -> Result<()> {
     use std::fmt::Write as _;
 
-    let mut cover = CoverOpts::plain(chars);
+    let tint = options.tint.as_ref();
+    let mut cover = CoverOpts::plain(options.chars);
     cover.about = tint.map(|tint| tint.about.clone());
+    cover.preferred_author = options.preferred_author;
     let selection = wake_selection(
         routing,
         storage,
@@ -6866,8 +6878,8 @@ async fn cmd_wake(
         persona,
         cover,
         tint,
-        doing_limit,
-        todo_limit,
+        options.doing_limit,
+        options.todo_limit,
     )
     .await?;
 
@@ -6898,7 +6910,11 @@ async fn cmd_wake(
         }
     }
     if !selection.topic.pages.is_empty() {
-        report.push_str(knowledge_model::recall::HEADING);
+        report.push_str(if tint.is_some() {
+            knowledge_model::recall::HEADING
+        } else {
+            knowledge_model::recall::AUTHOR_HEADING
+        });
         for (i, (_, show)) in selection.topic.pages.iter().enumerate() {
             if i > 0 {
                 report.push('\n');
@@ -7081,6 +7097,7 @@ async fn cmd_wake_pairs(
     cover_opts.chunk_overhead = options.chunk_overhead;
     cover_opts.raw_memory = options.raw_memory;
     cover_opts.about = options.about.clone();
+    cover_opts.preferred_author = options.preferred_author;
     let selection = wake_selection(
         routing,
         storage,
@@ -7613,6 +7630,288 @@ mod tests {
     }
 
     #[test]
+    fn resident_wake_keeps_standing_beliefs_and_prefers_its_own_work_on_rollover() {
+        use clap::Parser;
+
+        let (fixture, key, own) = test_block_on(async {
+            let fixture = TestPile::new();
+            let key = fixture.dir.join("orient.key");
+            let signer = crate::storage::initialize_signer(&fixture.path, Some(&key)).unwrap();
+            let mut pile = open_store_as(&fixture.path, signer.verifying_key()).unwrap();
+            let routing = test_storage();
+            let signer = &signer;
+            let memory = OrientSource::open(&routing, &mut pile, signer, MEMORY_SCOPE_ID, "Memory")
+                .await
+                .unwrap();
+            let knowledge =
+                OrientSource::open(&routing, &mut pile, signer, KNOWLEDGE_SCOPE_ID, "Knowledge")
+                    .await
+                    .unwrap();
+            let own = *ufoid();
+            let other = *ufoid();
+            let piece = (crate::memory_cover::PIECE_NS / 1_000_000_000) as f64;
+            let mut journal = Fragment::empty();
+            for (text, start, end, writer) in [
+                (
+                    format!("Other memory. {}", "a".repeat(150)),
+                    0.0,
+                    0.93 * piece,
+                    Some(other),
+                ),
+                (
+                    format!("Own memory. {}", "b".repeat(150)),
+                    256.0,
+                    0.93 * piece + 256.0,
+                    Some(own),
+                ),
+                (
+                    "Legacy shared memory".into(),
+                    7.0 * piece + 10.0,
+                    7.0 * piece + 20.0,
+                    None,
+                ),
+            ] {
+                let (chunk, id) = crate::memory::chunk_fragment(crate::memory::ChunkDraft {
+                    content: crate::memory::ChunkDraftContent::Text(text),
+                    start_at: mention_moment(start),
+                    end_at: mention_moment(end),
+                    tags: Default::default(),
+                    references: Default::default(),
+                    about_exec_result: None,
+                    about_archive_message: None,
+                    observed_at: Default::default(),
+                    aliases: Default::default(),
+                })
+                .unwrap();
+                journal += chunk;
+                if let Some(writer) = writer {
+                    journal += entity! { ExclusiveId::force_ref(&id) @ archive::author: writer };
+                }
+            }
+            pile.commit(memory.source, signer, journal).unwrap();
+
+            let (mut wiki, signer_author) = knowledge_model::author_record(&signer.verifying_key());
+            let (tag, cover_tag, _) = knowledge_model::tag_record("cover").unwrap();
+            wiki += tag;
+            let mut publish = |title: &str, content: String, standing, writer| {
+                let (revision, id) =
+                    knowledge_model::revision_record(knowledge_model::RevisionDraft {
+                        title: title.into(),
+                        content,
+                        tags: if standing {
+                            BTreeSet::from([cover_tag])
+                        } else {
+                            BTreeSet::new()
+                        },
+                        predecessors: BTreeSet::new(),
+                        author: signer_author,
+                        authored_at: mention_moment(0.0),
+                    })
+                    .unwrap();
+                wiki += revision;
+                if let Some(writer) = writer {
+                    wiki +=
+                        crate::schemas::wiki::authorship_fragment(id, Some(writer), None).unwrap();
+                }
+            };
+            for number in 0..6 {
+                publish(
+                    &format!("Standing belief {number}"),
+                    format!("The astrolabe belief {number}."),
+                    true,
+                    Some(own),
+                );
+            }
+            publish(
+                "Relevant shared reading",
+                format!("An astrolabe measures altitude. {}", "s".repeat(500)),
+                false,
+                None,
+            );
+            publish(
+                "Other ordinary reading",
+                "An unrelated reminder.".into(),
+                false,
+                Some(other),
+            );
+            publish(
+                "Own reading",
+                "Read the dated instrument receipt.".into(),
+                false,
+                Some(own),
+            );
+            pile.commit(knowledge.source, signer, wiki).unwrap();
+
+            let mut render = async |preferred_author, brief: Option<&'static str>| {
+                let mut report = String::new();
+                cmd_wake(
+                    &routing,
+                    &mut pile,
+                    signer,
+                    None,
+                    &WakeOptions {
+                        chars: 2_000,
+                        preferred_author,
+                        tint: brief.map(|brief| WakeTint {
+                            about: brief.into(),
+                            keep_standing_beliefs: true,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    false,
+                    &mut Out::new(&mut |part| {
+                        let crate::out::Part::Text { text } = part else {
+                            bail!("expected wake text")
+                        };
+                        report.push_str(&text);
+                        Ok(())
+                    }),
+                )
+                .await
+                .unwrap();
+                report
+            };
+
+            let ordinary = render(None, None).await;
+            let first = render(None, Some("astrolabe")).await;
+            let successor = render(Some(own), Some("astrolabe")).await;
+            let repeated = render(Some(own), Some("astrolabe")).await;
+            let without_brief = render(Some(own), None).await;
+            let other = render(Some(other), Some("astrolabe")).await;
+            let unknown = render(Some(*ufoid()), Some("astrolabe")).await;
+            let signer_only = render(Some(signer_author), Some("astrolabe")).await;
+            for wake in [&ordinary, &first, &successor, &without_brief, &other] {
+                assert!(wake.contains("Legacy shared memory"), "{wake}");
+                for number in 0..6 {
+                    assert_eq!(
+                        wake.matches(&format!("Standing belief {number}")).count(),
+                        1,
+                        "{wake}"
+                    );
+                }
+            }
+            assert!(
+                !ordinary.contains("Knowledge (about this topic)"),
+                "{ordinary}"
+            );
+            assert!(
+                first.contains("Other memory.") && !first.contains("Own memory."),
+                "{first}"
+            );
+            assert!(
+                successor.contains("Own memory.") && !successor.contains("Other memory."),
+                "{successor}"
+            );
+            assert!(
+                other.contains("Other memory.") && !other.contains("Own memory."),
+                "{other}"
+            );
+            assert!(
+                successor.contains("Own reading") && !first.contains("Own reading"),
+                "{successor}"
+            );
+            assert!(without_brief.contains(knowledge_model::recall::AUTHOR_HEADING));
+            assert!(without_brief.contains("Own reading"));
+            assert!(
+                other.contains("Other ordinary reading") && !other.contains("Own reading"),
+                "{other}"
+            );
+            for wake in [&first, &successor, &other] {
+                let (journal, remainder) = wake.split_once("\nBeliefs (cover):").unwrap();
+                let (_, readings) = remainder
+                    .split_once(knowledge_model::recall::HEADING)
+                    .unwrap();
+                let (readings, _) = readings.split_once("\nGoals:").unwrap();
+                assert!(readings.contains("Relevant shared reading"), "{wake}");
+                assert!(journal.chars().count() <= 2_000);
+                assert!(knowledge_model::recall::HEADING.len() + readings.chars().count() <= 1_000);
+            }
+            assert_eq!(successor, repeated);
+            assert_eq!(first, unknown);
+            assert_eq!(first, signer_only);
+            pile.close().unwrap();
+            (fixture, key, own)
+        });
+        let pairs = |preferred_author: Option<Id>| {
+            let author = preferred_author.map(|id| format!("{id:x}"));
+            let mut argv = vec![
+                "orient",
+                "--pile",
+                fixture.path.to_str().unwrap(),
+                "--key",
+                key.to_str().unwrap(),
+                "--persona",
+                "not-an-attention-recipient",
+                "wake",
+                "--pairs",
+                "--raw-memory",
+                "--about",
+                "astrolabe",
+                "--keep-standing-beliefs",
+                "--chars",
+                "2000",
+            ];
+            if let Some(author) = &author {
+                argv.extend(["--preferred-author", author]);
+            }
+            let cli = super::super::cli::Cli::try_parse_from(argv).unwrap();
+            let mut output = String::new();
+            super::super::cli::execute(
+                cli,
+                &mut Out::new(&mut |part| {
+                    let crate::out::Part::Text { text } = part else {
+                        bail!("expected wake JSON lines")
+                    };
+                    output.push_str(&text);
+                    Ok(())
+                }),
+            )
+            .unwrap();
+            output
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>()
+        };
+        for (author, recalled, omitted) in [
+            (None, "Other memory.", "Own memory."),
+            (Some(own), "Own memory.", "Other memory."),
+        ] {
+            let pairs = pairs(author);
+            let recall = |text: &str| {
+                pairs
+                    .iter()
+                    .find(|pair| pair["output"].as_str().unwrap().contains(text))
+            };
+            assert!(recall(recalled).unwrap()["command"]
+                .as_str()
+                .unwrap()
+                .starts_with("memory raw "));
+            assert!(recall(omitted).is_none());
+            assert!(recall("Legacy shared memory").is_some());
+            assert!(recall("Relevant shared reading").is_some());
+            assert_eq!(recall("Own reading").is_some(), author.is_some());
+            for number in 0..6 {
+                let title = format!("Standing belief {number}");
+                assert_eq!(
+                    pairs
+                        .iter()
+                        .filter(|pair| pair["output"].as_str().unwrap().contains(&title))
+                        .count(),
+                    1
+                );
+            }
+        }
+        if let Some(path) = std::env::var_os("FACULTIES_EXPORT_AUTHOR_WAKE_FIXTURE") {
+            let path = PathBuf::from(path);
+            fs::create_dir(&path).unwrap();
+            fs::copy(&fixture.path, path.join("fixture.pile")).unwrap();
+            fs::copy(&key, path.join("fixture.key")).unwrap();
+            fs::write(path.join("author.txt"), format!("{own:x}\n")).unwrap();
+        }
+    }
+
+    #[test]
     fn explicit_workspace_routes_inputs_indexes_and_receipts() {
         use crate::schemas::orient::RECEIPTS_SCOPE_ID;
         use triblespace::core::collection::{AdmissionPolicy, CollectionPolicy};
@@ -7756,14 +8055,14 @@ mod tests {
                 &mut pile,
                 &fixture.signer,
                 None,
-                2048,
-                Some(&WakeTint {
-                    about: "astrolabe".into(),
-                    scores: None,
+                &WakeOptions {
+                    chars: 2048,
+                    tint: Some(WakeTint {
+                        about: "astrolabe".into(),
+                        ..Default::default()
+                    }),
                     ..Default::default()
-                }),
-                5,
-                5,
+                },
                 true,
                 &mut Out::new(&mut |part| {
                     let crate::out::Part::Text { text } = part else {
@@ -8652,10 +8951,10 @@ mod tests {
                 &mut pile,
                 &fixture.signer,
                 Some("wake-reader"),
-                0,
-                None,
-                5,
-                5,
+                &WakeOptions {
+                    chars: 0,
+                    ..Default::default()
+                },
                 true,
                 &mut Out::new(&mut |part| {
                     let crate::out::Part::Text { text } = part else {

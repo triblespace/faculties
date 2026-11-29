@@ -223,10 +223,10 @@ pub trait Renderer: Send + Sync {
     /// Scores the memory cover's recollections against a topic. Its own
     /// step, so a launch can tell a tint that failed from a wake that did.
     fn tint(&self, storage: &Storage, about: &str) -> Result<WakeTint>;
-    /// Render one wake. `memory_chars` is the journal's budget; a task's Knowledge
-    /// readings come beside it, in an allowance of their own. Zero measures the
-    /// fixed sections for cover sizing.
-    /// A personal wake without a tint carries the complete standing beliefs.
+    /// Render one wake. `memory_chars` is the journal's budget. Supplemental
+    /// Knowledge readings have their own allowance. Zero measures the fixed
+    /// sections for cover sizing.
+    /// A wake without a tint carries the complete standing beliefs.
     /// `preferred_author` is the zooid whose own memories and knowledge a
     /// successor life's wake prefers (JP, 29 Nov: "tinted towards that
     /// previous zooid"): `Some` only for a resident's next life, `None`
@@ -257,10 +257,6 @@ impl Renderer for LibraryRenderer {
         memory_chars: usize,
         preferred_author: Option<Id>,
     ) -> Result<String> {
-        // Orient's author preference (WakeOptions::preferred_author) is
-        // the wake lane's (goal 4a9a185d): when it lands, pass
-        // `preferred_author` in the options below. Until then it is unused.
-        let _ = preferred_author;
         let orient = crate::orient::Orient::with_storage(storage.clone());
         let mut text = String::new();
         let mut collect = |part: Part| {
@@ -269,13 +265,13 @@ impl Renderer for LibraryRenderer {
             }
             Ok(())
         };
-        // No persona: the wake is the shared self, and a launch records no
-        // presentation for anyone.
+        // The launch selects recall without recording a presentation.
         orient.wake_unpresented(
             None,
             &crate::orient::WakeOptions {
                 chars: memory_chars,
                 tint: tint.cloned(),
+                preferred_author,
                 ..Default::default()
             },
             &mut Out::new(&mut collect),
@@ -953,9 +949,8 @@ pub struct ZooidWish {
     /// `--name`: the name of a zooid that has none stored yet. One that has
     /// a name keeps it; a different one refuses.
     pub name: Option<String>,
-    /// `--resident`: settlement never retires the persona, a launch refuses
-    /// only while the zooid's unit runs, and each fresh life wakes into a
-    /// window's wake.
+    /// `--resident`: settlement keeps the persona and a launch refuses while
+    /// the zooid's unit runs.
     pub resident: bool,
     /// The life whose end starts this one by itself: set only by
     /// [`Spawn::next_life`], and recorded on the run
@@ -1847,11 +1842,15 @@ impl Spawn {
         provider: Provider,
         model: Option<&str>,
         tint: Option<&WakeTint>,
+        preferred_author: Option<Id>,
         wish: CoverWish,
         assemble: &dyn Fn(&str) -> String,
     ) -> Result<(String, String, Option<CoverRecord>)> {
-        let wake =
-            |memory_chars: usize| self.renderer.wake(&self.storage, tint, memory_chars, None);
+        let wake = |memory_chars| {
+            self.renderer
+                .wake(&self.storage, tint, memory_chars, preferred_author)
+        };
+        let has_readings = tint.is_some() || preferred_author.is_some();
         let Some(percent) = wish.percent else {
             let delivered = wake(PLAIN_MEMORY_CHARS)?;
             let prompt = assemble(&delivered);
@@ -1906,9 +1905,10 @@ impl Spawn {
             let smaller = cover::reduced_budget(rendered, estimate, aim, ratio);
             // What was rendered over the fixed sections is journal and
             // readings together; a task's wake has both.
-            let smaller = match tint {
-                Some(_) => cover::journal_budget(smaller),
-                None => smaller,
+            let smaller = if has_readings {
+                cover::journal_budget(smaller)
+            } else {
+                smaller
             };
             let again = wake(smaller)?;
             let again_prompt = assemble(&again);
@@ -1940,12 +1940,13 @@ impl Spawn {
             estimate = again_estimate;
         }
         let cover_chars = delivered.chars().count();
-        let readings = match tint {
-            Some(_) => format!(
+        let readings = if has_readings {
+            format!(
                 " and up to {} for Knowledge readings",
                 crate::knowledge::recall::readings_allowance(budget)
-            ),
-            None => String::new(),
+            )
+        } else {
+            String::new()
         };
         let mut summary = format!(
             "cover {percent}% of a {} token window ({}): target {target} characters at {ratio} \
@@ -2670,13 +2671,6 @@ impl Spawn {
         if cover_wish.window == Some(0) {
             bail!("--window 0 is not a context window");
         }
-        if zooid.resident && cover_wish.percent.is_some() {
-            bail!(
-                "a resident zooid wakes into a window's wake ({} journal characters), never a \
-                 smaller cover: --cover and --resident do not go together",
-                crate::orient::WAKE_CHARS
-            );
-        }
         if let Some(name) = &zooid.name {
             super::given_name(name)?;
         }
@@ -2836,7 +2830,7 @@ impl Spawn {
                 scores: None,
                 ..Default::default()
             };
-            let (tint, lexical_fallback) = if about.trim().is_empty() || zooid.resident {
+            let (mut tint, lexical_fallback) = if about.trim().is_empty() {
                 (lexical(), None)
             } else {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2856,6 +2850,9 @@ impl Spawn {
                     ),
                 }
             };
+            tint.keep_standing_beliefs = true;
+            let tint = (!about.trim().is_empty()).then_some(&tint);
+            let preferred_author = zooid.previous_life.map(|_| persona);
             // Every agy zooid is fed: it hears colony news between its
             // turns, and its life is measured, so it can go on at its limit.
             let fed = provider == Provider::Agy;
@@ -2895,29 +2892,14 @@ impl Spawn {
             // A local executor reads its own wake: its first input is the rest.
             let first_input = (provider == Provider::Local)
                 .then(|| super::assemble_brief(&preamble, &brief.text));
-            // A resident wakes as a window does: the personal wake, untinted,
-            // at its full size. A task zooid's cover is tinted by its brief.
-            let (wake, prompt, cover) = if zooid.resident {
-                // A next life's wake prefers what its own persona wrote; a
-                // first life's prefers no one.
-                let preferred_author = zooid.previous_life.map(|_| persona);
-                let wake = self.renderer.wake(
-                    &self.storage,
-                    None,
-                    crate::orient::WAKE_CHARS,
-                    preferred_author,
-                )?;
-                let prompt = assemble(&wake);
-                (wake, prompt, None)
-            } else {
-                self.size_cover(
-                    provider,
-                    model.as_deref(),
-                    Some(&tint),
-                    cover_wish,
-                    &assemble,
-                )?
-            };
+            let (wake, prompt, cover) = self.size_cover(
+                provider,
+                model.as_deref(),
+                tint,
+                preferred_author,
+                cover_wish,
+                &assemble,
+            )?;
             // A local executor that names {resume} continues the zooid's own
             // history. Where it ends is read from the archive; a lookup that
             // refuses fails the launch rather than starting the zooid fresh.
@@ -11058,10 +11040,10 @@ mod tests {
             .run(&named(&f, "Live as agy.", "agy-test", true))
             .unwrap_err();
         assert!(format!("{error:#}").contains("is running"), "{error:#}");
-        // It woke as a window does (the untinted wake at the window's size),
-        // and was told the one lifecycle every zooid has.
+        // Its brief colors the wake, and it was told the one lifecycle every
+        // zooid has.
         let prompt = prompt_of(&f, 0);
-        assert!(prompt.contains("STUB-WAKE untinted"), "{prompt}");
+        assert!(prompt.contains("STUB-WAKE about Live as agy."), "{prompt}");
         assert!(
             prompt.contains("Your persona outlives this run"),
             "{prompt}"
@@ -11083,33 +11065,34 @@ mod tests {
             .run(&named(&f, "Live as agy.", "agy-test", true))
             .unwrap();
         assert_eq!(next.persona, existing);
-        // A smaller cover is refused.
-        let mut covered = named(&f, "Live as agy.", "agy-test", true);
-        covered.cover = CoverWish {
-            percent: Some(20.0),
-            window: Some(200_000),
-        };
-        set_unit(&f, "inactive");
-        let error = f.spawn.run(&covered).unwrap_err();
-        assert!(
-            format!("{error:#}").contains("never a smaller cover"),
-            "{error:#}"
-        );
     }
 
     #[test]
-    fn a_resident_wakes_at_the_window_size() {
-        let renderer = StubRenderer::default();
-        let calls = renderer.calls.clone();
-        let f = fixture_full(
-            FakeLauncher::default(),
-            renderer,
-            "export TRIBLESPACE_PEERS=none\n",
-        );
-        f.spawn
-            .run(&named(&f, "Whole wake.", "whole-test", true))
-            .unwrap();
-        assert_eq!(*calls.lock().unwrap(), [crate::orient::WAKE_CHARS]);
+    fn both_launch_declarations_use_the_same_default_and_explicit_wake_budget() {
+        let [task, resident] = [false, true].map(|resident| {
+            let renderer = StubRenderer::default();
+            let calls = renderer.calls.clone();
+            let f = fixture_full(
+                FakeLauncher::default(),
+                renderer,
+                "export TRIBLESPACE_PEERS=none\n",
+            );
+            f.spawn
+                .run(&named(&f, "Whole wake.", "whole-test", resident))
+                .unwrap();
+            assert_eq!(*calls.lock().unwrap(), [PLAIN_MEMORY_CHARS]);
+            calls.lock().unwrap().clear();
+            let mut covered = named(&f, "Sized wake.", "cover-test", resident);
+            covered.cover = CoverWish {
+                percent: Some(20.0),
+                window: Some(200_000),
+            };
+            f.spawn.run(&covered).unwrap();
+            let budgets = calls.lock().unwrap().clone();
+            assert!(matches!(budgets.as_slice(), [0, _]));
+            budgets
+        });
+        assert_eq!(task, resident);
     }
 
     #[test]
@@ -12749,13 +12732,12 @@ mod tests {
         fixed.push_str(&"long-line-ö".repeat(5_000));
         fixed.push('\n');
         fixed.push_str("WAKE-END-MARKER\n");
-        let wake = format!("STUB-WAKE untinted{fixed}");
         (
             StubRenderer {
-                fixed,
+                fixed: fixed.clone(),
                 ..Default::default()
             },
-            wake,
+            fixed,
         )
     }
 
@@ -12764,14 +12746,15 @@ mod tests {
     /// parts one file read each takes whole, joined byte for byte.
     #[test]
     fn a_fed_residents_wake_is_read_from_parts_and_its_first_input_is_small() {
-        let (renderer, wake) = large_wake_renderer();
+        let brief = "Live as agy, reading the wake from parts.";
+        let (renderer, fixed) = large_wake_renderer();
+        let wake = format!("STUB-WAKE about {brief}{fixed}");
         assert!(wake.len() > 400_000, "{}", wake.len());
         let f = fixture_full(
             FakeLauncher::default(),
             renderer,
             "export TRIBLESPACE_PEERS=none\n",
         );
-        let brief = "Live as agy, reading the wake from parts.";
         let mut request = named(&f, brief, "parts-test", true);
         request.provider = Provider::Agy;
         let launched = f.spawn.run(&request).unwrap();

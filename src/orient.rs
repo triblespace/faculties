@@ -26,8 +26,7 @@ pub use operations::{
     PreparedReport, ShowOptions, WaitOptions, WakeOptions, WakePairsOptions, WakeTint,
 };
 
-/// The journal's character budget of a window's wake (`orient wake`
-/// without `--chars`): what a resident zooid wakes into too.
+/// The journal's default character budget for `orient wake`.
 pub const WAKE_CHARS: usize = 800_000;
 
 /// Receipt facts for a key-private source collection. Event identity is stable

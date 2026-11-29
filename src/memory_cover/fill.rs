@@ -105,6 +105,7 @@ fn fill_piece(
     (start, end): (i128, i128),
     space: usize,
     cover: &mut Vec<usize>,
+    preferred: Option<&[bool]>,
 ) -> usize {
     let lived = start.max(earliest);
     if space == 0 || lived >= end {
@@ -114,6 +115,7 @@ fn fill_piece(
     let mut candidates: Vec<usize> = (0..spans.len())
         .filter(|&i| eligible[i] && costs[i] > 0 && (start..end).contains(&spans[i].0))
         .collect();
+    let first = cover.len();
     let mut used = 0usize;
     while used < space {
         let error = |&i: &usize| {
@@ -134,8 +136,36 @@ fn fill_piece(
             break;
         }
         used += costs[pick];
-        cover.push(pick);
-        candidates.swap_remove(at);
+        cover.push(candidates.swap_remove(at));
+    }
+    if let Some(preferred) = preferred {
+        candidates.retain(|&i| preferred[i]);
+        for pick in cover[first..].iter_mut().filter(|i| !preferred[**i]) {
+            // Substitute at most one leftover in this piece once all slots
+            // have been filled. Both edges must be within an eighth of the
+            // slot, and the replacement uses at most the original charge.
+            let (from, to, _) = spans[*pick];
+            let slop = time_at(costs[*pick]) / 8.0;
+            if let Some((_, _, alternate)) = candidates
+                .iter()
+                .filter_map(|&i| {
+                    let (alt_from, alt_to, id) = spans[i];
+                    let start_error = alt_from.abs_diff(from) as f64;
+                    let end_error = alt_to.abs_diff(to) as f64;
+                    (costs[i] <= costs[*pick]
+                        && alt_from < to
+                        && from < alt_to
+                        && start_error <= slop
+                        && end_error <= slop)
+                        .then_some((start_error * start_error + end_error * end_error, id, i))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+            {
+                used -= costs[*pick] - costs[alternate];
+                *pick = alternate;
+                break;
+            }
+        }
     }
     used
 }
@@ -162,6 +192,16 @@ pub fn select_recollection_cut(
     costs: &[usize],
     eligible: &[bool],
     budget: usize,
+) -> RecollectionCut {
+    select_recollection_cut_with_preference(spans, costs, eligible, budget, None)
+}
+
+pub(super) fn select_recollection_cut_with_preference(
+    spans: &[(i128, i128, Id)],
+    costs: &[usize],
+    eligible: &[bool],
+    budget: usize,
+    preferred: Option<&[bool]>,
 ) -> RecollectionCut {
     assert_eq!(spans.len(), costs.len());
     assert_eq!(spans.len(), eligible.len());
@@ -204,6 +244,7 @@ pub fn select_recollection_cut(
                 piece,
                 space,
                 &mut cut.cover,
+                preferred,
             );
             finished_entries.extend(cut.cover[before..].iter().map(|&idx| (idx, bucket)));
             spare = space - spent;
@@ -603,13 +644,41 @@ mod tests {
         ];
         let fill = |space| {
             let mut cover = Vec::new();
-            let used = fill_piece(&spans, &[10; 3], &[true; 3], 0, piece, space, &mut cover);
+            let used = fill_piece(
+                &spans, &[10; 3], &[true; 3], 0, piece, space, &mut cover, None,
+            );
             (cover, used)
         };
         assert_eq!(fill(100).0.first(), Some(&0));
         assert_eq!(fill(9), (vec![], 0));
         let cut = select_recollection_cut(&spans[..1], &[11], &[true], 10);
         assert_eq!((cut.cover.len(), cut.used), (0, 0));
+    }
+
+    #[test]
+    fn a_cheaper_authored_overlap_leaves_room_for_open_memories() {
+        let now = 7 * PIECE_NS;
+        let spans = [
+            (0, 3 * PIECE_NS / 4, id(1)),
+            (PIECE_NS / 100, 76 * PIECE_NS / 100, id(2)),
+            (now, now + PIECE_NS / 10, id(3)),
+            (now + PIECE_NS / 10, now + PIECE_NS / 5, id(4)),
+        ];
+        let costs = [10, 6, 46, 45];
+        let eligible = [true; 4];
+        let plain = select_recollection_cut(&spans, &costs, &eligible, 100);
+        assert_eq!(plain.cover, [0, 3]);
+        assert_eq!(plain.used, 55);
+        let tinted = select_recollection_cut_with_preference(
+            &spans,
+            &costs,
+            &eligible,
+            100,
+            Some(&[false, true, false, false]),
+        );
+        assert_eq!(tinted.cover, [1, 2, 3]);
+        assert_eq!(tinted.finished_levels, plain.finished_levels);
+        assert_eq!(tinted.used, 97);
     }
 
     /// Every finished entry carries its exact bucket level, oldest-first and

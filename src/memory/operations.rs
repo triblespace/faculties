@@ -446,6 +446,7 @@ fn build_context_cover(
         chunk_overhead,
         raw_memory: false,
         about: about.map(str::to_owned),
+        preferred_author: None,
         filter: filter_q.map(str::to_owned),
         remove: remove_q.map(str::to_owned),
         sim_threshold,

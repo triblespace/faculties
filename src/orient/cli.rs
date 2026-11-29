@@ -9,6 +9,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 use triblespace::core::collection::records::CollectionHandle;
+use triblespace::prelude::Id;
 
 #[path = "callback.rs"]
 mod callback;
@@ -129,9 +130,9 @@ enum Command {
     /// --doing-limit N --todo-limit M`. Each `output` is exactly what its
     /// command prints to stdout when run against the same pile; for an image
     /// memory it is the placeholder line of the cover text, without the image.
-    /// Without a topic the memory selection is exactly `memory context --chars N
-    /// --chunk-overhead K`. `--pairs` never uses a persona and never records
-    /// presentation; memory diagnostics go to stderr.
+    /// Without a topic or a preferred author, the memory selection is exactly
+    /// `memory context --chars N --chunk-overhead K`. Pair wakes never record
+    /// presentation. Memory diagnostics go to stderr.
     Wake {
         /// Character budget for the journal and, with --about, selected Knowledge
         /// readings. Untinted standing beliefs, goals and diagnostics render
@@ -164,6 +165,15 @@ enum Command {
         /// Shares a semantic query across the available WeMM indexes, with lexical fallback.
         #[arg(long)]
         about: Option<String>,
+        /// Keep the complete standing beliefs alongside supplemental readings.
+        #[arg(long, requires = "pairs")]
+        keep_standing_beliefs: bool,
+        /// Prefer this exact writing persona in a successor wake. Used only
+        /// for ranking recall. Supply its full Relations ID as 32 hex digits.
+        #[arg(long, requires = "pairs", value_name = "PERSON_ID", value_parser = |input: &str| {
+            Id::from_hex(input).ok_or("expected one full nonzero 32-hex Relations ID")
+        })]
+        preferred_author: Option<Id>,
     },
     /// The Goals section of `orient wake`: priority-ranked doing and todo
     /// goals, then every not-done `horizon` goal, longest unmoved first.
@@ -471,6 +481,8 @@ pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
             raw_memory,
             chunk_overhead,
             about,
+            keep_standing_beliefs,
+            preferred_author,
         } => {
             // Diagnostics are about the memory selection, not part of any
             // pair, and stdout carries nothing but the pairs.
@@ -482,6 +494,8 @@ pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
                     doing_limit,
                     todo_limit,
                     about,
+                    keep_standing_beliefs,
+                    preferred_author,
                 },
                 out,
             )?;
@@ -508,6 +522,7 @@ pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
                 doing_limit,
                 todo_limit,
                 tint: about.map(|about| orient.topic(&about, chars)),
+                preferred_author: None,
             },
             out,
         ),
@@ -672,6 +687,28 @@ fn prepare_daemon_report(text: &str, prepared: hifitime::Epoch) -> Result<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wake_author_requires_pairs_and_a_full_person_id() {
+        let parses = |arguments: &[&str]| {
+            Cli::try_parse_from(["orient", "--pile", "p", "wake"].iter().chain(arguments)).is_ok()
+        };
+        let author = format!("{:x}", *triblespace::prelude::ufoid());
+        assert!(parses(&[
+            "--pairs",
+            "--raw-memory",
+            "--preferred-author",
+            &author
+        ]));
+        assert!(!parses(&["--preferred-author", &author]));
+        assert!(!parses(&[
+            "--pairs",
+            "--preferred-author",
+            "a-persona-label"
+        ]));
+        assert!(!parses(&["--pairs", "--preferred-author", &"0".repeat(32)]));
+        assert!(!parses(&["--keep-standing-beliefs"]));
+    }
 
     #[test]
     fn service_events_environment_policy_is_process_isolated() {
