@@ -20,6 +20,8 @@ pub mod delivery;
 pub mod mcp;
 mod operations;
 #[cfg(all(test, unix))]
+mod owner_tests;
+#[cfg(all(test, unix))]
 mod process_tests;
 pub use operations::{
     AttentionItem, BaselineReceipt, NewsForm, Next, NextCompletion, NextKind, Orient, PendingNext,

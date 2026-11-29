@@ -382,3 +382,24 @@ mod tests {
         });
     }
 }
+
+/// Scratch-pile tests stand in for the background maintainer: attach the
+/// legacy ledger's projection, which `import` reads and never maintains.
+#[cfg(test)]
+impl Orient {
+    pub(crate) fn maintain_legacy_receipts_for_test(&self) -> Result<()> {
+        self.storage.with_store(|pile, signer, runtime| {
+            runtime.block_on(async {
+                let legacy = OrientSource::open(
+                    &self.storage,
+                    pile,
+                    signer,
+                    crate::schemas::orient::DEFAULT_SCOPE_ID,
+                    "Legacy Orient",
+                )
+                .await?;
+                legacy.maintain(pile, signer).await
+            })
+        })
+    }
+}
