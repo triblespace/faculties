@@ -4135,6 +4135,161 @@ mod tests {
         ])));
     }
 
+    /// One observer's reports, as each reader is told of them: what wakes a
+    /// reader is a change of the observer's state (known to unknown, unknown
+    /// to known), not each new report that leaves the state as it was.
+    fn present_health(f: &mut Fixture, reader: Id, events: Vec<Id>) {
+        super::super::save_presentations(
+            &mut f.store,
+            &f.signer,
+            f.sources.presentations.source,
+            reader,
+            events,
+        )
+        .unwrap();
+    }
+
+    fn health_news(f: &mut Fixture, reader: Id, now: Epoch) -> Option<(String, Vec<Id>)> {
+        let observed = f.observe_at(now);
+        let report = observed.attention();
+        news_text(observed.news(reader, &report))
+    }
+
+    #[test]
+    fn an_observer_that_stays_stale_wakes_a_reader_once() {
+        let mut f = Fixture::new();
+        let mut recorder = Recorder::new(f.signer.verifying_key());
+        let reader = *fucid();
+        let first = recorder
+            .record(at(0.0), [store_condition(State::Current, false)])
+            .unwrap();
+        let first_id = first.root().unwrap();
+        f.publish(first);
+        // The fixture's reader maximum age is 60 s.
+        let (text, events) =
+            health_news(&mut f, reader, at(100.0)).expect("becoming stale is news");
+        assert!(text.contains("current health unknown"), "{text}");
+        assert_eq!(events, vec![first_id]);
+        present_health(&mut f, reader, events);
+
+        // Reports keep arriving, each already older than the reader's limit.
+        for (written, observed) in [(150.0, 300.0), (310.0, 450.0), (460.0, 600.0)] {
+            f.publish(
+                recorder
+                    .record(at(written), [store_condition(State::Current, false)])
+                    .unwrap(),
+            );
+            assert_eq!(
+                health_news(&mut f, reader, at(observed)),
+                None,
+                "a stale report after a stale report is not news (observed at {observed})"
+            );
+        }
+        // Nothing is hidden: the dashboard still shows the newest report.
+        let shown = f.observe_at(at(600.0)).report();
+        assert!(
+            shown.text.contains("unknown (report too old)"),
+            "{}",
+            shown.text
+        );
+    }
+
+    #[test]
+    fn a_stale_observer_wakes_once_when_fresh_again_and_once_more_when_stale_again() {
+        let mut f = Fixture::new();
+        let mut recorder = Recorder::new(f.signer.verifying_key());
+        let reader = *fucid();
+        f.publish(
+            recorder
+                .record(at(0.0), [store_condition(State::Current, false)])
+                .unwrap(),
+        );
+        let (_, events) = health_news(&mut f, reader, at(100.0)).expect("stale is news");
+        present_health(&mut f, reader, events);
+
+        let fresh = recorder
+            .record(at(200.0), [store_condition(State::Current, false)])
+            .unwrap();
+        let fresh_id = fresh.root().unwrap();
+        f.publish(fresh);
+        let (text, events) = health_news(&mut f, reader, at(210.0)).expect("fresh again is news");
+        assert!(text.contains("fresh again"), "{text}");
+        assert_eq!(events.len(), 1, "{text}");
+        assert_ne!(
+            events[0], fresh_id,
+            "becoming fresh is not the report's own id: that one names its staleness"
+        );
+        present_health(&mut f, reader, events);
+        assert_eq!(health_news(&mut f, reader, at(220.0)), None, "said once");
+
+        // Another fresh report leaves the state as the reader was told it.
+        let later = recorder
+            .record(at(230.0), [store_condition(State::Current, false)])
+            .unwrap();
+        let later_id = later.root().unwrap();
+        f.publish(later);
+        assert_eq!(health_news(&mut f, reader, at(240.0)), None);
+
+        // The newest report ages past the reader's limit: stale again.
+        let (text, events) = health_news(&mut f, reader, at(400.0)).expect("stale again is news");
+        assert!(text.contains("current health unknown"), "{text}");
+        assert_eq!(events, vec![later_id]);
+        present_health(&mut f, reader, events);
+        assert_eq!(health_news(&mut f, reader, at(450.0)), None, "said once");
+    }
+
+    #[test]
+    fn health_state_news_is_per_reader() {
+        // Two recipients under one signer: receipts name their recipient, so
+        // each is told of each change once, on its own.
+        let mut f = Fixture::new();
+        let mut recorder = Recorder::new(f.signer.verifying_key());
+        let first = *fucid();
+        let second = *fucid();
+        let stranger = *fucid();
+        f.publish(
+            recorder
+                .record(at(0.0), [store_condition(State::Current, false)])
+                .unwrap(),
+        );
+        // A reader that was never told of anything is not told "fresh".
+        assert_eq!(health_news(&mut f, first, at(10.0)), None);
+
+        let (_, events) = health_news(&mut f, first, at(100.0)).expect("stale is news");
+        present_health(&mut f, first, events);
+        assert_eq!(health_news(&mut f, first, at(110.0)), None);
+        let (_, events) = health_news(&mut f, second, at(110.0))
+            .expect("another recipient's receipt does not tell this one");
+        present_health(&mut f, second, events);
+
+        f.publish(
+            recorder
+                .record(at(200.0), [store_condition(State::Current, false)])
+                .unwrap(),
+        );
+        let (text, events) = health_news(&mut f, first, at(210.0)).expect("fresh again");
+        assert!(text.contains("fresh again"), "{text}");
+        present_health(&mut f, first, events);
+        assert_eq!(health_news(&mut f, first, at(215.0)), None);
+        let (text, events) = health_news(&mut f, second, at(215.0))
+            .expect("the other recipient is told of the recovery on its own");
+        assert!(text.contains("fresh again"), "{text}");
+        present_health(&mut f, second, events);
+        assert_eq!(health_news(&mut f, second, at(220.0)), None);
+        assert_eq!(
+            health_news(&mut f, stranger, at(220.0)),
+            None,
+            "a reader never told it was stale has nothing to be told now"
+        );
+
+        // Stale again: each recipient once more, on its own.
+        for reader in [first, second] {
+            let (_, events) = health_news(&mut f, reader, at(400.0)).expect("stale again is news");
+            present_health(&mut f, reader, events);
+            assert_eq!(health_news(&mut f, reader, at(410.0)), None);
+        }
+    }
+
     #[test]
     fn reader_age_deadline_changes_attention_without_new_records_and_never_repeats() {
         let mut f = Fixture::new();
