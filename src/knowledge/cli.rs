@@ -172,7 +172,8 @@ enum Command {
     },
     /// Rank current revisions by meaning against the WeMM index, whose rows
     /// `faculties maintain` derives in the background; a partial index says
-    /// so.
+    /// so. The query is embedded by that resident maintainer (this process
+    /// loads no model and waits at most 30 s for it, then fails naming it).
     Similar {
         query: String,
     },

@@ -11782,7 +11782,19 @@ mod tests {
             previous_life: None,
         });
         let home = agy_home_of(&f, "early-test");
-        agy_transcript(&home, "c-past", &[agy_line(0, 0), agy_line(1, 450_000)], "");
+        let transcript =
+            agy_transcript(&home, "c-past", &[agy_line(0, 0), agy_line(1, 450_000)], "");
+        // This life's conversation, changed after the run started. Written
+        // within a millisecond of the start, its own mtime would not say so:
+        // the file system stamps from a coarser clock than the one the start
+        // was read from, and on sky it read 1.4 ms before a start taken ahead
+        // of the write. So the change is dated a second later.
+        std::fs::File::options()
+            .write(true)
+            .open(&transcript)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(1))
+            .unwrap();
         // The record lands while the feeder already runs.
         let publisher = f.spawn.clone();
         let landing = std::thread::spawn(move || {
