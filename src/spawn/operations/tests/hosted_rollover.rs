@@ -117,7 +117,8 @@ fn hosted_rollover_archives_the_bound_predecessor_then_starts_one_fresh_life() {
         assert_eq!(second.name, first.name);
         assert_ne!(second.run, first.run);
         let prompt = std::fs::read_to_string(second.report.with_extension("prompt")).unwrap();
-        assert!(prompt.contains("# Previous life") && prompt.contains(&locator));
+        assert!(prompt.contains("## Your previous life"));
+        assert!(prompt.contains(&format!("archive thread {locator} --tail 40")));
         match provider {
             Provider::Claude => assert_ne!(claude_session_in_script(&f, &second), Some(session)),
             Provider::Codex => {
