@@ -245,21 +245,24 @@ impl Knowledge {
     pub fn derive_wemm(&self, session: &crate::wemm::Session) -> Result<crate::wemm::Derived> {
         derive_wemm(self.storage(), session)
     }
-    /// Rank current revisions by meaning, binding the model the environment
-    /// names.
+    /// Rank current revisions by meaning under the model the environment
+    /// names, as the resident maintainer embeds the query
+    /// (`crate::wemm::resident`): this process binds no model.
     #[cfg(feature = "wemm")]
     pub fn similar(&self, query: &str) -> Result<Noted<String>> {
         self.storage.require_ambient_models("knowledge similar")?;
-        self.similar_with(&crate::wemm::Session::from_env(self.storage.path())?, query)
+        let asked =
+            crate::wemm::Asked::text(&self.storage, query, crate::wemm::resident::SIMILAR_WAIT)?;
+        self.read(|storage| cmd_similar(storage, crate::wemm::Scorer::Asked(&asked), query.into()))
     }
-    /// [`Self::similar`] with a model already bound.
+    /// [`Self::similar`] with a model already bound in this process.
     #[cfg(feature = "wemm")]
     pub fn similar_with(
         &self,
         session: &crate::wemm::Session,
         query: &str,
     ) -> Result<Noted<String>> {
-        self.read(|storage| cmd_similar(storage, session, query.into()))
+        self.read(|storage| cmd_similar(storage, crate::wemm::Scorer::Bound(session), query.into()))
     }
     /// Every current revision's best WeMM cosine to `query`, highest first:
     /// the scores [`Self::similar_with`] prints the top of, for a host that
@@ -271,7 +274,7 @@ impl Knowledge {
         session: &crate::wemm::Session,
         query: &str,
     ) -> Result<(Vec<(f64, Id)>, Option<String>)> {
-        similar_scores(self.storage(), session, query)
+        similar_scores(self.storage(), crate::wemm::Scorer::Bound(session), query)
     }
     #[cfg(not(feature = "wemm"))]
     pub fn similar(&self, _query: &str) -> Result<Noted<String>> {
@@ -2878,7 +2881,7 @@ fn similar_revisions(view: &KnowledgeView, cosines: &ReconstructedCosines) -> Ve
 #[cfg(feature = "wemm")]
 fn similar_scores(
     storage: KnowledgeStorage<'_>,
-    session: &crate::wemm::Session,
+    scorer: crate::wemm::Scorer<'_>,
     query: &str,
 ) -> Result<(Vec<(f64, Id)>, Option<String>)> {
     storage.with_pile(|pile, signer, runtime| {
@@ -2889,7 +2892,7 @@ fn similar_scores(
             runtime,
         )?;
         let query = crate::wemm::Query::Text(query);
-        let scores = session.cosines(pile, source, &content_attributes(), runtime, query)?;
+        let scores = scorer.cosines(pile, source, &content_attributes(), runtime, query)?;
         scores.require_rows("Knowledge")?;
         views_in(
             pile,
@@ -2911,7 +2914,7 @@ fn similar_scores(
 #[cfg(feature = "wemm")]
 fn cmd_similar(
     storage: KnowledgeStorage<'_>,
-    session: &crate::wemm::Session,
+    scorer: crate::wemm::Scorer<'_>,
     query: String,
 ) -> Result<String> {
     storage.with_pile(|pile, signer, runtime| {
@@ -2922,7 +2925,7 @@ fn cmd_similar(
             runtime,
         )?;
         let query = crate::wemm::Query::Text(&query);
-        let scores = session.cosines(pile, source, &content_attributes(), runtime, query)?;
+        let scores = scorer.cosines(pile, source, &content_attributes(), runtime, query)?;
         scores.require_rows("Knowledge")?;
         views_in(
             pile,

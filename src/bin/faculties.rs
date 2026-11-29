@@ -262,10 +262,11 @@ fn maintain(pile: PathBuf, key: Option<PathBuf>, poll: u64) -> Result<()> {
     let session = faculties::wemm::Session::from_env(&pile)?;
     // Off unless WEMM_PROBE_DIR names a directory (faculties::wemm::probe).
     session.start_probe_from_env()?;
-    let result = faculties::pile_watch::run_until_replaced(
+    let result = faculties::pile_watch::run_until_replaced_serving(
         &pile,
         session.backing(),
         std::time::Duration::from_secs(poll),
+        faculties::wemm::resident::SERVE_POLL,
         || {
             // A pass that found everything derived says nothing: the pile
             // grows all day, and most passes are such passes.
@@ -280,6 +281,13 @@ fn maintain(pile: PathBuf, key: Option<PathBuf>, poll: u64) -> Result<()> {
                 knowledge.derive_wemm(&session).context("knowledge")?,
             );
             report("files", files.derive_wemm(&session).context("files")?);
+            Ok(None)
+        },
+        || {
+            let answered = storage.with_store(|store, signer, runtime| {
+                faculties::wemm::resident::serve_session(store, signer, runtime, &session)
+            });
+            report_answered(answered);
             Ok(())
         },
     );
@@ -321,19 +329,58 @@ fn maintain_declared(
         eprintln!("{}", faculties::maintenance::describe());
     }
     match (selected(Upkept::Wemm), selected(Upkept::ArchiveBm25)) {
-        (true, true) => run_upkeep(&pile, key, poll, Upkeep::new(wemm()?, sink.clone())),
-        (true, false) => run_upkeep(&pile, key, poll, Upkeep::alone(wemm()?, sink.clone())),
-        _ => run_upkeep(&pile, key, poll, Upkeep::new((), sink.clone())),
+        (true, true) => run_upkeep(
+            &pile,
+            key,
+            poll,
+            Upkeep::new(wemm()?, sink.clone()),
+            serve_queries,
+        ),
+        (true, false) => run_upkeep(
+            &pile,
+            key,
+            poll,
+            Upkeep::alone(wemm()?, sink.clone()),
+            serve_queries,
+        ),
+        _ => run_upkeep(&pile, key, poll, Upkeep::new((), sink.clone()), |_, _| ()),
     }
 }
 
-/// Run `upkeep` until the pile file is replaced.
+/// Answer the text queries other processes asked of a listed model
+/// (`faculties::wemm::resident`), between upkeep passes.
+#[cfg(feature = "wemm")]
+fn serve_queries<A: triblespace::core::collection::Mappings>(
+    storage: &faculties::storage::Storage,
+    upkeep: &faculties::maintenance::Upkeep<faculties::wemm::declared::Registration, A>,
+) {
+    report_answered(
+        storage.with_store(|store, signer, runtime| {
+            upkeep.other().serve_queries(store, signer, runtime)
+        }),
+    );
+}
+
+/// One line per batch of answered queries, and one per failure to answer;
+/// a failure leaves the queries pending and the daemon running.
+#[cfg(feature = "wemm")]
+fn report_answered(answered: Result<usize>) {
+    match answered {
+        Ok(0) => {}
+        Ok(answered) => eprintln!("maintain: answered {answered} WeMM query(ies)"),
+        Err(error) => eprintln!("maintain: answering WeMM queries failed: {error:#}"),
+    }
+}
+
+/// Run `upkeep` until the pile file is replaced, and `between` whenever the
+/// pile grows between its passes.
 #[cfg(feature = "wemm")]
 fn run_upkeep<D, A>(
     pile: &std::path::Path,
     key: Option<PathBuf>,
     poll: u64,
-    mut upkeep: faculties::maintenance::Upkeep<D, A>,
+    upkeep: faculties::maintenance::Upkeep<D, A>,
+    between: impl Fn(&faculties::storage::Storage, &faculties::maintenance::Upkeep<D, A>),
 ) -> Result<()>
 where
     D: triblespace::core::collection::Mappings,
@@ -341,13 +388,20 @@ where
 {
     let storage = faculties::storage::Storage::shared(pile.to_path_buf(), key);
     let backing = faculties::pile_watch::BackingIdentity::of(pile)?;
+    let upkeep = std::cell::RefCell::new(upkeep);
     // A pass runs when the pile grows or when deferred work (a bind retry, a
-    // model waiting for the next pass) is due, whichever is first.
-    let result = faculties::pile_watch::run_until_replaced_or_due(
+    // model waiting for the next pass) is due, whichever is first; queries
+    // are answered as soon as the pile grows, without a pass.
+    let result = faculties::pile_watch::run_until_replaced_serving(
         pile,
         &backing,
         std::time::Duration::from_secs(poll),
-        || upkeep.pass(&storage),
+        faculties::wemm::resident::SERVE_POLL,
+        || upkeep.borrow_mut().pass(&storage),
+        || {
+            between(&storage, &upkeep.borrow());
+            Ok(())
+        },
     );
     if result.is_ok() {
         eprintln!(
@@ -355,7 +409,7 @@ where
             pile.display()
         );
     }
-    drop(upkeep);
+    drop(upkeep.into_inner());
     let closed = storage.close();
     result.and(closed)
 }

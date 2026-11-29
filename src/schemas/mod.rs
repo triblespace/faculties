@@ -42,5 +42,6 @@ pub mod teams;
 pub mod triage;
 pub mod voice;
 pub mod web;
+pub mod wemm_query;
 pub mod wiki;
 pub mod workspace;

@@ -1696,7 +1696,7 @@ fn cmd_similar<P: TriblePattern>(
     runtime: &std::sync::Arc<tokio::runtime::Runtime>,
     space: &P,
     snapshot: &FacultySnapshot,
-    session: &crate::wemm::Session,
+    scorer: crate::wemm::Scorer<'_>,
     options: &SimilarityOptions<'_>,
     out: &mut Out<'_>,
 ) -> Result<()> {
@@ -1712,7 +1712,7 @@ fn cmd_similar<P: TriblePattern>(
     let attributes = content_attributes();
     let (scores, own, label) = match (options.text, options.id) {
         (Some(text), None) => (
-            session.cosines(store, collection, &attributes, runtime, Query::Text(text))?,
+            scorer.cosines(store, collection, &attributes, runtime, Query::Text(text))?,
             None,
             format!("{text:?}"),
         ),
@@ -1728,7 +1728,7 @@ fn cmd_similar<P: TriblePattern>(
             let name = display(names_of(space, &reader, entity)?, "?");
             let query = Query::Content(bytes.as_ref());
             (
-                session.cosines(store, collection, &attributes, runtime, query)?,
+                scorer.cosines(store, collection, &attributes, runtime, query)?,
                 Some(content),
                 name,
             )
@@ -2174,24 +2174,49 @@ impl Files {
         )
     }
 
-    /// Rank stored files by meaning (see [`cmd_similar`]), binding the WeMM
-    /// model the environment names.
+    /// Rank stored files by meaning (see [`cmd_similar`]) under the WeMM
+    /// model the environment names. A `--text` query is embedded by the
+    /// resident maintainer (`crate::wemm::resident`), so this process binds
+    /// no model. A file query (`id`) is the one exception: it binds the
+    /// model in this process, because the resident embeds text only until
+    /// triblespace-search exposes a content query's embedding.
     #[cfg(feature = "wemm")]
     pub fn similar(&self, options: &SimilarityOptions<'_>, out: &mut Out<'_>) -> Result<()> {
         options.validate()?;
         self.storage.require_ambient_models("files similar")?;
-        self.similar_with(
-            &crate::wemm::Session::from_env(self.storage.path())?,
-            options,
-            out,
-        )
+        match options.text {
+            Some(text) => {
+                let asked = crate::wemm::Asked::text(
+                    &self.storage,
+                    text,
+                    crate::wemm::resident::SIMILAR_WAIT,
+                )?;
+                self.similar_by(crate::wemm::Scorer::Asked(&asked), options, out)
+            }
+            // The named exception: a content query binds in process.
+            None => self.similar_with(
+                &crate::wemm::Session::from_env(self.storage.path())?,
+                options,
+                out,
+            ),
+        }
     }
 
-    /// [`Self::similar`] with a model already bound.
+    /// [`Self::similar`] with a model already bound in this process.
     #[cfg(feature = "wemm")]
     pub fn similar_with(
         &self,
         session: &crate::wemm::Session,
+        options: &SimilarityOptions<'_>,
+        out: &mut Out<'_>,
+    ) -> Result<()> {
+        self.similar_by(crate::wemm::Scorer::Bound(session), options, out)
+    }
+
+    #[cfg(feature = "wemm")]
+    fn similar_by(
+        &self,
+        scorer: crate::wemm::Scorer<'_>,
         options: &SimilarityOptions<'_>,
         out: &mut Out<'_>,
     ) -> Result<()> {
@@ -2200,7 +2225,7 @@ impl Files {
             &self.storage,
             |store, collection, _, facts, snapshot, runtime| {
                 cmd_similar(
-                    store, collection, runtime, facts, snapshot, session, options, out,
+                    store, collection, runtime, facts, snapshot, scorer, options, out,
                 )
             },
         )?;

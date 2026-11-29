@@ -62,6 +62,7 @@
 
 pub mod declared;
 pub mod probe;
+pub mod resident;
 
 use crate::pile_watch::BackingIdentity;
 use crate::storage::{AcquiringReader, FacultyStore};
@@ -496,6 +497,159 @@ impl BindRequest {
     }
 }
 
+/// The model `WEMM_ROOT` and [`PROFILE_ENV`] name in the collection
+/// `TRIBLESPACE_COLLECTION_MODELS` names, as an index identity, without
+/// opening the model: what an asker names in its query
+/// ([`resident::text_embedding`]) and the indexes it reads. A bind of the
+/// same environment records exactly this identity (it is refused otherwise).
+pub fn identity_from_env() -> Result<WemmIdentity> {
+    identity_in(crate::model_storage::models_handle()?)
+}
+
+fn identity_in(model_collection: CollectionHandle) -> Result<WemmIdentity> {
+    let root =
+        std::env::var("WEMM_ROOT").context("WEMM_ROOT is not set; it names the WeMM model root")?;
+    let model_root = Id::from_hex(&root).context("WEMM_ROOT is not a 32-hex-digit id")?;
+    let profile = profile_from_env_value(std::env::var_os(PROFILE_ENV).as_deref())?;
+    Ok(WemmIdentity {
+        model_collection,
+        model_root,
+        kernel_profile: profile.id(),
+    })
+}
+
+/// A text query embedded by the resident maintainer
+/// ([`resident::text_embedding`]), ready to score any index of its model on
+/// the CPU. Holds no model and no device.
+pub struct Asked {
+    identity: WemmIdentity,
+    profile: WemmProfile,
+    text: String,
+    embedding: Vec<f32>,
+}
+
+impl Asked {
+    /// `text`, embedded by the model the environment names
+    /// ([`identity_from_env`]), waiting at most `wait` for the maintainer.
+    pub fn text(storage: &crate::storage::Storage, text: &str, wait: Duration) -> Result<Self> {
+        Self::text_as(storage, identity_from_env()?, text, wait)
+    }
+
+    /// `text`, embedded by the model `identity` names.
+    pub fn text_as(
+        storage: &crate::storage::Storage,
+        identity: WemmIdentity,
+        text: &str,
+        wait: Duration,
+    ) -> Result<Self> {
+        let profile = WemmProfile::of(identity.kernel_profile).with_context(|| {
+            format!(
+                "kernel profile {:X} is not one this build knows",
+                identity.kernel_profile
+            )
+        })?;
+        let embedding = resident::text_embedding(storage, identity, text, wait)?;
+        Ok(Self {
+            identity,
+            profile,
+            text: text.to_owned(),
+            embedding,
+        })
+    }
+
+    pub fn identity(&self) -> WemmIdentity {
+        self.identity
+    }
+
+    /// The query's cosines over `index`'s rows, on the CPU.
+    pub fn score(&self, index: &NvFp4CosineIndex<Embedding>) -> Result<ReconstructedCosines> {
+        index
+            .reconstructed_cosines(&self.embedding)
+            .map_err(|e| anyhow::anyhow!("score the WeMM index: {e}"))
+    }
+
+    /// [`Session::cosines`] for this query: the rows of `source`'s index of
+    /// this model, as they stand, scored on the CPU.
+    pub fn cosines(
+        &self,
+        store: &mut FacultyStore,
+        source: Collection<SimpleArchive>,
+        attributes: &[Id],
+        runtime: &Arc<tokio::runtime::Runtime>,
+    ) -> Result<Scores> {
+        let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
+        let target = register_index(store, source, attributes, self.identity, &reader)?.1;
+        let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
+        let missing = crate::storage::underived(&reader, source, target)?;
+        let index = reader
+            .collection_acquiring(target)?
+            .view::<NvFp4CosineIndex<Embedding>>()?;
+        let cosines = if index.is_empty() {
+            ReconstructedCosines::default()
+        } else {
+            self.score(&index)?
+        };
+        Ok(Scores {
+            cosines,
+            missing,
+            profile: self.profile,
+        })
+    }
+}
+
+/// Who scores a query: a bound session in this process, or the resident
+/// maintainer's embedding of it ([`Asked`]). Only `files similar <id>`, a
+/// content query, still binds in process: the resident answers text alone
+/// until triblespace-search exposes a content query's embedding.
+#[derive(Clone, Copy)]
+pub enum Scorer<'a> {
+    Bound(&'a Session),
+    Asked(&'a Asked),
+}
+
+impl Scorer<'_> {
+    /// `query`'s cosines over the rows of `source`'s index as they stand.
+    pub fn cosines(
+        &self,
+        store: &mut FacultyStore,
+        source: Collection<SimpleArchive>,
+        attributes: &[Id],
+        runtime: &Arc<tokio::runtime::Runtime>,
+        query: Query<'_>,
+    ) -> Result<Scores> {
+        match (self, query) {
+            (Scorer::Bound(session), query) => {
+                session.cosines(store, source, attributes, runtime, query)
+            }
+            (Scorer::Asked(asked), Query::Text(text)) => {
+                anyhow::ensure!(
+                    text == asked.text,
+                    "a resident WeMM answer scores only the text it was asked for"
+                );
+                asked.cosines(store, source, attributes, runtime)
+            }
+            (Scorer::Asked(_), Query::Content(_)) => anyhow::bail!(
+                "the resident WeMM maintainer embeds text queries only; a content query binds the model in process"
+            ),
+        }
+    }
+}
+
+/// The index of `identity` over `attributes` of `source`: one descriptor
+/// from every machine, registered idempotently.
+fn register_index(
+    store: &mut FacultyStore,
+    source: Collection<SimpleArchive>,
+    attributes: &[Id],
+    identity: WemmIdentity,
+    reader: &impl StoreRead,
+) -> Result<(Index, Target)> {
+    let mapping = Index::new(attributes.iter().copied(), identity, DEFAULT_WINDOW_CAP)?;
+    let policy = source.policy(reader)?;
+    let target = store.derive_with(source, mapping.clone(), policy)?;
+    Ok((mapping, target))
+}
+
 /// How long a device-copy bind waits for another one on this host to finish
 /// copying before it is refused. A bind takes 30 to 110 s, so this is a
 /// few binds; the wait never hangs on a holder that is stuck.
@@ -681,6 +835,10 @@ impl Session {
         host: &CopyHost,
         resolve: impl FnOnce(&Path, CollectionHandle, Id) -> Result<Resolved>,
     ) -> Result<Self> {
+        #[cfg(test)]
+        if FORBID_IN_PROCESS_LOAD.with(Cell::get) {
+            panic!("in-process WeMM model load is forbidden on query call sites");
+        }
         let BindRequest {
             collection,
             root,
@@ -920,14 +1078,7 @@ impl Session {
         reader: &impl StoreRead,
     ) -> Result<(Index, Target)> {
         self.backing.require_still(&self.model)?;
-        let mapping = Index::new(
-            attributes.iter().copied(),
-            self.identity,
-            DEFAULT_WINDOW_CAP,
-        )?;
-        let policy = source.policy(reader)?;
-        let target = store.derive_with(source, mapping.clone(), policy)?;
-        Ok((mapping, target))
+        register_index(store, source, attributes, self.identity, reader)
     }
 
     /// Derive rows for every foundation of `source` that has none, naming
@@ -996,6 +1147,37 @@ impl Session {
         })
     }
 
+    /// `text`'s embedding by this session's model, for a query another
+    /// process asked ([`resident::serve`]): `Ok(Err(reason))` when the text
+    /// itself has none (it does not fit the token limit), an `Err` when the
+    /// forward failed. One text forward, read back to the host as f32 from
+    /// the model's BF16 output; nothing is published here.
+    pub fn embed_query_text(&self, text: &str) -> Result<std::result::Result<Vec<f32>, String>> {
+        let mut runtime = self
+            .runtime
+            .lock()
+            .map_err(|_| anyhow::anyhow!("the WeMM runtime is poisoned"))?;
+        let output = match runtime.probe_texts(&[text]) {
+            Ok(output) => output,
+            // The text preparation is the tokenizer and its limit: a
+            // property of the text, the same on every attempt.
+            Err(error) if error.to_string().contains("WeMM probe text preparation") => {
+                return Ok(Err(error.to_string()));
+            }
+            Err(error) => anyhow::bail!("embed a WeMM query: {error}"),
+        };
+        anyhow::ensure!(
+            output.raw.len() == 4096 * 2,
+            "a WeMM query embedding of {} bytes, not 4096 BF16 values",
+            output.raw.len()
+        );
+        Ok(Ok(output
+            .raw
+            .chunks_exact(2)
+            .map(|bf16| f32::from_bits(u32::from(u16::from_le_bytes([bf16[0], bf16[1]])) << 16))
+            .collect()))
+    }
+
     /// Score `query` against the rows of `source`'s index as they stand. It
     /// never derives; an index without rows scores nothing.
     pub fn cosines(
@@ -1032,9 +1214,10 @@ impl Session {
     }
 }
 
-/// Score a task cue against the already-derived Memory and Knowledge rows. Resolve
-/// both sources under the reader's own authority before binding the model.
-/// No document is embedded on this path.
+/// Score a task cue against the already-derived Memory and Knowledge rows.
+/// Resolve both sources under the reader's own authority, then ask the
+/// resident maintainer for the cue's embedding ([`resident::WAKE_WAIT`]) and
+/// score on the CPU. No model is bound and no document is embedded here.
 pub(crate) fn score_wake(
     routing: &crate::storage::Storage,
     cue: &str,
@@ -1050,15 +1233,10 @@ pub(crate) fn score_wake(
             .context("the selected workspace has no models role")?,
         None => crate::model_storage::models_handle()?,
     };
-    let request = BindRequest::for_collection(models)?;
-    let identity = WemmIdentity {
-        model_root: request.root,
-        model_collection: models,
-        kernel_profile: request.profile.id(),
-    };
+    let identity = identity_in(models)?;
     let memory_attrs = crate::memory::operations::content_attributes();
     let knowledge_attrs = [wiki::attrs::content.id()];
-    let (loaded, workspace_signer) = routing.with_store(|store, signer, runtime| {
+    let loaded = routing.with_store(|store, signer, runtime| {
         let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
         if routing.collection_routes().is_some() {
             crate::collection_names::open_workspace_read_in(
@@ -1122,36 +1300,23 @@ pub(crate) fn score_wake(
                     .push(format!("{role} WeMM index unavailable: {e:#}")),
             }
         }
-        Ok((
-            inputs,
-            routing.collection_routes().map(|_| signer.verifying_key()),
-        ))
+        Ok(inputs)
     })?;
     if loaded.is_empty() {
         return Ok(());
     }
-    let session = Session::bind_resolving(
-        routing.path(),
-        request,
-        &CopyHost::this_host(),
-        |pile, handle, root| match workspace_signer {
-            Some(signer) => resolve_workspace(pile, handle, root, signer),
-            None => resolve(pile, handle, root),
-        },
-    )?;
-    let indexes: Vec<_> = loaded
+    // The resident maintainer embeds the cue; this process binds nothing.
+    // A launch waits a few seconds at most, then takes the lexical readers.
+    let asked = Asked::text_as(routing, identity, cue, resident::WAKE_WAIT)?;
+    let scores: Vec<_> = loaded
         .iter()
-        .map(|(_, mapping, index)| (mapping, index))
+        .map(|(_, _, index)| asked.score(index))
         .collect();
-    let scores = with_wemm_runtime(Arc::clone(&session.runtime), || {
-        Index::reconstructed_cosines_many(&indexes, cue)
-    })??;
-    anyhow::ensure!(scores.len() == loaded.len(), "missing WeMM index result");
     tint.diagnostics.push(format!(
-        "WeMM model {}/{:x}, profile {}",
+        "WeMM model {}/{:x}, profile {} (query embedded by the resident maintainer)",
         collection_hex(identity.model_collection),
         identity.model_root,
-        session.profile.label()
+        asked.profile.label()
     ));
     for ((scope, _, _), scores) in loaded.into_iter().zip(scores) {
         let scores = match scores {
@@ -1306,6 +1471,23 @@ thread_local! {
     static PROGRESS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     /// The running self-check, when [`Session::start_probe_from_env`] started one.
     static PROBE: RefCell<Option<Probe>> = const { RefCell::new(None) };
+    /// Test-only tripwire: panics in [`Session::bind_resolving`] so query call
+    /// sites prove they never load the WeMM model in-process.
+    #[cfg(test)]
+    static FORBID_IN_PROCESS_LOAD: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn forbid_in_process_load<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FORBID_IN_PROCESS_LOAD.with(|flag| flag.set(self.0));
+        }
+    }
+    let prev = FORBID_IN_PROCESS_LOAD.with(|flag| flag.replace(true));
+    let _reset = Reset(prev);
+    f()
 }
 
 /// The running self-check. It holds its session's runtime weakly: the model
@@ -2618,5 +2800,667 @@ mod tests {
             assert!(refusal.contains("does not match"), "{refusal}");
         }
         storage.close().unwrap();
+    }
+
+    static WEMM_TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct ScopedEnv {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl ScopedEnv {
+        fn set(pairs: &[(&'static str, Option<String>)]) -> Self {
+            let guard = WEMM_TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut saved = Vec::with_capacity(pairs.len());
+            for (name, value) in pairs {
+                saved.push((*name, std::env::var_os(name)));
+                match value {
+                    Some(v) => std::env::set_var(name, v),
+                    None => std::env::remove_var(name),
+                }
+            }
+            Self {
+                saved,
+                _guard: guard,
+            }
+        }
+    }
+
+    impl Drop for ScopedEnv {
+        fn drop(&mut self) {
+            for (name, value) in self.saved.iter().rev() {
+                match value {
+                    Some(v) => std::env::set_var(name, v),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+
+    /// CPU-only stand-in for `WemmIndex<Embedding>` that writes deterministic
+    /// synthetic NVFP4 rows so tests can exercise all query call sites without
+    /// a GPU or model weights.
+    struct SyntheticWemmIndex(Index);
+
+    impl DeriveMapping for SyntheticWemmIndex {
+        type Source = SimpleArchive;
+        type Target = NvFp4CosineSet<Embedding>;
+
+        fn fragment(&self) -> Fragment {
+            self.0.fragment()
+        }
+
+        fn bind(source: &Fragment, target: &Fragment) -> Result<Self, CollectionOperationError> {
+            Index::bind(source, target).map(Self)
+        }
+
+        fn computable_here(&self) -> bool {
+            true
+        }
+
+        fn map<R: StoreRead>(
+            &self,
+            source: &Blob<SimpleArchive>,
+            _reader: &R,
+        ) -> Result<Blob<Self::Target>, CollectionOperationError> {
+            use mary::nn::nvfp4_cosine::QuantizedRow;
+            use triblespace::core::blob::encodings::rawbytes::RawBytes;
+            use triblespace::core::blob::TryFromBlob;
+            use triblespace::core::inline::encodings::hash::Handle;
+            let facts = TribleSet::try_from_blob(source.clone())
+                .map_err(|e| CollectionOperationError::Fatal(e.to_string()))?;
+            let mut rows = Vec::new();
+            for attr in self.0.content_attributes() {
+                for handle in find!(
+                    handle: Inline<Handle<RawBytes>>,
+                    temp!(
+                        (subject),
+                        facts.pattern::<Handle<RawBytes>>(subject, attr.to_inline(), handle)
+                    )
+                ) {
+                    let mut vec = vec![0.0_f32; 4096];
+                    // Pick a deterministic axis from the first two bytes so each
+                    // content handle gets a distinct unit vector.
+                    let axis = usize::from(handle.raw[0]) % 4096;
+                    vec[axis] = 1.0;
+                    let row = QuantizedRow::quantize(&vec, 4096)
+                        .map_err(|e| CollectionOperationError::Fatal(e.to_string()))?;
+                    rows.push((handle.raw, row));
+                }
+            }
+            NvFp4CosineSet::from_quantized_rows_4096(rows)
+                .map_err(|e| CollectionOperationError::Fatal(e.to_string()))
+        }
+    }
+
+    fn seed_synthetic_wemm_indexes(storage: &crate::storage::Storage, identity: WemmIdentity) {
+        use crate::schemas::{files, memory, wiki};
+        let specs: [(Id, Vec<Id>); 3] = [
+            (
+                memory::DEFAULT_SCOPE_ID,
+                crate::memory::operations::content_attributes().to_vec(),
+            ),
+            (wiki::DEFAULT_SCOPE_ID, vec![wiki::attrs::content.id()]),
+            (files::DEFAULT_SCOPE_ID, vec![files::file::content.id()]),
+        ];
+        storage
+            .with_store(|store, signer, runtime| {
+                for (scope, attrs) in specs {
+                    let source =
+                        storage.open_collection_local(store, scope, signer.verifying_key())?;
+                    let policy = source.policy(&store.snapshot()?)?;
+                    let mapping =
+                        SyntheticWemmIndex(Index::new(attrs, identity, DEFAULT_WINDOW_CAP)?);
+                    let target = store.derive_with(source, mapping, policy)?;
+                    runtime.block_on(store.maintain_with::<SyntheticWemmIndex>(target, signer))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// A scratch pile with two memories, a Knowledge page and a file, and
+    /// synthetic WeMM rows for all three (no device): each content's row is
+    /// the unit vector on the axis its handle's first byte names.
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        pile: PathBuf,
+        key: PathBuf,
+        storage: crate::storage::Storage,
+        identity: WemmIdentity,
+        models_handle: CollectionHandle,
+        root: Id,
+        memory: crate::memory::Memory,
+        knowledge: crate::knowledge::Knowledge,
+        files: crate::files::Files,
+    }
+
+    const SOURDOUGH: &str = "Sourdough starter rose for rye bread.";
+    const BICYCLE: &str = "Repaired the bicycle chain in the garage.";
+    const BORROWING: &str = "= Borrowing\nThe borrow checker enforces ownership.";
+    const TAXES: &[u8] = b"Quarterly tax receipts";
+
+    /// The axis a synthetic row of `content` lies on.
+    fn axis(content: &[u8]) -> usize {
+        let handle: Inline<inlineencodings::Handle<blobencodings::RawBytes>> =
+            anybytes::Bytes::from_source(content.to_vec())
+                .to_blob()
+                .get_handle();
+        usize::from(handle.raw[0]) % 4096
+    }
+
+    fn unit(axis: usize) -> Vec<f32> {
+        let mut vector = vec![0.0_f32; 4096];
+        vector[axis] = 1.0;
+        vector
+    }
+
+    /// What the stand-in maintainer embeds each query text as: the axis of
+    /// the content it should find, so a served query ranks that content
+    /// first.
+    fn stand_in_embedding(text: &str) -> std::result::Result<Vec<f32>, String> {
+        match text {
+            "baking bread" => Ok(unit(axis(SOURDOUGH.as_bytes()))),
+            "ownership" => Ok(unit(axis(BORROWING.as_bytes()))),
+            "tax receipts" => Ok(unit(axis(TAXES))),
+            text if text.starts_with("too long") => Err("the text exceeds the token limit".into()),
+            text => Ok(unit(text.len() % 4096)),
+        }
+    }
+
+    fn fixture() -> Fixture {
+        use crate::memory::operations::parse_time_range;
+        use triblespace::core::metadata;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pile = dir.path().join("scratch.pile");
+        let key = dir.path().join("scratch.key");
+        std::fs::File::create(&pile).unwrap();
+        crate::storage::initialize_signer(&pile, Some(&key)).unwrap();
+        let storage = crate::storage::Storage::shared_local(pile.clone(), Some(key.clone()));
+
+        let root = Id::new([0x42; 16]).unwrap();
+        let models_handle = storage
+            .with_store(|store, signer, _| {
+                let policy = crate::collection_names::private_policy(signer.verifying_key());
+                let models = store.collection("models", policy)?;
+                store.commit(
+                    models,
+                    signer,
+                    entity! { ExclusiveId::force_ref(&root) @ metadata::name: "synthetic-wemm" },
+                )?;
+                Ok(models.handle())
+            })
+            .unwrap();
+        let identity = WemmIdentity {
+            model_collection: models_handle,
+            model_root: root,
+            kernel_profile: WemmProfile::W4a4Vw4a16.id(),
+        };
+        let memory = crate::memory::Memory::with_storage(storage.clone());
+        let knowledge = crate::knowledge::Knowledge::with_storage(storage.clone());
+        let files = crate::files::Files::with_storage(storage.clone());
+        // Two chunks on one span, so `memory context --about` has a choice
+        // and asks its semantic scorer.
+        let span = parse_time_range("2026-01-01T08:00:00..2026-01-01T09:00:00").unwrap();
+        memory.create(SOURDOUGH, Some(span), &[]).unwrap();
+        memory.create(BICYCLE, Some(span), &[]).unwrap();
+        knowledge
+            .create("Borrowing", BORROWING, &[], false)
+            .unwrap();
+        files
+            .add_bytes(
+                anybytes::Bytes::from_source(TAXES.to_vec()),
+                "taxes.txt",
+                "text/plain",
+                &[],
+            )
+            .unwrap();
+        assert_ne!(axis(SOURDOUGH.as_bytes()), axis(BICYCLE.as_bytes()));
+        seed_synthetic_wemm_indexes(&storage, identity);
+        Fixture {
+            _dir: dir,
+            pile,
+            key,
+            storage,
+            identity,
+            models_handle,
+            root,
+            memory,
+            knowledge,
+            files,
+        }
+    }
+
+    impl Fixture {
+        /// The environment a query process reads its model from.
+        fn env(&self) -> ScopedEnv {
+            ScopedEnv::set(&[
+                (
+                    "TRIBLESPACE_COLLECTION_MODELS",
+                    Some(collection_hex(self.models_handle)),
+                ),
+                ("WEMM_ROOT", Some(format!("{:X}", self.root))),
+                (
+                    PROFILE_ENV,
+                    Some(WemmProfile::W4a4Vw4a16.label().to_owned()),
+                ),
+                ("WEMM_COPY_WEIGHTS", None),
+            ])
+        }
+
+        fn pile_len(&self) -> u64 {
+            std::fs::metadata(&self.pile).unwrap().len()
+        }
+
+        /// How many query entities the resident collection holds.
+        fn queries(&self) -> usize {
+            self.storage
+                .with_store(|store, signer, _| {
+                    let collection = store.collection(
+                        resident::COLLECTION_NAME,
+                        crate::collection_names::private_policy(signer.verifying_key()),
+                    )?;
+                    let facts = store.snapshot()?.collection(collection)?.view::<TribleSet>()?;
+                    Ok(find!(
+                        query: Id,
+                        pattern!(&facts, [{ ?query @ crate::schemas::wemm_query::query_text: _?text }])
+                    )
+                    .count())
+                })
+                .unwrap()
+        }
+    }
+
+    /// The stand-in maintainer: answers every pending query once.
+    fn serve_once(storage: &crate::storage::Storage) -> usize {
+        storage
+            .with_store(|store, signer, runtime| {
+                resident::serve(store, signer, runtime, |_, text| {
+                    Ok(Some(stand_in_embedding(text)))
+                })
+            })
+            .unwrap()
+    }
+
+    fn text_of(f: impl FnOnce(&mut crate::out::Out<'_>) -> Result<()>) -> Result<String> {
+        let mut text = String::new();
+        f(&mut crate::out::Out::new(&mut |part| {
+            if let crate::out::Part::Text { text: line } = part {
+                text.push_str(&line);
+                text.push('\n');
+            }
+            Ok(())
+        }))?;
+        Ok(text)
+    }
+
+    fn files_text(text: &str) -> crate::files::operations::SimilarityOptions<'_> {
+        crate::files::operations::SimilarityOptions {
+            id: None,
+            text: Some(text),
+            floor: None,
+            limit: 5,
+            tags: &[],
+        }
+    }
+
+    const ISOLATED_ENV: &str = "FACULTIES_WEMM_ISOLATED_TEST";
+
+    /// Whether this process should run the body of test `name`, which sets
+    /// process-wide variables (the model its query names): only in a child
+    /// process running that one test, so no test running beside it in this
+    /// process (17 of them clear `TRIBLESPACE_*`) can change them under it.
+    /// In the ordinary run the test starts that child and requires it to
+    /// pass.
+    fn isolated(name: &str) -> bool {
+        if std::env::var_os(ISOLATED_ENV).is_some() {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("wemm::tests::{name}"), "--nocapture"])
+            .env(ISOLATED_ENV, "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{name} in its own process: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    /// Regression gate: none of the text query call sites (`memory similar`,
+    /// `memory context --about`, `knowledge similar`, `files similar
+    /// --text`, and the wake's and a spawn's topic tint through
+    /// `score_wake`) ever loads WeMM in process. With no maintainer they
+    /// wait their bound and then fail naming it, or fall back.
+    #[test]
+    fn query_call_sites_never_load_wemm_in_process() {
+        if !isolated("query_call_sites_never_load_wemm_in_process") {
+            return;
+        }
+        let fixture = fixture();
+        let _env = fixture.env();
+        let fail = |what: &str, error: anyhow::Error| {
+            let error = format!("{error:#}");
+            assert!(
+                error.contains("`faculties maintain`") && error.contains("did not answer"),
+                "{what} should name the resident maintainer: {error}"
+            );
+        };
+        forbid_in_process_load(|| {
+            resident::with_wait(Duration::from_millis(200), || {
+                fail(
+                    "memory similar",
+                    text_of(|out| fixture.memory.similar("baking bread", out)).unwrap_err(),
+                );
+                fail(
+                    "knowledge similar",
+                    fixture.knowledge.similar("ownership").unwrap_err(),
+                );
+                fail(
+                    "files similar --text",
+                    text_of(|out| fixture.files.similar(&files_text("tax receipts"), out))
+                        .unwrap_err(),
+                );
+                let about = crate::memory::CoverOpts {
+                    about: Some("baking bread".to_owned()),
+                    ..crate::memory::CoverOpts::plain(4000)
+                };
+                let report = fixture.memory.context(&about).unwrap();
+                assert!(
+                    report
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.contains("--about used BM25") && d.contains("did not answer")),
+                    "memory context --about should fall back to BM25 and say why: {:?}",
+                    report.diagnostics
+                );
+                let started = Instant::now();
+                let topic = crate::orient::Orient::with_storage(fixture.storage.clone())
+                    .topic("baking bread", 4000);
+                assert!(started.elapsed() < Duration::from_secs(5));
+                assert!(
+                    topic
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.starts_with("WeMM unavailable:") && d.contains("did not answer")),
+                    "Orient::topic should fall back and say why: {:?}",
+                    topic.diagnostics
+                );
+                assert!(topic.memory_contents.is_none() && topic.knowledge_contents.is_none());
+            });
+        });
+        // One query fact per distinct text, however often it was asked:
+        // `memory similar`, `memory context --about` and the topic tint all
+        // asked "baking bread".
+        assert_eq!(fixture.queries(), 3);
+        fixture.storage.close().unwrap();
+    }
+
+    /// The named exception: `files similar <id>`, a content query, still
+    /// binds the model in process, until triblespace-search exposes a
+    /// content query's embedding.
+    #[test]
+    fn a_file_query_is_the_one_that_still_binds_in_process() {
+        if !isolated("a_file_query_is_the_one_that_still_binds_in_process") {
+            return;
+        }
+        let fixture = fixture();
+        let _env = fixture.env();
+        let id = fixture
+            .files
+            .add_bytes(
+                anybytes::Bytes::from_source(b"another note".to_vec()),
+                "note.txt",
+                "text/plain",
+                &[],
+            )
+            .unwrap();
+        let id = format!("{id:X}");
+        let bound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            forbid_in_process_load(|| {
+                let options = crate::files::operations::SimilarityOptions {
+                    id: Some(&id),
+                    text: None,
+                    floor: None,
+                    limit: 5,
+                    tags: &[],
+                };
+                let _ = text_of(|out| fixture.files.similar(&options, out));
+            })
+        }));
+        assert!(
+            bound.is_err(),
+            "a file query should reach the in-process bind"
+        );
+        assert_eq!(
+            fixture.queries(),
+            0,
+            "a file query asks the resident nothing"
+        );
+        fixture.storage.close().unwrap();
+    }
+
+    /// With the maintainer answering, every text call site gets the
+    /// resident's embedding and ranks by it, binding nothing; asked again
+    /// with no maintainer at all, each is a cache hit that writes nothing.
+    #[test]
+    fn a_resident_answer_serves_every_text_call_site_and_is_cached() {
+        if !isolated("a_resident_answer_serves_every_text_call_site_and_is_cached") {
+            return;
+        }
+        let fixture = fixture();
+        let _env = fixture.env();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let maintainer = {
+            let (storage, stop) = (fixture.storage.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    serve_once(&storage);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+        };
+        let ask = || {
+            let memory = text_of(|out| fixture.memory.similar("baking bread", out)).unwrap();
+            assert!(
+                memory
+                    .find("Sourdough")
+                    .zip(memory.find("bicycle"))
+                    .is_some_and(|(first, second)| first < second),
+                "memory similar ranks by the resident's embedding: {memory}"
+            );
+            let knowledge = fixture.knowledge.similar("ownership").unwrap();
+            assert!(
+                format!("{knowledge:?}").contains("Borrowing"),
+                "{knowledge:?}"
+            );
+            let files =
+                text_of(|out| fixture.files.similar(&files_text("tax receipts"), out)).unwrap();
+            assert!(files.contains("taxes.txt"), "{files}");
+            let about = crate::memory::CoverOpts {
+                about: Some("baking bread".to_owned()),
+                ..crate::memory::CoverOpts::plain(4000)
+            };
+            let report = fixture.memory.context(&about).unwrap();
+            assert!(
+                !report.diagnostics.iter().any(|d| d.contains("WeMM")),
+                "{:?}",
+                report.diagnostics
+            );
+            assert!(report.text.contains("Sourdough") && !report.text.contains("bicycle"));
+            let topic = crate::orient::Orient::with_storage(fixture.storage.clone())
+                .topic("baking bread", 4000);
+            assert!(
+                topic.memory_contents.is_some() && topic.knowledge_contents.is_some(),
+                "{:?}",
+                topic.diagnostics
+            );
+            assert!(
+                topic
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.contains("resident maintainer")),
+                "{:?}",
+                topic.diagnostics
+            );
+        };
+        forbid_in_process_load(|| resident::with_wait(Duration::from_secs(20), ask));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        maintainer.join().unwrap();
+        assert_eq!(fixture.queries(), 3);
+
+        let before = fixture.pile_len();
+        forbid_in_process_load(|| resident::with_wait(Duration::ZERO, ask));
+        assert_eq!(
+            fixture.pile_len(),
+            before,
+            "a query already answered writes nothing"
+        );
+        fixture.storage.close().unwrap();
+    }
+
+    /// A text the model refuses is answered with the refusal, once: the
+    /// asker reads it as an error, and it is never embedded again.
+    #[test]
+    fn a_refusal_is_an_answer_and_is_not_asked_again() {
+        let fixture = fixture();
+        let asked = |wait| {
+            resident::with_wait(wait, || {
+                resident::text_embedding(
+                    &fixture.storage,
+                    fixture.identity,
+                    "too long for the model",
+                    resident::SIMILAR_WAIT,
+                )
+            })
+        };
+        assert!(asked(Duration::ZERO).is_err());
+        assert_eq!(serve_once(&fixture.storage), 1);
+        assert_eq!(serve_once(&fixture.storage), 0);
+        let error = format!("{:#}", asked(Duration::ZERO).unwrap_err());
+        assert!(error.contains("token limit"), "{error}");
+        assert_eq!(fixture.queries(), 1);
+        fixture.storage.close().unwrap();
+    }
+
+    const CHILD_ENV: &str = "FACULTIES_RESIDENT_CHILD";
+
+    /// Stop `pid` as the maintainer's yield unit does (`wemm-yield.sh`): a
+    /// stop is kept only while the process holds no file lock
+    /// (`/proc/locks`), since a stopped holder of the pile's lock would stall
+    /// every writer and reader of the pile, whatever their own waits.
+    #[cfg(unix)]
+    fn pause_outside_a_pile_lock(pid: libc::pid_t) {
+        let holds = || {
+            std::fs::read_to_string("/proc/locks")
+                .unwrap()
+                .lines()
+                .any(|line| line.split_whitespace().nth(4) == Some(pid.to_string().as_str()))
+        };
+        let stopped = || {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .unwrap()
+                .rsplit(')')
+                .next()
+                .is_some_and(|rest| rest.trim_start().starts_with('T'))
+        };
+        for _ in 0..500 {
+            // SAFETY: signals to our own child process, which is alive.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+            while !stopped() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if !holds() {
+                return;
+            }
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+            std::thread::sleep(Duration::from_millis(7));
+        }
+        panic!("could not stop the child outside a pile lock");
+    }
+
+    /// The stand-in maintainer as a process of its own, for
+    /// [`a_stopped_maintainer_leaves_the_asker_to_its_wait`]: serves the
+    /// pile and key `CHILD_ENV` names until the stop file beside it exists.
+    #[test]
+    fn resident_serving_child() {
+        let Some(paths) = std::env::var_os(CHILD_ENV) else {
+            return;
+        };
+        let paths = PathBuf::from(paths);
+        let storage = crate::storage::Storage::shared_local(
+            paths.join("scratch.pile"),
+            Some(paths.join("scratch.key")),
+        );
+        while !paths.join("stop").exists() {
+            serve_once(&storage);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        storage.close().unwrap();
+    }
+
+    /// A maintainer that is alive but stopped (SIGSTOP, as its yield unit
+    /// does during voice) answers nothing, and the asker gives up at the
+    /// end of its own wait: no lock or presence decides. Continued, it
+    /// answers what was asked meanwhile.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_maintainer_leaves_the_asker_to_its_wait() {
+        let fixture = fixture();
+        let dir = fixture.pile.parent().unwrap().to_path_buf();
+        assert_eq!(fixture.key, dir.join("scratch.key"));
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "wemm::tests::resident_serving_child",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, &dir)
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let ask = |text: &str, wait| {
+            resident::with_wait(wait, || {
+                resident::text_embedding(
+                    &fixture.storage,
+                    fixture.identity,
+                    text,
+                    resident::WAKE_WAIT,
+                )
+            })
+        };
+        let first = ask("before the stop", Duration::from_secs(60)).unwrap();
+        assert_eq!(first, unit("before the stop".len()));
+
+        let pid = child.id() as libc::pid_t;
+        pause_outside_a_pile_lock(pid);
+        let started = Instant::now();
+        let error = format!(
+            "{:#}",
+            ask("while stopped", Duration::from_millis(500)).unwrap_err()
+        );
+        let waited = started.elapsed();
+        assert!(error.contains("did not answer"), "{error}");
+        assert!(
+            waited >= Duration::from_millis(500) && waited < Duration::from_secs(5),
+            "{waited:?}"
+        );
+
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+        let after = ask("while stopped", Duration::from_secs(60)).unwrap();
+        assert_eq!(after, unit("while stopped".len()));
+        assert_eq!(fixture.queries(), 2, "the stopped wait asked once");
+
+        std::fs::write(dir.join("stop"), b"").unwrap();
+        assert!(child.wait().unwrap().success());
+        fixture.storage.close().unwrap();
     }
 }
