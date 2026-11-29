@@ -330,6 +330,14 @@ pub trait Binder: Send {
         model: &Self::Model,
         text: &str,
     ) -> Result<std::result::Result<Vec<f32>, String>>;
+    /// A stored content's embedding by `model`, read the way the index
+    /// reads it, for a query another process asked: `Ok(Err(reason))` when
+    /// the content itself has none.
+    fn embed_content(
+        &self,
+        model: &Self::Model,
+        bytes: &[u8],
+    ) -> Result<std::result::Result<Vec<f32>, String>>;
 }
 
 /// The bound WeMM session, with the weight residence and copy margin read
@@ -394,6 +402,14 @@ impl Binder for SessionBinder {
         text: &str,
     ) -> Result<std::result::Result<Vec<f32>, String>> {
         model.embed_query_text(text)
+    }
+
+    fn embed_content(
+        &self,
+        model: &Arc<Session>,
+        bytes: &[u8],
+    ) -> Result<std::result::Result<Vec<f32>, String>> {
+        model.embed_query_content(bytes)
     }
 }
 
@@ -667,7 +683,7 @@ impl<B: Binder> Registration<B> {
         }
     }
 
-    /// Answer every pending text query of a listed model
+    /// Answer every pending text or content query of a listed model
     /// ([`super::resident::serve`]), binding its model if it is not bound
     /// and can be (the same rules as for an index: [`MAX_BOUND_ENV`], the
     /// bind retry). A query of a model not listed here, or one that cannot
@@ -684,7 +700,7 @@ impl<B: Binder> Registration<B> {
             signer,
             runtime,
             |identity| self.config.lists(identity),
-            |identity, text| {
+            |identity, input| {
                 let model = {
                     let mut state = self.state();
                     let Some(slot) = self.ensure_bound(&mut state, identity) else {
@@ -692,7 +708,13 @@ impl<B: Binder> Registration<B> {
                     };
                     state.bound[slot].model.clone()
                 };
-                let embedded = self.state().binder.embed_text(&model, text)?;
+                let state = self.state();
+                let embedded = match input {
+                    super::resident::Input::Text(text) => state.binder.embed_text(&model, text)?,
+                    super::resident::Input::Content(bytes) => {
+                        state.binder.embed_content(&model, bytes)?
+                    }
+                };
                 Ok(Some(embedded))
             },
         )
