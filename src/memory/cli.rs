@@ -361,8 +361,13 @@ fn cmd_create(
         bail!("summary text is required: memory create [<from>..<to>] <summary...>");
     }
 
+    // The writer is the acting persona, as Goals' `--persona` defaults to
+    // it. Unset or empty writes no author: the journal never guesses one.
+    let writer = std::env::var("PERSONA")
+        .ok()
+        .filter(|persona| !persona.trim().is_empty());
     memory
-        .create(&summary_text, explicit_range, &tags)?
+        .create_by(&summary_text, explicit_range, &tags, writer.as_deref())?
         .emit(out)
 }
 

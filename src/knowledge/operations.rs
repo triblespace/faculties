@@ -50,6 +50,10 @@ use crate::out::Out;
 #[derive(Clone, Debug)]
 pub struct Knowledge {
     storage: Storage,
+    /// The writing persona (a Relations selector), recorded on every revision
+    /// this writes as a persona authorship beside the signer's. `None`
+    /// records none; never read from the environment here.
+    writer: Option<String>,
 }
 
 /// An exact stored UTF-8 revision export, not a sensory presentation.
@@ -100,7 +104,22 @@ impl Knowledge {
         Self::with_storage(Storage::new(pile, key))
     }
     pub fn with_storage(storage: Storage) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            writer: None,
+        }
+    }
+    /// This Knowledge, recording `writer` as the author of each revision it
+    /// writes: an authorship record naming that Relations person, beside the
+    /// one naming the signing key. The revision's id is the same either way,
+    /// since its identity author stays the key (schemas/wiki.rs). The
+    /// persona is a cooperative claim, resolved to an active person or
+    /// refused; `None` records none.
+    pub fn by(&self, writer: Option<&str>) -> Self {
+        Self {
+            storage: self.storage.clone(),
+            writer: writer.map(str::to_owned),
+        }
     }
     /// Strict: every selected foundation is read, or the command refuses.
     /// For a write that supersedes the frontier it saw (edit, tag, archive,
@@ -111,6 +130,7 @@ impl Knowledge {
         KnowledgeStorage {
             storage: &self.storage,
             notes: None,
+            writer: self.writer.as_deref(),
         }
     }
 
@@ -126,6 +146,7 @@ impl Knowledge {
         let result = operation(KnowledgeStorage {
             storage: &self.storage,
             notes: Some(&notes),
+            writer: self.writer.as_deref(),
         });
         let notes = notes.into_inner();
         match result {
@@ -374,6 +395,9 @@ struct KnowledgeStorage<'a> {
     /// load; `None` reads strictly, refusing an observation that misses a
     /// foundation ([`Knowledge::storage`]).
     notes: Option<&'a std::cell::RefCell<Vec<String>>>,
+    /// The writing persona's selector, for [`stage_revision`]'s persona
+    /// authorship; `None` writes none.
+    writer: Option<&'a str>,
 }
 
 /// Deliver the notes of what a read could not load beside its answer.
@@ -814,18 +838,31 @@ fn stage_revision(
 ) -> Result<Id> {
     let (author_fragment, author) = storage.author_fragment()?;
     *fragment += author_fragment;
+    let writer = storage
+        .writer
+        .map(|writer| crate::relations::operations::resolve_writer(storage.storage, writer))
+        .transpose()
+        .context("resolve the revision's writer")?;
     let predecessors = entry
         .map(|entry| entry.frontier.iter().map(|head| head.id).collect())
         .unwrap_or_default();
+    let authored_at = now_interval()?;
     let (record, revision) = knowledge_model::revision_record(RevisionDraft {
         title,
         content,
         tags,
         predecessors,
         author,
-        authored_at: now_interval()?,
+        authored_at,
     })?;
     *fragment += record;
+    // Who wrote it, beside the signer: the revision's identity author is the
+    // signing key, which every zooid on a host shares, so the persona is a
+    // second authorship observation of the same act, never part of the id.
+    if let Some(writer) = writer {
+        *fragment += schema::authorship_fragment(revision, Some(writer), Some(authored_at))
+            .expect("a persona authorship is non-empty");
+    }
     Ok(revision)
 }
 
@@ -1253,6 +1290,18 @@ fn cmd_show(storage: KnowledgeStorage<'_>, id: String, exact: bool) -> Result<St
         let selector = resolve_prefix(&view.facts, &id)?;
         render_show(&view.facts, &view.latest, &view.reader, selector, !exact)
     })
+}
+
+/// The writers a revision names beside its signer: the authors of its
+/// authorship records other than its identity author (the signing key's
+/// description), so the persona of whoever wrote it.
+fn revision_writers(revision: &RevisionRecord) -> BTreeSet<Id> {
+    revision
+        .authorships
+        .iter()
+        .filter_map(|record| record.author)
+        .filter(|author| Some(*author) != revision.author)
+        .collect()
 }
 
 /// Exactly what `knowledge show <selector>` (`follow_frontier`) or `knowledge show
@@ -1901,17 +1950,19 @@ fn cmd_list(
 }
 
 fn cmd_history(storage: KnowledgeStorage<'_>, id: String) -> Result<String> {
-    let report = storage.view(|view| {
+    // Each version names who wrote it, when that was recorded beside the
+    // signer. Labels come from Relations after the Knowledge view is closed:
+    // `knowledge show`, whose output the wake replays as a pair, stays as it is.
+    let (header, rows) = storage.view(|view| {
         let entry = mutation_entry(view, &id)?;
-        let mut report = String::new();
-        writeln!(report, "# History: {}", entry_label(&entry)).unwrap();
+        let header = format!("# History: {}", entry_label(&entry));
+        let mut rows = Vec::new();
         for (index, revision) in knowledge_model::entry_history(&view.facts, &entry)
             .iter()
             .enumerate()
         {
-            writeln!(
-                report,
-                "v{}  {:x}  {}  parents=[{}]{}",
+            let line = format!(
+                "v{}  {:x}  {}  parents=[{}]",
                 index + 1,
                 revision.id,
                 revision_title(&view.reader, revision)?,
@@ -1921,16 +1972,24 @@ fn cmd_history(storage: KnowledgeStorage<'_>, id: String) -> Result<String> {
                     .map(|id| format!("{id:x}"))
                     .collect::<Vec<_>>()
                     .join(","),
-                if entry.frontier.iter().any(|head| head.id == revision.id) {
-                    "  [head]"
-                } else {
-                    ""
-                }
-            )
-            .unwrap();
+            );
+            let head = entry.frontier.iter().any(|head| head.id == revision.id);
+            rows.push((line, revision_writers(revision), head));
         }
-        Ok(report)
+        Ok((header, rows))
     })?;
+    let mut report = String::new();
+    writeln!(report, "{header}").unwrap();
+    for (line, writers, head) in rows {
+        let writers =
+            crate::relations::operations::writer_labels(storage.storage, &writers).join(",");
+        let by = if writers.is_empty() {
+            String::new()
+        } else {
+            format!("  by={writers}")
+        };
+        writeln!(report, "{line}{by}{}", if head { "  [head]" } else { "" }).unwrap();
+    }
     Ok(report)
 }
 
@@ -3096,6 +3155,7 @@ mod tests {
             KnowledgeStorage {
                 storage: &self.storage,
                 notes: None,
+                writer: None,
             }
         }
 
@@ -3136,6 +3196,76 @@ mod tests {
             })
             .unwrap();
         hex::encode(handle.raw)
+    }
+
+    /// A revision written by a persona records that Relations person as an
+    /// authorship beside the signer's, outside the revision's identity: the
+    /// id is the one the same text gets with no writer, the identity author
+    /// stays the signing key, an unknown persona is refused rather than
+    /// guessed, and a revision without a persona still shows (goal 28ea283c).
+    #[test]
+    fn a_revision_records_its_writer_beside_an_unchanged_id() {
+        let fixture = Fixture::new();
+        let writer = crate::relations::operations::Relations::with_storage(fixture.storage.clone())
+            .add(
+                crate::relations::ProfileInput {
+                    label: "test-writer".to_owned(),
+                    ..Default::default()
+                },
+                None,
+                &[],
+            )
+            .unwrap()
+            .person;
+        let knowledge = Knowledge::with_storage(fixture.storage.clone());
+        let plain = knowledge
+            .create("a written page", "Its body.", &[], false)
+            .unwrap();
+        let by = knowledge
+            .by(Some("test-writer"))
+            .create("a written page", "Its body.", &[], false)
+            .unwrap();
+        assert_eq!(
+            by, plain,
+            "the writer is not part of the revision's identity"
+        );
+        let alone = knowledge
+            .create("an unclaimed page", "Nobody said.", &[], false)
+            .unwrap();
+        assert!(knowledge
+            .by(Some("nobody-by-that-name"))
+            .create("a written page", "Its body.", &[], false)
+            .is_err());
+
+        let (_, key_author) = fixture.storage().author_fragment().unwrap();
+        fixture
+            .storage()
+            .view(|view| {
+                let records = knowledge_model::revision_records(&view.facts, plain);
+                assert_eq!(records.len(), 1);
+                assert_eq!(records[0].author, Some(key_author), "identity author stays");
+                assert_eq!(revision_writers(&records[0]), BTreeSet::from([writer]));
+                let records = knowledge_model::revision_records(&view.facts, alone);
+                assert!(revision_writers(&records[0]).is_empty());
+                Ok(())
+            })
+            .unwrap();
+
+        // Ordinary show is the same bytes with or without a writer: the wake
+        // replays it as a pair and renders it through `render_show`.
+        let shown = knowledge.show(&format!("{plain:x}"), true).unwrap();
+        let rendered = fixture
+            .storage()
+            .view(|view| render_show(&view.facts, &view.latest, &view.reader, plain, false))
+            .unwrap();
+        assert_eq!(shown.value, rendered);
+        assert!(!shown.contains("test-writer"), "{}", shown.value);
+        let history = knowledge.history(&format!("{plain:x}")).unwrap();
+        assert!(history.contains("by=test-writer"), "{}", history.value);
+        let history = knowledge.history(&format!("{alone:x}")).unwrap();
+        assert!(!history.contains("by="), "{}", history.value);
+        let shown = knowledge.show(&format!("{alone:x}"), true).unwrap();
+        assert!(shown.contains("Nobody said."), "{}", shown.value);
     }
 
     /// A Knowledge foundation stranded on another host: reads

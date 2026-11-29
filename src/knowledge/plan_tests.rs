@@ -55,6 +55,7 @@ impl Pile {
         KnowledgeStorage {
             storage: &self.storage,
             notes: None,
+            writer: None,
         }
     }
 

@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- Memories and Knowledge revisions record which zooid wrote them. `memory
+  create` and `knowledge` writes take the writer from PERSONA; `memory_create`,
+  `knowledge_create` and `knowledge_edit` take an optional `persona`, never
+  from the environment. Without one, no writer is recorded. A memory gets the
+  writer's Relations person as `archive::author`, and a revision gets a second
+  authorship record naming it beside the signing key's. Both sit outside the
+  identity core, so ids don't change, and entries without a writer read as
+  before. `memory show` and `knowledge show` print the writer when there is
+  one; the cover, the wake and Knowledge readings are unchanged. Goal notes
+  already record their persona as `board::by` and are left as they are.
+
 - Dashboard capture metadata includes the existing Priority game card, so
   subsequent pages keep their actual card names and the final Schemas page
   is named instead of null.
