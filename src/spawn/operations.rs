@@ -2980,12 +2980,15 @@ impl Spawn {
                 Provider::Agy => format!("{provider_reason}; {}", agy_resume.reason),
                 _ => provider_reason.clone(),
             };
-            // A zooid that goes on (its persona is live, adopted by this
-            // launch) starts a fresh life only once its previous life is
-            // archived: what it lived is in the archive before a new context
-            // forgets it. One woken from rest (a retired persona revived)
-            // starts fresh. Which kind of zooid it is plays no part.
-            if !revived && agy_resume.conversation.is_none() {
+            // A zooid that goes on starts a fresh life only once its
+            // previous life is archived: what it lived is in the archive
+            // before a new context forgets it. It goes on when its persona is
+            // live (adopted by this launch), and always when this is a next
+            // life, whose first input names the predecessor's tail to read:
+            // that tail must be archived even if the persona was revived. One
+            // woken from rest by hand (a retired persona revived, no
+            // predecessor named) starts fresh. No kind of zooid plays a part.
+            if (!revived || zooid.previous_life.is_some()) && agy_resume.conversation.is_none() {
                 if let Err(why) = self.previous_life_archived(persona) {
                     bail!("{name}'s next life was not started: {why}");
                 }
@@ -11568,6 +11571,29 @@ mod tests {
             prompt.contains("`archive thread session/c-1 --tail "),
             "{prompt}"
         );
+    }
+
+    /// A next life names its predecessor's tail, so it waits for that tail
+    /// in the archive even when its persona was retired by hand.
+    #[test]
+    fn a_next_life_waits_for_its_predecessors_archive_even_when_revived() {
+        let f = fixture();
+        let mut request = named(&f, "Revived by hand.", "revived-test", false);
+        request.provider = Provider::Agy;
+        let first = f.spawn.run(&request).unwrap();
+        let home = agy_home_of(&f, "revived-test");
+        agy_ran(&home, &first.report, "c-1", &[50_000, 400_000]);
+        // Its conversation will not import.
+        let path = super::super::agy::transcript(&home, "c-1").unwrap();
+        std::fs::write(&path, "{not json\n").unwrap();
+        set_unit(&f, "deactivating");
+        settle_as(&f, &first, clean()).unwrap();
+        assert!(newest_run(&f.spawn, &first).archive_imported.is_empty());
+        retire(&f, "revived-test");
+        set_unit(&f, "inactive");
+        let error = format!("{:#}", next(&f, "revived-test", first.run).unwrap_err());
+        assert!(error.contains("not in the archive yet"), "{error}");
+        assert_eq!(f.launcher.started.lock().unwrap().len(), 1);
     }
 
     #[test]
