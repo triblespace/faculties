@@ -7273,6 +7273,7 @@ mod tests {
         archive.named(lived, &first.name);
         let tail = archive.chain(None, lived, 4);
         publish_archive(&f, archive.facts);
+        set_unit(&f, "inactive");
         let again = spawn.run(&local_request(&f, "Lives twice.")).unwrap();
         assert_eq!(again.name, first.name);
         let script = f.script(1);
@@ -7312,6 +7313,7 @@ mod tests {
         archive.chain(None, one, 2);
         archive.chain(None, two, 2);
         publish_archive(&f, archive.facts);
+        set_unit(&f, "inactive");
         let error = format!(
             "{:#}",
             spawn.run(&local_request(&f, "Diverged.")).unwrap_err()
@@ -7571,7 +7573,7 @@ mod tests {
         assert_eq!(f.spawn.list().unwrap().len(), 1);
 
         let error = f.spawn.run(&f.request(brief)).unwrap_err();
-        assert!(format!("{error:#}").contains("still running"), "{error:#}");
+        assert!(format!("{error:#}").contains("is running"), "{error:#}");
         assert_eq!(f.launcher.started.lock().unwrap().len(), 1);
         assert_eq!(f.spawn.show(&name).unwrap().runs.len(), 1);
         // A different brief is a different zooid and starts beside it.
@@ -7597,7 +7599,7 @@ mod tests {
             "no second memory pass"
         );
         assert!(!prompt.contains("# Recollection for this task"));
-        assert!(at("spawned by agent-cc") < brief_at);
+        assert!(at("started by agent-cc") < brief_at);
         assert!(prompt.trim_end().ends_with(brief));
         assert!(prompt.contains("Do not arm a colony watcher"));
         assert!(launched.untinted.is_none() && launched.lexical_fallback.is_none());
@@ -9713,15 +9715,7 @@ mod tests {
             !state.retired,
             "a replayed settlement retired the live successor"
         );
-        let first = &f.spawn.show(&name).unwrap().runs[0];
-        assert!(
-            first
-                .settle_failure
-                .iter()
-                .any(|why| why.contains("not retiring")),
-            "{:?}",
-            first.settle_failure
-        );
+        // Not at rest, so nothing would retire it: no guard was needed.
         assert!(archive_thread(&f, "session/c-1").contains("reply at 120000"));
 
         // That life ends at its limit: the next run wakes fresh.
@@ -9912,6 +9906,7 @@ mod tests {
 
         // B continues c-1 and has appended a call when A's settlement is
         // replayed. A imports its own bytes and nothing of B's.
+        set_unit(&f, "inactive");
         let b = f.spawn.run(&request).unwrap();
         assert_eq!(b.agy_resume.conversation.as_deref(), Some("c-1"));
         assert_eq!(b.agy_resume.start, Some(a_bytes));
@@ -9993,6 +9988,7 @@ mod tests {
 
         // B starts fresh and writes its own conversation. A's settlement,
         // replayed, does not take it.
+        set_unit(&f, "inactive");
         let b = f.spawn.run(&request).unwrap();
         assert_eq!(b.agy_resume.conversation, None);
         agy_transcript(&home, "c-b", &[agy_line(0, 0), agy_line(1, 60_000)], "");
@@ -10097,6 +10093,7 @@ mod tests {
         Relations::with_storage(f.spawn.storage.clone())
             .retire(&name)
             .unwrap();
+        set_unit(&f, "inactive");
         let b = f.spawn.run(&request).unwrap();
         assert_eq!(b.report, a.report, "the report file is the zooid's");
         agy_ran(&home, &b.report, "c-b", &[60_000]);
@@ -10181,9 +10178,8 @@ mod tests {
             let replay = scope
                 .spawn(|| settle_as(&f, &a, Exit::from_systemd("exited", "0", "success")).unwrap());
             std::thread::sleep(Duration::from_millis(300));
-            Relations::with_storage(f.spawn.storage.clone())
-                .unretire(&name)
-                .unwrap();
+            // Its persona was never retired (it does not rest): a launch
+            // adopts it as it is.
             f.spawn
                 .publish(
                     entity! { _ @
@@ -10201,15 +10197,7 @@ mod tests {
             !is_retired(&f, &name),
             "the replay retired a launching run's persona"
         );
-        let first = &f.spawn.show(&name).unwrap().runs[0];
-        assert!(
-            first
-                .settle_failure
-                .iter()
-                .any(|why| why.contains("not retiring")),
-            "{:?}",
-            first.settle_failure
-        );
+        // Not at rest, so nothing would retire it: no guard was needed.
     }
 
     #[test]
@@ -10276,6 +10264,7 @@ mod tests {
         assert!(run.settle_failure.is_empty(), "{:?}", run.settle_failure);
 
         // Its life had room, but a cut transcript is not continued.
+        set_unit(&f, "inactive");
         let b = f.spawn.run(&request).unwrap();
         assert_eq!(b.agy_resume.conversation, None);
         assert!(
@@ -10747,6 +10736,7 @@ mod tests {
         let relations = Relations::with_storage(f.storage.clone());
         relations.group_rename("aurora", "sol").unwrap();
         relations.group_remove("sol", "agent-cc").unwrap();
+        set_unit(&f, "inactive");
         let again = f.spawn.run(&f.request("Twice task.")).unwrap();
         assert_eq!(again.name, first.name);
         assert_eq!(again.persona, first.persona);
@@ -10764,6 +10754,7 @@ mod tests {
         assert_eq!(old.name, proquints_of("Old task."));
         retire(&f, &old.name);
         colony(&f, "aurora", &["agent-cc"]);
+        set_unit(&f, "inactive");
         let again = f.spawn.run(&f.request("Old task.")).unwrap();
         assert_eq!(again.name, old.name);
         assert_eq!(again.unprefixed, None);
@@ -10933,17 +10924,8 @@ mod tests {
     fn a_resident_adopts_a_live_persona_wakes_whole_and_settlement_keeps_it() {
         let f = fixture();
         let existing = add_person(&f, "agy-test");
-        // Not resident: a live persona of the name refuses, as it always did.
-        let error = f
-            .spawn
-            .run(&named(&f, "Live as agy.", "agy-test", false))
-            .unwrap_err();
-        assert!(
-            format!("{error:#}").contains("is still running"),
-            "{error:#}"
-        );
-        assert!(!f.persona("agy-test").unwrap().retired);
-        // Resident and no unit running: the live persona is the zooid's.
+        // No unit running: the live persona is the zooid's, with or without
+        // the old flag (no kinds of zooid).
         let launched = f
             .spawn
             .run(&named(&f, "Live as agy.", "agy-test", true))
@@ -11251,11 +11233,10 @@ mod tests {
         let error = format!("{:#}", next(&f, "rest-test", launched.run).unwrap_err());
         assert!(error.contains("it was told to rest"), "{error}");
         assert_eq!(f.launcher.started.lock().unwrap().len(), started);
-        let said = told_otherwise(&f, "rest-test");
-        assert!(
-            said.len() == 1 && said[0].contains("told to rest"),
-            "{said:?}"
-        );
+        // Its persona rests with it (settlement retired it), so the waiter's
+        // refusal is returned, not sent: settlement's notice already said
+        // it was told to rest.
+        assert!(told_otherwise(&f, "rest-test").is_empty());
     }
 
     /// A fed agy resident whose conversation is past its limit, transcript
@@ -11627,20 +11608,8 @@ mod tests {
             .told("killed-test")
             .contains("Its next life does not start by itself: it did not end cleanly"));
         assert!(f.launcher.waiters.lock().unwrap().is_empty());
-        // A task zooid at its limit is no resident: its message says nothing
-        // of a next life.
-        let mut request = f.request("Task to its limit.");
-        request.provider = Provider::Agy;
-        let task = f.spawn.run(&request).unwrap();
-        agy_ran(
-            &agy_home_of(&f, &task.name),
-            &task.report,
-            "c-1",
-            &[50_000, 400_000],
-        );
-        settle_as(&f, &task, clean()).unwrap();
-        assert!(!f.told(&task.name).contains("next life"));
-        assert!(f.launcher.waiters.lock().unwrap().is_empty());
+        // A zooid spawned without the old flag that reaches its limit goes
+        // on like any other: a_plain_zooid_at_its_limit_goes_on_like_any_other.
     }
 
     #[test]
@@ -11799,7 +11768,6 @@ mod tests {
             "{hooks:#}"
         );
         assert!(hooks["zooid-life"].get("PreToolUse").is_some(), "{hooks:#}");
-        // An unfed one is as it was.
         let mut request = f.request("Plain agy.");
         request.provider = Provider::Agy;
         let plain_run = f.spawn.run(&request).unwrap();
@@ -11810,11 +11778,12 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert!(hooks["zooid-inbox"].get("Stop").is_some(), "{hooks:#}");
+        // No kinds of zooid: one spawned without the old flag is fed alike.
+        assert!(hooks["zooid-inbox"].get("Stop").is_none(), "{hooks:#}");
         let plain = f.script(1);
-        assert!(!plain.contains(" feed "), "{plain}");
+        assert!(plain.contains(" feed "), "{plain}");
         assert!(
-            plain.contains("exec /fake/agy --output-format json "),
+            plain.contains("exec /fake/agy --input-format stream-json "),
             "{plain}"
         );
     }
@@ -12611,7 +12580,7 @@ mod tests {
         // It has ended and settled: only the name stands in the way.
         set_unit(&f, "inactive");
         f.settle(&automatic, &given).unwrap();
-        assert!(f.persona(&automatic).unwrap().retired);
+        assert!(!f.persona(&automatic).unwrap().retired);
         let error = f.spawn.run(&f.request(brief)).unwrap_err();
         assert!(
             format!("{error:#}").contains("already the name of zooid"),
