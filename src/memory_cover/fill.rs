@@ -41,6 +41,31 @@ pub struct RecollectionCut {
     /// are until another piece finishes or a memory that starts in one of them
     /// arrives, so a consumer can keep them as one prefix.
     pub finished: usize,
+    /// Bucket level (`0` = youngest finished bucket, larger = older/coarser
+    /// bucket) of each leading finished entry, parallel to `cover[..finished]`.
+    /// Non-increasing in emitted oldest-first order.
+    pub finished_levels: Vec<u32>,
+}
+
+impl RecollectionCut {
+    /// Strictly increasing leading entry counts closing each sealed bucket
+    /// level boundary, oldest-first. Empty when `finished == 0`.
+    pub fn sealed_boundaries(&self) -> Vec<usize> {
+        let mut boundaries = Vec::new();
+        let mut prev: Option<u32> = None;
+        for (i, &level) in self.finished_levels.iter().enumerate() {
+            if let Some(p) = prev {
+                if level < p {
+                    boundaries.push(i);
+                }
+            }
+            prev = Some(level);
+        }
+        if !self.finished_levels.is_empty() {
+            boundaries.push(self.finished_levels.len());
+        }
+        boundaries
+    }
 }
 
 /// Where `bucket` ends, counted in bottom pieces, when piece `now` is open.
@@ -144,6 +169,7 @@ pub fn select_recollection_cut(
         cover: Vec::new(),
         used: 0,
         finished: 0,
+        finished_levels: Vec::new(),
     };
     let (Some(earliest), Some(latest)) = (
         spans.iter().map(|span| span.0).min(),
@@ -160,6 +186,7 @@ pub fn select_recollection_cut(
     // When the journal reaches a new bucket the share, and so every piece's
     // size, changes once.
     let share = ((1.0 - OPEN_RESERVE) * budget as f64 / buckets as f64).floor() as usize;
+    let mut finished_entries: Vec<(usize, u32)> = Vec::new();
     for bucket in (0..buckets).rev() {
         let width = LOW.pow(bucket);
         let size = share / most_listed(bucket);
@@ -168,6 +195,7 @@ pub fn select_recollection_cut(
         while start < bucket_end(now, bucket) {
             let space = size + spare;
             let piece = (start * PIECE_NS, (start + width) * PIECE_NS);
+            let before = cut.cover.len();
             let spent = fill_piece(
                 spans,
                 costs,
@@ -177,15 +205,23 @@ pub fn select_recollection_cut(
                 space,
                 &mut cut.cover,
             );
+            finished_entries.extend(cut.cover[before..].iter().map(|&idx| (idx, bucket)));
             spare = space - spent;
             cut.used += spent;
             start += width;
         }
     }
-    cut.finished = cut.cover.len();
+    cut.finished = finished_entries.len();
     // A piece holds the memories that start in it, and the pieces came oldest
     // first, so this sorts inside each piece: start, then end, then id.
-    cut.cover.sort_by_key(|&i| spans[i]);
+    finished_entries.sort_by_key(|&(i, _)| spans[i]);
+    cut.cover.clear();
+    cut.cover.reserve(finished_entries.len());
+    cut.finished_levels.reserve(finished_entries.len());
+    for (idx, level) in finished_entries {
+        cut.cover.push(idx);
+        cut.finished_levels.push(level);
+    }
     let mut open: Vec<usize> = (0..spans.len())
         .filter(|&i| eligible[i] && costs[i] > 0 && spans[i].0 >= now * PIECE_NS)
         .collect();
@@ -574,5 +610,135 @@ mod tests {
         assert_eq!(fill(9), (vec![], 0));
         let cut = select_recollection_cut(&spans[..1], &[11], &[true], 10);
         assert_eq!((cut.cover.len(), cut.used), (0, 0));
+    }
+
+    /// Every finished entry carries its exact bucket level, oldest-first and
+    /// non-increasing, with `sealed_boundaries` marking each level transition.
+    #[test]
+    fn finished_levels_match_buckets_and_stay_non_increasing() {
+        let spans = journal(220 * 24 + 5, 220);
+        let cut = cut_at(&spans, 120_000);
+        let now = open_piece(&spans);
+
+        assert_eq!(cut.finished_levels.len(), cut.finished);
+        assert!(cut.finished > 20 && cut.finished < cut.cover.len());
+        assert!(
+            cut.finished_levels.windows(2).all(|w| w[0] >= w[1]),
+            "finished_levels must be non-increasing oldest-first: {:?}",
+            cut.finished_levels
+        );
+
+        let mut distinct = Vec::new();
+        for (&idx, &level) in cut.cover[..cut.finished]
+            .iter()
+            .zip(cut.finished_levels.iter())
+        {
+            let from = bucket_end(now, level + 1) * PIECE_NS;
+            let to = bucket_end(now, level) * PIECE_NS;
+            assert!(
+                (from..to).contains(&spans[idx].0),
+                "entry {idx} start {} not inside bucket {level} [{from}, {to})",
+                spans[idx].0
+            );
+            if distinct.last().copied() != Some(level) {
+                distinct.push(level);
+            }
+        }
+        assert!(
+            distinct.len() >= 3,
+            "expected multi-bucket levels, got {distinct:?}"
+        );
+        assert_eq!(distinct.last().copied(), Some(0));
+
+        let boundaries = cut.sealed_boundaries();
+        assert_eq!(boundaries.len(), distinct.len());
+        assert_eq!(boundaries.last().copied(), Some(cut.finished));
+        assert!(boundaries.windows(2).all(|w| w[0] < w[1]));
+        let mut start = 0usize;
+        for (&end, &expected_level) in boundaries.iter().zip(distinct.iter()) {
+            assert!(end > start);
+            assert!(cut.finished_levels[start..end]
+                .iter()
+                .all(|&lvl| lvl == expected_level));
+            start = end;
+        }
+
+        // Reversed input order keeps exact finished_levels.
+        let mut reversed = spans.clone();
+        reversed.reverse();
+        let rev_cut = cut_at(&reversed, 120_000);
+        assert_eq!(rev_cut.finished_levels, cut.finished_levels);
+        assert_eq!(rev_cut.sealed_boundaries(), boundaries);
+    }
+
+    /// Single-bucket journals and empty/degenerate cases produce exact
+    /// `finished_levels` and `sealed_boundaries`.
+    #[test]
+    fn finished_levels_cover_single_bucket_and_degenerate_cases() {
+        // Empty journal.
+        let empty = select_recollection_cut(&[], &[], &[], 10_000);
+        assert_eq!(empty.finished, 0);
+        assert!(empty.finished_levels.is_empty());
+        assert!(empty.sealed_boundaries().is_empty());
+
+        // Open-piece-only journal.
+        let piece_start = (BASE.div_euclid(PIECE_NS) + 1) * PIECE_NS;
+        let open_only: Vec<_> = (0..6)
+            .map(|k| {
+                (
+                    piece_start + k * H,
+                    piece_start + (k + 1) * H,
+                    id(k as u128 + 1),
+                )
+            })
+            .collect();
+        let open_cut = select_recollection_cut(
+            &open_only,
+            &vec![100; open_only.len()],
+            &vec![true; open_only.len()],
+            10_000,
+        );
+        assert_eq!(open_cut.finished, 0);
+        assert!(open_cut.finished_levels.is_empty());
+        assert!(open_cut.sealed_boundaries().is_empty());
+        assert_eq!(open_cut.cover.len(), open_only.len());
+
+        // Single finished bucket (level 0 only): spans in pieces [now - 3, now) plus open piece now.
+        let now_piece = BASE.div_euclid(PIECE_NS) + 10;
+        let mut single_bucket = Vec::new();
+        for offset in 1..=3i128 {
+            let p_start = (now_piece - offset) * PIECE_NS;
+            single_bucket.push((p_start + H, p_start + 2 * H, id(offset as u128)));
+            single_bucket.push((p_start + 3 * H, p_start + 4 * H, id(10 + offset as u128)));
+        }
+        single_bucket.push((
+            now_piece * PIECE_NS + H,
+            now_piece * PIECE_NS + 2 * H,
+            id(99),
+        ));
+        let single_costs = vec![100; single_bucket.len()];
+        let single_elig = vec![true; single_bucket.len()];
+        let single_cut =
+            select_recollection_cut(&single_bucket, &single_costs, &single_elig, 20_000);
+        assert_eq!(single_cut.finished, 6);
+        assert_eq!(single_cut.finished_levels, vec![0; 6]);
+        assert_eq!(single_cut.sealed_boundaries(), vec![6]);
+        assert_eq!(single_cut.cover.len(), 7);
+
+        // Zero budget and all-ineligible cases.
+        let zero_budget = select_recollection_cut(&single_bucket, &single_costs, &single_elig, 0);
+        assert_eq!(zero_budget.finished, 0);
+        assert!(zero_budget.finished_levels.is_empty());
+        assert!(zero_budget.sealed_boundaries().is_empty());
+
+        let none_elig = select_recollection_cut(
+            &single_bucket,
+            &single_costs,
+            &vec![false; single_bucket.len()],
+            20_000,
+        );
+        assert_eq!(none_elig.finished, 0);
+        assert!(none_elig.finished_levels.is_empty());
+        assert!(none_elig.sealed_boundaries().is_empty());
     }
 }

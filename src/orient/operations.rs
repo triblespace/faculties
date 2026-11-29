@@ -6946,6 +6946,12 @@ struct WakePair {
     /// to the reader, and no promise about text: the consumer compares what it
     /// kept.
     sealed: bool,
+    /// For a sealed memory recall only: the bucket level (`0` = youngest
+    /// finished bucket, larger = older/coarser bucket) of its finished piece
+    /// ([`crate::memory_cover::CoverEntry::sealed_level`]). Present on every
+    /// leading sealed recall and absent on everything else, non-increasing in
+    /// oldest-first order.
+    sealed_level: Option<u32>,
 }
 
 impl WakePair {
@@ -6962,6 +6968,7 @@ impl WakePair {
             output,
             range: None,
             sealed: false,
+            sealed_level: None,
         }
     }
 }
@@ -6990,9 +6997,11 @@ fn wake_pairs(selection: &WakeSelection, doing_limit: usize, todo_limit: usize) 
         // image memory is the one exception: its recall also emits the image,
         // which a text pair cannot carry, so the pair holds only the
         // placeholder line the cover text shows (as Drive always has).
+        debug_assert_eq!(entry.sealed, entry.sealed_level.is_some());
         pairs.push(WakePair {
             range: Some(format!("{}..{}", entry.start, entry.end)),
             sealed: entry.sealed,
+            sealed_level: entry.sealed_level,
             ..WakePair::new(
                 entry.recall.clone(),
                 if raw {
@@ -7039,6 +7048,24 @@ fn wake_pairs(selection: &WakeSelection, doing_limit: usize, todo_limit: usize) 
     pairs
 }
 
+fn serialize_wake_pair(pair: &WakePair) -> serde_json::Value {
+    debug_assert!(pair.sealed || pair.sealed_level.is_none());
+    let mut object = serde_json::json!({
+        "command": pair.command,
+        "output": pair.output,
+    });
+    if let Some(range) = &pair.range {
+        object["range"] = serde_json::Value::String(range.clone());
+    }
+    if pair.sealed {
+        object["sealed"] = serde_json::Value::Bool(true);
+        if let Some(level) = pair.sealed_level {
+            object["sealed_level"] = serde_json::Value::from(level);
+        }
+    }
+    object
+}
+
 /// `orient wake --pairs`: the plain wake selection as JSON lines. Never
 /// records presentation. Returns the memory diagnostics, which belong to
 /// neither the pairs nor stdout.
@@ -7067,16 +7094,7 @@ async fn cmd_wake_pairs(
     .await?;
     let mut lines = String::new();
     for pair in wake_pairs(&selection, options.doing_limit, options.todo_limit) {
-        let mut object = serde_json::json!({
-            "command": pair.command,
-            "output": pair.output,
-        });
-        if let Some(range) = pair.range {
-            object["range"] = serde_json::Value::String(range);
-        }
-        if pair.sealed {
-            object["sealed"] = serde_json::Value::Bool(true);
-        }
+        let object = serialize_wake_pair(&pair);
         lines.push_str(&serde_json::to_string(&object)?);
         lines.push('\n');
     }
@@ -7171,6 +7189,7 @@ mod tests {
                 recall: command.clone(),
                 body: Some(text.into()),
                 sealed: false,
+                sealed_level: None,
             };
             let selection = WakeSelection {
                 cover: CoverReport {
@@ -7201,23 +7220,25 @@ mod tests {
     /// is sealed. One without a body prints no pair and leaves the run whole.
     #[test]
     fn finished_entries_become_a_leading_run_of_sealed_recalls() {
-        let entry = |k: u8, sealed: bool, body: &str| crate::memory_cover::CoverEntry {
-            start: "2026-01-01T00:00:00".into(),
-            end: "2026-01-01T01:00:00".into(),
-            chunk: Id::new([k; 16]).unwrap(),
-            recall: "memory 2026-01-01T00:00:00..2026-01-01T01:00:00".into(),
-            body: Some(body.into()),
-            sealed,
-        };
+        let entry =
+            |k: u8, sealed_level: Option<u32>, body: &str| crate::memory_cover::CoverEntry {
+                start: "2026-01-01T00:00:00".into(),
+                end: "2026-01-01T01:00:00".into(),
+                chunk: Id::new([k; 16]).unwrap(),
+                recall: "memory 2026-01-01T00:00:00..2026-01-01T01:00:00".into(),
+                body: Some(body.into()),
+                sealed: sealed_level.is_some(),
+                sealed_level,
+            };
         let selection = WakeSelection {
             cover: crate::memory_cover::CoverReport {
                 text: String::new(),
                 diagnostics: vec![],
                 entries: vec![
-                    entry(1, true, "old"),
-                    entry(2, true, ""),
-                    entry(3, true, "older than a day"),
-                    entry(4, false, "now"),
+                    entry(1, Some(2), "old"),
+                    entry(2, Some(1), ""),
+                    entry(3, Some(0), "older than a day"),
+                    entry(4, None, "now"),
                 ],
             },
             topic: Default::default(),
@@ -7225,11 +7246,109 @@ mod tests {
             goals: "Goals:\n".into(),
             presented: None,
         };
-        let sealed: Vec<bool> = wake_pairs(&selection, 5, 5)
+        let pairs = wake_pairs(&selection, 5, 5);
+        let sealed: Vec<(bool, Option<u32>)> = pairs
             .iter()
-            .map(|pair| pair.sealed)
+            .map(|pair| (pair.sealed, pair.sealed_level))
             .collect();
-        assert_eq!(sealed, [true, true, false, false]);
+        assert_eq!(
+            sealed,
+            [
+                (true, Some(2)),
+                (true, Some(0)),
+                (false, None),
+                (false, None),
+            ]
+        );
+    }
+
+    /// Multi-level sealed recalls serialize both `"sealed": true` and
+    /// `"sealed_level": <u32>` monotonically; bodyless finished entries drop
+    /// cleanly; unsealed recalls, beliefs, topic pages, and goals carry neither.
+    #[test]
+    fn wake_pairs_serialize_sealed_levels_and_omit_them_on_non_sealed_pairs() {
+        let entry = |k: u8, sealed_level: Option<u32>, body: Option<&str>| {
+            crate::memory_cover::CoverEntry {
+                start: "2026-01-01T00:00:00".into(),
+                end: "2026-01-01T01:00:00".into(),
+                chunk: Id::new([k; 16]).unwrap(),
+                recall: "memory 2026-01-01T00:00:00..2026-01-01T01:00:00".into(),
+                body: body.map(str::to_owned),
+                sealed: sealed_level.is_some(),
+                sealed_level,
+            }
+        };
+        let belief_id = Id::new([0x21; 16]).unwrap();
+        let topic_id = Id::new([0x22; 16]).unwrap();
+        let selection = WakeSelection {
+            cover: crate::memory_cover::CoverReport {
+                text: String::new(),
+                diagnostics: vec![],
+                entries: vec![
+                    entry(1, Some(3), Some("coarse era")),
+                    entry(2, Some(3), None),
+                    entry(3, Some(2), Some("")),
+                    entry(4, Some(2), Some("mid bucket")),
+                    entry(5, Some(0), Some("young finished")),
+                    entry(6, None, Some("open piece")),
+                ],
+            },
+            beliefs: Some(knowledge_model::CoverBeliefs {
+                beliefs: vec![knowledge_model::CoverBelief {
+                    revision: belief_id,
+                    title: "Standing belief".into(),
+                    content: "Belief body.".into(),
+                    sole_head: true,
+                    show: Some("# Standing belief\n\nBelief body.\n".into()),
+                }],
+                unreadable: vec![],
+            }),
+            topic: knowledge_model::recall::TopicReadings {
+                pages: vec![(topic_id, "# Topic page\n\nTopic body.\n".into())],
+                charge: 0,
+                skipped: vec![],
+            },
+            goals: "Goals:\n".into(),
+            presented: None,
+        };
+
+        let objects: Vec<serde_json::Value> = wake_pairs(&selection, 5, 5)
+            .iter()
+            .map(serialize_wake_pair)
+            .collect();
+        // 3 sealed recalls + 1 unsealed recall + 1 belief + 1 topic page + 1 goals = 7
+        assert_eq!(objects.len(), 7);
+
+        let sealed_levels: Vec<u64> = objects[..3]
+            .iter()
+            .map(|obj| {
+                assert_eq!(obj.get("sealed"), Some(&serde_json::Value::Bool(true)));
+                obj.get("sealed_level")
+                    .and_then(serde_json::Value::as_u64)
+                    .expect("sealed recall carries integer sealed_level")
+            })
+            .collect();
+        assert_eq!(sealed_levels, [3, 2, 0]);
+        assert!(sealed_levels.windows(2).all(|w| w[0] >= w[1]));
+
+        // Unsealed recall, belief, topic page, and goals omit both markers.
+        for obj in &objects[3..] {
+            assert!(obj.get("sealed").is_none(), "unexpected sealed on {obj}");
+            assert!(
+                obj.get("sealed_level").is_none(),
+                "unexpected sealed_level on {obj}"
+            );
+        }
+        assert!(objects[3]["range"].is_string());
+        assert!(objects[4]["command"]
+            .as_str()
+            .unwrap()
+            .starts_with("knowledge show "));
+        assert!(objects[5]["command"]
+            .as_str()
+            .unwrap()
+            .starts_with("knowledge show --exact "));
+        assert_eq!(objects[6]["command"], goals_command(5, 5));
     }
 
     /// Project receipt facts the way the live path does, so tests exercise the

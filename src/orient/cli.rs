@@ -114,8 +114,11 @@ enum Command {
     /// `{"command": ..., "output": ...}` object per line (a memory recall also
     /// carries `"range": "<from>..<to>"`, the memory's range as the cover
     /// prints it, for the harness's own bookkeeping: a `memory <id>` recall
-    /// prints no time; and a leading run of recalls carries `"sealed": true`,
-    /// those that stand in finished pieces of the cover), for a harness that
+    /// prints no time; and a leading run of recalls carries `"sealed": true`
+    /// and `"sealed_level": <u32>`, those that stand in finished pieces of the
+    /// cover, where larger levels are older/coarser buckets and `0` is the
+    /// youngest finished bucket, non-increasing in oldest-first order), for a
+    /// harness that
     /// wakes a model from commands rather than a pasted document: first one
     /// recall per cover entry, `memory <from>..<to>` when memory's range lookup
     /// selects exactly that memory and `memory <id>` otherwise (always for a

@@ -1798,9 +1798,11 @@ fn parse_pairs(stdout: &[u8]) -> Vec<(String, String)> {
 }
 
 /// Every line: exactly `command` and `output`, plus `range` on exactly the
-/// memory recalls, and `"sealed": true` on a leading run of them.
+/// memory recalls, and `"sealed": true` plus a non-increasing `"sealed_level"`
+/// bucket integer on a leading run of them.
 fn parse_pairs_with_ranges(stdout: &[u8]) -> Vec<(String, String, Option<String>)> {
     let mut sealing = true;
+    let mut last_level: Option<u64> = None;
     std::str::from_utf8(stdout)
         .unwrap()
         .lines()
@@ -1811,11 +1813,24 @@ fn parse_pairs_with_ranges(stdout: &[u8]) -> Vec<(String, String, Option<String>
             let recall = object["command"].as_str().unwrap().starts_with("memory ");
             let sealed = object.get("sealed").is_some();
             assert!(!sealed || (sealing && object["sealed"] == true), "{line}");
+            if sealed {
+                let level = object
+                    .get("sealed_level")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_else(|| panic!("sealed recall missing u64 sealed_level: {line}"));
+                if let Some(prev) = last_level {
+                    assert!(
+                        level <= prev,
+                        "sealed_level must be non-increasing ({level} > {prev}): {line}"
+                    );
+                }
+                last_level = Some(level);
+            }
             sealing = sealed;
             assert_eq!(
                 object.keys().collect::<Vec<_>>(),
                 match (recall, sealed) {
-                    (true, true) => vec!["command", "output", "range", "sealed"],
+                    (true, true) => vec!["command", "output", "range", "sealed", "sealed_level"],
                     (true, false) => vec!["command", "output", "range"],
                     _ => vec!["command", "output"],
                 },

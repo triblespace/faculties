@@ -710,6 +710,16 @@ pub struct ReplayRow {
     pub first: Option<(i128, i128)>,
     pub changed_at: Option<(i128, i128)>,
     pub unobserved_classes: usize,
+    /// Whether the emitted cover differed from the previous replay step.
+    pub cover_changed: bool,
+    /// Characters reused from the previous step's single-head sealed boundary
+    /// (`[prev_finished]`), or `0` if that prefix did not match.
+    pub sealed_single_kept: usize,
+    /// Characters reused from the deepest matching boundary in the previous
+    /// step's per-level sealed boundaries, or `0` if none matched.
+    pub sealed_multi_kept: usize,
+    /// Number of distinct sealed bucket boundaries on this step's cover.
+    pub sealed_boundaries: usize,
 }
 
 /// One replay sampling quantum: about 4.55 hours, historically the resident's
@@ -755,6 +765,8 @@ pub fn replay_cover<B: BlobStoreGet, P: TriblePattern>(
     let step_ns = step_units.max(1) * REPLAY_QUANTUM_NS;
     let mut previous: Vec<usize> = Vec::new();
     let mut prev_used = 0usize;
+    let mut prev_finished = 0usize;
+    let mut prev_boundaries: Vec<usize> = Vec::new();
     for k in (0..=steps).rev() {
         let point = latest_observation - (k as i128) * step_ns;
         let mut map: Vec<usize> = Vec::new();
@@ -788,6 +800,28 @@ pub fn replay_cover<B: BlobStoreGet, P: TriblePattern>(
         if changed_at.is_none() && previous.is_empty() {
             changed_at = cover.first().map(|&i| (spans[i].0, spans[i].1));
         }
+        let cover_changed = cover != previous;
+        let prefix_match_chars = |boundary: usize| -> Option<usize> {
+            if boundary == 0 || boundary > previous.len() || boundary > cover.len() {
+                return None;
+            }
+            if cover[..boundary] == previous[..boundary] {
+                Some(
+                    cover[..boundary]
+                        .iter()
+                        .fold(0usize, |acc, &i| acc.saturating_add(costs[i])),
+                )
+            } else {
+                None
+            }
+        };
+        let sealed_single_kept = prefix_match_chars(prev_finished).unwrap_or(0);
+        let sealed_multi_kept = prev_boundaries
+            .iter()
+            .rev()
+            .find_map(|&b| prefix_match_chars(b))
+            .unwrap_or(0);
+        let boundaries = cut.sealed_boundaries();
         rows.push(ReplayRow {
             observed_now: point,
             semantic_now,
@@ -799,9 +833,15 @@ pub fn replay_cover<B: BlobStoreGet, P: TriblePattern>(
             first: cover.first().map(|&i| (spans[i].0, spans[i].1)),
             changed_at,
             unobserved_classes,
+            cover_changed,
+            sealed_single_kept,
+            sealed_multi_kept,
+            sealed_boundaries: boundaries.len(),
         });
         previous = cover;
         prev_used = cut.used;
+        prev_finished = cut.finished;
+        prev_boundaries = boundaries;
     }
     Ok(rows)
 }
@@ -849,6 +889,11 @@ pub struct CoverEntry {
     /// Such entries lead the cover and stay as they are between wakes, so a
     /// consumer can keep them as one prefix.
     pub sealed: bool,
+    /// Bucket level (`0` = youngest finished bucket, larger = older/coarser
+    /// bucket) for a finished entry, or `None` for an open-piece entry.
+    /// Always `Some(_)` iff `sealed` is `true`, and non-increasing across
+    /// the leading sealed entries.
+    pub sealed_level: Option<u32>,
 }
 
 fn unscorable_warning(label: &str, unscorable: &[Id]) -> Option<String> {
@@ -1121,6 +1166,7 @@ where
     let cut = select_recollection_cut(&spans, &costs, &class_eligible, budget_chars);
     let used = cut.used;
     let finished = cut.finished;
+    let finished_levels = cut.finished_levels;
     let cover = cut.cover;
 
     // The selected order is the emitted order, and that is time order. Ranges
@@ -1203,13 +1249,15 @@ where
         } else {
             format!("memory {id:x}")
         };
+        let sealed_level = (at < finished).then(|| finished_levels[at]);
         entries.push(CoverEntry {
             chunk: id,
             recall,
             start,
             end,
             body,
-            sealed: at < finished,
+            sealed: sealed_level.is_some(),
+            sealed_level,
         });
     }
     let fill = if budget_chars == 0 {
@@ -1949,6 +1997,79 @@ mod recollection_tests {
         assert!(
             silent_life_quarters(&spans, &[0]).is_empty(),
             "a broad selected arc makes the instrument quiet; it is not forced into selection"
+        );
+    }
+
+    #[test]
+    fn render_and_replay_expose_monotonic_sealed_levels_and_multi_boundary_reuse() {
+        use crate::memory::{chunk_fragment, ChunkDraft, ChunkDraftContent};
+        use triblespace::core::blob::MemoryBlobStore;
+        use triblespace::core::repo::SnapshotSource;
+
+        let point = |key: i128| {
+            let epoch = key_to_epoch(key);
+            (epoch, epoch).try_to_inline().unwrap()
+        };
+        let hour = 3600 * 1_000_000_000_i128;
+        let base: i128 = 20_000 * 24 * hour + 123_456_789;
+        let mut facts = TribleSet::new();
+        let mut blobs = MemoryBlobStore::new();
+        // 45 days of 6-hour memories so multiple buckets fold during replay.
+        for k in 0..(45 * 4) {
+            let start = base + k * 6 * hour;
+            let end = start + 6 * hour;
+            let (fragment, _) = chunk_fragment(ChunkDraft {
+                content: ChunkDraftContent::Text(format!("journal entry {k:04}.")),
+                start_at: point(start),
+                end_at: point(end),
+                tags: BTreeSet::new(),
+                references: BTreeSet::new(),
+                about_exec_result: None,
+                about_archive_message: None,
+                observed_at: BTreeSet::from([point(end)]),
+                aliases: BTreeSet::new(),
+            })
+            .unwrap();
+            let (chunk_facts, chunk_blobs) = fragment.into_facts_and_blobs();
+            facts += chunk_facts;
+            blobs.union(chunk_blobs);
+        }
+        let reader = blobs.snapshot().unwrap();
+        let report =
+            render_cover_report(&facts, &reader, &CoverOpts::plain(8_000), &mut |_| Ok(None))
+                .unwrap();
+
+        let mut seen_unsealed = false;
+        let mut levels = Vec::new();
+        for entry in &report.entries {
+            assert_eq!(entry.sealed, entry.sealed_level.is_some());
+            if let Some(level) = entry.sealed_level {
+                assert!(!seen_unsealed, "sealed entries must lead the cover");
+                levels.push(level);
+            } else {
+                seen_unsealed = true;
+            }
+        }
+        assert!(levels.len() > 5);
+        assert!(levels.windows(2).all(|w| w[0] >= w[1]));
+        assert!(
+            levels.first().copied().unwrap_or(0) > levels.last().copied().unwrap_or(0),
+            "expected multiple distinct sealed levels, got {levels:?}"
+        );
+
+        let rows = replay_cover(&facts, &reader, 8_000, 0, 80, 1).unwrap();
+        assert!(rows.len() > 40);
+        let mut rescued = 0usize;
+        for row in rows.iter().skip(1) {
+            assert!(row.sealed_single_kept <= row.sealed_multi_kept);
+            assert!(row.sealed_multi_kept <= row.kept);
+            if row.cover_changed && row.sealed_single_kept == 0 && row.sealed_multi_kept > 0 {
+                rescued += 1;
+            }
+        }
+        assert!(
+            rescued > 0,
+            "multi-boundary replay should rescue at least one fold transition where single-head resets"
         );
     }
 }
