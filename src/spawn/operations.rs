@@ -11074,6 +11074,178 @@ mod tests {
         );
     }
 
+    /// A fed agy resident whose conversation is past its limit, transcript
+    /// only: no result event was written for its last turn.
+    fn agy_at_limit_without_result(f: &Fixture, name: &str) -> Launched {
+        let mut request = named(f, &format!("Resident {name} going on."), name, true);
+        request.provider = Provider::Agy;
+        let launched = f.spawn.run(&request).unwrap();
+        let _ = std::fs::remove_file(&launched.report);
+        let path = agy_transcript(
+            &agy_home_of(f, name),
+            "c-1",
+            &[agy_line(0, 0), agy_line(1, 50_000), agy_line(2, 400_000)],
+            "",
+        );
+        // Changed after the run started, as a live conversation is.
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() + Duration::from_secs(1))
+            .unwrap();
+        launched
+    }
+
+    #[test]
+    fn a_life_at_its_limit_with_no_result_event_still_goes_on() {
+        let f = fixture();
+        let first = agy_at_limit_without_result(&f, "noresult-test");
+        set_unit(&f, "deactivating");
+        settle_as(&f, &first, clean()).unwrap();
+        let run = newest_run(&f.spawn, &first);
+        assert_eq!(run.life_occupancy, [400_000]);
+        assert_eq!(run.source_locator, ["session/c-1"]);
+        assert_eq!(f.launcher.waiters.lock().unwrap().len(), 1);
+        set_unit(&f, "inactive");
+        let NextLife::Started(second) = next(&f, "noresult-test", first.run).unwrap() else {
+            panic!("no next life started");
+        };
+        assert_eq!(second.persona, first.persona);
+        assert_eq!(newest_run(&f.spawn, &second).previous_life, [first.run]);
+    }
+
+    /// agy's own result when the life-limit hook ended the turn (agy 1.5.20,
+    /// probed on sky 29 Nov 2026: status ERROR, the hook's message as the
+    /// error, exit 3).
+    fn hook_ended(error: &str) -> String {
+        serde_json::json!({"event": "result", "result": {
+            "conversation_id": "c-1", "status": "ERROR", "response": "",
+            "error": error, "num_turns": 3, "finished_reason": "error",
+            "usage": {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0,
+                      "cache_read_tokens": 0, "total_tokens": 0}}})
+        .to_string()
+            + "\n"
+    }
+
+    #[test]
+    fn a_life_the_limit_hook_ended_is_a_clean_end_at_its_limit() {
+        let f = fixture();
+        let first = agy_at_limit_without_result(&f, "hookend-test");
+        std::fs::write(
+            &first.report,
+            hook_ended("zooid life limit: this life ends here, its conversation archived"),
+        )
+        .unwrap();
+        set_unit(&f, "deactivating");
+        settle_as(&f, &first, Exit::from_systemd("exited", "3", "exit-code")).unwrap();
+        let run = newest_run(&f.spawn, &first);
+        assert_eq!(run.exit_code, [3], "the exit is kept as it was");
+        assert!(ended_clean(&run, false), "{}", describe_end(&run));
+        assert_eq!(f.launcher.waiters.lock().unwrap().len(), 1);
+        let told = f.told("hookend-test");
+        assert!(told.contains("Its next life starts by itself"), "{told}");
+        set_unit(&f, "inactive");
+        assert!(matches!(
+            next(&f, "hookend-test", first.run).unwrap(),
+            NextLife::Started(_)
+        ));
+    }
+
+    #[test]
+    fn an_exit_without_the_limit_marker_or_below_the_limit_stays_an_unclean_end() {
+        for (case, error, over, exit) in [
+            (
+                "other-error",
+                "quota exhausted",
+                true,
+                Exit::from_systemd("exited", "3", "exit-code"),
+            ),
+            (
+                "signal",
+                "zooid life limit: this life ends here",
+                true,
+                Exit::from_systemd("killed", "TERM", "signal"),
+            ),
+            (
+                "under-limit",
+                "zooid life limit: this life ends here",
+                false,
+                Exit::from_systemd("exited", "3", "exit-code"),
+            ),
+        ] {
+            let f = fixture();
+            let name = format!("{case}-test");
+            let first = agy_at_limit_without_result(&f, &name);
+            if !over {
+                agy_transcript(
+                    &agy_home_of(&f, &name),
+                    "c-1",
+                    &[agy_line(0, 0), agy_line(1, 50_000)],
+                    "",
+                );
+            }
+            std::fs::write(&first.report, hook_ended(error)).unwrap();
+            set_unit(&f, "inactive");
+            settle_as(&f, &first, exit).unwrap();
+            let run = newest_run(&f.spawn, &first);
+            assert!(!ended_clean(&run, false), "{case}: {}", describe_end(&run));
+            assert!(f.launcher.waiters.lock().unwrap().is_empty(), "{case}");
+            assert!(next(&f, &name, first.run).is_err(), "{case}");
+            assert_eq!(f.launcher.started.lock().unwrap().len(), 1, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_next_life_is_told_its_predecessor_and_how_to_read_it() {
+        let f = fixture();
+        let first = resident_life(&f, "pred-test", &[50_000, 400_000], clean());
+        let opening = std::fs::read_to_string(f.spawn.launch.file("pred-test", "prompt")).unwrap();
+        assert!(!opening.contains("Your previous life"), "{opening}");
+        set_unit(&f, "inactive");
+        let NextLife::Started(second) = next(&f, "pred-test", first.run).unwrap() else {
+            panic!("no next life started");
+        };
+        let prompt = std::fs::read_to_string(f.spawn.launch.file("pred-test", "prompt")).unwrap();
+        assert_eq!(
+            newest_run(&f.spawn, &second).prompt,
+            [super::super::text_handle(&prompt)]
+        );
+        assert!(prompt.contains(&format!("run {:x}", first.run)), "{prompt}");
+        assert!(
+            prompt.contains("`archive thread session/c-1 --tail "),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("memories") && prompt.contains("knowledge"),
+            "{prompt}"
+        );
+        // Who it is comes first, then its previous life, then the brief.
+        let at = |needle: &str| prompt.find(needle).unwrap();
+        assert!(at("# Who you are") < at("Your previous life"));
+        assert!(at("Your previous life") < at("# Brief"));
+        // Nothing asks it to report on the ended life.
+        assert!(!prompt.contains("closing reply"), "{prompt}");
+    }
+
+    #[test]
+    fn a_rest_recorded_after_a_clean_end_still_stops_the_next_life() {
+        let f = fixture();
+        let first = resident_life(&f, "late-rest", &[50_000, 400_000], clean());
+        assert_eq!(f.launcher.waiters.lock().unwrap().len(), 1);
+        f.spawn
+            .declare(&super::super::DeclareRequest {
+                name: "late-rest".to_owned(),
+                place: super::super::PlaceWish::At(super::super::Place::Rest),
+                model_spec: None,
+                model_label: None,
+                reason: None,
+                persona: "agent-cc".to_owned(),
+            })
+            .unwrap();
+        set_unit(&f, "inactive");
+        let error = format!("{:#}", next(&f, "late-rest", first.run).unwrap_err());
+        assert!(error.contains("told to rest"), "{error}");
+        assert_eq!(f.launcher.started.lock().unwrap().len(), 1);
+    }
+
     #[test]
     fn a_resident_that_failed_or_ended_early_is_reported_not_restarted() {
         let f = fixture();
@@ -11486,9 +11658,8 @@ mod tests {
         agy_transcript(&home, "c-now", &[agy_line(0, 0), agy_line(1, 450_000)], "");
         let (end, texts) = feed_once(&spawn, "life-test", launched.run, 5);
         assert_eq!(end, FeedEnd::LifeOver);
-        // The prompt, then the life's end, and no news.
-        assert_eq!(texts.len(), 2, "{texts:?}");
-        assert_eq!(texts[1], super::super::agy::life_over_input());
+        // The prompt, and nothing after it: no closing turn, no news.
+        assert_eq!(texts.len(), 1, "{texts:?}");
 
         // The agent is gone: the first write fails.
         struct Closed;

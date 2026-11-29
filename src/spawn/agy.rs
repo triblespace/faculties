@@ -861,13 +861,12 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("400000 of 512000"));
-        let told = hook_answer(AgyHook::Invocation, Some(&over), || None).unwrap();
-        let text = told["injectSteps"][0]["systemMessage"]["systemMessage"]
-            .as_str()
-            .unwrap();
-        assert!(text.contains("Write your report now"), "{text}");
-        assert!(told.get("terminationBehavior").is_none());
-        // Too full for even the report: stop before the model call.
+        // Running out of context is not a goodbye: nothing asks for a
+        // report or a closing reply, and the life ends before the next
+        // model call, with the fixed marker settlement reads.
+        let reason = denied["reason"].as_str().unwrap();
+        assert!(!reason.to_lowercase().contains("report"), "{reason}");
+        assert!(!reason.contains("closing reply"), "{reason}");
         let full = life(
             &[Call {
                 step: 1,
@@ -877,8 +876,21 @@ mod tests {
             }],
             DEFAULT_WINDOW,
         );
-        let stopped = hook_answer(AgyHook::Invocation, Some(&full), || None).unwrap();
-        assert_eq!(stopped["terminationBehavior"], "terminate");
+        for life in [&over, &full] {
+            let stopped = hook_answer(AgyHook::Invocation, Some(life), || None).unwrap();
+            assert_eq!(stopped["terminationBehavior"], "terminate", "{stopped}");
+            let steps = stopped["injectSteps"].as_array().unwrap();
+            assert_eq!(steps.len(), 1, "{stopped}");
+            let said = steps[0]["errorMessage"]["userMessage"].as_str().unwrap();
+            assert!(said.starts_with("zooid life limit:"), "{said}");
+            assert!(!said.to_lowercase().contains("report"), "{said}");
+            // Unread news is not read for a life that ends here.
+            let never = || -> Option<serde_json::Value> { panic!("inbox read") };
+            assert_eq!(
+                hook_answer(AgyHook::Invocation, Some(life), never),
+                Some(stopped)
+            );
+        }
         // A life that is over ends even with messages unread.
         let unread = || Some(serde_json::json!({"decision": "block", "reason": "unread"}));
         assert_eq!(hook_answer(AgyHook::Stop, Some(&over), unread), None);
