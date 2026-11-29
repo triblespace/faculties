@@ -14,6 +14,25 @@ All notable changes to this project will be documented in this file.
   before. `memory show` and `knowledge show` print the writer when there is
   one; the cover, the wake and Knowledge readings are unchanged. Goal notes
   already record their persona as `board::by` and are left as they are.
+- A resident's life that runs out of context is no longer asked for a
+  report (JP, 29 Nov: running out is not an end). At its limit the agy hook
+  ends the run before the next model call with the fixed marker `zooid life
+  limit:`, refuses tools without asking for anything, and the feeder closes
+  the input without a closing turn. agy reports that termination as status
+  ERROR, exit 3; settlement counts such a run as a clean end at its limit
+  only when agy's own result carries the marker, the process exited without
+  a signal and the transcript measured past its limit, so its next life
+  starts. A life whose result event is missing is measured from its
+  conversation all the same. The next life's first input names its
+  predecessor (run, conversation locator) and the exact `archive thread
+  <locator> --tail 40` read of what has not become memories or knowledge.
+  Notices call such a life's final text its last reply.
+- `zooid despawn [NAME] [--report TEXT|@PATH]` (MCP `zooid_despawn`): a
+  zooid's own goodbye when its purpose is fulfilled, or its spawner's. It
+  records the rest `zooid declare --rest` records, tagged a despawn, with the
+  optional report; nothing asks for one. A fed life's input closes on a
+  despawn made during it, and no next life starts. `declare --rest` is
+  unchanged.
 
 - Dashboard capture metadata includes the existing Priority game card, so
   subsequent pages keep their actual card names and the final Schemas page

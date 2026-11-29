@@ -93,6 +93,25 @@ pub const OUTCOME_TERMINAL: Id = id_hex!("A23987DE98AE18530D7CC04A2E78B432");
 /// `19F3B0C6CB649C6EBB17C9D3517700C3`.
 pub const TAG_RESIDENT_RUN: Id = id_hex!("19F3B0C6CB649C6EBB17C9D3517700C3");
 
+/// Tag of a resident run that its own life-limit hook ended: agy's result
+/// carried the hook's fixed marker, the run exited (no signal), and its
+/// transcript measured past its life limit. Written only by settlement,
+/// and read only by `ended_clean`, which counts such a run as a clean end
+/// at its limit whatever its exit number.
+///
+/// Minted with `trible genid` on 2026-11-29:
+/// `E94708BFD665E0BE05542D0F93727815`.
+pub const TAG_LIMIT_ENDED_RUN: Id = id_hex!("E94708BFD665E0BE05542D0F93727815");
+
+/// Tag of a declaration that is a despawn: the zooid at rest by its own
+/// word, or its spawner's, saying its purpose is fulfilled. An annotation
+/// beside the place at rest, outside the declaration's identity core; the
+/// declaration's `report` annotation is the optional report.
+///
+/// Minted with `trible genid` on 2026-11-29:
+/// `C8070539C436F2D7952D44DB244ADAA7`.
+pub const TAG_DESPAWN: Id = id_hex!("C8070539C436F2D7952D44DB244ADAA7");
+
 /// Kind marker of a declaration of where and how a zooid lives.
 ///
 /// Minted with `trible genid` on 2026-11-24:
@@ -140,7 +159,8 @@ pub mod spawn {
         "05D4D795629D5F72AAC6205C62320DDD" as result: inlineencodings::Handle<blobencodings::UTF8String>;
         /// The signal that ended the main process, when one did (`KILL`, `TERM`, ...).
         "17CFAFF638D79C65700F04D24EE60411" as signal: inlineencodings::Handle<blobencodings::UTF8String>;
-        /// The zooid's final reply: claude's stdout.
+        /// The zooid's final reply: claude's stdout, the last reply of a resident
+        /// life. On a despawn declaration, the optional report it gave.
         "B7536194BBE4B9F40322AE7DB2107528" as report: inlineencodings::Handle<blobencodings::UTF8String>;
         /// The message settlement sent the spawner, once it was sent. A run
         /// that has one is not messaged again by a repeated settlement.
