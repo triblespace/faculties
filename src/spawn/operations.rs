@@ -2980,10 +2980,12 @@ impl Spawn {
                 Provider::Agy => format!("{provider_reason}; {}", agy_resume.reason),
                 _ => provider_reason.clone(),
             };
-            // A resident's fresh life starts only once its previous life is
+            // A zooid that goes on (its persona is live, adopted by this
+            // launch) starts a fresh life only once its previous life is
             // archived: what it lived is in the archive before a new context
-            // forgets it.
-            if agy_resume.conversation.is_none() {
+            // forgets it. One woken from rest (a retired persona revived)
+            // starts fresh. Which kind of zooid it is plays no part.
+            if !revived && agy_resume.conversation.is_none() {
                 if let Err(why) = self.previous_life_archived(persona) {
                     bail!("{name}'s next life was not started: {why}");
                 }
@@ -7972,10 +7974,13 @@ mod tests {
     }
 
     #[test]
-    fn settle_records_the_end_messages_the_spawner_and_retires_the_persona() {
+    fn settle_records_the_end_messages_the_spawner_and_keeps_the_persona() {
         let f = fixture();
         let launched = f.spawn.run(&f.request("Settle me.")).unwrap();
         std::fs::write(&launched.report, "All done.\n").unwrap();
+        // Its conversation, so its life is archived before the next.
+        let session = claude_session_in_script(&f, &launched).unwrap();
+        claude_transcript(&f, &session, "All done.");
         let settled = f
             .spawn
             .settle(&SettleRequest {
@@ -9731,6 +9736,7 @@ mod tests {
             .unwrap();
         let thread = archive_thread(&f, "session/c-1");
         assert!(thread.contains("reply at 400000"), "{thread}");
+        set_unit(&f, "inactive");
         let third = f.spawn.run(&request).unwrap();
         assert_eq!(third.agy_resume.conversation, None);
         assert!(
@@ -10939,12 +10945,12 @@ mod tests {
             .run(&named(&f, "Live as agy.", "agy-test", true))
             .unwrap_err();
         assert!(format!("{error:#}").contains("is running"), "{error:#}");
-        // It woke as a window does: the untinted wake at the window's size,
-        // and it was told it is resident.
+        // It woke as a window does (the untinted wake at the window's size),
+        // and was told the one lifecycle every zooid has.
         let prompt = prompt_of(&f, 0);
         assert!(prompt.contains("STUB-WAKE untinted"), "{prompt}");
         assert!(
-            prompt.contains("a resident zooid of this colony"),
+            prompt.contains("Your persona outlives this run"),
             "{prompt}"
         );
         assert!(
