@@ -3079,9 +3079,13 @@ mod tests {
     fn serve_once(storage: &crate::storage::Storage) -> usize {
         storage
             .with_store(|store, signer, runtime| {
-                resident::serve(store, signer, runtime, |_, text| {
-                    Ok(Some(stand_in_embedding(text)))
-                })
+                resident::serve(
+                    store,
+                    signer,
+                    runtime,
+                    |_| true,
+                    |_, text| Ok(Some(stand_in_embedding(text))),
+                )
             })
             .unwrap()
     }

@@ -172,6 +172,34 @@ fn effective(wait: Duration) -> Duration {
     wait
 }
 
+/// Test-only: ask `text` of `identity` without writing the text itself, as
+/// a query whose bytes have not arrived here yet looks to the maintainer.
+#[cfg(test)]
+pub(crate) fn ask_without_text(storage: &Storage, identity: WemmIdentity, text: &str) -> Id {
+    let core = query_core(&identity, text.to_owned().to_blob().get_handle());
+    let query = core.root().expect("a query core has one root");
+    storage
+        .with_store(|store, signer, _| {
+            let collection = open(store, signer.verifying_key())?;
+            store
+                .commit(collection, signer, core)
+                .context("ask a query without its text")?;
+            Ok(())
+        })
+        .unwrap();
+    query
+}
+
+/// Test-only: whether this process tried to read `query`'s text and could
+/// not ([`serve`] names such a query once).
+#[cfg(test)]
+pub(crate) fn reported_unread(query: Id) -> bool {
+    UNREAD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&query)
+}
+
 /// `text`'s embedding by the model `identity` names, as the resident
 /// maintainer answers it: read if it is already answered (nothing written),
 /// else asked once and waited for at most `wait`. A refusal and a wait that
@@ -263,12 +291,25 @@ fn pending(facts: &TribleSet) -> Vec<Pending> {
 /// pending. An `Err` is a failure of this process, not of the text.
 pub type Embedded = Option<std::result::Result<Vec<f32>, String>>;
 
-/// Answer every pending query in the pile-local collection with `embed`,
-/// returning how many were answered.
+/// The queries whose text this process could not read and has said so, so
+/// that a text still missing is named once, not on every round. It feeds
+/// stderr only; what is answered never depends on it.
+static UNREAD: std::sync::Mutex<std::collections::BTreeSet<Id>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Answer every pending query in the pile-local collection whose model
+/// `serves` names with `embed`, returning how many were answered.
+///
+/// `serves` is asked first, so a query of a model this process does not
+/// serve is never read. A query whose text cannot be read here is skipped
+/// this round and stays pending (its text is missing, not refused, so
+/// nothing is committed for it); it is named once on stderr and answered
+/// when its bytes arrive. It never fails the other queries.
 pub fn serve(
     store: &mut FacultyStore,
     signer: &SigningKey,
     runtime: &Arc<tokio::runtime::Runtime>,
+    mut serves: impl FnMut(&WemmIdentity) -> bool,
     mut embed: impl FnMut(WemmIdentity, &str) -> Result<Embedded>,
 ) -> Result<usize> {
     let collection = open(store, signer.verifying_key())?;
@@ -284,7 +325,31 @@ pub fn serve(
         text,
     } in work
     {
-        let text: View<str> = snapshot.get(text).context("read a WeMM query's text")?;
+        if !serves(&identity) {
+            continue;
+        }
+        let text: View<str> = match snapshot.get(text) {
+            Ok(text) => {
+                UNREAD
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&query);
+                text
+            }
+            Err(error) => {
+                if UNREAD
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(query)
+                {
+                    eprintln!(
+                        "maintain: WeMM query {query:X} left pending: its text is not readable here ({:#})",
+                        anyhow::Error::new(error)
+                    );
+                }
+                continue;
+            }
+        };
         let Some(result) = embed(identity, text.as_ref())? else {
             continue;
         };
@@ -316,10 +381,11 @@ pub fn serve_session(
     session: &Session,
 ) -> Result<usize> {
     let bound = session.identity();
-    serve(store, signer, runtime, |identity, text| {
-        if identity != bound {
-            return Ok(None);
-        }
-        session.embed_query_text(text).map(Some)
-    })
+    serve(
+        store,
+        signer,
+        runtime,
+        |identity| *identity == bound,
+        |_, text| session.embed_query_text(text).map(Some),
+    )
 }

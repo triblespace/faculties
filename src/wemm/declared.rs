@@ -679,20 +679,23 @@ impl<B: Binder> Registration<B> {
         signer: &SigningKey,
         runtime: &Arc<tokio::runtime::Runtime>,
     ) -> Result<usize> {
-        super::resident::serve(store, signer, runtime, |identity, text| {
-            if !self.config.lists(&identity) {
-                return Ok(None);
-            }
-            let model = {
-                let mut state = self.state();
-                let Some(slot) = self.ensure_bound(&mut state, identity) else {
-                    return Ok(None);
+        super::resident::serve(
+            store,
+            signer,
+            runtime,
+            |identity| self.config.lists(identity),
+            |identity, text| {
+                let model = {
+                    let mut state = self.state();
+                    let Some(slot) = self.ensure_bound(&mut state, identity) else {
+                        return Ok(None);
+                    };
+                    state.bound[slot].model.clone()
                 };
-                state.bound[slot].model.clone()
-            };
-            let embedded = self.state().binder.embed_text(&model, text)?;
-            Ok(Some(embedded))
-        })
+                let embedded = self.state().binder.embed_text(&model, text)?;
+                Ok(Some(embedded))
+            },
+        )
     }
 
     /// The model and the member this pass found for `index`.

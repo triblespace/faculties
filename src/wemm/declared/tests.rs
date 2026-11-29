@@ -1250,3 +1250,77 @@ fn queries_of_a_listed_model_are_answered_and_others_stay_pending() {
     .unwrap();
     assert_eq!(answer.iter().position(|v| *v == 1.0), Some(25));
 }
+
+/// A query whose text cannot be read here is that query's own problem: the
+/// others are answered, the batch does not fail, and nothing is committed for
+/// it (its text is missing, not refused). When its bytes arrive it is
+/// answered like any other.
+#[test]
+fn an_unreadable_query_text_stays_pending_and_the_others_are_answered() {
+    let fixture = Fixture::new(1);
+    let model = identity(1, GB10_NATIVE_BF16_PROFILE);
+    let (daemon, log) = fixture.maintainer(config(1, &[model]), vec![]);
+    crate::wemm::resident::ask_without_text(&fixture.storage, model, "its bytes are elsewhere");
+    let ask = |text| {
+        crate::wemm::resident::with_wait(Duration::ZERO, || {
+            crate::wemm::resident::text_embedding(&fixture.storage, model, text, Duration::ZERO)
+        })
+    };
+    assert!(ask("asked with its text").is_err(), "nothing answered yet");
+    let serve = || {
+        fixture.storage.with_store(|store, signer, runtime| {
+            daemon.upkeep.other().serve_queries(store, signer, runtime)
+        })
+    };
+    assert_eq!(serve().unwrap(), 1);
+    assert_eq!(
+        log.lock().unwrap().embedded,
+        vec![(model, "asked with its text".to_owned())]
+    );
+    // Still pending, not refused: asking again writes the text, as an asker
+    // whose bytes arrive late does, and the next round answers it.
+    let pending = ask("its bytes are elsewhere").unwrap_err();
+    assert!(
+        pending
+            .to_string()
+            .contains("no WeMM query embedding within"),
+        "{pending:#}"
+    );
+    assert_eq!(serve().unwrap(), 1);
+    assert!(ask("its bytes are elsewhere").is_ok());
+    assert!(ask("asked with its text").is_ok());
+}
+
+/// Whether a query's model is served is decided before its text is read: an
+/// unreadable text of a model this maintainer does not list is not read at
+/// all (no failed read is reported for it), and one of a listed model is
+/// read, found missing, and binds nothing.
+#[test]
+fn an_unreadable_text_of_an_unserved_model_is_not_read_and_binds_nothing() {
+    let fixture = Fixture::new(1);
+    let listed_model = identity(1, GB10_NATIVE_BF16_PROFILE);
+    let unlisted = identity(2, GB10_NATIVE_BF16_PROFILE);
+    let (daemon, log) = fixture.maintainer(config(1, &[listed_model]), vec![]);
+    let serve = || {
+        fixture.storage.with_store(|store, signer, runtime| {
+            daemon.upkeep.other().serve_queries(store, signer, runtime)
+        })
+    };
+    let other =
+        crate::wemm::resident::ask_without_text(&fixture.storage, unlisted, "of another model");
+    assert_eq!(serve().unwrap(), 0);
+    assert!(
+        !crate::wemm::resident::reported_unread(other),
+        "the text of a model not served was read"
+    );
+    let own = crate::wemm::resident::ask_without_text(
+        &fixture.storage,
+        listed_model,
+        "of the listed model",
+    );
+    assert_eq!(serve().unwrap(), 0);
+    assert!(crate::wemm::resident::reported_unread(own));
+    assert!(!crate::wemm::resident::reported_unread(other));
+    assert!(daemon.bound().is_empty(), "{:?}", daemon.bound());
+    assert!(log.lock().unwrap().embedded.is_empty());
+}

@@ -98,12 +98,15 @@ pub fn run_until_replaced_or_due(
 }
 
 /// [`run_until_replaced_or_due`] that also runs the cheap `between` after
-/// each pass and then whenever the pile has grown since `between` last ran,
-/// looking every `tick`. Passes keep their own cadence: the pile is compared
-/// with the length before the last pass only every `poll`, so a growth
-/// `between` answers (or causes) does not bring the next pass forward. What
-/// the WeMM maintainer answers queries with between its upkeep passes
-/// (`crate::wemm::resident`).
+/// each pass and then whenever the pile has grown since `between` last
+/// began, looking every `tick`. As for a pass, the length is taken before
+/// `between`, so a write that lands while it runs (another asker's query,
+/// after its snapshot) runs it again on the next tick, and its own writes
+/// run it once more, which finds nothing to do. Passes keep their own
+/// cadence: the pile is compared with the length before the last pass only
+/// every `poll`, so a growth `between` answers (or causes) does not bring
+/// the next pass forward. What the WeMM maintainer answers queries with
+/// between its upkeep passes (`crate::wemm::resident`).
 pub fn run_until_replaced_serving(
     path: &Path,
     bound: &BackingIdentity,
@@ -119,10 +122,10 @@ pub fn run_until_replaced_serving(
         };
         let due = pass()?;
         let mut look = Instant::now() + poll;
-        between()?;
         let Some(mut served) = bound.observe(path)? else {
             return Ok(());
         };
+        between()?;
         loop {
             let now = Instant::now();
             let mut until = look.min(now + tick);
@@ -134,11 +137,8 @@ pub fn run_until_replaced_serving(
                 return Ok(());
             };
             if bytes != served {
+                served = bytes;
                 between()?;
-                match bound.observe(path)? {
-                    Some(after) => served = after,
-                    None => return Ok(()),
-                }
             }
             let now = Instant::now();
             if now >= look {
@@ -301,21 +301,110 @@ mod tests {
         assert!(error.to_string().contains("shrank"), "{error:#}");
     }
 
-    /// Between passes, another writer's growth runs the cheap step, every
-    /// tick, without bringing the next pass forward: one pass in all here,
-    /// though the pile grew three times within the poll interval. The cheap
-    /// step's own writes do not run it again.
+    /// A write that lands while the cheap step runs (another asker's query,
+    /// appended after the step took its snapshot) is answered on a later
+    /// tick, not left for the next pass an hour away. Here the write lands
+    /// during the step that follows the pass.
     #[test]
-    fn growth_between_passes_runs_the_cheap_step_and_not_a_pass() {
+    fn growth_during_the_cheap_step_after_a_pass_runs_it_again() {
         let dir = tempfile::tempdir().unwrap();
         let pile = dir.path().join("self.pile");
         std::fs::write(&pile, b"prefix").unwrap();
         let bound = BackingIdentity::of(&pile).unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let mut betweens = 0;
+            let result = run_until_replaced_serving(
+                &pile,
+                &bound,
+                Duration::from_secs(3600),
+                Duration::from_millis(5),
+                || Ok(None),
+                || {
+                    betweens += 1;
+                    match betweens {
+                        // A second writer's query, mid-step.
+                        1 => append(&pile, b" a query"),
+                        _ => {
+                            let compacted = pile.with_file_name("compacted.pile");
+                            std::fs::write(&compacted, b"compacted").unwrap();
+                            std::fs::rename(&compacted, &pile).unwrap();
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            let _ = done.send((betweens, started.elapsed(), result.is_ok()));
+        });
+        let (betweens, elapsed, ended) = finished
+            .recv_timeout(Duration::from_secs(20))
+            .expect("a query written during the cheap step waited for the next pass");
+        assert_eq!((betweens, ended), (2, true));
+        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+    }
+
+    /// The same for a cheap step that another writer's growth started: a
+    /// write during it runs it once more.
+    #[test]
+    fn growth_during_a_cheap_step_between_passes_runs_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let pile = dir.path().join("self.pile");
+        std::fs::write(&pile, b"prefix").unwrap();
+        let bound = BackingIdentity::of(&pile).unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let writer = pile.clone();
+        std::thread::spawn(move || {
+            let mut betweens = 0;
+            let result = run_until_replaced_serving(
+                &pile,
+                &bound,
+                Duration::from_secs(3600),
+                Duration::from_millis(5),
+                || Ok(None),
+                || {
+                    betweens += 1;
+                    match betweens {
+                        1 => {}
+                        // Started by the first query; a second lands mid-step.
+                        2 => append(&pile, b" a second query"),
+                        _ => {
+                            let compacted = pile.with_file_name("compacted.pile");
+                            std::fs::write(&compacted, b"compacted").unwrap();
+                            std::fs::rename(&compacted, &pile).unwrap();
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            let _ = done.send((betweens, result.is_ok()));
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        append(&writer, b" a query");
+        let (betweens, ended) = finished
+            .recv_timeout(Duration::from_secs(20))
+            .expect("a query written during a cheap step waited for the next pass");
+        assert_eq!((betweens, ended), (3, true));
+    }
+
+    /// Between passes, another writer's growth runs the cheap step, every
+    /// tick, without bringing the next pass forward: one pass in all here,
+    /// though the pile grew six times within the poll interval. The cheap
+    /// step's own writes run it once more, which finds nothing to answer.
+    #[test]
+    fn growth_between_passes_runs_the_cheap_step_and_not_a_pass() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let pile = dir.path().join("self.pile");
+        std::fs::write(&pile, b"prefix").unwrap();
+        let bound = BackingIdentity::of(&pile).unwrap();
+        let asked = std::sync::Arc::new(AtomicUsize::new(0));
         let writer = {
-            let (pile, dir) = (pile.clone(), dir.path().to_path_buf());
+            let (pile, dir, asked) = (pile.clone(), dir.path().to_path_buf(), asked.clone());
             std::thread::spawn(move || {
                 for _ in 0..3 {
                     std::thread::sleep(Duration::from_millis(100));
+                    asked.fetch_add(1, Ordering::SeqCst);
                     append(&pile, b" a query");
                 }
                 std::thread::sleep(Duration::from_millis(100));
@@ -324,7 +413,7 @@ mod tests {
                 std::fs::rename(&compacted, &pile).unwrap();
             })
         };
-        let (mut passes, mut betweens) = (0, 0);
+        let (mut passes, mut betweens, mut answered) = (0, 0, 0);
         run_until_replaced_serving(
             &pile,
             &bound,
@@ -336,13 +425,18 @@ mod tests {
             },
             || {
                 betweens += 1;
-                append(&pile, b" an answer");
+                let now = asked.load(Ordering::SeqCst);
+                if answered < now {
+                    answered = now;
+                    append(&pile, b" an answer");
+                }
                 Ok(())
             },
         )
         .unwrap();
         writer.join().unwrap();
-        // Right after the pass, then once per append by the other writer.
-        assert_eq!((passes, betweens), (1, 4));
+        // Right after the pass, then twice per query: once to answer it, and
+        // once more for the answer's own growth.
+        assert_eq!((passes, answered, betweens), (1, 3, 7));
     }
 }
