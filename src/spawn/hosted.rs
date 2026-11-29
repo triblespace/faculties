@@ -209,7 +209,7 @@ mod tests {
             "usage": {}, "modelUsage": {}
         });
         let exit = Exit::from_systemd("exited", "1", "exit-code");
-        let qualifies = |value: &serde_json::Value, exit| {
+        let qualifies = |value: &serde_json::Value, exit: &Exit| {
             claude_context_limit(value.to_string().as_bytes(), SESSION, exit)
         };
         assert!(qualifies(&result, &exit));
