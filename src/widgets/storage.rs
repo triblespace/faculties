@@ -275,6 +275,11 @@ impl<'a> WidgetContext<'a> {
                 .is_some_and(|keys| !keys.contains(&key))
     }
 
+    pub(super) fn unavailable(&self, key: SourceKey) -> bool {
+        self.routed_but_unavailable
+            .is_some_and(|keys| keys.contains(&key))
+    }
+
     /// The selected observation token is available before decoding a deferred archive.
     pub(super) fn revision(&self, key: SourceKey) -> Option<DatasetRevision> {
         self.datasets?.get(&key).map(|dataset| dataset.revision)
@@ -738,7 +743,7 @@ impl StorageState {
         let storage = storage.retained();
         let pile_path_text = storage.path().to_string_lossy().into_owned();
         Self {
-            workspace_only: false,
+            workspace_only: storage.collection_routes().is_some(),
             unavailable: BTreeSet::new(),
             datasets: None,
             secrets: None,

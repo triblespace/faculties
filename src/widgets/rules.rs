@@ -88,13 +88,14 @@ impl RulesViewer {
             ctx.with_padding(12, |ctx| {
                 let ui = ctx.ui_mut();
                 if sources.missing_route(SourceKey::Rules) {
-                    ui.label("Rules route missing from this workspace.");
-                    ui.weak("This workspace does not configure a Rules collection, so it has no rules to show.");
+                    ui.label("No Avalanche rules linked to this workspace.");
                     return;
                 }
                 if !sources.contains(SourceKey::Rules) {
-                    ui.label("Rules unavailable in this workspace.");
-                    ui.weak("The Rules route is configured but its collection could not be read.");
+                    if sources.unavailable(SourceKey::Rules) {
+                        ui.label("Rules unavailable in this workspace.");
+                        ui.weak("The Rules route is configured but its collection could not be read.");
+                    }
                     return;
                 }
                 let state = match self.result.value() {
