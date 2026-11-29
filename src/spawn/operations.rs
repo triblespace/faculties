@@ -11583,12 +11583,19 @@ mod tests {
         let first = f.spawn.run(&request).unwrap();
         let home = agy_home_of(&f, "revived-test");
         agy_ran(&home, &first.report, "c-1", &[50_000, 400_000]);
-        // Its conversation will not import.
+        // Its life measures past its limit, but its conversation will not
+        // import: one line in it is not JSON.
         let path = super::super::agy::transcript(&home, "c-1").unwrap();
-        std::fs::write(&path, "{not json\n").unwrap();
+        append(&path, "{not json");
         set_unit(&f, "deactivating");
         settle_as(&f, &first, clean()).unwrap();
-        assert!(newest_run(&f.spawn, &first).archive_imported.is_empty());
+        let ended = newest_run(&f.spawn, &first);
+        assert_eq!(ended.life_occupancy, [400_000]);
+        assert!(
+            ended.archive_imported.is_empty(),
+            "{:?}",
+            ended.archive_outcome
+        );
         retire(&f, "revived-test");
         set_unit(&f, "inactive");
         let error = format!("{:#}", next(&f, "revived-test", first.run).unwrap_err());
