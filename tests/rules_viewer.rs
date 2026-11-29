@@ -512,6 +512,9 @@ fn data_view_shows_the_selected_workspace_rules_and_writes_nothing() {
     let empty = screen.wait("No rule revisions in this workspace's Rules collection.");
     assert!(empty.contains("No reading selects any rule in this workspace."));
     assert!(empty.contains("1 other entity"));
+    assert!(!empty.contains("No Avalanche rules linked to this workspace."));
+    assert!(!empty.contains("Rules unavailable"));
+    assert!(!empty.contains("Rules evidence unavailable"));
 
     // Missing bytes: the route exists, its collection cannot be read.
     *host.observation.borrow_mut() = observations.next().unwrap();
@@ -521,18 +524,98 @@ fn data_view_shows_the_selected_workspace_rules_and_writes_nothing() {
         "Rules evidence unavailable",
     ]);
     assert!(!missing.contains("rule revisions"));
+    assert!(!missing.contains("No Avalanche rules linked to this workspace."));
 
     // No Rules route at all: unconfigured, never another workspace's rules.
     *host.observation.borrow_mut() = observations.next().unwrap();
     host.generation.set(5);
-    let unrouted = screen.wait("Rules route missing from this workspace.");
+    let unrouted = screen.wait("No Avalanche rules linked to this workspace.");
     assert!(!unrouted.contains("ignite"));
+    for absent in [
+        "Rules route missing",
+        "does not configure a Rules collection",
+        "Rules unavailable",
+        "Rules evidence unavailable",
+        "No rule revisions",
+    ] {
+        assert!(!unrouted.contains(absent), "{absent:?} in {unrouted:?}");
+    }
 
     assert!(
         fixture.bytes() == before,
         "opening and navigating the viewer changed the pile"
     );
     fixture.pile.close().unwrap();
+}
+
+#[test]
+fn capture_composition_distinguishes_unbound_empty_and_unreadable_rules() {
+    let mut fixture = Fixture::new();
+    for workspace in [4, 2, 3] {
+        fixture.observe(workspace, 1);
+    }
+    let key = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(key.path(), hex::encode(fixture.signer.to_bytes())).unwrap();
+    fixture.pile.close().unwrap();
+    let before = std::fs::read(fixture.file.path()).unwrap();
+    let absent = tempfile::tempdir().unwrap();
+
+    for workspace in [4, 2, 3, 5] {
+        let storage = faculties::storage::Storage::shared_local(
+            if workspace == 5 {
+                absent.path().join("absent.pile")
+            } else {
+                fixture.file.path().to_owned()
+            },
+            Some(key.path().to_owned()),
+        )
+        .with_collections(fixture.workspaces[workspace.min(4)].clone());
+        let viewer = faculties::viewer::Viewer::with_storage(storage.clone());
+        let ctx = egui::Context::default();
+        // The ordinary CLI/MCP capture composition, including its lazy
+        // StorageState, rather than the app's already-observed hosted inputs.
+        let notebook = GORBIE::NotebookConfig::new("Rules capture")
+            .without_editor()
+            .embedded(&ctx, move |nb| {
+                faculties::viewer::compose(nb, &viewer, Target::Rules)
+            });
+        let mut screen = Screen {
+            ctx,
+            notebook,
+            click: None,
+            last: vec![],
+        };
+        let text = match workspace {
+            4 => screen.wait("No Avalanche rules linked to this workspace."),
+            2 => screen.wait("No rule revisions in this workspace's Rules collection."),
+            3 => screen.wait_any(&[
+                "Rules unavailable in this workspace.",
+                "Rules evidence unavailable",
+            ]),
+            // A failed storage load says nothing about the Rules route.
+            5 => screen.wait("pile load error"),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            text.contains("No Avalanche rules linked to this workspace."),
+            workspace == 4,
+            "{text:?}"
+        );
+        assert_eq!(
+            text.contains("No rule revisions"),
+            workspace == 2,
+            "{text:?}"
+        );
+        assert_eq!(
+            text.contains("Rules unavailable") || text.contains("Rules evidence unavailable"),
+            workspace == 3,
+            "{text:?}"
+        );
+        assert_eq!(text.contains("pile load error"), workspace == 5, "{text:?}");
+        storage.close().unwrap();
+    }
+    assert_eq!(std::fs::read(fixture.file.path()).unwrap(), before);
+    assert!(!absent.path().join("absent.pile").exists());
 }
 
 /// Six rules over shared attributes, as text, so every overlap is known:
