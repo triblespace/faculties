@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
              memory cover reset [--session KEY]   — rewind the cursor to 0 (does NOT regenerate the stored cover)\n  \
              memory density [<grain>]        — inspect where the stored hierarchy is bushy, balanced, or coarse (a journal diagnostic; it does not drive recollection)\n  \
              memory search <query>           — exact lexical (BM25) search rebuilt from the frozen Memory view\n  \
-             memory similar <query>           — semantic search: chunks, prose and images alike, ranked by MEANING in the one WeMM space (the rows are derived in the background by `faculties maintain`; a partial index says so) [needs the wemm build on a GB10 and WEMM_ROOT naming the complete root in the models collection]\n  \
+             memory similar <query>           — semantic search: chunks, prose and images alike, ranked by MEANING in the one WeMM space (the rows are derived in the background by `faculties maintain`; a partial index says so). The query is embedded by that resident maintainer (this process loads no model and waits at most 30 s for it, then fails naming it) [needs the wemm build on a GB10 and WEMM_ROOT naming the complete root in the models collection]\n  \
              memory tag [<tag>]               — list the tags in use with their counts, or the memories carrying <tag> in time order (tag with `create --tag <tag>`)\n  \
              memory migrate-lens-tags [--dry-run] — one-off: give every memory written with the retired `--lens <theme>` the tag of the same name (append-only)\n  \
              memory list [<grain>]            — show chunk time-ranges only: containment outline, or one zoom layer (no content)\n  \
