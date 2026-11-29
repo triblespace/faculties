@@ -1104,6 +1104,168 @@ fn a_nemotron_life_refuses_another_home_or_a_foreign_cue_before_drive_starts() {
     );
 }
 
+/// A spawn whose local executor is `zooid drive-task` over `binding`, on
+/// a fresh pile and key in a canonical temporary directory. `bin` is first
+/// on the zooid's PATH and holds a wrapper that adds the run's archive
+/// route, as a colony's pinned route would be: a fresh test pile pins none.
+struct LocalSpawn {
+    _directory: tempfile::TempDir,
+    base: PathBuf,
+    pile: PathBuf,
+    key: PathBuf,
+    spawn: Spawn,
+    launcher: Arc<FakeLauncher>,
+    relations: Relations,
+}
+
+impl LocalSpawn {
+    fn new(binding: impl FnOnce(&Path, &Path) -> serde_json::Value) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(directory.path()).unwrap();
+        let pile = base.join("spawn.pile");
+        let key = base.join("spawn.key");
+        std::fs::File::create(&pile).unwrap();
+        initialize_signer(&pile, Some(&key)).unwrap();
+        let storage = Storage::new(pile.clone(), Some(key.clone()));
+        std::fs::write(base.join("colony.env"), "export TRIBLESPACE_PEERS=none\n").unwrap();
+        std::fs::create_dir(base.join("lane")).unwrap();
+        std::fs::create_dir(base.join("bin")).unwrap();
+        executable(&base.join("bin").join("faculties"), "#!/bin/sh\n");
+        let binding_path = base.join("binding.json");
+        std::fs::write(&binding_path, binding(&pile, &key).to_string()).unwrap();
+        let wrapper = base.join("bin").join("with-archive-route");
+        executable(
+            &wrapper,
+            &format!(
+                "#!/bin/sh\nexport TRIBLESPACE_COLLECTION_ARCHIVE={DESCRIPTOR}\nexec {} \"$@\"\n",
+                faculties::spawn::shell_word(SPAWN)
+            ),
+        );
+        let template = format!(
+            "{} drive-task --binding {} --brief {{brief}} --spawner {{spawner}} --name {{name}} \
+             --resume={{resume}}",
+            wrapper.display(),
+            binding_path.display()
+        );
+        let launch = LaunchConfig {
+            state_dir: base.join("state"),
+            claude: PathBuf::from("/fake/claude"),
+            model: "fake-model".to_owned(),
+            codex: PathBuf::from("/fake/codex"),
+            codex_model: None,
+            codex_auth: None,
+            vibe: PathBuf::from("/fake/vibe"),
+            mistral_model: "fake-mistral".to_owned(),
+            mistral_key_secret: "00000000000000000000000000000000".to_owned(),
+            mistral_max_price: 1.0,
+            agy: PathBuf::from("/fake/agy"),
+            agy_model: None,
+            agy_token: None,
+            agy_window: faculties::spawn::agy::DEFAULT_WINDOW,
+            real_home: base.to_path_buf(),
+            secrets: "secrets".to_owned(),
+            colony_env: Some(base.join("colony.env")),
+            path: format!("{}:/usr/bin:/bin", base.join("bin").display()),
+            memory_max: "1G".to_owned(),
+            spawn: "zooid".to_owned(),
+            faculties: PathBuf::from("faculties"),
+            local: Some(template.split_whitespace().map(str::to_owned).collect()),
+            local_max_runtime: None,
+            codex_models: None,
+            claude_projects: None,
+        };
+        let launcher = Arc::new(FakeLauncher::default());
+        let spawn = Spawn::new(storage.clone(), launch)
+            .with_launcher(launcher.clone())
+            .with_renderer(Arc::new(StubRenderer));
+        let relations = Relations::with_storage(storage.clone());
+        relations
+            .add(
+                ProfileInput {
+                    label: "agent-parent".to_owned(),
+                    affinities: vec!["zooid".to_owned()],
+                    ..Default::default()
+                },
+                None,
+                &[],
+            )
+            .unwrap();
+        Self {
+            _directory: directory,
+            base,
+            pile,
+            key,
+            spawn,
+            launcher,
+            relations,
+        }
+    }
+
+    fn request(
+        &self,
+        brief: &str,
+        cover: faculties::spawn::CoverWish,
+        zooid: faculties::spawn::ZooidWish,
+    ) -> RunRequest {
+        RunRequest {
+            brief: brief.to_owned(),
+            workdir: self.base.join("lane"),
+            effort: "high".to_owned(),
+            spawner: "agent-parent".to_owned(),
+            provider: Provider::Local,
+            cover,
+            zooid,
+        }
+    }
+
+    /// Run a launched zooid's unit script as systemd would.
+    fn run_unit(&self, launched: &faculties::spawn::Launched, env: &[(&str, &Path)]) -> Output {
+        Command::new("/bin/bash")
+            .arg(launched.report.with_extension("sh"))
+            .current_dir(self.base.join("lane"))
+            .env_clear()
+            .env("HOME", &self.base)
+            .envs(env.iter().copied())
+            .env("FAKE_MODE", "silent")
+            .output()
+            .unwrap()
+    }
+
+    fn settle_clean(&self, launched: &faculties::spawn::Launched) {
+        self.spawn
+            .settle(&SettleRequest {
+                name: launched.name.clone(),
+                run: launched.run,
+                exit: Exit::from_systemd("exited", "0", "success"),
+                report: Some(launched.report.clone()),
+                usage: None,
+            })
+            .unwrap();
+        self.launcher
+            .stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The next life of `first`, as `next_life` asks for it.
+    fn next_life(
+        &self,
+        brief: &str,
+        first: &faculties::spawn::Launched,
+    ) -> faculties::spawn::Launched {
+        self.spawn
+            .run(&self.request(
+                brief,
+                Default::default(),
+                faculties::spawn::ZooidWish {
+                    name: Some(first.name.clone()),
+                    resident: false,
+                    previous_life: Some(first.run),
+                },
+            ))
+            .unwrap()
+    }
+}
+
 /// Spawn, its unit script, `zooid drive-task` and a fake Nemotron Drive, end
 /// to end. The run's archive route is added by a wrapper in the template, as
 /// a colony's pinned route would be: a fresh test pile pins none. A first
@@ -1114,97 +1276,11 @@ fn a_nemotron_life_refuses_another_home_or_a_foreign_cue_before_drive_starts() {
 #[test]
 fn spawn_launches_a_nemotron_first_life_and_its_next_life_through_drive_task() {
     let setup = setup();
-    let directory = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(directory.path()).unwrap();
-    let pile = base.join("spawn.pile");
-    let key = base.join("spawn.key");
-    std::fs::File::create(&pile).unwrap();
-    initialize_signer(&pile, Some(&key)).unwrap();
-    let storage = Storage::new(pile.clone(), Some(key.clone()));
-    std::fs::write(base.join("colony.env"), "export TRIBLESPACE_PEERS=none\n").unwrap();
-    std::fs::create_dir(base.join("lane")).unwrap();
-    std::fs::create_dir(base.join("bin")).unwrap();
-    executable(&base.join("bin").join("faculties"), "#!/bin/sh\n");
-    let binding = base.join("binding.json");
-    std::fs::write(&binding, nemotron_binding(&setup, &pile, &key).to_string()).unwrap();
-    let wrapper = base.join("bin").join("with-archive-route");
-    executable(
-        &wrapper,
-        &format!(
-            "#!/bin/sh\nexport TRIBLESPACE_COLLECTION_ARCHIVE={DESCRIPTOR}\nexec {} \"$@\"\n",
-            faculties::spawn::shell_word(SPAWN)
-        ),
-    );
-    let template = format!(
-        "{} drive-task --binding {} --brief {{brief}} --spawner {{spawner}} --name {{name}} \
-         --resume={{resume}}",
-        wrapper.display(),
-        binding.display()
-    );
-    let launch = LaunchConfig {
-        state_dir: base.join("state"),
-        claude: PathBuf::from("/fake/claude"),
-        model: "fake-model".to_owned(),
-        codex: PathBuf::from("/fake/codex"),
-        codex_model: None,
-        codex_auth: None,
-        vibe: PathBuf::from("/fake/vibe"),
-        mistral_model: "fake-mistral".to_owned(),
-        mistral_key_secret: "00000000000000000000000000000000".to_owned(),
-        mistral_max_price: 1.0,
-        agy: PathBuf::from("/fake/agy"),
-        agy_model: None,
-        agy_token: None,
-        agy_window: faculties::spawn::agy::DEFAULT_WINDOW,
-        real_home: base.to_path_buf(),
-        secrets: "secrets".to_owned(),
-        colony_env: Some(base.join("colony.env")),
-        path: format!("/usr/bin:/bin:{}", base.join("bin").display()),
-        memory_max: "1G".to_owned(),
-        spawn: "zooid".to_owned(),
-        faculties: PathBuf::from("faculties"),
-        local: Some(template.split_whitespace().map(str::to_owned).collect()),
-        local_max_runtime: None,
-        codex_models: None,
-        claude_projects: None,
-    };
-    let launcher = Arc::new(FakeLauncher::default());
-    let spawn = Spawn::new(storage.clone(), launch)
-        .with_launcher(launcher.clone())
-        .with_renderer(Arc::new(StubRenderer));
-    let relations = Relations::with_storage(storage.clone());
-    relations
-        .add(
-            ProfileInput {
-                label: "agent-parent".to_owned(),
-                affinities: vec!["zooid".to_owned()],
-                ..Default::default()
-            },
-            None,
-            &[],
-        )
-        .unwrap();
+    let local = LocalSpawn::new(|pile, key| nemotron_binding(&setup, pile, key));
+    let (pile, key, spawn, relations) = (&local.pile, &local.key, &local.spawn, &local.relations);
     let task = "-Lean on the GB10 page; check '$HOME' and $(echo x) 🐈";
-    let request =
-        |cover: faculties::spawn::CoverWish, zooid: faculties::spawn::ZooidWish| RunRequest {
-            brief: task.to_owned(),
-            workdir: base.join("lane"),
-            effort: "high".to_owned(),
-            spawner: "agent-parent".to_owned(),
-            provider: Provider::Local,
-            cover,
-            zooid,
-        };
     let run_unit = |launched: &faculties::spawn::Launched| {
-        let output = Command::new("/bin/bash")
-            .arg(launched.report.with_extension("sh"))
-            .current_dir(base.join("lane"))
-            .env_clear()
-            .env("HOME", &base)
-            .env("FAKE_OUT", &setup.out)
-            .env("FAKE_MODE", "silent")
-            .output()
-            .unwrap();
+        let output = local.run_unit(launched, &[("FAKE_OUT", &setup.out)]);
         assert!(output.status.success(), "{}", stderr(&output));
         output
     };
@@ -1280,7 +1356,8 @@ fn spawn_launches_a_nemotron_first_life_and_its_next_life_through_drive_task() {
 
     // A first life, its cover sized to a share of its window.
     let first = spawn
-        .run(&request(
+        .run(&local.request(
+            task,
             faculties::spawn::CoverWish {
                 percent: Some(20.0),
                 window: Some(100_000),
@@ -1306,31 +1383,11 @@ fn spawn_launches_a_nemotron_first_life_and_its_next_life_through_drive_task() {
     );
     assert!(first_brief.contains("`zooid_despawn`"), "{first_brief}");
     save("spawn-first-life.argv0");
-    spawn
-        .settle(&SettleRequest {
-            name: first.name.clone(),
-            run: first.run,
-            exit: Exit::from_systemd("exited", "0", "success"),
-            report: Some(first.report.clone()),
-            usage: None,
-        })
-        .unwrap();
+    local.settle_clean(&first);
 
     // Its next life, as `next_life` asks for it: the default cover, so the
     // binding's budget; its writer; its previous life to read; fresh.
-    launcher
-        .stopped
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    let next = spawn
-        .run(&request(
-            Default::default(),
-            faculties::spawn::ZooidWish {
-                name: Some(first.name.clone()),
-                resident: false,
-                previous_life: Some(first.run),
-            },
-        ))
-        .unwrap();
+    let next = local.next_life(task, &first);
     assert_eq!(next.name, first.name);
     run_unit(&next);
     let persona = relations.person_state(&first.name).unwrap().unwrap().person;
@@ -1364,4 +1421,166 @@ fn spawn_launches_a_nemotron_first_life_and_its_next_life_through_drive_task() {
     save("spawn-next-life.argv0");
     let shown = spawn.show(&first.name).unwrap();
     assert_eq!(shown.runs.last().unwrap().previous_life, [first.run]);
+}
+
+/// End to end on a host that has the real binaries: spawn, its unit script,
+/// `zooid drive-task`, a real Drive (`DRIVE_E2E_DRIVE`, f141a5e5 or later)
+/// run with `--preflight`, and the real Orient it runs (`DRIVE_E2E_ORIENT`),
+/// on this test's own disposable pile. Preflight prepares the wake and stops
+/// before any model, sandbox or archive writer opens; a default Drive build
+/// stops right after the wake, at the missing `nemotron-native` feature.
+/// Recorded: Drive's argv, and each Orient call's argv, `TRIBLESPACE_*`
+/// environment and exit. Ignored: it needs those binaries. Set
+/// `DRIVE_E2E_OUT` to keep the recordings.
+#[test]
+#[ignore]
+fn end_to_end_preflight_through_a_real_drive_and_orient() {
+    let drive = PathBuf::from(std::env::var_os("DRIVE_E2E_DRIVE").expect("DRIVE_E2E_DRIVE"));
+    let orient = PathBuf::from(std::env::var_os("DRIVE_E2E_ORIENT").expect("DRIVE_E2E_ORIENT"));
+    let setup = setup();
+    let out = std::env::var_os("DRIVE_E2E_OUT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| setup.out.clone());
+    std::fs::create_dir_all(&out).unwrap();
+    // Drive as the binding names it: the real one, asked to stop at preflight.
+    let preflight = setup.root.join("bin").join("preflight-drive");
+    executable(
+        &preflight,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\0' \"$@\" > \"$E2E_OUT/$E2E_LIFE.drive.argv0\"\n\
+             exec {} \"$@\" --preflight\n",
+            faculties::spawn::shell_word(&drive.display().to_string())
+        ),
+    );
+    let local = LocalSpawn::new(|pile, key| {
+        let mut binding = nemotron_binding(&setup, pile, key);
+        binding["drive"] = preflight.display().to_string().into();
+        binding["context-window"] = 1_000_000.into();
+        binding
+    });
+    // The Orient on the zooid's PATH: the real one, recorded.
+    executable(
+        &local.base.join("bin").join("orient"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\0' \"$@\" > \"$E2E_OUT/$E2E_LIFE.orient.argv0\"\n\
+             env | grep '^TRIBLESPACE_' | LC_ALL=C sort > \"$E2E_OUT/$E2E_LIFE.orient.env\"\n\
+             {} \"$@\" 2> \"$E2E_OUT/$E2E_LIFE.orient.stderr\"\nrc=$?\n\
+             echo $rc > \"$E2E_OUT/$E2E_LIFE.orient.rc\"\nexit $rc\n",
+            faculties::spawn::shell_word(&orient.display().to_string())
+        ),
+    );
+    let words = |path: PathBuf| -> Vec<String> {
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let mut words: Vec<String> = bytes
+            .split(|&b| b == 0)
+            .map(|word| String::from_utf8(word.to_vec()).unwrap())
+            .collect();
+        assert_eq!(words.pop().as_deref(), Some(""));
+        words
+    };
+    let task = "-Lean on the GB10 page; check '$HOME' and $(echo x) 🐈";
+    let cue = format!("--about={}", faculties::spawn::about(task));
+    let live = |life: &str, launched: &faculties::spawn::Launched| {
+        let output = Command::new("/bin/bash")
+            .arg(launched.report.with_extension("sh"))
+            .current_dir(local.base.join("lane"))
+            .env_clear()
+            .env("HOME", &local.base)
+            .env("E2E_OUT", &out)
+            .env("E2E_LIFE", life)
+            .output()
+            .unwrap();
+        let log = stderr(&output);
+        std::fs::write(out.join(format!("{life}.unit.stderr")), &log).unwrap();
+        // Past the wake, stopped before the model: the default build's stop,
+        // or a native build's refusal of the fake model pile.
+        assert!(!output.status.success(), "{log}");
+        assert!(
+            log.contains("--mind nemotron requires Linux and --features nemotron-native")
+                || log.contains("/fake/models/model.pile"),
+            "{log}"
+        );
+        let rc = std::fs::read_to_string(out.join(format!("{life}.orient.rc"))).unwrap();
+        assert_eq!(
+            rc.trim(),
+            "0",
+            "{}",
+            std::fs::read_to_string(out.join(format!("{life}.orient.stderr"))).unwrap()
+        );
+        let env = std::fs::read_to_string(out.join(format!("{life}.orient.env"))).unwrap();
+        assert!(
+            env.lines()
+                .any(|l| l == format!("TRIBLESPACE_KEY={}", local.key.display())),
+            "{env}"
+        );
+        assert!(
+            env.lines()
+                .any(|l| l == format!("TRIBLESPACE_COLLECTION_ARCHIVE={DESCRIPTOR}")),
+            "{env}"
+        );
+        let drive = words(out.join(format!("{life}.drive.argv0")));
+        assert_eq!(&drive[..3], ["run", "--mind", "nemotron"]);
+        (drive, words(out.join(format!("{life}.orient.argv0"))))
+    };
+    let pile = local.pile.display().to_string();
+
+    let first = local
+        .spawn
+        .run(&local.request(
+            task,
+            faculties::spawn::CoverWish {
+                percent: Some(20.0),
+                window: Some(100_000),
+            },
+            Default::default(),
+        ))
+        .unwrap();
+    let budget = first.cover.as_ref().unwrap().memory_budget.to_string();
+    let (drive, orient) = live("first-life", &first);
+    assert!(drive.contains(&cue), "{drive:?}");
+    assert!(
+        !drive.iter().any(|w| w.starts_with("--author")),
+        "{drive:?}"
+    );
+    let expected: Vec<String> = [
+        "--pile",
+        &pile,
+        "wake",
+        "--pairs",
+        "--raw-memory",
+        "--chars",
+        &budget,
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    assert_eq!(&orient[..expected.len()], expected, "{orient:?}");
+    assert!(
+        orient.contains(&"--keep-standing-beliefs".to_owned()),
+        "{orient:?}"
+    );
+    assert!(orient.contains(&cue), "{orient:?}");
+    assert!(
+        !orient.iter().any(|w| w.starts_with("--preferred-author")),
+        "{orient:?}"
+    );
+    local.settle_clean(&first);
+
+    let next = local.next_life(task, &first);
+    let (drive, orient) = live("next-life", &next);
+    let persona = local
+        .relations
+        .person_state(&first.name)
+        .unwrap()
+        .unwrap()
+        .person;
+    assert!(
+        drive.contains(&format!("--author={persona:x}")),
+        "{drive:?}"
+    );
+    assert!(orient.contains(&cue), "{orient:?}");
+    assert!(
+        orient.contains(&format!("--preferred-author={persona:x}")),
+        "{orient:?}"
+    );
+    assert_eq!(&orient[..2], ["--pile", pile.as_str()]);
 }
