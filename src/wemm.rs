@@ -371,11 +371,13 @@ pub fn admit_copy(
     ))
 }
 
-/// What a query asks about: text, or content bytes read the way the index
-/// reads them (an image whole, the text of text, HTML or a PDF).
+/// What a query asks about: text, or a stored content (by its handle; its
+/// bytes are the pile's) read the way the index reads it (an image whole,
+/// the text of text, HTML or a PDF).
+#[derive(Clone, Copy)]
 pub enum Query<'a> {
     Text(&'a str),
-    Content(&'a [u8]),
+    Content(resident::ContentHandle),
 }
 
 /// One bound model, reused by every index and query of a process: a bind
@@ -518,14 +520,21 @@ fn identity_in(model_collection: CollectionHandle) -> Result<WemmIdentity> {
     })
 }
 
-/// A text query embedded by the resident maintainer
-/// ([`resident::text_embedding`]), ready to score any index of its model on
-/// the CPU. Holds no model and no device.
+/// A text or content query embedded by the resident maintainer
+/// ([`resident::text_embedding`], [`resident::content_embedding`]), ready to
+/// score any index of its model on the CPU. Holds no model and no device.
 pub struct Asked {
     identity: WemmIdentity,
     profile: WemmProfile,
-    text: String,
+    asked: AskedFor,
     embedding: Vec<f32>,
+}
+
+/// The one query an [`Asked`] answer scores.
+#[derive(PartialEq)]
+enum AskedFor {
+    Text(String),
+    Content(resident::ContentHandle),
 }
 
 impl Asked {
@@ -542,17 +551,31 @@ impl Asked {
         text: &str,
         wait: Duration,
     ) -> Result<Self> {
-        let profile = WemmProfile::of(identity.kernel_profile).with_context(|| {
-            format!(
-                "kernel profile {:X} is not one this build knows",
-                identity.kernel_profile
-            )
-        })?;
+        let profile = known_profile(identity)?;
         let embedding = resident::text_embedding(storage, identity, text, wait)?;
         Ok(Self {
             identity,
             profile,
-            text: text.to_owned(),
+            asked: AskedFor::Text(text.to_owned()),
+            embedding,
+        })
+    }
+
+    /// The stored `content`, read the way the index reads it and embedded
+    /// by the model the environment names, waiting at most `wait` for the
+    /// maintainer.
+    pub fn content(
+        storage: &crate::storage::Storage,
+        content: resident::ContentHandle,
+        wait: Duration,
+    ) -> Result<Self> {
+        let identity = identity_from_env()?;
+        let profile = known_profile(identity)?;
+        let embedding = resident::content_embedding(storage, identity, content, wait)?;
+        Ok(Self {
+            identity,
+            profile,
+            asked: AskedFor::Content(content),
             embedding,
         })
     }
@@ -597,10 +620,18 @@ impl Asked {
     }
 }
 
+fn known_profile(identity: WemmIdentity) -> Result<WemmProfile> {
+    WemmProfile::of(identity.kernel_profile).with_context(|| {
+        format!(
+            "kernel profile {:X} is not one this build knows",
+            identity.kernel_profile
+        )
+    })
+}
+
 /// Who scores a query: a bound session in this process, or the resident
-/// maintainer's embedding of it ([`Asked`]). Only `files similar <id>`, a
-/// content query, still binds in process: the resident answers text alone
-/// until triblespace-search exposes a content query's embedding.
+/// maintainer's embedding of it ([`Asked`]). Every query call site asks the
+/// resident; a bound session scores for a host that holds the model itself.
 #[derive(Clone, Copy)]
 pub enum Scorer<'a> {
     Bound(&'a Session),
@@ -621,16 +652,18 @@ impl Scorer<'_> {
             (Scorer::Bound(session), query) => {
                 session.cosines(store, source, attributes, runtime, query)
             }
-            (Scorer::Asked(asked), Query::Text(text)) => {
+            (Scorer::Asked(asked), query) => {
+                let matches = match (&asked.asked, query) {
+                    (AskedFor::Text(asked), Query::Text(text)) => asked == text,
+                    (AskedFor::Content(asked), Query::Content(content)) => *asked == content,
+                    _ => false,
+                };
                 anyhow::ensure!(
-                    text == asked.text,
-                    "a resident WeMM answer scores only the text it was asked for"
+                    matches,
+                    "a resident WeMM answer scores only the query it was asked for"
                 );
                 asked.cosines(store, source, attributes, runtime)
             }
-            (Scorer::Asked(_), Query::Content(_)) => anyhow::bail!(
-                "the resident WeMM maintainer embeds text queries only; a content query binds the model in process"
-            ),
         }
     }
 }
@@ -1178,6 +1211,35 @@ impl Session {
             .collect()))
     }
 
+    /// The embedding of a query another process asked ([`resident::serve`]):
+    /// [`Self::embed_query_text`] for a text, [`Self::embed_query_content`]
+    /// for a stored content's bytes.
+    pub fn embed_query(
+        &self,
+        input: resident::Input<'_>,
+    ) -> Result<std::result::Result<Vec<f32>, String>> {
+        match input {
+            resident::Input::Text(text) => self.embed_query_text(text),
+            resident::Input::Content(bytes) => self.embed_query_content(bytes),
+        }
+    }
+
+    /// A stored content's embedding, read the way the index reads it
+    /// (`WemmRuntime::embed_content`), for a query another process asked:
+    /// `Ok(Err(reason))` when the content itself has none (nothing the
+    /// index reads in it, a text over the limit, an image the preparation
+    /// cannot decode), an `Err` when the forward failed.
+    pub fn embed_query_content(
+        &self,
+        bytes: &[u8],
+    ) -> Result<std::result::Result<Vec<f32>, String>> {
+        self.runtime
+            .lock()
+            .map_err(|_| anyhow::anyhow!("the WeMM runtime is poisoned"))?
+            .embed_content(bytes)
+            .map_err(|error| anyhow::anyhow!("embed a WeMM content query: {error}"))
+    }
+
     /// Score `query` against the rows of `source`'s index as they stand. It
     /// never derives; an index without rows scores nothing.
     pub fn cosines(
@@ -1202,9 +1264,21 @@ impl Session {
                 profile: self.profile,
             });
         }
-        let cosines = with_wemm_runtime(Arc::clone(&self.runtime), || match query {
-            Query::Text(text) => mapping.reconstructed_cosines(&index, text),
-            Query::Content(bytes) => mapping.reconstructed_cosines_content(&index, bytes),
+        use triblespace::core::repo::BlobStoreGet as _;
+        let bytes = match query {
+            Query::Text(_) => None,
+            Query::Content(content) => Some(
+                reader
+                    .get::<anybytes::Bytes, _>(content)
+                    .context("read the query content's bytes")?,
+            ),
+        };
+        let cosines = with_wemm_runtime(Arc::clone(&self.runtime), || match (query, &bytes) {
+            (Query::Text(text), _) => mapping.reconstructed_cosines(&index, text),
+            (Query::Content(_), Some(bytes)) => {
+                mapping.reconstructed_cosines_content(&index, bytes.as_ref())
+            }
+            (Query::Content(_), None) => unreachable!("a content query's bytes were read"),
         })??;
         Ok(Scores {
             cosines,
@@ -2942,6 +3016,8 @@ mod tests {
     const BICYCLE: &str = "Repaired the bicycle chain in the garage.";
     const BORROWING: &str = "= Borrowing\nThe borrow checker enforces ownership.";
     const TAXES: &[u8] = b"Quarterly tax receipts";
+    /// The content of the file a file query asks about.
+    const NOTE: &[u8] = b"Receipts to file before the deadline";
 
     /// The axis a synthetic row of `content` lies on.
     fn axis(content: &[u8]) -> usize {
@@ -2958,10 +3034,20 @@ mod tests {
         vector
     }
 
-    /// What the stand-in maintainer embeds each query text as: the axis of
-    /// the content it should find, so a served query ranks that content
-    /// first.
-    fn stand_in_embedding(text: &str) -> std::result::Result<Vec<f32>, String> {
+    /// What the stand-in maintainer embeds each query as: for a text, the
+    /// axis of the content it should find, so a served query ranks that
+    /// content first; for the note's content, halfway between its own axis
+    /// and the taxes file's.
+    fn stand_in_embedding(input: resident::Input<'_>) -> std::result::Result<Vec<f32>, String> {
+        let text = match input {
+            resident::Input::Text(text) => text,
+            resident::Input::Content(NOTE) => {
+                let mut vector = unit(axis(NOTE));
+                vector[axis(TAXES)] = 1.0;
+                return Ok(vector);
+            }
+            resident::Input::Content(_) => return Err("no content but the note".into()),
+        };
         match text {
             "baking bread" => Ok(unit(axis(SOURDOUGH.as_bytes()))),
             "ownership" => Ok(unit(axis(BORROWING.as_bytes()))),
@@ -3052,11 +3138,29 @@ mod tests {
             ])
         }
 
+        /// A second file with its own synthetic row: the content a file query
+        /// asks about. Its id, as `files similar <id>` takes it.
+        fn note(&self) -> String {
+            let id = self
+                .files
+                .add_bytes(
+                    anybytes::Bytes::from_source(NOTE.to_vec()),
+                    "note.txt",
+                    "text/plain",
+                    &[],
+                )
+                .unwrap();
+            assert_ne!(axis(NOTE), axis(TAXES));
+            seed_synthetic_wemm_indexes(&self.storage, self.identity);
+            format!("{id:X}")
+        }
+
         fn pile_len(&self) -> u64 {
             std::fs::metadata(&self.pile).unwrap().len()
         }
 
-        /// How many query entities the resident collection holds.
+        /// How many query entities, text and content, the resident
+        /// collection holds.
         fn queries(&self) -> usize {
             self.storage
                 .with_store(|store, signer, _| {
@@ -3069,7 +3173,12 @@ mod tests {
                         query: Id,
                         pattern!(&facts, [{ ?query @ crate::schemas::wemm_query::query_text: _?text }])
                     )
-                    .count())
+                    .count()
+                        + find!(
+                            query: Id,
+                            pattern!(&facts, [{ ?query @ crate::schemas::wemm_query::query_content: _?content }])
+                        )
+                        .count())
                 })
                 .unwrap()
         }
@@ -3084,7 +3193,7 @@ mod tests {
                     signer,
                     runtime,
                     |_| true,
-                    |_, text| Ok(Some(stand_in_embedding(text))),
+                    |_, input| Ok(Some(stand_in_embedding(input))),
                 )
             })
             .unwrap()
@@ -3106,6 +3215,16 @@ mod tests {
         crate::files::operations::SimilarityOptions {
             id: None,
             text: Some(text),
+            floor: None,
+            limit: 5,
+            tags: &[],
+        }
+    }
+
+    fn files_id(id: &str) -> crate::files::operations::SimilarityOptions<'_> {
+        crate::files::operations::SimilarityOptions {
+            id: Some(id),
+            text: None,
             floor: None,
             limit: 5,
             tags: &[],
@@ -3139,11 +3258,12 @@ mod tests {
         false
     }
 
-    /// Regression gate: none of the text query call sites (`memory similar`,
+    /// Regression gate: none of the query call sites (`memory similar`,
     /// `memory context --about`, `knowledge similar`, `files similar
-    /// --text`, and the wake's and a spawn's topic tint through
-    /// `score_wake`) ever loads WeMM in process. With no maintainer they
-    /// wait their bound and then fail naming it, or fall back.
+    /// --text`, `files similar <id>`, and the wake's and a spawn's topic
+    /// tint through `score_wake`) ever loads WeMM in process. With no
+    /// maintainer they wait their bound and then fail naming it, or fall
+    /// back.
     #[test]
     fn query_call_sites_never_load_wemm_in_process() {
         if !isolated("query_call_sites_never_load_wemm_in_process") {
@@ -3151,6 +3271,7 @@ mod tests {
         }
         let fixture = fixture();
         let _env = fixture.env();
+        let note = fixture.note();
         let fail = |what: &str, error: anyhow::Error| {
             let error = format!("{error:#}");
             assert!(
@@ -3172,6 +3293,10 @@ mod tests {
                     "files similar --text",
                     text_of(|out| fixture.files.similar(&files_text("tax receipts"), out))
                         .unwrap_err(),
+                );
+                fail(
+                    "files similar <id>",
+                    text_of(|out| fixture.files.similar(&files_id(&note), out)).unwrap_err(),
                 );
                 let about = crate::memory::CoverOpts {
                     about: Some("baking bread".to_owned()),
@@ -3201,53 +3326,56 @@ mod tests {
                 assert!(topic.memory_contents.is_none() && topic.knowledge_contents.is_none());
             });
         });
-        // One query fact per distinct text, however often it was asked:
-        // `memory similar`, `memory context --about` and the topic tint all
-        // asked "baking bread".
-        assert_eq!(fixture.queries(), 3);
+        // One query fact per distinct text or content, however often it was
+        // asked: `memory similar`, `memory context --about` and the topic
+        // tint all asked "baking bread"; the file query asked its content.
+        assert_eq!(fixture.queries(), 4);
         fixture.storage.close().unwrap();
     }
 
-    /// The named exception: `files similar <id>`, a content query, still
-    /// binds the model in process, until triblespace-search exposes a
-    /// content query's embedding.
+    /// `files similar <id>` asks the resident maintainer for its file's
+    /// content and binds nothing: the stand-in answers the content query
+    /// halfway between the note's axis and the taxes file's, so both score
+    /// 0.707, and the query file's own content is left out. Asked again
+    /// with no maintainer, it is a cache hit that writes nothing.
     #[test]
-    fn a_file_query_is_the_one_that_still_binds_in_process() {
-        if !isolated("a_file_query_is_the_one_that_still_binds_in_process") {
+    fn a_file_query_is_answered_by_the_resident_and_binds_nothing() {
+        if !isolated("a_file_query_is_answered_by_the_resident_and_binds_nothing") {
             return;
         }
         let fixture = fixture();
         let _env = fixture.env();
-        let id = fixture
-            .files
-            .add_bytes(
-                anybytes::Bytes::from_source(b"another note".to_vec()),
-                "note.txt",
-                "text/plain",
-                &[],
-            )
-            .unwrap();
-        let id = format!("{id:X}");
-        let bound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            forbid_in_process_load(|| {
-                let options = crate::files::operations::SimilarityOptions {
-                    id: Some(&id),
-                    text: None,
-                    floor: None,
-                    limit: 5,
-                    tags: &[],
-                };
-                let _ = text_of(|out| fixture.files.similar(&options, out));
+        let note = fixture.note();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let maintainer = {
+            let (storage, stop) = (fixture.storage.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    serve_once(&storage);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             })
-        }));
+        };
+        let ask = || text_of(|out| fixture.files.similar(&files_id(&note), out));
+        let first =
+            forbid_in_process_load(|| resident::with_wait(Duration::from_secs(20), ask)).unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        maintainer.join().unwrap();
+        assert!(first.contains("Similar to note.txt"), "{first}");
+        assert!(first.contains("0.707  taxes.txt"), "{first}");
         assert!(
-            bound.is_err(),
-            "a file query should reach the in-process bind"
+            !first.contains("  note.txt"),
+            "the query's own content is left out: {first}"
         );
+        assert_eq!(fixture.queries(), 1, "one content query");
+
+        let before = fixture.pile_len();
+        let again = forbid_in_process_load(|| resident::with_wait(Duration::ZERO, ask)).unwrap();
+        assert_eq!(again, first);
         assert_eq!(
-            fixture.queries(),
-            0,
-            "a file query asks the resident nothing"
+            fixture.pile_len(),
+            before,
+            "an answered query writes nothing"
         );
         fixture.storage.close().unwrap();
     }

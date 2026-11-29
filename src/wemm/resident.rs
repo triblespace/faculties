@@ -1,22 +1,28 @@
-//! Text queries embedded by the resident maintainer, not by the process that
+//! Queries embedded by the resident maintainer, not by the process that
 //! asks.
 //!
 //! A bind costs tens of seconds and gigabytes of device memory, so a process
 //! that only asks a question (`memory similar`, `memory context --about`,
-//! `knowledge similar`, `files similar --text`, the wake's and a spawn's
-//! topic tint) does not bind the model. It asks the one process that already
-//! holds it bound, `faculties maintain`, through the pile:
+//! `knowledge similar`, `files similar --text` and `files similar <id>`, the
+//! wake's and a spawn's topic tint) does not bind the model. It asks the one
+//! process that already holds it bound, `faculties maintain`, through the
+//! pile:
 //!
 //! - The asker writes one query fact into the pile-local collection
-//!   [`COLLECTION_NAME`]: the query text and the model it wants it embedded
-//!   by ([`WemmIdentity`]: model collection, root, kernel profile). The
-//!   entity's id is intrinsic, so two askers of one text ask once.
+//!   [`COLLECTION_NAME`]: the query text, or the handle of a stored content
+//!   (a file's blob, already in the pile, so the query adds no bytes), and
+//!   the model it wants it embedded by ([`WemmIdentity`]: model collection,
+//!   root, kernel profile). The entity's id is intrinsic, so two askers of
+//!   one text or one content ask once.
 //! - The maintainer notices the pile grow ([`SERVE_POLL`]), embeds each query
 //!   of a model it serves that has no answer yet ([`serve`]), and commits the
 //!   answer beside it: the [`Embedding`] blob, or the reason the model gives
-//!   that text none (a text over the token limit, say). A refusal is an
+//!   that input none (a text over the token limit, a content it reads
+//!   nothing in). A content is read and embedded the way the index reads it
+//!   (`triblespace_search::semantic_wemm::content_input`). A refusal is an
 //!   answer, so every query is answered once and never recomputed.
-//! - The asker reads the answer ([`text_embedding`]) and scores the index's
+//! - The asker reads the answer ([`text_embedding`], [`content_embedding`])
+//!   and scores the index's
 //!   rows on the CPU (`NvFp4CosineIndex::reconstructed_cosines`). An answer
 //!   already there is a cache hit: nothing is written and nothing waits.
 //!
@@ -31,7 +37,8 @@
 //! The collection is signer-private and pile-local: it is not one of the
 //! faculty collections (`collection_names::table`), so no workspace or sync
 //! selection names it. Every query a host asks stays in it (a grow-only
-//! store), one small fact and one 16 KiB embedding per distinct text.
+//! store), one small fact and one 16 KiB embedding per distinct text or
+//! content.
 
 use super::{Session, WemmIdentity};
 use crate::storage::{AcquiringReader, FacultyStore, Storage};
@@ -46,7 +53,7 @@ use triblespace::core::collection::{Collection, CollectionStoreExt};
 use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
 use triblespace::core::trible::Fragment;
 use triblespace::macros::{exists, find, pattern};
-use triblespace::prelude::blobencodings::UTF8String;
+use triblespace::prelude::blobencodings::{RawBytes, UTF8String};
 use triblespace::prelude::inlineencodings::Handle;
 use triblespace::prelude::*;
 use triblespace_search::schemas::Embedding;
@@ -68,7 +75,24 @@ const ANSWER_POLL: Duration = Duration::from_millis(100);
 use crate::schemas::wemm_query as schema;
 
 type TextHandle = Inline<Handle<UTF8String>>;
+/// A stored content, as Files holds it under `file::content`.
+pub type ContentHandle = Inline<Handle<RawBytes>>;
 type EmbeddingHandle = Inline<Handle<Embedding>>;
+
+/// What a query asks to have embedded, as the maintainer reads it: a text,
+/// or a stored content's bytes.
+#[derive(Clone, Copy, Debug)]
+pub enum Input<'a> {
+    Text(&'a str),
+    Content(&'a [u8]),
+}
+
+/// What a query names: its text's handle, or a stored content's.
+#[derive(Clone, Copy)]
+enum Asks {
+    Text(TextHandle),
+    Content(ContentHandle),
+}
 
 /// The collection queries go to, under `authority`'s private policy.
 fn open(store: &mut FacultyStore, authority: VerifyingKey) -> Result<Collection<SimpleArchive>> {
@@ -80,14 +104,22 @@ fn open(store: &mut FacultyStore, authority: VerifyingKey) -> Result<Collection<
         .context("open the WeMM query collection")
 }
 
-/// The query entity for `text` under `identity`: intrinsic, so it is the
+/// The query entity for `asks` under `identity`: intrinsic, so it is the
 /// same entity whoever asks.
-fn query_core(identity: &WemmIdentity, text: TextHandle) -> Fragment {
-    entity! {
-        schema::query_text: text,
-        model_collection: identity.model_collection,
-        model_root: identity.model_root,
-        wemm_kernel_profile: identity.kernel_profile,
+fn query_core(identity: &WemmIdentity, asks: Asks) -> Fragment {
+    match asks {
+        Asks::Text(text) => entity! {
+            schema::query_text: text,
+            model_collection: identity.model_collection,
+            model_root: identity.model_root,
+            wemm_kernel_profile: identity.kernel_profile,
+        },
+        Asks::Content(content) => entity! {
+            schema::query_content: content,
+            model_collection: identity.model_collection,
+            model_root: identity.model_root,
+            wemm_kernel_profile: identity.kernel_profile,
+        },
     }
 }
 
@@ -176,7 +208,10 @@ fn effective(wait: Duration) -> Duration {
 /// a query whose bytes have not arrived here yet looks to the maintainer.
 #[cfg(test)]
 pub(crate) fn ask_without_text(storage: &Storage, identity: WemmIdentity, text: &str) -> Id {
-    let core = query_core(&identity, text.to_owned().to_blob().get_handle());
+    let core = query_core(
+        &identity,
+        Asks::Text(text.to_owned().to_blob().get_handle()),
+    );
     let query = core.root().expect("a query core has one root");
     storage
         .with_store(|store, signer, _| {
@@ -211,9 +246,33 @@ pub fn text_embedding(
     wait: Duration,
 ) -> Result<Vec<f32>> {
     anyhow::ensure!(!text.is_empty(), "a WeMM query needs text");
-    let wait = effective(wait);
     let handle: TextHandle = text.to_owned().to_blob().get_handle();
-    let core = query_core(&identity, handle);
+    embedding(storage, identity, Asks::Text(handle), Some(text), wait)
+}
+
+/// The embedding of the stored `content` by the model `identity` names, read
+/// the way the index reads it, as the resident maintainer answers it: like
+/// [`text_embedding`], except that the asker writes only the query fact. The
+/// bytes are the pile's own blob, which the maintainer reads; one it cannot
+/// read yet leaves the query pending, so the wait decides.
+pub fn content_embedding(
+    storage: &Storage,
+    identity: WemmIdentity,
+    content: ContentHandle,
+    wait: Duration,
+) -> Result<Vec<f32>> {
+    embedding(storage, identity, Asks::Content(content), None, wait)
+}
+
+fn embedding(
+    storage: &Storage,
+    identity: WemmIdentity,
+    asks: Asks,
+    text: Option<&str>,
+    wait: Duration,
+) -> Result<Vec<f32>> {
+    let wait = effective(wait);
+    let core = query_core(&identity, asks);
     let query = core.root().expect("a query core has one root");
     let started = Instant::now();
     storage.scope(|storage| {
@@ -224,7 +283,9 @@ pub fn text_embedding(
                 let found = lookup(store, runtime, collection, query)?;
                 if matches!(found, Lookup::Pending) && !asked {
                     let mut fragment = Fragment::empty();
-                    fragment.put::<UTF8String, _>(text.to_owned());
+                    if let Some(text) = text {
+                        fragment.put::<UTF8String, _>(text.to_owned());
+                    }
                     fragment += core.clone();
                     store
                         .commit(collection, signer, fragment)
@@ -253,11 +314,16 @@ pub fn text_embedding(
 struct Pending {
     query: Id,
     identity: WemmIdentity,
-    text: TextHandle,
+    asks: Asks,
 }
 
 fn pending(facts: &TribleSet) -> Vec<Pending> {
-    find!(
+    let identity = |collection, root, profile| WemmIdentity {
+        model_collection: collection,
+        model_root: root,
+        kernel_profile: profile,
+    };
+    let texts = find!(
         (
             query: Id,
             text: TextHandle,
@@ -272,17 +338,38 @@ fn pending(facts: &TribleSet) -> Vec<Pending> {
             wemm_kernel_profile: ?profile,
         }])
     )
-    .filter(|(query, ..)| !exists!(pattern!(facts, [{ _?answer @ schema::answers: *query }])))
     .map(|(query, text, collection, root, profile)| Pending {
         query,
-        identity: WemmIdentity {
-            model_collection: collection,
-            model_root: root,
-            kernel_profile: profile,
-        },
-        text,
-    })
-    .collect()
+        identity: identity(collection, root, profile),
+        asks: Asks::Text(text),
+    });
+    let contents = find!(
+        (
+            query: Id,
+            content: ContentHandle,
+            collection: Inline<Handle<SimpleArchive>>,
+            root: Id,
+            profile: Id
+        ),
+        pattern!(facts, [{ ?query @
+            schema::query_content: ?content,
+            model_collection: ?collection,
+            model_root: ?root,
+            wemm_kernel_profile: ?profile,
+        }])
+    )
+    .map(|(query, content, collection, root, profile)| Pending {
+        query,
+        identity: identity(collection, root, profile),
+        asks: Asks::Content(content),
+    });
+    texts
+        .chain(contents)
+        .filter(|pending| {
+            let query = pending.query;
+            !exists!(pattern!(facts, [{ _?answer @ schema::answers: query }]))
+        })
+        .collect()
 }
 
 /// What one embedding attempt gave: the vector, a refusal the text itself
@@ -291,8 +378,8 @@ fn pending(facts: &TribleSet) -> Vec<Pending> {
 /// pending. An `Err` is a failure of this process, not of the text.
 pub type Embedded = Option<std::result::Result<Vec<f32>, String>>;
 
-/// The queries whose text this process could not read and has said so, so
-/// that a text still missing is named once, not on every round. It feeds
+/// The queries whose text or content this process could not read and has
+/// said so, so that an input still missing is named once, not on every round. It feeds
 /// stderr only; what is answered never depends on it.
 static UNREAD: std::sync::Mutex<std::collections::BTreeSet<Id>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
@@ -301,16 +388,16 @@ static UNREAD: std::sync::Mutex<std::collections::BTreeSet<Id>> =
 /// `serves` names with `embed`, returning how many were answered.
 ///
 /// `serves` is asked first, so a query of a model this process does not
-/// serve is never read. A query whose text cannot be read here is skipped
-/// this round and stays pending (its text is missing, not refused, so
-/// nothing is committed for it); it is named once on stderr and answered
-/// when its bytes arrive. It never fails the other queries.
+/// serve is never read. A query whose text or content cannot be read here
+/// is skipped this round and stays pending (its input is missing, not
+/// refused, so nothing is committed for it); it is named once on stderr and
+/// answered when its bytes arrive. It never fails the other queries.
 pub fn serve(
     store: &mut FacultyStore,
     signer: &SigningKey,
     runtime: &Arc<tokio::runtime::Runtime>,
     mut serves: impl FnMut(&WemmIdentity) -> bool,
-    mut embed: impl FnMut(WemmIdentity, &str) -> Result<Embedded>,
+    mut embed: impl FnMut(WemmIdentity, Input<'_>) -> Result<Embedded>,
 ) -> Result<usize> {
     let collection = open(store, signer.verifying_key())?;
     let snapshot = AcquiringReader::new(store.snapshot()?, runtime.clone());
@@ -322,35 +409,48 @@ pub fn serve(
     for Pending {
         query,
         identity,
-        text,
+        asks,
     } in work
     {
         if !serves(&identity) {
             continue;
         }
-        let text: View<str> = match snapshot.get(text) {
-            Ok(text) => {
+        let read = match asks {
+            Asks::Text(text) => snapshot
+                .get::<View<str>, _>(text)
+                .map(Read::Text)
+                .map_err(|error| ("text", anyhow::Error::new(error))),
+            Asks::Content(content) => snapshot
+                .get::<anybytes::Bytes, _>(content)
+                .map(Read::Content)
+                .map_err(|error| ("content", anyhow::Error::new(error))),
+        };
+        let read = match read {
+            Ok(read) => {
                 UNREAD
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&query);
-                text
+                read
             }
-            Err(error) => {
+            Err((what, error)) => {
                 if UNREAD
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(query)
                 {
                     eprintln!(
-                        "maintain: WeMM query {query:X} left pending: its text is not readable here ({:#})",
-                        anyhow::Error::new(error)
+                        "maintain: WeMM query {query:X} left pending: its {what} is not readable here ({error:#})"
                     );
                 }
                 continue;
             }
         };
-        let Some(result) = embed(identity, text.as_ref())? else {
+        let input = match &read {
+            Read::Text(text) => Input::Text(text.as_ref()),
+            Read::Content(bytes) => Input::Content(bytes.as_ref()),
+        };
+        let Some(result) = embed(identity, input)? else {
             continue;
         };
         let mut fragment = Fragment::empty();
@@ -373,6 +473,12 @@ pub fn serve(
     Ok(answered)
 }
 
+/// A pending query's input, read.
+enum Read {
+    Text(View<str>),
+    Content(anybytes::Bytes),
+}
+
 /// [`serve`] with one bound session: the queries of its own model.
 pub fn serve_session(
     store: &mut FacultyStore,
@@ -386,6 +492,6 @@ pub fn serve_session(
         signer,
         runtime,
         |identity| *identity == bound,
-        |_, text| session.embed_query_text(text).map(Some),
+        |_, input| session.embed_query(input).map(Some),
     )
 }

@@ -1717,18 +1717,16 @@ fn cmd_similar<P: TriblePattern>(
             format!("{text:?}"),
         ),
         (None, Some(selector)) => {
-            let entity = file_capability::resolve_selector(space, selector)?;
-            anyhow::ensure!(
-                !contents_of(space, entity).is_empty(),
-                "that entity has no content; query with --text instead"
-            );
-            let content = one_content(space, entity)?;
-            let bytes: anybytes::Bytes =
-                reader.get(content).context("read the query file's bytes")?;
+            let (entity, content) = query_content(space, selector)?;
             let name = display(names_of(space, &reader, entity)?, "?");
-            let query = Query::Content(bytes.as_ref());
             (
-                scorer.cosines(store, collection, &attributes, runtime, query)?,
+                scorer.cosines(
+                    store,
+                    collection,
+                    &attributes,
+                    runtime,
+                    Query::Content(content),
+                )?,
                 Some(content),
                 name,
             )
@@ -1791,6 +1789,18 @@ fn cmd_similar<P: TriblePattern>(
         out.line(note)?;
     }
     Ok(())
+}
+
+/// The entity a `files similar <id>` selector names and the one content it
+/// holds: what the query asks about.
+#[cfg(feature = "wemm")]
+fn query_content<P: TriblePattern>(space: &P, selector: &str) -> Result<(Id, FileHandle)> {
+    let entity = file_capability::resolve_selector(space, selector)?;
+    anyhow::ensure!(
+        !contents_of(space, entity).is_empty(),
+        "that entity has no content; query with --text instead"
+    );
+    Ok((entity, one_content(space, entity)?))
 }
 
 /// A configured Files capability. Constructing it performs no I/O; each operation
@@ -2175,31 +2185,27 @@ impl Files {
     }
 
     /// Rank stored files by meaning (see [`cmd_similar`]) under the WeMM
-    /// model the environment names. A `--text` query is embedded by the
-    /// resident maintainer (`crate::wemm::resident`), so this process binds
-    /// no model. A file query (`id`) is the one exception: it binds the
-    /// model in this process, because the resident embeds text only until
-    /// triblespace-search exposes a content query's embedding.
+    /// model the environment names. The query, a `--text` or a stored file's
+    /// content (`id`), is embedded by the resident maintainer
+    /// (`crate::wemm::resident`), so this process binds no model: a file
+    /// query names its content's handle, and the maintainer reads the bytes
+    /// from the pile.
     #[cfg(feature = "wemm")]
     pub fn similar(&self, options: &SimilarityOptions<'_>, out: &mut Out<'_>) -> Result<()> {
         options.validate()?;
         self.storage.require_ambient_models("files similar")?;
-        match options.text {
-            Some(text) => {
-                let asked = crate::wemm::Asked::text(
-                    &self.storage,
-                    text,
-                    crate::wemm::resident::SIMILAR_WAIT,
-                )?;
-                self.similar_by(crate::wemm::Scorer::Asked(&asked), options, out)
+        let wait = crate::wemm::resident::SIMILAR_WAIT;
+        let asked = match (options.text, options.id) {
+            (Some(text), None) => crate::wemm::Asked::text(&self.storage, text, wait)?,
+            (None, Some(selector)) => {
+                let content = with_files_view(&self.storage, |_, _, _, facts, _, _| {
+                    query_content(facts, selector).map(|(_, content)| content)
+                })?;
+                crate::wemm::Asked::content(&self.storage, content, wait)?
             }
-            // The named exception: a content query binds in process.
-            None => self.similar_with(
-                &crate::wemm::Session::from_env(self.storage.path())?,
-                options,
-                out,
-            ),
-        }
+            _ => bail!("give a file id/hash, or --text \"a query\""),
+        };
+        self.similar_by(crate::wemm::Scorer::Asked(&asked), options, out)
     }
 
     /// [`Self::similar`] with a model already bound in this process.

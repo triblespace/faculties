@@ -61,6 +61,8 @@ struct Log {
     maintained: Vec<(WemmIdentity, CollectionHandle)>,
     /// Query texts embedded, with the model that embedded each.
     embedded: Vec<(WemmIdentity, String)>,
+    /// Query contents embedded, with the model that embedded each.
+    embedded_content: Vec<(WemmIdentity, Vec<u8>)>,
 }
 
 /// Binds every model but the roots in `unbindable`, and maintains through
@@ -154,6 +156,21 @@ impl Binder for TestBinder {
             .push((*model, text.to_owned()));
         let mut vector = vec![0.0_f32; 4096];
         vector[text.len() % 4096] = 1.0;
+        Ok(Ok(vector))
+    }
+
+    fn embed_content(
+        &self,
+        model: &WemmIdentity,
+        bytes: &[u8],
+    ) -> Result<std::result::Result<Vec<f32>, String>> {
+        self.log
+            .lock()
+            .unwrap()
+            .embedded_content
+            .push((*model, bytes.to_vec()));
+        let mut vector = vec![0.0_f32; 4096];
+        vector[bytes.len() % 4096] = 1.0;
         Ok(Ok(vector))
     }
 }
@@ -1249,6 +1266,56 @@ fn queries_of_a_listed_model_are_answered_and_others_stay_pending() {
     })
     .unwrap();
     assert_eq!(answer.iter().position(|v| *v == 1.0), Some(25));
+}
+
+/// The daemon answers a content query of a listed model with the content's
+/// own bytes from the pile, through the binder's content embedding, never
+/// its text embedding; asked again, it is not embedded again.
+#[test]
+fn a_content_query_is_answered_with_the_piles_bytes() {
+    use triblespace::prelude::blobencodings::RawBytes;
+    let fixture = Fixture::new(1);
+    let model = identity(1, GB10_NATIVE_BF16_PROFILE);
+    let (daemon, log) = fixture.maintainer(config(1, &[model]), vec![]);
+    let bytes = b"a stored file's bytes".to_vec();
+    let content = fixture
+        .storage
+        .with_store(|store, signer, _| {
+            let mut fragment = Fragment::empty();
+            let content = fragment.put::<RawBytes, _>(anybytes::Bytes::from_source(bytes.clone()));
+            fragment += entity! { _ @ metadata::name: "holds the content" };
+            store.commit(fixture.source, signer, fragment)?;
+            Ok(content)
+        })
+        .unwrap();
+    let ask = || {
+        crate::wemm::resident::with_wait(Duration::ZERO, || {
+            crate::wemm::resident::content_embedding(
+                &fixture.storage,
+                model,
+                content,
+                Duration::ZERO,
+            )
+        })
+    };
+    assert!(ask().is_err(), "nothing answered yet");
+    let serve = || {
+        fixture
+            .storage
+            .with_store(|store, signer, runtime| {
+                daemon.upkeep.other().serve_queries(store, signer, runtime)
+            })
+            .unwrap()
+    };
+    assert_eq!(serve(), 1);
+    assert_eq!(serve(), 0, "an answered query is not embedded again");
+    assert_eq!(
+        log.lock().unwrap().embedded_content,
+        vec![(model, bytes.clone())]
+    );
+    assert!(log.lock().unwrap().embedded.is_empty(), "no text embedding");
+    let answer = ask().unwrap();
+    assert_eq!(answer.iter().position(|v| *v == 1.0), Some(bytes.len()));
 }
 
 /// A query whose text cannot be read here is that query's own problem: the
