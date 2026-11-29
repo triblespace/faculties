@@ -31,6 +31,7 @@ use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
 use triblespace::prelude::*;
 
 use super::cover::{self, CoverRecord, MISTRAL_CONTEXT_TOKENS, PLAIN_MEMORY_CHARS};
+use super::hosted;
 use super::{Exit, HostKey, IntervalValue, Reported, RunFacts, ScriptFacts, TextHandle};
 use crate::goals::{Goals, NoteOptions};
 use crate::orient::WakeTint;
@@ -1058,6 +1059,7 @@ fn lived(view: &RunView) -> Option<String> {
         .filter(|bytes| *bytes > 0);
     match bound {
         Some(bytes) => Some(format!("a settlement bound {bytes} bytes of it")),
+        None if view.limit_ended => Some("the provider recorded a capacity end".to_owned()),
         None => (!view.report.is_empty()).then(|| "it replied".to_owned()),
     }
 }
@@ -2708,8 +2710,6 @@ impl Spawn {
         let mcp_config = launch.file(&name, "mcp.json");
         let settings = launch.file(&name, "settings.json");
         super::require_unit_safe("settings", &settings.display().to_string())?;
-        let codex_home = launch.file(&name, "codex");
-        super::require_unit_safe("codex home", &codex_home.display().to_string())?;
         let agy_home = launch.file(&name, "agy");
         super::require_unit_safe("agy home", &agy_home.display().to_string())?;
         if provider == Provider::Agy {
@@ -3014,6 +3014,13 @@ impl Spawn {
                 previous_life: zooid.previous_life,
             });
             let claude_session = (provider == Provider::Claude).then(|| claude_session_for(run));
+            let codex_home = if provider == Provider::Codex {
+                let home = hosted::codex_home(&launch.state_dir, &name, run);
+                super::require_unit_safe("codex home", &home.display().to_string())?;
+                home
+            } else {
+                PathBuf::new()
+            };
             let text = |path: &Path| path.display().to_string();
             let vibe_home = if provider == Provider::Mistral {
                 std::fs::create_dir_all(&launch.state_dir)?;
@@ -3297,7 +3304,9 @@ impl Spawn {
                 );
             }
         };
-        let (already_ended, earlier_message, local, agent, resumed_at) =
+        let claude_session = claude_session_for(run);
+        let claude_locator = format!("session/{claude_session}");
+        let (already_ended, earlier_message, local, agent, resumed_at, bound_claude_session) =
             self.observe(|facts, reader| {
                 Ok((
                 find!(at: IntervalValue, pattern!(facts, [{ run @ metadata::finished_at: ?at }]))
@@ -3321,6 +3330,9 @@ impl Spawn {
                 )
                 .next()
                 .and_then(|count| count.try_from_inline::<u64>().ok()),
+                exists!(pattern!(facts, [{ run @
+                    crate::schemas::blockdag::source_projection::source_locator: claude_locator.as_str(),
+                }])),
             ))
             })?;
         let (agent, agent_model) = agent;
@@ -3376,20 +3388,31 @@ impl Spawn {
             ..request.clone()
         };
         // A hosted run's report or a local run's closing message. Either is
-        // optional: no file, or an empty one, records none, and how the run
-        // ended is its exit alone.
+        // optional: no file, or an empty one, records none. A positive
+        // capacity result is end evidence and adds no closing report.
         let mut report_handle = None;
         if !already_ended {
             let mut reported = Reported::default();
+            let mut claude_capacity = false;
             let report = match &request.report {
                 Some(path) => match std::fs::read(path) {
                     Ok(bytes) if bytes.is_empty() => None,
-                    Ok(bytes) => self.read_report(
-                        &bytes,
-                        agent.as_deref(),
-                        agent_model.as_deref(),
-                        &mut reported,
-                    ),
+                    Ok(bytes) => {
+                        claude_capacity = agent.as_deref() == Some(Provider::Claude.name())
+                            && bound_claude_session
+                            && hosted::claude_context_limit(&bytes, &claude_session, &request.exit);
+                        let report = self.read_report(
+                            &bytes,
+                            agent.as_deref(),
+                            agent_model.as_deref(),
+                            &mut reported,
+                        );
+                        if claude_capacity {
+                            None
+                        } else {
+                            report
+                        }
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                     Err(error) => {
                         return Err(error).with_context(|| format!("read {}", path.display()));
@@ -3486,7 +3509,7 @@ impl Spawn {
                     }
                 }
             }
-            let (fragment, handle) = super::settlement_fragment(
+            let (mut fragment, handle) = super::settlement_fragment(
                 run,
                 crate::clock::point_now()?,
                 &request.exit,
@@ -3494,6 +3517,11 @@ impl Spawn {
                 usage.as_ref(),
                 &reported,
             );
+            if claude_capacity {
+                fragment += entity! { ExclusiveId::force_ref(&run) @
+                    metadata::tag: TAG_LIMIT_ENDED_RUN,
+                };
+            }
             report_handle = handle;
             if let Err(error) = self.publish(fragment) {
                 failures.push(error.context("record the run's end"));
@@ -3580,8 +3608,8 @@ impl Spawn {
                         }
                         _ => String::new(),
                     };
-                    let at_limit =
-                        matches!(&recorded, Ok(Some(view)) if !view.life_occupancy.is_empty());
+                    let at_limit = matches!(&recorded, Ok(Some(view)) if
+                            !view.life_occupancy.is_empty() || view.limit_ended);
                     let despawned = match &recorded {
                         Ok(Some(view)) => self.despawn_text(&request.name, view),
                         _ => String::new(),
@@ -4374,6 +4402,12 @@ impl Spawn {
                     .rposition(|&byte| byte == b'\n')
                     .map_or(0, |at| at + 1);
                 let withheld = (bytes.len() - end) as u64;
+                if end == 0
+                    && view.limit_ended
+                    && found.source == crate::archive::ImportSource::ClaudeCode
+                {
+                    return Err("The Claude capacity result has no complete transcript record to archive yet.".to_owned());
+                }
                 let end = end as u64;
                 let digest = digest_of(&bytes.as_ref()[..end as usize]);
                 let bound = entity! { ExclusiveId::force_ref(&view.id) @
@@ -4408,9 +4442,13 @@ impl Spawn {
         };
         // What the archive holds is recorded only once it holds it: a fresh
         // life of a resident waits for this.
-        let imported_fact = |end: u64| {
+        let imported_fact = |end: u64, codex_capacity: bool| {
             self.publish(
-                entity! { ExclusiveId::force_ref(&view.id) @ attrs::archive_imported: end }.into(),
+                entity! { ExclusiveId::force_ref(&view.id) @
+                    attrs::archive_imported: end,
+                    metadata::tag?: codex_capacity.then_some(TAG_LIMIT_ENDED_RUN),
+                }
+                .into(),
             )
             .map_err(|error| {
                 format!(
@@ -4420,7 +4458,7 @@ impl Spawn {
             })
         };
         if end == 0 {
-            imported_fact(0)?;
+            imported_fact(0, false)?;
             return Ok(format!(
                 "Its conversation {conversation} has no complete line to archive.{tail}"
             ));
@@ -4443,7 +4481,12 @@ impl Spawn {
         // same pieces, which add nothing new.
         match imported {
             Ok(pieces) => {
-                imported_fact(end)?;
+                let codex_capacity = found.source == crate::archive::ImportSource::Codex
+                    && is_provider_failure(view)
+                    && pieces > 0
+                    && withheld == 0
+                    && hosted::codex_context_limit(&bytes.as_ref()[..end as usize]);
+                imported_fact(end, codex_capacity)?;
                 Ok(format!(
                     "Its conversation {conversation} was archived ({pieces} pieces, {end} bytes).{tail}"
                 ))
@@ -4513,7 +4556,7 @@ impl Spawn {
     ///   claude's projects.
     /// - mistral: uses the launch's Vibe home and a multi-document reader
     ///   ([`Self::archive_vibe_run`]).
-    /// - codex: ingest-sessions locates rollouts.
+    /// - codex: the top-level exec rollout in this run's own CODEX_HOME.
     /// - local: Drive archives as it lives.
     fn run_transcript(
         &self,
@@ -4524,6 +4567,9 @@ impl Spawn {
     ) -> Located {
         if agent == Provider::Mistral.name() {
             return Located::Vibe;
+        }
+        if agent == Provider::Codex.name() {
+            return self.codex_run_transcript(name, view);
         }
         let sessions: Vec<&str> = view
             .source_locator
@@ -4592,6 +4638,47 @@ impl Spawn {
             conversation,
             path,
             source: crate::archive::ImportSource::Agy,
+        })
+    }
+
+    fn codex_run_transcript(&self, name: &str, view: &RunView) -> Located {
+        let home = hosted::codex_home(&self.launch.state_dir, name, view.id);
+        let locate = || -> Result<Located> {
+            // Old launches shared a home and carry no exact run binding.
+            if !home.try_exists().context("inspect this run's Codex home")? {
+                return Ok(Located::Outside);
+            }
+            let Some(rollout) = hosted::codex_rollout(&home)? else {
+                return Ok(if view.source_locator.is_empty() {
+                    Located::Nothing("Its own Codex home contains no exec rollout.".to_owned())
+                } else {
+                    Located::Refused("Its bound Codex rollout could not be found.".to_owned())
+                });
+            };
+            let locator = format!("session/{}", rollout.session);
+            match view.source_locator.as_slice() {
+                [] => {
+                    let mut fragment = Fragment::empty();
+                    let text = fragment.put::<blobencodings::UTF8String, _>(locator);
+                    fragment += entity! { ExclusiveId::force_ref(&view.id) @
+                        crate::schemas::blockdag::source_projection::source_locator: text,
+                    };
+                    self.publish(fragment)
+                        .context("record this run's Codex session")?;
+                }
+                [held] if held == &locator => {}
+                _ => bail!("the Codex rollout differs from this run's recorded session"),
+            }
+            Ok(Located::Found(RunTranscript {
+                conversation: rollout.session,
+                path: rollout.path,
+                source: crate::archive::ImportSource::Codex,
+            }))
+        };
+        locate().unwrap_or_else(|error| {
+            Located::Refused(format!(
+                "Locating the run's Codex rollout failed ({error:#}); settling again retries it."
+            ))
         })
     }
 
@@ -5678,6 +5765,14 @@ pub fn describe_end(run: &RunView) -> String {
     {
         return format!("{end}, {}", super::RUNTIME_LIMIT_NOTE);
     }
+    if run.limit_ended && has_hosted_capacity_adapter(run) && is_provider_failure(run) {
+        let archive = if reached_its_limit(run).is_ok() {
+            "a clean end"
+        } else {
+            "predecessor archive pending"
+        };
+        return format!("{end}, provider reported exhausted context ({archive})");
+    }
     if ended_by_its_limit(run) {
         return format!("{end}, ended by its life-limit hook at its limit (a clean end)");
     }
@@ -5714,9 +5809,8 @@ fn lifecycle_text(local: bool, report: Option<TextHandle>, clean: bool, at_limit
 /// ordinary teardown. A local run's closing message is optional and plays
 /// no part.
 ///
-/// The one other clean end is a life its own limit hook ended
-/// ([`ended_by_its_limit`]): running out of context is not a failure, and
-/// agy reports the hook's termination as an error exit.
+/// The other clean end is a confirmed context limit ([`ended_by_its_limit`]).
+/// Agy's hook and the hosted providers can report this as an error exit.
 pub fn ended_clean(run: &RunView, local: bool) -> bool {
     (run.exit_code == [0] || ended_by_its_limit(run))
         && run.signal.is_empty()
@@ -5727,14 +5821,9 @@ pub fn ended_clean(run: &RunView, local: bool) -> bool {
                 .any(|result| result == super::TIMEOUT_RESULT))
 }
 
-/// The whole rule for a life its own limit hook ended, in one place: the
-/// run carries [`TAG_LIMIT_ENDED_RUN`] (settlement wrote it only when
-/// agy's own result began with the hook's marker,
-/// [`super::agy::LIFE_LIMIT_MARKER`], and the process exited rather than
-/// being killed), it exited with one exit number and no signal, and its
-/// transcript measured past its life limit. An error exit missing any of
-/// these is the provider's or the operator's end, never the limit's. Do not
-/// widen it: a wider rule would restart lives that failed.
+/// A confirmed capacity end carries the settlement's positive tag and a
+/// process exit without a signal. The provider's evidence is checked by
+/// [`reached_its_limit`].
 pub fn ended_by_its_limit(run: &RunView) -> bool {
     run.limit_ended
         && run.exit_code.len() == 1
@@ -5742,12 +5831,27 @@ pub fn ended_by_its_limit(run: &RunView) -> bool {
         && reached_its_limit(run).is_ok()
 }
 
-/// Whether a run's life reached its context limit, by positive evidence its
-/// settlement recorded: today the measured occupancy past the life limit
-/// (agy's transcript). The one place a provider's own capacity evidence is
-/// read; an adapter that observes exhaustion another way adds its branch
-/// here, never a synthetic occupancy. `Err` says why not.
+/// Whether settlement recorded a context limit. Agy measures occupancy in
+/// its transcript. Claude and Codex report typed terminal errors and need
+/// an exact, nonempty predecessor archive before a successor can start.
 pub fn reached_its_limit(run: &RunView) -> std::result::Result<(), String> {
+    if has_hosted_capacity_adapter(run) {
+        if !run.limit_ended || !is_provider_failure(run) {
+            return Err("it recorded no hosted capacity end".to_owned());
+        }
+        return match (
+            run.source_locator.as_slice(),
+            run.archive_end.as_slice(),
+            run.archive_imported.as_slice(),
+        ) {
+            ([locator], [end], [imported])
+                if locator.starts_with("session/") && *end > 0 && end == imported =>
+            {
+                Ok(())
+            }
+            _ => Err("its capacity end has no archived predecessor".to_owned()),
+        };
+    }
     match (run.life_occupancy.as_slice(), run.life_limit.as_slice()) {
         ([occupancy], [limit]) if occupancy > limit => Ok(()),
         ([], []) => Err("it ended before its life limit".to_owned()),
@@ -5757,6 +5861,14 @@ pub fn reached_its_limit(run: &RunView) -> std::result::Result<(), String> {
             join(&run.life_limit)
         )),
     }
+}
+
+fn has_hosted_capacity_adapter(run: &RunView) -> bool {
+    matches!(run.provider.as_slice(), [provider] if provider == "claude" || provider == "codex")
+}
+
+fn is_provider_failure(run: &RunView) -> bool {
+    run.exit_code == [1] && run.signal.is_empty() && run.result == ["exit-code"]
 }
 
 /// The agy conversation a run lives in: the one it `continued`, or the one
@@ -6183,6 +6295,8 @@ pub fn render_show(spawn: &SpawnView, with_brief: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod hosted_rollover;
+
     use super::*;
     use crate::storage::initialize_signer;
     use std::fs::File;
@@ -8932,12 +9046,8 @@ mod tests {
             .join("state")
             .join(format!("{}.settings.json", launched.name))
             .exists());
-        // Its own CODEX_HOME: the login linked in, nothing ambient copied.
-        let home = f
-            .directory
-            .path()
-            .join("state")
-            .join(format!("{}.codex", launched.name));
+        // Its run's CODEX_HOME: the login linked in, nothing ambient copied.
+        let home = hosted::codex_home(&f.spawn.launch.state_dir, &launched.name, launched.run);
         assert!(
             script.contains(&format!("export CODEX_HOME={}\n", home.display())),
             "{script}"
