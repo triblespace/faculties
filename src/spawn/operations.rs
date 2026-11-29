@@ -942,15 +942,18 @@ pub struct RunRequest {
 }
 
 /// Who a launch makes the zooid: the name it is given instead of the one
-/// its brief hashes to, and whether it is resident, its persona outliving
-/// each run. The default asks neither.
+/// its brief hashes to, and whether it asked to be resident. The default
+/// asks neither.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ZooidWish {
     /// `--name`: the name of a zooid that has none stored yet. One that has
     /// a name keeps it; a different one refuses.
     pub name: Option<String>,
-    /// `--resident`: settlement keeps the persona and a launch refuses while
-    /// the zooid's unit runs.
+    /// `--resident`: recorded on the run (`TAG_RESIDENT_RUN`) and nothing
+    /// more. No lifecycle decision reads it: every zooid's persona is
+    /// retired only at rest (a despawn or `declare --rest`), and every life
+    /// that ends cleanly at its limit, on its provider's recorded capacity
+    /// evidence, gets a next one.
     pub resident: bool,
     /// The life whose end starts this one by itself: set only by
     /// [`Spawn::next_life`], and recorded on the run

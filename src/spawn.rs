@@ -209,7 +209,8 @@ pub struct RunFacts {
     /// How the cover was sized, when the launch asked for a share of the
     /// context window (`--cover`).
     pub cover: Option<cover::CoverRecord>,
-    /// A resident run, tagged [`TAG_RESIDENT_RUN`]: its persona outlives it.
+    /// A run launched with `--resident`, tagged [`TAG_RESIDENT_RUN`]. A record
+    /// only: no lifecycle decision reads it.
     pub resident: bool,
     /// The life whose end started this one by itself ([`attrs::previous_life`]).
     pub previous_life: Option<Id>,
