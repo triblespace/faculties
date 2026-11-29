@@ -14,8 +14,7 @@ use super::Exit;
 /// even when the result subtype is "success". The rejected call need not
 /// have usage. A model reply, account quota, or a signal is not this event.
 pub(super) fn claude_context_limit(result: &[u8], launch_session: &str, exit: &Exit) -> bool {
-    if exit.code != Some(1) || exit.signal.is_some() || exit.result.as_deref() != Some("exit-code")
-    {
+    if !failed_provider_call(exit) {
         return false;
     }
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(result) else {
@@ -25,6 +24,58 @@ pub(super) fn claude_context_limit(result: &[u8], launch_session: &str, exit: &E
         && value["is_error"] == true
         && value["terminal_reason"] == "prompt_too_long"
         && value["session_id"].as_str() == Some(launch_session)
+}
+
+pub(super) fn failed_provider_call(exit: &Exit) -> bool {
+    exit.code == Some(1) && exit.signal.is_none() && exit.result.as_deref() == Some("exit-code")
+}
+
+/// Codex 0.171's `exec --json` flattens the error to prose, but the rollout
+/// retains the typed terminal error on `task_complete`. Read the exact byte
+/// prefix admitted to Archive. Spawn's fresh `exec` runs one top-level turn.
+pub(super) fn codex_context_limit(rollout: &[u8]) -> bool {
+    if !rollout.ends_with(b"\n") {
+        return false;
+    }
+    let mut started = None;
+    let mut ended = None;
+    for line in rollout.split(|&byte| byte == b'\n') {
+        // Long tool and media records do not need to be deserialized here.
+        if ![
+            b"task_started".as_slice(),
+            b"task_complete",
+            b"turn_aborted",
+        ]
+        .iter()
+        .any(|needle| memchr::memmem::find(line, needle).is_some())
+        {
+            continue;
+        }
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
+            return false;
+        };
+        if value["type"] != "event_msg" {
+            continue;
+        }
+        let payload = &value["payload"];
+        match payload["type"].as_str() {
+            Some("task_started") if started.is_none() && ended.is_none() => {
+                let Some(turn) = payload["turn_id"].as_str().filter(|id| is_uuid(id)) else {
+                    return false;
+                };
+                started = Some(turn.to_owned());
+            }
+            Some("task_complete") if ended.is_none() && started.is_some() => {
+                if payload["turn_id"].as_str() != started.as_deref() {
+                    return false;
+                }
+                ended = Some(payload["error"]["codex_error_info"] == "context_window_exceeded");
+            }
+            Some("task_started" | "task_complete" | "turn_aborted") => return false,
+            _ => {}
+        }
+    }
+    ended == Some(true)
 }
 
 /// Spawn calls plain `codex exec` in this home for exactly one run. The
@@ -225,5 +276,43 @@ mod tests {
         assert!(codex_rollout(home.path()).is_err());
         fs::write(wrong, b"{").unwrap();
         assert!(codex_rollout(home.path()).is_err());
+    }
+
+    #[test]
+    fn codex_capacity_is_the_typed_terminal_reason_of_the_one_bound_turn() {
+        let event = |payload| format!("{}\n", json!({"type": "event_msg", "payload": payload}));
+        let started = event(json!({"type": "task_started", "turn_id": ROLLOUT}));
+        let end = |turn, code: serde_json::Value| {
+            event(json!({
+                "type": "task_complete", "turn_id": turn, "error": {
+                    "message": "fixture diagnostic", "codex_error_info": code
+                }
+            }))
+        };
+        let capacity = end(ROLLOUT, json!("context_window_exceeded"));
+        let matches =
+            |terminal: &str| codex_context_limit(format!("{started}{terminal}").as_bytes());
+        assert!(matches(&capacity));
+        assert!(!matches(&end(PEER, json!("context_window_exceeded"))));
+        assert!(!matches(&end(
+            ROLLOUT,
+            json!({"response_too_many_failed_attempts": {"http_status_code": 429}})
+        )));
+        assert!(!matches(&end(ROLLOUT, json!("other"))));
+        assert!(!matches(&event(
+            json!({"type": "task_complete", "turn_id": ROLLOUT})
+        )));
+        assert!(!matches(&event(
+            json!({"type": "turn_aborted", "turn_id": ROLLOUT})
+        )));
+        assert!(!matches(""));
+        assert!(!matches(capacity.trim_end()));
+        assert!(!matches(&format!("{capacity}{started}")));
+        assert!(!matches(&format!("{capacity}{capacity}")));
+        assert!(!codex_context_limit(capacity.as_bytes()));
+        let model_text = json!({"type": "response_item", "payload": {
+            "type": "message", "role": "assistant", "content": capacity
+        }});
+        assert!(!matches(&format!("{model_text}\n")));
     }
 }
