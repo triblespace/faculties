@@ -1436,7 +1436,7 @@ fn spawn_launches_a_nemotron_first_life_and_its_next_context_through_drive_task(
         )
     );
     assert!(
-        next_brief.contains(&format!("`archive thread zooid/{} --tail", first.name)),
+        next_brief.contains(&format!("in the Archive as `zooid/{}`", first.name)),
         "{next_brief}"
     );
     save("spawn-next-life.argv0");

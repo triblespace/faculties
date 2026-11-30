@@ -543,8 +543,8 @@ pub fn preamble(
          it. The brief is where you start, not a fence. When a run ends, its conversation is \
          archived and {spawner} is messaged with your last reply. Your context is never \
          summarised: running out of it is not an end and asks nothing of you. This context \
-         ends before the window fills, and the next one wakes fresh into {next} and reads the part \
-         of this one that has not become memories or knowledge. Write memories as you go \
+         ends before the window fills, and the next one wakes fresh into {next}, with this \
+         conversation in the Archive to read as much of as it needs. Write memories as you go \
          anyway: once the context is ending no tool runs any more. When you feel your purpose is \
          fulfilled, you may despawn yourself: `zooid despawn` (or the MCP tool \
          `zooid_despawn`, name and persona {name}), with a report if you want to leave one; a \
@@ -642,20 +642,16 @@ pub enum JournalStop {
     Unknown(String),
 }
 
-/// How many of the predecessor's newest archived nodes the next context is
-/// first told to read: enough for the end of a context, small enough for one
-/// read. It reads further back with a larger tail where it wants to.
-pub const PREVIOUS_CONTEXT_TAIL: usize = 40;
-
 fn utc(tai_ns: i128) -> String {
     crate::archive::utc(tai_ns)
 }
 
 /// What a next context is told about the context before it, in its first input:
-/// the run, where its conversation is in the archive, the exact read of its
-/// newest part, when it lived and where its journal stopped. Reading it, and
-/// writing what belongs in memories and knowledge, is the next context's work,
-/// not the ended one's: the ended context had the least room left.
+/// the run, where its conversation is in the archive, when it lived, where its
+/// journal stopped, and any messages it left unacknowledged. Nothing in it is a
+/// read the next context must make or bookkeeping it owes: the archive is
+/// there on demand, and the next context decides how much of it it needs (JP,
+/// 30 Nov 2026), or goes straight on with its work.
 pub fn previous_context_text(previous: &PreviousContext) -> String {
     let mut text = format!(
         "## Your previous context\n\nThis context follows your previous one, run {:x}, which ended at \
@@ -666,7 +662,7 @@ pub fn previous_context_text(previous: &PreviousContext) -> String {
         text.push_str(&format!("It lived from {} to {}. ", utc(from), utc(to)));
     }
     let name = &previous.name;
-    let first = match &previous.waiting {
+    match &previous.waiting {
         Waiting::Messages(messages) if !messages.is_empty() => {
             text.push_str(&format!(
                 "{} message(s) sent to you are still unacknowledged. Handle them before anything \
@@ -694,23 +690,13 @@ pub fn previous_context_text(previous: &PreviousContext) -> String {
                 ". A finished zooid's message names its run: `zooid show <that zooid> --run \
                  <run>` prints that one run and its report, nothing older. ",
             );
-            false
         }
-        Waiting::Messages(_) => true,
-        Waiting::Unknown(why) => {
-            text.push_str(&format!(
-                "Your inbox could not be read when this context started ({why}): check it first \
-                 with `orient_poll` (persona {name}, peek true). "
-            ));
-            false
-        }
-    };
-    let read = |id: &str| {
-        format!(
-            "`archive thread {id} --tail {PREVIOUS_CONTEXT_TAIL}` (the MCP tool `archive_thread`, \
-             id {id}, tail {PREVIOUS_CONTEXT_TAIL})"
-        )
-    };
+        Waiting::Messages(_) => {}
+        Waiting::Unknown(why) => text.push_str(&format!(
+            "Your inbox could not be read when this context started ({why}): check it first \
+             with `orient_poll` (persona {name}, peek true). "
+        )),
+    }
     match previous.locators.as_slice() {
         [] => text.push_str(&format!(
             "Its run names no conversation, so where it is archived is not known here; \
@@ -718,22 +704,22 @@ pub fn previous_context_text(previous: &PreviousContext) -> String {
             previous.run
         )),
         locators => {
+            let named: Vec<String> = locators
+                .iter()
+                .map(|locator| format!("`{locator}`"))
+                .collect();
             text.push_str(&format!(
-                "Its conversation is in the archive. {}, read the part of it that has not become \
-                 memories or knowledge yet: ",
-                if first { "Before other work" } else { "Then" }
+                "Its conversation is in the Archive as {}",
+                named.join(" and ")
             ));
-            let mut reads: Vec<String> = locators.iter().map(|locator| read(locator)).collect();
             if let Some(tail) = previous.tail {
-                reads.push(format!(
-                    "{}, its own history up to where it ended ({} names your history as it \
-                     goes on, this context's included)",
-                    read(&format!("{tail:X}")),
-                    locators.join(", ")
+                text.push_str(&format!(
+                    "; its own history up to where it ended is node {tail:X}, while {} names \
+                     your history as it goes on, this context's included",
+                    named.join(" and ")
                 ));
             }
-            text.push_str(&reads.join(", and "));
-            text.push_str(", further back with a larger tail where something looks unfinished. ");
+            text.push_str(". ");
         }
     }
     match &previous.journal {
@@ -743,43 +729,32 @@ pub fn previous_context_text(previous: &PreviousContext) -> String {
             next,
         } => {
             text.push_str(&format!(
-                "Where its journal stopped, as a starting hint: the newest memory it wrote in \
-                 that context is {memory:x}, from {} to {}",
+                "The newest memory it wrote in that context is {memory:x}, from {} to {}",
                 utc(*from),
                 utc(*to)
             ));
             match next {
                 Some((node, Some(at))) => text.push_str(&format!(
-                    ", and the first archived node after it is {node:X}, at {}: in the thread \
-                     above, start reading there. ",
+                    ", and the first archived node after it is {node:X}, at {}. ",
                     utc(*at)
                 )),
                 Some((node, None)) => text.push_str(&format!(
-                    ", and the first archived node after it is {node:X}: in the thread above, start \
-                     reading there. "
+                    ", and the first archived node after it is {node:X}. "
                 )),
-                None => text.push_str(
-                    "; no archived node with a known time comes after it. ",
-                ),
+                None => text.push_str("; no archived node with a known time comes after it. "),
             }
-            text.push_str(
-                "It is a hint, not a certificate: a memory about a late turn can leave a \
-                 decision earlier in the context unwritten, and work kept only in knowledge leaves \
-                 no memory at all, so read back over the whole context where something looks \
-                 unfinished. ",
-            );
         }
-        JournalStop::None => text.push_str(
-            "It wrote no memory in that context, so none of it is known to be remembered: read \
-             it from its beginning. ",
-        ),
+        JournalStop::None => text.push_str("It wrote no memory in that context. "),
         JournalStop::Unknown(why) => text.push_str(&format!(
-            "Where its journal stopped could not be read here ({why}): read the whole context. "
+            "Where its journal stopped could not be read here ({why}). "
         )),
     }
     text.push_str(
-        "Write what belongs there into memories and knowledge; what already is there need not \
-         be written again.\n",
+        "All of it is there on demand: read as much or as little as you need (`archive \
+         thread`, `archive show`, `archive search`, or the MCP tools of those names), or none, \
+         and go straight on with your work if nothing you need is missing. A memory or \
+         knowledge entry is worth writing from it only for something genuinely worth keeping, \
+         such as a meta insight.\n",
     );
     text
 }
@@ -1391,6 +1366,7 @@ mod tests {
                 "final reply is your report",
                 "task zooid",
                 "resident",
+                "has not become memories",
             ] {
                 assert!(!text.contains(absent), "{absent}: {text}");
             }
@@ -1412,13 +1388,21 @@ mod tests {
             "the previous context comes after who it is"
         );
         assert!(next.contains(&format!("run {:x}", previous.run)), "{next}");
-        assert!(
-            next.contains(&format!(
-                "`archive thread session/c-1 --tail {PREVIOUS_CONTEXT_TAIL}`"
-            )),
-            "{next}"
-        );
-        assert!(next.contains("memories or knowledge"), "{next}");
+        assert!(next.contains("in the Archive as `session/c-1`"), "{next}");
+        // An offer, not a task: no read it must make and no bookkeeping.
+        assert!(next.contains("on demand"), "{next}");
+        assert!(next.contains("go straight on with your work"), "{next}");
+        for duty in [
+            "--tail",
+            "Before other work",
+            "read it from its beginning",
+            "read the whole",
+            "read back over",
+            "Write what belongs",
+            "has not become memories",
+        ] {
+            assert!(!next.contains(duty), "{duty}: {next}");
+        }
         let unnamed = previous_context_text(&PreviousContext {
             locators: Vec::new(),
             ..previous
@@ -1433,7 +1417,6 @@ mod tests {
             "{unnamed}"
         );
         assert!(!unnamed.contains("lists its runs"), "{unnamed}");
-        assert!(next.contains("Before other work, read"), "{next}");
         assert!(!next.contains("unacknowledged"), "{next}");
     }
 
@@ -1463,9 +1446,8 @@ mod tests {
         let pending = text
             .find("12 message(s) sent to you are still unacknowledged")
             .expect(&text);
-        let thread = text.find("`archive thread session/c-1").expect(&text);
+        let thread = text.find("`session/c-1`").expect(&text);
         assert!(pending < thread, "{text}");
-        assert!(text.contains("Then, read the part"), "{text}");
         assert!(
             text.contains("then `message_ack` each (by lusab-babad)"),
             "{text}"
@@ -1493,7 +1475,7 @@ mod tests {
             ..previous
         });
         assert!(unknown.contains("could not be read when this context started (store closed)"));
-        assert!(unknown.contains("Then, read"), "{unknown}");
+        assert!(unknown.contains("`session/c-1`"), "{unknown}");
     }
 
     #[test]
