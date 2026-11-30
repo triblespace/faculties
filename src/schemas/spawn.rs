@@ -112,6 +112,16 @@ pub const TAG_LIMIT_ENDED_RUN: Id = id_hex!("E94708BFD665E0BE05542D0F93727815");
 /// `C8070539C436F2D7952D44DB244ADAA7`.
 pub const TAG_DESPAWN: Id = id_hex!("C8070539C436F2D7952D44DB244ADAA7");
 
+/// Kind marker of a brief revision: a named zooid's brief, recorded after
+/// its first. Its intrinsic core is the zooid, the brief and the revisions it
+/// follows; who recorded it, when and why annotate it. The zooid's first
+/// brief stays its identity core; the newest head is its brief now
+/// ([`crate::spawn::rebrief`]).
+///
+/// Minted with `trible genid` on 2026-11-30:
+/// `22B86FB7D8D1342060A5763791C0EDCF`.
+pub const KIND_BRIEF: Id = id_hex!("22B86FB7D8D1342060A5763791C0EDCF");
+
 /// Kind marker of a declaration of where and how a zooid lives.
 ///
 /// Minted with `trible genid` on 2026-11-24:
@@ -126,7 +136,10 @@ pub mod spawn {
     use super::*;
 
     attributes! {
-        /// The brief, verbatim: the spawn's identity core and its prompt.
+        /// The brief, verbatim: the spawn's identity core and its first
+        /// prompt. On a brief revision ([`super::KIND_BRIEF`]), the brief it
+        /// records, in its core. On a run, the brief that run started from
+        /// (from 2026-11-30): an annotation.
         "49833E5EB9DE7F828EB81CA8072AF599" as brief: inlineencodings::Handle<blobencodings::UTF8String>;
         /// The zooid's name, e.g. `lusab-babad`. Annotation only.
         "B0AF09047B9A884057D1D97DD445A638" as name: inlineencodings::Handle<blobencodings::UTF8String>;
@@ -206,7 +219,7 @@ pub mod spawn {
         /// Why the run names no [`model`]: none was configured for its
         /// provider, so the agent chose its own default. Minted 2026-11-17.
         "2FC5D6F2A0327CC8A9EB4918F74BF65D" as model_unset: inlineencodings::Handle<blobencodings::UTF8String>;
-        /// The zooid a declaration speaks about, or a past request asked to
+        /// The zooid a declaration or a brief revision speaks about, or a past request asked to
         /// run. Requests and outcomes are past vocabulary: of every
         /// attribute below that speaks of one, nothing writes that use any
         /// more. Minted 2026-11-17.
@@ -310,7 +323,8 @@ pub mod spawn {
         /// weights, configuration and tokenizer. Opaque here. Absent leaves
         /// the choice to the node.
         "CE06D0F62697451006B4FD7B5CAF6319" as model_spec: inlineencodings::GenId;
-        /// A declaration that this one follows.
+        /// A declaration that this one follows; on a brief revision, a
+        /// revision of the same zooid that it follows.
         "AFD4D039CB3062423ECF51B0AAFC6B62" as follows: inlineencodings::GenId;
         /// The declaration a run made true. On the run; it says nothing
         /// about the declaration.

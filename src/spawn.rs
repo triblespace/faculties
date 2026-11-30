@@ -24,6 +24,7 @@ mod hosted;
 pub mod lived;
 pub mod mcp;
 pub mod operations;
+pub mod rebrief;
 pub mod wake_files;
 
 pub use colony::{
@@ -41,6 +42,7 @@ pub use operations::{
     RequestView, RunRequest, RunView, SettleRequest, Settled, Spawn, SpawnView, SystemdLauncher,
     UnitSpec, WaiterSpec, ZooidWish,
 };
+pub use rebrief::{BriefRequest, BriefRevision, Briefed, Briefing};
 
 use anyhow::{bail, Result};
 use triblespace::core::metadata;

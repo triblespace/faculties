@@ -11,8 +11,8 @@ use triblespace::prelude::Id;
 
 use super::operations::{render_list, render_show_runs, shown_runs};
 use super::{
-    CoverWish, DeclareRequest, DespawnRequest, GoalRequest, LaunchConfig, Launched, PlaceWish,
-    Provider, RunRequest,
+    BriefRequest, CoverWish, DeclareRequest, DespawnRequest, GoalRequest, LaunchConfig, Launched,
+    PlaceWish, Provider, RunRequest,
 };
 use crate::mcp::{decode_arguments, invalid_arguments, Faculty, Tool};
 use crate::out::Out;
@@ -32,6 +32,11 @@ const TOOLS: &[Tool] = &[
         name: "zooid_declare",
         description: "Record where and how a zooid lives: here (the MCP server's host), on one host, on any host, or at rest. Name exactly one of them. The declaration follows every one standing in this observation; zooid_show shows it. It starts, stops and asks nothing, and is valid whether or not anything realises it. When the one standing declaration already says the same place and model, nothing is written. persona is who records it; a zooid may declare for itself. Recording needs WRITE on the Spawn collection, as every Spawn fact does: that shows who may record, not who may speak for a zooid.",
         input_schema: r#"{"type":"object","properties":{"name":{"type":"string","minLength":1,"description":"The zooid's name."},"persona":{"type":"string","minLength":1,"description":"The active persona recording it (label or id). No PERSONA fallback."},"here":{"type":"boolean","description":"On the MCP server's host."},"host":{"type":"string","minLength":1,"description":"On the host with this node key (64 hex digits)."},"any_host":{"type":"boolean","description":"On whichever host takes it up."},"rest":{"type":"boolean","description":"Nowhere: the zooid exists and rests. Binds no model."},"model_spec":{"type":"string","minLength":1,"description":"Bind this model (hex id): the immutable entity a native runtime names it by in the archive, for these exact weights, configuration and tokenizer. Without it the node chooses."},"model_label":{"type":"string","minLength":1,"description":"A model label to show. It binds nothing."},"why":{"type":"string","minLength":1}},"required":["name","persona"],"additionalProperties":false}"#,
+    },
+    Tool {
+        name: "zooid_brief",
+        description: "Give a named zooid (one started with a name) another brief, as a step in its lineage. Its first brief stays its identity and stays readable; this records a brief revision following every one standing here, with persona as who recorded it, the time and why. Its next run, by zooid_spawn with that name and this brief or by its next context starting by itself, starts from it; a run already going keeps the brief it started with. Starts, stops and asks nothing. A zooid named by its brief's hash takes no other brief. When revisions recorded concurrently both stand, the one recorded latest is current, and on equal times the larger brief hash. Recording the brief it already has writes nothing.",
+        input_schema: r#"{"type":"object","properties":{"name":{"type":"string","minLength":1,"description":"The zooid's name."},"brief":{"type":"string","minLength":1,"description":"The whole new brief as text."},"persona":{"type":"string","minLength":1,"description":"The active persona recording it (label or id). No PERSONA fallback."},"why":{"type":"string","minLength":1}},"required":["name","brief","persona"],"additionalProperties":false}"#,
     },
     Tool {
         name: "zooid_despawn",
@@ -138,6 +143,16 @@ struct Declare {
     model_spec: Option<String>,
     #[serde(default)]
     model_label: Option<String>,
+    #[serde(default)]
+    why: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rebrief {
+    name: String,
+    brief: String,
+    persona: String,
     #[serde(default)]
     why: Option<String>,
 }
@@ -267,6 +282,19 @@ impl Faculty for Spawn {
                     persona: args.persona,
                 })?;
                 out.line(declaring.line(&args.name))
+            }
+            "zooid_brief" => {
+                let args: Rebrief = decode_arguments(arguments)?;
+                if args.brief.trim().is_empty() {
+                    return Err(invalid_arguments("brief is empty"));
+                }
+                let briefing = self.operations()?.rebrief(&BriefRequest {
+                    name: args.name.clone(),
+                    brief: args.brief,
+                    reason: args.why,
+                    persona: args.persona,
+                })?;
+                out.line(briefing.line(&args.name))
             }
             "zooid_despawn" => {
                 let args: Despawn = decode_arguments(arguments)?;
