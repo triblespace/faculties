@@ -2,7 +2,7 @@
 //!
 //! agy cut one stream-json user event at 191,985 bytes, twice on 26 Nov
 //! 2026: the first resident wake of an agy zooid (933,083 bytes, so the identity and
-//! the brief at its end were lost) and a news batch. So a life whose wake is
+//! the brief at its end were lost) and a news batch. So a context whose wake is
 //! larger than one event is given a small first input ([`first_input`]): who
 //! it is, its brief, and the wake's parts to read ([`reading`]). The parts
 //! are the same whole wake, cut at line ends into pieces one file read takes
@@ -191,15 +191,15 @@ pub fn write(dir: &Path, parts: &[Part<'_>]) -> Result<()> {
     Ok(())
 }
 
-/// How a life is told to read its wake from `parts`. `margin_free` says
-/// that a step reading only parts is left out of the life's step margin
-/// (agy's life limit does so); a provider whose limit does not must not say it.
+/// How a context is told to read its wake from `parts`. `margin_free` says
+/// that a step reading only parts is left out of the context's step margin
+/// (agy's context limit does so); a provider whose limit does not must not say it.
 pub fn reading(parts: &[Part<'_>], margin_free: bool) -> String {
     let bytes: usize = parts.iter().map(|part| part.text.len()).sum();
     let count = parts.len();
     let mut text = format!(
         "Your wake is not in this message. It is the cover a window wakes into, rendered once \
-         for this life, {bytes} bytes written as {count} part(s):\n\n"
+         for this context, {bytes} bytes written as {count} part(s):\n\n"
     );
     for (index, part) in parts.iter().enumerate() {
         text.push_str(&format!(
@@ -215,7 +215,7 @@ pub fn reading(parts: &[Part<'_>], margin_free: bool) -> String {
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     text.push_str(&format!(
-        "\nRead them in order, the first to the last, before anything else in this life: they \
+        "\nRead them in order, the first to the last, before anything else in this context: they \
          are the shared self, what you believe and what you are doing. Each part is at most \
          {PART_BYTES} bytes and {PART_LINES} lines, so one file read takes it whole, with no \
          offsets; you may read several in one step. {last} is the last: the wake ends where it \
@@ -224,14 +224,14 @@ pub fn reading(parts: &[Part<'_>], margin_free: bool) -> String {
     if margin_free {
         text.push_str(
             " A step that only reads these parts with your file-reading tool is not counted in \
-             the margin your life keeps for its steps; read them another way and it is.",
+             the margin your context keeps for its steps; read them another way and it is.",
         );
     }
     text.push('\n');
     text
 }
 
-/// The first input of a life that reads its wake by tools: who it is, the
+/// The first input of a context that reads its wake by tools: who it is, the
 /// brief, and how to read the wake ([`reading`]), in that order.
 pub fn first_input(preamble: &str, brief: &str, reading: &str) -> String {
     let mut text = String::new();

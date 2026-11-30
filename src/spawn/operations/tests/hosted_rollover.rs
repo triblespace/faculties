@@ -73,7 +73,7 @@ fn codex_end(error: Value) -> Value {
 }
 
 #[test]
-fn hosted_rollover_archives_the_bound_predecessor_then_starts_one_fresh_life() {
+fn hosted_rollover_archives_the_bound_predecessor_then_starts_one_fresh_context() {
     for provider in [Provider::Claude, Provider::Codex] {
         let f = fixture();
         let mut request = f.request("A disposable hosted rollover brief.");
@@ -106,18 +106,18 @@ fn hosted_rollover_archives_the_bound_predecessor_then_starts_one_fresh_life() {
         assert_eq!(ended.archive_end, ended.archive_imported);
         assert!(ended.archive_imported.iter().any(|&bytes| bytes > 0));
         assert!(archive_thread(&f, &locator).contains(TEXT));
-        assert!(ended.life_occupancy.is_empty() && ended.life_limit.is_empty());
+        assert!(ended.context_occupancy.is_empty() && ended.context_limit.is_empty());
         assert_eq!(ended.exit_code, [1]);
         assert_eq!(f.launcher.waiters.lock().unwrap().len(), 1);
 
-        let NextLife::Started(second) = next(&f, &first.name, first.run).unwrap() else {
+        let NextContext::Started(second) = next(&f, &first.name, first.run).unwrap() else {
             panic!("the capacity end did not start a successor");
         };
         assert_eq!(second.spawn, first.spawn);
         assert_eq!(second.name, first.name);
         assert_ne!(second.run, first.run);
         let prompt = std::fs::read_to_string(second.report.with_extension("prompt")).unwrap();
-        assert!(prompt.contains("## Your previous life"));
+        assert!(prompt.contains("## Your previous context"));
         assert!(prompt.contains(&format!("archive thread {locator} --tail 40")));
         match provider {
             Provider::Claude => assert_ne!(claude_session_in_script(&f, &second), Some(session)),
@@ -135,7 +135,7 @@ fn hosted_rollover_archives_the_bound_predecessor_then_starts_one_fresh_life() {
         set_unit(&f, "inactive");
         assert!(matches!(
             next(&f, &first.name, first.run).unwrap(),
-            NextLife::AlreadyStarted(run) if run == second.run
+            NextContext::AlreadyStarted(run) if run == second.run
         ));
         assert_eq!(f.launcher.started.lock().unwrap().len(), 2);
     }
@@ -263,13 +263,13 @@ fn tick() -> Epoch {
     crate::clock::now().unwrap()
 }
 
-/// A next life is told where its predecessor's journal stopped, as a
-/// starting hint: the newest memory the predecessor wrote in its life, and
+/// A next context is told where its predecessor's journal stopped, as a
+/// starting hint: the newest memory the predecessor wrote in its context, and
 /// the first archived node after it. A sparse late memory leaves an earlier
-/// turn unwritten, so the section still names the whole life and its
+/// turn unwritten, so the section still names the whole context and its
 /// conversation. A predecessor that wrote no memory is told as such.
 #[test]
-fn a_next_life_is_told_where_its_predecessors_journal_stopped_as_a_hint() {
+fn a_next_context_is_told_where_its_predecessors_journal_stopped_as_a_hint() {
     for remembers in [true, false] {
         let f = fixture();
         let first = f
@@ -302,26 +302,26 @@ fn a_next_life_is_told_where_its_predecessors_journal_stopped_as_a_hint() {
         let memory = remembers.then(|| {
             crate::memory::Memory::with_storage(f.storage.clone())
                 .create_by(
-                    "A late memory of this life.",
+                    "A late memory of this context.",
                     Some((memory_start, memory_end)),
                     &[],
                     Some(&first.name),
                 )
                 .unwrap()
         });
-        // A memory the same persona wrote before this life is not its stop.
+        // A memory the same persona wrote before this context is not its stop.
         claude_result(&first, &session, "prompt_too_long", true);
         set_unit(&f, "inactive");
         settle_as(&f, &first, provider_failure()).unwrap();
         let after = node_of(&f, &session, "a turn after the memory");
 
-        let NextLife::Started(second) = next(&f, &first.name, first.run).unwrap() else {
+        let NextContext::Started(second) = next(&f, &first.name, first.run).unwrap() else {
             panic!("no successor");
         };
         let prompt = std::fs::read_to_string(second.report.with_extension("prompt")).unwrap();
-        let section = &prompt[prompt.find("## Your previous life").unwrap()..];
+        let section = &prompt[prompt.find("## Your previous context").unwrap()..];
         let section = &section[..section.find("# Brief").unwrap_or(section.len())];
-        // The exact conversation and the whole life stay named.
+        // The exact conversation and the whole context stay named.
         let locator = format!("session/{session}");
         assert!(
             section.contains(&format!("archive thread {locator}")),
@@ -335,7 +335,7 @@ fn a_next_life_is_told_where_its_predecessors_journal_stopped_as_a_hint() {
             .into_iter()
             .find(|run| run.id == first.run)
             .unwrap();
-        let (life_start, _) = run
+        let (context_start, _) = run
             .started
             .unwrap()
             .try_from_inline::<(Epoch, Epoch)>()
@@ -343,10 +343,10 @@ fn a_next_life_is_told_where_its_predecessors_journal_stopped_as_a_hint() {
         assert!(
             section.contains(&{
                 let (year, month, day, hour, minute, second, _) =
-                    Epoch::from_tai_duration(life_start.to_tai_duration()).to_gregorian_utc();
+                    Epoch::from_tai_duration(context_start.to_tai_duration()).to_gregorian_utc();
                 format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
             }),
-            "the life's start: {section}"
+            "the context's start: {section}"
         );
         match memory {
             Some(memory) => {
@@ -354,13 +354,13 @@ fn a_next_life_is_told_where_its_predecessors_journal_stopped_as_a_hint() {
                 assert!(section.contains(&format!("{after:X}")), "{section}");
                 assert!(section.contains("a starting hint"), "{section}");
                 assert!(
-                    section.contains("earlier in the life"),
+                    section.contains("earlier in the context"),
                     "an earlier turn may be unwritten: {section}"
                 );
             }
             None => {
                 assert!(
-                    section.contains("wrote no memory in that life"),
+                    section.contains("wrote no memory in that context"),
                     "{section}"
                 );
                 assert!(!section.contains(&format!("{after:X}")), "{section}");
@@ -369,10 +369,10 @@ fn a_next_life_is_told_where_its_predecessors_journal_stopped_as_a_hint() {
     }
 }
 
-/// A next life asks for the cover its predecessor asked for: the same
+/// A next context asks for the cover its predecessor asked for: the same
 /// share of the same window, so the same journal budget.
 #[test]
-fn a_next_life_keeps_its_predecessors_cover_sizing() {
+fn a_next_context_keeps_its_predecessors_cover_sizing() {
     let f = fixture_rendering(filled(1_000));
     let mut request = f.request("A sized hosted life.");
     request.cover = CoverWish {
@@ -383,20 +383,20 @@ fn a_next_life_keeps_its_predecessors_cover_sizing() {
     let budget = first
         .cover
         .as_ref()
-        .expect("a sized first life")
+        .expect("a sized first context")
         .memory_budget;
     let session = claude_session_in_script(&f, &first).unwrap();
     claude_transcript(&f, &session, TEXT);
     claude_result(&first, &session, "prompt_too_long", true);
     set_unit(&f, "inactive");
     settle_as(&f, &first, provider_failure()).unwrap();
-    let NextLife::Started(second) = next(&f, &first.name, first.run).unwrap() else {
+    let NextContext::Started(second) = next(&f, &first.name, first.run).unwrap() else {
         panic!("no successor");
     };
     let cover = second
         .cover
         .as_ref()
-        .expect("the next life sized its cover");
+        .expect("the next context sized its cover");
     assert_eq!(cover.percent, 20.0);
     assert_eq!(cover.window, Some(100_000));
     assert_eq!(cover.window_source, "--window");
@@ -404,10 +404,10 @@ fn a_next_life_keeps_its_predecessors_cover_sizing() {
 }
 
 /// A message the predecessor never acknowledged is the first thing its
-/// next life is told, by id and sender with the start of its text, before
+/// next context is told, by id and sender with the start of its text, before
 /// the read of the predecessor's conversation; one it acknowledged is not.
 #[test]
-fn a_next_life_is_told_the_messages_its_predecessor_left_unacknowledged() {
+fn a_next_context_is_told_the_messages_its_predecessor_left_unacknowledged() {
     let f = fixture();
     let first = f
         .spawn
@@ -442,11 +442,11 @@ fn a_next_life_is_told_the_messages_its_predecessor_left_unacknowledged() {
     set_unit(&f, "inactive");
     settle_as(&f, &first, provider_failure()).unwrap();
 
-    let NextLife::Started(second) = next(&f, &first.name, first.run).unwrap() else {
+    let NextContext::Started(second) = next(&f, &first.name, first.run).unwrap() else {
         panic!("no successor");
     };
     let prompt = std::fs::read_to_string(second.report.with_extension("prompt")).unwrap();
-    let section = &prompt[prompt.find("## Your previous life").unwrap()..];
+    let section = &prompt[prompt.find("## Your previous context").unwrap()..];
     let told = section
         .find(&format!(
             "{:x} from agent-cc: \"worker finished, exit 0. `zooid show worker --run 0a` reads it.\"",

@@ -93,9 +93,9 @@ pub const OUTCOME_TERMINAL: Id = id_hex!("A23987DE98AE18530D7CC04A2E78B432");
 /// `19F3B0C6CB649C6EBB17C9D3517700C3`.
 pub const TAG_RESIDENT_RUN: Id = id_hex!("19F3B0C6CB649C6EBB17C9D3517700C3");
 
-/// Tag of a resident run that its own life-limit hook ended: agy's result
+/// Tag of a resident run that its own context-limit hook ended: agy's result
 /// carried the hook's fixed marker, the run exited (no signal), and its
-/// transcript measured past its life limit. Written only by settlement,
+/// transcript measured past its context limit. Written only by settlement,
 /// and read only by `ended_clean`, which counts such a run as a clean end
 /// at its limit whatever its exit number.
 ///
@@ -142,13 +142,13 @@ pub mod spawn {
         "D819F708F4213FA6188A80F778C33C78" as effort: inlineencodings::Handle<blobencodings::UTF8String>;
         /// The run's prompt file, byte for byte: the opening context (wake,
         /// tail, preamble, brief), which claude, codex, vibe and agy read as
-        /// their first input. A fresh agy resident life that reads its wake by
+        /// their first input. A fresh agy resident context that reads its wake by
         /// tools is given who it is, the brief and the list of the wake's
         /// parts, and that is what is recorded; the wake itself is [`wake`].
         /// A local executor is given its wake-free brief instead, so its
         /// prompt is the context assembled for it, not its first input.
         "9E76A94B167864C6C61D1FA7B5369FF2" as prompt: inlineencodings::Handle<blobencodings::UTF8String>;
-        /// The wake a life was given to read by tools, as its parts hold it,
+        /// The wake a context was given to read by tools, as its parts hold it,
         /// joined byte for byte. Whether it was read is the conversation's to
         /// say. Minted with `trible genid` on 2026-11-26.
         "46B7582C68FD1FC81AADD283AC6695EA" as wake: inlineencodings::Handle<blobencodings::UTF8String>;
@@ -160,7 +160,7 @@ pub mod spawn {
         /// The signal that ended the main process, when one did (`KILL`, `TERM`, ...).
         "17CFAFF638D79C65700F04D24EE60411" as signal: inlineencodings::Handle<blobencodings::UTF8String>;
         /// The zooid's final reply: claude's stdout, the last reply of a resident
-        /// life. On a despawn declaration, the optional report it gave.
+        /// context. On a despawn declaration, the optional report it gave.
         "B7536194BBE4B9F40322AE7DB2107528" as report: inlineencodings::Handle<blobencodings::UTF8String>;
         /// The message settlement sent the spawner, once it was sent. A run
         /// that has one is not messaged again by a repeated settlement.
@@ -345,7 +345,7 @@ pub mod spawn {
         /// attempt that said something new.
         "4D9B338FFF0A45ABA8553BAD17CD85C9" as archive_outcome: inlineencodings::Handle<blobencodings::UTF8String>;
         /// How many bytes the conversation's transcript held when a run that
-        /// continues it launched: the earlier lives' part. The run's own
+        /// continues it launched: the earlier contexts' part. The run's own
         /// calls are the ones after it.
         "2524D9660EE6D75B49BC618F98C9FC37" as archive_start: inlineencodings::U256BE;
         /// The bytes of the run's conversation that an import accepted: its
@@ -357,29 +357,29 @@ pub mod spawn {
         /// Minted with `trible genid` on 2026-11-26.
         "50E91BF01FCEB1DB2D0971938CD23E72" as archive_imported: inlineencodings::U256BE;
         /// The context of the conversation's latest model call, in tokens,
-        /// when settlement found it past the life limit: how large the
+        /// when settlement found it past the context limit: how large the
         /// context was at the end, read from the provider's own transcript,
         /// never a plan. It says nothing of why the run ended (the limit, a
         /// stop, a crash): read it with the run's exit. Absent when the
         /// context was within the limit. Minted with
         /// `trible genid` on 2026-11-26.
         "1574FD9F4C9161477B59D8D0E43DB02B" as life_occupancy: inlineencodings::U256BE;
-        /// The life limit that occupancy was past, in tokens: the window
+        /// The context limit that occupancy was past, in tokens: the window
         /// less the largest step and the report reserve, as settlement
         /// computed it. Minted with `trible genid` on 2026-11-26.
         "01C54945F4EF9CDC1AAA1173A8D86E9B" as life_limit: inlineencodings::U256BE;
         /// The resident run whose end started this one by itself: it ended
-        /// cleanly at its recorded life limit, not at rest, and this run is
-        /// its zooid's next life. Absent on a run started by hand, except a
-        /// local relaunch of a next life that had archived nothing yet
-        /// ([`predecessor_end`]), which starts that next life again. Minted
+        /// cleanly at its recorded context limit, not at rest, and this run is
+        /// its zooid's next context. Absent on a run started by hand, except a
+        /// local relaunch of a next context that had archived nothing yet
+        /// ([`predecessor_end`]), which starts that next context again. Minted
         /// with `trible genid` on 2026-11-28.
         "46E7D724488062A20D08092899D99D57" as previous_life: inlineencodings::GenId;
-        /// Where a local next life's zooid's archived history ended when that
-        /// life was started: its predecessor's tail, which the next life
+        /// Where a local next context's zooid's archived history ended when that
+        /// context was started: its predecessor's tail, which the next context
         /// itself never resumes. A relaunch that finds the zooid's history
-        /// still ending there finds nothing of this life to continue, and
-        /// starts it again as the next life it is. Absent when the
+        /// still ending there finds nothing of this context to continue, and
+        /// starts it again as the next context it is. Absent when the
         /// predecessor left no history, or the launch looked for none.
         /// Minted with `trible genid` on 2026-11-29.
         "A7412745127D9D7E57D6F03BB889491A" as predecessor_end: inlineencodings::GenId;

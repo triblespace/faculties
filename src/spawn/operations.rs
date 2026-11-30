@@ -51,7 +51,7 @@ use crate::storage::{AcquiringReader, FactArchive, FacultySnapshot, Storage};
 pub trait Launcher: Send + Sync {
     /// Start the unit and return once systemd has accepted it.
     fn start(&self, unit: &UnitSpec) -> Result<()>;
-    /// Start the waiter that starts a resident's next life, and return once
+    /// Start the waiter that starts a resident's next context, and return once
     /// systemd has accepted it.
     fn start_waiter(&self, waiter: &WaiterSpec) -> Result<()>;
     /// systemd's `ActiveState` for the unit. A collected unit that has ended
@@ -140,10 +140,10 @@ impl UnitSpec {
     }
 }
 
-/// The unit settlement starts when a resident's life ended at its limit:
-/// the ended life's own script run as `next`, so it has exactly that unit's
+/// The unit settlement starts when a resident's context ended at its limit:
+/// the ended context's own script run as `next`, so it has exactly that unit's
 /// routes, pile, key and PATH, never the user manager's. It waits for the
-/// ended unit to be gone, then starts the next life ([`Spawn::next_life`]).
+/// ended unit to be gone, then starts the next context ([`Spawn::next_context`]).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WaiterSpec {
     pub unit: String,
@@ -228,8 +228,8 @@ pub trait Renderer: Send + Sync {
     /// sections for cover sizing.
     /// A wake without a tint carries the complete standing beliefs.
     /// `preferred_author` is the zooid whose own memories and knowledge a
-    /// successor life's wake prefers (JP, 29 Nov: "tinted towards that
-    /// previous zooid"): `Some` only for a resident's next life, `None`
+    /// successor context's wake prefers (JP, 29 Nov: "tinted towards that
+    /// previous zooid"): `Some` only for a resident's next context, `None`
     /// for every first wake and every task cover. A preference, never a cut.
     fn wake(
         &self,
@@ -325,7 +325,7 @@ pub struct LaunchConfig {
     /// it, so a token one agy refreshes is the one every agy here reads.
     /// `None` links nothing. `SPAWN_AGY_TOKEN` overrides it.
     pub agy_token: Option<PathBuf>,
-    /// The context window an agy zooid's life is measured against, in
+    /// The context window an agy zooid's context is measured against, in
     /// tokens ([`super::agy::DEFAULT_WINDOW`]). `SPAWN_AGY_WINDOW` overrides it.
     pub agy_window: u64,
     /// The home directory whose entries an agy zooid's own home links, so
@@ -650,7 +650,7 @@ impl LaunchConfig {
         self.file(name, "agy")
     }
 
-    /// The directory of a zooid's wake parts, for a life that reads its
+    /// The directory of a zooid's wake parts, for a context that reads its
     /// wake by tools ([`super::wake_files`]).
     pub fn wake_dir(&self, name: &str) -> PathBuf {
         self.file(name, "wake")
@@ -827,7 +827,7 @@ pub enum Provider {
     Mistral,
     /// The Antigravity CLI (`agy`), headless, on the host's Google login.
     /// Opt-in only: `auto` never chooses it. Its zooids run with a home of
-    /// their own ([`super::agy`]) and their lives end before agy would
+    /// their own ([`super::agy`]) and their contexts end before agy would
     /// compact the conversation.
     Agy,
     /// Whichever of claude and codex the latest fresh quota readings show
@@ -951,14 +951,14 @@ pub struct ZooidWish {
     pub name: Option<String>,
     /// `--resident`: recorded on the run (`TAG_RESIDENT_RUN`) and nothing
     /// more. No lifecycle decision reads it: every zooid's persona is
-    /// retired only at rest (a despawn or `declare --rest`), and every life
+    /// retired only at rest (a despawn or `declare --rest`), and every context
     /// that ends cleanly at its limit, on its provider's recorded capacity
     /// evidence, gets a next one.
     pub resident: bool,
-    /// The life whose end starts this one by itself: set only by
-    /// [`Spawn::next_life`], and recorded on the run
+    /// The context whose end starts this one by itself: set only by
+    /// [`Spawn::next_context`], and recorded on the run
     /// ([`attrs::previous_life`]).
-    pub previous_life: Option<Id>,
+    pub previous_context: Option<Id>,
 }
 
 /// What a launch asks of its cover's size: `percent` of the worker's
@@ -1035,7 +1035,7 @@ pub struct Launched {
 pub struct AgyResume {
     /// The conversation `--conversation` continues; `None` starts fresh.
     pub conversation: Option<String>,
-    /// The bytes its transcript held at launch: the earlier lives' part.
+    /// The bytes its transcript held at launch: the earlier contexts' part.
     pub start: Option<u64>,
     pub reason: String,
 }
@@ -1082,26 +1082,26 @@ struct RunTranscript {
     source: crate::archive::ImportSource,
 }
 
-/// Which life a launch starts or continues, for a local executor that
+/// Which context a launch starts or continues, for a local executor that
 /// continues a zooid's archived history (`{resume}`). The launch that starts
-/// a next life ([`ZooidWish::previous_life`], set only by
-/// [`Spawn::next_life`]) never resumes: it starts fresh, and records where
-/// its predecessor's history ended. A relaunch resumes the life where its
+/// a next context ([`ZooidWish::previous_context`], set only by
+/// [`Spawn::next_context`]) never resumes: it starts fresh, and records where
+/// its predecessor's history ended. A relaunch resumes the context where its
 /// history ends, unless that is still its predecessor's end: then nothing of
-/// this life is archived, and the relaunch starts that next life again.
+/// this context is archived, and the relaunch starts that next context again.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct LocalLife {
-    /// The life this one follows when this launch starts a next life: told
-    /// in its first input and recorded as its `previous_life`.
+struct LocalContext {
+    /// The context this one follows when this launch starts a next context: told
+    /// in its first input and recorded as its `previous_context`.
     starts_after: Option<Id>,
-    /// The archived node this launch continues the zooid's life from.
+    /// The archived node this launch continues the zooid's context from.
     resumes: Option<Id>,
     /// Where the predecessor's history ended, when this launch starts a
-    /// next life ([`attrs::predecessor_end`]).
+    /// next context ([`attrs::predecessor_end`]).
     predecessor_end: Option<Id>,
-    /// Whether the life is a next life, started or continued: its wake
-    /// prefers the zooid's own writing for the whole life.
-    next_life: bool,
+    /// Whether the context is a next context, started or continued: its wake
+    /// prefers the zooid's own writing for the whole context.
+    next_context: bool,
 }
 
 /// The files of one run that an agent's command line names.
@@ -1260,7 +1260,7 @@ pub struct RunView {
     pub cover_sizing: Vec<String>,
     /// The share of the window the cover was asked for, the window it was
     /// sized against and where that window came from (`--cover` launches):
-    /// what a next life asks for again.
+    /// what a next context asks for again.
     pub cover_percent: Vec<f64>,
     pub window: Vec<u64>,
     pub window_source: Vec<String>,
@@ -1288,17 +1288,17 @@ pub struct RunView {
     pub archive_imported: Vec<u64>,
     /// A resident run: its persona outlives it ([`TAG_RESIDENT_RUN`]).
     pub resident: bool,
-    /// The latest call's context and the limit it was past, when the life
+    /// The latest call's context and the limit it was past, when the context
     /// ended at its limit ([`attrs::life_occupancy`]).
-    pub life_occupancy: Vec<u64>,
-    pub life_limit: Vec<u64>,
-    /// The life whose end started this one by itself
+    pub context_occupancy: Vec<u64>,
+    pub context_limit: Vec<u64>,
+    /// The context whose end started this one by itself
     /// ([`attrs::previous_life`]); none for a run started by hand.
-    pub previous_life: Vec<Id>,
+    pub previous_context: Vec<Id>,
     /// Where its predecessor's archived history ended when this local next
-    /// life started ([`attrs::predecessor_end`]).
+    /// context started ([`attrs::predecessor_end`]).
     pub predecessor_end: Vec<Id>,
-    /// Its own life-limit hook ended it ([`TAG_LIMIT_ENDED_RUN`]): read
+    /// Its own context-limit hook ended it ([`TAG_LIMIT_ENDED_RUN`]): read
     /// only by [`ended_clean`].
     pub limit_ended: bool,
 }
@@ -1577,7 +1577,7 @@ pub struct NewsItem {
     pub text: String,
     /// An unread message: news until the persona acknowledges it, whenever
     /// it arrived. Anything else is news from the moment a consumer first
-    /// looks; what was already there then is the life's past.
+    /// looks; what was already there then is the context's past.
     pub unread_message: bool,
     /// When it happened, when its source knows: one after the run started
     /// is news even at the first look.
@@ -1623,7 +1623,7 @@ pub struct FeedRequest {
     pub run: Id,
     /// Between two reads of the news.
     pub interval: Duration,
-    /// Stop after this many reads (tests); `None` runs until the life is
+    /// Stop after this many reads (tests); `None` runs until the context is
     /// over or the agent is gone.
     pub rounds: Option<u64>,
 }
@@ -1631,10 +1631,10 @@ pub struct FeedRequest {
 /// Why a feeder ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FeedEnd {
-    /// The life is past its limit: the agent's input is closed, so it ends
+    /// The context is past its limit: the agent's input is closed, so it ends
     /// once its turn under way, if any, has ended. Nothing is asked of it.
-    LifeOver,
-    /// The zooid despawned during this life: its input is closed.
+    ContextOver,
+    /// The zooid despawned during this context: its input is closed.
     Despawned,
     /// A write failed: the agent no longer reads.
     AgentGone,
@@ -2046,7 +2046,7 @@ impl Spawn {
             Provider::Agy => {
                 return Ok(cover::Window {
                     tokens: self.launch.agy_window,
-                    source: "the window an agy zooid's life is measured against \
+                    source: "the window an agy zooid's context is measured against \
                              (SPAWN_AGY_WINDOW, default Gemini 4 Neon's 512K)"
                         .to_owned(),
                 });
@@ -2328,7 +2328,7 @@ impl Spawn {
     /// latest agy run. Only when that run recorded its conversation
     /// (`session/<id>`), ran in the same workdir (agy scopes conversations
     /// to it), and its transcript in the zooid's home shows room for more
-    /// life; otherwise the launch starts fresh into the cover, and the
+    /// context; otherwise the launch starts fresh into the cover, and the
     /// reason says which.
     fn agy_resume(&self, spawn: Id, workdir: &str, home: &Path, wake: &Path) -> AgyResume {
         let fresh = |reason: String| AgyResume {
@@ -2415,16 +2415,17 @@ impl Spawn {
                     ))
                 }
             };
-        match super::agy::read_life(home, Some(&conversation), self.launch.agy_window, wake) {
-            Ok(Some(life)) if life.over => fresh(format!(
-                "fresh: conversation {conversation} ended its life at {} of {} tokens",
-                life.occupancy, life.window
+        match super::agy::read_context_fill(home, Some(&conversation), self.launch.agy_window, wake)
+        {
+            Ok(Some(fill)) if fill.over => fresh(format!(
+                "fresh: conversation {conversation} ended its context at {} of {} tokens",
+                fill.occupancy, fill.window
             )),
-            Ok(Some(life)) => AgyResume {
+            Ok(Some(fill)) => AgyResume {
                 start: Some(start),
                 reason: format!(
-                    "continues conversation {conversation} at {} of {} tokens (life limit {})",
-                    life.occupancy, life.window, life.limit
+                    "continues conversation {conversation} at {} of {} tokens (context limit {})",
+                    fill.occupancy, fill.window, fill.limit
                 ),
                 conversation: Some(conversation),
             },
@@ -2438,15 +2439,15 @@ impl Spawn {
         }
     }
 
-    /// Whether the latest run that ran as `persona` left its life in the
+    /// Whether the latest run that ran as `persona` left its context in the
     /// archive: ended, and, for an agent whose transcript settlement
     /// archives (agy, claude), with [`attrs::archive_imported`] recorded:
-    /// the bytes an import accepted, or 0 for a life its settlement found
+    /// the bytes an import accepted, or 0 for a context its settlement found
     /// affirmatively empty. A run with no conversation recorded is not
     /// enough, as a search that could not tell which conversation was its
-    /// own records none either. No run is no previous life. `Err` says what
+    /// own records none either. No run is no previous context. `Err` says what
     /// is missing.
-    fn previous_life_archived(&self, persona: Id) -> std::result::Result<(), String> {
+    fn previous_context_archived(&self, persona: Id) -> std::result::Result<(), String> {
         let latest = self.observe(|facts, reader| {
             let mut runs = find!(
                 (run: Id, started: IntervalValue),
@@ -2469,7 +2470,7 @@ impl Spawn {
         let run = match latest {
             Ok(Some(run)) => run,
             Ok(None) => return Ok(()),
-            Err(error) => return Err(format!("reading its previous life failed: {error:#}")),
+            Err(error) => return Err(format!("reading its previous context failed: {error:#}")),
         };
         if !run.ended() {
             return Err(format!(
@@ -2814,7 +2815,7 @@ impl Spawn {
         let mut revived = true;
         let persona = match relations.person_state(&name)? {
             Some(state) if !state.retired => {
-                // A persona is live between its lives: what must not happen
+                // A persona is live between its contexts: what must not happen
                 // twice is the unit.
                 match self.launcher.state(&unit) {
                     Ok(unit_state) if !is_running(&unit_state) => {
@@ -2822,7 +2823,7 @@ impl Spawn {
                         state.person
                     }
                     Ok(unit_state) => bail!(
-                        "{name} is running: unit {unit} is {unit_state}. Its next life starts \
+                        "{name} is running: unit {unit} is {unit_state}. Its next context starts \
                          once this one has ended and settled."
                     ),
                     Err(error) => bail!(
@@ -2886,37 +2887,37 @@ impl Spawn {
             };
             tint.keep_standing_beliefs = true;
             let tint = (!about.trim().is_empty()).then_some(&tint);
-            // Which life this launch starts or continues ([`LocalLife`]).
-            let life = match &self.launch.local {
+            // Which context this launch starts or continues ([`LocalContext`]).
+            let context = match &self.launch.local {
                 Some(template) if provider == Provider::Local && names_resume(template) => {
-                    self.local_life(&name, zooid.previous_life)?
+                    self.local_context(&name, zooid.previous_context)?
                 }
-                _ => LocalLife {
-                    starts_after: zooid.previous_life,
-                    next_life: zooid.previous_life.is_some(),
-                    ..LocalLife::default()
+                _ => LocalContext {
+                    starts_after: zooid.previous_context,
+                    next_context: zooid.previous_context.is_some(),
+                    ..LocalContext::default()
                 },
             };
-            // A next life's wake prefers its own writing, for the whole life.
-            let preferred_author = life.next_life.then_some(persona);
+            // A next context's wake prefers its own writing, for the whole context.
+            let preferred_author = context.next_context.then_some(persona);
             // Every agy zooid is fed: it hears colony news between its
-            // turns, and its life is measured, so it can go on at its limit.
+            // turns, and its context is measured, so it can go on at its limit.
             let fed = provider == Provider::Agy;
             // Every agy run reads its wake by tools: agy cuts one user event
             // and non-fed agy takes its prompt as one `--print=` argument
             // (under Linux's per-arg limit), whereas a whole wake is several
             // times larger.
             let wake_by_files = provider == Provider::Agy;
-            // A next life is told its predecessor: which run, where its
+            // A next context is told its predecessor: which run, where its
             // conversation is archived, how to read what of it has not
             // become memories or knowledge, when it lived, and where its
             // journal stopped. A local predecessor lived in Drive, whose
             // history is the zooid's own (`zooid/<name>`), so it is also
-            // named by the node it ended at, which this life's archiving
+            // named by the node it ended at, which this context's archiving
             // does not move.
-            let previous = match life.starts_after {
+            let previous = match context.starts_after {
                 Some(previous) => {
-                    Some(self.previous_life(&name, previous, life.predecessor_end)?)
+                    Some(self.previous_context(&name, previous, context.predecessor_end)?)
                 }
                 None => None,
             };
@@ -2940,9 +2941,9 @@ impl Spawn {
                 cover_wish,
                 &assemble,
             )?;
-            let resumes = life.resumes;
-            // An agy zooid continues its own conversation while that life
-            // has room; a life that ended at its limit, or none, starts
+            let resumes = context.resumes;
+            // An agy zooid continues its own conversation while that context
+            // has room; a context that ended at its limit, or none, starts
             // fresh into the cover.
             let agy_resume = match provider {
                 Provider::Agy => {
@@ -2959,7 +2960,7 @@ impl Spawn {
                 ),
                 None => (prompt, cover),
             };
-            // A fresh life that reads its wake by tools is first given who it
+            // A fresh context that reads its wake by tools is first given who it
             // is, its brief and the wake's parts. The run records that first
             // input as its prompt, exactly as it was given, and the wake the
             // parts hold beside it.
@@ -2994,17 +2995,17 @@ impl Spawn {
                 Provider::Agy => format!("{provider_reason}; {}", agy_resume.reason),
                 _ => provider_reason.clone(),
             };
-            // A zooid that goes on starts a fresh life only once its
-            // previous life is archived: what it lived is in the archive
+            // A zooid that goes on starts a fresh context only once its
+            // previous context is archived: what it lived is in the archive
             // before a new context forgets it. It goes on when its persona is
             // live (adopted by this launch), and always when this is a next
-            // life, whose first input names the predecessor's tail to read:
+            // context, whose first input names the predecessor's tail to read:
             // that tail must be archived even if the persona was revived. One
             // woken from rest by hand (a retired persona revived, no
             // predecessor named) starts fresh. No kind of zooid plays a part.
-            if (!revived || zooid.previous_life.is_some()) && agy_resume.conversation.is_none() {
-                if let Err(why) = self.previous_life_archived(persona) {
-                    bail!("{name}'s next life was not started: {why}");
+            if (!revived || zooid.previous_context.is_some()) && agy_resume.conversation.is_none() {
+                if let Err(why) = self.previous_context_archived(persona) {
+                    bail!("{name}'s next context was not started: {why}");
                 }
             }
             let (run_fragment, run) = super::run_fragment(&RunFacts {
@@ -3025,7 +3026,7 @@ impl Spawn {
                 resumes,
                 cover: cover.clone(),
                 resident: zooid.resident,
-                previous_life: life.starts_after,
+                previous_context: context.starts_after,
             });
             let claude_session = (provider == Provider::Claude).then(|| claude_session_for(run));
             let codex_home = if provider == Provider::Codex {
@@ -3225,7 +3226,7 @@ impl Spawn {
                 record +=
                     entity! { ExclusiveId::force_ref(&run) @ attrs::lexical_fallback: why.clone() };
             }
-            if let Some(end) = life.predecessor_end {
+            if let Some(end) = context.predecessor_end {
                 record += entity! { ExclusiveId::force_ref(&run) @ attrs::predecessor_end: end };
             }
             if let Some((goal, revision)) = &brief.goal {
@@ -3478,7 +3479,7 @@ impl Spawn {
                 // continued the conversation counts its own first call, the
                 // first after the bytes the transcript held at its launch.
                 // The conversation its result named; without a result
-                // (a life can end with no result event), the one the run
+                // (a context can end with no result event), the one the run
                 // continued, or the one conversation of the zooid that
                 // changed since the run started, as the feeder reads it.
                 let home = self.launch.file(&request.name, "agy");
@@ -3503,21 +3504,21 @@ impl Spawn {
                             reported.first_call_input_tokens = super::agy::calls(own.lines())
                                 .first()
                                 .map(|call| call.occupancy);
-                            // Whether the life ended at its limit, read from
+                            // Whether the context ended at its limit, read from
                             // the conversation's own calls: an observation,
                             // never the plan the hooks enforced.
-                            let life = super::agy::life(
+                            let fill = super::agy::context_fill(
                                 &super::agy::calls_reading(
                                     text.lines(),
                                     Some(&self.launch.wake_dir(&request.name)),
                                 ),
                                 self.launch.agy_window,
                             );
-                            if life.over {
+                            if fill.over {
                                 let mut observed: Fragment =
                                     entity! { ExclusiveId::force_ref(&run) @
-                                        attrs::life_occupancy: life.occupancy,
-                                        attrs::life_limit: life.limit,
+                                        attrs::life_occupancy: fill.occupancy,
+                                        attrs::life_limit: fill.limit,
                                     }
                                     .into();
                                 // The limit hook ended it: its marker in
@@ -3533,7 +3534,7 @@ impl Spawn {
                                 }
                                 if let Err(error) = self.publish(observed) {
                                     failures.push(
-                                        error.context("record that the life ended at its limit"),
+                                        error.context("record that the context ended at its limit"),
                                     );
                                 }
                             }
@@ -3612,15 +3613,15 @@ impl Spawn {
                 )
             }
         };
-        // A retry that completes an archive can make the life due after its
-        // notice has already gone. The fixed-name waiter and next-life's
+        // A retry that completes an archive can make the context due after its
+        // notice has already gone. The fixed-name waiter and next-context's
         // zooid lock still admit at most one successor.
-        let next_life = match &recorded {
+        let next_context = match &recorded {
             Ok(Some(view))
                 if earlier_message.is_none()
                     || (ended_by_its_limit(view) && !view.archive_imported.is_empty()) =>
             {
-                self.start_next_life(&request.name, run)
+                self.start_next_context(&request.name, run)
             }
             _ => String::new(),
         };
@@ -3628,11 +3629,11 @@ impl Spawn {
         if message.is_none() {
             let sent = match spawner {
                 Some(spawner) => {
-                    let life = match &recorded {
+                    let context = match &recorded {
                         Ok(Some(view)) => {
-                            match (view.life_occupancy.first(), view.life_limit.first()) {
+                            match (view.context_occupancy.first(), view.context_limit.first()) {
                                 (Some(occupancy), Some(limit)) => format!(
-                                " At its end its context held {occupancy} tokens, past its life \
+                                " At its end its context held {occupancy} tokens, past its context \
                                  limit of {limit}."
                             ),
                                 _ => String::new(),
@@ -3641,14 +3642,14 @@ impl Spawn {
                         _ => String::new(),
                     };
                     let at_limit = matches!(&recorded, Ok(Some(view)) if
-                            !view.life_occupancy.is_empty() || view.limit_ended);
+                            !view.context_occupancy.is_empty() || view.limit_ended);
                     let despawned = match &recorded {
                         Ok(Some(view)) => self.despawn_text(&request.name, view),
                         _ => String::new(),
                     };
                     let text = format!(
-                        "{} finished, {end}, {}. `zooid show {} --run {run:x}` reads it.{life}\
-                         {despawned}{next_life}{}{archived}",
+                        "{} finished, {end}, {}. `zooid show {} --run {run:x}` reads it.{context}\
+                         {despawned}{next_context}{}{archived}",
                         request.name,
                         lifecycle_text(local, report, clean, at_limit),
                         request.name,
@@ -3778,7 +3779,7 @@ impl Spawn {
                 reported.usage = Some(result.usage.clone());
             }
             if super::agy::ended_by_limit(&result) {
-                // The hook ended the life: its marker is the enforcer's
+                // The hook ended the context: its marker is the enforcer's
                 // record, not the zooid's last reply.
                 reported.limit_marker = true;
                 return None;
@@ -3899,7 +3900,7 @@ impl Spawn {
         )
     }
 
-    /// The notice's sentence for a life its zooid despawned during: who
+    /// The notice's sentence for a context its zooid despawned during: who
     /// said it and the report, when one was given; nothing otherwise.
     fn despawn_text(&self, name: &str, run: &RunView) -> String {
         let Some((since, _)) = run
@@ -3937,61 +3938,63 @@ impl Spawn {
 
     /// One spawn by its name, over every foundation or refused: declaring
     /// decides on the heads this reads.
-    /// Start the waiter for `name`'s next life when its ended life `run` is
-    /// due one ([`next_life_due`]). Returns the sentence the spawner is told:
-    /// that it follows, or why not. A resident whose life ended before its
+    /// Start the waiter for `name`'s next context when its ended context `run` is
+    /// due one ([`next_context_due`]). Returns the sentence the spawner is told:
+    /// that it follows, or why not. A resident whose context ended before its
     /// limit, failed or was told to rest is reported, never restarted.
-    fn start_next_life(&self, name: &str, run: Id) -> String {
+    fn start_next_context(&self, name: &str, run: Id) -> String {
         let due = (|| -> Result<std::result::Result<WaiterSpec, String>> {
             let host = self.local_host()?;
             let view = self.show(name)?;
-            Ok(
-                next_life_due(&view, run, host).and_then(|life| match life.workdir.as_slice() {
+            Ok(next_context_due(&view, run, host).and_then(|context| {
+                match context.workdir.as_slice() {
                     [workdir] => Ok(WaiterSpec {
-                        unit: super::next_life_unit_for(name),
+                        unit: super::next_context_unit_for(name),
                         workdir: PathBuf::from(workdir),
                         script: self.launch.file(name, "sh"),
                         log: self.launch.file(name, "log"),
                     }),
                     _ => Err(format!(
                         "run {run:x} records {} working directories",
-                        life.workdir.len()
+                        context.workdir.len()
                     )),
-                }),
-            )
+                }
+            }))
         })();
         match due {
             Ok(Ok(waiter)) => match self.launcher.start_waiter(&waiter) {
                 Ok(()) => format!(
-                    " Its next life starts by itself once this unit is gone (unit {}).",
+                    " Its next context starts by itself once this unit is gone (unit {}).",
                     waiter.unit
                 ),
                 Err(error) => {
-                    format!(" Its next life was not started: the waiter refused ({error:#}).")
+                    format!(" Its next context was not started: the waiter refused ({error:#}).")
                 }
             },
-            Ok(Err(why)) => format!(" Its next life does not start by itself: {why}."),
+            Ok(Err(why)) => format!(" Its next context does not start by itself: {why}."),
             Err(error) => {
-                format!(" Its next life was not started: whether it is due is unknown ({error:#}).")
+                format!(
+                    " Its next context was not started: whether it is due is unknown ({error:#})."
+                )
             }
         }
     }
 
-    /// `zooid next-life`, the waiter's work: once `name`'s unit is gone
-    /// (waiting at most `wait`, reading it every `poll`), start its next life
-    /// after `after` if that life is still due one ([`next_life_due`]), the
+    /// `zooid next-context`, the waiter's work: once `name`'s unit is gone
+    /// (waiting at most `wait`, reading it every `poll`), start its next context
+    /// after `after` if that context is still due one ([`next_context_due`]), the
     /// way `zooid spawn --resident --name <name>` would with its stored
-    /// brief, provider, effort, working directory and spawner. A life after
+    /// brief, provider, effort, working directory and spawner. A context after
     /// `after` that already started is left alone. Whatever stops it is
     /// messaged to the spawner, from the zooid, and returned.
-    pub fn next_life(
+    pub fn next_context(
         &self,
         name: &str,
         after: Id,
         wait: Duration,
         poll: Duration,
-    ) -> Result<NextLife> {
-        let attempt = (|| -> Result<NextLife> {
+    ) -> Result<NextContext> {
+        let attempt = (|| -> Result<NextContext> {
             let unit = super::unit_for(name);
             let deadline = std::time::Instant::now() + wait;
             loop {
@@ -4014,16 +4017,21 @@ impl Spawn {
                 std::thread::sleep(poll);
             }
             let view = self.show(name)?;
-            if let Some(newer) = view.runs.iter().skip_while(|life| life.id != after).nth(1) {
-                return Ok(NextLife::AlreadyStarted(newer.id));
+            if let Some(newer) = view
+                .runs
+                .iter()
+                .skip_while(|context| context.id != after)
+                .nth(1)
+            {
+                return Ok(NextContext::AlreadyStarted(newer.id));
             }
-            let life =
-                next_life_due(&view, after, self.local_host()?).map_err(|why| anyhow!(why))?;
+            let context =
+                next_context_due(&view, after, self.local_host()?).map_err(|why| anyhow!(why))?;
             let one = |what: &str, values: &[String]| match values {
                 [value] => Ok(value.clone()),
                 _ => Err(anyhow!("run {after:x} records {} {what}", values.len())),
             };
-            let spawner = match life.spawner.as_slice() {
+            let spawner = match context.spawner.as_slice() {
                 [spawner] => Relations::with_storage(self.storage.clone()).label(*spawner)?,
                 several => bail!("run {after:x} records {} spawners", several.len()),
             };
@@ -4032,28 +4040,28 @@ impl Spawn {
             })?;
             let request = RunRequest {
                 brief,
-                workdir: PathBuf::from(one("working directories", &life.workdir)?),
-                effort: one("efforts", &life.effort)?,
+                workdir: PathBuf::from(one("working directories", &context.workdir)?),
+                effort: one("efforts", &context.effort)?,
                 spawner,
-                provider: Provider::parse(&one("providers", &life.provider)?)?,
-                cover: inherited_cover(life)?,
+                provider: Provider::parse(&one("providers", &context.provider)?)?,
+                cover: inherited_cover(context)?,
                 zooid: ZooidWish {
                     name: Some(name.to_owned()),
                     // The predecessor's historical flag, carried as it was;
                     // no lifecycle decision reads it.
-                    resident: life.resident,
-                    previous_life: Some(after),
+                    resident: context.resident,
+                    previous_context: Some(after),
                 },
             };
-            Ok(NextLife::Started(self.run(&request)?))
+            Ok(NextContext::Started(self.run(&request)?))
         })();
         attempt.map_err(|error| {
-            let error = error.context(format!("{name}'s next life was not started"));
+            let error = error.context(format!("{name}'s next context was not started"));
             let told = self
                 .show(name)
                 .ok()
-                .and_then(|view| view.runs.into_iter().find(|life| life.id == after))
-                .and_then(|life| life.spawner.first().copied())
+                .and_then(|view| view.runs.into_iter().find(|context| context.id == after))
+                .and_then(|context| context.spawner.first().copied())
                 .ok_or_else(|| anyhow!("run {after:x} names no spawner to message"))
                 .and_then(|spawner| {
                     crate::message::Message::with_storage(self.storage.clone()).send(
@@ -4157,13 +4165,13 @@ impl Spawn {
         let outcome = match self.run_transcript(name, agent, view, newer) {
             Located::Outside => return (String::new(), None),
             // A search that found no transcript says what is there now; a
-            // reply, or bytes a settlement bound, say the life was not empty.
+            // reply, or bytes a settlement bound, say the context was not empty.
             Located::Nothing(why) => match lived(view) {
                 Some(evidence) => Err(format!(
                     "{why} But {evidence}, so its transcript is missing, not empty: nothing \
                      was recorded as archived, and settling again retries it."
                 )),
-                // Affirmatively nothing: the life is whole in the archive, at 0.
+                // Affirmatively nothing: the context is whole in the archive, at 0.
                 None => match self.publish(
                     entity! { ExclusiveId::force_ref(&view.id) @ attrs::archive_imported: 0u64 }
                         .into(),
@@ -4473,7 +4481,7 @@ impl Spawn {
             String::new()
         };
         // What the archive holds is recorded only once it holds it: a fresh
-        // life of a resident waits for this.
+        // context of a resident waits for this.
         let imported_fact = |end: u64, codex_capacity: bool| {
             self.publish(
                 entity! { ExclusiveId::force_ref(&view.id) @
@@ -4798,7 +4806,7 @@ impl Spawn {
     /// The messages addressed to the zooid that it has not acknowledged,
     /// named in its settle message so the spawner sees what may be unhandled
     /// instead of assuming it was. It says unacknowledged, not unread: a fed
-    /// zooid is shown its news as it arrives, and a life can end at its limit
+    /// zooid is shown its news as it arrives, and a context can end at its limit
     /// before it could acknowledge one it read. An inbox that cannot be read
     /// is said so, not reported as empty.
     fn unread_note(&self, name: &str) -> String {
@@ -4911,17 +4919,17 @@ impl Spawn {
     ///
     /// The run's first read of news waits for the run's record (the launch
     /// starts the unit before it publishes it). It takes what is already
-    /// there as the life's past, except unread messages and items that
+    /// there as the context's past, except unread messages and items that
     /// happened after the run started. Nothing is acknowledged and no
     /// receipt is written.
     ///
-    /// Before every read the life is checked: once the conversation is past
+    /// Before every read the context is checked: once the conversation is past
     /// its limit, or the zooid despawned after the run started, the feeder
     /// ends, closing the agent's input, and sends nothing more. A failed
     /// write means the agent is gone. A failed read is logged and tried
     /// again at the next one.
     ///
-    /// The feeder holds one store for its life, as a long-lived MCP server
+    /// The feeder holds one store for its context, as a long-lived MCP server
     /// does: an open of a live pile costs seconds and takes its lock, and a
     /// held store still sees what other processes write. The run's start
     /// and the conversation it continues are read once, when its record is
@@ -4959,16 +4967,16 @@ impl Spawn {
             }
             if let Some((started, continued)) = &started {
                 let started = *started;
-                if self.life_over(&home, continued.as_deref(), started, &wake) {
+                if self.context_over(&home, continued.as_deref(), started, &wake) {
                     // Running out of context is no goodbye: the input
                     // closes and nothing is asked for. A turn under way is
-                    // ended by the hooks; a life that crossed its limit as
+                    // ended by the hooks; a context that crossed its limit as
                     // a turn ended simply ends here.
-                    return Ok(FeedEnd::LifeOver);
+                    return Ok(FeedEnd::ContextOver);
                 }
-                // A zooid that despawned during this life, by its own word or
+                // A zooid that despawned during this context, by its own word or
                 // its spawner's, is fed nothing more: its input closes, its
-                // turn ends, and no next life starts.
+                // turn ends, and no next context starts.
                 match self.despawned_since(&request.name, started) {
                     Ok(Some(_)) => return Ok(FeedEnd::Despawned),
                     Ok(None) => {}
@@ -5038,15 +5046,21 @@ impl Spawn {
         })
     }
 
-    /// Whether the conversation of a run is past its life limit
+    /// Whether the conversation of a run is past its context limit
     /// ([`conversation_of`]). None found, or several, is not over.
-    fn life_over(&self, home: &Path, continued: Option<&str>, started: Epoch, wake: &Path) -> bool {
+    fn context_over(
+        &self,
+        home: &Path,
+        continued: Option<&str>,
+        started: Epoch,
+        wake: &Path,
+    ) -> bool {
         let Some(conversation) = conversation_of(home, continued, started) else {
             return false;
         };
         matches!(
-            super::agy::read_life(home, Some(&conversation), self.launch.agy_window, wake),
-            Ok(Some(life)) if life.over
+            super::agy::read_context_fill(home, Some(&conversation), self.launch.agy_window, wake),
+            Ok(Some(fill)) if fill.over
         )
     }
 
@@ -5091,7 +5105,7 @@ impl Spawn {
 
     /// The items not yet delivered to `name` in `run`, not recorded as
     /// delivered yet ([`Self::delivered`] does that once they are sent).
-    /// The run's first feeder read records what is the life's past (not an
+    /// The run's first feeder read records what is the context's past (not an
     /// unread message, and not after `started`) as delivered; a feeder
     /// started again in the same run does not take a past again.
     fn undelivered(
@@ -5226,74 +5240,74 @@ impl Spawn {
     /// continues it: read from the archive collection's own facts
     /// ([`super::continuation::zooid_tail`]). `None` when no context names
     /// it; an archive that cannot say refuses.
-    /// Which life a local launch of `name` starts or continues
-    /// ([`LocalLife`]). Where the zooid's history ends is read from the
+    /// Which context a local launch of `name` starts or continues
+    /// ([`LocalContext`]). Where the zooid's history ends is read from the
     /// archive; a lookup that refuses fails the launch rather than starting
     /// the zooid fresh.
-    fn local_life(&self, name: &str, previous_life: Option<Id>) -> Result<LocalLife> {
+    fn local_context(&self, name: &str, previous_context: Option<Id>) -> Result<LocalContext> {
         let tail = self.continuation(name)?;
-        if let Some(after) = previous_life {
-            return Ok(LocalLife {
+        if let Some(after) = previous_context {
+            return Ok(LocalContext {
                 starts_after: Some(after),
                 resumes: None,
                 predecessor_end: tail,
-                next_life: true,
+                next_context: true,
             });
         }
         let Some(tail) = tail else {
-            return Ok(LocalLife::default());
+            return Ok(LocalContext::default());
         };
-        // The run that started the life this one relaunches: the newest
+        // The run that started the context this one relaunches: the newest
         // run, back past the runs that resumed it.
         let view = self.show(name)?;
         let start = view.runs.iter().rev().find(|run| run.resumes.is_empty());
-        let after = start.and_then(|run| run.previous_life.first().copied());
+        let after = start.and_then(|run| run.previous_context.first().copied());
         let end = start.and_then(|run| run.predecessor_end.first().copied());
         Ok(match after {
-            Some(after) if end == Some(tail) => LocalLife {
+            Some(after) if end == Some(tail) => LocalContext {
                 starts_after: Some(after),
                 resumes: None,
                 predecessor_end: Some(tail),
-                next_life: true,
+                next_context: true,
             },
-            Some(_) => LocalLife {
+            Some(_) => LocalContext {
                 resumes: Some(tail),
-                next_life: true,
-                ..LocalLife::default()
+                next_context: true,
+                ..LocalContext::default()
             },
-            None => LocalLife {
+            None => LocalContext {
                 resumes: Some(tail),
-                ..LocalLife::default()
+                ..LocalContext::default()
             },
         })
     }
 
-    /// What a next life of `name` is told about the life that ended with
-    /// run `previous` ([`super::PreviousLife`]). `tail` is where a native
-    /// predecessor's history ended when this life began.
-    fn previous_life(
+    /// What a next context of `name` is told about the context that ended with
+    /// run `previous` ([`super::PreviousContext`]). `tail` is where a native
+    /// predecessor's history ended when this context began.
+    fn previous_context(
         &self,
         name: &str,
         previous: Id,
         tail: Option<Id>,
-    ) -> Result<super::PreviousLife> {
+    ) -> Result<super::PreviousContext> {
         let view = self.show(name)?;
-        let run = view.runs.iter().find(|life| life.id == previous);
+        let run = view.runs.iter().find(|context| context.id == previous);
         let local =
-            run.is_some_and(|life| life.provider.iter().any(|p| p == Provider::Local.name()));
+            run.is_some_and(|context| context.provider.iter().any(|p| p == Provider::Local.name()));
         let locators = match run {
             Some(_) if local => vec![format!("zooid/{name}")],
-            Some(life) => life.source_locator.clone(),
+            Some(context) => context.source_locator.clone(),
             None => Vec::new(),
         };
         let tail = tail.filter(|_| local);
-        let lived = life_span(&view, previous);
+        let lived = context_span(&view, previous);
         let journal = match (run, lived) {
             (None, _) => super::JournalStop::Unknown(format!("run {previous:x} is not here")),
             (Some(_), None) => super::JournalStop::Unknown(
-                "the run records no start, so its life has no range".to_owned(),
+                "the run records no start, so its context has no range".to_owned(),
             ),
-            (Some(life), Some(lived)) => match life.persona.as_slice() {
+            (Some(context), Some(lived)) => match context.persona.as_slice() {
                 [persona] => self
                     .journal_stop(*persona, lived, &locators, tail)
                     .unwrap_or_else(|error| super::JournalStop::Unknown(format!("{error:#}"))),
@@ -5322,7 +5336,7 @@ impl Spawn {
             }
             Err(error) => super::Waiting::Unknown(format!("{error:#}")),
         };
-        Ok(super::PreviousLife {
+        Ok(super::PreviousContext {
             name: name.to_owned(),
             run: previous,
             locators,
@@ -5334,9 +5348,9 @@ impl Spawn {
     }
 
     /// The newest memory `persona` wrote whose range lies in `lived`, and the
-    /// first node of the life's conversation after it: read by query, where
+    /// first node of the context's conversation after it: read by query, where
     /// the section is composed. The conversation is the first of `locators`
-    /// the archive holds, or a native life's history back from `tail`.
+    /// the archive holds, or a native context's history back from `tail`.
     fn journal_stop(
         &self,
         persona: Id,
@@ -5397,8 +5411,8 @@ impl Spawn {
     }
 
     /// Where the zooid `name`'s archived history ends, past the ends its
-    /// next lives began after ([`super::continuation::zooid_tail_past`]):
-    /// a next life's own, fresh history is its continuation, never a tail
+    /// next contexts began after ([`super::continuation::zooid_tail_past`]):
+    /// a next context's own, fresh history is its continuation, never a tail
     /// competing with its predecessor's.
     pub fn continuation(&self, name: &str) -> Result<Option<Id>> {
         let ended = self.observe(|facts, _| {
@@ -5481,7 +5495,7 @@ pub(super) fn observe_scope<T>(
 /// load. Not finding something while one is away refuses with the note.
 /// Decisions -- placing or continuing a zooid, declaring over the heads it
 /// saw, settling a run -- keep [`observe_scope`]: absence there could start
-/// a life twice or past the end of its history.
+/// a context twice or past the end of its history.
 pub(super) fn observe_scope_read<T>(
     storage: &Storage,
     scope: Id,
@@ -5611,15 +5625,15 @@ fn requests_of<R: BlobStoreGet + ?Sized>(
     requests
 }
 
-/// The life that ended with run `run`, TAI nanoseconds: from the start of
+/// The context that ended with run `run`, TAI nanoseconds: from the start of
 /// the run that began it (the newest at or before `run` that resumed
 /// nothing) to `run`'s latest end, or now while it has none.
-pub fn life_span(view: &SpawnView, run: Id) -> Option<(i128, i128)> {
-    let at = view.runs.iter().position(|life| life.id == run)?;
+pub fn context_span(view: &SpawnView, run: Id) -> Option<(i128, i128)> {
+    let at = view.runs.iter().position(|context| context.id == run)?;
     let began = view.runs[..=at]
         .iter()
         .rev()
-        .find(|life| life.resumes.is_empty())?;
+        .find(|context| context.resumes.is_empty())?;
     let ns = |at: &IntervalValue| -> Option<(i128, i128)> {
         let (from, to) = at.try_from_inline::<(Epoch, Epoch)>().ok()?;
         Some((
@@ -5641,21 +5655,28 @@ pub fn life_span(view: &SpawnView, run: Id) -> Option<(i128, i128)> {
     Some((from, to))
 }
 
-/// The cover a next life asks for: what its predecessor asked for. The
+/// The cover a next context asks for: what its predecessor asked for. The
 /// same share, and the window only when the predecessor named it
 /// (`--window`): a window found in a provider's configuration is found
 /// again. A predecessor that sized no cover passes none on.
-fn inherited_cover(life: &RunView) -> Result<CoverWish> {
-    let percent = match life.cover_percent.as_slice() {
+fn inherited_cover(context: &RunView) -> Result<CoverWish> {
+    let percent = match context.cover_percent.as_slice() {
         [] => return Ok(CoverWish::default()),
         [percent] => *percent,
-        several => bail!("run {:x} records {} cover percents", life.id, several.len()),
+        several => bail!(
+            "run {:x} records {} cover percents",
+            context.id,
+            several.len()
+        ),
     };
-    let named = life.window_source.iter().any(|source| source == "--window");
-    let window = match (named, life.window.as_slice()) {
+    let named = context
+        .window_source
+        .iter()
+        .any(|source| source == "--window");
+    let window = match (named, context.window.as_slice()) {
         (false, _) => None,
         (true, [window]) => Some(*window),
-        (true, windows) => bail!("run {:x} records {} windows", life.id, windows.len()),
+        (true, windows) => bail!("run {:x} records {} windows", context.id, windows.len()),
     };
     Ok(CoverWish {
         percent: Some(percent),
@@ -5663,7 +5684,7 @@ fn inherited_cover(life: &RunView) -> Result<CoverWish> {
     })
 }
 
-/// Where the predecessors of `spawn`'s next lives had ended when each began
+/// Where the predecessors of `spawn`'s next contexts had ended when each began
 /// ([`attrs::predecessor_end`]), oldest run first: what
 /// [`super::continuation::zooid_tail_past`] reads as behind.
 pub(super) fn predecessor_ends(facts: &FactArchive, spawn: Id) -> Vec<Id> {
@@ -5773,7 +5794,7 @@ fn run_view<R: BlobStoreGet + ?Sized>(
         ),
         resumes: find!(node: Id, pattern!(facts, [{ run @ attrs::resumes: ?node }])).collect(),
         realises: find!(id: Id, pattern!(facts, [{ run @ attrs::realises: ?id }])).collect(),
-        previous_life: find!(id: Id, pattern!(facts, [{ run @ attrs::previous_life: ?id }]))
+        previous_context: find!(id: Id, pattern!(facts, [{ run @ attrs::previous_life: ?id }]))
             .collect(),
         predecessor_end: find!(node: Id, pattern!(facts, [{ run @ attrs::predecessor_end: ?node }]))
             .collect(),
@@ -5911,14 +5932,14 @@ fn run_view<R: BlobStoreGet + ?Sized>(
         ),
         resident: exists!(pattern!(facts, [{ run @ metadata::tag: TAG_RESIDENT_RUN }])),
         limit_ended: exists!(pattern!(facts, [{ run @ metadata::tag: TAG_LIMIT_ENDED_RUN }])),
-        life_occupancy: counts(
+        context_occupancy: counts(
             find!(
                 count: Inline<inlineencodings::U256BE>,
                 pattern!(facts, [{ run @ attrs::life_occupancy: ?count }])
             )
             .collect(),
         ),
-        life_limit: counts(
+        context_limit: counts(
             find!(
                 count: Inline<inlineencodings::U256BE>,
                 pattern!(facts, [{ run @ attrs::life_limit: ?count }])
@@ -6082,7 +6103,7 @@ pub fn describe_end(run: &RunView) -> String {
         return format!("{end}, provider reported exhausted context ({archive})");
     }
     if ended_by_its_limit(run) {
-        return format!("{end}, ended by its life-limit hook at its limit (a clean end)");
+        return format!("{end}, ended by its context-limit hook at its limit (a clean end)");
     }
     end
 }
@@ -6091,7 +6112,7 @@ pub fn describe_end(run: &RunView) -> String {
 /// report, or a local run's closing message, or that there is none.
 /// Whatever a failed or stopped run left is not its finished word.
 /// How a run's final text is named in its notice: a local run's closing
-/// message, the last reply of a life that ended at its limit (running out
+/// message, the last reply of a context that ended at its limit (running out
 /// of context is no goodbye, so nothing there is a report), or a report.
 fn lifecycle_text(local: bool, report: Option<TextHandle>, clean: bool, at_limit: bool) -> String {
     let (what, none) = if local {
@@ -6160,13 +6181,16 @@ pub fn reached_its_limit(run: &RunView) -> std::result::Result<(), String> {
             _ => Err("its capacity end has no archived predecessor".to_owned()),
         };
     }
-    match (run.life_occupancy.as_slice(), run.life_limit.as_slice()) {
+    match (
+        run.context_occupancy.as_slice(),
+        run.context_limit.as_slice(),
+    ) {
         ([occupancy], [limit]) if occupancy > limit => Ok(()),
-        ([], []) => Err("it ended before its life limit".to_owned()),
+        ([], []) => Err("it ended before its context limit".to_owned()),
         _ => Err(format!(
-            "its life limit is recorded oddly (occupancy {}, limit {})",
-            join(&run.life_occupancy),
-            join(&run.life_limit)
+            "its context limit is recorded oddly (occupancy {}, limit {})",
+            join(&run.context_occupancy),
+            join(&run.context_limit)
         )),
     }
 }
@@ -6194,46 +6218,49 @@ fn conversation_of(home: &Path, continued: Option<&str>, started: Epoch) -> Opti
     }
 }
 
-/// A life this short counts toward [`QUICK_LIVES`].
-pub const QUICK_LIFE: Duration = Duration::from_secs(180);
-/// This many consecutive lives, each shorter than [`QUICK_LIFE`], and the
-/// next life no longer starts by itself: a wake that fills the life alone,
+/// A context this short counts toward [`QUICK_CONTEXTS`].
+pub const QUICK_CONTEXT: Duration = Duration::from_secs(180);
+/// This many consecutive contexts, each shorter than [`QUICK_CONTEXT`], and the
+/// next context no longer starts by itself: a wake that fills the context alone,
 /// or a provider that ends at its limit at once, would otherwise loop.
-pub const QUICK_LIVES: usize = 3;
-/// How long the waiter waits for an ended life's unit to be gone. Its
+pub const QUICK_CONTEXTS: usize = 3;
+/// How long the waiter waits for an ended context's unit to be gone. Its
 /// settlement may take up to its unit's `TimeoutStopSec` (15 minutes).
-pub const NEXT_LIFE_WAIT: Duration = Duration::from_secs(20 * 60);
+pub const NEXT_CONTEXT_WAIT: Duration = Duration::from_secs(20 * 60);
 
-/// The run of `view` that settled, when its zooid's next life starts by
-/// itself after it; why not otherwise. Read from what that life's own
+/// The run of `view` that settled, when its zooid's next context starts by
+/// itself after it; why not otherwise. Read from what that context's own
 /// settlement recorded, never re-judged against today's limit: a resident
-/// run that is the zooid's newest, ended cleanly, past its recorded life
+/// run that is the zooid's newest, ended cleanly, past its recorded context
 /// limit, whose zooid declares nothing, or one place on `host`, and whose
-/// lives have not kept ending within minutes. Whether its unit is gone is
+/// contexts have not kept ending within minutes. Whether its unit is gone is
 /// not read here: settlement runs while it is still deactivating, and the
 /// waiter checks it before the launch.
-pub fn next_life_due(
+pub fn next_context_due(
     view: &SpawnView,
     run: Id,
     host: HostKey,
 ) -> std::result::Result<&RunView, String> {
-    let Some(at) = view.runs.iter().position(|life| life.id == run) else {
+    let Some(at) = view.runs.iter().position(|context| context.id == run) else {
         return Err(format!("run {run:x} is not one of {}'s", view.name));
     };
-    let life = &view.runs[at];
+    let context = &view.runs[at];
     if let Some(newer) = view.runs.get(at + 1) {
-        return Err(format!("its life {:x} has already started", newer.id));
+        return Err(format!("its context {:x} has already started", newer.id));
     }
-    if !life.ended() {
+    if !context.ended() {
         return Err(format!("run {run:x} has no recorded end"));
     }
     if !ended_clean(
-        life,
-        life.provider.iter().any(|p| p == Provider::Local.name()),
+        context,
+        context.provider.iter().any(|p| p == Provider::Local.name()),
     ) {
-        return Err(format!("it did not end cleanly ({})", describe_end(life)));
+        return Err(format!(
+            "it did not end cleanly ({})",
+            describe_end(context)
+        ));
     }
-    reached_its_limit(life)?;
+    reached_its_limit(context)?;
     match view.declared.heads.as_slice() {
         [] => {}
         [head] => match head.single_place() {
@@ -6260,9 +6287,9 @@ pub fn next_life_due(
             ))
         }
     }
-    let span = |life: &RunView| {
-        let (from, _) = life.started?.try_from_inline::<(Epoch, Epoch)>().ok()?;
-        let (to, _) = life
+    let span = |context: &RunView| {
+        let (from, _) = context.started?.try_from_inline::<(Epoch, Epoch)>().ok()?;
+        let (to, _) = context
             .finished
             .first()?
             .try_from_inline::<(Epoch, Epoch)>()
@@ -6272,23 +6299,25 @@ pub fn next_life_due(
     let quick = view.runs[..=at]
         .iter()
         .rev()
-        .take_while(|life| span(life).is_some_and(|seconds| seconds < QUICK_LIFE.as_secs_f64()))
+        .take_while(|context| {
+            span(context).is_some_and(|seconds| seconds < QUICK_CONTEXT.as_secs_f64())
+        })
         .count();
-    if quick >= QUICK_LIVES {
+    if quick >= QUICK_CONTEXTS {
         return Err(format!(
-            "its last {quick} lives each ended within {} minutes",
-            QUICK_LIFE.as_secs() / 60
+            "its last {quick} contexts each ended within {} minutes",
+            QUICK_CONTEXT.as_secs() / 60
         ));
     }
-    Ok(life)
+    Ok(context)
 }
 
-/// What [`Spawn::next_life`] did.
+/// What [`Spawn::next_context`] did.
 #[derive(Clone, Debug)]
-pub enum NextLife {
-    /// The next life was started.
+pub enum NextContext {
+    /// The next context was started.
     Started(Launched),
-    /// A life after the ended one had already started: nothing to do.
+    /// A context after the ended one had already started: nothing to do.
     AlreadyStarted(Id),
 }
 
@@ -6388,7 +6417,7 @@ fn show_request(out: &mut String, request: &RequestView) {
 }
 
 /// How many of a zooid's newest runs `zooid show` prints by default: enough
-/// for a next life to see where it stands, small enough for one read. A
+/// for a next context to see where it stands, small enough for one read. A
 /// long-lived zooid has hundreds of runs, each with its report.
 pub const SHOWN_LATEST: usize = 3;
 
@@ -6570,11 +6599,11 @@ fn show_run(out: &mut String, name: &str, run: &RunView, whole: bool) {
     if !run.realises.is_empty() {
         writeln!(out, "  realises declaration: {}", ids(&run.realises)).unwrap();
     }
-    if !run.previous_life.is_empty() {
+    if !run.previous_context.is_empty() {
         writeln!(
             out,
             "  started by itself after: {}",
-            ids(&run.previous_life)
+            ids(&run.previous_context)
         )
         .unwrap();
     }
@@ -6681,9 +6710,9 @@ fn show_run(out: &mut String, name: &str, run: &RunView, whole: bool) {
     if !run.wake.is_empty() {
         writeln!(out, "  wake read by tools: {}", handles(&run.wake)).unwrap();
     }
-    // A life that ended at its limit said no goodbye: its final text is
+    // A context that ended at its limit said no goodbye: its final text is
     // its last reply, not a report.
-    let what = if run.life_occupancy.is_empty() {
+    let what = if run.context_occupancy.is_empty() {
         "report"
     } else {
         "last reply"
@@ -7796,7 +7825,7 @@ mod tests {
             })
             .unwrap();
 
-        // Its first life is archived, then it runs again.
+        // Its first context is archived, then it runs again.
         let mut archive = Archive::default();
         let lived = ctx();
         archive.named(lived, &first.name);
@@ -7808,7 +7837,7 @@ mod tests {
         let script = f.script(1);
         let word = format!("--resume={tail:x}");
         assert!(script.split_whitespace().any(|w| w == word), "{script}");
-        // A first life continued is not a next life: no author is preferred.
+        // A first context continued is not a next context: no author is preferred.
         assert!(!script.contains("SPAWN_PREFERRED_AUTHOR"), "{script}");
         let view = spawn.show(&first.name).unwrap();
         let resumed: Vec<_> = view
@@ -7819,14 +7848,14 @@ mod tests {
         assert_eq!(resumed, [tail]);
     }
 
-    /// A next life of a local zooid starts fresh, even when its predecessor's
+    /// A next context of a local zooid starts fresh, even when its predecessor's
     /// history is archived under the same name: `{resume}` is for the same
-    /// life continued, never for the life after it. Its first input tells it
-    /// its previous life, exactly as a hosted next life is told, and the
-    /// executor is told whose work its wake prefers. A first life is told
+    /// context continued, never for the context after it. Its first input tells it
+    /// its previous context, exactly as a hosted next context is told, and the
+    /// executor is told whose work its wake prefers. A first context is told
     /// neither.
     #[test]
-    fn a_local_next_life_starts_fresh_told_its_previous_life_and_its_author() {
+    fn a_local_next_context_starts_fresh_told_its_previous_context_and_its_author() {
         use crate::spawn::continuation::tests::{ctx, Archive};
         let f = fixture();
         let spawn = f.relaunch(|launch| {
@@ -7845,7 +7874,7 @@ mod tests {
         );
         let first_brief = std::fs::read_to_string(first.report.with_extension("brief")).unwrap();
         assert!(
-            !first_brief.contains("## Your previous life"),
+            !first_brief.contains("## Your previous context"),
             "{first_brief}"
         );
         spawn
@@ -7857,7 +7886,7 @@ mod tests {
                 usage: None,
             })
             .unwrap();
-        // The first life is archived under the zooid's name.
+        // The first context is archived under the zooid's name.
         let mut archive = Archive::default();
         let lived = ctx();
         archive.named(lived, &first.name);
@@ -7869,7 +7898,7 @@ mod tests {
         request.zooid = ZooidWish {
             name: Some(first.name.clone()),
             resident: false,
-            previous_life: Some(first.run),
+            previous_context: Some(first.run),
         };
         let next = spawn.run(&request).unwrap();
         assert_eq!(next.name, first.name);
@@ -7887,15 +7916,15 @@ mod tests {
             "{script}"
         );
         let brief = std::fs::read_to_string(next.report.with_extension("brief")).unwrap();
-        // A native life's history is where its zooid's archived history
+        // A native context's history is where its zooid's archived history
         // ends: the successor has not written yet, so that is its
         // predecessor's tail.
-        let previous = super::super::PreviousLife {
+        let previous = super::super::PreviousContext {
             name: first.name.clone(),
             run: first.run,
             locators: vec![format!("zooid/{}", first.name)],
             tail: Some(tail),
-            lived: life_span(&spawn.show(&first.name).unwrap(), first.run),
+            lived: context_span(&spawn.show(&first.name).unwrap(), first.run),
             journal: super::super::JournalStop::None,
             waiting: super::super::Waiting::Messages(Vec::new()),
         };
@@ -7914,7 +7943,7 @@ mod tests {
             )
         );
         assert!(
-            brief.contains(&super::super::previous_life_text(&previous)),
+            brief.contains(&super::super::previous_context_text(&previous)),
             "{brief}"
         );
         assert!(
@@ -7922,7 +7951,7 @@ mod tests {
             "{brief}"
         );
 
-        assert_eq!(newest_run(&spawn, &next).previous_life, [first.run]);
+        assert_eq!(newest_run(&spawn, &next).previous_context, [first.run]);
 
         let interrupted = |launched: &Launched| {
             spawn
@@ -7937,8 +7966,8 @@ mod tests {
         };
         // Interrupted before it archived anything: the zooid's history still
         // ends at its predecessor's end, so a relaunch has nothing of this
-        // life to resume. It starts the same next life again, fresh, never
-        // into the life before it.
+        // context to resume. It starts the same next context again, fresh, never
+        // into the context before it.
         interrupted(&next);
         set_unit(&f, "inactive");
         let mut request = local_request(&f, "Lives twice.");
@@ -7959,11 +7988,11 @@ mod tests {
             std::fs::read_to_string(fresh.report.with_extension("brief")).unwrap(),
             brief
         );
-        assert_eq!(newest_run(&spawn, &fresh).previous_life, [first.run]);
+        assert_eq!(newest_run(&spawn, &fresh).previous_context, [first.run]);
 
         // It lives a little and is interrupted again; relaunching that same
-        // life continues it, and it is still a next life: its wake goes on
-        // preferring its own writing. (How a fresh native life's history
+        // context continues it, and it is still a next context: its wake goes on
+        // preferring its own writing. (How a fresh native context's history
         // relates to its predecessor's is Drive's; here it descends from it,
         // which the archive reads as one history.)
         interrupted(&fresh);
@@ -7984,12 +8013,12 @@ mod tests {
         );
     }
 
-    /// A local next life starts fresh, so the history it archives does not
+    /// A local next context starts fresh, so the history it archives does not
     /// descend from its predecessor's. Interrupted once it has archived
-    /// something, a relaunch resumes that life's own tail: the predecessor's
-    /// end, recorded when the life began, is behind it, not a second tail.
+    /// something, a relaunch resumes that context's own tail: the predecessor's
+    /// end, recorded when the context began, is behind it, not a second tail.
     #[test]
-    fn an_interrupted_local_next_life_that_archived_resumes_its_own_tail() {
+    fn an_interrupted_local_next_context_that_archived_resumes_its_own_tail() {
         use crate::spawn::continuation::tests::{ctx, Archive};
         let f = fixture();
         let spawn = f.relaunch(|launch| {
@@ -8021,7 +8050,7 @@ mod tests {
         request.zooid = ZooidWish {
             name: Some(first.name.clone()),
             resident: false,
-            previous_life: Some(first.run),
+            previous_context: Some(first.run),
         };
         let next = spawn.run(&request).unwrap();
         assert_eq!(newest_run(&spawn, &next).predecessor_end, [tail]);
@@ -8054,7 +8083,7 @@ mod tests {
         let persona = f.persona(&first.name).unwrap().person;
         assert!(
             script.contains(&format!("export SPAWN_PREFERRED_AUTHOR={persona:x}\n")),
-            "a resumed next life is still a next life: {script}"
+            "a resumed next context is still a next context: {script}"
         );
     }
 
@@ -8792,7 +8821,7 @@ mod tests {
         let f = fixture();
         let launched = f.spawn.run(&f.request("Settle me.")).unwrap();
         std::fs::write(&launched.report, "All done.\n").unwrap();
-        // Its conversation, so its life is archived before the next.
+        // Its conversation, so its context is archived before the next.
         let session = claude_session_in_script(&f, &launched).unwrap();
         claude_transcript(&f, &session, "All done.");
         let settled = f
@@ -8971,17 +9000,17 @@ mod tests {
         }
     }
 
-    /// Five lives of one zooid, each with its own report, oldest first.
+    /// Five contexts of one zooid, each with its own report, oldest first.
     fn five_lives(f: &Fixture) -> (String, Vec<Id>) {
         let mut runs = Vec::new();
         let mut name = String::new();
-        for life in 1..=5 {
+        for context in 1..=5 {
             set_unit(f, "inactive");
             let launched = f.spawn.run(&f.request("Live five times.")).unwrap();
-            std::fs::write(&launched.report, format!("report of life {life}\n")).unwrap();
-            // Its conversation, so its life is archived before the next.
+            std::fs::write(&launched.report, format!("report of context {context}\n")).unwrap();
+            // Its conversation, so its context is archived before the next.
             let session = claude_session_in_script(f, &launched).unwrap();
-            claude_transcript(f, &session, &format!("life {life}"));
+            claude_transcript(f, &session, &format!("context {context}"));
             f.settle(&launched.name, &launched).unwrap();
             name = launched.name.clone();
             runs.push(launched.run);
@@ -9007,10 +9036,10 @@ mod tests {
             "{shown}"
         );
         // The latest report whole; the earlier ones only by handle.
-        assert!(shown.contains("report of life 5"), "{shown}");
-        for life in 1..=4 {
+        assert!(shown.contains("report of context 5"), "{shown}");
+        for context in 1..=4 {
             assert!(
-                !shown.contains(&format!("report of life {life}")),
+                !shown.contains(&format!("report of context {context}")),
                 "{shown}"
             );
         }
@@ -9023,10 +9052,10 @@ mod tests {
         let (name, runs) = five_lives(&f);
         let view = f.spawn.show(&name).unwrap();
         let all = render_show_runs(&view, false, ShownRuns::All).unwrap();
-        for (life, run) in runs.iter().enumerate() {
+        for (context, run) in runs.iter().enumerate() {
             assert!(all.contains(&format!("\nrun {run:x}")), "{all}");
             assert!(
-                all.contains(&format!("report of life {}", life + 1)),
+                all.contains(&format!("report of context {}", context + 1)),
                 "{all}"
             );
         }
@@ -9034,11 +9063,11 @@ mod tests {
 
         let one = render_show_runs(&view, false, ShownRuns::One(runs[1])).unwrap();
         assert!(one.contains(&format!("\nrun {:x}", runs[1])), "{one}");
-        assert!(one.contains("report of life 2"), "{one}");
-        for (life, run) in runs.iter().enumerate().filter(|(i, _)| *i != 1) {
+        assert!(one.contains("report of context 2"), "{one}");
+        for (context, run) in runs.iter().enumerate().filter(|(i, _)| *i != 1) {
             assert!(!one.contains(&format!("run {run:x}")), "{one}");
             assert!(
-                !one.contains(&format!("report of life {}", life + 1)),
+                !one.contains(&format!("report of context {}", context + 1)),
                 "{one}"
             );
         }
@@ -10577,7 +10606,7 @@ mod tests {
         let thread = archive_thread(&f, "session/c-1");
         assert!(thread.contains("reply at 120000"), "{thread}");
 
-        // The same zooid again, once its unit is gone: its life has room,
+        // The same zooid again, once its unit is gone: its context has room,
         // so it continues.
         set_unit(&f, "inactive");
         let again = f.spawn.run(&request).unwrap();
@@ -10595,7 +10624,7 @@ mod tests {
         assert!(run.provider_reason[0].contains("continues conversation c-1"));
 
         // Settling the first run again (an archive retry) while the second
-        // lives leaves the second's persona live, and re-imports nothing new.
+        // contexts leaves the second's persona live, and re-imports nothing new.
         f.spawn
             .settle(&SettleRequest {
                 name: name.clone(),
@@ -10616,7 +10645,7 @@ mod tests {
         // Not at rest, so nothing would retire it: no guard was needed.
         assert!(archive_thread(&f, "session/c-1").contains("reply at 120000"));
 
-        // That life ends at its limit: the next run wakes fresh.
+        // That context ends at its limit: the next run wakes fresh.
         agy_ran(&home, &again.report, "c-1", &[50_000, 120_000, 400_000]);
         f.spawn
             .settle(&SettleRequest {
@@ -10636,7 +10665,7 @@ mod tests {
             third
                 .agy_resume
                 .reason
-                .contains("ended its life at 400000 of 512000"),
+                .contains("ended its context at 400000 of 512000"),
             "{}",
             third.agy_resume.reason
         );
@@ -11162,7 +11191,7 @@ mod tests {
         assert_eq!(run.archive_withheld, [tail.len() as u64]);
         assert!(run.settle_failure.is_empty(), "{:?}", run.settle_failure);
 
-        // Its life had room, but a cut transcript is not continued.
+        // Its context had room, but a cut transcript is not continued.
         set_unit(&f, "inactive");
         let b = f.spawn.run(&request).unwrap();
         assert_eq!(b.agy_resume.conversation, None);
@@ -11272,7 +11301,7 @@ mod tests {
             resumes: None,
             cover: None,
             resident: false,
-            previous_life: None,
+            previous_context: None,
         });
         f.spawn.publish(legacy).unwrap();
         let shared_home = f.spawn.launch.file(&current.name, "vibe");
@@ -11832,7 +11861,7 @@ mod tests {
         assert_eq!(launched.persona, existing);
         let run = &f.spawn.show("agy-test").unwrap().runs[0];
         assert!(run.resident);
-        // While its unit runs, a second life refuses.
+        // While its unit runs, a second context refuses.
         let error = f
             .spawn
             .run(&named(&f, "Live as agy.", "agy-test", true))
@@ -11857,7 +11886,7 @@ mod tests {
         assert!(!f.persona("agy-test").unwrap().retired);
         let run = &f.spawn.show("agy-test").unwrap().runs[0];
         assert!(run.settle_failure.is_empty(), "{:?}", run.settle_failure);
-        // Its next life starts while the persona is live.
+        // Its next context starts while the persona is live.
         let next = f
             .spawn
             .run(&named(&f, "Live as agy.", "agy-test", true))
@@ -11924,13 +11953,13 @@ mod tests {
         settle_as(&f, &launched, Exit::from_systemd("exited", "0", "success")).unwrap();
         let run = &f.spawn.show(&launched.name).unwrap().runs[0];
         // Growth 350,000: the limit is 512,000 - 350,000 - 32,000.
-        assert_eq!(run.life_occupancy, [400_000]);
-        assert_eq!(run.life_limit, [130_000]);
+        assert_eq!(run.context_occupancy, [400_000]);
+        assert_eq!(run.context_limit, [130_000]);
         let told = f.told(&launched.name);
         // What was measured, not why the run ended: that is its exit's.
         assert!(
             told.contains(
-                "At its end its context held 400000 tokens, past its life limit of 130000."
+                "At its end its context held 400000 tokens, past its context limit of 130000."
             ),
             "{told}"
         );
@@ -11943,12 +11972,12 @@ mod tests {
         agy_ran(&home, &short.report, "c-2", &[50_000, 120_000]);
         settle_as(&f, &short, Exit::from_systemd("exited", "0", "success")).unwrap();
         let run = &f.spawn.show(&short.name).unwrap().runs[0];
-        assert!(run.life_occupancy.is_empty() && run.life_limit.is_empty());
-        assert!(!f.told(&short.name).contains("past its life limit"));
+        assert!(run.context_occupancy.is_empty() && run.context_limit.is_empty());
+        assert!(!f.told(&short.name).contains("past its context limit"));
     }
 
     #[test]
-    fn a_residents_fresh_life_waits_for_its_previous_life_in_the_archive() {
+    fn a_residents_fresh_life_waits_for_its_previous_context_in_the_archive() {
         let f = fixture();
         let mut request = named(&f, "Resident agy.", "res-test", true);
         request.provider = Provider::Agy;
@@ -11961,7 +11990,7 @@ mod tests {
             format!("{error:#}").contains("no recorded end"),
             "{error:#}"
         );
-        // Its life ends at its limit and is archived: a fresh life starts.
+        // Its context ends at its limit and is archived: a fresh context starts.
         agy_ran(&home, &first.report, "c-1", &[50_000, 400_000]);
         settle_as(&f, &first, Exit::from_systemd("exited", "0", "success")).unwrap();
         let run = &f.spawn.show("res-test").unwrap().runs[0];
@@ -11969,7 +11998,7 @@ mod tests {
         assert!(!run.archive_imported.is_empty());
         let second = f.spawn.run(&request).unwrap();
         assert_eq!(second.agy_resume.conversation, None);
-        // That life's conversation will not import: the next waits.
+        // That context's conversation will not import: the next waits.
         agy_ran(&home, &second.report, "c-2", &[50_000, 400_000]);
         let path = super::super::agy::transcript(&home, "c-2").unwrap();
         std::fs::write(&path, "{not json\n").unwrap();
@@ -11987,12 +12016,12 @@ mod tests {
         assert!(!f.persona("res-test").unwrap().retired);
     }
 
-    // ---- A resident's next life: started by itself when a life ended
+    // ---- A resident's next context: started by itself when a context ended
     // cleanly at its recorded limit, reported in every other case.
 
-    /// A resident agy zooid named `name`, launched once, its life run to
+    /// A resident agy zooid named `name`, launched once, its context run to
     /// `occupancies` and settled with `exit`.
-    fn resident_life(f: &Fixture, name: &str, occupancies: &[u64], exit: Exit) -> Launched {
+    fn resident_context(f: &Fixture, name: &str, occupancies: &[u64], exit: Exit) -> Launched {
         let mut request = named(f, &format!("Resident {name} going on."), name, true);
         request.provider = Provider::Agy;
         let launched = f.spawn.run(&request).unwrap();
@@ -12012,7 +12041,7 @@ mod tests {
             .into_iter()
             .filter_map(|body| match body {
                 crate::message::MessageText::Text(text)
-                    if text.starts_with(&format!("{name}'s next life")) =>
+                    if text.starts_with(&format!("{name}'s next context")) =>
                 {
                     Some(text)
                 }
@@ -12021,21 +12050,21 @@ mod tests {
             .collect()
     }
 
-    fn next(f: &Fixture, name: &str, after: Id) -> Result<NextLife> {
+    fn next(f: &Fixture, name: &str, after: Id) -> Result<NextContext> {
         f.spawn
-            .next_life(name, after, Duration::ZERO, Duration::ZERO)
+            .next_context(name, after, Duration::ZERO, Duration::ZERO)
     }
 
     #[test]
-    fn a_resident_at_its_limit_starts_its_next_life_by_itself() {
+    fn a_resident_at_its_limit_starts_its_next_context_by_itself() {
         let f = fixture();
-        let first = resident_life(&f, "next-test", &[50_000, 400_000], clean());
+        let first = resident_context(&f, "next-test", &[50_000, 400_000], clean());
         let script = f.launcher.started.lock().unwrap()[0].script.clone();
         // Settlement told the spawner, and started the waiter in the ended
         // unit's own script, never a second environment.
         let told = f.told("next-test");
         assert!(
-            told.contains("Its next life starts by itself once this unit is gone (unit spawn-next-test:next)."),
+            told.contains("Its next context starts by itself once this unit is gone (unit spawn-next-test:next)."),
             "{told}"
         );
         let waiters = f.launcher.waiters.lock().unwrap().clone();
@@ -12054,11 +12083,11 @@ mod tests {
             "next".to_owned()
         ]));
         // The waiter, once the unit is gone: the same zooid, brief, provider,
-        // effort, working directory and spawner, its record naming the life
+        // effort, working directory and spawner, its record naming the context
         // that started it.
         set_unit(&f, "inactive");
-        let NextLife::Started(second) = next(&f, "next-test", first.run).unwrap() else {
-            panic!("no next life started");
+        let NextContext::Started(second) = next(&f, "next-test", first.run).unwrap() else {
+            panic!("no next context started");
         };
         assert_eq!(second.spawn, first.spawn);
         let view = f.spawn.show("next-test").unwrap();
@@ -12066,8 +12095,8 @@ mod tests {
             panic!("{} runs", view.runs.len());
         };
         assert_eq!(two.id, second.run);
-        assert_eq!(two.previous_life, [first.run]);
-        assert!(one.previous_life.is_empty());
+        assert_eq!(two.previous_context, [first.run]);
+        assert!(one.previous_context.is_empty());
         assert!(two.resident);
         for (a, b) in [
             (&one.provider, &two.provider),
@@ -12083,22 +12112,22 @@ mod tests {
         assert!(prompt.contains("started by agent-cc"), "{prompt}");
         assert!(f
             .script(1)
-            .contains(&format!("next-life next-test --after {:x}", second.run)));
+            .contains(&format!("next-context next-test --after {:x}", second.run)));
         assert!(render_show(&view, false)
             .contains(&format!("started by itself after: {:x}", first.run)));
-        // A second waiter for the same end finds that life and starts none.
+        // A second waiter for the same end finds that context and starts none.
         set_unit(&f, "inactive");
         let started = f.launcher.started.lock().unwrap().len();
         assert!(matches!(
             next(&f, "next-test", first.run).unwrap(),
-            NextLife::AlreadyStarted(run) if run == second.run
+            NextContext::AlreadyStarted(run) if run == second.run
         ));
         assert_eq!(f.launcher.started.lock().unwrap().len(), started);
         assert!(told_otherwise(&f, "next-test").is_empty());
     }
 
     #[test]
-    fn a_resident_told_to_rest_gets_no_next_life() {
+    fn a_resident_told_to_rest_gets_no_next_context() {
         let f = fixture();
         let mut request = named(&f, "Resident going on.", "rest-test", true);
         request.provider = Provider::Agy;
@@ -12122,7 +12151,7 @@ mod tests {
         settle_as(&f, &launched, clean()).unwrap();
         let told = f.told("rest-test");
         assert!(
-            told.contains("Its next life does not start by itself: it was told to rest"),
+            told.contains("Its next context does not start by itself: it was told to rest"),
             "{told}"
         );
         assert!(f.launcher.waiters.lock().unwrap().is_empty());
@@ -12166,18 +12195,18 @@ mod tests {
         set_unit(&f, "deactivating");
         settle_as(&f, &first, clean()).unwrap();
         let run = newest_run(&f.spawn, &first);
-        assert_eq!(run.life_occupancy, [400_000]);
+        assert_eq!(run.context_occupancy, [400_000]);
         assert_eq!(run.source_locator, ["session/c-1"]);
         assert_eq!(f.launcher.waiters.lock().unwrap().len(), 1);
         set_unit(&f, "inactive");
-        let NextLife::Started(second) = next(&f, "noresult-test", first.run).unwrap() else {
-            panic!("no next life started");
+        let NextContext::Started(second) = next(&f, "noresult-test", first.run).unwrap() else {
+            panic!("no next context started");
         };
         assert_eq!(second.persona, first.persona);
-        assert_eq!(newest_run(&f.spawn, &second).previous_life, [first.run]);
+        assert_eq!(newest_run(&f.spawn, &second).previous_context, [first.run]);
     }
 
-    /// agy's own result when the life-limit hook ended the turn (agy 1.5.20,
+    /// agy's own result when the context-limit hook ended the turn (agy 1.5.20,
     /// probed on sky 29 Nov 2026: status ERROR, the hook's message as the
     /// error, exit 3).
     fn hook_ended(error: &str) -> String {
@@ -12196,7 +12225,7 @@ mod tests {
         let first = agy_at_limit_without_result(&f, "hookend-test");
         std::fs::write(
             &first.report,
-            hook_ended("zooid life limit: this life ends here, its conversation archived"),
+            hook_ended("zooid context limit: this context ends here, its conversation archived"),
         )
         .unwrap();
         set_unit(&f, "deactivating");
@@ -12206,11 +12235,11 @@ mod tests {
         assert!(ended_clean(&run, false), "{}", describe_end(&run));
         assert_eq!(f.launcher.waiters.lock().unwrap().len(), 1);
         let told = f.told("hookend-test");
-        assert!(told.contains("Its next life starts by itself"), "{told}");
+        assert!(told.contains("Its next context starts by itself"), "{told}");
         set_unit(&f, "inactive");
         assert!(matches!(
             next(&f, "hookend-test", first.run).unwrap(),
-            NextLife::Started(_)
+            NextContext::Started(_)
         ));
     }
 
@@ -12225,13 +12254,13 @@ mod tests {
             ),
             (
                 "signal",
-                "zooid life limit: this life ends here",
+                "zooid context limit: this context ends here",
                 true,
                 Exit::from_systemd("killed", "TERM", "signal"),
             ),
             (
                 "under-limit",
-                "zooid life limit: this life ends here",
+                "zooid context limit: this context ends here",
                 false,
                 Exit::from_systemd("exited", "3", "exit-code"),
             ),
@@ -12259,14 +12288,14 @@ mod tests {
     }
 
     #[test]
-    fn a_next_life_is_told_its_predecessor_and_how_to_read_it() {
+    fn a_next_context_is_told_its_predecessor_and_how_to_read_it() {
         let f = fixture();
-        let first = resident_life(&f, "pred-test", &[50_000, 400_000], clean());
+        let first = resident_context(&f, "pred-test", &[50_000, 400_000], clean());
         let opening = std::fs::read_to_string(f.spawn.launch.file("pred-test", "prompt")).unwrap();
-        assert!(!opening.contains("Your previous life"), "{opening}");
+        assert!(!opening.contains("Your previous context"), "{opening}");
         set_unit(&f, "inactive");
-        let NextLife::Started(second) = next(&f, "pred-test", first.run).unwrap() else {
-            panic!("no next life started");
+        let NextContext::Started(second) = next(&f, "pred-test", first.run).unwrap() else {
+            panic!("no next context started");
         };
         let prompt = std::fs::read_to_string(f.spawn.launch.file("pred-test", "prompt")).unwrap();
         assert_eq!(
@@ -12282,18 +12311,18 @@ mod tests {
             prompt.contains("memories") && prompt.contains("knowledge"),
             "{prompt}"
         );
-        // Who it is comes first, then its previous life, then the brief.
+        // Who it is comes first, then its previous context, then the brief.
         let at = |needle: &str| prompt.find(needle).unwrap();
-        assert!(at("# Who you are") < at("Your previous life"));
-        assert!(at("Your previous life") < at("# Brief"));
-        // Nothing asks it to report on the ended life.
+        assert!(at("# Who you are") < at("Your previous context"));
+        assert!(at("Your previous context") < at("# Brief"));
+        // Nothing asks it to report on the ended context.
         assert!(!prompt.contains("closing reply"), "{prompt}");
     }
 
     #[test]
-    fn a_rest_recorded_after_a_clean_end_still_stops_the_next_life() {
+    fn a_rest_recorded_after_a_clean_end_still_stops_the_next_context() {
         let f = fixture();
-        let first = resident_life(&f, "late-rest", &[50_000, 400_000], clean());
+        let first = resident_context(&f, "late-rest", &[50_000, 400_000], clean());
         assert_eq!(f.launcher.waiters.lock().unwrap().len(), 1);
         f.spawn
             .declare(&super::super::DeclareRequest {
@@ -12325,7 +12354,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_despawn_by_the_zooid_ends_it_with_no_next_life_even_at_its_limit() {
+    fn a_bare_despawn_by_the_zooid_ends_it_with_no_next_context_even_at_its_limit() {
         let f = fixture();
         let mut request = named(&f, "Resident despawning.", "bye-test", true);
         request.provider = Provider::Agy;
@@ -12336,11 +12365,11 @@ mod tests {
         assert!(said.line("bye-test").contains("no report"));
         // Asked again, nothing new is written.
         assert!(despawn(&f, "bye-test", "bye-test", None).unwrap().already);
-        // The feeder of the life under way feeds nothing more.
+        // The feeder of the context under way feeds nothing more.
         let (end, texts) = feed_once(&f.spawn, "bye-test", launched.run, 3);
         assert_eq!(end, FeedEnd::Despawned);
         assert_eq!(texts.len(), 1, "only the prompt: {texts:?}");
-        // The life then ends at its limit, cleanly: still no next life.
+        // The context then ends at its limit, cleanly: still no next context.
         agy_ran(
             &agy_home_of(&f, "bye-test"),
             &launched.report,
@@ -12358,7 +12387,7 @@ mod tests {
             "{told}"
         );
         assert!(
-            told.contains("Its next life does not start by itself: it despawned"),
+            told.contains("Its next context does not start by itself: it despawned"),
             "{told}"
         );
         assert!(f.launcher.waiters.lock().unwrap().is_empty());
@@ -12374,7 +12403,7 @@ mod tests {
     #[test]
     fn a_spawner_may_despawn_its_zooid_with_a_report_and_no_one_else_may() {
         let f = fixture();
-        let first = resident_life(&f, "spawned-bye", &[50_000], clean());
+        let first = resident_context(&f, "spawned-bye", &[50_000], clean());
         add_person(&f, "stranger");
         let error = format!(
             "{:#}",
@@ -12408,7 +12437,7 @@ mod tests {
         assert!(
             render_show(&view, false).contains("--- despawn report\n  Its purpose is fulfilled.")
         );
-        // The life it ended was over before the despawn: its notice says nothing of it.
+        // The context it ended was over before the despawn: its notice says nothing of it.
         assert!(!f.told("spawned-bye").contains("despawned"));
         assert!(next(&f, "spawned-bye", first.run).is_err());
     }
@@ -12453,8 +12482,8 @@ mod tests {
         assert!(!f.persona(&first.name).unwrap().retired);
         assert_eq!(f.launcher.waiters.lock().unwrap().len(), 1);
         set_unit(&f, "inactive");
-        let NextLife::Started(second) = next(&f, &first.name, first.run).unwrap() else {
-            panic!("no next life started");
+        let NextContext::Started(second) = next(&f, &first.name, first.run).unwrap() else {
+            panic!("no next context started");
         };
         assert_eq!((second.spawn, second.persona), (first.spawn, first.persona));
         let prompt = std::fs::read_to_string(second.report.with_extension("prompt")).unwrap();
@@ -12464,24 +12493,24 @@ mod tests {
         );
     }
 
-    /// A next life names its predecessor's tail, so it waits for that tail
+    /// A next context names its predecessor's tail, so it waits for that tail
     /// in the archive even when its persona was retired by hand.
     #[test]
-    fn a_next_life_waits_for_its_predecessors_archive_even_when_revived() {
+    fn a_next_context_waits_for_its_predecessors_archive_even_when_revived() {
         let f = fixture();
         let mut request = named(&f, "Revived by hand.", "revived-test", false);
         request.provider = Provider::Agy;
         let first = f.spawn.run(&request).unwrap();
         let home = agy_home_of(&f, "revived-test");
         agy_ran(&home, &first.report, "c-1", &[50_000, 400_000]);
-        // Its life measures past its limit, but its conversation will not
+        // Its context measures past its limit, but its conversation will not
         // import: one line in it is not JSON.
         let path = super::super::agy::transcript(&home, "c-1").unwrap();
         append(&path, "{not json");
         set_unit(&f, "deactivating");
         settle_as(&f, &first, clean()).unwrap();
         let ended = newest_run(&f.spawn, &first);
-        assert_eq!(ended.life_occupancy, [400_000]);
+        assert_eq!(ended.context_occupancy, [400_000]);
         assert!(
             ended.archive_imported.is_empty(),
             "{:?}",
@@ -12507,7 +12536,7 @@ mod tests {
     #[test]
     fn a_resident_that_failed_or_ended_early_is_reported_not_restarted() {
         let f = fixture();
-        resident_life(
+        resident_context(
             &f,
             "failed-test",
             &[50_000, 400_000],
@@ -12516,19 +12545,19 @@ mod tests {
         let told = f.told("failed-test");
         assert!(
             told.contains(
-                "Its next life does not start by itself: it did not end cleanly (exit 3)."
+                "Its next context does not start by itself: it did not end cleanly (exit 3)."
             ),
             "{told}"
         );
-        resident_life(&f, "early-test", &[50_000, 120_000], clean());
+        resident_context(&f, "early-test", &[50_000, 120_000], clean());
         let told = f.told("early-test");
         assert!(
             told.contains(
-                "Its next life does not start by itself: it ended before its life limit."
+                "Its next context does not start by itself: it ended before its context limit."
             ),
             "{told}"
         );
-        resident_life(
+        resident_context(
             &f,
             "killed-test",
             &[50_000, 400_000],
@@ -12536,7 +12565,7 @@ mod tests {
         );
         assert!(f
             .told("killed-test")
-            .contains("Its next life does not start by itself: it did not end cleanly"));
+            .contains("Its next context does not start by itself: it did not end cleanly"));
         assert!(f.launcher.waiters.lock().unwrap().is_empty());
         // A zooid spawned without the old flag that reaches its limit goes
         // on like any other: a_plain_zooid_at_its_limit_goes_on_like_any_other.
@@ -12545,7 +12574,7 @@ mod tests {
     #[test]
     fn a_waiter_whose_unit_still_runs_starts_nothing_and_says_so() {
         let f = fixture();
-        let first = resident_life(&f, "busy-test", &[50_000, 400_000], clean());
+        let first = resident_context(&f, "busy-test", &[50_000, 400_000], clean());
         set_unit(&f, "deactivating");
         let started = f.launcher.started.lock().unwrap().len();
         let error = format!("{:#}", next(&f, "busy-test", first.run).unwrap_err());
@@ -12556,7 +12585,7 @@ mod tests {
         assert_eq!(f.launcher.started.lock().unwrap().len(), started);
         let said = told_otherwise(&f, "busy-test");
         assert!(
-            said.len() == 1 && said[0].starts_with("busy-test's next life was not started"),
+            said.len() == 1 && said[0].starts_with("busy-test's next context was not started"),
             "{said:?}"
         );
     }
@@ -12564,34 +12593,35 @@ mod tests {
     #[test]
     fn lives_that_keep_ending_within_minutes_stop_starting_by_themselves() {
         let f = fixture();
-        let mut life = resident_life(&f, "quick-test", &[50_000, 400_000], clean());
-        // Each life in a test lasts milliseconds: the first two go on.
+        let mut context = resident_context(&f, "quick-test", &[50_000, 400_000], clean());
+        // Each context in a test lasts milliseconds: the first two go on.
         for conversation in ["c-2", "c-3"] {
             set_unit(&f, "inactive");
-            let NextLife::Started(next_life) = next(&f, "quick-test", life.run).unwrap() else {
-                panic!("no next life");
+            let NextContext::Started(next_context) = next(&f, "quick-test", context.run).unwrap()
+            else {
+                panic!("no next context");
             };
-            life = next_life;
+            context = next_context;
             agy_ran(
                 &agy_home_of(&f, "quick-test"),
-                &life.report,
+                &context.report,
                 conversation,
                 &[50_000, 400_000],
             );
-            settle_as(&f, &life, clean()).unwrap();
+            settle_as(&f, &context, clean()).unwrap();
         }
         // The inbox is not in time order: count what was said.
         let told = told_all(&f, "quick-test");
         assert_eq!(told.len(), 3);
         let going_on = told
             .iter()
-            .filter(|text| text.contains("Its next life starts by itself"))
+            .filter(|text| text.contains("Its next context starts by itself"))
             .count();
         assert_eq!(going_on, 2, "{told:?}");
         let stopped = format!(
-            "Its next life does not start by itself: its last {QUICK_LIVES} lives each ended \
+            "Its next context does not start by itself: its last {QUICK_CONTEXTS} contexts each ended \
              within {} minutes.",
-            QUICK_LIFE.as_secs() / 60
+            QUICK_CONTEXT.as_secs() / 60
         );
         let stopping: Vec<_> = told.iter().filter(|text| text.contains(&stopped)).collect();
         assert!(
@@ -12628,7 +12658,7 @@ mod tests {
         let told = f.told("away-test");
         assert!(
             told.contains(
-                "Its next life does not start by itself: it declares that it lives on host"
+                "Its next context does not start by itself: it declares that it lives on host"
             ),
             "{told}"
         );
@@ -12647,7 +12677,7 @@ mod tests {
         set_unit(&f, "inactive");
         assert!(matches!(
             next(&f, "away-test", launched.run).unwrap(),
-            NextLife::Started(_)
+            NextContext::Started(_)
         ));
     }
 
@@ -12686,7 +12716,7 @@ mod tests {
             "{line}"
         );
         // News reaches a fed resident between its turns, so a turn's end
-        // forces no continuation: it has no Stop hook. Its life hooks stay.
+        // forces no continuation: it has no Stop hook. Its context hooks stay.
         let hooks: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(agy_home_of(&f, "fed-test").join(".gemini/config/hooks.json"))
                 .unwrap(),
@@ -12697,7 +12727,10 @@ mod tests {
             hooks["zooid-inbox"].get("PreInvocation").is_some(),
             "{hooks:#}"
         );
-        assert!(hooks["zooid-life"].get("PreToolUse").is_some(), "{hooks:#}");
+        assert!(
+            hooks["zooid-context"].get("PreToolUse").is_some(),
+            "{hooks:#}"
+        );
         let mut request = f.request("Plain agy.");
         request.provider = Provider::Agy;
         let plain_run = f.spawn.run(&request).unwrap();
@@ -12820,7 +12853,7 @@ mod tests {
             texts[0],
             std::fs::read_to_string(launched.report.with_extension("prompt")).unwrap()
         );
-        // The unread message, not the life's past nor what the hook showed.
+        // The unread message, not the context's past nor what the hook showed.
         assert!(texts[1].contains("new message from cc"), "{}", texts[1]);
         assert!(!texts[1].contains("old Discord line") && !texts[1].contains("shown by the hook"));
         assert!(
@@ -12865,9 +12898,9 @@ mod tests {
         }
     }
 
-    /// A feeder lasts a life and reads every few seconds: on a live pile an
+    /// A feeder lasts a context and reads every few seconds: on a live pile an
     /// open costs seconds and takes the pile's lock, so it keeps one store
-    /// open for its life, as a long-lived MCP server does.
+    /// open for its context, as a long-lived MCP server does.
     #[test]
     fn the_feeder_keeps_one_store_for_its_life() {
         let f = fixture();
@@ -12891,7 +12924,7 @@ mod tests {
         *news.reads.lock().unwrap() = vec![vec![item(byte_id(9), "News: a message", true)]];
         let spawn = f.spawn.clone().with_news(Arc::new(news));
         // An older conversation of the zooid ended at its limit long ago:
-        // not this life.
+        // not this context.
         let home = agy_home_of(&f, "life-test");
         let old = agy_transcript(&home, "c-old", &[agy_line(0, 0), agy_line(1, 450_000)], "");
         let file = std::fs::File::options().write(true).open(&old).unwrap();
@@ -12900,10 +12933,10 @@ mod tests {
         let (end, texts) = feed_once(&spawn, "life-test", launched.run, 1);
         assert_eq!(end, FeedEnd::Rounds);
         assert_eq!(texts.len(), 2, "{texts:?}");
-        // This life's conversation passes its limit: the input closes.
+        // This context's conversation passes its limit: the input closes.
         agy_transcript(&home, "c-now", &[agy_line(0, 0), agy_line(1, 450_000)], "");
         let (end, texts) = feed_once(&spawn, "life-test", launched.run, 5);
-        assert_eq!(end, FeedEnd::LifeOver);
+        assert_eq!(end, FeedEnd::ContextOver);
         // The prompt, and nothing after it: no closing turn, no news.
         assert_eq!(texts.len(), 1, "{texts:?}");
 
@@ -13003,7 +13036,7 @@ mod tests {
         );
         assert_eq!(f.launcher.started.lock().unwrap().len(), started);
 
-        // Killed with nothing in its home: a life that is affirmatively
+        // Killed with nothing in its home: a context that is affirmatively
         // empty, and the next one starts.
         let f = fixture();
         let mut request = named(&f, "Resident agy, empty.", "empty-test", true);
@@ -13196,12 +13229,12 @@ mod tests {
             resumes: None,
             cover: None,
             resident: true,
-            previous_life: None,
+            previous_context: None,
         });
         let home = agy_home_of(&f, "early-test");
         let transcript =
             agy_transcript(&home, "c-past", &[agy_line(0, 0), agy_line(1, 450_000)], "");
-        // This life's conversation, changed after the run started. Written
+        // This context's conversation, changed after the run started. Written
         // within a millisecond of the start, its own mtime would not say so:
         // the file system stamps from a coarser clock than the one the start
         // was read from, and on sky it read 1.4 ms before a start taken ahead
@@ -13235,7 +13268,7 @@ mod tests {
             .unwrap();
         landing.join().unwrap();
         let texts = fed_texts(&out);
-        assert_eq!(end, FeedEnd::LifeOver, "{texts:?}");
+        assert_eq!(end, FeedEnd::ContextOver, "{texts:?}");
     }
 
     /// The unit script itself, run: an agent that answers its first input
@@ -13326,7 +13359,7 @@ mod tests {
 
     /// A claude run killed before its result wrote no session id anywhere
     /// but its transcript. Spawn chose the session at launch, so the turns
-    /// it lived are archived, and the gate to the next life opens only on
+    /// it lived are archived, and the gate to the next context opens only on
     /// what was imported; a killed run with no transcript under a chosen
     /// session is affirmatively empty.
     #[test]
@@ -13406,10 +13439,10 @@ mod tests {
         assert!(f.launcher.started.lock().unwrap().is_empty());
     }
 
-    /// A reply proves a life was not empty, whatever a search for its
+    /// A reply proves a context was not empty, whatever a search for its
     /// transcript finds now: with claude's projects missing, or read and
     /// holding no project, settlement records no zero archive and says so
-    /// as a failure, so a resident's next life waits instead of opening.
+    /// as a failure, so a resident's next context waits instead of opening.
     #[test]
     fn a_claude_reply_whose_transcript_is_missing_is_not_archived_as_empty() {
         let f = fixture();
@@ -13459,7 +13492,7 @@ mod tests {
         let f = fixture();
         let launched = f.spawn.run(&f.request("Claude, bound then gone.")).unwrap();
         let session = claude_session_in_script(&f, &launched).unwrap();
-        // No reply: only the bound end says the life was not empty.
+        // No reply: only the bound end says the context was not empty.
         std::fs::write(&launched.report, "").unwrap();
         claude_transcript(&f, &session, "a turn that was bound");
         f.settle(&launched.name, &launched).unwrap();
@@ -13761,7 +13794,7 @@ mod tests {
     }
 
     /// Reading the wake's parts in one step grows the context by the wake,
-    /// once: that step is not the margin the rest of the life keeps.
+    /// once: that step is not the margin the rest of the context keeps.
     #[test]
     fn reading_the_wake_parts_at_once_does_not_end_the_life() {
         let f = fixture();

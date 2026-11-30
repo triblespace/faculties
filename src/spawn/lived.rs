@@ -8,7 +8,7 @@
 //!   on the run: a Claude session, chosen per run at launch, or the agy
 //!   conversation its settlement read) has as its history every archived
 //!   node in the ancestry of its observed receipt nodes, when no
-//!   other run names the same conversation and it continues no earlier life
+//!   other run names the same conversation and it continues no earlier context
 //!   ([`crate::schemas::spawn::spawn::archive_start`]).
 //! - A conversation several runs name is shared. Spawn bounds each run's part
 //!   only by bytes of the provider's transcript, and nothing in the Archive
@@ -46,7 +46,7 @@ use crate::storage::FactArchive;
 
 /// What one run lived, as far as the facts say.
 #[derive(Clone, Debug)]
-pub struct Life {
+pub struct Lived {
     pub run: Id,
     /// The prepared opening input(s) the launch recorded, each kept.
     pub opening: Vec<TextHandle>,
@@ -64,7 +64,7 @@ pub enum History {
     /// no recorded edge from the run itself: a candidate, never shown as the
     /// run's own.
     Candidate { nodes: Vec<Id>, basis: String },
-    /// A conversation several lives share, with no recorded per-run node
+    /// A conversation several contexts share, with no recorded per-run node
     /// boundary. `runs` are the runs that name it, this one included.
     Shared {
         locator: String,
@@ -142,19 +142,19 @@ fn counts(values: impl Iterator<Item = Inline<inlineencodings::U256BE>>) -> Vec<
 
 /// What `run` lived: its prepared opening input and where its turns are.
 /// `archive` is this workspace's routed Archive, or why it is not here.
-pub fn life<R: BlobStoreGet + ?Sized>(
+pub fn of_run<R: BlobStoreGet + ?Sized>(
     spawn: &FactArchive,
     reader: &R,
     archive: Result<&FactArchive, &str>,
     run: Id,
-) -> Result<Life> {
+) -> Result<Lived> {
     let opening: Vec<TextHandle> = find!(
         handle: TextHandle,
         pattern!(spawn, [{ run @ attrs::prompt: ?handle }])
     )
     .collect();
     let history = history(spawn, reader, archive, run)?;
-    Ok(Life {
+    Ok(Lived {
         run,
         opening,
         history,
@@ -250,14 +250,14 @@ fn history<R: BlobStoreGet + ?Sized>(
                          archived nodes those bytes became, so this run's own turns cannot be \
                          told apart from {}.",
                         if others == 0 {
-                            "Earlier lives".to_owned()
+                            "Earlier contexts".to_owned()
                         } else {
                             format!("{} runs", runs.len())
                         },
                         if others == 0 {
-                            "the earlier lives'"
+                            "the earlier contexts'"
                         } else {
-                            "the other lives'"
+                            "the other contexts'"
                         },
                     ),
                     locator,
@@ -274,7 +274,7 @@ fn history<R: BlobStoreGet + ?Sized>(
                     basis: format!(
                         "The archived history of {locator}, the conversation this run names. \
                          No other run here names it; that is what is observed, not proof \
-                         that it holds only this run's life. {}",
+                         that it holds only this run's context. {}",
                         match tips.len() {
                             0 => "Every receipt node has an observed successor; no terminal \
                                   leaf is established by these receipts."
@@ -441,7 +441,7 @@ fn label(specs: &[(Id, &str)], id: Id) -> String {
 /// roles their records claim, the calls they answer. Nodes a recorded
 /// classifier stop followed have no content read. The stop inventory is
 /// operation-local scratch for this page, derived from this same snapshot;
-/// it is not retained alongside a life or across page reads.
+/// it is not retained alongside a context or across page reads.
 pub fn turns<R: BlobStoreGet + ?Sized>(facts: &FactArchive, reader: &R, nodes: &[Id]) -> Vec<Turn> {
     use archive_schema::content_fact::direction::{IN, OUT};
     let stopped = crate::archive::classifier_stopped(facts);

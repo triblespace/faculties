@@ -35,7 +35,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "zooid_despawn",
-        description: "A zooid's own goodbye when it feels its purpose is fulfilled, or its spawner's for it: records the durable rest zooid_declare's rest records, marked a despawn, with the optional report. A report is never required; despawning without one is complete. The life under way ends at its turn's end (a fed resident's input closes) and no next life starts. persona must be the zooid itself or a spawner of one of its runs; anyone else records a rest with zooid_declare.",
+        description: "A zooid's own goodbye when it feels its purpose is fulfilled, or its spawner's for it: records the durable rest zooid_declare's rest records, marked a despawn, with the optional report. A report is never required; despawning without one is complete. The context under way ends at its turn's end (a fed resident's input closes) and no next context starts. persona must be the zooid itself or a spawner of one of its runs; anyone else records a rest with zooid_declare.",
         input_schema: r#"{"type":"object","properties":{"name":{"type":"string","minLength":1,"description":"The zooid's name."},"persona":{"type":"string","minLength":1,"description":"Who says it (label or id): the zooid itself or a spawner of one of its runs. No PERSONA fallback."},"report":{"type":"string","description":"An optional report, as text."}},"required":["name","persona"],"additionalProperties":false}"#,
     },
     Tool {
