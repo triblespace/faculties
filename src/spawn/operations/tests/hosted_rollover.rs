@@ -402,3 +402,65 @@ fn a_next_life_keeps_its_predecessors_cover_sizing() {
     assert_eq!(cover.window_source, "--window");
     assert_eq!(cover.memory_budget, budget);
 }
+
+/// A message the predecessor never acknowledged is the first thing its
+/// next life is told, by id and sender with the start of its text, before
+/// the read of the predecessor's conversation; one it acknowledged is not.
+#[test]
+fn a_next_life_is_told_the_messages_its_predecessor_left_unacknowledged() {
+    let f = fixture();
+    let first = f
+        .spawn
+        .run(&f.request("A hosted life that receives two messages."))
+        .unwrap();
+    let session = claude_session_in_script(&f, &first).unwrap();
+    let (asked, answered) = (tick(), tick());
+    claude_timed_transcript(
+        &f,
+        &session,
+        &[
+            ("u1", None, "user", asked, "the work"),
+            ("a1", Some("u1"), "assistant", answered, "working on it"),
+        ],
+    );
+    let messages = crate::message::Message::with_storage(f.storage.clone());
+    let send = |text: &str| {
+        messages
+            .send(&crate::message::SendOptions {
+                from: "agent-cc",
+                to: &first.name,
+                text,
+            })
+            .unwrap()
+    };
+    let handled = send("Already handled.");
+    let pending = send("worker finished, exit 0. `zooid show worker --run 0a` reads it.");
+    crate::message::Message::with_storage(f.storage.clone())
+        .ack(&format!("{:x}", handled.id), &first.name)
+        .unwrap();
+    claude_result(&first, &session, "prompt_too_long", true);
+    set_unit(&f, "inactive");
+    settle_as(&f, &first, provider_failure()).unwrap();
+
+    let NextLife::Started(second) = next(&f, &first.name, first.run).unwrap() else {
+        panic!("no successor");
+    };
+    let prompt = std::fs::read_to_string(second.report.with_extension("prompt")).unwrap();
+    let section = &prompt[prompt.find("## Your previous life").unwrap()..];
+    let told = section
+        .find(&format!(
+            "{:x} from agent-cc: \"worker finished, exit 0. `zooid show worker --run 0a` reads it.\"",
+            pending.id
+        ))
+        .expect(section);
+    let thread = section
+        .find(&format!("`archive thread session/{session}"))
+        .expect(section);
+    assert!(told < thread, "{section}");
+    assert!(
+        section.contains("1 message(s) sent to you are still unacknowledged"),
+        "{section}"
+    );
+    assert!(!section.contains(&format!("{:x}", handled.id)), "{section}");
+    assert!(section.contains("Then, read"), "{section}");
+}

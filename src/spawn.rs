@@ -566,6 +566,8 @@ pub fn preamble(
 /// and where its journal stopped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreviousLife {
+    /// The zooid's name, for the reads it is told to make.
+    pub name: String,
     pub run: Id,
     pub locators: Vec<String>,
     /// The node a native predecessor's history ended at when this life
@@ -574,6 +576,51 @@ pub struct PreviousLife {
     /// From the start of the run that began it to its end, TAI nanoseconds.
     pub lived: Option<(i128, i128)>,
     pub journal: JournalStop,
+    /// The messages sent to the zooid that were still unacknowledged when
+    /// this life started: told first, since a predecessor may have received
+    /// them and ended before it could handle them.
+    pub waiting: Waiting,
+}
+
+/// Messages sent to a zooid that it has not acknowledged, oldest first, as a
+/// next life is told them; or why they could not be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Waiting {
+    Messages(Vec<WaitingMessage>),
+    Unknown(String),
+}
+
+/// One unacknowledged message: its id, who sent it, and the start of its
+/// text ([`WAITING_EXCERPT`] characters at most, on one line).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaitingMessage {
+    pub id: Id,
+    pub from: String,
+    pub excerpt: String,
+}
+
+/// How much of an unacknowledged message a next life is shown: enough for a
+/// finished zooid's message to name its run, short enough that a backlog
+/// stays one read. The message itself arrives whole as news.
+pub const WAITING_EXCERPT: usize = 400;
+
+/// How many unacknowledged messages a next life is shown by name.
+pub const WAITING_SHOWN: usize = 10;
+
+impl WaitingMessage {
+    /// `text` cut to [`WAITING_EXCERPT`] characters on one line.
+    pub fn new(id: Id, from: &str, text: &str) -> Self {
+        let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let excerpt = match line.char_indices().nth(WAITING_EXCERPT) {
+            Some((cut, _)) => format!("{}…", &line[..cut]),
+            None => line,
+        };
+        WaitingMessage {
+            id,
+            from: from.to_owned(),
+            excerpt,
+        }
+    }
 }
 
 /// Where a predecessor's journal stopped within its life, read from what its
@@ -618,6 +665,46 @@ pub fn previous_life_text(previous: &PreviousLife) -> String {
     if let Some((from, to)) = previous.lived {
         text.push_str(&format!("It lived from {} to {}. ", utc(from), utc(to)));
     }
+    let name = &previous.name;
+    let first = match &previous.waiting {
+        Waiting::Messages(messages) if !messages.is_empty() => {
+            text.push_str(&format!(
+                "{} message(s) sent to you are still unacknowledged. Handle them before anything \
+                 else, then `message_ack` each (by {name}): ",
+                messages.len()
+            ));
+            let shown: Vec<String> = messages
+                .iter()
+                .take(WAITING_SHOWN)
+                .map(|message| {
+                    format!(
+                        "{:x} from {}: \"{}\"",
+                        message.id, message.from, message.excerpt
+                    )
+                })
+                .collect();
+            text.push_str(&shown.join("; "));
+            if messages.len() > WAITING_SHOWN {
+                text.push_str(&format!(
+                    "; and {} more (`orient_poll`, persona {name}, peek true)",
+                    messages.len() - WAITING_SHOWN
+                ));
+            }
+            text.push_str(
+                ". A finished zooid's message names its run: `zooid show <that zooid> --run \
+                 <run>` prints that one run and its report, nothing older. ",
+            );
+            false
+        }
+        Waiting::Messages(_) => true,
+        Waiting::Unknown(why) => {
+            text.push_str(&format!(
+                "Your inbox could not be read when this life started ({why}): check it first \
+                 with `orient_poll` (persona {name}, peek true). "
+            ));
+            false
+        }
+    };
     let read = |id: &str| {
         format!(
             "`archive thread {id} --tail {PREVIOUS_LIFE_TAIL}` (the MCP tool `archive_thread`, \
@@ -625,15 +712,17 @@ pub fn previous_life_text(previous: &PreviousLife) -> String {
         )
     };
     match previous.locators.as_slice() {
-        [] => text.push_str(
+        [] => text.push_str(&format!(
             "Its run names no conversation, so where it is archived is not known here; \
-             `zooid show` lists its runs. ",
-        ),
+             `zooid show {name} --run {:x}` prints that run alone. ",
+            previous.run
+        )),
         locators => {
-            text.push_str(
-                "Its conversation is in the archive. Before other work, read the part of it that \
-                 has not become memories or knowledge yet: ",
-            );
+            text.push_str(&format!(
+                "Its conversation is in the archive. {}, read the part of it that has not become \
+                 memories or knowledge yet: ",
+                if first { "Before other work" } else { "Then" }
+            ));
             let mut reads: Vec<String> = locators.iter().map(|locator| read(locator)).collect();
             if let Some(tail) = previous.tail {
                 reads.push(format!(
@@ -1309,11 +1398,13 @@ mod tests {
         }
         let text = preamble("lusab-babad", "tutor", false, true, true, None);
         let previous = PreviousLife {
+            name: "lusab-babad".to_owned(),
             run: Id::new([7; 16]).unwrap(),
             locators: vec!["session/c-1".to_owned()],
             tail: None,
             lived: None,
             journal: JournalStop::None,
+            waiting: Waiting::Messages(Vec::new()),
         };
         let next = preamble("lusab-babad", "tutor", false, true, true, Some(&previous));
         assert!(
@@ -1333,6 +1424,76 @@ mod tests {
             ..previous
         });
         assert!(unnamed.contains("names no conversation"), "{unnamed}");
+        // Its exact run, never the zooid's whole lineage.
+        assert!(
+            unnamed.contains(&format!(
+                "`zooid show lusab-babad --run {:x}` prints that run alone",
+                previous.run
+            )),
+            "{unnamed}"
+        );
+        assert!(!unnamed.contains("lists its runs"), "{unnamed}");
+        assert!(next.contains("Before other work, read"), "{next}");
+        assert!(!next.contains("unacknowledged"), "{next}");
+    }
+
+    /// Messages a predecessor never acknowledged come first in the section,
+    /// before the read of its conversation, each by id and sender with the
+    /// start of its text; acknowledging is asked after handling.
+    #[test]
+    fn a_next_life_is_told_its_unacknowledged_messages_first() {
+        let worker = Id::new([9; 16]).unwrap();
+        let long = format!(
+            "fapoh finished, exit 0. `zooid show fapoh --run {worker:x}` reads it.\n{}",
+            "detail ".repeat(200)
+        );
+        let messages: Vec<WaitingMessage> = (0..12u8)
+            .map(|i| WaitingMessage::new(Id::new([i + 20; 16]).unwrap(), "agent-cc", &long))
+            .collect();
+        let previous = PreviousLife {
+            name: "lusab-babad".to_owned(),
+            run: Id::new([7; 16]).unwrap(),
+            locators: vec!["session/c-1".to_owned()],
+            tail: None,
+            lived: None,
+            journal: JournalStop::None,
+            waiting: Waiting::Messages(messages.clone()),
+        };
+        let text = previous_life_text(&previous);
+        let pending = text
+            .find("12 message(s) sent to you are still unacknowledged")
+            .expect(&text);
+        let thread = text.find("`archive thread session/c-1").expect(&text);
+        assert!(pending < thread, "{text}");
+        assert!(text.contains("Then, read the part"), "{text}");
+        assert!(
+            text.contains("then `message_ack` each (by lusab-babad)"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("`zooid show fapoh --run {worker:x}` reads it.")),
+            "the excerpt keeps the run a finished zooid names: {text}"
+        );
+        for shown in &messages[..WAITING_SHOWN] {
+            assert!(
+                text.contains(&format!("{:x} from agent-cc", shown.id)),
+                "{text}"
+            );
+        }
+        for unshown in &messages[WAITING_SHOWN..] {
+            assert!(!text.contains(&format!("{:x}", unshown.id)), "{text}");
+        }
+        assert!(text.contains("and 2 more"), "{text}");
+        // A bounded excerpt on one line, not the whole message.
+        assert!(!text.contains("detail\n"), "{text}");
+        assert!(text.len() < 12 * 1_000, "{} bytes", text.len());
+
+        let unknown = previous_life_text(&PreviousLife {
+            waiting: Waiting::Unknown("store closed".to_owned()),
+            ..previous
+        });
+        assert!(unknown.contains("could not be read when this life started (store closed)"));
+        assert!(unknown.contains("Then, read"), "{unknown}");
     }
 
     #[test]

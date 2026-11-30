@@ -7,7 +7,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use triblespace::prelude::Id;
 
-use super::operations::{describe_end, render_list, render_show};
+use super::operations::{describe_end, render_list, render_show, render_show_runs, shown_runs};
 use super::{
     inbox_failure, CoverWish, DeclareRequest, DespawnRequest, Exit, FeedRequest, GoalRequest,
     InboxHook, InboxRequest, LaunchConfig, Launched, NextLife, PlaceWish, Provider, RunRequest,
@@ -225,13 +225,20 @@ enum Command {
         #[arg(long = "persona", value_name = "PERSONA")]
         personas: Vec<String>,
     },
-    /// One zooid, where it declares that it lives, and all its runs, with
-    /// the latest report, and what the removed host queue recorded about it.
+    /// One zooid, where it declares that it lives, its latest runs with the
+    /// newest report, how many older runs there are, and what the removed
+    /// host queue recorded about it.
     Show {
         name: String,
         /// Print the brief too.
         #[arg(long)]
         brief: bool,
+        /// Print every run, each with its report.
+        #[arg(long, conflicts_with = "run")]
+        all: bool,
+        /// Print exactly this run (its full id), with its report.
+        #[arg(long, value_name = "RUN")]
+        run: Option<String>,
     },
     /// Block until the latest run's unit has ended, then print how it ended
     /// and its report. Run it as a background task in the spawning window.
@@ -774,13 +781,20 @@ pub fn run() -> Result<()> {
                     out.text(render_list(&spawns))
                 })
             }
-            Command::Show { name, brief } => {
+            Command::Show {
+                name,
+                brief,
+                all,
+                run,
+            } => {
+                let shown = shown_runs(all, run.as_deref())?;
                 let view = spawn.show_read(&name)?;
+                let text = render_show_runs(&view, brief, shown)?;
                 crate::cli::with_output("zooid", |out| {
                     for note in &view.notes {
                         out.note(note.clone())?;
                     }
-                    out.text(render_show(&view, brief))
+                    out.text(text)
                 })
             }
             Command::NextLife { name, after, wait } => {

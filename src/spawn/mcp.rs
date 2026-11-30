@@ -9,7 +9,7 @@ use anyhow::{bail, Result};
 use serde::Deserialize;
 use triblespace::prelude::Id;
 
-use super::operations::{render_list, render_show};
+use super::operations::{render_list, render_show_runs, shown_runs};
 use super::{
     CoverWish, DeclareRequest, DespawnRequest, GoalRequest, LaunchConfig, Launched, PlaceWish,
     Provider, RunRequest,
@@ -45,8 +45,8 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "zooid_show",
-        description: "One spawned zooid by name, where it declares that it lives, and all its runs: start and end, exit, unit, workdir, persona, spawner, and the latest report; and any past request of the removed host queue, with its outcomes.",
-        input_schema: r#"{"type":"object","properties":{"name":{"type":"string","minLength":1},"brief":{"type":"boolean","description":"Also print the brief."}},"required":["name"],"additionalProperties":false}"#,
+        description: "One spawned zooid by name, where it declares that it lives, and its latest runs (start and end, exit, unit, workdir, persona, spawner) with the newest report whole and a count of older runs; and its latest past requests of the removed host queue, with their outcomes. all prints every run with every report; run prints exactly one run with its report.",
+        input_schema: r#"{"type":"object","properties":{"name":{"type":"string","minLength":1},"brief":{"type":"boolean","description":"Also print the brief."},"all":{"type":"boolean","description":"Print every run, each with its report."},"run":{"type":"string","description":"Print exactly this run (its full id in hex), with its report."}},"required":["name"],"additionalProperties":false}"#,
     },
 ];
 
@@ -161,6 +161,10 @@ struct Show {
     name: String,
     #[serde(default)]
     brief: bool,
+    #[serde(default)]
+    all: bool,
+    #[serde(default)]
+    run: Option<String>,
 }
 
 pub struct Spawn {
@@ -283,11 +287,13 @@ impl Faculty for Spawn {
             }
             "zooid_show" => {
                 let args: Show = decode_arguments(arguments)?;
+                let shown = shown_runs(args.all, args.run.as_deref())?;
                 let view = self.operations()?.show_read(&args.name)?;
+                let text = render_show_runs(&view, args.brief, shown)?;
                 for note in &view.notes {
                     out.note(note.clone())?;
                 }
-                out.text(render_show(&view, args.brief))
+                out.text(text)
             }
             _ => bail!("Zooid MCP has no tool {name:?}"),
         }

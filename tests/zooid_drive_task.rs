@@ -1412,11 +1412,13 @@ fn spawn_launches_a_nemotron_first_life_and_its_next_life_through_drive_task() {
     // node it ended at, and nothing remembered of it.
     let shown = spawn.show(&first.name).unwrap();
     let previous = faculties::spawn::PreviousLife {
+        name: first.name.clone(),
         run: first.run,
         locators: vec![format!("zooid/{}", first.name)],
         tail: shown.runs.last().unwrap().predecessor_end.first().copied(),
         lived: faculties::spawn::life_span(&shown, first.run),
         journal: faculties::spawn::JournalStop::None,
+        waiting: faculties::spawn::Waiting::Messages(Vec::new()),
     };
     let next_brief = std::fs::read_to_string(setup.out.join("brief-seen")).unwrap();
     assert_eq!(

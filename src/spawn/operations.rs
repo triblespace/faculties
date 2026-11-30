@@ -3647,8 +3647,8 @@ impl Spawn {
                         _ => String::new(),
                     };
                     let text = format!(
-                        "{} finished, {end}, {}. `zooid show {}` reads it.{life}{despawned}\
-                         {next_life}{}{archived}",
+                        "{} finished, {end}, {}. `zooid show {} --run {run:x}` reads it.{life}\
+                         {despawned}{next_life}{}{archived}",
                         request.name,
                         lifecycle_text(local, report, clean, at_limit),
                         request.name,
@@ -4795,11 +4795,12 @@ impl Spawn {
         Ok(conversation)
     }
 
-    /// What the zooid never read: unread messages addressed to it, named in
-    /// its settle message so the spawner sees a missed message instead of
-    /// assuming it arrived. The preamble only asks the zooid to poll; this
-    /// makes a poll that never happened visible. An inbox that cannot be
-    /// read is said to be unread, not reported as empty.
+    /// The messages addressed to the zooid that it has not acknowledged,
+    /// named in its settle message so the spawner sees what may be unhandled
+    /// instead of assuming it was. It says unacknowledged, not unread: a fed
+    /// zooid is shown its news as it arrives, and a life can end at its limit
+    /// before it could acknowledge one it read. An inbox that cannot be read
+    /// is said so, not reported as empty.
     fn unread_note(&self, name: &str) -> String {
         match self.unread(name) {
             Ok(unread) => {
@@ -4811,7 +4812,7 @@ impl Spawn {
                     String::new()
                 } else {
                     format!(
-                        " It never read {} message(s) sent to it: {}.",
+                        " It left {} message(s) sent to it unacknowledged: {}.",
                         unread.len(),
                         unread.join(", ")
                     )
@@ -5302,12 +5303,33 @@ impl Spawn {
                 )),
             },
         };
+        let waiting = match self.unread(name) {
+            Ok(mut messages) => {
+                // The list is newest first; told oldest first.
+                messages.reverse();
+                super::Waiting::Messages(
+                    messages
+                        .iter()
+                        .map(|message| {
+                            let text = match &message.body {
+                                crate::message::MessageText::Text(text) => text.as_str(),
+                                _ => "(no text here)",
+                            };
+                            super::WaitingMessage::new(message.id, &message.from_label, text)
+                        })
+                        .collect(),
+                )
+            }
+            Err(error) => super::Waiting::Unknown(format!("{error:#}")),
+        };
         Ok(super::PreviousLife {
+            name: name.to_owned(),
             run: previous,
             locators,
             tail,
             lived,
             journal,
+            waiting,
         })
     }
 
@@ -6365,10 +6387,119 @@ fn show_request(out: &mut String, request: &RequestView) {
     }
 }
 
-/// A spawn with every run and past request; `with_brief` adds the brief
-/// itself.
-pub fn render_show(spawn: &SpawnView, with_brief: bool) -> String {
+/// How many of a zooid's newest runs `zooid show` prints by default: enough
+/// for a next life to see where it stands, small enough for one read. A
+/// long-lived zooid has hundreds of runs, each with its report.
+pub const SHOWN_LATEST: usize = 3;
+
+/// Which runs `zooid show` prints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShownRuns {
+    /// The [`SHOWN_LATEST`] newest runs, the newest report whole, and how
+    /// many older runs there are.
+    Latest,
+    /// Every run, with every report.
+    All,
+    /// Exactly this run, with its report.
+    One(Id),
+}
+
+/// A spawn with the runs `shown` selects and its past requests; `with_brief`
+/// adds the brief itself. A run that is not here is an error, never an
+/// empty answer.
+pub fn render_show_runs(spawn: &SpawnView, with_brief: bool, shown: ShownRuns) -> Result<String> {
+    let name = &spawn.name;
+    let (runs, older) = match shown {
+        ShownRuns::All => (&spawn.runs[..], 0),
+        ShownRuns::Latest => {
+            let older = spawn.runs.len().saturating_sub(SHOWN_LATEST);
+            (&spawn.runs[older..], older)
+        }
+        ShownRuns::One(id) => match spawn.runs.iter().position(|run| run.id == id) {
+            Some(at) => (&spawn.runs[at..=at], 0),
+            None => bail!(
+                "{name} has no run {id:x} here (it has {} run(s); `zooid show {name}` shows the \
+                 latest)",
+                spawn.runs.len()
+            ),
+        },
+    };
+    // By default only the newest report is printed whole: the earlier ones
+    // are a `--run` away, and they are what made a show too large to read.
+    let whole_report = match shown {
+        ShownRuns::Latest => runs
+            .iter()
+            .rev()
+            .find(|run| run.report_text.is_some())
+            .map(|run| run.id),
+        ShownRuns::All | ShownRuns::One(_) => None,
+    };
     let mut out = String::new();
+    show_header(&mut out, spawn);
+    if older > 0 {
+        writeln!(
+            out,
+            "\n{older} older run(s) not shown: `zooid show {name} --all` prints every run, \
+             `zooid show {name} --run <id>` one."
+        )
+        .unwrap();
+    }
+    for run in runs {
+        let whole = whole_report.is_none_or(|id| id == run.id);
+        show_run(&mut out, name, run, whole);
+    }
+    if spawn.runs.is_empty() {
+        writeln!(out, "\nno runs").unwrap();
+    }
+    let requests = match shown {
+        ShownRuns::All => &spawn.requests[..],
+        ShownRuns::Latest => {
+            let older = spawn.requests.len().saturating_sub(SHOWN_LATEST);
+            if older > 0 {
+                writeln!(
+                    out,
+                    "\n{older} older past request(s) not shown: `zooid show {name} --all` \
+                     prints them."
+                )
+                .unwrap();
+            }
+            &spawn.requests[older..]
+        }
+        ShownRuns::One(_) => &[],
+    };
+    for request in requests {
+        show_request(&mut out, request);
+    }
+    if with_brief {
+        writeln!(out, "\n--- brief").unwrap();
+        out.push_str(spawn.brief_text.as_deref().unwrap_or("(brief not here)"));
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
+/// The selection `zooid show` was asked for: `--all`, `--run <id>` (a full
+/// run id in hex), or neither for the latest runs.
+pub fn shown_runs(all: bool, run: Option<&str>) -> Result<ShownRuns> {
+    match (all, run) {
+        (true, Some(_)) => bail!("ask for every run or for one run, not both"),
+        (true, None) => Ok(ShownRuns::All),
+        (false, Some(run)) => Id::from_hex(run.trim())
+            .map(ShownRuns::One)
+            .ok_or_else(|| anyhow!("{run:?} is not a full run id (32 hex digits)")),
+        (false, None) => Ok(ShownRuns::Latest),
+    }
+}
+
+/// [`render_show_runs`] with the default selection, [`ShownRuns::Latest`].
+pub fn render_show(spawn: &SpawnView, with_brief: bool) -> String {
+    render_show_runs(spawn, with_brief, ShownRuns::Latest).expect("the latest runs are always here")
+}
+
+/// What `zooid show` says of the zooid itself, before its runs.
+fn show_header(out: &mut String, spawn: &SpawnView) {
     writeln!(out, "spawn: {} ({:x})", spawn.name, spawn.id).unwrap();
     if spawn.names.len() > 1 {
         writeln!(
@@ -6386,197 +6517,190 @@ pub fn render_show(spawn: &SpawnView, with_brief: bool) -> String {
         writeln!(out, "goal: {}", ids(&spawn.goal)).unwrap();
         writeln!(out, "goal revision: {}", ids(&spawn.goal_revision)).unwrap();
     }
-    spawn.declared.show(&mut out);
-    for run in &spawn.runs {
-        writeln!(out, "\nrun {:x}", run.id).unwrap();
-        if let Some(started) = run.started {
-            writeln!(out, "  started: {}", crate::care::format_time(started)).unwrap();
-        }
+    spawn.declared.show(out);
+}
+
+/// One run; `whole` prints its report, otherwise how to.
+fn show_run(out: &mut String, name: &str, run: &RunView, whole: bool) {
+    writeln!(out, "\nrun {:x}", run.id).unwrap();
+    if let Some(started) = run.started {
+        writeln!(out, "  started: {}", crate::care::format_time(started)).unwrap();
+    }
+    writeln!(
+        out,
+        "  finished: {}",
+        join(
+            &run.finished
+                .iter()
+                .map(|at| crate::care::format_time(*at))
+                .collect::<Vec<_>>()
+        )
+    )
+    .unwrap();
+    writeln!(out, "  end: {}", describe_end(run)).unwrap();
+    if !run.result.is_empty() {
+        writeln!(out, "  systemd result: {}", join(&run.result)).unwrap();
+    }
+    writeln!(out, "  unit: {}", join(&run.unit)).unwrap();
+    writeln!(out, "  workdir: {}", join(&run.workdir)).unwrap();
+    writeln!(out, "  effort: {}", join(&run.effort)).unwrap();
+    writeln!(out, "  provider: {}", join(&run.provider)).unwrap();
+    if !run.provider_reason.is_empty() {
+        writeln!(out, "  provider reason: {}", join(&run.provider_reason)).unwrap();
+    }
+    if !run.model.is_empty() {
+        writeln!(out, "  model: {}", join(&run.model)).unwrap();
+    }
+    for why in &run.model_unset {
+        writeln!(out, "  model: none named; {why}").unwrap();
+    }
+    for why in &run.untinted {
+        writeln!(out, "  untinted recollection: {why}").unwrap();
+    }
+    for why in &run.lexical_fallback {
         writeln!(
             out,
-            "  finished: {}",
-            join(
-                &run.finished
-                    .iter()
-                    .map(|at| crate::care::format_time(*at))
-                    .collect::<Vec<_>>()
-            )
+            "  semantic tint unavailable (used the lexical cue): {why}"
         )
         .unwrap();
-        writeln!(out, "  end: {}", describe_end(run)).unwrap();
-        if !run.result.is_empty() {
-            writeln!(out, "  systemd result: {}", join(&run.result)).unwrap();
-        }
-        writeln!(out, "  unit: {}", join(&run.unit)).unwrap();
-        writeln!(out, "  workdir: {}", join(&run.workdir)).unwrap();
-        writeln!(out, "  effort: {}", join(&run.effort)).unwrap();
-        writeln!(out, "  provider: {}", join(&run.provider)).unwrap();
-        if !run.provider_reason.is_empty() {
-            writeln!(out, "  provider reason: {}", join(&run.provider_reason)).unwrap();
-        }
-        if !run.model.is_empty() {
-            writeln!(out, "  model: {}", join(&run.model)).unwrap();
-        }
-        for why in &run.model_unset {
-            writeln!(out, "  model: none named; {why}").unwrap();
-        }
-        for why in &run.untinted {
-            writeln!(out, "  untinted recollection: {why}").unwrap();
-        }
-        for why in &run.lexical_fallback {
-            writeln!(
-                out,
-                "  semantic tint unavailable (used the lexical cue): {why}"
-            )
-            .unwrap();
-        }
-        if !run.resumes.is_empty() {
-            writeln!(out, "  continues archived node: {}", ids(&run.resumes)).unwrap();
-        }
-        if !run.realises.is_empty() {
-            writeln!(out, "  realises declaration: {}", ids(&run.realises)).unwrap();
-        }
-        if !run.previous_life.is_empty() {
-            writeln!(
-                out,
-                "  started by itself after: {}",
-                ids(&run.previous_life)
-            )
-            .unwrap();
-        }
-        for sizing in &run.cover_sizing {
-            writeln!(out, "  cover sizing: {sizing}").unwrap();
-        }
-        if !run.context_window.is_empty() {
-            writeln!(
-                out,
-                "  context window reported: {} tokens",
-                join(&run.context_window)
-            )
-            .unwrap();
-        }
-        if !run.first_call_input_tokens.is_empty() {
-            writeln!(
-                out,
-                "  first call input: {} tokens (overhead, prompt and cover together)",
-                join(&run.first_call_input_tokens)
-            )
-            .unwrap();
-        }
-        if !run.source_locator.is_empty() {
-            writeln!(out, "  conversation: {}", run.source_locator.join(", ")).unwrap();
-        }
-        if !run.archive_start.is_empty() {
-            writeln!(
-                out,
-                "  continued its conversation from byte {}",
-                join(&run.archive_start)
-            )
-            .unwrap();
-        }
-        if !run.archive_end.is_empty() && run.provider.iter().any(|p| p == Provider::Mistral.name())
-        {
-            writeln!(
-                out,
-                "  initial Vibe source: {} document bytes",
-                join(&run.archive_end)
-            )
-            .unwrap();
-        } else if !run.archive_end.is_empty() {
-            writeln!(
-                out,
-                "  archived part: the first {} bytes of the transcript",
-                join(&run.archive_end)
-            )
-            .unwrap();
-        }
-        if !run.archive_withheld.is_empty() {
-            writeln!(
-                out,
-                "  withheld: an unfinished last line of {} bytes",
-                join(&run.archive_withheld)
-            )
-            .unwrap();
-        }
-        for outcome in &run.archive_outcome {
-            writeln!(out, "  archive: {outcome}").unwrap();
-        }
-        if !run.input_tokens.is_empty() || !run.output_tokens.is_empty() {
-            writeln!(
-                out,
-                "  tokens: {} in ({} cached), {} out",
-                join(&run.input_tokens),
-                join(&run.cached_input_tokens),
-                join(&run.output_tokens)
-            )
-            .unwrap();
-        }
-        if !run.cost_usd.is_empty() {
-            let costs = run
-                .cost_usd
+    }
+    if !run.resumes.is_empty() {
+        writeln!(out, "  continues archived node: {}", ids(&run.resumes)).unwrap();
+    }
+    if !run.realises.is_empty() {
+        writeln!(out, "  realises declaration: {}", ids(&run.realises)).unwrap();
+    }
+    if !run.previous_life.is_empty() {
+        writeln!(
+            out,
+            "  started by itself after: {}",
+            ids(&run.previous_life)
+        )
+        .unwrap();
+    }
+    for sizing in &run.cover_sizing {
+        writeln!(out, "  cover sizing: {sizing}").unwrap();
+    }
+    if !run.context_window.is_empty() {
+        writeln!(
+            out,
+            "  context window reported: {} tokens",
+            join(&run.context_window)
+        )
+        .unwrap();
+    }
+    if !run.first_call_input_tokens.is_empty() {
+        writeln!(
+            out,
+            "  first call input: {} tokens (overhead, prompt and cover together)",
+            join(&run.first_call_input_tokens)
+        )
+        .unwrap();
+    }
+    if !run.source_locator.is_empty() {
+        writeln!(out, "  conversation: {}", run.source_locator.join(", ")).unwrap();
+    }
+    if !run.archive_start.is_empty() {
+        writeln!(
+            out,
+            "  continued its conversation from byte {}",
+            join(&run.archive_start)
+        )
+        .unwrap();
+    }
+    if !run.archive_end.is_empty() && run.provider.iter().any(|p| p == Provider::Mistral.name()) {
+        writeln!(
+            out,
+            "  initial Vibe source: {} document bytes",
+            join(&run.archive_end)
+        )
+        .unwrap();
+    } else if !run.archive_end.is_empty() {
+        writeln!(
+            out,
+            "  archived part: the first {} bytes of the transcript",
+            join(&run.archive_end)
+        )
+        .unwrap();
+    }
+    if !run.archive_withheld.is_empty() {
+        writeln!(
+            out,
+            "  withheld: an unfinished last line of {} bytes",
+            join(&run.archive_withheld)
+        )
+        .unwrap();
+    }
+    for outcome in &run.archive_outcome {
+        writeln!(out, "  archive: {outcome}").unwrap();
+    }
+    if !run.input_tokens.is_empty() || !run.output_tokens.is_empty() {
+        writeln!(
+            out,
+            "  tokens: {} in ({} cached), {} out",
+            join(&run.input_tokens),
+            join(&run.cached_input_tokens),
+            join(&run.output_tokens)
+        )
+        .unwrap();
+    }
+    if !run.cost_usd.is_empty() {
+        let costs = run
+            .cost_usd
+            .iter()
+            .map(|cost| format!("{cost:.4}"))
+            .collect::<Vec<_>>();
+        writeln!(
+            out,
+            "  cost: ${} (the agent's estimate at configured prices, not the bill)",
+            costs.join(", $")
+        )
+        .unwrap();
+    }
+    if !run.goal_note.is_empty() {
+        writeln!(out, "  goal note: {}", ids(&run.goal_note)).unwrap();
+    }
+    if !run.request.is_empty() {
+        writeln!(out, "  request: {}", ids(&run.request)).unwrap();
+    }
+    writeln!(out, "  message: {}", ids(&run.message)).unwrap();
+    for why in &run.settle_failure {
+        writeln!(out, "  settlement failure: {why}").unwrap();
+    }
+    writeln!(out, "  persona: {}", ids(&run.persona)).unwrap();
+    writeln!(out, "  spawner: {}", ids(&run.spawner)).unwrap();
+    let handles = |values: &[TextHandle]| {
+        join(
+            &values
                 .iter()
-                .map(|cost| format!("{cost:.4}"))
-                .collect::<Vec<_>>();
-            writeln!(
-                out,
-                "  cost: ${} (the agent's estimate at configured prices, not the bill)",
-                costs.join(", $")
-            )
-            .unwrap();
-        }
-        if !run.goal_note.is_empty() {
-            writeln!(out, "  goal note: {}", ids(&run.goal_note)).unwrap();
-        }
-        if !run.request.is_empty() {
-            writeln!(out, "  request: {}", ids(&run.request)).unwrap();
-        }
-        writeln!(out, "  message: {}", ids(&run.message)).unwrap();
-        for why in &run.settle_failure {
-            writeln!(out, "  settlement failure: {why}").unwrap();
-        }
-        writeln!(out, "  persona: {}", ids(&run.persona)).unwrap();
-        writeln!(out, "  spawner: {}", ids(&run.spawner)).unwrap();
-        let handles = |values: &[TextHandle]| {
-            join(
-                &values
-                    .iter()
-                    .map(|h| super::handle_text(*h))
-                    .collect::<Vec<_>>(),
-            )
-        };
-        writeln!(out, "  prompt: {}", handles(&run.prompt)).unwrap();
-        if !run.wake.is_empty() {
-            writeln!(out, "  wake read by tools: {}", handles(&run.wake)).unwrap();
-        }
-        // A life that ended at its limit said no goodbye: its final text is
-        // its last reply, not a report.
-        let what = if run.life_occupancy.is_empty() {
-            "report"
-        } else {
-            "last reply"
-        };
-        writeln!(out, "  {what}: {}", handles(&run.report)).unwrap();
-        if let Some(report) = &run.report_text {
+                .map(|h| super::handle_text(*h))
+                .collect::<Vec<_>>(),
+        )
+    };
+    writeln!(out, "  prompt: {}", handles(&run.prompt)).unwrap();
+    if !run.wake.is_empty() {
+        writeln!(out, "  wake read by tools: {}", handles(&run.wake)).unwrap();
+    }
+    // A life that ended at its limit said no goodbye: its final text is
+    // its last reply, not a report.
+    let what = if run.life_occupancy.is_empty() {
+        "report"
+    } else {
+        "last reply"
+    };
+    writeln!(out, "  {what}: {}", handles(&run.report)).unwrap();
+    match &run.report_text {
+        Some(report) if whole => {
             writeln!(out, "  --- {what}").unwrap();
             for line in report.lines() {
                 writeln!(out, "  {line}").unwrap();
             }
         }
-    }
-    if spawn.runs.is_empty() {
-        writeln!(out, "\nno runs").unwrap();
-    }
-    for request in &spawn.requests {
-        show_request(&mut out, request);
-    }
-    if with_brief {
-        writeln!(out, "\n--- brief").unwrap();
-        out.push_str(spawn.brief_text.as_deref().unwrap_or("(brief not here)"));
-        if !out.ends_with('\n') {
-            out.push('\n');
+        Some(_) => {
+            writeln!(out, "  (`zooid show {name} --run {:x}` prints it)", run.id).unwrap();
         }
+        None => {}
     }
-    out
 }
 
 #[cfg(test)]
@@ -7767,11 +7891,13 @@ mod tests {
         // ends: the successor has not written yet, so that is its
         // predecessor's tail.
         let previous = super::super::PreviousLife {
+            name: first.name.clone(),
             run: first.run,
             locators: vec![format!("zooid/{}", first.name)],
             tail: Some(tail),
             lived: life_span(&spawn.show(&first.name).unwrap(), first.run),
             journal: super::super::JournalStop::None,
+            waiting: super::super::Waiting::Messages(Vec::new()),
         };
         assert_eq!(
             brief,
@@ -8711,7 +8837,7 @@ mod tests {
                     )),
                     "{text}"
                 );
-                assert!(!text.contains("never read"), "{text}");
+                assert!(!text.contains("unacknowledged"), "{text}");
             }
             other => panic!("unexpected body {other:?}"),
         }
@@ -8794,7 +8920,7 @@ mod tests {
     }
 
     #[test]
-    fn settle_names_the_messages_a_zooid_never_read() {
+    fn settle_names_the_messages_a_zooid_left_unacknowledged() {
         let f = fixture();
         let launched = f.spawn.run(&f.request("Read your mail.")).unwrap();
         std::fs::write(&launched.report, "Done.\n").unwrap();
@@ -8827,14 +8953,97 @@ mod tests {
             crate::message::MessageText::Text(text) => {
                 assert!(
                     text.contains(&format!(
-                        "It never read 1 message(s) sent to it: {:x} from agent-cc.",
+                        "It left 1 message(s) sent to it unacknowledged: {:x} from agent-cc.",
                         sent.id
+                    )),
+                    "{text}"
+                );
+                // Its report is one exact run away, not the zooid's lineage.
+                assert!(
+                    text.contains(&format!(
+                        "`zooid show {} --run {:x}` reads it.",
+                        launched.name, launched.run
                     )),
                     "{text}"
                 );
             }
             other => panic!("unexpected body {other:?}"),
         }
+    }
+
+    /// Five lives of one zooid, each with its own report, oldest first.
+    fn five_lives(f: &Fixture) -> (String, Vec<Id>) {
+        let mut runs = Vec::new();
+        let mut name = String::new();
+        for life in 1..=5 {
+            set_unit(f, "inactive");
+            let launched = f.spawn.run(&f.request("Live five times.")).unwrap();
+            std::fs::write(&launched.report, format!("report of life {life}\n")).unwrap();
+            // Its conversation, so its life is archived before the next.
+            let session = claude_session_in_script(f, &launched).unwrap();
+            claude_transcript(f, &session, &format!("life {life}"));
+            f.settle(&launched.name, &launched).unwrap();
+            name = launched.name.clone();
+            runs.push(launched.run);
+        }
+        (name, runs)
+    }
+
+    #[test]
+    fn show_by_default_prints_the_latest_runs_and_counts_the_older_ones() {
+        let f = fixture();
+        let (name, runs) = five_lives(&f);
+        let view = f.spawn.show(&name).unwrap();
+        let shown = render_show_runs(&view, false, ShownRuns::Latest).unwrap();
+        for old in &runs[..2] {
+            assert!(!shown.contains(&format!("run {old:x}")), "{shown}");
+        }
+        for recent in &runs[2..] {
+            assert!(shown.contains(&format!("\nrun {recent:x}")), "{shown}");
+        }
+        assert!(shown.contains("2 older run(s) not shown"), "{shown}");
+        assert!(
+            shown.contains(&format!("zooid show {name} --all")),
+            "{shown}"
+        );
+        // The latest report whole; the earlier ones only by handle.
+        assert!(shown.contains("report of life 5"), "{shown}");
+        for life in 1..=4 {
+            assert!(
+                !shown.contains(&format!("report of life {life}")),
+                "{shown}"
+            );
+        }
+        assert_eq!(render_show(&view, false), shown);
+    }
+
+    #[test]
+    fn show_all_prints_every_run_and_one_prints_exactly_that_run() {
+        let f = fixture();
+        let (name, runs) = five_lives(&f);
+        let view = f.spawn.show(&name).unwrap();
+        let all = render_show_runs(&view, false, ShownRuns::All).unwrap();
+        for (life, run) in runs.iter().enumerate() {
+            assert!(all.contains(&format!("\nrun {run:x}")), "{all}");
+            assert!(
+                all.contains(&format!("report of life {}", life + 1)),
+                "{all}"
+            );
+        }
+        assert!(!all.contains("not shown"), "{all}");
+
+        let one = render_show_runs(&view, false, ShownRuns::One(runs[1])).unwrap();
+        assert!(one.contains(&format!("\nrun {:x}", runs[1])), "{one}");
+        assert!(one.contains("report of life 2"), "{one}");
+        for (life, run) in runs.iter().enumerate().filter(|(i, _)| *i != 1) {
+            assert!(!one.contains(&format!("run {run:x}")), "{one}");
+            assert!(
+                !one.contains(&format!("report of life {}", life + 1)),
+                "{one}"
+            );
+        }
+        let missing = render_show_runs(&view, false, ShownRuns::One(byte_id(3))).unwrap_err();
+        assert!(format!("{missing:#}").contains(&name), "{missing:#}");
     }
 
     #[test]
