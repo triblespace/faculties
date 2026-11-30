@@ -1207,6 +1207,8 @@ pub struct SpawnView {
     pub goal_revision: Vec<Id>,
     /// What it declares about where and how it lives.
     pub declared: super::declaration::Declared,
+    /// Its briefs: the first, which is `brief`, and its brief now.
+    pub briefed: super::rebrief::Briefed,
     /// Oldest first.
     pub runs: Vec<RunView>,
     /// What the removed host queue recorded about this zooid, oldest first.
@@ -1230,6 +1232,8 @@ pub struct RunView {
     pub persona: Vec<Id>,
     pub spawner: Vec<Id>,
     pub prompt: Vec<TextHandle>,
+    /// The brief the run started from, recorded since 2026-11-30.
+    pub brief: Vec<TextHandle>,
     /// The wake given to read by tools, when the prompt lists its parts.
     pub wake: Vec<TextHandle>,
     pub report: Vec<TextHandle>,
@@ -2542,8 +2546,10 @@ impl Spawn {
         if let Some(other) = others.first() {
             bail!(
                 "{} is already the name of zooid {other:x}, from another brief: a name stays \
-                 one zooid. Run that zooid's own brief, or give this one another name with \
-                 --name",
+                 one zooid. Run that zooid's own brief, give this one another name with \
+                 --name, or, to change that zooid's brief, record it first with `zooid brief \
+                 {} --brief FILE`",
+                naming.name,
                 naming.name
             );
         }
@@ -2710,7 +2716,14 @@ impl Spawn {
             super::given_name(name)?;
         }
         let (provider, provider_reason) = self.resolve_provider(provider)?;
-        let (mut spawn_fragment, spawn, brief_handle) = super::spawn_core(&brief.text)?;
+        let (mut spawn_fragment, mut spawn, brief_handle) = super::spawn_core(&brief.text)?;
+        // A named zooid given another brief since it began runs that brief
+        // as itself, not as the zooid the brief alone would name.
+        if let Some(zooid) = self.rebriefed_zooid(brief_handle, zooid.name.as_deref())? {
+            spawn = zooid;
+            spawn_fragment = Fragment::empty();
+            spawn_fragment.put::<blobencodings::UTF8String, _>(brief.text.clone());
+        }
         let relations = Relations::with_storage(self.storage.clone());
         let spawner = match relations.person_state(spawner_label)? {
             Some(state) if !state.retired => state.person,
@@ -2719,6 +2732,7 @@ impl Spawn {
         };
         let naming = self.naming(spawn, brief_handle, spawner, zooid.name.as_deref())?;
         let name = naming.name.clone();
+        self.require_current_brief(spawn, &name, brief_handle)?;
         if naming.fresh {
             spawn_fragment += super::name_fragment(spawn, &name, naming.origin);
         }
@@ -2808,6 +2822,9 @@ impl Spawn {
                 held.name
             );
         }
+        // Its brief, decided again too: one recorded while this launch
+        // waited is the brief its next run starts from.
+        self.require_current_brief(spawn, &name, brief_handle)?;
         // Whether this launch made the persona live: only then does a launch
         // that never started retire it again. A launch adopts a live one: no
         // kind of zooid is special (JP, 29 Nov), so every persona outlives
@@ -3198,6 +3215,9 @@ impl Spawn {
             started = true;
             let mut record = spawn_fragment;
             record += run_fragment;
+            // The brief this run started from: its zooid's brief may change
+            // later, and this run keeps the one it was given.
+            record += entity! { ExclusiveId::force_ref(&run) @ attrs::brief: brief_handle };
             if provider == Provider::Mistral {
                 let home = record.put::<blobencodings::UTF8String, _>(text(&vibe_home));
                 record += entity! { ExclusiveId::force_ref(&run) @ attrs::vibe_home: home };
@@ -4035,8 +4055,12 @@ impl Spawn {
                 [spawner] => Relations::with_storage(self.storage.clone()).label(*spawner)?,
                 several => bail!("run {after:x} records {} spawners", several.len()),
             };
-            let brief = view.brief_text.clone().ok_or_else(|| {
-                anyhow!("its brief {} is not here", super::handle_text(view.brief))
+            // Its brief now: a brief recorded since it began replaces the first.
+            let brief = view.briefed.current_text.clone().ok_or_else(|| {
+                anyhow!(
+                    "its brief {} is not here",
+                    super::handle_text(view.briefed.current)
+                )
             })?;
             let request = RunRequest {
                 brief,
@@ -5604,6 +5628,7 @@ fn spawn_view<R: BlobStoreGet + ?Sized>(
         goal_revision: find!(id: Id, pattern!(facts, [{ spawn @ attrs::goal_revision: ?id }]))
             .collect(),
         declared: super::declaration::declared_view(facts, reader, spawn),
+        briefed: super::rebrief::briefed_view(facts, reader, spawn, brief),
         runs,
         requests: requests_of(facts, reader, spawn),
     })
@@ -5736,6 +5761,8 @@ fn run_view<R: BlobStoreGet + ?Sized>(
     RunView {
         id: run,
         started: Some(started),
+        brief: find!(handle: TextHandle, pattern!(facts, [{ run @ attrs::brief: ?handle }]))
+            .collect(),
         finished: find!(
             at: IntervalValue,
             pattern!(facts, [{ run @ metadata::finished_at: ?at }])
@@ -6340,7 +6367,8 @@ pub fn render_list(spawns: &[SpawnView]) -> String {
             })
             .unwrap_or_else(|| "never run".to_owned());
         let first_line = spawn
-            .brief_text
+            .briefed
+            .current_text
             .as_deref()
             .and_then(|text| text.lines().find(|line| !line.trim().is_empty()))
             .unwrap_or("(brief not here)");
@@ -6500,8 +6528,23 @@ pub fn render_show_runs(spawn: &SpawnView, with_brief: bool, shown: ShownRuns) -
         show_request(&mut out, request);
     }
     if with_brief {
-        writeln!(out, "\n--- brief").unwrap();
-        out.push_str(spawn.brief_text.as_deref().unwrap_or("(brief not here)"));
+        if spawn.briefed.changed() {
+            writeln!(
+                out,
+                "\n--- brief now (its first, {}, is its identity)",
+                super::handle_text(spawn.brief)
+            )
+            .unwrap();
+        } else {
+            writeln!(out, "\n--- brief").unwrap();
+        }
+        out.push_str(
+            spawn
+                .briefed
+                .current_text
+                .as_deref()
+                .unwrap_or("(brief not here)"),
+        );
         if !out.ends_with('\n') {
             out.push('\n');
         }
@@ -6542,6 +6585,7 @@ fn show_header(out: &mut String, spawn: &SpawnView) {
         writeln!(out, "origin colony: {}", ids(&spawn.origin_colony)).unwrap();
     }
     writeln!(out, "brief: {}", super::handle_text(spawn.brief)).unwrap();
+    spawn.briefed.show(out);
     if !spawn.goal.is_empty() {
         writeln!(out, "goal: {}", ids(&spawn.goal)).unwrap();
         writeln!(out, "goal revision: {}", ids(&spawn.goal_revision)).unwrap();
@@ -6573,6 +6617,10 @@ fn show_run(out: &mut String, name: &str, run: &RunView, whole: bool) {
     writeln!(out, "  unit: {}", join(&run.unit)).unwrap();
     writeln!(out, "  workdir: {}", join(&run.workdir)).unwrap();
     writeln!(out, "  effort: {}", join(&run.effort)).unwrap();
+    if !run.brief.is_empty() {
+        let briefs: Vec<String> = run.brief.iter().map(|b| super::handle_text(*b)).collect();
+        writeln!(out, "  brief: {}", join(&briefs)).unwrap();
+    }
     writeln!(out, "  provider: {}", join(&run.provider)).unwrap();
     if !run.provider_reason.is_empty() {
         writeln!(out, "  provider reason: {}", join(&run.provider_reason)).unwrap();
@@ -13845,5 +13893,212 @@ mod tests {
         with_nul.provider = Provider::Agy;
         f.spawn.run(&with_nul).unwrap();
         assert_eq!(f.launcher.started.lock().unwrap().len(), 1);
+    }
+
+    // ---- A named zooid's brief changes as a step in its lineage
+    // (`zooid brief`); a hash-named zooid's brief is what it is.
+
+    fn rebrief(f: &Fixture, name: &str, brief: &str) -> Result<super::super::Briefing> {
+        f.spawn.rebrief(&super::super::BriefRequest {
+            name: name.to_owned(),
+            brief: brief.to_owned(),
+            reason: Some("a slimmer brief".to_owned()),
+            persona: "agent-cc".to_owned(),
+        })
+    }
+
+    #[test]
+    fn a_named_zooids_next_context_starts_from_its_new_brief() {
+        let f = fixture();
+        let first = resident_context(&f, "rebrief-test", &[50_000, 400_000], clean());
+        let old = "Resident rebrief-test going on.";
+        let new = "Resident rebrief-test, slimmer: read less first.";
+        let briefing = rebrief(&f, "rebrief-test", new).unwrap();
+        assert!(!briefing.already);
+        assert!(briefing.follows.is_empty());
+        assert_eq!(briefing.brief, super::super::text_handle(new));
+        // Its first brief stays its identity and stays readable.
+        let view = f.spawn.show("rebrief-test").unwrap();
+        assert_eq!(view.id, first.spawn);
+        assert_eq!(view.brief, super::super::text_handle(old));
+        assert_eq!(view.brief_text.as_deref(), Some(old));
+        assert!(view.briefed.changed());
+        assert_eq!(view.briefed.current_text.as_deref(), Some(new));
+        assert_eq!(view.briefed.current_from, briefing.revision);
+        let shown = render_show(&view, false);
+        assert!(shown.contains("brief now: blake3:"), "{shown}");
+        assert!(shown.contains("why: a slimmer brief"), "{shown}");
+        assert!(render_show(&view, true).contains(new));
+        assert!(render_list(&[view]).contains("Resident rebrief-test, slimmer"));
+        // The same brief again writes nothing.
+        let again = rebrief(&f, "rebrief-test", new).unwrap();
+        assert!(again.already);
+        assert_eq!(again.revision, briefing.revision);
+        // A hand launch with its first brief refuses: a run starts from its
+        // brief now.
+        set_unit(&f, "inactive");
+        let started = f.launcher.started.lock().unwrap().len();
+        let mut stale = named(&f, old, "rebrief-test", true);
+        stale.provider = Provider::Agy;
+        let error = f.spawn.run(&stale).unwrap_err();
+        assert!(format!("{error:#}").contains("brief is now"), "{error:#}");
+        assert_eq!(f.launcher.started.lock().unwrap().len(), started);
+        // Its next context, started by itself, is the same zooid with the
+        // new brief as its first input.
+        let NextContext::Started(second) = next(&f, "rebrief-test", first.run).unwrap() else {
+            panic!("no next context started");
+        };
+        assert_eq!(second.spawn, first.spawn);
+        assert_eq!(second.brief, super::super::text_handle(new));
+        let prompt =
+            std::fs::read_to_string(f.spawn.launch.file("rebrief-test", "prompt")).unwrap();
+        assert!(prompt.contains(new), "{prompt}");
+        assert!(!prompt.contains(old), "{prompt}");
+        // Each run keeps the brief it started from.
+        let view = f.spawn.show("rebrief-test").unwrap();
+        let [one, two] = view.runs.as_slice() else {
+            panic!("{} runs", view.runs.len());
+        };
+        assert_eq!(one.brief, [super::super::text_handle(old)]);
+        assert_eq!(two.brief, [super::super::text_handle(new)]);
+        assert_eq!(two.previous_context, [first.run]);
+        // No second zooid was minted for the new brief.
+        let spawns = f.spawn.list().unwrap();
+        assert_eq!(spawns.len(), 1, "{spawns:?}");
+    }
+
+    #[test]
+    fn a_hand_launch_with_the_new_brief_and_the_name_runs_the_same_zooid() {
+        let f = fixture();
+        let launched = f
+            .spawn
+            .run(&named(&f, "Named task.", "hand-test", false))
+            .unwrap();
+        set_unit(&f, "inactive");
+        f.settle("hand-test", &launched).unwrap();
+        rebrief(&f, "hand-test", "Named task, revised.").unwrap();
+        let again = f
+            .spawn
+            .run(&named(&f, "Named task, revised.", "hand-test", false))
+            .unwrap();
+        assert_eq!(again.spawn, launched.spawn);
+        assert_eq!(again.name, "hand-test");
+        // A brief that is neither its brief now nor its first still refuses,
+        // and says how to record it.
+        set_unit(&f, "inactive");
+        f.settle("hand-test", &again).unwrap();
+        let error = f
+            .spawn
+            .run(&named(&f, "Named task, other.", "hand-test", false))
+            .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("already the name of zooid"), "{error}");
+        assert!(
+            error.contains("zooid brief hand-test --brief FILE"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_zooid_named_by_its_brief_takes_no_other_brief() {
+        let f = fixture();
+        let launched = f.spawn.run(&f.request("Hashed task.")).unwrap();
+        set_unit(&f, "inactive");
+        f.settle(&launched.name, &launched).unwrap();
+        let error = rebrief(&f, &launched.name, "Hashed task, changed.").unwrap_err();
+        assert!(
+            format!("{error:#}").contains("named by its brief's hash"),
+            "{error:#}"
+        );
+        let view = f.spawn.show(&launched.name).unwrap();
+        assert!(!view.briefed.changed());
+        assert!(view.briefed.heads.is_empty());
+        let hashed = super::super::text_handle("Hashed task.");
+        let proquints = super::super::name_for(hashed);
+        assert!(super::super::rebrief::named_by_brief(&proquints, hashed));
+        assert!(super::super::rebrief::named_by_brief(
+            &format!("aurora-{proquints}"),
+            hashed
+        ));
+        assert!(!super::super::rebrief::named_by_brief(
+            "resident-test",
+            hashed
+        ));
+    }
+
+    #[test]
+    fn concurrent_briefs_both_stand_and_the_latest_is_current() {
+        use super::super::rebrief::{brief_fragment, BriefFacts};
+        let f = fixture();
+        let launched = f
+            .spawn
+            .run(&named(&f, "Race task.", "race-brief", false))
+            .unwrap();
+        set_unit(&f, "inactive");
+        f.settle("race-brief", &launched).unwrap();
+        let earlier = crate::clock::point_now().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let later = crate::clock::point_now().unwrap();
+        // Two writers, each seeing no revision, record two briefs.
+        let record = |brief: &str, at| {
+            let (fragment, id, _) = brief_fragment(&BriefFacts {
+                zooid: launched.spawn,
+                brief: brief.to_owned(),
+                follows: Vec::new(),
+                author: None,
+                recorded_at: Some(at),
+                reason: None,
+            })
+            .unwrap();
+            f.spawn.publish(fragment).unwrap();
+            id
+        };
+        // Recorded latest wins, whichever arrived first.
+        let late = record("Race task, late.", later);
+        let _early = record("Race task, early.", earlier);
+        let view = f.spawn.show("race-brief").unwrap();
+        assert_eq!(view.briefed.heads.len(), 2);
+        assert_eq!(view.briefed.current_from, Some(late));
+        assert_eq!(
+            view.briefed.current_text.as_deref(),
+            Some("Race task, late.")
+        );
+        assert!(render_show(&view, false).contains("2 brief revisions stand"));
+        // On equal times, the larger brief hash.
+        std::thread::sleep(Duration::from_millis(5));
+        let tie = crate::clock::point_now().unwrap();
+        let a = record("Race tie A.", tie);
+        let b = record("Race tie B.", tie);
+        let view = f.spawn.show("race-brief").unwrap();
+        let (ha, hb) = (
+            super::super::text_handle("Race tie A."),
+            super::super::text_handle("Race tie B."),
+        );
+        let (larger, larger_id) = if ha.raw > hb.raw { (ha, a) } else { (hb, b) };
+        assert_eq!(view.briefed.heads.len(), 4);
+        assert_eq!(view.briefed.current, larger);
+        assert_eq!(view.briefed.current_from, Some(larger_id));
+        // A launch reads that one; the next revision follows all four heads.
+        let ran = f
+            .spawn
+            .run(&named(
+                &f,
+                view.briefed.current_text.as_deref().unwrap(),
+                "race-brief",
+                false,
+            ))
+            .unwrap();
+        assert_eq!(ran.spawn, launched.spawn);
+        set_unit(&f, "inactive");
+        f.settle("race-brief", &ran).unwrap();
+        let joined = rebrief(&f, "race-brief", "Race task, joined.").unwrap();
+        assert_eq!(joined.follows.len(), 4);
+        let view = f.spawn.show("race-brief").unwrap();
+        assert_eq!(view.briefed.heads.len(), 1);
+        assert_eq!(view.briefed.followed, 4);
+        assert_eq!(
+            view.briefed.current_text.as_deref(),
+            Some("Race task, joined.")
+        );
     }
 }

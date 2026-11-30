@@ -9,9 +9,9 @@ use triblespace::prelude::Id;
 
 use super::operations::{describe_end, render_list, render_show, render_show_runs, shown_runs};
 use super::{
-    inbox_failure, CoverWish, DeclareRequest, DespawnRequest, Exit, FeedRequest, GoalRequest,
-    InboxHook, InboxRequest, LaunchConfig, Launched, NextContext, PlaceWish, Provider, RunRequest,
-    SettleRequest, Spawn, ZooidWish,
+    inbox_failure, BriefRequest, CoverWish, DeclareRequest, DespawnRequest, Exit, FeedRequest,
+    GoalRequest, InboxHook, InboxRequest, LaunchConfig, Launched, NextContext, PlaceWish, Provider,
+    RunRequest, SettleRequest, Spawn, ZooidWish,
 };
 
 #[derive(Parser)]
@@ -186,6 +186,29 @@ enum Command {
         /// A model label to show. It binds nothing.
         #[arg(long, value_name = "TEXT")]
         model_label: Option<String>,
+        /// Why, in words.
+        #[arg(long, value_name = "TEXT")]
+        why: Option<String>,
+        /// The persona recording it. Defaults to $PERSONA.
+        #[arg(long, value_name = "PERSONA")]
+        persona: Option<String>,
+    },
+    /// Give a named zooid another brief, as a step in its lineage.
+    ///
+    /// Its first brief stays its identity and stays readable; this records a
+    /// brief revision following every one standing here, with who recorded
+    /// it, when and why. Its next run, by `zooid spawn --name NAME` with this
+    /// brief or by `zooid next-context`, starts from it; a run already going
+    /// keeps the brief it started with. Starts, stops and asks nothing. A
+    /// zooid named by its brief's hash (no --name) takes no other brief.
+    /// When revisions recorded concurrently both stand, the one recorded
+    /// latest is the brief now, and on equal times the larger brief hash.
+    /// Recording the brief it already has writes nothing.
+    Brief {
+        name: String,
+        /// The new brief: a file, or `-` for stdin. It is the prompt, verbatim.
+        #[arg(long)]
+        brief: String,
         /// Why, in words.
         #[arg(long, value_name = "TEXT")]
         why: Option<String>,
@@ -745,6 +768,24 @@ pub fn run() -> Result<()> {
                     name: name.clone(),
                 })?;
                 crate::cli::with_output("zooid", |out| out.line(declaring.line(&name)))
+            }
+            Command::Brief {
+                name,
+                brief,
+                why,
+                persona,
+            } => {
+                let persona = persona
+                    .or_else(|| std::env::var("PERSONA").ok())
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| anyhow!("pass --persona or set PERSONA"))?;
+                let briefing = spawn.rebrief(&BriefRequest {
+                    name: name.clone(),
+                    brief: read_brief(&brief)?,
+                    reason: why,
+                    persona,
+                })?;
+                crate::cli::with_output("zooid", |out| out.line(briefing.line(&name)))
             }
             Command::Despawn {
                 name,

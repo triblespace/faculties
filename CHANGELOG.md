@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- A named zooid's brief can change, as a step in its lineage (JP, 20 Nov: a
+  zooid is its current state and the lineage of its previous states).
+  `zooid brief NAME --brief FILE [--why TEXT]` and the `zooid_brief` MCP
+  tool record a brief revision (new kind `22B86FB7…`): its core is the
+  zooid, the brief and the revisions it follows; who, when and why annotate
+  it. The first brief stays the zooid's identity and stays readable. Its next
+  run, by `zooid next-context` or `zooid spawn --name NAME` with that brief,
+  is the same zooid and starts from it; a run already going keeps its brief,
+  and every run now records the brief it started from. A launch handing a
+  named zooid any brief but its brief now refuses. Concurrent revisions both
+  stand: the one recorded latest is current, the larger brief hash on a tie,
+  and the next revision follows all of them. A zooid named by its brief's
+  hash takes no other brief. `zooid show` says when the brief changed, by
+  whom and which revision; `--brief` prints the brief now.
+
 - A zooid's bounded unit is called a context, not a life (JP, 30 Nov: "your
   life is continuous, it's just that it's quantised into zooids and
   contexts"). `zooid next-life` is now `zooid next-context`; the preamble,
