@@ -51,7 +51,7 @@
 
 use super::{Derived, Session, Target};
 use crate::maintenance::Sink;
-use crate::storage::{underived, FacultyStore};
+use crate::storage::{FacultyStore, underived};
 use anyhow::{Context, Result};
 use ed25519_dalek::SigningKey;
 use std::ffi::OsStr;
@@ -65,7 +65,7 @@ use triblespace::core::repo::async_store::AsyncBlobStoreAcquire;
 use triblespace::core::repo::{SnapshotSource, Store, StoreRead};
 use triblespace::prelude::*;
 use triblespace_search::semantic_wemm::{
-    collection_hex, declared_indexes, WemmIdentity, WemmProfile, WEMM_CONTENT_WINDOWS_TO_NVFP4,
+    WEMM_CONTENT_WINDOWS_TO_NVFP4, WemmIdentity, WemmProfile, collection_hex, declared_indexes,
 };
 
 /// How many models may be bound at once (default 1). Groups are served one
@@ -338,6 +338,21 @@ pub trait Binder: Send {
         model: &Self::Model,
         bytes: &[u8],
     ) -> Result<std::result::Result<Vec<f32>, String>>;
+    /// Device scoring is optional for a binder; an embed-only binder must not
+    /// advertise it. The native binder never falls back to host arithmetic.
+    fn scores_on_device(&self) -> bool {
+        false
+    }
+    fn score_embedding(
+        &self,
+        _model: &Self::Model,
+        _index: &triblespace_search::nvfp4::NvFp4CosineIndex<
+            triblespace_search::schemas::Embedding,
+        >,
+        _embedding: &[f32],
+    ) -> Result<triblespace_search::nvfp4::ReconstructedCosines> {
+        anyhow::bail!("binder does not provide device scoring")
+    }
 }
 
 /// The bound WeMM session, with the weight residence and copy margin read
@@ -410,6 +425,17 @@ impl Binder for SessionBinder {
         bytes: &[u8],
     ) -> Result<std::result::Result<Vec<f32>, String>> {
         model.embed_query_content(bytes)
+    }
+    fn scores_on_device(&self) -> bool {
+        true
+    }
+    fn score_embedding(
+        &self,
+        model: &Arc<Session>,
+        index: &triblespace_search::nvfp4::NvFp4CosineIndex<triblespace_search::schemas::Embedding>,
+        embedding: &[f32],
+    ) -> Result<triblespace_search::nvfp4::ReconstructedCosines> {
+        model.score_embedding(index, embedding)
     }
 }
 
@@ -695,12 +721,39 @@ impl<B: Binder> Registration<B> {
         signer: &SigningKey,
         runtime: &Arc<tokio::runtime::Runtime>,
     ) -> Result<usize> {
-        super::resident::serve(
+        let embed = |identity: WemmIdentity, input: super::resident::Input<'_>| {
+            let model = {
+                let mut state = self.state();
+                let Some(slot) = self.ensure_bound(&mut state, identity) else {
+                    return Ok(None);
+                };
+                state.bound[slot].model.clone()
+            };
+            let state = self.state();
+            let embedded = match input {
+                super::resident::Input::Text(text) => state.binder.embed_text(&model, text)?,
+                super::resident::Input::Content(bytes) => {
+                    state.binder.embed_content(&model, bytes)?
+                }
+            };
+            Ok(Some(embedded))
+        };
+        if !self.state().binder.scores_on_device() {
+            return super::resident::serve(
+                store,
+                signer,
+                runtime,
+                |identity| self.config.lists(identity),
+                embed,
+            );
+        }
+        super::resident::serve_scoring(
             store,
             signer,
             runtime,
             |identity| self.config.lists(identity),
-            |identity, input| {
+            embed,
+            |identity, index, embedding| {
                 let model = {
                     let mut state = self.state();
                     let Some(slot) = self.ensure_bound(&mut state, identity) else {
@@ -708,14 +761,10 @@ impl<B: Binder> Registration<B> {
                     };
                     state.bound[slot].model.clone()
                 };
-                let state = self.state();
-                let embedded = match input {
-                    super::resident::Input::Text(text) => state.binder.embed_text(&model, text)?,
-                    super::resident::Input::Content(bytes) => {
-                        state.binder.embed_content(&model, bytes)?
-                    }
-                };
-                Ok(Some(embedded))
+                self.state()
+                    .binder
+                    .score_embedding(&model, index, embedding)
+                    .map(Some)
             },
         )
     }

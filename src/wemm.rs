@@ -69,29 +69,29 @@ use crate::storage::{AcquiringReader, FacultyStore};
 use anyhow::{Context, Result};
 use ed25519_dalek::SigningKey;
 use mary::models::qwen3_5::input_codec::InputCodec;
-use mary::models::qwen3_5::native::{device_identity, Assets, NativeWemm};
+use mary::models::qwen3_5::native::{Assets, NativeWemm, device_identity};
 use mary::nn::cuda_bf16_alias::{CudaBf16Aliases, WeightResidence};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
-use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
 use triblespace::core::blob::Blob;
+use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
 use triblespace::core::collection::{
     Collection, CollectionHandle, CollectionOperationError, CollectionRealizationError,
     CollectionSnapshotExt, CollectionStoreExt, DeriveMapping, Maintenance,
 };
 use triblespace::core::inline::encodings::UnknownInline;
-use triblespace::core::repo::async_store::AsyncBlobStoreAcquire;
 use triblespace::core::repo::Store;
 use triblespace::core::repo::StoreRead;
+use triblespace::core::repo::async_store::AsyncBlobStoreAcquire;
 use triblespace::core::trible::Fragment;
 use triblespace::prelude::*;
 use triblespace_search::nvfp4::{NvFp4CosineIndex, NvFp4CosineSet, ReconstructedCosines};
 use triblespace_search::schemas::Embedding;
 use triblespace_search::semantic_wemm::{
-    collection_hex, with_wemm_runtime, WemmIdentity, WemmIndex, WemmProfile, WemmRuntime,
-    DEFAULT_WINDOW_CAP,
+    DEFAULT_WINDOW_CAP, WemmIdentity, WemmIndex, WemmProfile, WemmRuntime, collection_hex,
+    with_wemm_runtime,
 };
 
 type Index = WemmIndex<Embedding>;
@@ -522,13 +522,18 @@ fn identity_in(model_collection: CollectionHandle) -> Result<WemmIdentity> {
 
 /// A text or content query embedded by the resident maintainer
 /// ([`resident::text_embedding`], [`resident::content_embedding`]), ready to
-/// score any index of its model on the CPU. Holds no model and no device.
+/// request exact-cover scores, with local CPU fallback. Holds no model and
+/// no device.
 pub struct Asked {
     identity: WemmIdentity,
     profile: WemmProfile,
     asked: AskedFor,
     embedding: Vec<f32>,
+    scoring: resident::Scoring,
 }
+
+#[cfg(test)]
+thread_local! { static FORBID_CPU_SCORE: Cell<bool> = const { Cell::new(false) }; }
 
 /// The one query an [`Asked`] answer scores.
 #[derive(PartialEq)]
@@ -557,6 +562,7 @@ impl Asked {
             identity,
             profile,
             asked: AskedFor::Text(text.to_owned()),
+            scoring: resident::Scoring::new(storage, identity, Query::Text(text), &embedding)?,
             embedding,
         })
     }
@@ -576,6 +582,12 @@ impl Asked {
             identity,
             profile,
             asked: AskedFor::Content(content),
+            scoring: resident::Scoring::new(
+                storage,
+                identity,
+                Query::Content(content),
+                &embedding,
+            )?,
             embedding,
         })
     }
@@ -586,13 +598,34 @@ impl Asked {
 
     /// The query's cosines over `index`'s rows, on the CPU.
     pub fn score(&self, index: &NvFp4CosineIndex<Embedding>) -> Result<ReconstructedCosines> {
+        #[cfg(test)]
+        assert!(
+            !FORBID_CPU_SCORE.with(Cell::get),
+            "caller CPU fallback was forbidden by this test"
+        );
         index
             .reconstructed_cosines(&self.embedding)
             .map_err(|e| anyhow::anyhow!("score the WeMM index: {e}"))
     }
 
+    /// Prefer exact-cover device scores, retaining local CPU scoring when the
+    /// resident cannot answer. Both paths return the same full keyed table.
+    pub fn score_in(
+        &self,
+        store: &mut FacultyStore,
+        runtime: &Arc<tokio::runtime::Runtime>,
+        target: Target,
+        index: &NvFp4CosineIndex<Embedding>,
+    ) -> Result<ReconstructedCosines> {
+        if let Ok(Some(scores)) = self.scoring.score(store, runtime, target, index) {
+            return Ok(scores);
+        }
+        self.score(index)
+    }
+
     /// [`Session::cosines`] for this query: the rows of `source`'s index of
-    /// this model, as they stand, scored on the CPU.
+    /// this model, as they stand, preferring resident device scoring with a
+    /// bounded caller CPU fallback.
     pub fn cosines(
         &self,
         store: &mut FacultyStore,
@@ -610,7 +643,7 @@ impl Asked {
         let cosines = if index.is_empty() {
             ReconstructedCosines::default()
         } else {
-            self.score(&index)?
+            self.score_in(store, runtime, target, &index)?
         };
         Ok(Scores {
             cosines,
@@ -740,7 +773,7 @@ impl CopyLock {
                 Ok(()) => return Ok(Self { _file: file }),
                 Err(std::fs::TryLockError::WouldBlock) => {}
                 Err(std::fs::TryLockError::Error(error)) => {
-                    return Err(error).with_context(|| format!("lock {}", path.display()))
+                    return Err(error).with_context(|| format!("lock {}", path.display()));
                 }
             }
             let waited = started.elapsed();
@@ -1240,6 +1273,20 @@ impl Session {
             .map_err(|error| anyhow::anyhow!("embed a WeMM content query: {error}"))
     }
 
+    /// Score a cached embedding on this bound runtime's existing CUDA device.
+    /// No CPU scoring path is available inside the resident.
+    pub fn score_embedding(
+        &self,
+        index: &NvFp4CosineIndex<Embedding>,
+        embedding: &[f32],
+    ) -> Result<ReconstructedCosines> {
+        self.runtime
+            .lock()
+            .map_err(|_| anyhow::anyhow!("the WeMM runtime is poisoned"))?
+            .score_embedding(index, embedding)
+            .map_err(Into::into)
+    }
+
     /// Score `query` against the rows of `source`'s index as they stand. It
     /// never derives; an index without rows scores nothing.
     pub fn cosines(
@@ -1291,7 +1338,8 @@ impl Session {
 /// Score a task cue against the already-derived Memory and Knowledge rows.
 /// Resolve both sources under the reader's own authority, then ask the
 /// resident maintainer for the cue's embedding ([`resident::WAKE_WAIT`]) and
-/// score on the CPU. No model is bound and no document is embedded here.
+/// ask for exact-cover device scores with caller CPU fallback. No model is
+/// bound and no document is embedded here.
 pub(crate) fn score_wake(
     routing: &crate::storage::Storage,
     cue: &str,
@@ -1361,7 +1409,7 @@ pub(crate) fn score_wake(
                     .view::<NvFp4CosineIndex<Embedding>>()?;
                 // The query needs resident rows. Computing a coverage audit here
                 // would enumerate every admitted source foundation on each wake.
-                Ok((scope, mapping, view))
+                Ok((scope, target, view))
             })();
             match view {
                 Ok((_, _, view)) if view.is_empty() => {
@@ -1382,10 +1430,12 @@ pub(crate) fn score_wake(
     // The resident maintainer embeds the cue; this process binds nothing.
     // A launch waits a few seconds at most, then takes the lexical readers.
     let asked = Asked::text_as(routing, identity, cue, resident::WAKE_WAIT)?;
-    let scores: Vec<_> = loaded
-        .iter()
-        .map(|(_, _, index)| asked.score(index))
-        .collect();
+    let scores: Vec<_> = routing.with_store(|store, _, runtime| {
+        Ok(loaded
+            .iter()
+            .map(|(_, target, index)| asked.score_in(store, runtime, *target, index))
+            .collect())
+    })?;
     tint.diagnostics.push(format!(
         "WeMM model {}/{:x}, profile {} (query embedded by the resident maintainer)",
         collection_hex(identity.model_collection),
@@ -1810,8 +1860,8 @@ mod tests {
     fn a_root_binds_only_under_the_profile_of_what_it_stores() {
         use mary::format::attrs;
         use mary::leaf::leaf;
-        use triblespace::core::blob::encodings::tensor::elements::{BF16, NVFP4};
         use triblespace::core::blob::MemoryBlobStore;
+        use triblespace::core::blob::encodings::tensor::elements::{BF16, NVFP4};
         use triblespace::core::inline::encodings::hash::Handle;
         type Leaf<E> = Inline<Handle<triblespace::core::blob::encodings::tensor::Tensor<E, 2>>>;
         let mut blobs = MemoryBlobStore::new();
@@ -2346,7 +2396,13 @@ mod tests {
     fn the_bind_line_says_where_the_weights_are() {
         let pile = Path::new("/p.pile");
         assert_eq!(
-            bind_note(759, pile, 43.04, WeightResidence::DeviceCopy, 18_000_000_000),
+            bind_note(
+                759,
+                pile,
+                43.04,
+                WeightResidence::DeviceCopy,
+                18_000_000_000
+            ),
             "wemm: bound 759 tensors from /p.pile in 43.0 s; weights copied to device memory (16.76 GiB, WEMM_COPY_WEIGHTS=1)"
         );
         assert_eq!(
@@ -2561,11 +2617,13 @@ mod tests {
             )
         });
         eprintln!("{picture}");
-        assert!(picture
-            .lines()
-            .nth(1)
-            .unwrap_or_default()
-            .contains("crab.png"));
+        assert!(
+            picture
+                .lines()
+                .nth(1)
+                .unwrap_or_default()
+                .contains("crab.png")
+        );
         storage.close().unwrap();
     }
     /// The W4A4 profile on the real stored NVFP4 root. Needs a GB10 under the
@@ -2822,11 +2880,13 @@ mod tests {
             .similar_with(&session, "baking bread at home", &mut Out::new(&mut emit))
             .unwrap();
         eprintln!("query: {report}");
-        assert!(report
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .contains(&format!("{:x}", chunks[1])));
+        assert!(
+            report
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .contains(&format!("{:x}", chunks[1]))
+        );
 
         // A mapping of another profile or another collection is neither
         // computable here nor computed: this runtime refuses it rather than
@@ -2941,8 +3001,8 @@ mod tests {
             _reader: &R,
         ) -> Result<Blob<Self::Target>, CollectionOperationError> {
             use mary::nn::nvfp4_cosine::QuantizedRow;
-            use triblespace::core::blob::encodings::rawbytes::RawBytes;
             use triblespace::core::blob::TryFromBlob;
+            use triblespace::core::blob::encodings::rawbytes::RawBytes;
             use triblespace::core::inline::encodings::hash::Handle;
             let facts = TribleSet::try_from_blob(source.clone())
                 .map_err(|e| CollectionOperationError::Fatal(e.to_string()))?;
@@ -3533,7 +3593,22 @@ mod tests {
             Some(paths.join("scratch.key")),
         );
         while !paths.join("stop").exists() {
-            serve_once(&storage);
+            if std::env::var_os("FACULTIES_RESIDENT_SCORE_CHILD").is_some() {
+                storage
+                    .with_store(|store, signer, runtime| {
+                        resident::serve_scoring(
+                            store,
+                            signer,
+                            runtime,
+                            |_| true,
+                            |_, input| Ok(Some(stand_in_embedding(input))),
+                            |_, index, query| Ok(Some(index.reconstructed_cosines(query)?)),
+                        )
+                    })
+                    .unwrap();
+            } else {
+                serve_once(&storage);
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
         storage.close().unwrap();
@@ -3595,4 +3670,5 @@ mod tests {
         assert!(child.wait().unwrap().success());
         fixture.storage.close().unwrap();
     }
+    include!("wemm/resident_tests.rs");
 }

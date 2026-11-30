@@ -32,4 +32,14 @@ attributes! {
     /// embedding, a property of the input (a text over the token limit, a
     /// content with nothing it reads), so the question is never asked again.
     "7BDABE2EEE5B8A9E3F92E3E225F4E922" as refusal: inlineencodings::Handle<blobencodings::UTF8String>;
+    /// This embedding answer can also serve exact-cover score requests.
+    "57D014BA2D844AFF5421B9622FB475CF" as scoring: inlineencodings::Boolean;
+    /// The embedding query whose vector a scoring request uses.
+    "392D81C36501B30CC72FCEB65068651C" as score_query: inlineencodings::GenId;
+    /// The semantic index descriptor being scored.
+    "776BB87E176199C6CBCCC647A63DD037" as score_target: inlineencodings::Handle<blobencodings::SimpleArchive>;
+    /// Sorted, distinct 32-byte member handles of the caller's frozen view.
+    "7DF9334EA9BC7DF7FB59F82C10EAE451" as score_members: inlineencodings::Handle<blobencodings::RawBytes>;
+    /// All keyed scores: sorted 32-byte keys followed by little-endian f64.
+    "C1007293C53E148327AE2A5031EC8D57" as score_values: inlineencodings::Handle<blobencodings::RawBytes>;
 }
