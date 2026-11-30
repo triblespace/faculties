@@ -307,18 +307,20 @@ enum Command {
     /// --name {name} --resume={resume}`. It turns the run's pinned
     /// TRIBLESPACE_COLLECTION_* routes into Drive's --native-collection
     /// arguments, takes everything else from the binding file, and execs
-    /// `drive run` with the binding's mind, Mini or Nemotron. A Nemotron life
-    /// also gets spawn's wake cue (SPAWN_BRIEF_TOPIC) as --about, a next
-    /// life its writer (SPAWN_PREFERRED_AUTHOR) as --author, and a fresh one
-    /// its brief; the binding's home must be the run's PILE and its home-key
-    /// the run's TRIBLESPACE_KEY. A sized cover's budget (SPAWN_MEMORY_CHARS)
-    /// is the --memory-chars of either mind. It opens no pile. A route variable naming no
+    /// `drive run` with the binding's mind, Mini or Nemotron. Both take
+    /// Spawn's wake cue, preferred author and recorded journal allowance.
+    /// A Nemotron binding requires the run's PILE and TRIBLESPACE_KEY.
+    /// Mini also accepts mini-vision and organ in its binding. The adapter opens no pile.
+    /// A route variable naming no
     /// faculties collection, a malformed or repeated route, a missing archive
     /// route, a missing or extra binding key, or an empty brief or one over
     /// the bound refuses before Drive starts. A role Drive does not accept is
     /// refused by Drive itself, naming it. The zooid runs until it is
     /// interrupted: spawn stops a local unit with SIGINT, Drive's teardown.
     DriveTask {
+        /// Forward Drive's CPU admission check through this same binding.
+        #[arg(long)]
+        preflight: bool,
         /// The host's binding file (JSON): drive, tenant, home, model,
         /// window, telemetry and provider. Optional memory-chars overrides
         /// Drive's recalled-memory character allowance.
@@ -561,6 +563,7 @@ pub fn run() -> Result<()> {
         return Ok(());
     };
     if let Command::DriveTask {
+        preflight,
         binding,
         brief,
         spawner,
@@ -604,6 +607,7 @@ pub fn run() -> Result<()> {
                 memory_chars,
             },
             topic.as_deref(),
+            *preflight,
         )?;
         match never {}
     }

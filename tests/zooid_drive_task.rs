@@ -469,6 +469,7 @@ fn spawn_settles_an_adapter_refusal_as_a_failed_run_without_a_message() {
         faculties: PathBuf::from("faculties"),
         local: Some(template.split_whitespace().map(str::to_owned).collect()),
         local_max_runtime: Some(600),
+        local_memory_max: None,
         codex_models: None,
         claude_projects: None,
     };
@@ -973,10 +974,9 @@ fn a_nemotron_binding_execs_each_life_byte_for_byte() {
     save("resumed.argv0");
 }
 
-/// The Mini binding is its own path, unchanged but for the budget: no cue
-/// or writer reaches it, and a recorded budget comes before the binding's.
+/// A Mini keeps the host's model choice and takes the ordinary Spawn wake inputs.
 #[test]
-fn a_mini_binding_keeps_its_line_and_takes_the_recorded_budget() {
+fn a_mini_binding_takes_the_recorded_cue_author_and_budget() {
     let setup = setup();
     let routes = [route("archive")];
     let output = adapter_with(
@@ -996,11 +996,11 @@ fn a_mini_binding_keeps_its_line_and_takes_the_recorded_budget() {
     let args = argv0(&setup.out);
     assert_eq!(&args[..3], ["run", "--mind", "mini"]);
     assert!(
-        !args.iter().any(|arg| arg.starts_with("--about")),
+        args.iter().any(|arg| arg == &format!("--about={CUE}")),
         "{args:?}"
     );
     assert!(
-        !args.iter().any(|arg| arg.starts_with("--author")),
+        args.iter().any(|arg| arg == "--author=0123456789abcdef0123456789abcdef"),
         "{args:?}"
     );
     assert!(
@@ -1019,6 +1019,79 @@ fn a_mini_binding_keeps_its_line_and_takes_the_recorded_budget() {
             .collect::<Vec<_>>(),
         [["--memory-chars", "77777"]]
     );
+}
+
+#[test]
+fn named_mini_launches_and_resumes_through_the_spawn_unit() {
+    use faculties::{archive_v3, schemas::archive_v3 as schema};
+    use triblespace::{core::collection::CollectionStoreExt, prelude::*};
+
+    let setup = setup();
+    let local = LocalSpawn::new(|pile, key| {
+        let mut binding: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&setup.binding).unwrap()).unwrap();
+        binding["mind"] = "mini".into();
+        binding["home"] = serde_json::json!(pile);
+        binding["home-key"] = serde_json::json!(key);
+        binding["mini-vision"] = true.into();
+        binding["organ"] = serde_json::json!({
+            "key": "/fixture/organ.key", "peers": ["fixture-peer"], "port": 41000
+        });
+        binding
+    });
+    let task = "Fixed input for a named Mini.";
+    let launched = local.spawn.run(&local.request(task, Default::default(), faculties::spawn::ZooidWish {
+        name: Some("named-mini".into()),
+        ..Default::default()
+    })).unwrap();
+    assert_eq!(launched.name, "named-mini");
+    let output = local.run_unit(&launched, &[("FAKE_OUT", &setup.out)]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let args = argv0(&setup.out);
+    assert_eq!(&args[..3], ["run", "--mind", "mini"]);
+    assert!(args.contains(&"--mini-vision".to_owned()));
+    assert!(args.contains(&format!("--about={task}")));
+    assert!(!args.iter().any(|arg| arg == "--native-resume"));
+    for pair in [
+        ["--native-persona", "named-mini"],
+        ["--organ-key", "/fixture/organ.key"],
+        ["--organ-peer", "fixture-peer"],
+        ["--organ-port", "41000"],
+    ] {
+        assert!(args.windows(2).any(|words| words == pair), "{args:?}");
+    }
+
+    local.settle_clean(&launched);
+    let node = archive_v3::node(None, archive_v3::sense("fixed archived input")).unwrap();
+    let tail = node.root().unwrap();
+    let witness = archive_v3::witness(*genid(), tail).unwrap();
+    let occurrence = archive_v3::occurrence(witness.root().unwrap(), Default::default()).unwrap();
+    let observed = occurrence.root().unwrap();
+    let mut facts = node + witness + occurrence;
+    let name = facts.put::<blobencodings::UTF8String, _>(launched.name.clone());
+    let context = *genid();
+    facts += entity! { ExclusiveId::force_ref(&context) @ schema::context::zooid: name };
+    facts += entity! { ExclusiveId::force_ref(&observed) @ schema::context::in_context: context };
+    let storage = local.spawn.storage();
+    storage.with_store(|store, signer, runtime| {
+        let archive = storage.open_collection_write(
+            store, faculties::schemas::blockdag::DEFAULT_SCOPE_ID, signer.verifying_key(), runtime,
+        )?;
+        store.commit(archive, signer, facts)?;
+        Ok(())
+    }).unwrap();
+    let resumed = local.spawn.run(&local.request(task, Default::default(), faculties::spawn::ZooidWish {
+        name: Some(launched.name.clone()),
+        ..Default::default()
+    })).unwrap();
+    assert_eq!(resumed.resumes, Some(tail));
+    let output = local.run_unit(&resumed, &[("FAKE_OUT", &setup.out)]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let args = argv0(&setup.out);
+    let tail = format!("{tail:x}");
+    assert_eq!(&args[..3], ["run", "--mind", "mini"]);
+    assert!(args.windows(2).any(|words| words == ["--native-resume", &tail]));
+    assert!(args.windows(2).any(|words| words == ["--native-persona", "named-mini"]));
 }
 
 /// A Nemotron life refuses, before Drive starts, a home that is not the
@@ -1171,6 +1244,7 @@ impl LocalSpawn {
             faculties: PathBuf::from("faculties"),
             local: Some(template.split_whitespace().map(str::to_owned).collect()),
             local_max_runtime: None,
+            local_memory_max: None,
             codex_models: None,
             claude_projects: None,
         };
