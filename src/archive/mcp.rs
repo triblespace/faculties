@@ -27,7 +27,7 @@ const TOOLS:&[Tool]=&[
     Tool { name: "archive_import", description: "Import one immutable source in any of eight formats, publishing only after complete projection. The source is exactly one of a Files file_id, an absolute path on the host the MCP server runs on (read with the server process's permissions, which are a capability, not authority: pass only paths the user or task authorizes, and workspace selection authorizes none), or a literal content string. source_name is provenance only, never a file to open. Attachments take a file_id or path each; ChatGPT attachment keys are logical export filenames, Gemini keys exact pointer strings; other formats use embedded assets. Missing external references stay unresolved; never follows references inside the source to host files or networks.", input_schema:r#"{"type":"object","properties":{"source":{"type":"string","enum":["agy","chatgpt","claude-code","claude-web","codex","codex-cloud","copilot","gemini"],"default":"claude-code"},"source_name":{"type":"string"},"file_id":{"type":"string","pattern":"^[0-9a-fA-F]{32}$","description":"Exact 32-hex Files entity ID or single-file import ID of the export."},"path":{"type":"string","description":"Absolute path of the export on the MCP server's host."},"content":{"type":"string","description":"Literal export text, for small sources."},"attachments":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"file_id":{"type":"string","pattern":"^[0-9a-fA-F]{32}$"},"path":{"type":"string"}},"required":["name"],"oneOf":[{"required":["file_id"]},{"required":["path"]}],"additionalProperties":false}}},"required":["source_name"],"additionalProperties":false}"# },
     Tool { name: "archive_list", description: "List selected recent source projection summaries from one frozen Archive view, or with library the files a source's library holds, by conversation and then time. Snippets of content a recorded safety-classifier stop followed are withheld as in archive_show; reader_provider declares the reading model's provider (anthropic, google or openai; advisory).", input_schema:r#"{"type":"object","properties":{"reader_provider":{"type":"string"},"limit":{"type":"integer","minimum":0,"default":50},"library":{"type":"boolean","default":false}},"additionalProperties":false}"# },
     Tool { name: "archive_show", description: "Inspect one exact projection's text, provenance and held-fact metadata, by projection (receipt) id prefix, one node by the id a search hit leads with, or one library file by its whole id. Media rows identify resident blobs or unresolved external pointers; this diagnostic does not claim to render media. Content a recorded safety-classifier stop followed is withheld and named in its place, for a reader of the stopped provider or one that declares none; reader_provider (anthropic, google or openai; any other value counts as none) is the caller's own advisory declaration, and another provider's reader gets the content after a note; force prints it.", input_schema:r#"{"type":"object","properties":{"reader_provider":{"type":"string"},"id":{"type":"string"},"force":{"type":"boolean","default":false}},"required":["id"],"additionalProperties":false}"# },
-    Tool { name: "archive_thread", description: "Inspect the full canonical ancestor DAG of one projection (receipt) id prefix, or of one node by the id a search hit leads with, or of a conversation's newest held leaf by its source locator (session/<id>, which leaves subagent threads out, or thread/<id>), or where a native zooid's history ends (zooid/<name>), named in a first line; exceeding limit is an error so no fork is hidden. tail shows only the newest N ancestors (fewest steps back, ties by id), in reading order, and says whether older ones exist; limit does not apply to it. Content a recorded safety-classifier stop followed is withheld and named in its place, for a reader of the stopped provider or one that declares none; reader_provider (anthropic, google or openai; any other value counts as none) is the caller's own advisory declaration, and another provider's reader gets the content after a note; force prints it.", input_schema:r#"{"type":"object","properties":{"reader_provider":{"type":"string"},"id":{"type":"string"},"limit":{"type":"integer","minimum":1,"default":100},"tail":{"type":"integer","minimum":1},"force":{"type":"boolean","default":false}},"required":["id"],"additionalProperties":false}"# },
+    Tool { name: "archive_thread", description: "Inspect the full canonical ancestor DAG of one projection (receipt) id prefix, or of one node by the id a search hit leads with, or of a conversation's newest held leaf by its source locator (session/<id>, which leaves subagent threads out, or thread/<id>), or where a native zooid's history ends (zooid/<name>), named in a first line; exceeding limit is an error so no fork is hidden. tail shows only the newest N ancestors (fewest steps back, ties by id), in reading order, and says whether older ones exist; limit does not apply to it. compact shows the newest records compactly within max_bytes (default 32768, at least 1024): text as said (long text cut, with its size), a tool call as its name and the start of its arguments, a tool result or other long body as its node and byte count (archive_show reads it), reasoning left out; the walk stops at the cap and names the next node back to go on from. Content a recorded safety-classifier stop followed is withheld and named in its place, for a reader of the stopped provider or one that declares none; reader_provider (anthropic, google or openai; any other value counts as none) is the caller's own advisory declaration, and another provider's reader gets the content after a note; force prints it.", input_schema:r#"{"type":"object","properties":{"reader_provider":{"type":"string"},"id":{"type":"string"},"limit":{"type":"integer","minimum":1,"default":100},"tail":{"type":"integer","minimum":1},"compact":{"type":"boolean","default":false},"max_bytes":{"type":"integer","minimum":1024},"force":{"type":"boolean","default":false}},"required":["id"],"additionalProperties":false}"# },
     Tool { name: "archive_search", description: "Search canonical node text with exact portable BM25. The query is literal, including @ prefixes. Snippets of content a recorded safety-classifier stop followed are withheld as in archive_show; reader_provider declares the reading model's provider (anthropic, google or openai; advisory).", input_schema:r#"{"type":"object","properties":{"reader_provider":{"type":"string"},"text":{"type":"string"},"limit":{"type":"integer","minimum":0,"default":50}},"required":["text"],"additionalProperties":false}"# },
     Tool { name: "archive_index", description: "Maintain exact accelerated-Succinct and portable BM25 derived indexes without authoring new source events.", input_schema:r#"{"type":"object","properties":{},"additionalProperties":false}"# },
     Tool { name: "archive_replay_start", description: "Start or reset this explicit persona's exact Archive replay cursor at the supplied Gregorian TAI timestamp.", input_schema:r#"{"type":"object","properties":{"persona":{"type":"string"},"from":{"type":"string"}},"required":["persona","from"],"additionalProperties":false}"# },
@@ -117,6 +117,10 @@ struct Thread {
     limit: usize,
     #[serde(default)]
     tail: Option<usize>,
+    #[serde(default)]
+    compact: bool,
+    #[serde(default)]
+    max_bytes: Option<usize>,
     #[serde(default)]
     force: bool,
     #[serde(default)]
@@ -238,6 +242,25 @@ impl Faculty for Archive {
                 }
                 if a.tail == Some(0) {
                     return Err(invalid_arguments("thread tail must be at least 1"));
+                }
+                if a.compact {
+                    if a.tail.is_some() {
+                        return Err(invalid_arguments(
+                            "a compact thread walks to its byte cap; tail does not apply",
+                        ));
+                    }
+                    return self.operations.thread_compact(
+                        &a.id,
+                        a.max_bytes
+                            .unwrap_or(super::operations::compact::DEFAULT_MAX_BYTES),
+                        reading(a.force, &a.reader_provider),
+                        out,
+                    );
+                }
+                if a.max_bytes.is_some() {
+                    return Err(invalid_arguments(
+                        "max_bytes applies only to a compact thread",
+                    ));
                 }
                 self.operations.thread(
                     &a.id,

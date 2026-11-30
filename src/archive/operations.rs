@@ -225,6 +225,19 @@ impl Archive {
     ) -> Result<()> {
         self.with_operation(|storage| run_thread(storage, prefix, limit, tail, reading, out))
     }
+    /// The thread's newest records, compact and within `max_bytes`
+    /// ([`compact`]).
+    pub fn thread_compact(
+        &self,
+        prefix: &str,
+        max_bytes: usize,
+        reading: Reading<'_>,
+        out: &mut Out<'_>,
+    ) -> Result<()> {
+        self.with_operation(|storage| {
+            compact::run_thread_compact(storage, prefix, max_bytes, reading, out)
+        })
+    }
     pub fn search(
         &self,
         text: &str,
@@ -276,6 +289,8 @@ fn validate_persona(persona: &str) -> Result<()> {
     Ok(())
 }
 
+#[path = "compact.rs"]
+pub mod compact;
 #[path = "conversation.rs"]
 mod conversation;
 pub(crate) use conversation::{
@@ -5209,5 +5224,163 @@ mod tests {
         let error = archive.replay_stop("reader").unwrap_err();
         assert!(refuses_incomplete(&error, &comb), "{error:#}");
         storage.close().unwrap();
+    }
+
+    /// A session with a huge tool result, a long call, a long reply cut
+    /// mid-character, reasoning, many ordinary turns and a closing reply;
+    /// returns the huge result's text.
+    fn compact_session(fixture: &Fixture) -> String {
+        let huge: String = "ab\u{e9}c line of a big tool output\n".repeat(10_000);
+        let long_command = format!("cat big {}", "x".repeat(5_000));
+        let mut records = vec![
+            user("opening words of the brief"),
+            assistant(serde_json::json!([
+                {"type": "tool_use", "id": "tu1", "name": "Bash", "input": {"command": long_command}}
+            ])),
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tu1", "content": huge.clone()}
+            ]}}),
+            assistant(serde_json::json!([
+                {"type": "thinking", "thinking": "private ridgeback musing", "signature": "opaque"}
+            ])),
+            assistant(serde_json::json!("\u{e4}".repeat(20_001))),
+        ];
+        for turn in 0..40 {
+            records.push(user(&format!("ordinary question {turn}")));
+            records.push(assistant(serde_json::json!(format!(
+                "ordinary answer {turn}"
+            ))));
+        }
+        records.push(assistant(serde_json::json!("closing report: kestrel done")));
+        let source = named_session(
+            fixture._directory.path(),
+            "compact",
+            None,
+            "2026-11-30T10:00",
+            &records,
+        );
+        run_import(storage(fixture), &source, CliImportSource::ClaudeCode).unwrap();
+        huge
+    }
+
+    fn compact_of(fixture: &Fixture, id: &str, max_bytes: usize) -> Result<String> {
+        printed(|out| {
+            compact::run_thread_compact(storage(fixture), id, max_bytes, Reading::default(), out)
+        })
+    }
+
+    /// Under a small cap the compact view is within it, keeps the newest
+    /// records with the closing reply, leaves out what is older and says
+    /// where to go on, and going on from there reads the next records back.
+    #[test]
+    fn a_compact_thread_stays_within_its_cap_and_names_where_to_go_on() {
+        let fixture = fixture();
+        compact_session(&fixture);
+        let view = compact_of(&fixture, "session/compact", 2048).unwrap();
+        assert!(view.len() <= 2048, "{} bytes: {view}", view.len());
+        assert!(view.contains("closing report: kestrel done"), "{view}");
+        assert!(view.contains("ordinary answer 39"), "{view}");
+        assert!(!view.contains("opening words"), "{view}");
+        assert!(!view.contains("ordinary question 0\n"), "{view}");
+        let summary = view.lines().nth(1).unwrap();
+        assert!(summary.contains("older records exist"), "{summary}");
+        let next = summary
+            .split("the next back ")
+            .nth(1)
+            .and_then(|rest| rest.split(':').next())
+            .unwrap()
+            .to_owned();
+        assert_eq!(next.len(), 32, "{summary}");
+
+        let older = compact_of(&fixture, &next, 2048).unwrap();
+        assert!(older.len() <= 2048, "{older}");
+        assert!(!older.contains("kestrel"), "{older}");
+        assert!(
+            older.contains(&format!("{next} ")),
+            "it starts where the first stopped: {older}"
+        );
+    }
+
+    /// With room for the whole session, every record shows; the huge result
+    /// and the long call show as node and byte count, the long reply is cut
+    /// on a character boundary with its size, reasoning is left out, and
+    /// `archive show` on the named node reads the exact result.
+    #[test]
+    fn a_compact_thread_names_large_bodies_and_leaves_out_reasoning() {
+        let fixture = fixture();
+        let huge = compact_session(&fixture);
+        let view = compact_of(&fixture, "session/compact", 64 * 1024).unwrap();
+        assert!(view.len() <= 64 * 1024, "{} bytes", view.len());
+        let summary = view.lines().nth(1).unwrap();
+        assert!(summary.contains("nothing older"), "{summary}");
+        // The thinking text and its sealed signature are two nodes.
+        assert!(summary.contains("2 reasoning-only node(s)"), "{summary}");
+        assert!(view.contains("opening words of the brief"), "{view}");
+        assert!(view.contains("closing report: kestrel done"), "{view}");
+        assert!(!view.contains("ridgeback"), "{view}");
+        assert!(!view.contains("line of a big tool output"), "{view}");
+        assert!(
+            view.contains(r#"out call Bash {"command":"cat big xxx"#),
+            "{view}"
+        );
+        assert!(
+            view.contains("bytes: `archive show "),
+            "the long call names its node: {view}"
+        );
+        assert!(
+            view.contains("\u{e4}\n  ... 40002 bytes in all: `archive show "),
+            "{view}"
+        );
+
+        let result = holder(&fixture, &huge);
+        let line = format!("in result: {} bytes: `archive show {result}`", huge.len());
+        assert!(view.contains(&line), "{line}\n{view}");
+        let shown =
+            printed(|out| run_show(storage(&fixture), &result, Reading::default(), out)).unwrap();
+        let body: String = huge.lines().map(|line| format!("    {line}\n")).collect();
+        assert!(shown.contains(&body), "the exact result reads back");
+    }
+
+    /// A cap under the minimum is refused, and `--compact` parses with its
+    /// cap but not beside `--tail`, nor a cap without `--compact`.
+    #[test]
+    fn a_compact_thread_takes_a_byte_cap_and_no_tail() {
+        let fixture = fixture();
+        compact_session(&fixture);
+        let error = compact_of(&fixture, "session/compact", 512).unwrap_err();
+        assert!(error.to_string().contains("at least 1024"), "{error:#}");
+        let parse = |extra: &[&str]| {
+            let mut args = vec!["archive", "--pile", "archive.pile", "thread", "session/x"];
+            args.extend_from_slice(extra);
+            Cli::try_parse_from(args)
+        };
+        let Command::Thread {
+            compact, max_bytes, ..
+        } = parse(&["--compact"]).unwrap().command.unwrap()
+        else {
+            panic!("thread")
+        };
+        assert!(compact);
+        assert_eq!(max_bytes, compact::DEFAULT_MAX_BYTES);
+        assert!(parse(&["--compact", "--max-bytes", "4096"]).is_ok());
+        assert!(parse(&["--compact", "--tail", "4"]).is_err());
+        assert!(parse(&["--max-bytes", "4096"]).is_err());
+    }
+
+    /// Through the MCP tool, as a zooid would call it.
+    #[test]
+    fn archive_thread_compact_through_mcp() {
+        use crate::mcp::Faculty as _;
+        let fixture = fixture();
+        compact_session(&fixture);
+        let faculty = super::super::mcp::Archive::with_storage(fixture.storage.clone());
+        let call = |arguments: &str| {
+            printed(|out| faculty.call("archive_thread", Bytes::from(arguments.to_owned()), out))
+        };
+        let view = call(r#"{"id":"session/compact","compact":true,"max_bytes":2048}"#).unwrap();
+        assert!(view.len() <= 2048, "{view}");
+        assert!(view.contains("closing report: kestrel done"), "{view}");
+        assert!(call(r#"{"id":"session/compact","compact":true,"tail":3}"#).is_err());
+        assert!(call(r#"{"id":"session/compact","max_bytes":2048}"#).is_err());
     }
 }
