@@ -365,7 +365,8 @@ pub mod spawn {
         /// `trible genid` on 2026-11-26.
         "1574FD9F4C9161477B59D8D0E43DB02B" as life_occupancy: inlineencodings::U256BE;
         /// The context limit that occupancy was past, in tokens: the window
-        /// less the largest step and the report reserve, as settlement
+        /// less the largest step and the room kept for the next call's
+        /// output (a report reserve before 30 Nov 2026), as settlement
         /// computed it. Minted with `trible genid` on 2026-11-26.
         "01C54945F4EF9CDC1AAA1173A8D86E9B" as life_limit: inlineencodings::U256BE;
         /// The resident run whose end started this one by itself: it ended

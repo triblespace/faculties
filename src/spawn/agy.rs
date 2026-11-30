@@ -13,9 +13,13 @@
 //! switched off; spawn sets it to the whole window ([`COMPACT_AT`]) and aims
 //! to end the zooid's context before it is reached ([`context_fill`]), after which the
 //! next run of the same zooid wakes fresh into the cover. The limit is a
-//! bound from the largest step seen, not a guarantee: one larger step can
-//! still reach the threshold. And the hooks that enforce it have not been
-//! run against a real agy yet.
+//! bound from the largest step and output seen, not a guarantee: one larger
+//! step can still pass the window. The hooks that enforce it ran against
+//! agy 1.5.20 on sky on 30 Nov 2026 (conversations 27bef7d6 and 955b78c1,
+//! ended at 401,859 and 413,311 tokens): PreToolUse denied the tools of the
+//! very call whose occupancy it read, and PreInvocation ended the run before
+//! another model call. agy documents no hook event for compaction, so a
+//! context cannot be rolled over when the window is full instead.
 
 use std::path::Path;
 
@@ -31,25 +35,40 @@ pub const COMPACT_AT: &str = "100%";
 /// `SPAWN_AGY_WINDOW` overrides it.
 pub const DEFAULT_WINDOW: u64 = 512_000;
 
-/// Tokens kept free at the end of a context: the refusals of the tool calls a
-/// step asked for after the limit, and the reply that ends its turn.
-pub const REPORT_RESERVE: u64 = 32_000;
+/// The largest output of one model call in every agy transcript on sky
+/// from 27 Nov 2026, when news turns were bounded, to 30 Nov 2026: 37,214
+/// tokens (conversation bde70843, step 85), of 6,398
+/// calls; one in a thousand was over 18,878. agy counts thinking apart and
+/// writes no per-call count of it.
+pub const LARGEST_OUTPUT_SEEN: u64 = 37_214;
 
-/// The largest step of the first two contexts of an agy resident (26 Nov 2026,
-/// conversations 302ce2bf and 69131eef) that was not only reads of its
-/// wake: 53,791 tokens, context 1's steps 45 to 47, the backlog news turn agy
-/// cut at about 192 KB. Its other steps that read no wake stayed under
-/// 17,500. A news turn is now bounded below that cut
-/// ([`super::wake_files::EVENT_BYTES`]).
-pub const LARGEST_STEP_SEEN: u64 = 53_791;
+/// LAST_OUTPUT: the room kept for the output of the next call, the last a
+/// context makes once it is over. Nothing else is spent after the limit:
+/// the tools that call asked for are refused and the run ends before another
+/// model call (no closing reply is asked for, so the old 32,000-token report
+/// reserve protected nothing). But that call was allowed with its
+/// predecessor under the limit, and its own output is generated inside the
+/// window (agy caps its compaction threshold at the window less the model's
+/// maximum output). A step's growth, input to input, already holds the
+/// previous call's output; this is only the one output no later input
+/// shows. [`LARGEST_OUTPUT_SEEN`], until a conversation has shown a larger
+/// output.
+pub const LAST_OUTPUT_FLOOR: u64 = LARGEST_OUTPUT_SEEN;
+
+/// The largest step between two model calls in the same transcripts that
+/// was not only reads of a wake: 86,616 tokens, seven tool calls at once
+/// (conversation 79c25254, step 31, 30 Nov 2026), of 5,453 such
+/// steps by 52 zooids. Half were under 2,821, 99 in a hundred under
+/// 35,844, 999 in a thousand under 56,542. Before news turns were bounded
+/// ([`super::wake_files::EVENT_BYTES`]) one news turn grew a context by
+/// 53,791 (26 Nov), which no longer happens.
+pub const LARGEST_STEP_SEEN: u64 = 86_616;
 
 /// The step growth assumed until a conversation has shown a larger one:
-/// [`LARGEST_STEP_SEEN`] and half again, 80,686. It was 109,802, one step
-/// of nine file reads in the first hour of an interactive agy window (25
-/// Nov 2026); with a wake read by tools that floor ended a context before its
-/// first working call (context 2 crossed its limit at 371,013 tokens). A
-/// conversation that shows a larger step widens the margin to it.
-pub const GROWTH_FLOOR: u64 = LARGEST_STEP_SEEN + LARGEST_STEP_SEEN / 2;
+/// [`LARGEST_STEP_SEEN`], the largest measured, with no margin added; a
+/// conversation that shows a larger step widens the margin to it. It was
+/// 80,686, half again a pre-bound news turn, under the largest step since.
+pub const GROWTH_FLOOR: u64 = LARGEST_STEP_SEEN;
 
 /// The home directory's entry an agy zooid gets its own copy of.
 pub const GEMINI_DIR: &str = ".gemini";
@@ -217,17 +236,22 @@ pub struct ContextFill {
     /// a call that only read the wake is not counted.
     pub growth: u64,
     pub window: u64,
-    /// The latest occupancy at which one more step still leaves its
-    /// reserve: `window - growth - REPORT_RESERVE`.
+    /// The largest output of one call of this conversation, or
+    /// [`LAST_OUTPUT_FLOOR`] while it has shown none as large: the room the
+    /// next call needs for its own output.
+    pub last_output: u64,
+    /// The latest occupancy at which one more step and the next call's
+    /// output still fit: `window - growth - last_output`.
     pub limit: u64,
     /// The context is over: no more tool calls, and no more model calls.
     pub over: bool,
 }
 
 /// Whether one more step fits. A step may add as much as the largest step
-/// seen so far (never less than [`GROWTH_FLOOR`]), and after it the zooid
-/// must still have [`REPORT_RESERVE`] tokens left. Measured only
-/// from the provider's own per-call usage: nothing estimates characters.
+/// seen so far (never less than [`GROWTH_FLOOR`]), and the call after it
+/// may write as much as the largest output seen so far (never less than
+/// [`LAST_OUTPUT_FLOOR`]). Measured only from the provider's own per-call usage:
+/// nothing estimates characters.
 pub fn context_fill(calls: &[Call], window: u64) -> ContextFill {
     let occupancy = calls.last().map_or(0, |call| call.occupancy);
     let growth = calls
@@ -237,10 +261,17 @@ pub fn context_fill(calls: &[Call], window: u64) -> ContextFill {
         .max()
         .unwrap_or(0)
         .max(GROWTH_FLOOR);
-    let limit = window.saturating_sub(growth).saturating_sub(REPORT_RESERVE);
+    let last_output = calls
+        .iter()
+        .map(|call| call.output)
+        .max()
+        .unwrap_or(0)
+        .max(LAST_OUTPUT_FLOOR);
+    let limit = window.saturating_sub(growth).saturating_sub(last_output);
     ContextFill {
         occupancy,
         growth,
+        last_output,
         window,
         limit,
         over: occupancy > limit,
@@ -261,8 +292,8 @@ pub fn context_over_reason(fill: &ContextFill) -> String {
     format!(
         "{CONTEXT_LIMIT_MARKER} your context holds {} of {} tokens, and one more step could add {}: \
          this context ends here, before the window fills (it is never summarised). No more tool \
-         calls will run, and nothing more is asked of you. The conversation is archived, and \
-         your next context reads the part of it that has not become memories or knowledge.",
+         calls will run, and nothing more is asked of you. Your next context starts fresh, with \
+         this conversation in the Archive to read as much of as it needs.",
         fill.occupancy, fill.window, fill.growth
     )
 }
@@ -714,8 +745,9 @@ mod tests {
         let calls = calls(first_hour());
         let fill = context_fill(&calls, DEFAULT_WINDOW);
         assert_eq!(fill.growth, 109_802);
-        assert_eq!(fill.limit, DEFAULT_WINDOW - 109_802 - REPORT_RESERVE);
-        assert_eq!(fill.limit, 370_198);
+        assert_eq!(fill.last_output, LAST_OUTPUT_FLOOR);
+        assert_eq!(fill.limit, DEFAULT_WINDOW - 109_802 - LAST_OUTPUT_FLOOR);
+        assert_eq!(fill.limit, 364_984);
         assert_eq!(fill.occupancy, 347_270);
         assert!(!fill.over);
         // One more step as large as its largest, and the context is over.
@@ -728,7 +760,7 @@ mod tests {
         });
         let over = super::context_fill(&more, DEFAULT_WINDOW);
         assert!(over.over);
-        assert!(over.occupancy + over.growth + REPORT_RESERVE > DEFAULT_WINDOW);
+        assert!(over.occupancy + over.growth + over.last_output > DEFAULT_WINDOW);
     }
 
     #[test]
@@ -749,12 +781,12 @@ mod tests {
         ];
         let fill = context_fill(&calls, DEFAULT_WINDOW);
         assert_eq!(fill.growth, 200_000);
-        assert_eq!(fill.limit, DEFAULT_WINDOW - 200_000 - REPORT_RESERVE);
+        assert_eq!(fill.limit, DEFAULT_WINDOW - 200_000 - LAST_OUTPUT_FLOOR);
         // The boundary itself, for a conversation that has shown no step:
         // at the limit one more step still fits.
-        assert_eq!(GROWTH_FLOOR, 80_686);
-        let limit = DEFAULT_WINDOW - GROWTH_FLOOR - REPORT_RESERVE;
-        assert_eq!(limit, 399_314);
+        assert_eq!(GROWTH_FLOOR, 86_616);
+        let limit = DEFAULT_WINDOW - GROWTH_FLOOR - LAST_OUTPUT_FLOOR;
+        assert_eq!(limit, 388_170);
         let at = [Call {
             step: 1,
             occupancy: limit,
@@ -831,6 +863,129 @@ mod tests {
         }
         // A call with no tool calls read nothing.
         assert!(!calls_reading(&[planner_with(1, 2_000, &[])], Some(wake))[0].wake_read);
+    }
+
+    /// One call, as the guard reads it.
+    fn call(step: u64, occupancy: u64, output: u64) -> Call {
+        Call {
+            step,
+            occupancy,
+            output,
+            wake_read: false,
+        }
+    }
+
+    #[test]
+    fn the_limit_keeps_room_for_the_largest_step_and_the_last_calls_output() {
+        // Measured on sky, 27 to 30 Nov 2026 (every agy transcript after
+        // news turns were bounded): the largest step that read no wake was
+        // 86,616 tokens, and the largest output of one call 37,214. Nothing
+        // else is spent after the limit: the hook refuses the last call's
+        // tools and ends the run before another model call.
+        let fill = context_fill(&[call(1, 10_000, 500)], DEFAULT_WINDOW);
+        assert_eq!(fill.growth, 86_616);
+        assert_eq!(fill.limit, DEFAULT_WINDOW - 86_616 - 37_214);
+        assert_eq!(fill.limit, 388_170);
+        // At the limit, the largest step and then the largest output still
+        // fit the window; one token past it, the context is over.
+        let at = context_fill(&[call(1, fill.limit, 500)], DEFAULT_WINDOW);
+        assert!(!at.over);
+        assert!(at.occupancy + 86_616 + 37_214 <= DEFAULT_WINDOW);
+        let past = context_fill(&[call(1, fill.limit + 1, 500)], DEFAULT_WINDOW);
+        assert!(past.over);
+        // The hook ends the run exactly there: at the limit the next model
+        // call happens, one token past it the run ends before that call.
+        assert_eq!(hook_answer(AgyHook::Invocation, Some(&at), || None), None);
+        let stopped = hook_answer(AgyHook::Invocation, Some(&past), || None).unwrap();
+        assert_eq!(stopped["terminationBehavior"], "terminate");
+    }
+
+    /// Calls replayed from agy transcripts on sky (step, occupancy, output),
+    /// 29 and 30 Nov 2026: the last calls of the two contexts that ended at
+    /// their limit on the current hooks (27bef7d6, 955b78c1), the largest
+    /// step that read no wake (79c25254, step 23 to 31), and the largest
+    /// output of one call (bde70843, step 85, read back whole in step 87's
+    /// input).
+    const REPLAYED: [&[(u64, u64, u64)]; 4] = [
+        &[
+            (91, 352_014, 1_624),
+            (94, 375_101, 539),
+            (98, 380_519, 2_676),
+            (100, 386_171, 611),
+            (102, 387_137, 281),
+            (104, 388_690, 1_797),
+            (106, 391_994, 1_881),
+            (110, 401_859, 148),
+        ],
+        &[
+            (67, 365_174, 724),
+            (72, 366_901, 678),
+            (76, 378_853, 1_170),
+            (79, 388_890, 3_182),
+            (81, 394_003, 265),
+            (83, 395_507, 334),
+            (86, 398_029, 5_299),
+            (91, 413_311, 3_099),
+        ],
+        &[(23, 230_364, 325), (31, 316_980, 253), (35, 342_271, 659)],
+        &[
+            (79, 283_504, 5_550),
+            (81, 289_193, 910),
+            (85, 290_512, 37_214),
+            (87, 327_809, 3_131),
+            (90, 331_219, 437),
+        ],
+    ];
+
+    #[test]
+    fn the_forecast_covers_every_replayed_step_and_the_output_after_it() {
+        for calls in REPLAYED {
+            let calls: Vec<Call> = calls
+                .iter()
+                .map(|&(step, occupancy, output)| call(step, occupancy, output))
+                .collect();
+            for seen in 1..calls.len() {
+                let fill = context_fill(&calls[..seen], DEFAULT_WINDOW);
+                let next = calls[seen];
+                // What the step and the next call actually used, against
+                // what the guard kept for them.
+                let observed = next.occupancy - fill.occupancy + next.output;
+                assert!(
+                    observed <= fill.growth + fill.last_output,
+                    "step {}: {observed} > {} + {}",
+                    next.step,
+                    fill.growth,
+                    fill.last_output
+                );
+                // A call the guard allows ends inside the window.
+                if !fill.over {
+                    assert!(next.occupancy + next.output <= DEFAULT_WINDOW);
+                }
+            }
+        }
+        // The ends replayed. The old limit (399,314) ended these contexts at
+        // 401,859 and 413,311; the new one (388,170) ends each at its first
+        // call past it, step 104 and step 79, a few calls earlier.
+        // Its tools are refused and the run ends before another model call.
+        for (calls, ends_at) in REPLAYED[..2].iter().zip([104, 79]) {
+            let calls: Vec<Call> = calls.iter().map(|&(s, o, out)| call(s, o, out)).collect();
+            let end = (1..=calls.len())
+                .find(|&seen| context_fill(&calls[..seen], DEFAULT_WINDOW).over)
+                .unwrap();
+            assert_eq!(calls[end - 1].step, ends_at);
+            let fill = context_fill(&calls[..end], DEFAULT_WINDOW);
+            assert_eq!(fill.limit, 388_170, "{fill:?}");
+            let stopped = hook_answer(AgyHook::Invocation, Some(&fill), || None).unwrap();
+            assert_eq!(stopped["terminationBehavior"], "terminate");
+        }
+    }
+
+    #[test]
+    fn a_larger_output_than_any_before_widens_the_room_kept_for_it() {
+        let calls = [call(1, 10_000, 60_000), call(2, 80_000, 100)];
+        let fill = context_fill(&calls, DEFAULT_WINDOW);
+        assert_eq!(fill.growth, 86_616);
+        assert_eq!(fill.limit, DEFAULT_WINDOW - 86_616 - 60_000);
     }
 
     fn over_fill() -> ContextFill {

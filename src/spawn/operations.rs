@@ -11952,14 +11952,15 @@ mod tests {
         agy_ran(&home, &launched.report, "c-1", &[50_000, 400_000]);
         settle_as(&f, &launched, Exit::from_systemd("exited", "0", "success")).unwrap();
         let run = &f.spawn.show(&launched.name).unwrap().runs[0];
-        // Growth 350,000: the limit is 512,000 - 350,000 - 32,000.
+        // Growth 350,000, and the measured largest output kept for the next
+        // call: the limit is 512,000 - 350,000 - 37,214.
         assert_eq!(run.context_occupancy, [400_000]);
-        assert_eq!(run.context_limit, [130_000]);
+        assert_eq!(run.context_limit, [124_786]);
         let told = f.told(&launched.name);
         // What was measured, not why the run ended: that is its exit's.
         assert!(
             told.contains(
-                "At its end its context held 400000 tokens, past its context limit of 130000."
+                "At its end its context held 400000 tokens, past its context limit of 124786."
             ),
             "{told}"
         );
