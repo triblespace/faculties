@@ -60,7 +60,7 @@ const TOOLS: &[Tool] = &[
         input_schema: r#"{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}"#,
     },
     Tool {
-        name: "files_similar", description: "Rank stored files by meaning in the one WeMM space for text, images and documents. Supply exactly one of id or text. Scores are reconstructed cosines, not calibrated relevance; floor is an optional cosine in [-1,1]. A content held by several files is one hit. Requires the wemm build. A text query is embedded by the resident `faculties maintain` (this process loads no model and waits at most 30 s for it); an id query loads the model in this process until a content-query embedding is exposed. That maintainer derives the rows in the background; a partial index says so.",
+        name: "files_similar", description: "Rank stored files by meaning in the one WeMM space for text, images and documents. Supply exactly one of id or text. Scores are reconstructed cosines, not calibrated relevance; floor is an optional cosine in [-1,1]. A content held by several files is one hit. Requires the wemm build. Both a text query and an id query are embedded by the resident `faculties maintain`; this process loads no model and waits at most 30 s for it. That maintainer derives the rows in the background; a partial index says so.",
         input_schema: r#"{"type":"object","properties":{"id":{"type":"string"},"text":{"type":"string"},"floor":{"type":"number","minimum":-1,"maximum":1},"limit":{"type":"integer","minimum":0,"default":10},"tags":{"type":"array","items":{"type":"string"},"default":[]}},"additionalProperties":false}"#,
     },
     Tool { name: "files_imports", description: "List stored imports.", input_schema: EMPTY_SCHEMA },
