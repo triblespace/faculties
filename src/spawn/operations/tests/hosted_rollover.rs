@@ -118,7 +118,8 @@ fn hosted_rollover_archives_the_bound_predecessor_then_starts_one_fresh_context(
         assert_ne!(second.run, first.run);
         let prompt = std::fs::read_to_string(second.report.with_extension("prompt")).unwrap();
         assert!(prompt.contains("## Your previous context"));
-        assert!(prompt.contains(&format!("archive thread {locator} --tail 40")));
+        assert!(prompt.contains(&format!("in the Archive as `{locator}`")));
+        assert!(!prompt.contains("--tail"), "no fixed read: {prompt}");
         match provider {
             Provider::Claude => assert_ne!(claude_session_in_script(&f, &second), Some(session)),
             Provider::Codex => {
@@ -323,10 +324,7 @@ fn a_next_context_is_told_where_its_predecessors_journal_stopped_as_a_hint() {
         let section = &section[..section.find("# Brief").unwrap_or(section.len())];
         // The exact conversation and the whole context stay named.
         let locator = format!("session/{session}");
-        assert!(
-            section.contains(&format!("archive thread {locator}")),
-            "{section}"
-        );
+        assert!(section.contains(&format!("`{locator}`")), "{section}");
         let run = f
             .spawn
             .show(&first.name)
@@ -352,10 +350,9 @@ fn a_next_context_is_told_where_its_predecessors_journal_stopped_as_a_hint() {
             Some(memory) => {
                 assert!(section.contains(&format!("{:x}", memory.id)), "{section}");
                 assert!(section.contains(&format!("{after:X}")), "{section}");
-                assert!(section.contains("a starting hint"), "{section}");
                 assert!(
-                    section.contains("earlier in the context"),
-                    "an earlier turn may be unwritten: {section}"
+                    section.contains("The newest memory it wrote in that context"),
+                    "{section}"
                 );
             }
             None => {
@@ -454,7 +451,7 @@ fn a_next_context_is_told_the_messages_its_predecessor_left_unacknowledged() {
         ))
         .expect(section);
     let thread = section
-        .find(&format!("`archive thread session/{session}"))
+        .find(&format!("`session/{session}`"))
         .expect(section);
     assert!(told < thread, "{section}");
     assert!(
@@ -462,5 +459,6 @@ fn a_next_context_is_told_the_messages_its_predecessor_left_unacknowledged() {
         "{section}"
     );
     assert!(!section.contains(&format!("{:x}", handled.id)), "{section}");
-    assert!(section.contains("Then, read"), "{section}");
+    assert!(section.contains("on demand"), "{section}");
+    assert!(!section.contains("Then, read"), "{section}");
 }

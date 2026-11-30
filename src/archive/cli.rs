@@ -166,6 +166,18 @@ pub(super) enum Command {
         /// after N, so --limit does not apply.
         #[arg(long)]
         tail: Option<usize>,
+        /// Show the newest records compactly instead, within --max-bytes:
+        /// text as said (long text cut, with its size), a tool call as its
+        /// name and the start of its arguments, a tool result or other long
+        /// body as its node and byte count (`archive show <node>` reads it),
+        /// reasoning left out. The walk stops at the cap and names the next
+        /// node back to go on from.
+        #[arg(long, conflicts_with = "tail")]
+        compact: bool,
+        /// The compact view's cap on its output, in bytes.
+        #[arg(long, requires = "compact",
+              default_value_t = super::operations::compact::DEFAULT_MAX_BYTES)]
+        max_bytes: usize,
         /// Print content a recorded classifier stop followed, which a read
         /// otherwise withholds and names in its place.
         #[arg(long)]
@@ -532,8 +544,17 @@ fn execute_in(storage: &crate::storage::Storage, cli: Cli, out: &mut Out<'_>) ->
             id,
             limit,
             tail,
+            compact: false,
             force,
+            ..
         } => archive.thread(&id, limit, tail, reading(force), out),
+        Command::Thread {
+            id,
+            compact: true,
+            max_bytes,
+            force,
+            ..
+        } => archive.thread_compact(&id, max_bytes, reading(force), out),
         Command::Search { text, limit } => archive.search(
             &crate::text_arg(&text, "search text")?,
             limit,

@@ -7995,7 +7995,7 @@ mod tests {
             "{brief}"
         );
         assert!(
-            brief.contains(&format!("`archive thread zooid/{} --tail", first.name)),
+            brief.contains(&format!("in the Archive as `zooid/{}`", first.name)),
             "{brief}"
         );
 
@@ -12353,13 +12353,12 @@ mod tests {
         );
         assert!(prompt.contains(&format!("run {:x}", first.run)), "{prompt}");
         assert!(
-            prompt.contains("`archive thread session/c-1 --tail "),
+            prompt.contains("in the Archive as `session/c-1`"),
             "{prompt}"
         );
-        assert!(
-            prompt.contains("memories") && prompt.contains("knowledge"),
-            "{prompt}"
-        );
+        // The archive is offered, not a read it must make.
+        assert!(prompt.contains("on demand"), "{prompt}");
+        assert!(!prompt.contains("--tail"), "{prompt}");
         // Who it is comes first, then its previous context, then the brief.
         let at = |needle: &str| prompt.find(needle).unwrap();
         assert!(at("# Who you are") < at("Your previous context"));
@@ -12537,7 +12536,7 @@ mod tests {
         assert_eq!((second.spawn, second.persona), (first.spawn, first.persona));
         let prompt = std::fs::read_to_string(second.report.with_extension("prompt")).unwrap();
         assert!(
-            prompt.contains("`archive thread session/c-1 --tail "),
+            prompt.contains("in the Archive as `session/c-1`"),
             "{prompt}"
         );
     }
