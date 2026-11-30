@@ -5592,7 +5592,7 @@ fn requests_of<R: BlobStoreGet + ?Sized>(
 /// The life that ended with run `run`, TAI nanoseconds: from the start of
 /// the run that began it (the newest at or before `run` that resumed
 /// nothing) to `run`'s latest end, or now while it has none.
-pub(super) fn life_span(view: &SpawnView, run: Id) -> Option<(i128, i128)> {
+pub fn life_span(view: &SpawnView, run: Id) -> Option<(i128, i128)> {
     let at = view.runs.iter().position(|life| life.id == run)?;
     let began = view.runs[..=at]
         .iter()

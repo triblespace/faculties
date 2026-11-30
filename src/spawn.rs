@@ -35,11 +35,11 @@ pub use declaration::{
     Despawning, Place, PlaceWish, Placed, Placement, Standing,
 };
 pub use operations::{
-    choose_provider, inbox_failure, next_life_due, CoverWish, FeedEnd, FeedRequest, GoalRequest,
-    InboxAnswer, InboxHook, InboxRequest, LaunchConfig, Launched, Launcher, LibraryRenderer,
-    NewsItem, NewsSource, NextLife, OrientNews, Provider, Renderer, RequestView, RunRequest,
-    RunView, SettleRequest, Settled, Spawn, SpawnView, SystemdLauncher, UnitSpec, WaiterSpec,
-    ZooidWish,
+    choose_provider, inbox_failure, life_span, next_life_due, CoverWish, FeedEnd, FeedRequest,
+    GoalRequest, InboxAnswer, InboxHook, InboxRequest, LaunchConfig, Launched, Launcher,
+    LibraryRenderer, NewsItem, NewsSource, NextLife, OrientNews, Provider, Renderer, RequestView,
+    RunRequest, RunView, SettleRequest, Settled, Spawn, SpawnView, SystemdLauncher, UnitSpec,
+    WaiterSpec, ZooidWish,
 };
 
 use anyhow::{bail, Result};

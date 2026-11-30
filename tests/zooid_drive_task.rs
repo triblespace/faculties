@@ -1252,10 +1252,22 @@ impl LocalSpawn {
         brief: &str,
         first: &faculties::spawn::Launched,
     ) -> faculties::spawn::Launched {
+        // The cover its predecessor asked for, as `next_life` asks for it
+        // again: the same share, and the window when it was named.
+        let cover = first
+            .cover
+            .as_ref()
+            .map(|cover| faculties::spawn::CoverWish {
+                percent: Some(cover.percent),
+                window: (cover.window_source == "--window")
+                    .then_some(cover.window)
+                    .flatten(),
+            })
+            .unwrap_or_default();
         self.spawn
             .run(&self.request(
                 brief,
-                Default::default(),
+                cover,
                 faculties::spawn::ZooidWish {
                     name: Some(first.name.clone()),
                     resident: false,
@@ -1385,19 +1397,26 @@ fn spawn_launches_a_nemotron_first_life_and_its_next_life_through_drive_task() {
     save("spawn-first-life.argv0");
     local.settle_clean(&first);
 
-    // Its next life, as `next_life` asks for it: the default cover, so the
-    // binding's budget; its writer; its previous life to read; fresh.
+    // Its next life, as `next_life` asks for it: its predecessor's cover, so
+    // the same recorded budget, not the binding's; its writer; its previous
+    // life to read; fresh.
     let next = local.next_life(task, &first);
     assert_eq!(next.name, first.name);
     run_unit(&next);
     let persona = relations.person_state(&first.name).unwrap().unwrap().person;
     assert_eq!(
         argv0(&setup.out),
-        expected(&next, Some(format!("{persona:x}")), 1_800_000)
+        expected(&next, Some(format!("{persona:x}")), budget)
     );
+    // Nothing of the first life is archived here and it wrote no memory: no
+    // node it ended at, and nothing remembered of it.
+    let shown = spawn.show(&first.name).unwrap();
     let previous = faculties::spawn::PreviousLife {
         run: first.run,
         locators: vec![format!("zooid/{}", first.name)],
+        tail: shown.runs.last().unwrap().predecessor_end.first().copied(),
+        lived: faculties::spawn::life_span(&shown, first.run),
+        journal: faculties::spawn::JournalStop::None,
     };
     let next_brief = std::fs::read_to_string(setup.out.join("brief-seen")).unwrap();
     assert_eq!(
