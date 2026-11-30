@@ -4275,7 +4275,7 @@ async fn cmd_baseline(
             .with_service_events(pile, signer, service_events_collection)
             .await?
             .observe(pile, signer)?;
-        let health_events = health.attention().attention;
+        let health_report = health.attention();
         let sources = OrientSources::open(routing, pile, signer, false).await?;
         maintain_inputs(pile, signer, &sources).await?;
         let observation = observe_current_sources_acquiring(pile, &sources).await?;
@@ -4286,7 +4286,7 @@ async fn cmd_baseline(
             Ok((
                 persona,
                 view.ids()
-                    .chain(health_events.ids())
+                    .chain(health.recipient_attention(persona, &health_report).ids())
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect::<Vec<_>>(),

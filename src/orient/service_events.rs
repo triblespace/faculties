@@ -351,11 +351,13 @@ mod tests {
             text: "existing health\n".into(),
             attention: AttentionView::default(),
             next_change: None,
+            fresh: Vec::new(),
         };
         let mut attention = health::HealthReport {
             text: String::new(),
             attention: AttentionView::default(),
             next_change: None,
+            fresh: Vec::new(),
         };
         append_report(&mut full, &archive, &snapshot, true);
         append_report(&mut attention, &archive, &snapshot, false);

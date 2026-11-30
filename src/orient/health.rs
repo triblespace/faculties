@@ -336,7 +336,9 @@ impl HealthSources {
             .as_ref()
             .expect("poll selected a health view");
         let report = observation.attention();
-        if report.attention.is_empty() {
+        // A fresh observer is news only to a reader last told it was stale,
+        // which needs the reader: only a report with neither is quiet here.
+        if report.attention.is_empty() && report.fresh.is_empty() {
             return Ok((News::Quiet, report.next_change));
         }
         let persona = match observation.persona(input) {
@@ -474,6 +476,13 @@ const NEWS_PATH_SILENCE: Id = id_hex!("C17110071EBCFEC8581BC6AFCFB11184");
 ///
 /// Minted with `trible genid` on 2026-10-29.
 const NEWS_PATH_OVERDUE: Id = id_hex!("BF769540B346A0B226F41700C40ECCE5");
+/// Tag of the event that tells a reader an observer is reporting fresh again
+/// after that reader was told its health is unknown. The event is a
+/// [`follow_up`] of the newest report the reader was told was stale, so each
+/// stale stretch, as that reader was told of it, recovers once.
+///
+/// Minted with `trible genid` on 2026-11-30.
+const HEALTH_FRESH_AGAIN: Id = id_hex!("B42E56D8B487423A77E2AB5685D2474D");
 /// The exit reason is one line of an error chain, not a log.
 const NEWS_PATH_REASON_CHARS: usize = 400;
 
@@ -1404,6 +1413,39 @@ pub(super) struct HealthReport {
     pub(super) text: String,
     pub(super) attention: AttentionView,
     pub(super) next_change: Option<Epoch>,
+    /// Each observer whose latest report is fresh. Not news by itself: it is
+    /// news only to a reader last told that observer was stale, which only a
+    /// reader's receipts can say ([`HealthReport::for_recipient`]).
+    pub(super) fresh: Vec<FreshObserver>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct FreshObserver {
+    node: Id,
+    detail: String,
+}
+
+impl HealthReport {
+    /// What can wake `recipient`: the attention set, and for each fresh
+    /// observer this recipient was last told was stale, its recovery.
+    fn for_recipient(
+        &self,
+        facts: &FactArchive,
+        presented: &FactArchive,
+        recipient: Id,
+    ) -> AttentionView {
+        let mut view = self.attention.clone();
+        for fresh in &self.fresh {
+            if let Some(told) = newest_presented_stale(facts, presented, recipient, fresh.node) {
+                view.insert(AttentionEvent::Health {
+                    event: fresh_again(told),
+                    detail: fresh.detail.clone(),
+                    collection_group: None,
+                });
+            }
+        }
+        view
+    }
 }
 
 impl HealthObservation {
@@ -1481,6 +1523,7 @@ impl HealthObservation {
             let full = self.render(Detail::Full);
             assert_eq!(attention.attention, full.attention);
             assert_eq!(attention.next_change, full.next_change);
+            assert_eq!(attention.fresh, full.fresh);
         }
         attention
     }
@@ -1525,11 +1568,18 @@ impl HealthObservation {
         resolve_resident_persona(self.relations.view(), &self.snapshot, input)
     }
 
+    /// What of `report` can wake `persona`, before its receipts are applied:
+    /// what baseline records and news filters.
+    pub(super) fn recipient_attention(&self, persona: Id, report: &HealthReport) -> AttentionView {
+        report.for_recipient(self.facts.view(), self.presentations.view(), persona)
+    }
+
     pub(super) fn news(&self, persona: Id, report: &HealthReport) -> News {
-        let mut pending =
-            report
-                .attention
-                .pending_health(self.facts.view(), self.presentations.view(), persona);
+        let mut pending = self.recipient_attention(persona, report).pending_health(
+            self.facts.view(),
+            self.presentations.view(),
+            persona,
+        );
         // A window is not told about its own news path: it is the one party
         // that cannot hear it, and its peers are the ones who can act.
         let own = IdentityIndex::from_relations(self.relations.view())
@@ -1767,6 +1817,61 @@ fn health_episode_presented(
     false
 }
 
+/// The newest report of `node` that `recipient` was presented as stale: the
+/// last thing it was told of that observer's staleness. Only stale reports
+/// are ever presented under their own id; a recovery is a [`fresh_again`].
+fn newest_presented_stale(
+    facts: &FactArchive,
+    presented: &FactArchive,
+    recipient: Id,
+    node: Id,
+) -> Option<Id> {
+    find!(
+        (receipt: Id, report: Id, created: (Epoch, Epoch)),
+        and!(
+            pattern!(presented, [{ ?receipt @ crate::schemas::orient::presentation::event: ?report }]),
+            pattern!(facts, [{ ?report @
+                metadata::tag: &schema::KIND_REPORT,
+                attrs::node: &node,
+                metadata::created_at: ?created,
+            }])
+        )
+    )
+    .filter(|(receipt, _, _)| receipt_counts_for(presented, *receipt, recipient))
+    .max_by_key(|(_, report, created)| (created.1, *report))
+    .map(|(_, report, _)| report)
+}
+
+/// The recovery that follows the stale report `told`.
+fn fresh_again(told: Id) -> Id {
+    follow_up(HEALTH_FRESH_AGAIN, told)
+}
+
+/// Is this stale report no news to `recipient`? It is not when the reader
+/// was already told this observer's health is unknown and has not been told
+/// since that it recovered: a later stale report leaves that state as it was
+/// told. Readers still see every report through `show`; this only decides
+/// what wakes someone.
+fn stale_state_presented(
+    facts: &FactArchive,
+    presented: &FactArchive,
+    recipient: Id,
+    report: Id,
+) -> bool {
+    let Some(node) = find!(
+        node: Id,
+        pattern!(facts, [{ report @
+            metadata::tag: &schema::KIND_REPORT,
+            attrs::node: ?node,
+        }])
+    )
+    .next() else {
+        return false;
+    };
+    newest_presented_stale(facts, presented, recipient, node)
+        .is_some_and(|told| !event_presented(presented, recipient, fresh_again(told)))
+}
+
 impl AttentionView {
     fn pending_health(&self, facts: &FactArchive, presented: &FactArchive, recipient: Id) -> Self {
         Self {
@@ -1775,6 +1880,7 @@ impl AttentionView {
                 .iter()
                 .filter(|(event, _)| {
                     !health_episode_presented(facts, presented, recipient, **event)
+                        && !stale_state_presented(facts, presented, recipient, **event)
                 })
                 .map(|(event, detail)| (*event, detail.clone()))
                 .collect(),
@@ -1831,6 +1937,7 @@ fn render_health(
     let mut text = String::from("\nSwarm health (local observations):\n");
     let mut attention = AttentionView::default();
     let mut next_change: Option<Epoch> = None;
+    let mut fresh_observers = Vec::new();
     let mut observed = false;
     for (report, node, session, endpoint, created) in find!(
         (report: Id, node: Id, session: Id, endpoint: ed25519_dalek::VerifyingKey,
@@ -1858,6 +1965,10 @@ fn render_health(
         writeln!(text, "- observer [{observer}], sample {age} ago: {timing}").unwrap();
         if fresh {
             next_change = Some(next_change.map_or(stale_at, |seen| seen.min(stale_at)));
+            fresh_observers.push(FreshObserver {
+                node,
+                detail: format!("observer [{observer}] report fresh again; current health known (last sample {age} ago)"),
+            });
         } else if now < created.1 {
             next_change = Some(next_change.map_or(created.1, |seen| seen.min(created.1)));
         } else {
@@ -1977,6 +2088,7 @@ fn render_health(
         },
         attention,
         next_change,
+        fresh: fresh_observers,
     }
 }
 
@@ -4291,6 +4403,34 @@ mod tests {
     }
 
     #[test]
+    fn baseline_records_a_recovery_so_it_is_not_said_again() {
+        // Baseline records `recipient_attention`: for a reader told an
+        // observer was stale, that includes the recovery.
+        let mut f = Fixture::new();
+        let mut recorder = Recorder::new(f.signer.verifying_key());
+        let reader = *fucid();
+        let stale = recorder
+            .record(at(0.0), [store_condition(State::Current, false)])
+            .unwrap();
+        let stale_id = stale.root().unwrap();
+        f.publish(stale);
+        present_health(&mut f, reader, vec![stale_id]);
+        f.publish(
+            recorder
+                .record(at(200.0), [store_condition(State::Current, false)])
+                .unwrap(),
+        );
+        let observed = f.observe_at(at(210.0));
+        let ids: Vec<Id> = observed
+            .recipient_attention(reader, &observed.attention())
+            .ids()
+            .collect();
+        assert_eq!(ids, vec![fresh_again(stale_id)]);
+        present_health(&mut f, reader, ids);
+        assert_eq!(health_news(&mut f, reader, at(215.0)), None);
+    }
+
+    #[test]
     fn reader_age_deadline_changes_attention_without_new_records_and_never_repeats() {
         let mut f = Fixture::new();
         let mut recorder = Recorder::new(f.signer.verifying_key());
@@ -4835,6 +4975,7 @@ mod tests {
             text: "complete snapshot".to_owned(),
             attention,
             next_change: None,
+            fresh: Vec::new(),
         };
         let observation = f.observe_at(at(1.0));
         let (text, events) = match observation.news(persona, &report) {
