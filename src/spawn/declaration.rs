@@ -39,8 +39,8 @@ use super::{
 use crate::relations::Relations;
 use crate::schemas::archive::archive as archive_attrs;
 use crate::schemas::spawn::{
-    spawn as attrs, DEFAULT_SCOPE_ID, KIND_DECLARATION, KIND_SPAWN, PLACE_ANY_HOST, PLACE_AT_REST,
-    TAG_DESPAWN,
+    spawn as attrs, DEFAULT_SCOPE_ID, KIND_DECLARATION, KIND_RUN, KIND_SPAWN, PLACE_ANY_HOST,
+    PLACE_AT_REST, TAG_DESPAWN,
 };
 use crate::storage::{FactArchive, Storage};
 use std::path::PathBuf;
@@ -871,7 +871,10 @@ impl Spawn {
         let author = self.active_persona(&request.persona)?;
         let view = self.show(&request.name)?;
         let own = view.runs.iter().any(|run| run.persona.contains(&author));
-        let spawned = view.runs.iter().any(|run| run.spawner.contains(&author));
+        // Whoever spawned it: started one of its runs, or recorded one of its
+        // placements (spawning is declaring).
+        let spawned = view.runs.iter().any(|run| run.spawner.contains(&author))
+            || self.placed_by(view.id, author)?;
         let despawn = own || spawned;
         let report = request
             .report
@@ -959,6 +962,68 @@ impl Spawn {
         })
     }
 
+    /// A declaration at rest about `zooid` (a despawn, or anyone's rest)
+    /// declared at or after `since`, if one is: the context that began then
+    /// was ended on purpose, and a later context starts fresh rather than
+    /// resuming it. A rest with no readable time is not counted.
+    pub(super) fn rested_since(&self, zooid: Id, since: hifitime::Epoch) -> Result<Option<Id>> {
+        observe_scope(self.storage(), DEFAULT_SCOPE_ID, "Spawn", |facts, _, _| {
+            Ok(find!(
+                (declaration: Id, at: IntervalValue),
+                pattern!(facts, [{ ?declaration @
+                    metadata::tag: KIND_DECLARATION,
+                    attrs::zooid: zooid,
+                    attrs::place: PLACE_AT_REST,
+                    metadata::created_at: ?at,
+                }])
+            )
+            .find(|(_, at)| {
+                at.try_from_inline::<(hifitime::Epoch, hifitime::Epoch)>()
+                    .is_ok_and(|(from, _)| from >= since)
+            })
+            .map(|(declaration, _)| declaration))
+        })
+    }
+
+    /// Whether `author` recorded a declaration placing `zooid` somewhere
+    /// (not at rest): one who spawned it.
+    fn placed_by(&self, zooid: Id, author: Id) -> Result<bool> {
+        observe_scope(
+            self.storage(),
+            DEFAULT_SCOPE_ID,
+            "Spawn",
+            |facts, reader, _| {
+                Ok(declared(facts, zooid).into_iter().any(|id| {
+                    let declaration = declaration_view(facts, reader, id);
+                    declaration.author.contains(&author)
+                        && !matches!(declaration.single_place(), Ok(Place::Rest))
+                }))
+            },
+        )
+    }
+
+    /// Every declaration standing for `zooid`.
+    pub(super) fn standing_heads(&self, zooid: Id) -> Result<Vec<Id>> {
+        observe_scope(self.storage(), DEFAULT_SCOPE_ID, "Spawn", |facts, _, _| {
+            Ok(heads(facts, zooid).into_iter().collect())
+        })
+    }
+
+    /// A run of `zooid` that realises `declaration`, if one does.
+    pub(super) fn realised_by(&self, zooid: Id, declaration: Id) -> Result<Option<Id>> {
+        observe_scope(self.storage(), DEFAULT_SCOPE_ID, "Spawn", |facts, _, _| {
+            Ok(find!(
+                run: Id,
+                pattern!(facts, [{ ?run @
+                    metadata::tag: KIND_RUN,
+                    attrs::of: zooid,
+                    attrs::realises: declaration,
+                }])
+            )
+            .next())
+        })
+    }
+
     /// This host's node key: the key this store signs with.
     pub fn local_host(&self) -> Result<HostKey> {
         self.storage()
@@ -971,8 +1036,7 @@ impl Spawn {
     }
 }
 
-/// `zooid spawn`: declare a zooid, and start its context here when it lives
-/// here and none runs.
+/// `zooid spawn`: declare a zooid. It starts nothing.
 #[derive(Clone, Debug)]
 pub struct SpawnRequest {
     /// The brief, verbatim. A zooid without `name` is named by it, so it is
@@ -982,97 +1046,165 @@ pub struct SpawnRequest {
     pub brief: Option<String>,
     /// The zooid's name, for one named by hand.
     pub name: Option<String>,
-    /// Where it lives. Default here.
+    /// Where it lives. [`PlaceWish::Here`] is the same placement as this
+    /// host's key given explicitly.
     pub place: PlaceWish,
     /// The model it binds, a label, and why.
     pub declare: DeclareWish,
-    /// Where a context started here begins. Needed for a new zooid that
-    /// lives here; an existing one defaults to its latest run's.
-    pub workdir: Option<PathBuf>,
-    /// Effort, provider and cover of a context started here; each defaults
-    /// to the zooid's latest run's, then to high, claude and the plain
-    /// cover. The declaration does not carry them, so they are refused for
-    /// a zooid that lives elsewhere.
-    pub effort: Option<String>,
-    pub provider: Option<Provider>,
-    pub cover: CoverWish,
-    pub resident: bool,
-    /// The spawning persona: who records the declaration, and who the zooid
-    /// messages when its context ends.
+    /// The spawning persona: who records the declaration and any brief
+    /// revision, and whose colony prefix a new hash-named zooid takes.
     pub spawner: String,
 }
 
-/// What a spawn did.
+/// What a spawn recorded.
 #[derive(Clone, Debug)]
-pub enum Spawned {
-    /// It lives here and a context started.
-    Started {
-        briefing: Option<Briefing>,
-        launched: Box<Launched>,
-    },
-    /// The declaration was recorded (or already stood), and no context
-    /// started here, for `why`.
-    Declared {
-        name: String,
-        briefing: Option<Briefing>,
-        declaring: Declaring,
-        why: String,
-    },
+pub struct Spawned {
+    pub name: String,
+    /// The zooid's id.
+    pub zooid: Id,
+    /// The brief revision recorded first, when the brief changed.
+    pub briefing: Option<Briefing>,
+    pub declaring: Declaring,
+    /// The note a goal spawn added to its goal.
+    pub goal_note: Option<Id>,
+    /// What went wrong after the declaration stood.
+    pub warnings: Vec<String>,
 }
 
-impl Spawned {
-    pub fn name(&self) -> &str {
+/// `zooid realise`: start a context for one zooid whose declaration places
+/// it on this host. Each unset field defaults to the zooid's latest run's,
+/// then to high effort, claude and the plain cover; a zooid that never ran
+/// needs `workdir`.
+#[derive(Clone, Debug)]
+pub struct RealiseRequest {
+    pub name: String,
+    /// Where the context begins, on this host.
+    pub workdir: Option<PathBuf>,
+    pub effort: Option<String>,
+    pub provider: Option<Provider>,
+    pub cover: CoverWish,
+    /// Tags the run, as `--resident` always did. Nothing reads it.
+    pub resident: bool,
+    /// Who is messaged when the context ends: label, alias or id. Default:
+    /// the latest run's spawner, else the declaration's author.
+    pub spawner: Option<String>,
+    /// The declaration the caller observed placing the zooid here: when
+    /// another stands now, it is refused ([`Refusal::Changed`]). A node that
+    /// read the placement first passes it, so a successor placement it has
+    /// not seen yet is never started on its behalf.
+    pub declaration: Option<Id>,
+    /// Refuse when a run already realises the standing declaration
+    /// ([`Refusal::AlreadyRealised`]): a node's repeated ticks or a restart
+    /// then never start a second initial context after a short one ended. A
+    /// context ending at its limit starts its next one by itself (`zooid
+    /// next-context`), never through here.
+    pub first_only: bool,
+}
+
+/// What a realisation did.
+#[derive(Clone, Debug)]
+pub enum Realised {
+    /// A context started; [`Launched::realises`] names the declaration.
+    Started(Box<Launched>),
+    /// Nothing was started or written, and why.
+    Refused(Refusal),
+}
+
+/// Why [`Spawn::realise`] started nothing. None of these is a failure: each
+/// says the declaration is not this host's to realise now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// Its declarations do not place it on this host: another host, any
+    /// host, several standing, none, or one this build cannot read.
+    NotPlacedHere(String),
+    /// Its one standing declaration is at rest: despawned by itself or its
+    /// spawner (`despawn`), or rested by someone else.
+    AtRest { despawn: bool },
+    /// It binds this model, which a provider harness cannot run: only a
+    /// native runtime that has it can realise it.
+    BindsModel(Id),
+    /// A context of it runs here already.
+    AlreadyRunning { unit: String, state: String },
+    /// Another declaration stands than the one the caller expected.
+    Changed { expected: Id, standing: Vec<Id> },
+    /// Asked for a first context only, and this run already realises the
+    /// standing declaration.
+    AlreadyRealised { run: Id },
+}
+
+/// A [`Refusal`] found under the zooid's lock, inside the launch, after the
+/// first look said yes: carried as the launch's error and returned by
+/// [`Spawn::realise`] as a refusal.
+#[derive(Debug)]
+pub struct Refused(pub Refusal);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0.line("the zooid"))
+    }
+}
+
+impl std::error::Error for Refused {}
+
+impl Refusal {
+    pub fn line(&self, name: &str) -> String {
         match self {
-            Spawned::Started { launched, .. } => &launched.name,
-            Spawned::Declared { name, .. } => name,
+            Refusal::NotPlacedHere(why) => {
+                format!("{name} is not placed on this host ({why}); nothing started")
+            }
+            Refusal::AtRest { despawn: true } => {
+                format!("{name} has despawned; nothing started. `zooid spawn` places it again")
+            }
+            Refusal::AtRest { despawn: false } => {
+                format!("{name} is at rest; nothing started. `zooid spawn` places it again")
+            }
+            Refusal::BindsModel(spec) => format!(
+                "{name} binds model {spec:x}, which a provider harness cannot run; nothing \
+                 started. A native runtime with that model realises it"
+            ),
+            Refusal::AlreadyRunning { unit, state } => {
+                format!("{name} already runs here (unit {unit} is {state}); nothing started")
+            }
+            Refusal::Changed { expected, standing } => format!(
+                "{name}'s declaration {expected:x} no longer stands (now: {}); nothing started",
+                if standing.is_empty() {
+                    "none".to_owned()
+                } else {
+                    ids(standing)
+                }
+            ),
+            Refusal::AlreadyRealised { run } => format!(
+                "{name}'s standing declaration is already realised by run {run:x}; nothing \
+                 started"
+            ),
         }
     }
 }
 
+impl Spawned {
+    /// The declaration that stands for the zooid after the spawn.
+    pub fn declaration(&self) -> Id {
+        self.declaring.declaration
+    }
+}
+
 impl Spawn {
-    /// `zooid spawn`. Spawning a zooid is declaring it (JP, 29 Nov): its
-    /// brief and where it lives. A brief that differs from an existing named
-    /// zooid's is recorded first, as `zooid brief` records it. Then:
-    ///
-    /// - placed here, and no context of it runs: its context starts, and
-    ///   the launch records the declaration the run realises;
-    /// - placed here and running: the declaration is recorded, and nothing
-    ///   starts;
-    /// - placed on another host or on any host: the zooid's own facts and
-    ///   its declaration are recorded, and nothing starts. No context
-    ///   starts until a host that reads declarations takes it up.
-    ///
+    /// `zooid spawn`. Spawning a zooid is declaring it (JP, 29 and 30 Nov:
+    /// "spawn doesn't start a local process it just needs to be a zooid
+    /// declaration that the substrate schedules somewhere"): its brief, and
+    /// where and how it lives. It starts nothing, here included, and leaves a
+    /// running context alone. A brief that differs from an existing named
+    /// zooid's is recorded first, as `zooid brief` records it; a new zooid's
+    /// own facts (its brief and name) are recorded with its first
+    /// declaration. Here is this host's key, the same placement as naming it.
     /// Moving a zooid is spawning it again with another place; putting it
-    /// at rest is [`Spawn::despawn`].
+    /// at rest is [`Spawn::despawn`]; starting a context for a declaration
+    /// placed on this host is [`Spawn::realise`].
     pub fn spawn(&self, request: &SpawnRequest) -> Result<Spawned> {
         let spawner = self.active_persona(&request.spawner)?;
         let (place, host_label) = self.resolve_place(request.place)?;
         if place == Place::Rest {
             bail!("spawning places a zooid somewhere; `zooid despawn` puts one at rest");
-        }
-        let here = place.host() == Some(self.local_host()?);
-        if !here {
-            let given: Vec<&str> = [
-                ("--workdir", request.workdir.is_some()),
-                ("--effort", request.effort.is_some()),
-                ("--provider", request.provider.is_some()),
-                (
-                    "--cover",
-                    request.cover.percent.is_some() || request.cover.window.is_some(),
-                ),
-                ("--resident", request.resident),
-            ]
-            .into_iter()
-            .filter_map(|(flag, given)| given.then_some(flag))
-            .collect();
-            if !given.is_empty() {
-                bail!(
-                    "{} only shape(s) a context started on this host. A zooid that lives \
-                     elsewhere carries none of them in its declaration yet: the host that takes \
-                     it up chooses. Nothing was written",
-                    given.join(", ")
-                );
-            }
         }
         if let Some(name) = &request.name {
             super::given_name(name)?;
@@ -1096,7 +1228,9 @@ impl Spawn {
                 )
             })?,
             (None, None) => match &request.name {
-                Some(name) => bail!("{name} is a new zooid: spawning it needs its brief (--brief)"),
+                Some(name) => {
+                    bail!("{name} is a new zooid: spawning it needs its brief (--brief)")
+                }
                 None => bail!("without --name the brief names the zooid: pass --brief"),
             },
         };
@@ -1111,81 +1245,6 @@ impl Spawn {
             }
             _ => None,
         };
-        if here {
-            if let Some(view) = &existing {
-                let unit = super::unit_for(&view.name);
-                if let Ok(state) = self.unit_state(&unit) {
-                    if super::operations::is_running(&state) {
-                        let declaring = self.declare_zooid(
-                            view.id,
-                            place,
-                            host_label,
-                            &request.declare,
-                            spawner,
-                        )?;
-                        return Ok(Spawned::Declared {
-                            name: view.name.clone(),
-                            briefing,
-                            declaring,
-                            why: format!(
-                                "a context of it runs here (unit {unit} is {state}); its next \
-                                 context starts from what it declares then"
-                            ),
-                        });
-                    }
-                }
-            }
-            let latest = existing.as_ref().and_then(|view| view.runs.last());
-            let one = |values: &[String]| match values {
-                [value] => Some(value.clone()),
-                _ => None,
-            };
-            let workdir = match (&request.workdir, latest.and_then(|run| one(&run.workdir))) {
-                (Some(workdir), _) => workdir.clone(),
-                (None, Some(workdir)) => PathBuf::from(workdir),
-                (None, None) => bail!(
-                    "a context starting here needs a working directory (--workdir): {}",
-                    if latest.is_some() {
-                        "its latest run records none, or several"
-                    } else {
-                        "it has never run"
-                    }
-                ),
-            };
-            let effort = request
-                .effort
-                .clone()
-                .or_else(|| latest.and_then(|run| one(&run.effort)))
-                .unwrap_or_else(|| "high".to_owned());
-            let provider = match (request.provider, latest.and_then(|run| one(&run.provider))) {
-                (Some(provider), _) => provider,
-                (None, Some(name)) => Provider::parse(&name)?,
-                (None, None) => Provider::Claude,
-            };
-            let cover = match (request.cover.percent, request.cover.window, latest) {
-                (None, None, Some(run)) => super::operations::inherited_cover(run)?,
-                _ => request.cover,
-            };
-            let launched = self.run(&super::RunRequest {
-                brief,
-                workdir,
-                effort,
-                spawner: request.spawner.clone(),
-                provider,
-                cover,
-                zooid: super::ZooidWish {
-                    name: request.name.clone(),
-                    resident: request.resident,
-                    previous_context: None,
-                    declare: Some(request.declare.clone()),
-                },
-            })?;
-            return Ok(Spawned::Started {
-                briefing,
-                launched: Box::new(launched),
-            });
-        }
-        // It lives elsewhere: it exists here, and says so.
         let (zooid, name) = match &existing {
             Some(view) => (view.id, view.name.clone()),
             None => {
@@ -1199,18 +1258,176 @@ impl Spawn {
             }
         };
         let declaring = self.declare_zooid(zooid, place, host_label, &request.declare, spawner)?;
-        Ok(Spawned::Declared {
+        Ok(Spawned {
             name,
+            zooid,
             briefing,
             declaring,
-            why: match place {
-                Place::AnyHost => "it leaves the host open: no context starts until a host that \
-                                   reads declarations takes it up"
-                    .to_owned(),
-                _ => "it lives on another host: no context starts until that host takes it up"
-                    .to_owned(),
-            },
+            goal_note: None,
+            warnings: Vec::new(),
         })
+    }
+
+    /// `zooid realise`: start one context for the zooid `request.name`,
+    /// when its one standing declaration places it on this host, as
+    /// `zooid spawn` used to start one. The run starts from the zooid's brief
+    /// now and records the declaration it realises. Anything else is a
+    /// [`Refusal`] that starts and writes nothing. It is the one entry point
+    /// a host that reads declarations calls, and callable by hand while no
+    /// such host runs. `Err` is a failure: an unreadable store, an unknown
+    /// zooid, a launch that failed.
+    pub fn realise(&self, request: &RealiseRequest) -> Result<Realised> {
+        let host = self.local_host()?;
+        let view = self.show(&request.name)?;
+        if let Some(expected) = request.declaration {
+            let standing: Vec<Id> = view.declared.heads.iter().map(|head| head.id).collect();
+            if standing != [expected] {
+                return Ok(Realised::Refused(Refusal::Changed { expected, standing }));
+            }
+        }
+        let head = match view.declared.heads.as_slice() {
+            [head] => head,
+            [] => {
+                return Ok(Realised::Refused(Refusal::NotPlacedHere(
+                    "it declares nothing".to_owned(),
+                )))
+            }
+            several => {
+                return Ok(Realised::Refused(Refusal::NotPlacedHere(format!(
+                    "{} declarations stand and none follows the others",
+                    several.len()
+                ))))
+            }
+        };
+        match head.single_place() {
+            Ok(Place::Host(own)) if own == host => {}
+            Ok(Place::Rest) => {
+                return Ok(Realised::Refused(Refusal::AtRest {
+                    despawn: head.despawn,
+                }))
+            }
+            Ok(_) => {
+                return Ok(Realised::Refused(Refusal::NotPlacedHere(format!(
+                    "it declares {} (declaration {:x})",
+                    head.describe_place(),
+                    head.id
+                ))))
+            }
+            Err(why) => {
+                return Ok(Realised::Refused(Refusal::NotPlacedHere(format!(
+                    "{why:#}"
+                ))))
+            }
+        }
+        match head.model_spec.as_slice() {
+            [] => {}
+            [spec] => return Ok(Realised::Refused(Refusal::BindsModel(*spec))),
+            several => {
+                return Ok(Realised::Refused(Refusal::NotPlacedHere(format!(
+                    "declaration {:x} binds {} models",
+                    head.id,
+                    several.len()
+                ))))
+            }
+        }
+        let unit = super::unit_for(&view.name);
+        let state = self.unit_state(&unit)?;
+        if super::operations::is_running(&state) {
+            return Ok(Realised::Refused(Refusal::AlreadyRunning { unit, state }));
+        }
+        if request.first_only {
+            if let Some(run) = view.runs.iter().find(|run| run.realises.contains(&head.id)) {
+                return Ok(Realised::Refused(Refusal::AlreadyRealised { run: run.id }));
+            }
+        }
+        let brief = view.briefed.current_text.clone().ok_or_else(|| {
+            anyhow!(
+                "its brief {} is not here",
+                super::handle_text(view.briefed.current)
+            )
+        })?;
+        let latest = view.runs.last();
+        let one = |values: &[String]| match values {
+            [value] => Some(value.clone()),
+            _ => None,
+        };
+        let workdir = match (&request.workdir, latest.and_then(|run| one(&run.workdir))) {
+            (Some(workdir), _) => workdir.clone(),
+            (None, Some(workdir)) => PathBuf::from(workdir),
+            (None, None) => bail!(
+                "a context of {} needs a working directory (--workdir): {}",
+                view.name,
+                if latest.is_some() {
+                    "its latest run records none, or several"
+                } else {
+                    "it has never run"
+                }
+            ),
+        };
+        let effort = request
+            .effort
+            .clone()
+            .or_else(|| latest.and_then(|run| one(&run.effort)))
+            .unwrap_or_else(|| "high".to_owned());
+        let provider = match (request.provider, latest.and_then(|run| one(&run.provider))) {
+            (Some(provider), _) => provider,
+            (None, Some(name)) => Provider::parse(&name)?,
+            (None, None) => Provider::Claude,
+        };
+        let cover = match (request.cover.percent, request.cover.window, latest) {
+            (None, None, Some(run)) => super::operations::inherited_cover(run)?,
+            _ => request.cover,
+        };
+        let relations = Relations::with_storage(self.storage().clone());
+        let spawner = match (&request.spawner, latest.map(|run| run.spawner.as_slice())) {
+            (Some(spawner), _) => spawner.clone(),
+            (None, Some([spawner])) => relations.label(*spawner)?,
+            _ => match head.author.as_slice() {
+                [author] => relations.label(*author)?,
+                _ => bail!(
+                    "who {} messages when its context ends is unknown: its latest run names no \
+                     one spawner and its declaration no one author. Pass --spawner",
+                    view.name
+                ),
+            },
+        };
+        // A zooid born of a goal notes each realisation on it, as a goal
+        // launch always did.
+        let goal = match view.goal.as_slice() {
+            [goal] => {
+                let reading = crate::goals::Goals::with_storage(self.storage().clone())
+                    .reading(&format!("{goal:x}"))?;
+                let about = super::goal_brief(&reading, None).about;
+                Some((*goal, view.goal_revision.clone(), about))
+            }
+            _ => None,
+        };
+        let launched = match self.run_for_goal(
+            &super::RunRequest {
+                brief,
+                workdir,
+                effort,
+                spawner,
+                provider,
+                cover,
+                zooid: super::ZooidWish {
+                    name: Some(view.name.clone()),
+                    resident: request.resident,
+                    previous_context: None,
+                    declare: None,
+                    realising: Some(head.id),
+                    first_only: request.first_only,
+                },
+            },
+            goal,
+        ) {
+            Ok(launched) => launched,
+            Err(error) => match error.downcast::<Refused>() {
+                Ok(Refused(refusal)) => return Ok(Realised::Refused(refusal)),
+                Err(error) => return Err(error),
+            },
+        };
+        Ok(Realised::Started(Box::new(launched)))
     }
 
     /// The zooid named `name`, or `None` when no zooid has that name here.
@@ -1242,7 +1459,7 @@ fn own_host_label() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schemas::spawn::KIND_RUN;
+
     use crate::spawn::continuation::tests::{ctx, Archive};
     use crate::spawn::operations::render_show;
     use crate::spawn::LaunchConfig;
@@ -1906,7 +2123,7 @@ mod tests {
         )
         .unwrap();
         assert!(said.contains("its first here"), "{said}");
-        assert!(said.contains("nothing started here"), "{said}");
+        assert!(said.contains("nothing started"), "{said}");
         let view = f.spawn.show(&name).unwrap();
         let [head] = view.declared.heads.as_slice() else {
             panic!("{:?}", view.declared);

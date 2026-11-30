@@ -966,6 +966,14 @@ pub struct ZooidWish {
     /// context does: its run realises the standing declaration that places
     /// it here, when one does.
     pub declare: Option<super::declaration::DeclareWish>,
+    /// A realisation's guard, checked again under the zooid's lock just
+    /// before the unit starts: the declaration the run must realise. When
+    /// another stands, or none places the zooid here, nothing starts and the
+    /// error carries [`super::Refusal::Changed`].
+    pub realising: Option<Id>,
+    /// With `realising`: start nothing when a run already realises it
+    /// ([`super::Refusal::AlreadyRealised`]).
+    pub first_only: bool,
 }
 
 /// What a launch asks of its cover's size: `percent` of the worker's
@@ -979,19 +987,20 @@ pub struct CoverWish {
     pub window: Option<u64>,
 }
 
-/// Launch a zooid whose brief is rendered from a goal.
+/// Spawn (declare) a zooid whose brief is rendered from a goal.
 #[derive(Clone, Debug)]
 pub struct GoalRequest {
     /// The goal: an id or a unique id prefix.
     pub goal: String,
     /// The spawner's own instructions, appended to the rendered brief.
     pub extra: Option<String>,
-    pub workdir: PathBuf,
-    pub effort: String,
+    /// The zooid's name, for one named by hand.
+    pub name: Option<String>,
+    /// Where it lives.
+    pub place: super::PlaceWish,
+    /// The model it binds, a label, and why.
+    pub declare: super::DeclareWish,
     pub spawner: String,
-    pub provider: Provider,
-    pub cover: CoverWish,
-    pub zooid: ZooidWish,
 }
 
 /// What one launch runs from: the brief text, the memory tail's topic, and
@@ -1792,11 +1801,29 @@ impl Spawn {
     }
 
     /// Launch the zooid a brief names. Refuses while its persona is live.
+    /// The library's launch: `zooid realise` and the next context call it;
+    /// `zooid spawn` only declares.
     pub fn run(&self, request: &RunRequest) -> Result<Launched> {
+        self.run_for_goal(request, None)
+    }
+
+    /// [`Self::run`] for a zooid born of a goal: its id, the revision its
+    /// brief was rendered from, and the goal's tint (its title and purpose).
+    /// The run notes its launch on the goal, and its wake is tinted by the
+    /// goal rather than the brief's opening.
+    pub(super) fn run_for_goal(
+        &self,
+        request: &RunRequest,
+        goal: Option<(Id, Vec<Id>, String)>,
+    ) -> Result<Launched> {
+        let (goal, about) = match goal {
+            Some((goal, revision, about)) => (Some((goal, revision)), about),
+            None => (None, super::about(&request.brief).to_owned()),
+        };
         let brief = Brief {
-            about: super::about(&request.brief).to_owned(),
+            about,
             text: request.brief.clone(),
-            goal: None,
+            goal,
         };
         self.launch(
             brief,
@@ -1809,29 +1836,58 @@ impl Spawn {
         )
     }
 
-    /// Launch the zooid for a goal's current revision. The brief is
-    /// rendered from the goal ([`super::goal_brief`]); the spawn records the
-    /// goal and the revision, and the zooid notes its launch on the goal. The
-    /// goal's status is the zooid's to move: nothing here touches it.
-    pub fn goal(&self, request: &GoalRequest) -> Result<Launched> {
+    /// `zooid goal`: spawn the zooid for a goal's current revision, which
+    /// declares it and starts nothing, as [`Self::spawn`] does. The brief is
+    /// rendered from the goal ([`super::goal_brief`]); the zooid records the
+    /// goal and the revision, and the spawner notes the declaration on the
+    /// goal. Each realisation of it notes its run there too. The goal's
+    /// status is the zooid's to move: nothing here touches it.
+    pub fn goal(&self, request: &GoalRequest) -> Result<super::Spawned> {
         let reading = Goals::with_storage(self.storage.clone())
             .reading(&request.goal)
             .with_context(|| format!("read goal {}", request.goal))?;
         let rendered = super::goal_brief(&reading, request.extra.as_deref());
-        let brief = Brief {
-            text: rendered.text,
-            about: rendered.about,
-            goal: Some((reading.goal, rendered.revision)),
-        };
-        self.launch(
-            brief,
-            &request.workdir,
-            &request.effort,
-            &request.spawner,
-            request.provider,
-            request.cover,
-            &request.zooid,
-        )
+        let mut spawned = self.spawn(&super::SpawnRequest {
+            brief: Some(rendered.text),
+            name: request.name.clone(),
+            place: request.place,
+            declare: request.declare.clone(),
+            spawner: request.spawner.clone(),
+        })?;
+        let name = spawned.name.clone();
+        self.publish(super::goal_fragment(
+            spawned.zooid,
+            reading.goal,
+            &rendered.revision,
+        ))
+        .with_context(|| format!("{name} is declared, but its goal link was not recorded"))?;
+        let note = format!(
+            "spawned {name} from goal revision {}: declared ({}), and started when a host it is \
+             placed on realises it (`zooid realise {name}`). `zooid show {name}` reads it; the \
+             goal's status is {name}'s to move.",
+            rendered
+                .revision
+                .iter()
+                .map(|id| format!("{id:x}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            spawned.declaring.line(&name)
+        );
+        match Goals::with_storage(self.storage.clone()).note(
+            &format!("{:x}", reading.goal),
+            &note,
+            NoteOptions {
+                persona: Some(&request.spawner),
+                ..Default::default()
+            },
+        ) {
+            Ok(added) => spawned.goal_note = Some(added.note),
+            Err(error) => spawned.warnings.push(format!(
+                "{name} is declared, but noting it on goal {:x} failed: {error:#}",
+                reading.goal
+            )),
+        }
+        Ok(spawned)
     }
 
     /// Every collection route this launch resolves, as the environment
@@ -2382,6 +2438,31 @@ impl Spawn {
                 return fresh(format!("fresh: reading earlier runs failed: {error:#}"));
             }
         };
+        // A context ended on purpose, by a despawn or a rest, is not taken
+        // up again: only one interrupted mid-context is (CC, 30 Nov: a
+        // despawn is a goodbye, and nobody wanted a resume).
+        if let Some(since) = run
+            .started
+            .and_then(|at| at.try_from_inline::<(Epoch, Epoch)>().ok())
+            .map(|(from, _)| from)
+        {
+            match self.rested_since(spawn, since) {
+                Ok(Some(rest)) => {
+                    return fresh(format!(
+                        "fresh: it was put at rest (declaration {rest:x}) after its latest agy \
+                         run {:x} began, which ended that context",
+                        run.id
+                    ))
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return fresh(format!(
+                        "fresh: whether it was put at rest since its latest agy run began is \
+                         unknown: {error:#}"
+                    ))
+                }
+            }
+        }
         let conversations: Vec<&str> = run
             .source_locator
             .iter()
@@ -2861,6 +2942,21 @@ impl Spawn {
             Some(declaring) => Some(declaring.declaration),
             None => self.standing_here(spawn)?,
         };
+        if let Some(expected) = zooid.realising {
+            if realises != Some(expected) {
+                let standing = self.standing_heads(spawn)?;
+                return Err(anyhow!(super::declaration::Refused(
+                    super::Refusal::Changed { expected, standing }
+                )));
+            }
+            if zooid.first_only {
+                if let Some(run) = self.realised_by(spawn, expected)? {
+                    return Err(anyhow!(super::declaration::Refused(
+                        super::Refusal::AlreadyRealised { run }
+                    )));
+                }
+            }
+        }
         // Whether this launch made the persona live: only then does a launch
         // that never started retire it again. A launch adopts a live one: no
         // kind of zooid is special (JP, 29 Nov), so every persona outlives
@@ -4135,6 +4231,8 @@ impl Spawn {
                     resident: context.resident,
                     previous_context: Some(after),
                     declare: None,
+                    realising: None,
+                    first_only: false,
                 },
             };
             Ok(NextContext::Started(self.run(&request)?))
@@ -8022,6 +8120,8 @@ mod tests {
             resident: false,
             previous_context: Some(first.run),
             declare: None,
+            realising: None,
+            first_only: false,
         };
         let next = spawn.run(&request).unwrap();
         assert_eq!(next.name, first.name);
@@ -8175,6 +8275,8 @@ mod tests {
             resident: false,
             previous_context: Some(first.run),
             declare: None,
+            realising: None,
+            first_only: false,
         };
         let next = spawn.run(&request).unwrap();
         assert_eq!(newest_run(&spawn, &next).predecessor_end, [tail]);
@@ -11570,7 +11672,7 @@ mod tests {
     }
 
     #[test]
-    fn spawn_goal_renders_the_brief_records_the_revision_and_notes_the_launch() {
+    fn spawn_goal_renders_the_brief_records_the_revision_declares_and_notes_the_launch() {
         let f = fixture();
         let goals = Goals::with_storage(f.storage.clone());
         let parent = goals
@@ -11592,15 +11694,17 @@ mod tests {
         let request = GoalRequest {
             goal: goal_hex.clone(),
             extra: Some("Work in the lane.".to_owned()),
-            workdir: f.directory.path().join("lane"),
-            effort: "high".to_owned(),
+            name: None,
+            place: super::super::PlaceWish::Here,
+            declare: super::super::DeclareWish::default(),
             spawner: "agent-cc".to_owned(),
-            provider: Provider::Claude,
-            cover: CoverWish::default(),
-            zooid: ZooidWish::default(),
         };
-        let launched = f.spawn.goal(&request).unwrap();
-        let view = f.spawn.show(&launched.name).unwrap();
+        let spawned = f.spawn.goal(&request).unwrap();
+        // Spawning is declaring: nothing started.
+        assert!(f.launcher.started.lock().unwrap().is_empty());
+        assert!(spawned.warnings.is_empty(), "{:?}", spawned.warnings);
+        let view = f.spawn.show(&spawned.name).unwrap();
+        assert!(view.runs.is_empty());
         let brief = view.brief_text.clone().unwrap();
         assert!(brief.starts_with("# Goal: Build the widget\n"), "{brief}");
         assert!(brief.contains("The larger aim"));
@@ -11613,6 +11717,36 @@ mod tests {
         let mut expected = vec![goal.status_event, goal.note.unwrap()];
         expected.sort();
         assert_eq!(revision, expected);
+        // The spawner noted the declaration on the goal.
+        let declared = spawned.goal_note.expect("a declaration note");
+        let reading = goals.reading(&goal_hex).unwrap();
+        let declared_note = reading.notes.iter().find(|n| n.id == declared).unwrap();
+        assert!(
+            declared_note
+                .text
+                .starts_with(&format!("spawned {} from goal revision", spawned.name)),
+            "{}",
+            declared_note.text
+        );
+
+        // Realised here, the run notes its launch on the goal, as itself.
+        let super::super::Realised::Started(launched) = f
+            .spawn
+            .realise(&super::super::RealiseRequest {
+                name: spawned.name.clone(),
+                workdir: Some(f.directory.path().join("lane")),
+                effort: None,
+                provider: None,
+                cover: CoverWish::default(),
+                resident: false,
+                spawner: None,
+                declaration: Some(spawned.declaring.declaration),
+                first_only: true,
+            })
+            .unwrap()
+        else {
+            panic!("not realised")
+        };
         // The tint is the title and its purpose, not the brief's opening.
         let prompt = std::fs::read_to_string(
             f.launcher.started.lock().unwrap()[0]
@@ -11621,10 +11755,9 @@ mod tests {
         )
         .unwrap();
         assert!(prompt.contains("STUB-WAKE about Build the widget. Serves: The larger aim"));
-
-        // The zooid noted its launch on the goal, as itself.
         let note = launched.goal_note.expect("a launch note");
         assert!(launched.warnings.is_empty(), "{:?}", launched.warnings);
+        let view = f.spawn.show(&launched.name).unwrap();
         assert_eq!(view.runs[0].goal_note, [note]);
         let reading = goals.reading(&goal_hex).unwrap();
         let launch_note = reading.notes.iter().find(|n| n.id == note).unwrap();
@@ -11639,7 +11772,7 @@ mod tests {
         let after = goals.reading(&goal_hex).unwrap();
         assert_eq!(after.status, Some((goal.status_event, "doing".to_owned())));
 
-        // The launch note is a new revision: the same goal renders a new zooid.
+        // The notes are a new revision: the same goal renders a new zooid.
         let again = f.spawn.goal(&request).unwrap();
         assert_ne!(again.name, launched.name);
     }

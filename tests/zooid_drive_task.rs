@@ -1273,6 +1273,8 @@ impl LocalSpawn {
                     resident: false,
                     previous_context: Some(first.run),
                     declare: None,
+                    realising: None,
+                    first_only: false,
                 },
             ))
             .unwrap()

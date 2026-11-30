@@ -1,37 +1,56 @@
-//! Spawning is declaring (JP, 29 Nov): `zooid spawn` records where the
-//! zooid lives and starts its context only when it lives here and none
-//! runs; `zooid despawn` puts it at rest, whoever says it.
+//! Spawning is declaring (JP, 29 and 30 Nov): `zooid spawn` records where
+//! the zooid lives and starts nothing, here included; `zooid realise` starts
+//! a context for a zooid placed on this host; `zooid despawn` puts it at
+//! rest, whoever says it.
 use super::*;
-use crate::spawn::{DeclareWish, Place, PlaceWish, SpawnRequest, Spawned};
+use crate::spawn::{
+    DeclareWish, Place, PlaceWish, RealiseRequest, Realised, Refusal, SpawnRequest, Spawned,
+};
 
-fn wish(f: &Fixture, brief: Option<&str>, name: Option<&str>, place: PlaceWish) -> SpawnRequest {
-    let here = matches!(place, PlaceWish::Here);
+fn wish(brief: Option<&str>, name: Option<&str>, place: PlaceWish) -> SpawnRequest {
     SpawnRequest {
         brief: brief.map(str::to_owned),
         name: name.map(str::to_owned),
         place,
         declare: DeclareWish::default(),
-        workdir: here.then(|| f.directory.path().join("lane")),
-        effort: None,
-        provider: None,
-        cover: CoverWish::default(),
-        resident: false,
         spawner: "agent-cc".to_owned(),
     }
 }
 
-fn started(spawned: Spawned) -> (Option<crate::spawn::Briefing>, Launched) {
-    match spawned {
-        Spawned::Started { briefing, launched } => (briefing, *launched),
-        declared => panic!("nothing started: {declared:?}"),
+fn spawned(f: &Fixture, brief: Option<&str>, name: &str, place: PlaceWish) -> Spawned {
+    f.spawn.spawn(&wish(brief, Some(name), place)).unwrap()
+}
+
+fn realising(f: &Fixture, name: &str) -> RealiseRequest {
+    RealiseRequest {
+        name: name.to_owned(),
+        workdir: Some(f.directory.path().join("lane")),
+        effort: None,
+        provider: None,
+        cover: CoverWish::default(),
+        resident: false,
+        spawner: None,
+        declaration: None,
+        first_only: false,
     }
 }
 
-fn declared(spawned: Spawned) -> (crate::spawn::Declaring, String) {
-    match spawned {
-        Spawned::Declared { declaring, why, .. } => (declaring, why),
-        Spawned::Started { launched, .. } => panic!("{} started", launched.name),
+fn started(realised: Realised) -> Launched {
+    match realised {
+        Realised::Started(launched) => *launched,
+        Realised::Refused(refusal) => panic!("refused: {refusal:?}"),
     }
+}
+
+fn refused(realised: Realised) -> Refusal {
+    match realised {
+        Realised::Refused(refusal) => refusal,
+        Realised::Started(launched) => panic!("{} started", launched.name),
+    }
+}
+
+fn units(f: &Fixture) -> usize {
+    f.launcher.started.lock().unwrap().len()
 }
 
 /// Its one standing declaration.
@@ -43,174 +62,220 @@ fn head(f: &Fixture, name: &str) -> crate::spawn::Declaration {
     head.clone()
 }
 
-/// The zooid at rest by its spawner, and its run settled, so a later spawn
-/// starts a context again.
-fn rest(f: &Fixture, name: &str, launched: &Launched) {
+/// The facts a declaration's identity is made of, and nothing signed or
+/// timed: what two ways of saying the same placement must agree on.
+fn placement(head: &crate::spawn::Declaration) -> (Vec<Id>, Vec<HostKey>, Vec<Id>, Vec<Id>) {
+    (
+        head.zooid.clone(),
+        head.host.clone(),
+        head.place.clone(),
+        head.model_spec.clone(),
+    )
+}
+
+#[test]
+fn spawning_here_declares_and_starts_nothing() {
+    let f = fixture();
+    let here = f.spawn.local_host().unwrap();
+    let said = spawned(&f, Some("Declared task."), "decl-here", PlaceWish::Here);
+    assert!(!said.declaring.already);
+    assert_eq!(units(&f), 0, "a spawn started a unit");
+    assert!(f.launcher.waiters.lock().unwrap().is_empty());
+    let view = f.spawn.show("decl-here").unwrap();
+    assert!(view.runs.is_empty());
+    let standing = head(&f, "decl-here");
+    assert_eq!(standing.id, said.declaration());
+    assert_eq!(standing.single_place().unwrap(), Place::Host(here));
+    // Spawning it again the same way writes nothing.
+    let again = spawned(&f, None, "decl-here", PlaceWish::Here);
+    assert!(again.declaring.already);
+    assert_eq!(units(&f), 0);
+}
+
+#[test]
+fn here_is_the_same_placement_as_this_hosts_key() {
+    let f = fixture();
+    let key = f.spawn.local_host().unwrap();
+    let by_default = spawned(
+        &f,
+        Some("Placed by default."),
+        "decl-default",
+        PlaceWish::Here,
+    );
+    let by_key = spawned(
+        &f,
+        Some("Placed by key."),
+        "decl-key",
+        PlaceWish::At(Place::Host(key)),
+    );
+    let (default_head, key_head) = (head(&f, "decl-default"), head(&f, "decl-key"));
+    let (mut a, mut b) = (placement(&default_head), placement(&key_head));
+    assert_ne!(a.0, b.0, "two zooids");
+    (a.0, b.0) = (vec![], vec![]);
+    assert_eq!(a, b);
+    assert_eq!(key_head.host_label, default_head.host_label);
+    // And for one zooid: naming the key after --here declares nothing new.
+    let same = spawned(&f, None, "decl-default", PlaceWish::At(Place::Host(key)));
+    assert!(same.declaring.already);
+    assert_eq!(same.declaring.declaration, by_default.declaring.declaration);
+    // Both are realised by the one entry point, and nothing else.
+    started(f.spawn.realise(&realising(&f, "decl-default")).unwrap());
+    // The fake systemd has one state for every unit.
+    *f.launcher.state.lock().unwrap() = "inactive".to_owned();
+    started(f.spawn.realise(&realising(&f, "decl-key")).unwrap());
+    assert_eq!(units(&f), 2);
+    let _ = by_key;
+}
+
+#[test]
+fn realising_starts_one_context_for_a_zooid_placed_here_and_none_otherwise() {
+    let f = fixture();
+    spawned(&f, Some("Lives here."), "decl-real", PlaceWish::Here);
+    let launched = started(f.spawn.realise(&realising(&f, "decl-real")).unwrap());
+    assert_eq!(units(&f), 1);
+    let standing = head(&f, "decl-real");
+    assert_eq!(launched.realises, Some(standing.id));
+    assert!(launched.declaring.is_none(), "realising declares nothing");
+    let view = f.spawn.show("decl-real").unwrap();
+    assert_eq!(view.runs[0].realises, vec![standing.id]);
+    // While it runs, a second realisation starts nothing.
+    assert!(matches!(
+        refused(f.spawn.realise(&realising(&f, "decl-real")).unwrap()),
+        Refusal::AlreadyRunning { .. }
+    ));
+    assert_eq!(units(&f), 1);
+    // The fake systemd has one state for every unit.
+    *f.launcher.state.lock().unwrap() = "inactive".to_owned();
+
+    // Placed elsewhere, on any host, at rest, or bound to a model: nothing.
+    let far = Inline::new([42; 32]);
+    spawned(
+        &f,
+        Some("Lives far."),
+        "decl-far",
+        PlaceWish::At(Place::Host(far)),
+    );
+    spawned(
+        &f,
+        Some("Lives open."),
+        "decl-open",
+        PlaceWish::At(Place::AnyHost),
+    );
+    spawned(&f, Some("Rests."), "decl-rests", PlaceWish::Here);
     f.spawn
         .despawn(&crate::spawn::DespawnRequest {
-            name: name.to_owned(),
+            name: "decl-rests".to_owned(),
             persona: "agent-cc".to_owned(),
             report: None,
             reason: None,
         })
         .unwrap();
-    *f.launcher.state.lock().unwrap() = "inactive".to_owned();
-    f.settle(name, launched).unwrap();
+    let mut bound = wish(Some("Bound."), Some("decl-bound"), PlaceWish::Here);
+    bound.declare.model_spec = Some(Id::new([7; 16]).unwrap());
+    f.spawn.spawn(&bound).unwrap();
+    for name in ["decl-far", "decl-open"] {
+        let refusal = refused(f.spawn.realise(&realising(&f, name)).unwrap());
+        assert!(
+            matches!(refusal, Refusal::NotPlacedHere(_)),
+            "{name}: {refusal:?}"
+        );
+    }
+    assert!(matches!(
+        refused(f.spawn.realise(&realising(&f, "decl-rests")).unwrap()),
+        Refusal::AtRest { despawn: true }
+    ));
+    assert_eq!(
+        refused(f.spawn.realise(&realising(&f, "decl-bound")).unwrap()),
+        Refusal::BindsModel(Id::new([7; 16]).unwrap())
+    );
+    assert_eq!(units(&f), 1, "only the zooid placed here started");
 }
 
 #[test]
-fn spawning_here_declares_it_and_the_run_realises_that_declaration() {
+fn a_node_can_ask_for_exactly_the_declaration_it_saw_and_a_first_context_only() {
     let f = fixture();
-    let here = f.spawn.local_host().unwrap();
-    let (_, launched) = started(
-        f.spawn
-            .spawn(&wish(
-                &f,
-                Some("Declared task."),
-                Some("decl-here"),
-                PlaceWish::Here,
-            ))
-            .unwrap(),
-    );
-    let declaring = launched.declaring.clone().expect("the launch declared");
-    assert!(!declaring.already);
-    assert_eq!(launched.realises, Some(declaring.declaration));
-    let standing = head(&f, "decl-here");
-    assert_eq!(standing.id, declaring.declaration);
-    assert_eq!(standing.single_place().unwrap(), Place::Host(here));
-    let view = f.spawn.show("decl-here").unwrap();
+    let first = spawned(&f, Some("Node task."), "decl-node", PlaceWish::Here);
+    // A successor the node has not seen: the old observation starts nothing.
+    let moved = spawned(&f, None, "decl-node", PlaceWish::At(Place::AnyHost));
+    let mut request = realising(&f, "decl-node");
+    request.declaration = Some(first.declaration());
     assert_eq!(
-        view.runs.last().unwrap().realises,
-        vec![declaring.declaration]
+        refused(f.spawn.realise(&request).unwrap()),
+        Refusal::Changed {
+            expected: first.declaration(),
+            standing: vec![moved.declaration()],
+        }
     );
+    // Placed here again, realised once; after it ends, a first-only call
+    // starts nothing more.
+    let back = spawned(&f, None, "decl-node", PlaceWish::Here);
+    request.declaration = Some(back.declaration());
+    request.first_only = true;
+    let launched = started(f.spawn.realise(&request).unwrap());
+    *f.launcher.state.lock().unwrap() = "inactive".to_owned();
+    assert_eq!(
+        refused(f.spawn.realise(&request).unwrap()),
+        Refusal::AlreadyRealised { run: launched.run }
+    );
+    assert_eq!(units(&f), 1);
+}
 
-    // At rest, then spawned again by name alone: no brief and no workdir
-    // needed, its latest run's are used, and it lives here again.
-    rest(&f, "decl-here", &launched);
-    assert_eq!(head(&f, "decl-here").single_place().unwrap(), Place::Rest);
-    let mut again = wish(&f, None, Some("decl-here"), PlaceWish::Here);
-    again.workdir = None;
-    let (briefing, second) = started(f.spawn.spawn(&again).unwrap());
-    assert!(briefing.is_none());
-    assert_eq!(f.launcher.started.lock().unwrap().len(), 2);
-    let standing = head(&f, "decl-here");
-    assert_eq!(standing.single_place().unwrap(), Place::Host(here));
-    assert_eq!(second.realises, Some(standing.id));
-    let view = f.spawn.show("decl-here").unwrap();
-    assert_eq!(view.runs.len(), 2);
+#[test]
+fn spawning_a_running_zooid_leaves_its_context_alone() {
+    let f = fixture();
+    spawned(&f, Some("Running task."), "decl-running", PlaceWish::Here);
+    let launched = started(f.spawn.realise(&realising(&f, "decl-running")).unwrap());
+    let state = f.launcher.state.lock().unwrap().clone();
+    let elsewhere = spawned(&f, None, "decl-running", PlaceWish::At(Place::AnyHost));
+    assert!(!elsewhere.declaring.already);
+    assert_eq!(
+        elsewhere.declaring.follows,
+        vec![launched.realises.unwrap()]
+    );
+    let mut bound = wish(
+        Some("Running task, revised."),
+        Some("decl-running"),
+        PlaceWish::Here,
+    );
+    bound.declare.model_spec = Some(Id::new([9; 16]).unwrap());
+    let rebriefed = f.spawn.spawn(&bound).unwrap();
+    assert!(rebriefed.briefing.is_some());
+    assert_eq!(units(&f), 1, "nothing started or restarted");
+    assert_eq!(
+        *f.launcher.state.lock().unwrap(),
+        state,
+        "its unit untouched"
+    );
+    let view = f.spawn.show("decl-running").unwrap();
+    assert_eq!(view.runs.len(), 1);
+    assert!(!view.runs[0].ended());
+    assert_eq!(
+        view.runs[0].brief,
+        vec![crate::spawn::text_handle("Running task.")]
+    );
+}
+
+#[test]
+fn spawning_with_another_brief_records_it_and_the_next_realisation_starts_from_it() {
+    let f = fixture();
+    spawned(&f, Some("First brief."), "decl-brief", PlaceWish::Here);
+    let first = started(f.spawn.realise(&realising(&f, "decl-brief")).unwrap());
+    *f.launcher.state.lock().unwrap() = "inactive".to_owned();
+    f.settle("decl-brief", &first).unwrap();
+    let said = spawned(&f, Some("Second brief."), "decl-brief", PlaceWish::Here);
+    let briefing = said.briefing.expect("a brief revision was recorded");
+    assert!(!briefing.already);
+    assert!(said.declaring.already, "the place did not change");
+    // Realised again with no flags: its latest run's workdir and provider.
+    let mut bare = realising(&f, "decl-brief");
+    bare.workdir = None;
+    let second = started(f.spawn.realise(&bare).unwrap());
+    assert_eq!(second.brief, crate::spawn::text_handle("Second brief."));
+    assert_eq!(second.spawn, first.spawn, "still the same zooid");
+    let view = f.spawn.show("decl-brief").unwrap();
     assert_eq!(view.runs[1].workdir, view.runs[0].workdir);
     assert_eq!(view.runs[1].provider, vec!["claude".to_owned()]);
-}
-
-#[test]
-fn spawning_elsewhere_declares_it_and_starts_nothing() {
-    let f = fixture();
-    let (declaring, why) = declared(
-        f.spawn
-            .spawn(&wish(
-                &f,
-                Some("Open task."),
-                Some("decl-open"),
-                PlaceWish::At(Place::AnyHost),
-            ))
-            .unwrap(),
-    );
-    assert!(why.contains("no context starts"), "{why}");
-    assert!(f.launcher.started.lock().unwrap().is_empty());
-    let view = f.spawn.show("decl-open").unwrap();
-    assert!(view.runs.is_empty());
-    assert_eq!(
-        head(&f, "decl-open").single_place().unwrap(),
-        Place::AnyHost
-    );
-
-    // Moving it is spawning it again with another place: no brief needed.
-    let far = Inline::new([42; 32]);
-    let (moved, _) = declared(
-        f.spawn
-            .spawn(&wish(
-                &f,
-                None,
-                Some("decl-open"),
-                PlaceWish::At(Place::Host(far)),
-            ))
-            .unwrap(),
-    );
-    assert_eq!(moved.follows, vec![declaring.declaration]);
-    assert_eq!(
-        head(&f, "decl-open").single_place().unwrap(),
-        Place::Host(far)
-    );
-
-    // Shaping a context here is refused for a zooid that lives elsewhere,
-    // and nothing is written.
-    let mut shaped = wish(&f, None, Some("decl-open"), PlaceWish::At(Place::AnyHost));
-    shaped.workdir = Some(f.directory.path().join("lane"));
-    shaped.provider = Some(Provider::Codex);
-    let error = f.spawn.spawn(&shaped).unwrap_err().to_string();
-    assert!(error.contains("--workdir, --provider"), "{error}");
-    assert_eq!(head(&f, "decl-open").id, moved.declaration);
-    assert!(f.launcher.started.lock().unwrap().is_empty());
-}
-
-#[test]
-fn spawning_a_running_zooid_declares_and_starts_nothing() {
-    let f = fixture();
-    let (_, launched) = started(
-        f.spawn
-            .spawn(&wish(
-                &f,
-                Some("Running task."),
-                Some("decl-running"),
-                PlaceWish::Here,
-            ))
-            .unwrap(),
-    );
-    let mut bound = wish(&f, None, Some("decl-running"), PlaceWish::Here);
-    bound.declare.model_spec = Some(Id::new([7; 16]).unwrap());
-    let (declaring, why) = declared(f.spawn.spawn(&bound).unwrap());
-    assert!(why.contains("runs here"), "{why}");
-    assert_eq!(declaring.follows, vec![launched.realises.unwrap()]);
-    assert_eq!(
-        head(&f, "decl-running").model_spec,
-        vec![Id::new([7; 16]).unwrap()]
-    );
-    assert_eq!(f.launcher.started.lock().unwrap().len(), 1);
-}
-
-#[test]
-fn spawning_with_another_brief_records_it_in_the_lineage_first() {
-    let f = fixture();
-    let (_, first) = started(
-        f.spawn
-            .spawn(&wish(
-                &f,
-                Some("First brief."),
-                Some("decl-brief"),
-                PlaceWish::Here,
-            ))
-            .unwrap(),
-    );
-    rest(&f, "decl-brief", &first);
-    let (briefing, second) = started(
-        f.spawn
-            .spawn(&wish(
-                &f,
-                Some("Second brief."),
-                Some("decl-brief"),
-                PlaceWish::Here,
-            ))
-            .unwrap(),
-    );
-    let briefing = briefing.expect("a brief revision was recorded");
-    assert!(!briefing.already);
-    assert_eq!(second.brief, crate::spawn::text_handle("Second brief."));
-    let view = f.spawn.show("decl-brief").unwrap();
-    assert_eq!(
-        view.briefed.current,
-        crate::spawn::text_handle("Second brief.")
-    );
-    assert_eq!(view.id, first.spawn, "still the same zooid");
+    assert_eq!(view.runs[1].spawner, view.runs[0].spawner);
 }
 
 #[test]
@@ -218,20 +283,19 @@ fn a_spawn_needs_a_brief_unless_it_names_an_existing_zooid() {
     let f = fixture();
     let error = f
         .spawn
-        .spawn(&wish(&f, None, None, PlaceWish::Here))
+        .spawn(&wish(None, None, PlaceWish::Here))
         .unwrap_err()
         .to_string();
     assert!(error.contains("--brief"), "{error}");
     let error = f
         .spawn
-        .spawn(&wish(&f, None, Some("decl-new"), PlaceWish::Here))
+        .spawn(&wish(None, Some("decl-new"), PlaceWish::Here))
         .unwrap_err()
         .to_string();
     assert!(error.contains("new zooid"), "{error}");
     let error = f
         .spawn
         .spawn(&wish(
-            &f,
             Some("Rest."),
             Some("decl-rest"),
             PlaceWish::At(Place::Rest),
@@ -239,22 +303,20 @@ fn a_spawn_needs_a_brief_unless_it_names_an_existing_zooid() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("zooid despawn"), "{error}");
-    assert!(f.launcher.started.lock().unwrap().is_empty());
+    // A zooid that never ran needs a workdir to be realised.
+    spawned(&f, Some("No workdir."), "decl-nowhere", PlaceWish::Here);
+    let mut bare = realising(&f, "decl-nowhere");
+    bare.workdir = None;
+    let error = f.spawn.realise(&bare).unwrap_err().to_string();
+    assert!(error.contains("--workdir"), "{error}");
+    assert_eq!(units(&f), 0);
 }
 
 #[test]
 fn anyone_else_despawning_puts_it_at_rest_without_a_report() {
     let f = fixture();
-    started(
-        f.spawn
-            .spawn(&wish(
-                &f,
-                Some("Other's task."),
-                Some("decl-other"),
-                PlaceWish::Here,
-            ))
-            .unwrap(),
-    );
+    spawned(&f, Some("Other's task."), "decl-other", PlaceWish::Here);
+    started(f.spawn.realise(&realising(&f, "decl-other")).unwrap());
     add_person(&f, "agent-sol");
     let despawn = |report: Option<&str>, reason: Option<&str>| {
         f.spawn.despawn(&crate::spawn::DespawnRequest {
@@ -272,44 +334,114 @@ fn anyone_else_despawning_puts_it_at_rest_without_a_report() {
     assert_eq!(standing.single_place().unwrap(), Place::Rest);
     assert!(!standing.despawn);
     assert_eq!(standing.reason, vec!["the box is needed".to_owned()]);
-    let again = despawn(None, None).unwrap();
-    assert!(again.already);
+    assert!(despawn(None, None).unwrap().already);
 }
 
 #[test]
-fn a_run_that_declares_nothing_realises_the_declaration_that_places_it_here() {
+fn a_next_context_declares_nothing_and_realises_the_declaration_that_places_it_here() {
     let f = fixture();
-    let (_, first) = started(
-        f.spawn
-            .spawn(&wish(
-                &f,
-                Some("Next context task."),
-                Some("decl-next"),
-                PlaceWish::Here,
-            ))
-            .unwrap(),
-    );
-    rest(&f, "decl-next", &first);
-    let here = f
-        .spawn
-        .declare(&crate::spawn::DeclareRequest {
-            name: "decl-next".to_owned(),
-            place: PlaceWish::Here,
-            model_spec: None,
-            model_label: None,
-            reason: None,
-            persona: "agent-cc".to_owned(),
-        })
-        .unwrap();
+    let said = spawned(&f, Some("Next context task."), "decl-next", PlaceWish::Here);
     let launched = f
         .spawn
         .run(&named(&f, "Next context task.", "decl-next", false))
         .unwrap();
     assert!(launched.declaring.is_none());
-    assert_eq!(launched.realises, Some(here.declaration));
+    assert_eq!(launched.realises, Some(said.declaration()));
     assert_eq!(
         head(&f, "decl-next").id,
-        here.declaration,
-        "it declared nothing new"
+        said.declaration(),
+        "nothing new declared"
     );
+}
+
+#[test]
+fn the_launch_checks_the_realised_declaration_again_under_the_zooid_lock() {
+    let f = fixture();
+    let first = spawned(&f, Some("Raced task."), "decl-raced", PlaceWish::Here);
+    // A move lands between a realiser's first look and its launch.
+    spawned(&f, None, "decl-raced", PlaceWish::At(Place::AnyHost));
+    let mut request = named(&f, "Raced task.", "decl-raced", false);
+    request.zooid.realising = Some(first.declaration());
+    let error = f.spawn.run(&request).unwrap_err();
+    let refused = error
+        .downcast_ref::<crate::spawn::declaration::Refused>()
+        .unwrap_or_else(|| panic!("{error:#}"));
+    assert!(
+        matches!(refused.0, Refusal::Changed { .. }),
+        "{:?}",
+        refused.0
+    );
+    // Placed here again and realised once: a first-only launch of the same
+    // declaration starts nothing more.
+    let back = spawned(&f, None, "decl-raced", PlaceWish::Here);
+    request.zooid.realising = Some(back.declaration());
+    request.zooid.first_only = true;
+    let launched = f.spawn.run(&request).unwrap();
+    assert_eq!(launched.realises, Some(back.declaration()));
+    *f.launcher.state.lock().unwrap() = "inactive".to_owned();
+    f.settle("decl-raced", &launched).unwrap();
+    let error = f.spawn.run(&request).unwrap_err();
+    let refused = error
+        .downcast_ref::<crate::spawn::declaration::Refused>()
+        .unwrap_or_else(|| panic!("{error:#}"));
+    assert_eq!(refused.0, Refusal::AlreadyRealised { run: launched.run });
+    assert_eq!(units(&f), 1);
+}
+
+#[test]
+fn a_context_ended_by_a_despawn_is_not_resumed_and_one_only_interrupted_is() {
+    let f = fixture();
+    for (name, rest) in [("decl-agy-bye", true), ("decl-agy-cut", false)] {
+        spawned(
+            &f,
+            Some(&format!("Agy task {name}.")),
+            name,
+            PlaceWish::Here,
+        );
+        let mut request = realising(&f, name);
+        request.provider = Some(Provider::Agy);
+        let first = started(f.spawn.realise(&request).unwrap());
+        agy_ran(
+            &agy_home_of(&f, name),
+            &first.report,
+            "c-1",
+            &[50_000, 120_000],
+        );
+        if rest {
+            f.spawn
+                .despawn(&crate::spawn::DespawnRequest {
+                    name: name.to_owned(),
+                    persona: name.to_owned(),
+                    report: None,
+                    reason: None,
+                })
+                .unwrap();
+        }
+        set_unit(&f, "inactive");
+        settle_as(&f, &first, clean()).unwrap();
+        spawned(&f, None, name, PlaceWish::Here);
+        let mut bare = realising(&f, name);
+        bare.workdir = None;
+        let second = started(f.spawn.realise(&bare).unwrap());
+        assert_eq!(
+            second.provider,
+            Provider::Agy,
+            "{name}: its latest run's provider"
+        );
+        if rest {
+            assert_eq!(second.agy_resume.conversation, None, "{name}");
+            assert!(
+                second.agy_resume.reason.contains("put at rest"),
+                "{name}: {}",
+                second.agy_resume.reason
+            );
+        } else {
+            assert_eq!(
+                second.agy_resume.conversation.as_deref(),
+                Some("c-1"),
+                "{name}"
+            );
+        }
+        set_unit(&f, "inactive");
+    }
 }
