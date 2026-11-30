@@ -278,7 +278,9 @@ fn validate_persona(persona: &str) -> Result<()> {
 
 #[path = "conversation.rs"]
 mod conversation;
-pub(crate) use conversation::{conversation_nodes, order_nodes};
+pub(crate) use conversation::{
+    conversation_nodes, order_nodes, timed_ancestry, timed_conversation, utc,
+};
 
 #[cfg(test)]
 use crate::storage::FactView;

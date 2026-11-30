@@ -193,3 +193,212 @@ fn hosted_rollover_keeps_normal_error_and_operator_stops_distinct() {
         assert!(f.launcher.waiters.lock().unwrap().is_empty());
     }
 }
+
+/// A Claude transcript of timed turns, `(uuid, parent, role, at, text)`.
+fn claude_timed_transcript(
+    f: &Fixture,
+    session: &str,
+    turns: &[(&str, Option<&str>, &str, Epoch, &str)],
+) {
+    let project = f.directory.path().join("claude-projects/-lane");
+    std::fs::create_dir_all(&project).unwrap();
+    let mut contents = String::new();
+    for (uuid, parent, role, at, text) in turns {
+        let (year, month, day, hour, minute, second, nanos) =
+            Epoch::from_tai_duration(at.to_tai_duration()).to_gregorian_utc();
+        let millis = nanos / 1_000_000;
+        let at =
+            format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}");
+        let message = match *role {
+            "user" => json!({"role": "user", "content": text}),
+            _ => json!({
+                "role": "assistant", "model": "claude-opus-5-5",
+                "content": [{"type": "text", "text": text}], "usage": {"input_tokens": 2}
+            }),
+        };
+        contents.push_str(
+            &json!({
+                "type": role, "sessionId": session, "uuid": uuid, "parentUuid": parent,
+                "timestamp": format!("{at}Z"), "message": message,
+            })
+            .to_string(),
+        );
+        contents.push('\n');
+    }
+    std::fs::write(project.join(format!("{session}.jsonl")), contents).unwrap();
+}
+
+/// The archived node a source record with `uuid` of `session` became.
+fn node_of(f: &Fixture, session: &str, text: &str) -> Id {
+    let thread = archive_thread(f, &format!("session/{session}"));
+    assert!(thread.contains(text), "{thread}");
+    let nodes = crate::spawn::operations::observe_scope(
+        &f.storage,
+        crate::schemas::blockdag::DEFAULT_SCOPE_ID,
+        "Archive",
+        |facts, reader, _| {
+            use crate::schemas::blockdag as archive_schema;
+            let found: std::collections::BTreeSet<Id> = find!(
+                (node: Id, handle: TextHandle),
+                pattern!(facts, [
+                    { ?node @ archive_schema::block::holds: _?fact },
+                    { _?fact @ archive_schema::content_fact::payload: ?handle }
+                ])
+            )
+            .filter(|(_, handle)| read_text(reader, *handle).is_some_and(|stored| stored == text))
+            .map(|(node, _)| node)
+            .collect();
+            Ok(found.into_iter().collect::<Vec<_>>())
+        },
+    )
+    .unwrap();
+    let [node] = nodes.as_slice() else {
+        panic!("{} nodes hold {text:?}", nodes.len());
+    };
+    *node
+}
+
+fn tick() -> Epoch {
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    crate::clock::now().unwrap()
+}
+
+/// A next life is told where its predecessor's journal stopped, as a
+/// starting hint: the newest memory the predecessor wrote in its life, and
+/// the first archived node after it. A sparse late memory leaves an earlier
+/// turn unwritten, so the section still names the whole life and its
+/// conversation. A predecessor that wrote no memory is told as such.
+#[test]
+fn a_next_life_is_told_where_its_predecessors_journal_stopped_as_a_hint() {
+    for remembers in [true, false] {
+        let f = fixture();
+        let first = f
+            .spawn
+            .run(&f.request("A hosted life that writes one late memory."))
+            .unwrap();
+        let session = claude_session_in_script(&f, &first).unwrap();
+        let early = tick();
+        let early_reply = tick();
+        let memory_start = tick();
+        let memory_end = tick();
+        let late = tick();
+        let late_reply = tick();
+        claude_timed_transcript(
+            &f,
+            &session,
+            &[
+                (
+                    "u1",
+                    None,
+                    "user",
+                    early,
+                    "an earlier decision, never remembered",
+                ),
+                ("a1", Some("u1"), "assistant", early_reply, "decided early"),
+                ("u2", Some("a1"), "user", late, "a turn after the memory"),
+                ("a2", Some("u2"), "assistant", late_reply, "the last reply"),
+            ],
+        );
+        let memory = remembers.then(|| {
+            crate::memory::Memory::with_storage(f.storage.clone())
+                .create_by(
+                    "A late memory of this life.",
+                    Some((memory_start, memory_end)),
+                    &[],
+                    Some(&first.name),
+                )
+                .unwrap()
+        });
+        // A memory the same persona wrote before this life is not its stop.
+        claude_result(&first, &session, "prompt_too_long", true);
+        set_unit(&f, "inactive");
+        settle_as(&f, &first, provider_failure()).unwrap();
+        let after = node_of(&f, &session, "a turn after the memory");
+
+        let NextLife::Started(second) = next(&f, &first.name, first.run).unwrap() else {
+            panic!("no successor");
+        };
+        let prompt = std::fs::read_to_string(second.report.with_extension("prompt")).unwrap();
+        let section = &prompt[prompt.find("## Your previous life").unwrap()..];
+        let section = &section[..section.find("# Brief").unwrap_or(section.len())];
+        // The exact conversation and the whole life stay named.
+        let locator = format!("session/{session}");
+        assert!(
+            section.contains(&format!("archive thread {locator}")),
+            "{section}"
+        );
+        let run = f
+            .spawn
+            .show(&first.name)
+            .unwrap()
+            .runs
+            .into_iter()
+            .find(|run| run.id == first.run)
+            .unwrap();
+        let (life_start, _) = run
+            .started
+            .unwrap()
+            .try_from_inline::<(Epoch, Epoch)>()
+            .unwrap();
+        assert!(
+            section.contains(&{
+                let (year, month, day, hour, minute, second, _) =
+                    Epoch::from_tai_duration(life_start.to_tai_duration()).to_gregorian_utc();
+                format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+            }),
+            "the life's start: {section}"
+        );
+        match memory {
+            Some(memory) => {
+                assert!(section.contains(&format!("{:x}", memory.id)), "{section}");
+                assert!(section.contains(&format!("{after:X}")), "{section}");
+                assert!(section.contains("a starting hint"), "{section}");
+                assert!(
+                    section.contains("earlier in the life"),
+                    "an earlier turn may be unwritten: {section}"
+                );
+            }
+            None => {
+                assert!(
+                    section.contains("wrote no memory in that life"),
+                    "{section}"
+                );
+                assert!(!section.contains(&format!("{after:X}")), "{section}");
+            }
+        }
+    }
+}
+
+/// A next life asks for the cover its predecessor asked for: the same
+/// share of the same window, so the same journal budget.
+#[test]
+fn a_next_life_keeps_its_predecessors_cover_sizing() {
+    let f = fixture_rendering(filled(1_000));
+    let mut request = f.request("A sized hosted life.");
+    request.cover = CoverWish {
+        percent: Some(20.0),
+        window: Some(100_000),
+    };
+    let first = f.spawn.run(&request).unwrap();
+    let budget = first
+        .cover
+        .as_ref()
+        .expect("a sized first life")
+        .memory_budget;
+    let session = claude_session_in_script(&f, &first).unwrap();
+    claude_transcript(&f, &session, TEXT);
+    claude_result(&first, &session, "prompt_too_long", true);
+    set_unit(&f, "inactive");
+    settle_as(&f, &first, provider_failure()).unwrap();
+    let NextLife::Started(second) = next(&f, &first.name, first.run).unwrap() else {
+        panic!("no successor");
+    };
+    let cover = second
+        .cover
+        .as_ref()
+        .expect("the next life sized its cover");
+    assert_eq!(cover.percent, 20.0);
+    assert_eq!(cover.window, Some(100_000));
+    assert_eq!(cover.window_source, "--window");
+    assert_eq!(cover.memory_budget, budget);
+}

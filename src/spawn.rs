@@ -35,11 +35,11 @@ pub use declaration::{
     Despawning, Place, PlaceWish, Placed, Placement, Standing,
 };
 pub use operations::{
-    choose_provider, inbox_failure, next_life_due, CoverWish, FeedEnd, FeedRequest, GoalRequest,
-    InboxAnswer, InboxHook, InboxRequest, LaunchConfig, Launched, Launcher, LibraryRenderer,
-    NewsItem, NewsSource, NextLife, OrientNews, Provider, Renderer, RequestView, RunRequest,
-    RunView, SettleRequest, Settled, Spawn, SpawnView, SystemdLauncher, UnitSpec, WaiterSpec,
-    ZooidWish,
+    choose_provider, inbox_failure, life_span, next_life_due, CoverWish, FeedEnd, FeedRequest,
+    GoalRequest, InboxAnswer, InboxHook, InboxRequest, LaunchConfig, Launched, Launcher,
+    LibraryRenderer, NewsItem, NewsSource, NextLife, OrientNews, Provider, Renderer, RequestView,
+    RunRequest, RunView, SettleRequest, Settled, Spawn, SpawnView, SystemdLauncher, UnitSpec,
+    WaiterSpec, ZooidWish,
 };
 
 use anyhow::{bail, Result};
@@ -560,12 +560,39 @@ pub fn preamble(
     text
 }
 
-/// The life a zooid's next life follows: its run and the conversation
-/// the run recorded, as the archive locates it (`session/<id>`).
+/// The life a zooid's next life follows: its run, the conversation the run
+/// recorded as the archive locates it (`session/<id>`, or `zooid/<name>` for
+/// a native life), where a native life's own history ended, when it lived,
+/// and where its journal stopped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreviousLife {
     pub run: Id,
     pub locators: Vec<String>,
+    /// The node a native predecessor's history ended at when this life
+    /// began: `zooid/<name>` moves on once this life archives, this does not.
+    pub tail: Option<Id>,
+    /// From the start of the run that began it to its end, TAI nanoseconds.
+    pub lived: Option<(i128, i128)>,
+    pub journal: JournalStop,
+}
+
+/// Where a predecessor's journal stopped within its life, read from what its
+/// persona wrote ([`crate::schemas::archive::archive::author`] on a memory):
+/// a starting hint, never a certificate of what was remembered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JournalStop {
+    /// The newest memory the predecessor wrote whose range lies in its life,
+    /// that range, and the first archived node of its conversation after the
+    /// range's end with that node's time, when one is known.
+    Memory {
+        memory: Id,
+        range: (i128, i128),
+        next: Option<(Id, Option<i128>)>,
+    },
+    /// It wrote no memory in its life.
+    None,
+    /// Where it stopped could not be read here, and why.
+    Unknown(String),
 }
 
 /// How many of the predecessor's newest archived nodes the next life is
@@ -573,17 +600,30 @@ pub struct PreviousLife {
 /// read. It reads further back with a larger tail where it wants to.
 pub const PREVIOUS_LIFE_TAIL: usize = 40;
 
+fn utc(tai_ns: i128) -> String {
+    crate::archive::utc(tai_ns)
+}
+
 /// What a next life is told about the life before it, in its first input:
-/// the run, where its conversation is in the archive, and the exact read of
-/// its newest part. Reading it, and writing what belongs in memories and
-/// knowledge, is the next life's work, not the ended one's: the ended life
-/// had the least room left.
+/// the run, where its conversation is in the archive, the exact read of its
+/// newest part, when it lived and where its journal stopped. Reading it, and
+/// writing what belongs in memories and knowledge, is the next life's work,
+/// not the ended one's: the ended life had the least room left.
 pub fn previous_life_text(previous: &PreviousLife) -> String {
     let mut text = format!(
         "## Your previous life\n\nThis life follows your previous one, run {:x}, which ended at \
          its limit. ",
         previous.run
     );
+    if let Some((from, to)) = previous.lived {
+        text.push_str(&format!("It lived from {} to {}. ", utc(from), utc(to)));
+    }
+    let read = |id: &str| {
+        format!(
+            "`archive thread {id} --tail {PREVIOUS_LIFE_TAIL}` (the MCP tool `archive_thread`, \
+             id {id}, tail {PREVIOUS_LIFE_TAIL})"
+        )
+    };
     match previous.locators.as_slice() {
         [] => text.push_str(
             "Its run names no conversation, so where it is archived is not known here; \
@@ -594,18 +634,59 @@ pub fn previous_life_text(previous: &PreviousLife) -> String {
                 "Its conversation is in the archive. Before other work, read the part of it that \
                  has not become memories or knowledge yet: ",
             );
-            let reads: Vec<String> = locators
-                .iter()
-                .map(|locator| {
-                    format!(
-                        "`archive thread {locator} --tail {PREVIOUS_LIFE_TAIL}` (the MCP tool \
-                         `archive_thread`, id {locator}, tail {PREVIOUS_LIFE_TAIL})"
-                    )
-                })
-                .collect();
+            let mut reads: Vec<String> = locators.iter().map(|locator| read(locator)).collect();
+            if let Some(tail) = previous.tail {
+                reads.push(format!(
+                    "{}, its own history up to where it ended ({} names your history as it \
+                     goes on, this life's included)",
+                    read(&format!("{tail:X}")),
+                    locators.join(", ")
+                ));
+            }
             text.push_str(&reads.join(", and "));
             text.push_str(", further back with a larger tail where something looks unfinished. ");
         }
+    }
+    match &previous.journal {
+        JournalStop::Memory {
+            memory,
+            range: (from, to),
+            next,
+        } => {
+            text.push_str(&format!(
+                "Where its journal stopped, as a starting hint: the newest memory it wrote in \
+                 that life is {memory:x}, from {} to {}",
+                utc(*from),
+                utc(*to)
+            ));
+            match next {
+                Some((node, Some(at))) => text.push_str(&format!(
+                    ", and the first archived node after it is {node:X}, at {}: in the thread \
+                     above, start reading there. ",
+                    utc(*at)
+                )),
+                Some((node, None)) => text.push_str(&format!(
+                    ", and the first archived node after it is {node:X}: in the thread above, start \
+                     reading there. "
+                )),
+                None => text.push_str(
+                    "; no archived node with a known time comes after it. ",
+                ),
+            }
+            text.push_str(
+                "It is a hint, not a certificate: a memory about a late turn can leave a \
+                 decision earlier in the life unwritten, and work kept only in knowledge leaves \
+                 no memory at all, so read back over the whole life where something looks \
+                 unfinished. ",
+            );
+        }
+        JournalStop::None => text.push_str(
+            "It wrote no memory in that life, so none of it is known to be remembered: read \
+             it from its beginning. ",
+        ),
+        JournalStop::Unknown(why) => text.push_str(&format!(
+            "Where its journal stopped could not be read here ({why}): read the whole life. "
+        )),
     }
     text.push_str(
         "Write what belongs there into memories and knowledge; what already is there need not \
@@ -1230,6 +1311,9 @@ mod tests {
         let previous = PreviousLife {
             run: Id::new([7; 16]).unwrap(),
             locators: vec!["session/c-1".to_owned()],
+            tail: None,
+            lived: None,
+            journal: JournalStop::None,
         };
         let next = preamble("lusab-babad", "tutor", false, true, true, Some(&previous));
         assert!(

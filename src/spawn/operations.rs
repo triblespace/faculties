@@ -1258,6 +1258,12 @@ pub struct RunView {
     pub cost_usd: Vec<f64>,
     /// How the cover was sized, in words (`--cover` launches).
     pub cover_sizing: Vec<String>,
+    /// The share of the window the cover was asked for, the window it was
+    /// sized against and where that window came from (`--cover` launches):
+    /// what a next life asks for again.
+    pub cover_percent: Vec<f64>,
+    pub window: Vec<u64>,
+    pub window_source: Vec<String>,
     /// The window the provider reported at settlement.
     pub context_window: Vec<u64>,
     /// The first model call's input tokens as the provider reported them.
@@ -2902,32 +2908,17 @@ impl Spawn {
             // times larger.
             let wake_by_files = provider == Provider::Agy;
             // A next life is told its predecessor: which run, where its
-            // conversation is archived, and how to read what of it has not
-            // become memories or knowledge.
-            // A local predecessor lived in Drive, whose history is the
-            // zooid's own (`zooid/<name>`): the next life has not written
-            // yet, so that is where its predecessor ended.
+            // conversation is archived, how to read what of it has not
+            // become memories or knowledge, when it lived, and where its
+            // journal stopped. A local predecessor lived in Drive, whose
+            // history is the zooid's own (`zooid/<name>`), so it is also
+            // named by the node it ended at, which this life's archiving
+            // does not move.
             let previous = match life.starts_after {
                 Some(previous) => {
-                    let locators = self
-                        .show(&name)?
-                        .runs
-                        .into_iter()
-                        .find(|life| life.id == previous)
-                        .map(|life| {
-                            if life.provider.iter().any(|p| p == Provider::Local.name()) {
-                                vec![format!("zooid/{name}")]
-                            } else {
-                                life.source_locator
-                            }
-                        })
-                        .unwrap_or_default();
-                    Some(super::PreviousLife {
-                        run: previous,
-                        locators,
-                    })
+                    Some(self.previous_life(&name, previous, life.predecessor_end)?)
                 }
-                _ => None,
+                None => None,
             };
             let preamble = super::preamble(
                 &name,
@@ -4045,7 +4036,7 @@ impl Spawn {
                 effort: one("efforts", &life.effort)?,
                 spawner,
                 provider: Provider::parse(&one("providers", &life.provider)?)?,
-                cover: CoverWish::default(),
+                cover: inherited_cover(life)?,
                 zooid: ZooidWish {
                     name: Some(name.to_owned()),
                     // The predecessor's historical flag, carried as it was;
@@ -5276,12 +5267,135 @@ impl Spawn {
         })
     }
 
+    /// What a next life of `name` is told about the life that ended with
+    /// run `previous` ([`super::PreviousLife`]). `tail` is where a native
+    /// predecessor's history ended when this life began.
+    fn previous_life(
+        &self,
+        name: &str,
+        previous: Id,
+        tail: Option<Id>,
+    ) -> Result<super::PreviousLife> {
+        let view = self.show(name)?;
+        let run = view.runs.iter().find(|life| life.id == previous);
+        let local =
+            run.is_some_and(|life| life.provider.iter().any(|p| p == Provider::Local.name()));
+        let locators = match run {
+            Some(_) if local => vec![format!("zooid/{name}")],
+            Some(life) => life.source_locator.clone(),
+            None => Vec::new(),
+        };
+        let tail = tail.filter(|_| local);
+        let lived = life_span(&view, previous);
+        let journal = match (run, lived) {
+            (None, _) => super::JournalStop::Unknown(format!("run {previous:x} is not here")),
+            (Some(_), None) => super::JournalStop::Unknown(
+                "the run records no start, so its life has no range".to_owned(),
+            ),
+            (Some(life), Some(lived)) => match life.persona.as_slice() {
+                [persona] => self
+                    .journal_stop(*persona, lived, &locators, tail)
+                    .unwrap_or_else(|error| super::JournalStop::Unknown(format!("{error:#}"))),
+                personas => super::JournalStop::Unknown(format!(
+                    "the run records {} personas",
+                    personas.len()
+                )),
+            },
+        };
+        Ok(super::PreviousLife {
+            run: previous,
+            locators,
+            tail,
+            lived,
+            journal,
+        })
+    }
+
+    /// The newest memory `persona` wrote whose range lies in `lived`, and the
+    /// first node of the life's conversation after it: read by query, where
+    /// the section is composed. The conversation is the first of `locators`
+    /// the archive holds, or a native life's history back from `tail`.
+    fn journal_stop(
+        &self,
+        persona: Id,
+        lived: (i128, i128),
+        locators: &[String],
+        tail: Option<Id>,
+    ) -> Result<super::JournalStop> {
+        use crate::schemas::archive::archive as authored;
+        use crate::schemas::memory::ctx;
+        let newest = observe_scope(
+            &self.storage,
+            crate::schemas::memory::DEFAULT_SCOPE_ID,
+            "Memory",
+            |facts, _, _| {
+                Ok(find!(
+                    (chunk: Id, start: (i128, i128), end: (i128, i128)),
+                    pattern!(facts, [{ ?chunk @
+                        ctx::start_at: ?start,
+                        ctx::end_at: ?end,
+                        authored::author: persona,
+                    }])
+                )
+                .filter(|(_, (from, _), (_, to))| *from >= lived.0 && *to <= lived.1)
+                .map(|(chunk, (from, _), (_, to))| (to, from, chunk))
+                .max())
+            },
+        )
+        .context("read the predecessor's memories")?;
+        let Some((to, from, memory)) = newest else {
+            return Ok(super::JournalStop::None);
+        };
+        let nodes = observe_scope(
+            &self.storage,
+            crate::schemas::blockdag::DEFAULT_SCOPE_ID,
+            "Archive",
+            |facts, _, _| {
+                if let Some(tail) = tail {
+                    return crate::archive::timed_ancestry(facts, tail);
+                }
+                for locator in locators {
+                    if let Some(nodes) = crate::archive::timed_conversation(facts, locator)? {
+                        return Ok(nodes);
+                    }
+                }
+                Ok(Vec::new())
+            },
+        )
+        .context("read the predecessor's conversation")?;
+        let next = nodes.into_iter().find_map(|(node, at)| {
+            at.filter(|(lower, _)| *lower > to)
+                .map(|(lower, _)| (node, Some(lower)))
+        });
+        Ok(super::JournalStop::Memory {
+            memory,
+            range: (from, to),
+            next,
+        })
+    }
+
+    /// Where the zooid `name`'s archived history ends, past the ends its
+    /// next lives began after ([`super::continuation::zooid_tail_past`]):
+    /// a next life's own, fresh history is its continuation, never a tail
+    /// competing with its predecessor's.
     pub fn continuation(&self, name: &str) -> Result<Option<Id>> {
+        let ended = self.observe(|facts, _| {
+            let name_handle = super::text_handle(name.trim());
+            let spawns: Vec<Id> = find!(
+                spawn: Id,
+                pattern!(facts, [{ ?spawn @ metadata::tag: KIND_SPAWN, attrs::name: name_handle }])
+            )
+            .collect();
+            Ok(spawns
+                .into_iter()
+                .flat_map(|spawn| predecessor_ends(facts, spawn))
+                .collect::<Vec<_>>())
+        })?;
         observe_scope(
             &self.storage,
             crate::schemas::blockdag::DEFAULT_SCOPE_ID,
             "Archive",
-            |facts, _, _| super::continuation::zooid_tail(facts, name),
+            |facts, _, _| super::continuation::zooid_tail_past(facts, name, &ended),
         )
         .with_context(|| format!("find where zooid {name}'s archived history ends"))
     }
@@ -5475,6 +5589,77 @@ fn requests_of<R: BlobStoreGet + ?Sized>(
     requests
 }
 
+/// The life that ended with run `run`, TAI nanoseconds: from the start of
+/// the run that began it (the newest at or before `run` that resumed
+/// nothing) to `run`'s latest end, or now while it has none.
+pub fn life_span(view: &SpawnView, run: Id) -> Option<(i128, i128)> {
+    let at = view.runs.iter().position(|life| life.id == run)?;
+    let began = view.runs[..=at]
+        .iter()
+        .rev()
+        .find(|life| life.resumes.is_empty())?;
+    let ns = |at: &IntervalValue| -> Option<(i128, i128)> {
+        let (from, to) = at.try_from_inline::<(Epoch, Epoch)>().ok()?;
+        Some((
+            from.to_tai_duration().total_nanoseconds(),
+            to.to_tai_duration().total_nanoseconds(),
+        ))
+    };
+    let from = ns(began.started.as_ref()?)?.0;
+    let to = match view.runs[at]
+        .finished
+        .iter()
+        .filter_map(ns)
+        .map(|(_, to)| to)
+        .max()
+    {
+        Some(to) => to,
+        None => crate::clock::tai_nanoseconds_now().ok()?,
+    };
+    Some((from, to))
+}
+
+/// The cover a next life asks for: what its predecessor asked for. The
+/// same share, and the window only when the predecessor named it
+/// (`--window`): a window found in a provider's configuration is found
+/// again. A predecessor that sized no cover passes none on.
+fn inherited_cover(life: &RunView) -> Result<CoverWish> {
+    let percent = match life.cover_percent.as_slice() {
+        [] => return Ok(CoverWish::default()),
+        [percent] => *percent,
+        several => bail!("run {:x} records {} cover percents", life.id, several.len()),
+    };
+    let named = life.window_source.iter().any(|source| source == "--window");
+    let window = match (named, life.window.as_slice()) {
+        (false, _) => None,
+        (true, [window]) => Some(*window),
+        (true, windows) => bail!("run {:x} records {} windows", life.id, windows.len()),
+    };
+    Ok(CoverWish {
+        percent: Some(percent),
+        window,
+    })
+}
+
+/// Where the predecessors of `spawn`'s next lives had ended when each began
+/// ([`attrs::predecessor_end`]), oldest run first: what
+/// [`super::continuation::zooid_tail_past`] reads as behind.
+pub(super) fn predecessor_ends(facts: &FactArchive, spawn: Id) -> Vec<Id> {
+    let mut runs: Vec<(i128, Id, Id)> = find!(
+        (run: Id, started: IntervalValue, end: Id),
+        pattern!(facts, [{ ?run @
+            metadata::tag: KIND_RUN,
+            attrs::of: spawn,
+            metadata::started_at: ?started,
+            attrs::predecessor_end: ?end,
+        }])
+    )
+    .map(|(run, started, end)| (earliest(&[started]), run, end))
+    .collect();
+    runs.sort();
+    runs.into_iter().map(|(_, _, end)| end).collect()
+}
+
 /// The earliest start of these times; an undecodable one sorts first.
 fn earliest(times: &[IntervalValue]) -> i128 {
     times
@@ -5614,6 +5799,22 @@ fn run_view<R: BlobStoreGet + ?Sized>(
         cost_usd: find!(cost: f64, pattern!(facts, [{ run @ attrs::cost_usd: ?cost }])).collect(),
         cover_sizing: texts(
             find!(handle: TextHandle, pattern!(facts, [{ run @ attrs::cover_sizing: ?handle }]))
+                .collect(),
+        ),
+        cover_percent: find!(
+            percent: f64,
+            pattern!(facts, [{ run @ attrs::cover_percent: ?percent }])
+        )
+        .collect(),
+        window: counts(
+            find!(
+                count: Inline<inlineencodings::U256BE>,
+                pattern!(facts, [{ run @ attrs::window: ?count }])
+            )
+            .collect(),
+        ),
+        window_source: texts(
+            find!(handle: TextHandle, pattern!(facts, [{ run @ attrs::window_source: ?handle }]))
                 .collect(),
         ),
         context_window: counts(
@@ -7568,6 +7769,9 @@ mod tests {
         let previous = super::super::PreviousLife {
             run: first.run,
             locators: vec![format!("zooid/{}", first.name)],
+            tail: Some(tail),
+            lived: life_span(&spawn.show(&first.name).unwrap(), first.run),
+            journal: super::super::JournalStop::None,
         };
         assert_eq!(
             brief,
@@ -7651,6 +7855,80 @@ mod tests {
         assert!(
             script.contains(&format!("export SPAWN_PREFERRED_AUTHOR={persona:x}\n")),
             "{script}"
+        );
+    }
+
+    /// A local next life starts fresh, so the history it archives does not
+    /// descend from its predecessor's. Interrupted once it has archived
+    /// something, a relaunch resumes that life's own tail: the predecessor's
+    /// end, recorded when the life began, is behind it, not a second tail.
+    #[test]
+    fn an_interrupted_local_next_life_that_archived_resumes_its_own_tail() {
+        use crate::spawn::continuation::tests::{ctx, Archive};
+        let f = fixture();
+        let spawn = f.relaunch(|launch| {
+            launch.local = Some(
+                parse_local_executor(
+                    "/opt/drive/zooid {message} --brief {brief} --resume={resume}",
+                )
+                .unwrap(),
+            )
+        });
+        let first = spawn.run(&local_request(&f, "Lives twice.")).unwrap();
+        spawn
+            .settle(&SettleRequest {
+                name: first.name.clone(),
+                run: first.run,
+                exit: Exit::from_systemd("exited", "0", "success"),
+                report: Some(first.report.clone()),
+                usage: None,
+            })
+            .unwrap();
+        let mut archive = Archive::default();
+        let lived = ctx();
+        archive.named(lived, &first.name);
+        let tail = archive.chain(None, lived, 4);
+        publish_archive(&f, archive.facts.clone());
+        set_unit(&f, "inactive");
+
+        let mut request = local_request(&f, "Lives twice.");
+        request.zooid = ZooidWish {
+            name: Some(first.name.clone()),
+            resident: false,
+            previous_life: Some(first.run),
+        };
+        let next = spawn.run(&request).unwrap();
+        assert_eq!(newest_run(&spawn, &next).predecessor_end, [tail]);
+        // It lives: a fresh history of its own, not descending from its
+        // predecessor's, as a fresh native wake is. (The same scratch
+        // archive, emptied, so its moments are new ones: a fresh one would
+        // count again from 1 and rebuild the predecessor's first nodes.)
+        archive.facts = Fragment::empty();
+        let own = ctx();
+        archive.named(own, &first.name);
+        let own_tail = archive.chain(None, own, 3);
+        publish_archive(&f, archive.facts);
+        spawn
+            .settle(&SettleRequest {
+                name: next.name.clone(),
+                run: next.run,
+                exit: Exit::from_systemd("killed", "9", "signal"),
+                report: Some(next.report.clone()),
+                usage: None,
+            })
+            .unwrap();
+        set_unit(&f, "inactive");
+        let mut request = local_request(&f, "Lives twice.");
+        request.zooid.name = Some(first.name.clone());
+        let again = spawn.run(&request).unwrap();
+        assert_eq!(again.resumes, Some(own_tail));
+        let script = f.script(2);
+        let word = format!("--resume={own_tail:x}");
+        assert!(script.split_whitespace().any(|w| w == word), "{script}");
+        let persona = f.persona(&first.name).unwrap().person;
+        assert!(
+            script.contains(&format!("export SPAWN_PREFERRED_AUTHOR={persona:x}\n")),
+            "a resumed next life is still a next life: {script}"
         );
     }
 

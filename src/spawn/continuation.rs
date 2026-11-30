@@ -26,6 +26,21 @@ use crate::schemas::archive_v3::{context, node, occurrence, witness};
 /// The archived node the zooid `name`'s history ends at, or `None` when no
 /// context names it.
 pub fn zooid_tail<P: TriblePattern>(facts: &P, name: &str) -> Result<Option<Id>> {
+    zooid_tail_past(facts, name, &[])
+}
+
+/// [`zooid_tail`] for a zooid whose next lives began where `ended` say,
+/// oldest first: each is the tail its predecessor's history had when a next
+/// life started ([`crate::schemas::spawn::spawn::predecessor_end`], read
+/// by Spawn). A next life starts fresh, so its own history does not descend
+/// from that end; the end is behind it all the same, and not a second tail.
+/// Only when the newest life has archived nothing is its predecessor's end,
+/// the latest recorded, still where the history ends.
+pub fn zooid_tail_past<P: TriblePattern>(
+    facts: &P,
+    name: &str,
+    ended: &[Id],
+) -> Result<Option<Id>> {
     let handle: Inline<triblespace::prelude::inlineencodings::Handle<UTF8String>> =
         name.to_owned().to_blob().get_handle();
     let contexts: BTreeSet<Id> = find!(
@@ -105,6 +120,23 @@ pub fn zooid_tail<P: TriblePattern>(facts: &P, name: &str) -> Result<Option<Id>>
                     .any(|&other| other != tail && ancestors(facts, other).contains(&tail))
         })
         .collect();
+    // A tail a later life began after is behind, unless nothing of that
+    // life is archived yet: then the latest such end is where it stands.
+    let live: Vec<Id> = newest
+        .iter()
+        .copied()
+        .filter(|tail| !ended.contains(tail))
+        .collect();
+    let newest = if live.is_empty() {
+        ended
+            .iter()
+            .rev()
+            .find(|tail| newest.contains(tail))
+            .map(|tail| vec![*tail])
+            .unwrap_or(newest)
+    } else {
+        live
+    };
     match newest.as_slice() {
         [tail] => Ok(Some(*tail)),
         [] => bail!(
@@ -292,6 +324,54 @@ pub(crate) mod tests {
         );
         let after = archive.chain(Some(opens), new, 2);
         assert_eq!(archive.tail("zooid-a").unwrap(), Some(after));
+    }
+
+    #[test]
+    fn a_next_lifes_fresh_history_continues_past_its_predecessors_end() {
+        let facts = |archive: &Archive| TribleSet::from(archive.facts.clone());
+        let mut archive = Archive::default();
+        let (one, two, three) = (ctx(), ctx(), ctx());
+        archive.named(one, "zooid-a");
+        let first = archive.chain(None, one, 3);
+        // The second life began after `first`, and has archived nothing yet:
+        // its predecessor's end is still where the history stands.
+        assert_eq!(
+            zooid_tail_past(&facts(&archive), "zooid-a", &[first]).unwrap(),
+            Some(first)
+        );
+        // It lives a fresh history, unrelated to the first's.
+        archive.named(two, "zooid-a");
+        let second = archive.chain(None, two, 2);
+        assert!(
+            archive.tail("zooid-a").is_err(),
+            "without the end, two tails"
+        );
+        assert_eq!(
+            zooid_tail_past(&facts(&archive), "zooid-a", &[first]).unwrap(),
+            Some(second)
+        );
+        // A third life after the second: nothing archived, then its own.
+        assert_eq!(
+            zooid_tail_past(&facts(&archive), "zooid-a", &[first, second]).unwrap(),
+            Some(second)
+        );
+        archive.named(three, "zooid-a");
+        let third = archive.chain(None, three, 2);
+        assert_eq!(
+            zooid_tail_past(&facts(&archive), "zooid-a", &[first, second]).unwrap(),
+            Some(third)
+        );
+        // A real fork inside the newest life still refuses, naming both.
+        let stray = ctx();
+        archive.named(stray, "zooid-a");
+        let fork = archive.chain(None, stray, 1);
+        let error = format!(
+            "{:#}",
+            zooid_tail_past(&facts(&archive), "zooid-a", &[first, second]).unwrap_err()
+        );
+        assert!(error.contains("diverges"), "{error}");
+        assert!(error.contains(&format!("{third:x}")) && error.contains(&format!("{fork:x}")));
+        assert!(!error.contains(&format!("{first:x}")), "{error}");
     }
 
     #[test]
