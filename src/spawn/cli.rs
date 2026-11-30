@@ -10,7 +10,7 @@ use triblespace::prelude::Id;
 use super::operations::{describe_end, render_list, render_show, render_show_runs, shown_runs};
 use super::{
     inbox_failure, CoverWish, DeclareRequest, DespawnRequest, Exit, FeedRequest, GoalRequest,
-    InboxHook, InboxRequest, LaunchConfig, Launched, NextLife, PlaceWish, Provider, RunRequest,
+    InboxHook, InboxRequest, LaunchConfig, Launched, NextContext, PlaceWish, Provider, RunRequest,
     SettleRequest, Spawn, ZooidWish,
 };
 
@@ -86,7 +86,7 @@ enum Command {
         /// Kept for older callers: it tags the run as it always did, and its
         /// wake is a window's (Orient's wake sizing reads it until the wake
         /// lane replaces that). No lifecycle decision depends on it: every
-        /// zooid's persona outlives its runs, every agy zooid is fed, a life
+        /// zooid's persona outlives its runs, every agy zooid is fed, a context
         /// that ends at its limit starts the next by itself, and `zooid
         /// despawn` or `zooid declare --rest` is the durable stop.
         #[arg(long)]
@@ -147,7 +147,7 @@ enum Command {
         /// Kept for older callers: it tags the run as it always did, and its
         /// wake is a window's (Orient's wake sizing reads it until the wake
         /// lane replaces that). No lifecycle decision depends on it: every
-        /// zooid's persona outlives its runs, every agy zooid is fed, a life
+        /// zooid's persona outlives its runs, every agy zooid is fed, a context
         /// that ends at its limit starts the next by itself, and `zooid
         /// despawn` or `zooid declare --rest` is the durable stop.
         #[arg(long)]
@@ -198,9 +198,9 @@ enum Command {
     ///
     /// It records the same durable rest `zooid declare --rest` records,
     /// marked a despawn, with the report when one is given. A report is
-    /// never required: `zooid despawn` alone is complete. The life under way
+    /// never required: `zooid despawn` alone is complete. The context under way
     /// ends at its turn's end (a fed resident's input closes), and no next
-    /// life starts. Only the zooid itself or a spawner of one of its runs
+    /// context starts. Only the zooid itself or a spawner of one of its runs
     /// may despawn it; anyone else records a rest with `zooid declare`.
     Despawn {
         /// The zooid. Defaults to $PERSONA: the zooid itself.
@@ -250,7 +250,7 @@ enum Command {
     },
     /// A fed resident's input, run by its unit script into the agent's
     /// stdin: the prompt as the first stream-json user event, then the
-    /// persona's news between turns, until the life is past its limit
+    /// persona's news between turns, until the context is past its limit
     /// (then the input closes) or the agent is gone. An unread message comes
     /// at least once (a failed flush, or a hook showing the same item at the
     /// same moment, can show it twice); other news is Orient's state as each
@@ -292,20 +292,20 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         usage: Option<PathBuf>,
     },
-    /// The waiter a resident's settlement starts when its life ended cleanly
-    /// at its recorded life limit, run by the ended unit's own script as
-    /// `next`: once that unit is gone, start the zooid's next life the way
+    /// The waiter a resident's settlement starts when its context ended cleanly
+    /// at its recorded context limit, run by the ended unit's own script as
+    /// `next`: once that unit is gone, start the zooid's next context the way
     /// `zooid spawn --resident --name NAME` would, with the stored brief,
     /// provider, effort, working directory and spawner, unless the zooid was
-    /// told to rest, a newer life already started, or its lives keep ending
+    /// told to rest, a newer context already started, or its contexts keep ending
     /// within minutes. Whatever stops it is messaged to the spawner.
-    NextLife {
+    NextContext {
         name: String,
-        /// The ended life (hex run id), as `zooid spawn` wrote it into the script.
+        /// The ended context (hex run id), as `zooid spawn` wrote it into the script.
         #[arg(long, value_name = "ID")]
         after: String,
-        /// Seconds to wait for the ended life's unit to be gone.
-        #[arg(long, default_value_t = super::operations::NEXT_LIFE_WAIT.as_secs())]
+        /// Seconds to wait for the ended context's unit to be gone.
+        #[arg(long, default_value_t = super::operations::NEXT_CONTEXT_WAIT.as_secs())]
         wait: u64,
     },
     /// A local executor that launches one zooid into Drive's living loop,
@@ -426,7 +426,7 @@ fn run_inbox(
     Ok(())
 }
 
-/// One of an agy zooid's hooks: the life limit from its transcript, and its
+/// One of an agy zooid's hooks: the context limit from its transcript, and its
 /// inbox through the same answers a claude zooid's hooks give. Input that
 /// cannot be read allows everything and says why in the log: a hook that
 /// refused on its own failure would stop a healthy zooid.
@@ -452,15 +452,15 @@ fn run_agy_hook(
         }
     };
     let config = LaunchConfig::from_home_env()?;
-    let life = match super::agy::read_life(
+    let fill = match super::agy::read_context_fill(
         &config.agy_home(&name),
         input.conversation.as_deref(),
         config.agy_window,
         &config.wake_dir(&name),
     ) {
-        Ok(life) => life,
+        Ok(fill) => fill,
         Err(error) => {
-            eprintln!("zooid inbox: the life limit is not enforced for this call: {error:#}");
+            eprintln!("zooid inbox: the context limit is not enforced for this call: {error:#}");
             None
         }
     };
@@ -494,7 +494,7 @@ fn run_agy_hook(
         }
         answer.output
     };
-    if let Some(output) = super::agy::hook_answer(hook, life.as_ref(), inbox) {
+    if let Some(output) = super::agy::hook_answer(hook, fill.as_ref(), inbox) {
         println!("{output}");
     }
     Ok(())
@@ -624,7 +624,7 @@ pub fn run() -> Result<()> {
         interval,
     } = &command
     {
-        // Like a wait it lasts a life: every read opens the pile afresh.
+        // Like a wait it lasts a context: every read opens the pile afresh.
         let run = Id::from_hex(run.trim()).ok_or_else(|| anyhow!("invalid run id {run}"))?;
         let spawn = Spawn::new(storage, LaunchConfig::from_home_env()?);
         let end = spawn.feed(
@@ -797,21 +797,21 @@ pub fn run() -> Result<()> {
                     out.text(text)
                 })
             }
-            Command::NextLife { name, after, wait } => {
+            Command::NextContext { name, after, wait } => {
                 let after =
                     Id::from_hex(after.trim()).ok_or_else(|| anyhow!("invalid run id {after}"))?;
-                let line = match spawn.next_life(
+                let line = match spawn.next_context(
                     &name,
                     after,
                     Duration::from_secs(wait),
                     Duration::from_secs(5),
                 )? {
-                    NextLife::Started(launched) => format!(
-                        "{name}'s next life started after run {after:x}: run {:x}",
+                    NextContext::Started(launched) => format!(
+                        "{name}'s next context started after run {after:x}: run {:x}",
                         launched.run
                     ),
-                    NextLife::AlreadyStarted(run) => format!(
-                        "{name}'s life after run {after:x} had already started: run {run:x}"
+                    NextContext::AlreadyStarted(run) => format!(
+                        "{name}'s context after run {after:x} had already started: run {run:x}"
                     ),
                 };
                 crate::cli::with_output("zooid", |out| out.line(line))

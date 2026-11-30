@@ -4,7 +4,7 @@ use crate::spawn::colony::{
     colony_view, ColonyOptions, ColonyRole, ColonyRoles, ColonyView, GoalLine, ParentSource,
     ParentView, WorkerLine,
 };
-use crate::spawn::lived::{self, Body, Direction, History, Life, Turn};
+use crate::spawn::lived::{self, Body, Direction, History, Lived, Turn};
 use crate::spawn::TextHandle;
 use crate::widgets::storage::LoadedDataset;
 use crate::widgets::{DatasetRevision, DatasetView, SourceKey, WidgetContext};
@@ -37,7 +37,7 @@ pub(crate) const SOURCES: [SourceKey; 5] = [
 ];
 
 /// What a lived history reads: the run's Spawn facts and the Archive.
-const LIFE_INPUTS: [SourceKey; 2] = [SourceKey::Spawn, SourceKey::Archive];
+const CONTEXT_INPUTS: [SourceKey; 2] = [SourceKey::Spawn, SourceKey::Archive];
 /// Turns shown per page.
 const TURNS_PER_PAGE: usize = 40;
 /// Bytes of one text shown per page, and of the prepared opening input.
@@ -53,30 +53,30 @@ pub struct ColonyViewer {
         )>,
     >,
     /// The lived history of each run someone opened, by run.
-    lives: HashMap<Id, LifePanel>,
+    contexts: HashMap<Id, ContextPanel>,
 }
 
-type LifeRevisions = [(Option<DatasetRevision>, bool); 2];
+type ContextRevisions = [(Option<DatasetRevision>, bool); 2];
 
 /// One opened run: its history, read once per observation, and where its
 /// reader is in it. Ephemeral UI state, replaced when the inputs change.
 #[derive(Default)]
-struct LifePanel {
-    life: ComputedState<Option<(LifeRevisions, Result<Arc<LifeShown>, String>)>>,
+struct ContextPanel {
+    context: ComputedState<Option<(ContextRevisions, Result<Arc<ContextShown>, String>)>>,
     /// The whole shared conversation, when the reader asked for it.
     whole: bool,
-    conversation: ComputedState<Option<(LifeRevisions, Result<Option<Arc<Vec<Id>>>, String>)>>,
-    opening: ComputedState<Option<(LifeRevisions, Vec<Result<Arc<str>, String>>)>>,
+    conversation: ComputedState<Option<(ContextRevisions, Result<Option<Arc<Vec<Id>>>, String>)>>,
+    opening: ComputedState<Option<(ContextRevisions, Vec<Result<Arc<str>, String>>)>>,
     /// The page of each prepared input, by its position on the run.
     opening_pages: HashMap<usize, usize>,
     page: usize,
-    turns: ComputedState<Option<((LifeRevisions, bool, usize), Arc<Vec<Turn>>)>>,
+    turns: ComputedState<Option<((ContextRevisions, bool, usize), Arc<Vec<Turn>>)>>,
     text_pages: HashMap<(Id, usize), usize>,
 }
 
 /// A run's history as read and its handle-only observed payload comparison.
-struct LifeShown {
-    life: Life,
+struct ContextShown {
+    lived: Lived,
     /// The nodes shown for its own or candidate history.
     own: Arc<Vec<Id>>,
     agrees: Option<bool>,
@@ -84,13 +84,13 @@ struct LifeShown {
 
 /// The two datasets a history reads, kept for its background reads.
 #[derive(Clone)]
-struct LifeSources {
-    revisions: LifeRevisions,
+struct ContextSources {
+    revisions: ContextRevisions,
     spawn: Result<LoadedDataset, &'static str>,
     archive: Result<LoadedDataset, &'static str>,
 }
 
-impl LifeSources {
+impl ContextSources {
     fn of(sources: &WidgetContext<'_>) -> Self {
         let owned = |key| {
             sources
@@ -102,7 +102,8 @@ impl LifeSources {
                 })
         };
         Self {
-            revisions: LIFE_INPUTS.map(|key| (sources.revision(key), sources.missing_route(key))),
+            revisions: CONTEXT_INPUTS
+                .map(|key| (sources.revision(key), sources.missing_route(key))),
             spawn: owned(SourceKey::Spawn),
             archive: owned(SourceKey::Archive),
         }
@@ -152,13 +153,15 @@ impl ColonyViewer {
                         ui.weak(format!("{label} unavailable in this workspace"));
                     }
                 }
-                let life_sources = LifeSources::of(&sources);
-                let mut lives = Lives {
-                    panels: &mut self.lives,
-                    sources: &life_sources,
+                let context_sources = ContextSources::of(&sources);
+                let mut contexts = Contexts {
+                    panels: &mut self.contexts,
+                    sources: &context_sources,
                 };
                 match self.result.value() {
-                    Some((cached, Ok(view))) if *cached == revisions => draw(ui, view, &mut lives),
+                    Some((cached, Ok(view))) if *cached == revisions => {
+                        draw(ui, view, &mut contexts)
+                    }
                     Some((cached, Err(error))) if *cached == revisions => {
                         ui.label(error);
                     }
@@ -201,12 +204,12 @@ fn read_colony(views: [Result<DatasetView<'_>, &str>; 4]) -> Result<ColonyView, 
 }
 
 /// The opened runs and what their histories read.
-struct Lives<'a> {
-    panels: &'a mut HashMap<Id, LifePanel>,
-    sources: &'a LifeSources,
+struct Contexts<'a> {
+    panels: &'a mut HashMap<Id, ContextPanel>,
+    sources: &'a ContextSources,
 }
 
-fn draw(ui: &mut Ui, view: &ColonyView, lives: &mut Lives<'_>) {
+fn draw(ui: &mut Ui, view: &ColonyView, contexts: &mut Contexts<'_>) {
     ui.small(format!(
         "Local evidence observed {}",
         format_time(view.observed_at)
@@ -232,19 +235,19 @@ fn draw(ui: &mut Ui, view: &ColonyView, lives: &mut Lives<'_>) {
     for parent in &view.parents {
         ui.separator();
         ui.push_id((&parent.label, parent.persona), |ui| {
-            draw_parent(ui, parent, lives)
+            draw_parent(ui, parent, contexts)
         });
     }
     if !view.unparented.is_empty() {
         ui.separator();
         ui.strong("Workers without a recorded parent");
         for worker in &view.unparented {
-            draw_worker(ui, worker, None, lives);
+            draw_worker(ui, worker, None, contexts);
         }
     }
 }
 
-fn draw_parent(ui: &mut Ui, parent: &ParentView, lives: &mut Lives<'_>) {
+fn draw_parent(ui: &mut Ui, parent: &ParentView, contexts: &mut Contexts<'_>) {
     ui.horizontal_wrapped(|ui| {
         ui.heading(&parent.label);
         if parent.shown_because.contains(&ParentSource::Roster) {
@@ -269,10 +272,10 @@ fn draw_parent(ui: &mut Ui, parent: &ParentView, lives: &mut Lives<'_>) {
         draw_goal(ui, goal, "Requested from JP");
     }
     for worker in &parent.open {
-        draw_worker(ui, worker, Some(parent), lives);
+        draw_worker(ui, worker, Some(parent), contexts);
     }
     for worker in &parent.unreviewed {
-        draw_worker(ui, worker, Some(parent), lives);
+        draw_worker(ui, worker, Some(parent), contexts);
         ui.small("Message · report unread by parent");
     }
     if parent.settled > 0 {
@@ -292,7 +295,7 @@ fn draw_parent(ui: &mut Ui, parent: &ParentView, lives: &mut Lives<'_>) {
             .id_salt(("ended", &parent.label))
             .show(ui, |ui| {
                 for worker in &parent.ended {
-                    draw_worker(ui, worker, Some(parent), lives);
+                    draw_worker(ui, worker, Some(parent), contexts);
                 }
             });
     }
@@ -313,7 +316,7 @@ fn draw_worker(
     ui: &mut Ui,
     worker: &WorkerLine,
     parent: Option<&ParentView>,
-    lives: &mut Lives<'_>,
+    contexts: &mut Contexts<'_>,
 ) {
     ui.indent(worker.run, |ui| {
         ui.strong(&worker.name);
@@ -345,8 +348,8 @@ fn draw_worker(
         egui::CollapsingHeader::new("What it lived")
             .id_salt(("lived", worker.run))
             .show(ui, |ui| {
-                let panel = lives.panels.entry(worker.run).or_default();
-                draw_life(ui, worker.run, panel, lives.sources);
+                let panel = contexts.panels.entry(worker.run).or_default();
+                draw_context(ui, worker.run, panel, contexts.sources);
             });
     });
 }
@@ -359,7 +362,7 @@ fn read_blob(reader: &impl BlobStoreGet, handle: TextHandle) -> Result<Arc<str>,
 }
 
 /// Read what `run` lived from the two datasets, on a background worker.
-fn read_life(sources: &LifeSources, run: Id) -> Result<LifeShown, String> {
+fn read_context(sources: &ContextSources, run: Id) -> Result<ContextShown, String> {
     let spawn = sources
         .spawn
         .as_ref()
@@ -371,7 +374,7 @@ fn read_life(sources: &LifeSources, run: Id) -> Result<LifeShown, String> {
         Ok(dataset) => dataset.view().map_err(str::to_owned),
         Err(why) => Err((*why).to_owned()),
     };
-    let life = lived::life(
+    let lived = lived::of_run(
         spawn.facts,
         spawn.reader,
         archive
@@ -382,51 +385,51 @@ fn read_life(sources: &LifeSources, run: Id) -> Result<LifeShown, String> {
     )
     .map_err(|error| format!("{error:#}"))?;
     let archive = archive.ok();
-    let agrees = match (&archive, &life.history) {
+    let agrees = match (&archive, &lived.history) {
         (Some(view), History::Own { nodes, .. } | History::Candidate { nodes, .. }) => {
             // Only handles are compared here: no body, and no prepared
             // input, is read before someone opens it.
             lived::opening_agrees(
-                &life.opening,
+                &lived.opening,
                 lived::first_observed_input_payload(view.facts, nodes),
             )
         }
         _ => None,
     };
-    let own = Arc::new(match &life.history {
+    let own = Arc::new(match &lived.history {
         History::Own { nodes, .. } | History::Candidate { nodes, .. } => nodes.clone(),
         _ => Vec::new(),
     });
-    Ok(LifeShown { life, own, agrees })
+    Ok(ContextShown { lived, own, agrees })
 }
 
-fn draw_life(ui: &mut Ui, run: Id, panel: &mut LifePanel, sources: &LifeSources) {
+fn draw_context(ui: &mut Ui, run: Id, panel: &mut ContextPanel, sources: &ContextSources) {
     let revisions = sources.revisions;
     let waiting = |ui: &mut Ui, what: &str| {
         ui.weak(format!("Reading {what}…"));
         ui.ctx().request_repaint_after(Duration::from_millis(250));
     };
-    panel.life.poll();
+    panel.context.poll();
     let current = panel
-        .life
+        .context
         .value()
         .as_ref()
         .is_some_and(|(cached, _)| *cached == revisions);
     if !current {
-        if !panel.life.is_running() {
+        if !panel.context.is_running() {
             // The observation changed: everything read from the old one goes.
-            if panel.life.value().is_some() {
-                *panel = LifePanel::default();
+            if panel.context.value().is_some() {
+                *panel = ContextPanel::default();
             }
             let sources = sources.clone();
-            panel.life.spawn(ui.ctx(), move || {
-                Some((revisions, read_life(&sources, run).map(Arc::new)))
+            panel.context.spawn(ui.ctx(), move || {
+                Some((revisions, read_context(&sources, run).map(Arc::new)))
             });
         }
         waiting(ui, "what this run lived");
         return;
     }
-    let shown = match panel.life.value() {
+    let shown = match panel.context.value() {
         Some((_, Ok(shown))) => shown.clone(),
         Some((_, Err(error))) => {
             ui.label(error.as_str());
@@ -437,7 +440,7 @@ fn draw_life(ui: &mut Ui, run: Id, panel: &mut LifePanel, sources: &LifeSources)
     draw_opening(ui, run, panel, sources, &shown);
     ui.add_space(4.0);
     ui.label(RichText::new("Turns").strong());
-    let nodes: Arc<Vec<Id>> = match &shown.life.history {
+    let nodes: Arc<Vec<Id>> = match &shown.lived.history {
         History::Own { basis, .. } => {
             ui.small(basis.as_str());
             shown.own.clone()
@@ -450,7 +453,7 @@ fn draw_life(ui: &mut Ui, run: Id, panel: &mut LifePanel, sources: &LifeSources)
         History::Shared { locator, runs, why } => {
             ui.label("This run's own turns are not separable here.");
             ui.small(why.as_str());
-            let lives: Vec<String> = runs
+            let contexts: Vec<String> = runs
                 .iter()
                 .map(|id| {
                     let short = format!("{id:x}");
@@ -463,11 +466,13 @@ fn draw_life(ui: &mut Ui, run: Id, panel: &mut LifePanel, sources: &LifeSources)
                 .collect();
             ui.small(format!(
                 "Runs naming {locator}, oldest first: {}",
-                lives.join(", ")
+                contexts.join(", ")
             ));
             if !panel.whole {
                 if ui
-                    .button(format!("Read the whole conversation {locator}, every life"))
+                    .button(format!(
+                        "Read the whole conversation {locator}, every context"
+                    ))
                     .clicked()
                 {
                     panel.whole = true;
@@ -476,7 +481,7 @@ fn draw_life(ui: &mut Ui, run: Id, panel: &mut LifePanel, sources: &LifeSources)
             }
             ui.label(
                 RichText::new(format!(
-                    "The whole conversation {locator}: every life's turns, not this run's alone"
+                    "The whole conversation {locator}: every context's turns, not this run's alone"
                 ))
                 .strong(),
             );
@@ -549,12 +554,12 @@ fn draw_life(ui: &mut Ui, run: Id, panel: &mut LifePanel, sources: &LifeSources)
 fn draw_opening(
     ui: &mut Ui,
     run: Id,
-    panel: &mut LifePanel,
-    sources: &LifeSources,
-    shown: &LifeShown,
+    panel: &mut ContextPanel,
+    sources: &ContextSources,
+    shown: &ContextShown,
 ) {
     let revisions = sources.revisions;
-    let opening = &shown.life.opening;
+    let opening = &shown.lived.opening;
     if opening.is_empty() {
         ui.weak("This run records no prepared opening input.");
         return;
@@ -677,7 +682,12 @@ fn text_pager(ui: &mut Ui, salt: impl std::hash::Hash, text: &str, size: usize, 
     });
 }
 
-fn draw_turns(ui: &mut Ui, panel: &mut LifePanel, sources: &LifeSources, nodes: &Arc<Vec<Id>>) {
+fn draw_turns(
+    ui: &mut Ui,
+    panel: &mut ContextPanel,
+    sources: &ContextSources,
+    nodes: &Arc<Vec<Id>>,
+) {
     let revisions = sources.revisions;
     if nodes.is_empty() {
         ui.label("No turns.");

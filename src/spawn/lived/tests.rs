@@ -75,7 +75,7 @@ impl Fixture {
             resumes,
             cover: None,
             resident: false,
-            previous_life: None,
+            previous_context: None,
         });
         self.spawn(fragment);
         run
@@ -97,7 +97,7 @@ impl Fixture {
         self.spawn(fragment);
     }
 
-    /// The run names `locator`; `start` bytes belong to earlier lives.
+    /// The run names `locator`; `start` bytes belong to earlier contexts.
     fn conversation(&mut self, run: Id, locator: &str, start: Option<u64>, end: Option<u64>) {
         let mut fragment = Fragment::empty();
         let handle = fragment.put::<blobencodings::UTF8String, _>(locator.to_owned());
@@ -148,7 +148,7 @@ impl Fixture {
         self.archived(all);
     }
 
-    fn life(&mut self, run: Id, archived: bool) -> Life {
+    fn lived(&mut self, run: Id, archived: bool) -> Lived {
         let spawn = archive(&self.spawn);
         let facts = archive(&self.archive);
         let reader = self.blobs.snapshot().unwrap();
@@ -157,7 +157,7 @@ impl Fixture {
         } else {
             Err("route missing from this workspace")
         };
-        super::life(&spawn, &reader, routed, run).unwrap()
+        super::of_run(&spawn, &reader, routed, run).unwrap()
     }
 
     fn turns(&mut self, nodes: &[Id]) -> Vec<Turn> {
@@ -190,10 +190,10 @@ fn a_claude_run_reads_its_own_session_in_causal_order_with_calls_and_results_lin
     // Another zooid's session in the same Archive stays out.
     fixture.claude_session(&session("s-other", "someone else's brief"));
 
-    let life = fixture.life(run, true);
-    assert_eq!(life.opening.len(), 1);
-    let History::Own { nodes, basis } = &life.history else {
-        panic!("{:?}", life.history)
+    let lived = fixture.lived(run, true);
+    assert_eq!(lived.opening.len(), 1);
+    let History::Own { nodes, basis } = &lived.history else {
+        panic!("{:?}", lived.history)
     };
     assert!(basis.contains("session/s-1"), "{basis}");
     let turns = fixture.turns(nodes);
@@ -236,7 +236,7 @@ fn a_claude_run_reads_its_own_session_in_causal_order_with_calls_and_results_lin
     // The archived first input is exactly the prepared text.
     let facts = archive(&fixture.archive);
     assert_eq!(
-        opening_agrees(&life.opening, first_observed_input_payload(&facts, nodes)),
+        opening_agrees(&lived.opening, first_observed_input_payload(&facts, nodes)),
         Some(true)
     );
 }
@@ -252,9 +252,9 @@ fn a_huge_prepared_opening_is_kept_whole_and_a_cut_received_input_stays_beside_i
     let received = format!("{}<truncated 741501 bytes>", &prompt[..191_985]);
     fixture.claude_session(&session("s-cut", &received));
 
-    let life = fixture.life(run, true);
+    let lived = fixture.lived(run, true);
     let reader = fixture.blobs.snapshot().unwrap();
-    let [opening] = life.opening.as_slice() else {
+    let [opening] = lived.opening.as_slice() else {
         panic!("one opening")
     };
     let whole = reader.get::<View<str>, _>(*opening).unwrap();
@@ -263,13 +263,13 @@ fn a_huge_prepared_opening_is_kept_whole_and_a_cut_received_input_stays_beside_i
         prompt.as_str(),
         "the prepared input is kept whole"
     );
-    let History::Own { nodes, .. } = &life.history else {
-        panic!("{:?}", life.history)
+    let History::Own { nodes, .. } = &lived.history else {
+        panic!("{:?}", lived.history)
     };
     let turns = fixture.turns(nodes);
     let facts = archive(&fixture.archive);
     assert_eq!(
-        opening_agrees(&life.opening, first_observed_input_payload(&facts, nodes)),
+        opening_agrees(&lived.opening, first_observed_input_payload(&facts, nodes)),
         Some(false)
     );
     assert_eq!(
@@ -301,21 +301,21 @@ fn an_agy_conversation_two_lives_share_is_never_handed_whole_to_either() {
     fixture.agy_conversation("c-1", &transcript);
 
     for run in [first, second] {
-        let life = fixture.life(run, true);
-        let History::Shared { locator, runs, why } = &life.history else {
-            panic!("{:?}", life.history)
+        let lived = fixture.lived(run, true);
+        let History::Shared { locator, runs, why } = &lived.history else {
+            panic!("{:?}", lived.history)
         };
         assert_eq!(locator, "session/c-1");
         assert_eq!(runs, &[first, second], "oldest first, this one included");
         assert!(why.contains("bytes"), "{why}");
     }
-    // A fresh first life alone (no later run seen) would be its own; a
-    // continuing life alone is still shared with its earlier lives.
+    // A fresh first context alone (no later run seen) would be its own; a
+    // continuing context alone is still shared with its earlier contexts.
     let mut alone = Fixture::default();
     let continuing = alone.run("Resident", "second wake", "agy", 10);
     alone.conversation(continuing, "session/c-1", Some(120), None);
     assert!(matches!(
-        alone.life(continuing, true).history,
+        alone.lived(continuing, true).history,
         History::Shared { .. }
     ));
     // The whole conversation stays readable as the conversation.
@@ -359,26 +359,26 @@ fn missing_routes_unimported_and_known_empty_histories_are_different_answers() {
     let unprompted = Id::from_hex("00112233445566778899AABBCCDDEEFF").unwrap();
 
     assert!(
-        matches!(fixture.life(running, false).history, History::Unavailable(ref why) if why.contains("route missing"))
+        matches!(fixture.lived(running, false).history, History::Unavailable(ref why) if why.contains("route missing"))
     );
     assert!(
-        matches!(fixture.life(running, true).history, History::NotArchived(ref why) if why.contains("has not ended"))
+        matches!(fixture.lived(running, true).history, History::NotArchived(ref why) if why.contains("has not ended"))
     );
     assert!(
-        matches!(fixture.life(lost, true).history, History::NotArchived(ref why) if why.contains("4096 bytes"))
+        matches!(fixture.lived(lost, true).history, History::NotArchived(ref why) if why.contains("4096 bytes"))
     );
     assert!(matches!(
-        fixture.life(empty, true).history,
+        fixture.lived(empty, true).history,
         History::Empty(_)
     ));
     assert!(matches!(
-        fixture.life(unlinked, true).history,
+        fixture.lived(unlinked, true).history,
         History::Unlinked(_)
     ));
     assert!(
-        matches!(fixture.life(fresh_local, true).history, History::Unlinked(ref why) if why.contains("fresh local run"))
+        matches!(fixture.lived(fresh_local, true).history, History::Unlinked(ref why) if why.contains("fresh local run"))
     );
-    assert!(fixture.life(unprompted, true).opening.is_empty());
+    assert!(fixture.lived(unprompted, true).opening.is_empty());
 }
 
 #[test]
@@ -422,13 +422,13 @@ fn a_resumed_local_run_lives_exactly_the_context_that_continues_its_node() {
         fixture.archived(fragment);
         nodes.push(node);
     }
-    let life = fixture.life(run, true);
+    let lived = fixture.lived(run, true);
     let History::Candidate {
         nodes: candidate,
         basis,
-    } = &life.history
+    } = &lived.history
     else {
-        panic!("{:?}", life.history)
+        panic!("{:?}", lived.history)
     };
     assert_eq!(candidate, &[nodes[0]]);
     assert!(basis.contains("not its proved history"), "{basis}");
@@ -447,9 +447,9 @@ fn a_branched_session_keeps_every_observed_branch() {
 "#,
     );
     fixture.claude_session(&text);
-    let life = fixture.life(run, true);
-    let History::Own { nodes, basis } = &life.history else {
-        panic!("{:?}", life.history)
+    let lived = fixture.lived(run, true);
+    let History::Own { nodes, basis } = &lived.history else {
+        panic!("{:?}", lived.history)
     };
     assert!(basis.contains("branches into 2"), "{basis}");
     assert!(basis.contains("not proof"), "{basis}");
@@ -493,9 +493,9 @@ fn two_runs_resuming_one_tail_do_not_both_claim_its_context() {
     );
     for run in [run, retry] {
         assert!(
-            matches!(fixture.life(run, true).history, History::Unlinked(ref why) if why.contains("Other runs also resumed")),
+            matches!(fixture.lived(run, true).history, History::Unlinked(ref why) if why.contains("Other runs also resumed")),
             "{:?}",
-            fixture.life(run, true).history
+            fixture.lived(run, true).history
         );
     }
 }
@@ -521,7 +521,7 @@ fn an_observed_tool_payload_is_not_promoted_to_the_initial_user_message() {
         nodes.push(block.root().unwrap());
         fixture.archived(block);
     }
-    let opening = fixture.life(run, false).opening;
+    let opening = fixture.lived(run, false).opening;
     let facts = archive(&fixture.archive);
     let observed = first_observed_input_payload(&facts, &nodes).unwrap();
     let reader = fixture.blobs.snapshot().unwrap();
@@ -567,7 +567,7 @@ fn receipt_nodes_with_external_successors_do_not_claim_one_terminal_leaf() {
         nodes, expected_nodes,
         "the selected ancestry remains available"
     );
-    let History::Own { basis, .. } = fixture.life(run, true).history else {
+    let History::Own { basis, .. } = fixture.lived(run, true).history else {
         panic!("the session link must remain available");
     };
     assert!(basis.contains("no terminal leaf is established"), "{basis}");

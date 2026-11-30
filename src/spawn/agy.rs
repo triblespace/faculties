@@ -11,7 +11,7 @@
 //!
 //! agy compacts a conversation at a token threshold that cannot be
 //! switched off; spawn sets it to the whole window ([`COMPACT_AT`]) and aims
-//! to end the zooid's life before it is reached ([`life`]), after which the
+//! to end the zooid's context before it is reached ([`context_fill`]), after which the
 //! next run of the same zooid wakes fresh into the cover. The limit is a
 //! bound from the largest step seen, not a guarantee: one larger step can
 //! still reach the threshold. And the hooks that enforce it have not been
@@ -22,22 +22,22 @@ use std::path::Path;
 use anyhow::{anyhow, bail, Context, Result};
 
 /// `AGY_CLI_AUTO_COMPACT_OVERRIDE` for every agy zooid: compact only when
-/// the model's whole window is full, which a zooid's life never reaches.
+/// the model's whole window is full, which a zooid's context never reaches.
 pub const COMPACT_AT: &str = "100%";
 
-/// The window a zooid's life is measured against, in tokens, when nothing
+/// The window a zooid's context is measured against, in tokens, when nothing
 /// else names one: Gemini 4 Neon's, as Google states it (512K; the smaller
-/// reading, 512,000, so a life ends early rather than late).
+/// reading, 512,000, so a context ends early rather than late).
 /// `SPAWN_AGY_WINDOW` overrides it.
 pub const DEFAULT_WINDOW: u64 = 512_000;
 
-/// Tokens kept free at the end of a life: the refusals of the tool calls a
+/// Tokens kept free at the end of a context: the refusals of the tool calls a
 /// step asked for after the limit, and the reply that ends its turn.
 pub const REPORT_RESERVE: u64 = 32_000;
 
-/// The largest step of the first two lives of an agy resident (26 Nov 2026,
+/// The largest step of the first two contexts of an agy resident (26 Nov 2026,
 /// conversations 302ce2bf and 69131eef) that was not only reads of its
-/// wake: 53,791 tokens, life 1's steps 45 to 47, the backlog news turn agy
+/// wake: 53,791 tokens, context 1's steps 45 to 47, the backlog news turn agy
 /// cut at about 192 KB. Its other steps that read no wake stayed under
 /// 17,500. A news turn is now bounded below that cut
 /// ([`super::wake_files::EVENT_BYTES`]).
@@ -46,8 +46,8 @@ pub const LARGEST_STEP_SEEN: u64 = 53_791;
 /// The step growth assumed until a conversation has shown a larger one:
 /// [`LARGEST_STEP_SEEN`] and half again, 80,686. It was 109,802, one step
 /// of nine file reads in the first hour of an interactive agy window (25
-/// Nov 2026); with a wake read by tools that floor ended a life before its
-/// first working call (life 2 crossed its limit at 371,013 tokens). A
+/// Nov 2026); with a wake read by tools that floor ended a context before its
+/// first working call (context 2 crossed its limit at 371,013 tokens). A
 /// conversation that shows a larger step widens the margin to it.
 pub const GROWTH_FLOOR: u64 = LARGEST_STEP_SEEN + LARGEST_STEP_SEEN / 2;
 
@@ -141,9 +141,9 @@ pub struct Call {
     pub step: u64,
     pub occupancy: u64,
     pub output: u64,
-    /// Every tool call it asked for reads a part of the life's wake: the
+    /// Every tool call it asked for reads a part of the context's wake: the
     /// growth to the next call is the wake, read once, not a step the rest
-    /// of the life repeats.
+    /// of the context repeats.
     pub wake_read: bool,
 }
 
@@ -154,7 +154,7 @@ pub fn calls<L: AsRef<str>>(lines: impl IntoIterator<Item = L>) -> Vec<Call> {
     calls_reading(lines, None)
 }
 
-/// [`calls`], with each call that only reads the life's wake parts in
+/// [`calls`], with each call that only reads the context's wake parts in
 /// `wake` ([`super::wake_files`]) marked as such: a call with tool calls,
 /// every one agy's `read_file` of a file directly in `wake` named as a part
 /// ([`super::wake_files::is_part_name`]). The launch leaves nothing else
@@ -207,9 +207,9 @@ pub fn calls_reading<L: AsRef<str>>(
     calls
 }
 
-/// Where a zooid's life stands, from its transcript.
+/// Where a zooid's context stands, from its transcript.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Life {
+pub struct ContextFill {
     /// The context of the latest call, in tokens.
     pub occupancy: u64,
     /// The largest growth between two calls of this conversation, or
@@ -220,7 +220,7 @@ pub struct Life {
     /// The latest occupancy at which one more step still leaves its
     /// reserve: `window - growth - REPORT_RESERVE`.
     pub limit: u64,
-    /// The life is over: no more tool calls, and no more model calls.
+    /// The context is over: no more tool calls, and no more model calls.
     pub over: bool,
 }
 
@@ -228,7 +228,7 @@ pub struct Life {
 /// seen so far (never less than [`GROWTH_FLOOR`]), and after it the zooid
 /// must still have [`REPORT_RESERVE`] tokens left. Measured only
 /// from the provider's own per-call usage: nothing estimates characters.
-pub fn life(calls: &[Call], window: u64) -> Life {
+pub fn context_fill(calls: &[Call], window: u64) -> ContextFill {
     let occupancy = calls.last().map_or(0, |call| call.occupancy);
     let growth = calls
         .windows(2)
@@ -238,7 +238,7 @@ pub fn life(calls: &[Call], window: u64) -> Life {
         .unwrap_or(0)
         .max(GROWTH_FLOOR);
     let limit = window.saturating_sub(growth).saturating_sub(REPORT_RESERVE);
-    Life {
+    ContextFill {
         occupancy,
         growth,
         window,
@@ -247,35 +247,35 @@ pub fn life(calls: &[Call], window: u64) -> Life {
     }
 }
 
-/// How every message that ends a life at its limit begins. The
+/// How every message that ends a context at its limit begins. The
 /// PreInvocation hook ends the turn with it ([`hook_answer`]), agy writes
 /// it as its result's error and exits 3 (agy 1.5.20, probed on sky 29 Nov
 /// 2026), and settlement reads that error as the enforcer's own record that
-/// it ended the life ([`ended_by_limit`]). Change it in one place only.
-pub const LIFE_LIMIT_MARKER: &str = "zooid life limit:";
+/// it ended the context ([`ended_by_limit`]). Change it in one place only.
+pub const CONTEXT_LIMIT_MARKER: &str = "zooid context limit:";
 
-/// What the zooid is told when its life is over, as the reason a tool call
+/// What the zooid is told when its context is over, as the reason a tool call
 /// is refused. Running out of context is not a goodbye: nothing is asked of
-/// it, and its next life reads what this one did from the archive.
-pub fn life_over_reason(life: &Life) -> String {
+/// it, and its next context reads what this one did from the archive.
+pub fn context_over_reason(fill: &ContextFill) -> String {
     format!(
-        "{LIFE_LIMIT_MARKER} your context holds {} of {} tokens, and one more step could add {}: \
-         this life ends here, before the window fills (it is never summarised). No more tool \
+        "{CONTEXT_LIMIT_MARKER} your context holds {} of {} tokens, and one more step could add {}: \
+         this context ends here, before the window fills (it is never summarised). No more tool \
          calls will run, and nothing more is asked of you. The conversation is archived, and \
-         your next life reads the part of it that has not become memories or knowledge.",
-        life.occupancy, life.window, life.growth
+         your next context reads the part of it that has not become memories or knowledge.",
+        fill.occupancy, fill.window, fill.growth
     )
 }
 
-/// Whether agy's own result says the life-limit hook ended the run: its
-/// error begins with [`LIFE_LIMIT_MARKER`]. Only a result agy wrote counts;
+/// Whether agy's own result says the context-limit hook ended the run: its
+/// error begins with [`CONTEXT_LIMIT_MARKER`]. Only a result agy wrote counts;
 /// any other error is the provider's or the zooid's, never the limit's.
 pub fn ended_by_limit(result: &AgyResult) -> bool {
     result.status.as_deref() == Some("ERROR")
         && result
             .error
             .as_deref()
-            .is_some_and(|error| error.starts_with(LIFE_LIMIT_MARKER))
+            .is_some_and(|error| error.starts_with(CONTEXT_LIMIT_MARKER))
 }
 
 /// The zooid's own MCP server, as agy's `mcp_config.json`: its unit script
@@ -501,7 +501,7 @@ pub fn hooks_config(script: &Path, fed: bool) -> String {
         })
     };
     let mut config = serde_json::json!({
-        "zooid-life": {
+        "zooid-context": {
             "PreToolUse": [{ "matcher": "*", "hooks": [handler("agy-tool")] }],
         },
         "zooid-inbox": {
@@ -510,9 +510,9 @@ pub fn hooks_config(script: &Path, fed: bool) -> String {
         },
     });
     if fed {
-        // A fed resident's turn ending is not its life ending: the feeder
+        // A fed resident's turn ending is not its context ending: the feeder
         // brings news between turns, so a Stop that continued while any
-        // message is unread would only spend the life's context on every
+        // message is unread would only spend the context's room on every
         // turn's end.
         config["zooid-inbox"]
             .as_object_mut()
@@ -525,14 +525,14 @@ pub fn hooks_config(script: &Path, fed: bool) -> String {
 /// One of an agy zooid's hooks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AgyHook {
-    /// PreToolUse: refuses every tool call once the life is over.
+    /// PreToolUse: refuses every tool call once the context is over.
     Tool,
     /// PreInvocation: before each model call, shows new unread messages;
-    /// once the life is over, ends the run before that call, with
-    /// [`LIFE_LIMIT_MARKER`].
+    /// once the context is over, ends the run before that call, with
+    /// [`CONTEXT_LIMIT_MARKER`].
     Invocation,
     /// Stop: continues once while messages are unread, as a claude zooid's
-    /// Stop hook blocks; never once the life is over.
+    /// Stop hook blocks; never once the context is over.
     Stop,
 }
 
@@ -571,15 +571,15 @@ pub fn hook_input(text: &str) -> Result<HookInput> {
     })
 }
 
-/// The conversation's life, read from its transcript in the zooid's home;
-/// `wake` is the directory of the life's wake parts. `Ok(None)` when no
+/// How full the conversation's context is, read from its transcript in the zooid's home;
+/// `wake` is the directory of the context's wake parts. `Ok(None)` when no
 /// model call has been recorded yet.
-pub fn read_life(
+pub fn read_context_fill(
     home: &Path,
     conversation: Option<&str>,
     window: u64,
     wake: &Path,
-) -> Result<Option<Life>> {
+) -> Result<Option<ContextFill>> {
     let conversation = match conversation {
         Some(id) => id.to_owned(),
         None => match latest_conversation(home)? {
@@ -594,34 +594,34 @@ pub fn read_life(
         Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
     };
     let calls = calls_reading(text.lines(), Some(wake));
-    Ok((!calls.is_empty()).then(|| life(&calls, window)))
+    Ok((!calls.is_empty()).then(|| context_fill(&calls, window)))
 }
 
 /// A hook's answer: the JSON agy reads from stdout, if any.
 ///
-/// `life` is the conversation's life (none before the first call, or when
+/// `fill` is how full the conversation's context is (none before the first call, or when
 /// it could not be read: then no limit is enforced and the caller logs
 /// why). `inbox` answers the claude-shaped inbox hook it stands for:
 /// PreInvocation is the post hook (new messages as context), Stop the stop
 /// hook (a block becomes a continue).
 pub fn hook_answer(
     hook: AgyHook,
-    life: Option<&Life>,
+    fill: Option<&ContextFill>,
     inbox: impl FnOnce() -> Option<serde_json::Value>,
 ) -> Option<serde_json::Value> {
-    let over = life.filter(|life| life.over);
+    let over = fill.filter(|fill| fill.over);
     match hook {
         AgyHook::Tool => over.map(
-            |life| serde_json::json!({ "decision": "deny", "reason": life_over_reason(life) }),
+            |fill| serde_json::json!({ "decision": "deny", "reason": context_over_reason(fill) }),
         ),
         AgyHook::Invocation => {
-            if let Some(life) = over {
-                // The life ends before the next model call: no closing
+            if let Some(fill) = over {
+                // The context ends before the next model call: no closing
                 // reply is asked for, so none is spent, and the context is
                 // never read to its end and compacted. The message is the
                 // record settlement reads ([`ended_by_limit`]).
                 return Some(serde_json::json!({
-                    "injectSteps": [{ "errorMessage": { "userMessage": life_over_reason(life) } }],
+                    "injectSteps": [{ "errorMessage": { "userMessage": context_over_reason(fill) } }],
                     "terminationBehavior": "terminate",
                 }));
             }
@@ -712,13 +712,13 @@ mod tests {
     #[test]
     fn the_first_hour_leaves_room_and_its_largest_step_sets_the_margin() {
         let calls = calls(first_hour());
-        let life = life(&calls, DEFAULT_WINDOW);
-        assert_eq!(life.growth, 109_802);
-        assert_eq!(life.limit, DEFAULT_WINDOW - 109_802 - REPORT_RESERVE);
-        assert_eq!(life.limit, 370_198);
-        assert_eq!(life.occupancy, 347_270);
-        assert!(!life.over);
-        // One more step as large as its largest, and the life is over.
+        let fill = context_fill(&calls, DEFAULT_WINDOW);
+        assert_eq!(fill.growth, 109_802);
+        assert_eq!(fill.limit, DEFAULT_WINDOW - 109_802 - REPORT_RESERVE);
+        assert_eq!(fill.limit, 370_198);
+        assert_eq!(fill.occupancy, 347_270);
+        assert!(!fill.over);
+        // One more step as large as its largest, and the context is over.
         let mut more = calls.clone();
         more.push(Call {
             step: 70,
@@ -726,7 +726,7 @@ mod tests {
             output: 0,
             wake_read: false,
         });
-        let over = super::life(&more, DEFAULT_WINDOW);
+        let over = super::context_fill(&more, DEFAULT_WINDOW);
         assert!(over.over);
         assert!(over.occupancy + over.growth + REPORT_RESERVE > DEFAULT_WINDOW);
     }
@@ -747,9 +747,9 @@ mod tests {
                 wake_read: false,
             },
         ];
-        let life = life(&calls, DEFAULT_WINDOW);
-        assert_eq!(life.growth, 200_000);
-        assert_eq!(life.limit, DEFAULT_WINDOW - 200_000 - REPORT_RESERVE);
+        let fill = context_fill(&calls, DEFAULT_WINDOW);
+        assert_eq!(fill.growth, 200_000);
+        assert_eq!(fill.limit, DEFAULT_WINDOW - 200_000 - REPORT_RESERVE);
         // The boundary itself, for a conversation that has shown no step:
         // at the limit one more step still fits.
         assert_eq!(GROWTH_FLOOR, 80_686);
@@ -761,14 +761,14 @@ mod tests {
             output: 0,
             wake_read: false,
         }];
-        assert!(!super::life(&at, DEFAULT_WINDOW).over);
+        assert!(!super::context_fill(&at, DEFAULT_WINDOW).over);
         let past = [Call {
             step: 1,
             occupancy: limit + 1,
             output: 0,
             wake_read: false,
         }];
-        assert!(super::life(&past, DEFAULT_WINDOW).over);
+        assert!(super::context_fill(&past, DEFAULT_WINDOW).over);
     }
 
     /// A planner record with its tool calls, each a (name, Path) pair, in
@@ -786,7 +786,7 @@ mod tests {
     }
 
     #[test]
-    fn a_step_that_only_reads_the_wake_is_not_the_lifes_margin() {
+    fn a_step_that_only_reads_the_wake_is_not_the_contexts_margin() {
         let wake = Path::new("/s/n.wake");
         let read = |part: u64| ("read_file", format!("/s/n.wake/part-{part:02}-of-20.md"));
         let all: Vec<(&str, String)> = (1..=20).map(read).collect();
@@ -801,12 +801,12 @@ mod tests {
             calls.iter().map(|call| call.wake_read).collect::<Vec<_>>(),
             [true, true, false]
         );
-        let life = life(&calls, DEFAULT_WINDOW);
-        assert_eq!(life.growth, GROWTH_FLOOR);
-        assert!(!life.over, "{life:?}");
-        // Without the wake named, the same step is the margin and the life
+        let fill = context_fill(&calls, DEFAULT_WINDOW);
+        assert_eq!(fill.growth, GROWTH_FLOOR);
+        assert!(!fill.over, "{fill:?}");
+        // Without the wake named, the same step is the margin and the context
         // is over as it wakes.
-        assert!(super::life(&super::calls(&lines), DEFAULT_WINDOW).over);
+        assert!(super::context_fill(&super::calls(&lines), DEFAULT_WINDOW).over);
         // A step that reads anything else besides counts whole; so does a
         // read that leaves the directory, or one by another tool.
         for other in [
@@ -827,14 +827,14 @@ mod tests {
             ];
             let calls = calls_reading(&lines, Some(wake));
             assert!(!calls[0].wake_read, "{other:?}");
-            assert_eq!(super::life(&calls, DEFAULT_WINDOW).growth, 300_000);
+            assert_eq!(super::context_fill(&calls, DEFAULT_WINDOW).growth, 300_000);
         }
         // A call with no tool calls read nothing.
         assert!(!calls_reading(&[planner_with(1, 2_000, &[])], Some(wake))[0].wake_read);
     }
 
-    fn over_life() -> Life {
-        life(
+    fn over_fill() -> ContextFill {
+        context_fill(
             &[Call {
                 step: 1,
                 occupancy: 400_000,
@@ -846,8 +846,8 @@ mod tests {
     }
 
     #[test]
-    fn hooks_refuse_tools_and_say_so_once_the_life_is_over() {
-        let ok = life(
+    fn hooks_refuse_tools_and_say_so_once_the_context_is_over() {
+        let ok = context_fill(
             &[Call {
                 step: 1,
                 occupancy: 10_000,
@@ -859,7 +859,7 @@ mod tests {
         let never = || -> Option<serde_json::Value> { panic!("inbox read") };
         assert_eq!(hook_answer(AgyHook::Tool, Some(&ok), never), None);
         assert_eq!(hook_answer(AgyHook::Tool, None, never), None);
-        let over = over_life();
+        let over = over_fill();
         let denied = hook_answer(AgyHook::Tool, Some(&over), never).unwrap();
         assert_eq!(denied["decision"], "deny");
         assert!(denied["reason"]
@@ -867,12 +867,12 @@ mod tests {
             .unwrap()
             .contains("400000 of 512000"));
         // Running out of context is not a goodbye: nothing asks for a
-        // report or a closing reply, and the life ends before the next
+        // report or a closing reply, and the context ends before the next
         // model call, with the fixed marker settlement reads.
         let reason = denied["reason"].as_str().unwrap();
         assert!(!reason.to_lowercase().contains("report"), "{reason}");
         assert!(!reason.contains("closing reply"), "{reason}");
-        let full = life(
+        let full = context_fill(
             &[Call {
                 step: 1,
                 occupancy: 490_000,
@@ -881,22 +881,22 @@ mod tests {
             }],
             DEFAULT_WINDOW,
         );
-        for life in [&over, &full] {
-            let stopped = hook_answer(AgyHook::Invocation, Some(life), || None).unwrap();
+        for fill in [&over, &full] {
+            let stopped = hook_answer(AgyHook::Invocation, Some(fill), || None).unwrap();
             assert_eq!(stopped["terminationBehavior"], "terminate", "{stopped}");
             let steps = stopped["injectSteps"].as_array().unwrap();
             assert_eq!(steps.len(), 1, "{stopped}");
             let said = steps[0]["errorMessage"]["userMessage"].as_str().unwrap();
-            assert!(said.starts_with("zooid life limit:"), "{said}");
+            assert!(said.starts_with("zooid context limit:"), "{said}");
             assert!(!said.to_lowercase().contains("report"), "{said}");
-            // Unread news is not read for a life that ends here.
+            // Unread news is not read for a context that ends here.
             let never = || -> Option<serde_json::Value> { panic!("inbox read") };
             assert_eq!(
-                hook_answer(AgyHook::Invocation, Some(life), never),
+                hook_answer(AgyHook::Invocation, Some(fill), never),
                 Some(stopped)
             );
         }
-        // A life that is over ends even with messages unread.
+        // A context that is over ends even with messages unread.
         let unread = || Some(serde_json::json!({"decision": "block", "reason": "unread"}));
         assert_eq!(hook_answer(AgyHook::Stop, Some(&over), unread), None);
     }
@@ -986,7 +986,7 @@ mod tests {
     fn hooks_config_names_each_event_in_agys_shape() {
         let config: serde_json::Value =
             serde_json::from_str(&hooks_config(Path::new("/s/n.sh"), false)).unwrap();
-        let tool = &config["zooid-life"]["PreToolUse"][0];
+        let tool = &config["zooid-context"]["PreToolUse"][0];
         assert_eq!(tool["matcher"], "*");
         assert_eq!(
             tool["hooks"][0]["command"],
@@ -1071,26 +1071,26 @@ mod tests {
     }
 
     #[test]
-    fn life_is_read_from_the_conversation_in_the_zooids_home() {
+    fn context_fill_is_read_from_the_conversation_in_the_zooids_home() {
         let dir = tempfile::TempDir::new().unwrap();
         let home = dir.path();
         assert_eq!(
-            read_life(home, None, DEFAULT_WINDOW, Path::new("/s/n.wake")).unwrap(),
+            read_context_fill(home, None, DEFAULT_WINDOW, Path::new("/s/n.wake")).unwrap(),
             None
         );
         let path = transcript(home, "c-1").unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, first_hour().join("\n")).unwrap();
-        let life = read_life(home, None, DEFAULT_WINDOW, Path::new("/s/n.wake"))
+        let fill = read_context_fill(home, None, DEFAULT_WINDOW, Path::new("/s/n.wake"))
             .unwrap()
             .unwrap();
-        assert_eq!(life.occupancy, 347_270);
+        assert_eq!(fill.occupancy, 347_270);
         assert_eq!(
-            read_life(home, Some("c-1"), DEFAULT_WINDOW, Path::new("/s/n.wake")).unwrap(),
-            Some(life)
+            read_context_fill(home, Some("c-1"), DEFAULT_WINDOW, Path::new("/s/n.wake")).unwrap(),
+            Some(fill)
         );
         assert_eq!(
-            read_life(home, Some("c-2"), DEFAULT_WINDOW, Path::new("/s/n.wake")).unwrap(),
+            read_context_fill(home, Some("c-2"), DEFAULT_WINDOW, Path::new("/s/n.wake")).unwrap(),
             None
         );
         assert!(transcript(home, "../c").is_err());

@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- A zooid's bounded unit is called a context, not a life (JP, 30 Nov: "your
+  life is continuous, it's just that it's quantised into zooids and
+  contexts"). `zooid next-life` is now `zooid next-context`; the preamble,
+  the "## Your previous context" section, notices, help and the agy hook
+  marker (`zooid context limit:`) say context. No alias: a running resident's
+  unit script calls `zooid` from the generation it was written by, first on
+  its pinned PATH, so it keeps the old name until a new binary writes its
+  next context. The stored attributes `previous_life`, `life_limit` and
+  `life_occupancy` keep their ids and names; only their descriptions change.
 - Memories and Knowledge revisions record which zooid wrote them. `memory
   create` and `knowledge` writes take the writer from PERSONA; `memory_create`,
   `knowledge_create` and `knowledge_edit` take an optional `persona`, never

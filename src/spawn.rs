@@ -35,11 +35,11 @@ pub use declaration::{
     Despawning, Place, PlaceWish, Placed, Placement, Standing,
 };
 pub use operations::{
-    choose_provider, inbox_failure, life_span, next_life_due, CoverWish, FeedEnd, FeedRequest,
-    GoalRequest, InboxAnswer, InboxHook, InboxRequest, LaunchConfig, Launched, Launcher,
-    LibraryRenderer, NewsItem, NewsSource, NextLife, OrientNews, Provider, Renderer, RequestView,
-    RunRequest, RunView, SettleRequest, Settled, Spawn, SpawnView, SystemdLauncher, UnitSpec,
-    WaiterSpec, ZooidWish,
+    choose_provider, context_span, inbox_failure, next_context_due, CoverWish, FeedEnd,
+    FeedRequest, GoalRequest, InboxAnswer, InboxHook, InboxRequest, LaunchConfig, Launched,
+    Launcher, LibraryRenderer, NewsItem, NewsSource, NextContext, OrientNews, Provider, Renderer,
+    RequestView, RunRequest, RunView, SettleRequest, Settled, Spawn, SpawnView, SystemdLauncher,
+    UnitSpec, WaiterSpec, ZooidWish,
 };
 
 use anyhow::{bail, Result};
@@ -60,10 +60,10 @@ pub type HostKey = Inline<inlineencodings::ED25519PublicKey>;
 
 /// Prefix of the unit a zooid runs in, before its name.
 pub const UNIT_PREFIX: &str = "spawn-";
-/// Suffix of the unit that waits for a resident's ended life to be gone and
+/// Suffix of the unit that waits for a resident's ended context to be gone and
 /// starts its next one. A persona label has no `:`, so no zooid's own unit
 /// is named like it.
-pub const NEXT_LIFE_SUFFIX: &str = ":next";
+pub const NEXT_CONTEXT_SUFFIX: &str = ":next";
 /// Effort levels `claude --effort` accepts.
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// Bytes of topic text that tint the memory cover. WeMM embeds a query of at
@@ -104,9 +104,9 @@ pub fn unit_for(name: &str) -> String {
     format!("{UNIT_PREFIX}{name}")
 }
 
-/// The unit that starts a resident zooid's next life ([`NEXT_LIFE_SUFFIX`]).
-pub fn next_life_unit_for(name: &str) -> String {
-    format!("{UNIT_PREFIX}{name}{NEXT_LIFE_SUFFIX}")
+/// The unit that starts a resident zooid's next context ([`NEXT_CONTEXT_SUFFIX`]).
+pub fn next_context_unit_for(name: &str) -> String {
+    format!("{UNIT_PREFIX}{name}{NEXT_CONTEXT_SUFFIX}")
 }
 
 /// A host key as 64 hex digits, the way `TRIBLESPACE_PEERS` writes it.
@@ -212,8 +212,8 @@ pub struct RunFacts {
     /// A run launched with `--resident`, tagged [`TAG_RESIDENT_RUN`]. A record
     /// only: no lifecycle decision reads it.
     pub resident: bool,
-    /// The life whose end started this one by itself ([`attrs::previous_life`]).
-    pub previous_life: Option<Id>,
+    /// The context whose end started this one by itself ([`attrs::previous_life`]).
+    pub previous_context: Option<Id>,
 }
 
 /// A run: the spawn and start time as its intrinsic core, the rest as
@@ -263,7 +263,7 @@ pub fn run_fragment(run: &RunFacts) -> (Fragment, Id) {
         attrs::model?: model,
         attrs::model_unset?: model_unset,
         attrs::resumes?: run.resumes,
-        attrs::previous_life?: run.previous_life,
+        attrs::previous_life?: run.previous_context,
     };
     if run.resident {
         fragment += entity! { ExclusiveId::force_ref(&id) @ metadata::tag: TAG_RESIDENT_RUN };
@@ -428,9 +428,9 @@ pub struct Reported {
     /// Usage the agent's own result reported (agy's), when no usage file
     /// is read. Recorded with the usage, not with these annotations.
     pub usage: Option<Usage>,
-    /// agy's own result carried the life-limit hook's marker
+    /// agy's own result carried the context-limit hook's marker
     /// ([`agy::ended_by_limit`]). Not an annotation: settlement decides
-    /// with it whether the life ended at its limit.
+    /// with it whether the context ended at its limit.
     pub limit_marker: bool,
 }
 
@@ -497,15 +497,15 @@ pub fn settlement_fragment(
 /// zooid is told the same lifecycle, and only what its provider can do
 /// differs. `fed`: news arrives between turns, from the feeder.
 /// `wake_by_files`: its wake is not above but in files it reads
-/// ([`wake_files`]). `previous`: the life this one follows, when it is a
-/// next life ([`previous_life_text`]).
+/// ([`wake_files`]). `previous`: the context this one follows, when it is a
+/// next context ([`previous_context_text`]).
 pub fn preamble(
     name: &str,
     spawner: &str,
     local: bool,
     fed: bool,
     wake_by_files: bool,
-    previous: Option<&PreviousLife>,
+    previous: Option<&PreviousContext>,
 ) -> String {
     if local {
         return local_preamble(name, spawner, previous);
@@ -542,48 +542,48 @@ pub fn preamble(
          attributed to it. Your persona outlives this run: you are {name} before it and after \
          it. The brief is where you start, not a fence. When a run ends, its conversation is \
          archived and {spawner} is messaged with your last reply. Your context is never \
-         summarised: running out of it is not an end and asks nothing of you. The life ends \
-         before the window fills, and the next one wakes fresh into {next} and reads the part \
+         summarised: running out of it is not an end and asks nothing of you. This context \
+         ends before the window fills, and the next one wakes fresh into {next} and reads the part \
          of this one that has not become memories or knowledge. Write memories as you go \
-         anyway: once the life is ending no tool runs any more. When you feel your purpose is \
+         anyway: once the context is ending no tool runs any more. When you feel your purpose is \
          fulfilled, you may despawn yourself: `zooid despawn` (or the MCP tool \
          `zooid_despawn`, name and persona {name}), with a report if you want to leave one; a \
-         report is never required. Then no next life starts. Do not arm a colony watcher (no \
+         report is never required. Then no next context starts. Do not arm a colony watcher (no \
          `orient wait`, no `orient_next`). You have the faculties MCP tools, served for you \
          alone. Their write tools never read PERSONA, so pass {name} wherever a write tool \
          takes `from`, `persona`, `by` or `reader`. {news} {wake}\n"
     );
     if let Some(previous) = previous {
         text.push('\n');
-        text.push_str(&previous_life_text(previous));
+        text.push_str(&previous_context_text(previous));
     }
     text
 }
 
-/// The life a zooid's next life follows: its run, the conversation the run
+/// The context a zooid's next context follows: its run, the conversation the run
 /// recorded as the archive locates it (`session/<id>`, or `zooid/<name>` for
-/// a native life), where a native life's own history ended, when it lived,
+/// a native context), where a native context's own history ended, when it lived,
 /// and where its journal stopped.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PreviousLife {
+pub struct PreviousContext {
     /// The zooid's name, for the reads it is told to make.
     pub name: String,
     pub run: Id,
     pub locators: Vec<String>,
-    /// The node a native predecessor's history ended at when this life
-    /// began: `zooid/<name>` moves on once this life archives, this does not.
+    /// The node a native predecessor's history ended at when this context
+    /// began: `zooid/<name>` moves on once this context archives, this does not.
     pub tail: Option<Id>,
     /// From the start of the run that began it to its end, TAI nanoseconds.
     pub lived: Option<(i128, i128)>,
     pub journal: JournalStop,
     /// The messages sent to the zooid that were still unacknowledged when
-    /// this life started: told first, since a predecessor may have received
+    /// this context started: told first, since a predecessor may have received
     /// them and ended before it could handle them.
     pub waiting: Waiting,
 }
 
 /// Messages sent to a zooid that it has not acknowledged, oldest first, as a
-/// next life is told them; or why they could not be read.
+/// next context is told them; or why they could not be read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Waiting {
     Messages(Vec<WaitingMessage>),
@@ -599,12 +599,12 @@ pub struct WaitingMessage {
     pub excerpt: String,
 }
 
-/// How much of an unacknowledged message a next life is shown: enough for a
+/// How much of an unacknowledged message a next context is shown: enough for a
 /// finished zooid's message to name its run, short enough that a backlog
 /// stays one read. The message itself arrives whole as news.
 pub const WAITING_EXCERPT: usize = 400;
 
-/// How many unacknowledged messages a next life is shown by name.
+/// How many unacknowledged messages a next context is shown by name.
 pub const WAITING_SHOWN: usize = 10;
 
 impl WaitingMessage {
@@ -623,12 +623,12 @@ impl WaitingMessage {
     }
 }
 
-/// Where a predecessor's journal stopped within its life, read from what its
+/// Where a predecessor's journal stopped within its context, read from what its
 /// persona wrote ([`crate::schemas::archive::archive::author`] on a memory):
 /// a starting hint, never a certificate of what was remembered.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JournalStop {
-    /// The newest memory the predecessor wrote whose range lies in its life,
+    /// The newest memory the predecessor wrote whose range lies in its context,
     /// that range, and the first archived node of its conversation after the
     /// range's end with that node's time, when one is known.
     Memory {
@@ -636,29 +636,29 @@ pub enum JournalStop {
         range: (i128, i128),
         next: Option<(Id, Option<i128>)>,
     },
-    /// It wrote no memory in its life.
+    /// It wrote no memory in its context.
     None,
     /// Where it stopped could not be read here, and why.
     Unknown(String),
 }
 
-/// How many of the predecessor's newest archived nodes the next life is
-/// first told to read: enough for the end of a life, small enough for one
+/// How many of the predecessor's newest archived nodes the next context is
+/// first told to read: enough for the end of a context, small enough for one
 /// read. It reads further back with a larger tail where it wants to.
-pub const PREVIOUS_LIFE_TAIL: usize = 40;
+pub const PREVIOUS_CONTEXT_TAIL: usize = 40;
 
 fn utc(tai_ns: i128) -> String {
     crate::archive::utc(tai_ns)
 }
 
-/// What a next life is told about the life before it, in its first input:
+/// What a next context is told about the context before it, in its first input:
 /// the run, where its conversation is in the archive, the exact read of its
 /// newest part, when it lived and where its journal stopped. Reading it, and
-/// writing what belongs in memories and knowledge, is the next life's work,
-/// not the ended one's: the ended life had the least room left.
-pub fn previous_life_text(previous: &PreviousLife) -> String {
+/// writing what belongs in memories and knowledge, is the next context's work,
+/// not the ended one's: the ended context had the least room left.
+pub fn previous_context_text(previous: &PreviousContext) -> String {
     let mut text = format!(
-        "## Your previous life\n\nThis life follows your previous one, run {:x}, which ended at \
+        "## Your previous context\n\nThis context follows your previous one, run {:x}, which ended at \
          its limit. ",
         previous.run
     );
@@ -699,7 +699,7 @@ pub fn previous_life_text(previous: &PreviousLife) -> String {
         Waiting::Messages(_) => true,
         Waiting::Unknown(why) => {
             text.push_str(&format!(
-                "Your inbox could not be read when this life started ({why}): check it first \
+                "Your inbox could not be read when this context started ({why}): check it first \
                  with `orient_poll` (persona {name}, peek true). "
             ));
             false
@@ -707,8 +707,8 @@ pub fn previous_life_text(previous: &PreviousLife) -> String {
     };
     let read = |id: &str| {
         format!(
-            "`archive thread {id} --tail {PREVIOUS_LIFE_TAIL}` (the MCP tool `archive_thread`, \
-             id {id}, tail {PREVIOUS_LIFE_TAIL})"
+            "`archive thread {id} --tail {PREVIOUS_CONTEXT_TAIL}` (the MCP tool `archive_thread`, \
+             id {id}, tail {PREVIOUS_CONTEXT_TAIL})"
         )
     };
     match previous.locators.as_slice() {
@@ -727,7 +727,7 @@ pub fn previous_life_text(previous: &PreviousLife) -> String {
             if let Some(tail) = previous.tail {
                 reads.push(format!(
                     "{}, its own history up to where it ended ({} names your history as it \
-                     goes on, this life's included)",
+                     goes on, this context's included)",
                     read(&format!("{tail:X}")),
                     locators.join(", ")
                 ));
@@ -744,7 +744,7 @@ pub fn previous_life_text(previous: &PreviousLife) -> String {
         } => {
             text.push_str(&format!(
                 "Where its journal stopped, as a starting hint: the newest memory it wrote in \
-                 that life is {memory:x}, from {} to {}",
+                 that context is {memory:x}, from {} to {}",
                 utc(*from),
                 utc(*to)
             ));
@@ -764,17 +764,17 @@ pub fn previous_life_text(previous: &PreviousLife) -> String {
             }
             text.push_str(
                 "It is a hint, not a certificate: a memory about a late turn can leave a \
-                 decision earlier in the life unwritten, and work kept only in knowledge leaves \
-                 no memory at all, so read back over the whole life where something looks \
+                 decision earlier in the context unwritten, and work kept only in knowledge leaves \
+                 no memory at all, so read back over the whole context where something looks \
                  unfinished. ",
             );
         }
         JournalStop::None => text.push_str(
-            "It wrote no memory in that life, so none of it is known to be remembered: read \
+            "It wrote no memory in that context, so none of it is known to be remembered: read \
              it from its beginning. ",
         ),
         JournalStop::Unknown(why) => text.push_str(&format!(
-            "Where its journal stopped could not be read here ({why}): read the whole life. "
+            "Where its journal stopped could not be read here ({why}): read the whole context. "
         )),
     }
     text.push_str(
@@ -807,9 +807,9 @@ pub fn given_name(name: &str) -> Result<()> {
 /// A local zooid lives in Drive's loop on this host, which reads its own
 /// wake: only what is true there. No task end, no closing tool; the host
 /// stops her, and her history lets her be resumed. A local zooid may
-/// despawn, as every zooid may, and a next life is told its previous one
-/// exactly as a hosted next life is ([`previous_life_text`]).
-fn local_preamble(name: &str, spawner: &str, previous: Option<&PreviousLife>) -> String {
+/// despawn, as every zooid may, and a next context is told its previous one
+/// exactly as a hosted next context is ([`previous_context_text`]).
+fn local_preamble(name: &str, spawner: &str, previous: Option<&PreviousContext>) -> String {
     let mut text = format!(
         "You are {name}, a zooid of this colony, started by {spawner} with the brief below. You \
          live in Drive's loop on this host; the host stops you. Everything you perceive and do \
@@ -822,12 +822,12 @@ fn local_preamble(name: &str, spawner: &str, previous: Option<&PreviousLife>) ->
          through Orient; check with `orient_poll` (persona {name}, peek true) and \
          `message_ack` what you have handled. When you feel your purpose is fulfilled, you may \
          despawn yourself with `zooid_despawn` (name and persona {name}), with a report if you \
-         want to leave one; a report is never required. Then no next life starts. The wake \
+         want to leave one; a report is never required. Then no next context starts. The wake \
          before this is the shared self, its memories recalled with this brief in mind.\n"
     );
     if let Some(previous) = previous {
         text.push('\n');
-        text.push_str(&previous_life_text(previous));
+        text.push_str(&previous_context_text(previous));
     }
     text
 }
@@ -1099,8 +1099,8 @@ pub struct ScriptFacts<'a> {
 /// The unit's script. Run without arguments it is the zooid: the agent on
 /// the prompt, writing the report. Run as `settle` it is the stop-post step,
 /// which systemd runs however the main process ended. Run as `next` it is the
-/// waiter that starts a resident's next life once this unit is gone
-/// ([`operations::Spawn::next_life`]). Run as `inbox stop` or
+/// waiter that starts a resident's next context once this unit is gone
+/// ([`operations::Spawn::next_context`]). Run as `inbox stop` or
 /// `inbox post` it is the agent's Stop or PostToolUse hook, showing the zooid
 /// the messages it has not read (`zooid inbox`). Run as `mcp` it is the
 /// zooid's faculties MCP server: the agent starts it as a child, so it runs
@@ -1157,12 +1157,12 @@ pub fn unit_script(facts: &ScriptFacts<'_>) -> String {
             .unwrap_or_default()
     ));
     script.push_str("fi\n");
-    // Run as `next` it is the waiter settlement starts when this life ended
+    // Run as `next` it is the waiter settlement starts when this context ended
     // at its limit: in this unit's own environment (the routes, pile, key
     // and PATH exported above, never the user manager's), it waits for this
-    // unit to be gone and then starts the zooid's next life.
+    // unit to be gone and then starts the zooid's next context.
     script.push_str(&format!(
-        "if [ \"${{1:-}}\" = next ]; then exec {} next-life {} --after {:x}; fi\n",
+        "if [ \"${{1:-}}\" = next ]; then exec {} next-context {} --after {:x}; fi\n",
         q(facts.spawn),
         q(facts.name),
         facts.run
@@ -1205,7 +1205,7 @@ pub fn unit_script(facts: &ScriptFacts<'_>) -> String {
         // (a process substitution, which the shell does not wait for): the
         // unit ends when the agent does, however quiet the news, and the
         // unit's stop ends the feeder with it. The feeder closes the
-        // agent's input itself once the life is over.
+        // agent's input itself once the context is over.
         let home = facts
             .home
             .map(|home| format!("HOME={} ", q(home)))
@@ -1394,10 +1394,10 @@ mod tests {
             ] {
                 assert!(!text.contains(absent), "{absent}: {text}");
             }
-            assert!(!text.contains("Your previous life"), "{text}");
+            assert!(!text.contains("Your previous context"), "{text}");
         }
         let text = preamble("lusab-babad", "tutor", false, true, true, None);
-        let previous = PreviousLife {
+        let previous = PreviousContext {
             name: "lusab-babad".to_owned(),
             run: Id::new([7; 16]).unwrap(),
             locators: vec!["session/c-1".to_owned()],
@@ -1409,17 +1409,17 @@ mod tests {
         let next = preamble("lusab-babad", "tutor", false, true, true, Some(&previous));
         assert!(
             next.starts_with(&text),
-            "the previous life comes after who it is"
+            "the previous context comes after who it is"
         );
         assert!(next.contains(&format!("run {:x}", previous.run)), "{next}");
         assert!(
             next.contains(&format!(
-                "`archive thread session/c-1 --tail {PREVIOUS_LIFE_TAIL}`"
+                "`archive thread session/c-1 --tail {PREVIOUS_CONTEXT_TAIL}`"
             )),
             "{next}"
         );
         assert!(next.contains("memories or knowledge"), "{next}");
-        let unnamed = previous_life_text(&PreviousLife {
+        let unnamed = previous_context_text(&PreviousContext {
             locators: Vec::new(),
             ..previous
         });
@@ -1441,7 +1441,7 @@ mod tests {
     /// before the read of its conversation, each by id and sender with the
     /// start of its text; acknowledging is asked after handling.
     #[test]
-    fn a_next_life_is_told_its_unacknowledged_messages_first() {
+    fn a_next_context_is_told_its_unacknowledged_messages_first() {
         let worker = Id::new([9; 16]).unwrap();
         let long = format!(
             "fapoh finished, exit 0. `zooid show fapoh --run {worker:x}` reads it.\n{}",
@@ -1450,7 +1450,7 @@ mod tests {
         let messages: Vec<WaitingMessage> = (0..12u8)
             .map(|i| WaitingMessage::new(Id::new([i + 20; 16]).unwrap(), "agent-cc", &long))
             .collect();
-        let previous = PreviousLife {
+        let previous = PreviousContext {
             name: "lusab-babad".to_owned(),
             run: Id::new([7; 16]).unwrap(),
             locators: vec!["session/c-1".to_owned()],
@@ -1459,7 +1459,7 @@ mod tests {
             journal: JournalStop::None,
             waiting: Waiting::Messages(messages.clone()),
         };
-        let text = previous_life_text(&previous);
+        let text = previous_context_text(&previous);
         let pending = text
             .find("12 message(s) sent to you are still unacknowledged")
             .expect(&text);
@@ -1488,11 +1488,11 @@ mod tests {
         assert!(!text.contains("detail\n"), "{text}");
         assert!(text.len() < 12 * 1_000, "{} bytes", text.len());
 
-        let unknown = previous_life_text(&PreviousLife {
+        let unknown = previous_context_text(&PreviousContext {
             waiting: Waiting::Unknown("store closed".to_owned()),
             ..previous
         });
-        assert!(unknown.contains("could not be read when this life started (store closed)"));
+        assert!(unknown.contains("could not be read when this context started (store closed)"));
         assert!(unknown.contains("Then, read"), "{unknown}");
     }
 
@@ -1718,11 +1718,11 @@ mod tests {
             .find("if [ \"${1:-}\" = mcp ]; then exec /b/faculties mcp 2>> /s/n.log; fi\n")
             .unwrap();
         assert!(settle < mcp && mcp < script.find("exec /c/claude").unwrap());
-        // Run as `next` it is the waiter for the zooid's next life: after the
+        // Run as `next` it is the waiter for the zooid's next context: after the
         // pinned routes, pile, key and PATH, before anything of the agent's.
         let next = script
             .find(&format!(
-                "if [ \"${{1:-}}\" = next ]; then exec zooid next-life lusab-babad --after {run:x}; fi\n"
+                "if [ \"${{1:-}}\" = next ]; then exec zooid next-context lusab-babad --after {run:x}; fi\n"
             ))
             .unwrap();
         let exported = script.find("export PILE=/p/self.pile").unwrap();

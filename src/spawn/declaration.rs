@@ -199,7 +199,7 @@ pub struct Declaration {
 
 impl Declaration {
     /// A despawn at rest, declared at or after `since`: the despawn that
-    /// ends a life which started then.
+    /// ends a context which started then.
     pub fn despawned_since(&self, since: hifitime::Epoch) -> bool {
         self.despawn
             && matches!(self.single_place(), Ok(Place::Rest))
@@ -564,7 +564,7 @@ pub fn placed(storage: &Storage, host: HostKey) -> Result<Placed> {
                     }
                 })
                 .collect::<Vec<_>>();
-            // Where each one's next lives began: behind its own history.
+            // Where each one's next contexts began: behind its own history.
             let ended: std::collections::BTreeMap<Id, Vec<Id>> = zooids
                 .iter()
                 .map(|zooid: &DeclaredZooid| {
@@ -717,8 +717,8 @@ impl Despawning {
             );
         }
         format!(
-            "{name} despawned (declaration {:x}, at rest, {}). Its life ends at its turn's end, \
-             and no next life starts",
+            "{name} despawned (declaration {:x}, at rest, {}). Its context ends at its turn's end, \
+             and no next context starts",
             self.declaration,
             if self.report {
                 "with its report"
@@ -785,8 +785,8 @@ impl Spawn {
     /// records the durable stop `declare --rest` records, a declaration at
     /// rest following every head here, tagged a despawn ([`TAG_DESPAWN`]),
     /// with the report when one is given. A report is never required. The
-    /// running life, if any, ends at its next turn's end (a fed resident's
-    /// input closes), and no next life starts. Only the zooid's own persona
+    /// running context, if any, ends at its next turn's end (a fed resident's
+    /// input closes), and no next context starts. Only the zooid's own persona
     /// or a spawner of one of its runs may despawn it; anyone else has
     /// `declare --rest`. A single head that already is a despawn, asked
     /// again with no report, writes nothing.
@@ -847,7 +847,7 @@ impl Spawn {
         })
     }
 
-    /// The despawn that ended `name`'s life which started at `since`, when
+    /// The despawn that ended `name`'s context which started at `since`, when
     /// one stands: a head at rest tagged a despawn and declared since then.
     pub fn despawned_since(&self, name: &str, since: hifitime::Epoch) -> Result<Option<Id>> {
         Ok(self
@@ -1248,12 +1248,12 @@ mod tests {
         assert!(reason(&one).contains("diverges"), "{}", reason(&one));
     }
 
-    /// A standing local zooid in a next life: its predecessor's history and
-    /// its own, fresh one share no ancestry, and the run that began the life
+    /// A standing local zooid in a next context: its predecessor's history and
+    /// its own, fresh one share no ancestry, and the run that began the context
     /// recorded where the predecessor's ended. That end is behind, so the
-    /// placement is found at the life's own tip, not refused as diverging.
+    /// placement is found at the context's own tip, not refused as diverging.
     #[test]
-    fn a_next_lifes_placement_is_at_its_own_tip_past_its_predecessors_end() {
+    fn a_next_contexts_placement_is_at_its_own_tip_past_its_predecessors_end() {
         let f = fixture();
         let (zooid, name) = f.zooid("Lives again.");
         let mut archive = Archive::default();
@@ -1293,8 +1293,8 @@ mod tests {
         let (torn, torn_name) = f.zooid("Lived twice at once.");
         let (well, well_name) = f.zooid("Lived once.");
         let mut archive = Archive::default();
-        for (name, lives) in [(&torn_name, 2), (&well_name, 1)] {
-            for _ in 0..lives {
+        for (name, contexts) in [(&torn_name, 2), (&well_name, 1)] {
+            for _ in 0..contexts {
                 let context = ctx();
                 archive.named(context, name);
                 archive.chain(None, context, 2);

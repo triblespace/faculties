@@ -1246,13 +1246,13 @@ impl LocalSpawn {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// The next life of `first`, as `next_life` asks for it.
-    fn next_life(
+    /// The next life of `first`, as `next_context` asks for it.
+    fn next_context(
         &self,
         brief: &str,
         first: &faculties::spawn::Launched,
     ) -> faculties::spawn::Launched {
-        // The cover its predecessor asked for, as `next_life` asks for it
+        // The cover its predecessor asked for, as `next_context` asks for it
         // again: the same share, and the window when it was named.
         let cover = first
             .cover
@@ -1271,7 +1271,7 @@ impl LocalSpawn {
                 faculties::spawn::ZooidWish {
                     name: Some(first.name.clone()),
                     resident: false,
-                    previous_life: Some(first.run),
+                    previous_context: Some(first.run),
                 },
             ))
             .unwrap()
@@ -1282,11 +1282,11 @@ impl LocalSpawn {
 /// to end. The run's archive route is added by a wrapper in the template, as
 /// a colony's pinned route would be: a fresh test pile pins none. A first
 /// life sized to a share of its window is given that recorded budget, not
-/// the binding's, and spawn's cue; its next life, launched as `next_life`
+/// the binding's, and spawn's cue; its next life, launched as `next_context`
 /// launches it, is given its writer and its previous life to read, and
 /// starts fresh.
 #[test]
-fn spawn_launches_a_nemotron_first_life_and_its_next_life_through_drive_task() {
+fn spawn_launches_a_nemotron_first_life_and_its_next_context_through_drive_task() {
     let setup = setup();
     let local = LocalSpawn::new(|pile, key| nemotron_binding(&setup, pile, key));
     let (pile, key, spawn, relations) = (&local.pile, &local.key, &local.spawn, &local.relations);
@@ -1397,10 +1397,10 @@ fn spawn_launches_a_nemotron_first_life_and_its_next_life_through_drive_task() {
     save("spawn-first-life.argv0");
     local.settle_clean(&first);
 
-    // Its next life, as `next_life` asks for it: its predecessor's cover, so
+    // Its next life, as `next_context` asks for it: its predecessor's cover, so
     // the same recorded budget, not the binding's; its writer; its previous
     // life to read; fresh.
-    let next = local.next_life(task, &first);
+    let next = local.next_context(task, &first);
     assert_eq!(next.name, first.name);
     run_unit(&next);
     let persona = relations.person_state(&first.name).unwrap().unwrap().person;
@@ -1411,12 +1411,12 @@ fn spawn_launches_a_nemotron_first_life_and_its_next_life_through_drive_task() {
     // Nothing of the first life is archived here and it wrote no memory: no
     // node it ended at, and nothing remembered of it.
     let shown = spawn.show(&first.name).unwrap();
-    let previous = faculties::spawn::PreviousLife {
+    let previous = faculties::spawn::PreviousContext {
         name: first.name.clone(),
         run: first.run,
         locators: vec![format!("zooid/{}", first.name)],
         tail: shown.runs.last().unwrap().predecessor_end.first().copied(),
-        lived: faculties::spawn::life_span(&shown, first.run),
+        lived: faculties::spawn::context_span(&shown, first.run),
         journal: faculties::spawn::JournalStop::None,
         waiting: faculties::spawn::Waiting::Messages(Vec::new()),
     };
@@ -1441,7 +1441,7 @@ fn spawn_launches_a_nemotron_first_life_and_its_next_life_through_drive_task() {
     );
     save("spawn-next-life.argv0");
     let shown = spawn.show(&first.name).unwrap();
-    assert_eq!(shown.runs.last().unwrap().previous_life, [first.run]);
+    assert_eq!(shown.runs.last().unwrap().previous_context, [first.run]);
 }
 
 /// End to end on a host that has the real binaries: spawn, its unit script,
@@ -1586,7 +1586,7 @@ fn end_to_end_preflight_through_a_real_drive_and_orient() {
     );
     local.settle_clean(&first);
 
-    let next = local.next_life(task, &first);
+    let next = local.next_context(task, &first);
     let (drive, orient) = live("next-life", &next);
     let persona = local
         .relations

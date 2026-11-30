@@ -273,7 +273,7 @@ pub(crate) fn timed_conversation(
 }
 
 /// `tail` and every node it descends from, roots first, each with its time
-/// when the archive gives one: a native life's history up to where it ended.
+/// when the archive gives one: a native context's history up to where it ended.
 pub(crate) fn timed_ancestry(
     facts: &FactArchive,
     tail: Id,
