@@ -18,8 +18,15 @@
 //! agy 1.5.20 on sky on 30 Nov 2026 (conversations 27bef7d6 and 955b78c1,
 //! ended at 401,859 and 413,311 tokens): PreToolUse denied the tools of the
 //! very call whose occupancy it read, and PreInvocation ended the run before
-//! another model call. agy documents no hook event for compaction, so a
-//! context cannot be rolled over when the window is full instead.
+//! another model call.
+//!
+//! A context agy summarised anyway is over too ([`ContextFill::compacted`]):
+//! any summary ends a context, as the limit does (JP, 30 Nov 2026). agy
+//! documents no hook event for compaction, so it is seen afterwards, from
+//! the provider's own usage: the first model call that runs on the summary
+//! reads less context than the call before it. That call has already run
+//! when it is seen; its tools are refused and the run ends before another
+//! model call, so exactly one call runs on the summary.
 
 use std::path::Path;
 
@@ -243,7 +250,21 @@ pub struct ContextFill {
     /// The latest occupancy at which one more step and the next call's
     /// output still fit: `window - growth - last_output`.
     pub limit: u64,
+    /// agy summarised the conversation: some model call read less context
+    /// than the call before it. Seen one call late, on the first call that
+    /// runs on the summary, never before it.
+    ///
+    /// Observed: across 6,317 planner calls of every agy transcript on sky
+    /// (30 Nov 2026) occupancy never fell from one call
+    /// to the next, and agy's compaction writes a summary of the
+    /// conversation as new input. Inferred, not observed: that a compaction
+    /// shows as such a fall (no real one has been seen on sky), and that the
+    /// transcript keeps everything before the summary, so the archive still
+    /// holds the whole conversation. What a compaction's own record looks
+    /// like in the transcript is unknown, so it is not read.
+    pub compacted: bool,
     /// The context is over: no more tool calls, and no more model calls.
+    /// Past its limit, or [`Self::compacted`].
     pub over: bool,
 }
 
@@ -251,9 +272,13 @@ pub struct ContextFill {
 /// seen so far (never less than [`GROWTH_FLOOR`]), and the call after it
 /// may write as much as the largest output seen so far (never less than
 /// [`LAST_OUTPUT_FLOOR`]). Measured only from the provider's own per-call usage:
-/// nothing estimates characters.
+/// nothing estimates characters. A context the provider summarised is over
+/// whatever its occupancy ([`ContextFill::compacted`]).
 pub fn context_fill(calls: &[Call], window: u64) -> ContextFill {
     let occupancy = calls.last().map_or(0, |call| call.occupancy);
+    let compacted = calls
+        .windows(2)
+        .any(|pair| pair[1].occupancy < pair[0].occupancy);
     let growth = calls
         .windows(2)
         .filter(|pair| !pair[0].wake_read)
@@ -274,7 +299,8 @@ pub fn context_fill(calls: &[Call], window: u64) -> ContextFill {
         last_output,
         window,
         limit,
-        over: occupancy > limit,
+        compacted,
+        over: occupancy > limit || compacted,
     }
 }
 
@@ -287,8 +313,22 @@ pub const CONTEXT_LIMIT_MARKER: &str = "zooid context limit:";
 
 /// What the zooid is told when its context is over, as the reason a tool call
 /// is refused. Running out of context is not a goodbye: nothing is asked of
-/// it, and its next context reads what this one did from the archive.
+/// it, and its next context reads what this one did from the archive. A
+/// summarised context is told so: the call it is told in already ran on the
+/// summary. Both begin with [`CONTEXT_LIMIT_MARKER`]: the hook ended the
+/// context either way, and settlement tells the two apart from the
+/// transcript, not from this text.
 pub fn context_over_reason(fill: &ContextFill) -> String {
+    if fill.compacted {
+        return format!(
+            "{CONTEXT_LIMIT_MARKER} the provider summarised this conversation (your context now \
+             holds {} of {} tokens, less than the call before it read): this context ends here, \
+             because a context is never summarised. No more tool calls will run, and nothing more \
+             is asked of you. Your next context starts fresh, with this conversation in the \
+             Archive to read as much of as it needs.",
+            fill.occupancy, fill.window
+        );
+    }
     format!(
         "{CONTEXT_LIMIT_MARKER} your context holds {} of {} tokens, and one more step could add {}: \
          this context ends here, before the window fills (it is never summarised). No more tool \
@@ -1054,6 +1094,75 @@ mod tests {
         // A context that is over ends even with messages unread.
         let unread = || Some(serde_json::json!({"decision": "block", "reason": "unread"}));
         assert_eq!(hook_answer(AgyHook::Stop, Some(&over), unread), None);
+    }
+
+    /// A synthetic conversation that agy compacted between steps 40 and 44:
+    /// the call after the summary reads less context than the call before
+    /// it. No real agy compaction has been observed on sky, so the
+    /// checkpoint's own record is left out; only the planner calls' usage is
+    /// read, as the guard reads it.
+    fn compacted_hour() -> Vec<String> {
+        vec![
+            planner(1, 12_000, 0, 600),
+            planner(10, 4_000, 120_000, 900),
+            planner(40, 3_000, 197_000, 1_200),
+            // The first call that runs on the summary.
+            planner(44, 30_000, 20_000, 700),
+        ]
+    }
+
+    #[test]
+    fn a_context_the_provider_summarised_is_over_below_its_limit() {
+        let fill = context_fill(&calls(compacted_hour()), DEFAULT_WINDOW);
+        assert_eq!(fill.occupancy, 50_000);
+        assert!(fill.occupancy < fill.limit, "{fill:?}");
+        assert!(fill.over, "a summarised context is over: {fill:?}");
+        // Only the first call on the summary is seen; its tools are refused
+        // and the run ends before the next model call.
+        let never = || -> Option<serde_json::Value> { panic!("inbox read") };
+        let denied = hook_answer(AgyHook::Tool, Some(&fill), never).unwrap();
+        assert_eq!(denied["decision"], "deny");
+        let reason = denied["reason"].as_str().unwrap();
+        assert!(reason.starts_with(CONTEXT_LIMIT_MARKER), "{reason}");
+        assert!(reason.contains("summarised"), "{reason}");
+        assert!(!reason.to_lowercase().contains("report"), "{reason}");
+        let stopped = hook_answer(AgyHook::Invocation, Some(&fill), never).unwrap();
+        assert_eq!(stopped["terminationBehavior"], "terminate");
+        let said = stopped["injectSteps"][0]["errorMessage"]["userMessage"]
+            .as_str()
+            .unwrap();
+        assert_eq!(said, reason);
+        // agy writes it as its result's error, and settlement reads it as
+        // the enforcer's end.
+        assert!(ended_by_limit(&AgyResult {
+            status: Some("ERROR".to_owned()),
+            error: Some(said.to_owned()),
+            ..AgyResult::default()
+        }));
+        let unread = || Some(serde_json::json!({"decision": "block", "reason": "unread"}));
+        assert_eq!(hook_answer(AgyHook::Stop, Some(&fill), unread), None);
+        // Before the summary the same conversation had room.
+        let before = context_fill(&calls(&compacted_hour()[..3]), DEFAULT_WINDOW);
+        assert!(!before.over, "{before:?}");
+        assert_eq!(hook_answer(AgyHook::Tool, Some(&before), never), None);
+    }
+
+    #[test]
+    fn a_context_that_only_grows_or_holds_is_not_summarised() {
+        // A call that reads exactly as much as the one before is no drop.
+        let held = [call(1, 10_000, 5), call(2, 10_000, 5), call(3, 12_000, 5)];
+        assert!(!context_fill(&held, DEFAULT_WINDOW).over);
+        // No prefix of the replayed sky conversations reads as summarised:
+        // each is over only where it passed its limit.
+        for calls in REPLAYED {
+            let calls: Vec<Call> = calls.iter().map(|&(s, o, out)| call(s, o, out)).collect();
+            for seen in 1..=calls.len() {
+                let fill = context_fill(&calls[..seen], DEFAULT_WINDOW);
+                assert_eq!(fill.over, fill.occupancy > fill.limit, "{fill:?}");
+            }
+        }
+        let hour = context_fill(&calls(first_hour()), DEFAULT_WINDOW);
+        assert!(!hour.over, "{hour:?}");
     }
 
     #[test]
