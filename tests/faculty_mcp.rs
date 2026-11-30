@@ -350,7 +350,6 @@ fn executable_stdio_exposes_native_faculties_without_opening_the_pile_or_drive()
         "world_look",
         "world_move_to",
         "zooid_brief",
-        "zooid_declare",
         "zooid_despawn",
         "zooid_goal",
         "zooid_spawn",
@@ -363,6 +362,7 @@ fn executable_stdio_exposes_native_faculties_without_opening_the_pile_or_drive()
         "status_show",
         "zooid_request",
         "zooid_requests",
+        "zooid_declare",
     ] {
         assert!(
             !names.contains(removed),

@@ -1272,6 +1272,7 @@ impl LocalSpawn {
                     name: Some(first.name.clone()),
                     resident: false,
                     previous_context: Some(first.run),
+                    declare: None,
                 },
             ))
             .unwrap()

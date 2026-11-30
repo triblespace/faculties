@@ -87,7 +87,7 @@ pub const OUTCOME_TERMINAL: Id = id_hex!("A23987DE98AE18530D7CC04A2E78B432");
 
 /// Tag of a resident run: its persona outlives it. Settlement never retires
 /// it, and a launch refuses only while the zooid's unit runs, not while its
-/// persona is live; `zooid declare --rest` is the durable stop.
+/// persona is live; `zooid despawn` is the durable stop.
 ///
 /// Minted with `trible genid` on 2026-11-26:
 /// `19F3B0C6CB649C6EBB17C9D3517700C3`.

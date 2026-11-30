@@ -951,7 +951,7 @@ pub struct ZooidWish {
     pub name: Option<String>,
     /// `--resident`: recorded on the run (`TAG_RESIDENT_RUN`) and nothing
     /// more. No lifecycle decision reads it: every zooid's persona is
-    /// retired only at rest (a despawn or `declare --rest`), and every context
+    /// retired only at rest (`zooid despawn`), and every context
     /// that ends cleanly at its limit, on its provider's recorded capacity
     /// evidence, gets a next one.
     pub resident: bool,
@@ -959,6 +959,13 @@ pub struct ZooidWish {
     /// [`Spawn::next_context`], and recorded on the run
     /// ([`attrs::previous_life`]).
     pub previous_context: Option<Id>,
+    /// Spawning is declaring: `Some` records that the zooid lives on this
+    /// host, as this wish says, before its context starts (nothing is
+    /// written when its one standing declaration already says so), and the
+    /// run realises that declaration. `None` declares nothing, as a next
+    /// context does: its run realises the standing declaration that places
+    /// it here, when one does.
+    pub declare: Option<super::declaration::DeclareWish>,
 }
 
 /// What a launch asks of its cover's size: `percent` of the worker's
@@ -1026,6 +1033,10 @@ pub struct Launched {
     pub unprefixed: Option<String>,
     /// The goal note the zooid added at launch (`zooid goal`).
     pub goal_note: Option<Id>,
+    /// What the launch declared, when it was asked to declare.
+    pub declaring: Option<super::Declaring>,
+    /// The declaration the run realises, if any.
+    pub realises: Option<Id>,
     /// What went wrong after the unit had started. The zooid runs anyway.
     pub warnings: Vec<String>,
 }
@@ -1348,14 +1359,14 @@ pub struct RequestView {
 
 /// The name a launch gives a zooid.
 #[derive(Clone, Debug)]
-struct Naming {
-    name: String,
+pub(super) struct Naming {
+    pub(super) name: String,
     /// The colony the name was taken from, recorded with a new name.
-    origin: Option<Id>,
+    pub(super) origin: Option<Id>,
     /// Whether the name is new and has to be stored.
-    fresh: bool,
+    pub(super) fresh: bool,
     /// Why a new name has no colony prefix.
-    unprefixed: Option<String>,
+    pub(super) unprefixed: Option<String>,
 }
 
 /// The stored names of one spawn, sorted, and the name handles whose text
@@ -2523,7 +2534,7 @@ impl Spawn {
     /// zooid already holds refuses, a given one or the one this brief hashes
     /// to, since a second zooid on the same persona would make its runs, its
     /// rest and `zooid show` ambiguous.
-    fn naming(
+    pub(super) fn naming(
         &self,
         spawn: Id,
         brief: TextHandle,
@@ -2825,6 +2836,23 @@ impl Spawn {
         // Its brief, decided again too: one recorded while this launch
         // waited is the brief its next run starts from.
         self.require_current_brief(spawn, &name, brief_handle)?;
+        // Spawning is declaring (JP, 29 Nov): the zooid exists, then says
+        // where it lives, then a context starts. The zooid's own facts go
+        // first so its declaration is never about a zooid nobody can name,
+        // and the declaration stands even if the start below fails.
+        let declaring = match &zooid.declare {
+            Some(wish) => {
+                self.publish(spawn_fragment.clone())?;
+                let (place, host_label) =
+                    self.resolve_place(super::declaration::PlaceWish::Here)?;
+                Some(self.declare_zooid(spawn, place, host_label, wish, spawner)?)
+            }
+            None => None,
+        };
+        let realises = match &declaring {
+            Some(declaring) => Some(declaring.declaration),
+            None => self.standing_here(spawn)?,
+        };
         // Whether this launch made the persona live: only then does a launch
         // that never started retire it again. A launch adopts a live one: no
         // kind of zooid is special (JP, 29 Nov), so every persona outlives
@@ -3252,6 +3280,9 @@ impl Spawn {
             if let Some((goal, revision)) = &brief.goal {
                 record += super::goal_fragment(spawn, *goal, revision);
             }
+            if let Some(declaration) = realises {
+                record += super::declaration::realises_fragment(run, declaration);
+            }
             self.publish(record).with_context(|| {
                 format!("{unit} is running, but its spawn record was not published")
             })?;
@@ -3314,6 +3345,8 @@ impl Spawn {
                 cover,
                 unprefixed: naming.unprefixed.clone(),
                 goal_note,
+                declaring: declaring.clone(),
+                realises,
                 warnings,
             })
         })();
@@ -3713,7 +3746,7 @@ impl Spawn {
         }
         // A persona outlives each run until its zooid rests: settlement
         // retires it only when the zooid's one standing declaration is at
-        // rest (a despawn, or `declare --rest`). No kind of zooid decides
+        // rest (`zooid despawn`, whoever said it). No kind of zooid decides
         // it, and one whose declarations cannot be read is not retired.
         let resident =
             !self
@@ -4075,6 +4108,7 @@ impl Spawn {
                     // no lifecycle decision reads it.
                     resident: context.resident,
                     previous_context: Some(after),
+                    declare: None,
                 },
             };
             Ok(NextContext::Started(self.run(&request)?))
@@ -5684,7 +5718,7 @@ pub fn context_span(view: &SpawnView, run: Id) -> Option<(i128, i128)> {
 /// same share, and the window only when the predecessor named it
 /// (`--window`): a window found in a provider's configuration is found
 /// again. A predecessor that sized no cover passes none on.
-fn inherited_cover(context: &RunView) -> Result<CoverWish> {
+pub(super) fn inherited_cover(context: &RunView) -> Result<CoverWish> {
     let percent = match context.cover_percent.as_slice() {
         [] => return Ok(CoverWish::default()),
         [percent] => *percent,
@@ -6783,6 +6817,7 @@ fn show_run(out: &mut String, name: &str, run: &RunView, whole: bool) {
 #[cfg(test)]
 mod tests {
     mod hosted_rollover;
+    mod spawn_declares;
 
     use super::*;
     use crate::storage::initialize_signer;
@@ -7947,6 +7982,7 @@ mod tests {
             name: Some(first.name.clone()),
             resident: false,
             previous_context: Some(first.run),
+            declare: None,
         };
         let next = spawn.run(&request).unwrap();
         assert_eq!(next.name, first.name);
@@ -8099,6 +8135,7 @@ mod tests {
             name: Some(first.name.clone()),
             resident: false,
             previous_context: Some(first.run),
+            declare: None,
         };
         let next = spawn.run(&request).unwrap();
         assert_eq!(newest_run(&spawn, &next).predecessor_end, [tail]);
@@ -12398,6 +12435,7 @@ mod tests {
             name: name.to_owned(),
             persona: persona.to_owned(),
             report: report.map(str::to_owned),
+            reason: None,
         })
     }
 
@@ -12449,7 +12487,7 @@ mod tests {
     }
 
     #[test]
-    fn a_spawner_may_despawn_its_zooid_with_a_report_and_no_one_else_may() {
+    fn a_spawner_may_despawn_its_zooid_with_a_report_and_no_one_else_may_give_one() {
         let f = fixture();
         let first = resident_context(&f, "spawned-bye", &[50_000], clean());
         add_person(&f, "stranger");

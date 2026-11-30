@@ -32,8 +32,9 @@ pub use colony::{
     ParentSource, ParentView,
 };
 pub use declaration::{
-    placed, Declaration, DeclareRequest, Declared, DeclaredZooid, Declaring, DespawnRequest,
-    Despawning, Place, PlaceWish, Placed, Placement, Standing,
+    placed, Declaration, DeclareRequest, DeclareWish, Declared, DeclaredZooid, Declaring,
+    DespawnRequest, Despawning, Place, PlaceWish, Placed, Placement, SpawnRequest, Spawned,
+    Standing,
 };
 pub use operations::{
     choose_provider, context_span, inbox_failure, next_context_due, CoverWish, FeedEnd,

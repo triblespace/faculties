@@ -4,6 +4,34 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- Spawning a zooid is declaring it (JP, 29 Nov: "don't you feel like `zooid
+  declare` should be `zooid spawn`"). `zooid spawn` (and the `zooid_spawn`
+  MCP tool) records where the zooid lives with `--here` (the default),
+  `--host KEY` or `--any-host`, plus `--model-spec`, `--model-label` and
+  `--why`, following every declaration standing for it (nothing is written
+  when the one standing already says the same). Placed here and not
+  running, its context starts as before, and the run records the
+  declaration it realises (`spawn::realises`). Placed here while a context
+  runs, only the declaration is recorded. Placed on another host or on any
+  host, the zooid's own facts and its declaration are recorded and no
+  context starts: nothing realises such a declaration until a host that
+  reads declarations takes it up. Moving a zooid is spawning it again with
+  another place. With `--name`, an existing zooid needs no `--brief` (its
+  brief now stands) and a different brief is recorded as a brief revision
+  first, as `zooid brief` records it; `--workdir`, `--effort`, `--provider`
+  and `--cover` default to its latest run's, and are refused for a zooid
+  placed elsewhere, since the declaration doesn't carry them yet. `zooid
+  goal` records the here-declaration too; a next context declares nothing
+  and realises the declaration that places it here. `zooid declare` and the
+  `zooid_declare` MCP tool are gone, with no alias: nothing deployed called
+  them, and running residents keep the binary of their own generation. The
+  library's `Spawn::declare` stays. `zooid despawn` is now how anyone puts a
+  zooid at rest: said by the zooid or a spawner of one of its runs it is a
+  despawn, with an optional report, as before; said by anyone else it is a
+  plain rest, with `--why` and no report (it used to refuse them and point
+  at `declare --rest`). `zooid brief` stays, for recording a brief without
+  starting anything.
+
 - A named zooid's brief can change, as a step in its lineage (JP, 20 Nov: a
   zooid is its current state and the lineage of its previous states).
   `zooid brief NAME --brief FILE [--why TEXT]` and the `zooid_brief` MCP

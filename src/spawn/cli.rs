@@ -9,9 +9,9 @@ use triblespace::prelude::Id;
 
 use super::operations::{describe_end, render_list, render_show, render_show_runs, shown_runs};
 use super::{
-    inbox_failure, BriefRequest, CoverWish, DeclareRequest, DespawnRequest, Exit, FeedRequest,
+    inbox_failure, BriefRequest, CoverWish, DeclareWish, DespawnRequest, Exit, FeedRequest,
     GoalRequest, InboxHook, InboxRequest, LaunchConfig, Launched, NextContext, PlaceWish, Provider,
-    RunRequest, SettleRequest, Spawn, ZooidWish,
+    SettleRequest, Spawn, SpawnRequest, Spawned, ZooidWish,
 };
 
 #[derive(Parser)]
@@ -35,22 +35,64 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Launch the zooid a brief names, and print its name.
+    /// Spawn a zooid: declare its brief and where it lives, and start its
+    /// context here when it lives here and none runs. Prints its name.
     ///
-    /// The name is the brief's hash as two proquints. An
-    /// identical brief relaunches the same zooid once its last run has
-    /// settled; while its persona is live this refuses.
+    /// Spawning is declaring. The declaration (place, and the model it binds
+    /// when it binds one) follows every one standing for the zooid; when the
+    /// one standing already says the same, nothing is written. Placed here
+    /// (the default) and not running, a context starts in its own systemd
+    /// user unit, and the run records the declaration it realises. Placed
+    /// here while a context of it runs, only the declaration is recorded.
+    /// Placed with --host on another host, or with --any-host, the zooid and
+    /// its declaration are recorded and NO CONTEXT STARTS: nothing realises
+    /// such a declaration until a host that reads declarations (the Erlkönig
+    /// node, not yet deployed) takes it up. Moving a zooid is spawning it
+    /// again with another place; `zooid despawn` puts it at rest.
+    ///
+    /// Without --name the zooid is named by its brief's hash as two
+    /// proquints, so an identical brief is the same zooid. With --name an
+    /// existing zooid keeps its name; spawning it without --brief keeps its
+    /// brief now, and with a different brief records that brief as a step in
+    /// its lineage first, as `zooid brief` does.
+    #[command(group(clap::ArgGroup::new("where").args(["here", "host", "any_host"])))]
     Spawn {
         /// The brief: a file, or `-` for stdin. It is the prompt, verbatim.
+        /// Needed unless --name names an existing zooid.
         #[arg(long, value_name = "PATH")]
-        brief: String,
-        /// Directory the zooid starts in.
+        brief: Option<String>,
+        /// Directory a context started here begins in. Needed for a new zooid
+        /// that lives here; an existing one defaults to its latest run's.
         #[arg(long, value_name = "DIR")]
-        workdir: PathBuf,
-        /// Claude effort: low, medium, high, xhigh or max.
-        #[arg(long, default_value = "high")]
-        effort: String,
-        /// The spawning persona, messaged when the zooid ends. Defaults to $PERSONA.
+        workdir: Option<PathBuf>,
+        /// Live on this host: the key this store signs with. The default.
+        #[arg(long)]
+        here: bool,
+        /// Live on the host with this node key (64 hex digits). Unless that
+        /// is this host, no context starts here.
+        #[arg(long, value_name = "KEY")]
+        host: Option<String>,
+        /// Live on whichever host takes it up. No context starts here.
+        #[arg(long)]
+        any_host: bool,
+        /// Bind this model (hex id): the immutable entity a native runtime
+        /// names it by in the archive, for these exact weights, configuration
+        /// and tokenizer. Without it the node chooses.
+        #[arg(long, value_name = "ID")]
+        model_spec: Option<String>,
+        /// A model label to show. It binds nothing.
+        #[arg(long, value_name = "TEXT")]
+        model_label: Option<String>,
+        /// Why, in words: recorded on the declaration, and on a brief
+        /// revision it records.
+        #[arg(long, value_name = "TEXT")]
+        why: Option<String>,
+        /// Claude effort: low, medium, high, xhigh or max. Default: the
+        /// zooid's latest run's, else high.
+        #[arg(long)]
+        effort: Option<String>,
+        /// The spawning persona: records the declaration, and is messaged
+        /// when a context ends. Defaults to $PERSONA.
         #[arg(long, value_name = "PERSONA")]
         spawner: Option<String>,
         /// The agent: claude, codex, mistral (opt-in; bills money, capped by
@@ -62,14 +104,15 @@ enum Command {
         /// replaced; refused without it, never a hosted
         /// fallback; SPAWN_LOCAL_MAX_RUNTIME, in seconds, optionally bounds the unit). A local
         /// zooid ends with an optional closing message, not a report.
-        #[arg(long, default_value = "claude")]
-        provider: String,
+        /// Default: the zooid's latest run's, else claude.
+        #[arg(long)]
+        provider: Option<String>,
         /// The cover's wished share of the worker's context window, in
         /// percent, for memories, beliefs and goals together (e.g. 20). Best
         /// effort: goals render whole, so the cover may come out
         /// larger; the sizing is printed and recorded. Without it the cover
-        /// uses 240,000 journal characters, and up to 40,000 of Knowledge readings
-        /// beside them.
+        /// is the zooid's latest run's, else 240,000 journal characters, and
+        /// up to 40,000 of Knowledge readings beside them.
         #[arg(long, value_name = "PERCENT")]
         cover: Option<f64>,
         /// The worker model's context window in tokens, before any other
@@ -77,10 +120,9 @@ enum Command {
         /// recorded). Only used with --cover.
         #[arg(long, value_name = "TOKENS", requires = "cover")]
         window: Option<u64>,
-        /// The zooid's name, for one that has none stored yet: a persona
-        /// label (lowercase letters, digits and dashes) instead of the
-        /// brief's proquints. An existing persona of that label is the
-        /// zooid's. A zooid that has a name keeps it; a different one refuses.
+        /// The zooid's name: a persona label (lowercase letters, digits and
+        /// dashes) instead of the brief's proquints. An existing zooid of
+        /// that name is the one spawned; a new one takes it.
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
         /// Kept for older callers: it tags the run as it always did, and its
@@ -88,7 +130,7 @@ enum Command {
         /// lane replaces that). No lifecycle decision depends on it: every
         /// zooid's persona outlives its runs, every agy zooid is fed, a context
         /// that ends at its limit starts the next by itself, and `zooid
-        /// despawn` or `zooid declare --rest` is the durable stop.
+        /// despawn` is the durable stop.
         #[arg(long)]
         resident: bool,
     },
@@ -149,57 +191,21 @@ enum Command {
         /// lane replaces that). No lifecycle decision depends on it: every
         /// zooid's persona outlives its runs, every agy zooid is fed, a context
         /// that ends at its limit starts the next by itself, and `zooid
-        /// despawn` or `zooid declare --rest` is the durable stop.
+        /// despawn` is the durable stop.
         #[arg(long)]
         resident: bool,
     },
-    /// Record where and how a zooid lives: on one host, on any host, or at
-    /// rest.
-    ///
-    /// The declaration follows every one standing here, so it is what the
-    /// zooid declares from now on; `zooid show` shows it. It starts, stops and
-    /// asks nothing, and it is valid whether or not anything realises it. When
-    /// the one standing declaration already says the same place and model,
-    /// nothing is written. Recording needs WRITE on the Spawn collection, as
-    /// every Spawn fact does; that shows who may record, not who may speak
-    /// for a zooid.
-    #[command(group(clap::ArgGroup::new("where").required(true).args(["here", "host", "any_host", "rest"])))]
-    Declare {
-        name: String,
-        /// On this host: the key this store signs with.
-        #[arg(long)]
-        here: bool,
-        /// On the host with this node key (64 hex digits).
-        #[arg(long, value_name = "KEY")]
-        host: Option<String>,
-        /// On whichever host takes it up.
-        #[arg(long)]
-        any_host: bool,
-        /// Nowhere: the zooid exists and rests.
-        #[arg(long, conflicts_with_all = ["model_spec", "model_label"])]
-        rest: bool,
-        /// Bind this model (hex id): the immutable entity a native runtime
-        /// names it by in the archive, for these exact weights, configuration
-        /// and tokenizer. Without it the node chooses.
-        #[arg(long, value_name = "ID")]
-        model_spec: Option<String>,
-        /// A model label to show. It binds nothing.
-        #[arg(long, value_name = "TEXT")]
-        model_label: Option<String>,
-        /// Why, in words.
-        #[arg(long, value_name = "TEXT")]
-        why: Option<String>,
-        /// The persona recording it. Defaults to $PERSONA.
-        #[arg(long, value_name = "PERSONA")]
-        persona: Option<String>,
-    },
-    /// Give a named zooid another brief, as a step in its lineage.
+    /// Give a named zooid another brief, as a step in its lineage, without
+    /// starting it.
     ///
     /// Its first brief stays its identity and stays readable; this records a
     /// brief revision following every one standing here, with who recorded
-    /// it, when and why. Its next run, by `zooid spawn --name NAME` with this
-    /// brief or by `zooid next-context`, starts from it; a run already going
-    /// keeps the brief it started with. Starts, stops and asks nothing. A
+    /// it, when and why. Its next run, by `zooid spawn --name NAME` or by
+    /// `zooid next-context`, starts from it; a run already going keeps the
+    /// brief it started with. Starts, stops and asks nothing: the way to
+    /// change a resting zooid's brief, or to correct one before a host takes
+    /// it up. `zooid spawn --name NAME --brief FILE` records the same
+    /// revision and then spawns. A
     /// zooid named by its brief's hash (no --name) takes no other brief.
     /// When revisions recorded concurrently both stand, the one recorded
     /// latest is the brief now, and on equal times the larger brief hash.
@@ -216,21 +222,26 @@ enum Command {
         #[arg(long, value_name = "PERSONA")]
         persona: Option<String>,
     },
-    /// A zooid's own goodbye, when it feels its purpose is fulfilled, or its
-    /// spawner's for it.
+    /// Put a zooid at rest: its own goodbye when it feels its purpose is
+    /// fulfilled, its spawner's for it, or anyone else's.
     ///
-    /// It records the same durable rest `zooid declare --rest` records,
-    /// marked a despawn, with the report when one is given. A report is
-    /// never required: `zooid despawn` alone is complete. The context under way
-    /// ends at its turn's end (a fed resident's input closes), and no next
-    /// context starts. Only the zooid itself or a spawner of one of its runs
-    /// may despawn it; anyone else records a rest with `zooid declare`.
+    /// It records a declaration at rest following every one standing. Said
+    /// by the zooid itself or a spawner of one of its runs, it is a despawn,
+    /// with the report when one is given; a report is never required: `zooid
+    /// despawn` alone is complete. Said by anyone else it is a plain rest,
+    /// with --why and no report. The context under way ends at its turn's
+    /// end (a fed resident's input closes), and no next context starts.
+    /// `zooid spawn` places it again.
     Despawn {
         /// The zooid. Defaults to $PERSONA: the zooid itself.
         name: Option<String>,
-        /// An optional report: text, or @PATH, or @- for stdin.
+        /// An optional report: text, or @PATH, or @- for stdin. The zooid's
+        /// or its spawner's only.
         #[arg(long, value_name = "TEXT|@PATH")]
         report: Option<String>,
+        /// Why, in words.
+        #[arg(long, value_name = "TEXT")]
+        why: Option<String>,
         /// Who says it. Defaults to $PERSONA.
         #[arg(long, value_name = "PERSONA")]
         persona: Option<String>,
@@ -530,6 +541,45 @@ fn spawner_or_persona(spawner: Option<String>) -> Result<String> {
         .ok_or_else(|| anyhow!("pass --spawner or set PERSONA"))
 }
 
+/// The place a spawn's flags name: here unless --host or --any-host.
+fn place_wish(host: Option<&str>, any_host: bool) -> Result<PlaceWish> {
+    match (host, any_host) {
+        (None, false) => Ok(PlaceWish::Here),
+        (host, any_host) => PlaceWish::one_of(false, host, any_host, false),
+    }
+}
+
+fn model_spec_id(text: Option<String>) -> Result<Option<Id>> {
+    text.map(|text| {
+        Id::from_hex(text.trim()).ok_or_else(|| anyhow!("invalid model specification id {text}"))
+    })
+    .transpose()
+}
+
+fn print_spawned(spawned: &Spawned) -> Result<()> {
+    match spawned {
+        Spawned::Started { briefing, launched } => {
+            if let Some(briefing) = briefing {
+                crate::cli::with_output("zooid", |out| out.note(briefing.line(&launched.name)))?;
+            }
+            print_launched(launched)
+        }
+        Spawned::Declared {
+            name,
+            briefing,
+            declaring,
+            why,
+        } => crate::cli::with_output("zooid", |out| {
+            out.line(name)?;
+            if let Some(briefing) = briefing {
+                out.note(briefing.line(name))?;
+            }
+            out.note(declaring.line(name))?;
+            out.note(format!("nothing started here: {why}"))
+        }),
+    }
+}
+
 fn print_launched(launched: &Launched) -> Result<()> {
     crate::cli::with_output("zooid", |out| {
         out.line(&launched.name)?;
@@ -563,6 +613,9 @@ fn print_launched(launched: &Launched) -> Result<()> {
         }
         if let Some(cover) = &launched.cover {
             out.note(format!("cover sizing: {}", cover.summary))?;
+        }
+        if let Some(declaring) = &launched.declaring {
+            out.note(declaring.line(&launched.name))?;
         }
         for warning in &launched.warnings {
             out.note(format!("warning: {warning}"))?;
@@ -678,6 +731,12 @@ pub fn run() -> Result<()> {
             Command::Spawn {
                 brief,
                 workdir,
+                here: _,
+                host,
+                any_host,
+                model_spec,
+                model_label,
+                why,
                 effort,
                 spawner,
                 provider,
@@ -686,23 +745,26 @@ pub fn run() -> Result<()> {
                 name,
                 resident,
             } => {
-                let launched = spawn.run(&RunRequest {
-                    brief: read_brief(&brief)?,
+                let spawned = spawn.spawn(&SpawnRequest {
+                    brief: brief.as_deref().map(read_brief).transpose()?,
+                    name,
+                    place: place_wish(host.as_deref(), any_host)?,
+                    declare: DeclareWish {
+                        model_spec: model_spec_id(model_spec)?,
+                        model_label,
+                        reason: why,
+                    },
                     workdir,
                     effort,
-                    spawner: spawner_or_persona(spawner)?,
-                    provider: Provider::parse(&provider)?,
+                    provider: provider.as_deref().map(Provider::parse).transpose()?,
                     cover: CoverWish {
                         percent: cover,
                         window,
                     },
-                    zooid: ZooidWish {
-                        name,
-                        resident,
-                        ..Default::default()
-                    },
+                    resident,
+                    spawner: spawner_or_persona(spawner)?,
                 })?;
-                print_launched(&launched)
+                print_spawned(&spawned)
             }
             Command::Goal {
                 goal,
@@ -730,6 +792,7 @@ pub fn run() -> Result<()> {
                     zooid: ZooidWish {
                         name,
                         resident,
+                        declare: Some(DeclareWish::default()),
                         ..Default::default()
                     },
                 })?;
@@ -738,36 +801,6 @@ pub fn run() -> Result<()> {
             Command::Colony { personas } => {
                 let view = spawn.colony(&super::ColonyOptions { personas })?;
                 crate::cli::with_output("zooid", |out| out.text(super::render_colony(&view)))
-            }
-            Command::Declare {
-                name,
-                here,
-                host,
-                any_host,
-                rest,
-                model_spec,
-                model_label,
-                why,
-                persona,
-            } => {
-                let persona = persona
-                    .or_else(|| std::env::var("PERSONA").ok())
-                    .filter(|value| !value.trim().is_empty())
-                    .ok_or_else(|| anyhow!("pass --persona or set PERSONA"))?;
-                let declaring = spawn.declare(&DeclareRequest {
-                    place: PlaceWish::one_of(here, host.as_deref(), any_host, rest)?,
-                    model_spec: model_spec
-                        .map(|text| {
-                            Id::from_hex(text.trim())
-                                .ok_or_else(|| anyhow!("invalid model specification id {text}"))
-                        })
-                        .transpose()?,
-                    model_label,
-                    reason: why,
-                    persona,
-                    name: name.clone(),
-                })?;
-                crate::cli::with_output("zooid", |out| out.line(declaring.line(&name)))
             }
             Command::Brief {
                 name,
@@ -790,6 +823,7 @@ pub fn run() -> Result<()> {
             Command::Despawn {
                 name,
                 report,
+                why,
                 persona,
             } => {
                 let ambient = || {
@@ -810,6 +844,7 @@ pub fn run() -> Result<()> {
                     name: name.clone(),
                     persona,
                     report,
+                    reason: why,
                 })?;
                 crate::cli::with_output("zooid", |out| out.line(despawning.line(&name)))
             }
@@ -918,32 +953,44 @@ mod tests {
     }
 
     #[test]
-    fn declare_takes_exactly_one_place_and_no_model_at_rest() {
+    fn spawn_takes_at_most_one_place_and_no_rest() {
         let parses = |arguments: &[&str]| {
-            Cli::try_parse_from(
-                ["zooid", "--pile", "p", "declare", "a-name"]
-                    .iter()
-                    .chain(arguments),
-            )
-            .is_ok()
+            Cli::try_parse_from(["zooid", "--pile", "p", "spawn"].iter().chain(arguments)).is_ok()
         };
         for good in [
-            &["--here"][..],
-            &["--any-host"],
-            &["--rest", "--why", "tired"],
-            &["--host", "00", "--model-spec", "ab", "--model-label", "m"],
+            &[][..],
+            &["--brief", "b.md", "--workdir", "."],
+            &["--name", "a-name"],
+            &["--name", "a-name", "--here"],
+            &["--name", "a-name", "--any-host", "--why", "moving"],
+            &[
+                "--name",
+                "a-name",
+                "--host",
+                "00",
+                "--model-spec",
+                "ab",
+                "--model-label",
+                "m",
+            ],
         ] {
             assert!(parses(good), "{good:?}");
         }
         for bad in [
-            &[][..],
-            &["--here", "--rest"],
+            &["--here", "--any-host"][..],
             &["--host", "00", "--any-host"],
-            &["--rest", "--model-spec", "ab"],
-            &["--rest", "--model-label", "m"],
+            &["--here", "--host", "00"],
+            &["--rest"],
         ] {
             assert!(!parses(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn declare_is_no_longer_a_command() {
+        assert!(
+            Cli::try_parse_from(["zooid", "--pile", "p", "declare", "a-name", "--here"]).is_err()
+        );
     }
 
     #[test]
@@ -953,6 +1000,13 @@ mod tests {
             &["a-name"],
             &["--report", "The purpose is fulfilled."],
             &["a-name", "--report", "@report.txt", "--persona", "agent-cc"],
+            &[
+                "a-name",
+                "--why",
+                "resting it for the night",
+                "--persona",
+                "agent-cc",
+            ],
         ] {
             Cli::try_parse_from(["zooid", "--pile", "p", "despawn"].iter().chain(arguments))
                 .unwrap_or_else(|error| panic!("{arguments:?}: {error}"));
