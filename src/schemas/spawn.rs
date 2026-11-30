@@ -103,6 +103,18 @@ pub const TAG_RESIDENT_RUN: Id = id_hex!("19F3B0C6CB649C6EBB17C9D3517700C3");
 /// `E94708BFD665E0BE05542D0F93727815`.
 pub const TAG_LIMIT_ENDED_RUN: Id = id_hex!("E94708BFD665E0BE05542D0F93727815");
 
+/// Tag of an agy run whose provider summarised its conversation: settlement
+/// found a model call in its transcript that read less context than the call
+/// before it (`agy::ContextFill::compacted`). A summary ends a context, as
+/// the limit does (JP, 30 Nov 2026), so `reached_its_limit` counts it, past
+/// the limit or not: the next context starts by itself. It records what the
+/// transcript showed, not why the run ended: read it with the run's exit and
+/// [`TAG_LIMIT_ENDED_RUN`]. Written only by settlement.
+///
+/// Minted with `trible genid` on 2026-11-30:
+/// `BB2B440593ED250B24048DB483CA1F39`.
+pub const TAG_COMPACTED_RUN: Id = id_hex!("BB2B440593ED250B24048DB483CA1F39");
+
 /// Tag of a declaration that is a despawn: the zooid at rest by its own
 /// word, or its spawner's, saying its purpose is fulfilled. An annotation
 /// beside the place at rest, outside the declaration's identity core; the
