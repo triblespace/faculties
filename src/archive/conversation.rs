@@ -83,7 +83,11 @@ pub(crate) fn occurrence_times(facts: &FactArchive, node: Id) -> Vec<(i128, i128
     .collect()
 }
 
-fn node_time(facts: &FactArchive, node: Id, receipt: Option<Id>) -> Option<(i128, i128)> {
+pub(crate) fn node_time(
+    facts: &FactArchive,
+    node: Id,
+    receipt: Option<Id>,
+) -> Option<(i128, i128)> {
     find!(
         value: (i128, i128),
         pattern!(facts, [{ node @ archive_schema::block::timestamp: ?value }])
@@ -162,7 +166,7 @@ fn select_leaf(facts: &FactArchive, locator: &Locator) -> Option<Leaf> {
         .or_else(|| newest(&mut leaves.iter().copied()))
 }
 
-fn utc(tai_ns: i128) -> String {
+pub(crate) fn utc(tai_ns: i128) -> String {
     let epoch = Epoch::from_tai_duration(hifitime::Duration::from_total_nanoseconds(tai_ns));
     let (year, month, day, hour, minute, second, _) = epoch.to_gregorian_utc();
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
@@ -240,6 +244,44 @@ pub(crate) fn conversation_nodes(
         })
         .collect();
     Ok(Some((tips, nodes)))
+}
+
+/// Every node of the conversation `session/<id>` or `thread/<id>` names,
+/// roots first ([`conversation_nodes`]), each with its time when the archive
+/// gives one. `None` when no receipt carries the locator, or it is neither
+/// form.
+pub(crate) fn timed_conversation(
+    facts: &FactArchive,
+    locator: &str,
+) -> Result<Option<Vec<(Id, Option<(i128, i128)>)>>> {
+    let Some((_, nodes)) = conversation_nodes(facts, locator)? else {
+        return Ok(None);
+    };
+    let receipts: BTreeMap<Id, Id> = match Locator::parse(locator) {
+        Some(locator) => selected_receipts(facts, &locator)
+            .into_iter()
+            .map(|(receipt, node)| (node, receipt))
+            .collect(),
+        None => BTreeMap::new(),
+    };
+    Ok(Some(
+        nodes
+            .into_iter()
+            .map(|node| (node, node_time(facts, node, receipts.get(&node).copied())))
+            .collect(),
+    ))
+}
+
+/// `tail` and every node it descends from, roots first, each with its time
+/// when the archive gives one: a native life's history up to where it ended.
+pub(crate) fn timed_ancestry(
+    facts: &FactArchive,
+    tail: Id,
+) -> Result<Vec<(Id, Option<(i128, i128)>)>> {
+    Ok(ancestry_in_order(facts, [tail])?
+        .into_iter()
+        .map(|node| (node, node_time(facts, node, None)))
+        .collect())
 }
 
 /// `starts` and every node reached back from them along `previous`, roots

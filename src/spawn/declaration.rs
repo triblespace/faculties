@@ -533,7 +533,7 @@ fn placed_here<R: BlobStoreGet + ?Sized>(
 /// fact. The Archive is read only when some zooid is placed here, and after
 /// the declarations: both are observations, not one snapshot.
 pub fn placed(storage: &Storage, host: HostKey) -> Result<Placed> {
-    let (spawn, mut zooids) = observe_scope(
+    let (spawn, mut zooids, ended) = observe_scope(
         storage,
         DEFAULT_SCOPE_ID,
         "Spawn",
@@ -564,7 +564,17 @@ pub fn placed(storage: &Storage, host: HostKey) -> Result<Placed> {
                     }
                 })
                 .collect::<Vec<_>>();
-            Ok((spawn, zooids))
+            // Where each one's next lives began: behind its own history.
+            let ended: std::collections::BTreeMap<Id, Vec<Id>> = zooids
+                .iter()
+                .map(|zooid: &DeclaredZooid| {
+                    (
+                        zooid.zooid,
+                        super::operations::predecessor_ends(facts, zooid.zooid),
+                    )
+                })
+                .collect();
+            Ok((spawn, zooids, ended))
         },
     )?;
     let mut archive = None;
@@ -581,7 +591,8 @@ pub fn placed(storage: &Storage, host: HostKey) -> Result<Placed> {
                     let Standing::Here(placement) = &mut zooid.standing else {
                         continue;
                     };
-                    match super::continuation::zooid_tail(facts, &placement.name) {
+                    let ended = ended.get(&zooid.zooid).map(Vec::as_slice).unwrap_or(&[]);
+                    match super::continuation::zooid_tail_past(facts, &placement.name, ended) {
                         Ok(tip) => placement.tip = tip,
                         Err(why) => {
                             zooid.standing = Standing::Nothing {
@@ -1235,6 +1246,45 @@ mod tests {
         let one = f.one(f.host);
         assert_eq!(head_ids(&one), [declared.declaration].into());
         assert!(reason(&one).contains("diverges"), "{}", reason(&one));
+    }
+
+    /// A standing local zooid in a next life: its predecessor's history and
+    /// its own, fresh one share no ancestry, and the run that began the life
+    /// recorded where the predecessor's ended. That end is behind, so the
+    /// placement is found at the life's own tip, not refused as diverging.
+    #[test]
+    fn a_next_lifes_placement_is_at_its_own_tip_past_its_predecessors_end() {
+        let f = fixture();
+        let (zooid, name) = f.zooid("Lives again.");
+        let mut archive = Archive::default();
+        let (before, now) = (ctx(), ctx());
+        archive.named(before, &name);
+        let ended = archive.chain(None, before, 3);
+        archive.named(now, &name);
+        let tip = archive.chain(None, now, 2);
+        f.archive(archive);
+        let run = entity! { _ @
+            metadata::tag: KIND_RUN,
+            attrs::of: zooid,
+            metadata::started_at: crate::clock::point(crate::clock::now().unwrap()).unwrap(),
+        };
+        let run_id = run.root().unwrap();
+        let mut facts = Fragment::empty();
+        facts += run;
+        facts += entity! { ExclusiveId::force_ref(&run_id) @ attrs::predecessor_end: ended };
+        f.spawn.publish(facts).unwrap();
+        f.declare(&name, PlaceWish::Here);
+        let placed = f.spawn.placed(f.host).unwrap();
+        assert_eq!(
+            placed.here().map(|p| p.tip).collect::<Vec<_>>(),
+            [Some(tip)],
+            "{:?}",
+            placed
+                .zooids
+                .iter()
+                .map(|z| &z.standing)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
