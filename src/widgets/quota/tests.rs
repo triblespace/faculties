@@ -170,10 +170,12 @@ fn routed_dashboard_opens_quota_and_paints_recorded_points() {
         observed,
         "104.5% used · 0% remaining · 4.5% over",
     );
+    // The row names the allowance and its account alias once each.
     assert!(frame
         .text
         .iter()
-        .any(|text| text.contains("Claude") && text.contains("Account")));
+        .any(|text| text.starts_with("Claude · 5h")));
+    assert!(frame.text.iter().any(|text| text.starts_with("Account ")));
     assert!(frame
         .text
         .iter()
@@ -480,6 +482,8 @@ impl Host for DataHost {
 struct Frame {
     text: Vec<String>,
     dots: Vec<Pos2>,
+    /// Filled rectangles in the accent: meter segments lit past even pace.
+    accent_rects: usize,
 }
 
 impl Frame {
@@ -490,6 +494,9 @@ impl Frame {
                 if circle.radius == 3.0 && circle.fill == GORBIE::themes::button_light_on() =>
             {
                 self.dots.push(circle.center);
+            }
+            Shape::Rect(rect) if rect.fill == GORBIE::themes::button_light_on() => {
+                self.accent_rects += 1;
             }
             Shape::Vec(shapes) => shapes.iter().for_each(|shape| self.visit(shape)),
             _ => {}
@@ -707,5 +714,211 @@ fn codex_and_gemini_project_alongside_claude_without_leaking_digests() {
         .any(|a| a.label.starts_with("Gemini · Account ")
             && a.label.ends_with(" · 7d · gemini-weekly")));
     drop(observed);
+    pile.close().unwrap();
+}
+
+/// Synthetic allowances at `now` (unix seconds): one over pace, one under,
+/// one stale, in three providers and two window lengths.
+fn paced_fixture(now: i64) -> Vec<Observation> {
+    use crate::schemas::quota::{PROVIDER_CODEX, PROVIDER_GEMINI};
+    vec![
+        // 3 of 7 days elapsed (42.9%), 70% used: over pace.
+        Observation {
+            provider: PROVIDER_CLAUDE,
+            account: "synthetic-claude".into(),
+            window_secs: 7 * DAY as u64,
+            used_percent: 70.0,
+            resets_at: now + 4 * DAY,
+            observed_at: now - 600,
+            host: "fixture".into(),
+            bucket: None,
+        },
+        // 2 of 7 days elapsed (28.6%), 10% used: under pace.
+        Observation {
+            provider: PROVIDER_CODEX,
+            account: "synthetic-codex".into(),
+            window_secs: 7 * DAY as u64,
+            used_percent: 10.0,
+            resets_at: now + 5 * DAY,
+            observed_at: now - 900,
+            host: "fixture".into(),
+            bucket: Some("codex".into()),
+        },
+        // Seven hours old: stale, so its pace is unknown.
+        Observation {
+            provider: PROVIDER_GEMINI,
+            account: "synthetic-gemini".into(),
+            window_secs: 5 * 3_600,
+            used_percent: 40.0,
+            resets_at: now + 3_600,
+            observed_at: now - 7 * 3_600,
+            host: "fixture".into(),
+            bucket: Some("gemini-5h".into()),
+        },
+    ]
+}
+
+#[test]
+fn rows_state_pace_in_words_and_show_each_account_once() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let signer = SigningKey::from_bytes(&[53; 32]);
+    let mut pile = Pile::open_as(file.path(), signer.verifying_key()).unwrap();
+    let collection = pile.collection("quota", open()).unwrap();
+    let now = tai_ns_to_unix(crate::clock::tai_nanoseconds_now().unwrap());
+    for reading in paced_fixture(now) {
+        publish(&mut pile, &signer, collection, reading);
+    }
+    let frame = frame_containing(
+        Target::Quota,
+        observe(&mut pile, &signer, Some(collection)),
+        "pace unknown · the last reading is older than 6h",
+    );
+    let has = |wanted: &str| frame.text.iter().any(|text| text.contains(wanted));
+    assert!(has("over pace · 30% left · at this rate, runs out about"));
+    assert!(has("under pace · 90% left with"));
+    assert!(has("30% left"), "the remaining quota is the readout");
+    assert!(has("even pace"), "the chart labels its even-spending guide");
+    // The account alias appears once per allowance, never again inside a
+    // repeated full label (Sol's critique of the 48.2 card).
+    let accounts = frame
+        .text
+        .iter()
+        .filter(|text| text.contains("Account "))
+        .collect::<Vec<_>>();
+    assert_eq!(accounts.len(), 3, "{accounts:?}");
+    assert!(accounts.iter().all(|text| text.starts_with("Account ")));
+    let over_accents = frame.accent_rects;
+
+    let calm = pile.collection("calm-quota", open()).unwrap();
+    publish(&mut pile, &signer, calm, paced_fixture(now)[1].clone());
+    let frame = frame_containing(
+        Target::Quota,
+        observe(&mut pile, &signer, Some(calm)),
+        "under pace · 90% left with",
+    );
+    // The frame's chrome has its own accent marks; over pace adds meter
+    // segments past the even tick (70% used against 47.9% elapsed + margin).
+    assert!(
+        over_accents >= frame.accent_rects + 3,
+        "over pace lights meter segments in the accent: {over_accents} vs {} under pace",
+        frame.accent_rects
+    );
+    pile.close().unwrap();
+}
+
+/// Renders the card the way a host does, but with the column narrowed, as a
+/// layout stress test (Sol: 390 pt beside the Mac's 768 pt minimum).
+#[derive(Clone)]
+struct NarrowHost(Rc<WorkspaceObservation>, f32);
+
+impl Host for NarrowHost {
+    fn with_context(
+        &self,
+        ctx: &mut CardCtx<'_>,
+        render: impl FnOnce(
+            &mut CardCtx<'_>,
+            WidgetContext<'_>,
+            u64,
+            &mut dyn FnMut(HostAction) -> Result<(), String>,
+        ),
+    ) {
+        ctx.set_default_section_open(true);
+        let width = self.1;
+        ctx.scope(|ctx| {
+            ctx.ui_mut().set_max_width(width);
+            render(ctx, self.0.loaded_context(), 0, &mut |_| {
+                panic!("quota is read-only")
+            });
+        });
+    }
+}
+
+/// Synthetic history for the screenshots: the paced fixture's 7-day Claude
+/// window (it reset three days ago and resets again in four), readings every
+/// three hours with an eight-hour gap in the earlier window, plus the paced
+/// fixture's latest readings.
+fn capture_fixture(now: i64) -> Vec<Observation> {
+    let mut rows = paced_fixture(now);
+    // An extreme: 93% used with 16 hours of a week left, on pace.
+    rows.push(Observation {
+        provider: crate::schemas::quota::PROVIDER_CODEX,
+        account: "synthetic-codex-b".into(),
+        window_secs: 7 * DAY as u64,
+        used_percent: 93.0,
+        resets_at: now + 16 * 3_600,
+        observed_at: now - 300,
+        host: "fixture".into(),
+        bucket: Some("codex".into()),
+    });
+    let reset = now - 3 * DAY;
+    let mut at = now - 7 * DAY + 3_600;
+    while at < now - 1_200 {
+        let gap = (now - 4 * DAY..now - 4 * DAY + 8 * 3_600).contains(&at);
+        if !gap {
+            let (start, resets_at) = if at < reset {
+                (reset - 7 * DAY, reset)
+            } else {
+                (reset, reset + 7 * DAY)
+            };
+            let elapsed = (at - start) as f64 / (7 * DAY) as f64;
+            // Spending a little faster than even, with some texture.
+            let used = (100.0 * elapsed * 1.6 + 4.0 * ((at / 10_800) % 3) as f64).min(100.0);
+            rows.push(Observation {
+                provider: PROVIDER_CLAUDE,
+                account: "synthetic-claude".into(),
+                window_secs: 7 * DAY as u64,
+                used_percent: (used * 10.0).round() / 10.0,
+                resets_at,
+                observed_at: at,
+                host: "fixture".into(),
+                bucket: None,
+            });
+        }
+        at += 3 * 3_600;
+    }
+    rows
+}
+
+/// Writes PNGs of the card from synthetic rows to $QUOTA_CAPTURE_DIR, at
+/// the Mac's 768 pt column and narrowed to 390 pt. Needs a GPU adapter, so
+/// it runs only when asked: `cargo test ... capture_quota_card -- --ignored`.
+#[test]
+#[ignore]
+fn capture_quota_card() {
+    let dir = std::path::PathBuf::from(std::env::var("QUOTA_CAPTURE_DIR").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let signer = SigningKey::from_bytes(&[54; 32]);
+    let mut pile = Pile::open_as(file.path(), signer.verifying_key()).unwrap();
+    let collection = pile.collection("quota", open()).unwrap();
+    let now = tai_ns_to_unix(crate::clock::tai_nanoseconds_now().unwrap());
+    for reading in capture_fixture(now) {
+        publish(&mut pile, &signer, collection, reading);
+    }
+    let observation = Rc::new(observe(&mut pile, &signer, Some(collection)));
+    for (name, width) in [("768", 768.0_f32), ("390", 390.0)] {
+        let host = NarrowHost(observation.clone(), width);
+        let mut written = 0;
+        GORBIE::NotebookConfig::new(format!("quota capture {name}"))
+            .capture(
+                GORBIE::CaptureOptions {
+                    pixels_per_point: 1.0,
+                    settle_timeout: Duration::from_millis(3_000),
+                },
+                move |nb| compose_hosted(nb, Target::Quota, host.clone()),
+                |image| {
+                    let path = dir.join(format!(
+                        "quota-{name}-card{}-tile{}.png",
+                        image.card_index, image.tile_index
+                    ));
+                    std::fs::write(&path, &image.bytes)?;
+                    written += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(written > 0);
+    }
+    drop(observation);
     pile.close().unwrap();
 }

@@ -145,6 +145,68 @@ fn derive(now: i128, group: &QuotaGroup) -> Derived {
     }
 }
 
+/// A duration in its two largest units: "45s", "17m", "5h 20m", "2d 04h".
+pub(crate) fn format_span(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3_600 {
+        format!("{}m", seconds / 60)
+    } else if seconds < 86_400 {
+        format!("{}h {:02}m", seconds / 3_600, seconds % 3_600 / 60)
+    } else {
+        format!("{}d {:02}h", seconds / 86_400, seconds % 86_400 / 3_600)
+    }
+}
+
+/// One sentence a person reads at a glance: the pace verdict in the Quota
+/// faculty's own words, then what it implies for the window.
+pub(crate) fn outlook_summary(outlook: &quota::Outlook) -> String {
+    use quota::{Outlook, Unjudged};
+    match *outlook {
+        Outlook::Running {
+            pace,
+            used,
+            resets_in_seconds,
+            runs_out_early_seconds,
+            ..
+        } => {
+            let left = format_percent(remaining_percent(used));
+            match runs_out_early_seconds {
+                Some(early) => format!(
+                    "{} · {left} left · at this rate, runs out about {} before reset",
+                    pace.label(),
+                    format_span(early)
+                ),
+                None => format!(
+                    "{} · {left} left with {} to go",
+                    pace.label(),
+                    format_span(resets_in_seconds)
+                ),
+            }
+        }
+        Outlook::UsedUp { resets_in_seconds } => {
+            format!("used up · resets in {}", format_span(resets_in_seconds))
+        }
+        Outlook::Reset => "window has reset since this reading".to_owned(),
+        Outlook::Unknown(why) => {
+            let why = match why {
+                Unjudged::Stale => {
+                    format!(
+                        "the last reading is older than {}h",
+                        STALE_AFTER_SECONDS / 3_600
+                    )
+                }
+                Unjudged::NoUsage => "no used value was reported".to_owned(),
+                Unjudged::NoReset => "no reset time was reported".to_owned(),
+                Unjudged::Ambiguous => "the reading has several values".to_owned(),
+                Unjudged::Invalid => "the reading is not a usable percentage".to_owned(),
+            };
+            format!("pace unknown · {why}")
+        }
+    }
+}
+
 pub(crate) fn remaining_percent(used: f64) -> f64 {
     (100.0 - used).max(0.0)
 }
@@ -488,6 +550,64 @@ pub fn show_json(view: &QuotaView, output: &mut Out<'_>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spans_keep_their_two_largest_units() {
+        assert_eq!(format_span(-5), "0s");
+        assert_eq!(format_span(45), "45s");
+        assert_eq!(format_span(17 * 60 + 5), "17m");
+        assert_eq!(format_span(5 * 3_600 + 20 * 60), "5h 20m");
+        assert_eq!(format_span(2 * 86_400 + 4 * 3_600 + 59), "2d 04h");
+    }
+
+    #[test]
+    fn outlook_sentences_use_the_faculty_verdicts() {
+        use quota::{Outlook, Unjudged};
+        let running = |pace, used, early| Outlook::Running {
+            pace,
+            used,
+            elapsed: 50.0,
+            resets_in_seconds: 5 * 86_400 + 3_600,
+            runs_out_early_seconds: early,
+        };
+        assert_eq!(
+            outlook_summary(&running(Pace::Under, 20.0, None)),
+            "under pace · 80% left with 5d 01h to go"
+        );
+        assert_eq!(
+            outlook_summary(&running(Pace::On, 52.0, None)),
+            "on pace · 48% left with 5d 01h to go"
+        );
+        assert_eq!(
+            outlook_summary(&running(Pace::Over, 80.0, Some(2 * 86_400 + 4 * 3_600))),
+            "over pace · 20% left · at this rate, runs out about 2d 04h before reset"
+        );
+        assert_eq!(
+            outlook_summary(&running(Pace::Over, 80.0, None)),
+            "over pace · 20% left with 5d 01h to go"
+        );
+        assert_eq!(
+            outlook_summary(&Outlook::UsedUp {
+                resets_in_seconds: 600
+            }),
+            "used up · resets in 10m"
+        );
+        assert_eq!(
+            outlook_summary(&Outlook::Reset),
+            "window has reset since this reading"
+        );
+        assert_eq!(
+            outlook_summary(&Outlook::Unknown(Unjudged::Stale)),
+            "pace unknown · the last reading is older than 6h"
+        );
+        assert_eq!(
+            outlook_summary(&Outlook::Unknown(Unjudged::NoReset)),
+            "pace unknown · no reset time was reported"
+        );
+        for unjudged in [Unjudged::NoUsage, Unjudged::Ambiguous, Unjudged::Invalid] {
+            assert!(outlook_summary(&Outlook::Unknown(unjudged)).starts_with("pace unknown · "));
+        }
+    }
     use triblespace::macros::id_hex;
 
     #[test]
