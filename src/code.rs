@@ -76,7 +76,7 @@ use triblespace::prelude::*;
 
 use crate::schemas::code::{
     attrs, ItemKind, Language, Visibility, EXTRACTOR_RUST_SYN_V1, EXTRACTOR_RUST_SYN_V1_LAW,
-    EXTRACTOR_RUST_SYN_V1_NAME, KIND_ITEM, KIND_PLACEMENT, KIND_SCAN, KIND_UNIT,
+    EXTRACTOR_RUST_SYN_V1_NAME, KIND_ITEM, KIND_PLACEMENT, KIND_REF_MARK, KIND_SCAN, KIND_UNIT,
 };
 
 pub use crate::schemas::code::DEFAULT_SCOPE_ID;
@@ -180,6 +180,23 @@ pub fn scan_core(repo: TextHandle, commit: TextHandle) -> Fragment {
 /// never accumulated in memory.
 pub fn scan_holds(scan: Id, unit: Id) -> Fragment {
     entity! { ExclusiveId::force_ref(&scan) @ attrs::holds: &unit }
+}
+
+/// The identity core of one ref mark: this scan was catalogued for this ref.
+///
+/// The ref is never in the scan's own core, so one commit on `main` and on a
+/// lane is one scan carrying two marks.
+pub fn ref_mark_core(scan: Id, ref_name: TextHandle) -> Fragment {
+    entity! { _ @
+        metadata::tag: &KIND_REF_MARK,
+        attrs::scan: &scan,
+        attrs::ref_name: ref_name,
+    }
+}
+
+/// One more time at which an ingest found `mark` to be the scan its ref names.
+pub fn ref_mark_seen(mark: Id, at: IntervalValue) -> Fragment {
+    entity! { ExclusiveId::force_ref(&mark) @ metadata::created_at: at }
 }
 
 /// Everything that annotates a scan.
@@ -336,6 +353,73 @@ where
         observed_at,
     })
     .collect()
+}
+
+/// One time a ref mark was stamped. A mark stamped several times yields one
+/// row per stamp; readers take the latest.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RefMarkRow {
+    pub mark: Id,
+    pub scan: Id,
+    pub ref_name: TextHandle,
+    pub at: IntervalValue,
+}
+
+/// Every stamped ref mark in the collection.
+pub fn projected_ref_marks<P>(facts: &P) -> Vec<RefMarkRow>
+where
+    P: TriblePattern + ?Sized,
+{
+    find!(
+        (mark: Id, scan: Id, ref_name: TextHandle, at: IntervalValue),
+        pattern!(facts, [{ ?mark @
+            metadata::tag: &KIND_REF_MARK,
+            attrs::scan: ?scan,
+            attrs::ref_name: ?ref_name,
+            metadata::created_at: ?at,
+        }])
+    )
+    .map(|(mark, scan, ref_name, at)| RefMarkRow {
+        mark,
+        scan,
+        ref_name,
+        at,
+    })
+    .collect()
+}
+
+/// The stamps of every mark with this ref name on a scan of this repository.
+pub fn ref_marks_in_repo<P>(facts: &P, repo: TextHandle, ref_name: TextHandle) -> Vec<RefMarkRow>
+where
+    P: TriblePattern + ?Sized,
+{
+    find!(
+        (mark: Id, scan: Id, at: IntervalValue),
+        pattern!(facts, [
+            { ?scan @ attrs::repo: repo },
+            { ?mark @
+                metadata::tag: &KIND_REF_MARK,
+                attrs::scan: ?scan,
+                attrs::ref_name: ref_name,
+                metadata::created_at: ?at },
+        ])
+    )
+    .map(|(mark, scan, at)| RefMarkRow {
+        mark,
+        scan,
+        ref_name,
+        at,
+    })
+    .collect()
+}
+
+/// The lower bound of an observation interval, in TAI nanoseconds.
+///
+/// A value this reader cannot decode sorts first rather than failing: an
+/// undecodable timestamp on someone else's record is not a reason to refuse.
+pub fn interval_lower(interval: IntervalValue) -> i128 {
+    let bounds: std::result::Result<(i128, i128), _> = interval.try_from_inline();
+    bounds.map(|(lower, _)| lower).unwrap_or(0)
 }
 
 /// One declaration, located.

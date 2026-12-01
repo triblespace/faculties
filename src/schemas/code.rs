@@ -48,6 +48,20 @@ pub const KIND_PLACEMENT: Id = id_hex!("34E05E4F4155C853CD97C2D58B647CBF");
 /// Minted with `trible genid` on 2026-09-17.
 pub const KIND_SCAN: Id = id_hex!("3213AAE6414EEEAAA712C17ED5CBD308");
 
+/// One repository ref (`main`, `lane/x`) a scan was catalogued for.
+///
+/// A ref is an ANNOTATION of a scan, never part of its core: one commit can be
+/// on `main` and on a lane at once, and both must name the same scan. It is
+/// reified as its own small entity, core `{scan, ref name}`, because "newest
+/// scan for `main`" needs a time per (scan, ref) pair, and a scan's own
+/// `created_at` is written once, when its commit is first seen (often under a
+/// lane ref, before the commit is fast-forwarded onto `main`). The mark's
+/// `created_at` carries each time an ingest found this scan was not already the
+/// newest one marked with this ref; readers take the latest.
+///
+/// Minted with `trible genid` on 2026-12-01.
+pub const KIND_REF_MARK: Id = id_hex!("F75C256CAED79F9C6DE5624AAFC6DBCE");
+
 /// The extraction law: which declaration nodes become items, how their token
 /// stream is normalized, and what counts as a mention.
 ///
@@ -202,6 +216,19 @@ pub mod attrs {
         ///
         /// Minted with `trible genid` on 2026-09-17.
         "F7DF8119B5470CF8BF692C5C5B5680B3" as extractor: inlineencodings::GenId;
+
+        // ── ref mark ──────────────────────────────────────────────────────
+        /// The scan a ref mark is about.
+        ///
+        /// Minted with `trible genid` on 2026-12-01.
+        "A4BA4952BE20D91BACFFCC8518B64E01" as scan: inlineencodings::GenId;
+
+        /// The ref name a scan was catalogued for, e.g. `main` or `lane/x`,
+        /// exactly as the ingest caller gave it.
+        ///
+        /// Minted with `trible genid` on 2026-12-01.
+        "83D67FACD0F0995ADDC70F204DC91E05" as ref_name:
+            inlineencodings::Handle<blobencodings::UTF8String>;
 
         // ── re-declared, not minted ───────────────────────────────────────
         // These two byte identities are already published by

@@ -41,17 +41,17 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "code_ingest",
         description: "Catalogue one or more git working copies into the Code collection. Git is the walker, so ignore rules, submodules and target directories come from it. Re-ingesting an unchanged tree parses nothing and writes nothing; an uncommitted tree is catalogued under a content digest of itself. Does not build a search index.",
-        input_schema: r#"{"type":"object","properties":{"dirs":{"type":"array","items":{"type":"string"},"description":"Repository root paths."},"commit":{"type":"string","description":"Read this revision from git objects instead of the working tree."},"dry_run":{"type":"boolean","description":"Report what would be read without writing anything."}},"required":["dirs"],"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"dirs":{"type":"array","items":{"type":"string"},"description":"Repository root paths."},"commit":{"type":"string","description":"Read this revision from git objects instead of the working tree."},"refs":{"type":"array","items":{"type":"string"},"description":"Mark the scan as catalogued for these refs, e.g. main or lane/x. An annotation: the same commit under two refs is one scan with two marks. The default view is the scan most recently marked main."},"dry_run":{"type":"boolean","description":"Report what would be read without writing anything."}},"required":["dirs"],"additionalProperties":false}"#,
     },
     Tool {
         name: "code_find",
         description: "Where a name is DEFINED. An absence is an affirmative verdict carrying the number of units it is absent from and the revisions it was checked at, plus exactly-queried name-similar declarations that are labelled as NOT answers. Never uses a lexical index, because a lexical index cannot represent absence.",
-        input_schema: r#"{"type":"object","properties":{"name":{"type":"string","description":"Exact declaration name."},"kind":{"type":"string"},"repo":{"type":"string"},"at":{"type":"string"}},"required":["name"],"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"name":{"type":"string","description":"Exact declaration name."},"kind":{"type":"string"},"repo":{"type":"string"},"at":{"type":"string","description":"Revisions to answer at: <repo>@<commit prefix>, worktree, a bare commit prefix, or [<repo>@]ref:<name>. Default: the scan most recently marked main per repository, else its newest scan (the answer says which)."}},"required":["name"],"additionalProperties":false}"#,
     },
     Tool {
         name: "code_uses",
         description: "Which declarations syntactically NAME an identifier, including paths recovered from inside macro token streams. Accepts a full '::'-joined path such as burn::train. Mentions are UNRESOLVED and positionless, so a common identifier returns a spread line and that caveat rather than a settled answer. Zero rows is the answer, not an empty result.",
-        input_schema: r#"{"type":"object","properties":{"identifier":{"type":"string"},"imports":{"type":"boolean","description":"Instead count the units whose 'use' paths start with this root."},"kind":{"type":"string"},"repo":{"type":"string"},"at":{"type":"string"}},"required":["identifier"],"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"identifier":{"type":"string"},"imports":{"type":"boolean","description":"Instead count the units whose 'use' paths start with this root."},"kind":{"type":"string"},"repo":{"type":"string"},"at":{"type":"string","description":"Revisions to answer at: <repo>@<commit prefix>, worktree, a bare commit prefix, or [<repo>@]ref:<name>. Default: the scan most recently marked main per repository, else its newest scan (the answer says which)."}},"required":["identifier"],"additionalProperties":false}"#,
     },
     Tool {
         name: "code_show",
@@ -61,17 +61,17 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "code_share",
         description: "Post one declaration's exact source, as the catalogue holds it, to a Discord channel as the workspace's Secrets-backed bot, so the source never passes through the caller: pass a reference (selector, optional at/repo/file/kind and line range), never the text. The header names the path, the line range and the exact revision. Up to Discord's 2000 characters it is a fenced code block, longer (or containing a fence) it is an attachment of the exact bytes; nothing is truncated and nobody is pinged. An unknown selector, more than one matching placement (listed), or lines outside the declaration refuse before anything is sent. The message is stored as an ordinary Discord observation. An uncertain send must not be retried automatically.",
-        input_schema: r#"{"type":"object","properties":{"selector":{"type":"string","description":"Item id prefix (at least 4 hex digits) or exact declaration name."},"channel_id":{"type":"string","pattern":"^[1-9][0-9]{0,19}$","description":"Discord channel id."},"lines":{"type":"string","pattern":"^[0-9]+(-[0-9]+)?$","description":"Optional file lines A-B (or A), inside the declaration's span."},"reply_to":{"type":"string","pattern":"^[1-9][0-9]{0,19}$","description":"Optional Discord message id to reply to, stored in this channel (as discord_read shows it)."},"note":{"type":"string","maxLength":1000,"description":"Optional literal prose posted above the code."},"file":{"type":"string","description":"Only a placement in exactly this repo-relative file, as code_find prints it (not a path on any host)."},"kind":{"type":"string"},"repo":{"type":"string"},"at":{"type":"string"},"dry_run":{"type":"boolean","description":"Resolve and report what would be posted, without the bytes; send nothing."}},"required":["selector","channel_id"],"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"selector":{"type":"string","description":"Item id prefix (at least 4 hex digits) or exact declaration name."},"channel_id":{"type":"string","pattern":"^[1-9][0-9]{0,19}$","description":"Discord channel id."},"lines":{"type":"string","pattern":"^[0-9]+(-[0-9]+)?$","description":"Optional file lines A-B (or A), inside the declaration's span."},"reply_to":{"type":"string","pattern":"^[1-9][0-9]{0,19}$","description":"Optional Discord message id to reply to, stored in this channel (as discord_read shows it)."},"note":{"type":"string","maxLength":1000,"description":"Optional literal prose posted above the code."},"file":{"type":"string","description":"Only a placement in exactly this repo-relative file, as code_find prints it (not a path on any host)."},"kind":{"type":"string"},"repo":{"type":"string"},"at":{"type":"string","description":"Revisions to answer at: <repo>@<commit prefix>, worktree, a bare commit prefix, or [<repo>@]ref:<name>. Default: the scan most recently marked main per repository, else its newest scan (the answer says which)."},"dry_run":{"type":"boolean","description":"Resolve and report what would be posted, without the bytes; send nothing."}},"required":["selector","channel_id"],"additionalProperties":false}"#,
     },
     Tool {
         name: "code_dup",
         description: "Code that exists in more than one place, as a self-join on the placement relation. These are EXACT duplicates; near-duplicates are out of scope. Exactness is the normalized token stream, which under rust-syn-v1 includes `///` doc comments, so two identical bodies are separate items when only one is documented and the reported count is a floor.",
-        input_schema: r#"{"type":"object","properties":{"min_lines":{"type":"integer","description":"Ignore duplicates shorter than this many lines."},"cross_repo":{"type":"boolean","description":"Only duplication that crosses a repository boundary."},"repo":{"type":"string"},"at":{"type":"string"}},"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"min_lines":{"type":"integer","description":"Ignore duplicates shorter than this many lines."},"cross_repo":{"type":"boolean","description":"Only duplication that crosses a repository boundary."},"repo":{"type":"string"},"at":{"type":"string","description":"Revisions to answer at: <repo>@<commit prefix>, worktree, a bare commit prefix, or [<repo>@]ref:<name>. Default: the scan most recently marked main per repository, else its newest scan (the answer says which)."}},"additionalProperties":false}"#,
     },
     Tool {
         name: "code_stats",
         description: "What the catalogue holds per revision: units, placements, parse failures and declaration kinds.",
-        input_schema: r#"{"type":"object","properties":{"repo":{"type":"string"},"at":{"type":"string"}},"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"repo":{"type":"string"},"at":{"type":"string","description":"Revisions to answer at: <repo>@<commit prefix>, worktree, a bare commit prefix, or [<repo>@]ref:<name>. Default: the scan most recently marked main per repository, else its newest scan (the answer says which)."}},"additionalProperties":false}"#,
     },
     Tool {
         name: "code_index",
@@ -81,12 +81,12 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "code_search",
         description: "The capability question: what do we already have that is about this? Ranks FILES rather than declarations and attaches derived evidence — the rarest 'use' roots of each file by corpus frequency, and the overlap with the top hit. Lexical: it cannot answer whether something is absent.",
-        input_schema: r#"{"type":"object","properties":{"query":{"type":"string"},"top":{"type":"integer"},"in":{"type":"string","enum":["docs","text","both"],"description":"Rank over declaration prose, declaration tokens, or both."},"kind":{"type":"string"},"repo":{"type":"string"},"at":{"type":"string"}},"required":["query"],"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"query":{"type":"string"},"top":{"type":"integer"},"in":{"type":"string","enum":["docs","text","both"],"description":"Rank over declaration prose, declaration tokens, or both."},"kind":{"type":"string"},"repo":{"type":"string"},"at":{"type":"string","description":"Revisions to answer at: <repo>@<commit prefix>, worktree, a bare commit prefix, or [<repo>@]ref:<name>. Default: the scan most recently marked main per repository, else its newest scan (the answer says which)."}},"required":["query"],"additionalProperties":false}"#,
     },
     Tool {
         name: "code_candidates",
         description: "Explore declaration candidates from existing lexical indexes and shared unresolved mentions. Returns independent reasons and source spans, not equivalence or substitution verdicts. Exact placements remain separate. Scope applies before top, which limits EACH channel; their union has at most twice top items.",
-        input_schema: r#"{"type":"object","properties":{"item":{"type":"string","description":"Exact opaque Code item ID."},"top":{"type":"integer","minimum":0},"source":{"type":"boolean"},"kind":{"type":"string"},"repo":{"type":"string"},"at":{"type":"string"}},"required":["item"],"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"item":{"type":"string","description":"Exact opaque Code item ID."},"top":{"type":"integer","minimum":0},"source":{"type":"boolean"},"kind":{"type":"string"},"repo":{"type":"string"},"at":{"type":"string","description":"Revisions to answer at: <repo>@<commit prefix>, worktree, a bare commit prefix, or [<repo>@]ref:<name>. Default: the scan most recently marked main per repository, else its newest scan (the answer says which)."}},"required":["item"],"additionalProperties":false}"#,
     },
     Tool {
         name: "code_blame",
@@ -101,6 +101,8 @@ struct Ingest {
     dirs: Vec<PathBuf>,
     #[serde(default)]
     commit: Option<String>,
+    #[serde(default)]
+    refs: Vec<String>,
     #[serde(default)]
     dry_run: bool,
 }
@@ -270,6 +272,7 @@ impl Faculty for Code {
                     &request.dirs,
                     &IngestOptions {
                         commit: request.commit,
+                        refs: request.refs,
                         dry_run: request.dry_run,
                     },
                 )?;

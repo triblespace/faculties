@@ -432,6 +432,7 @@ fn a_named_revision_can_be_ingested_from_git_objects() {
             &[fixture.repo.clone()],
             &IngestOptions {
                 commit: Some(head.clone()),
+                refs: Vec::new(),
                 dry_run: false,
             },
         )

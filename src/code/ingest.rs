@@ -176,6 +176,21 @@ where
             || exists!((tag: Id), pattern!(self.delta.facts(), [{ entity @ metadata::tag: ?tag }]))
     }
 
+    /// The mark with this ref name that was most recently stamped on a scan of
+    /// this repository, among what was already catalogued when this writer
+    /// opened. Ties go to the lower mark id, so two readers agree.
+    pub fn newest_ref_mark(
+        &self,
+        repo: crate::code::TextHandle,
+        ref_name: crate::code::TextHandle,
+    ) -> Option<Id> {
+        crate::code::ref_marks_in_repo(&self.current, repo, ref_name)
+            .into_iter()
+            .map(|row| (crate::code::interval_lower(row.at), row.mark))
+            .max_by(|left, right| left.0.cmp(&right.0).then(right.1.cmp(&left.1)))
+            .map(|(_, mark)| mark)
+    }
+
     pub fn stage_fragment(&mut self, fragment: Fragment) -> Result<()> {
         // A Fragment is the independently derivable source unit. A wholly known
         // candidate is an idempotent replay and can be skipped. Once it
