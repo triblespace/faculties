@@ -547,12 +547,18 @@ pub fn run_callback_owner(
 }
 
 /// The consuming CLI paths (`orient wait`, `poll`) honour this host's
-/// delivery ledger in the default owner directory, as the callback owner
+/// delivery ledger in the owner directory (`TRIBLESPACE_ORIENT_OWNER_DIR`,
+/// else the default), as the callback owner
 /// does: while a claimed delivery for (pile, persona) is unresolved here they
 /// refuse rather than present its events again. A host with no ledger at all
 /// pays one directory listing and resolves nothing.
 pub fn refuse_if_held_here(orient: &super::Orient, persona: &str) -> Result<()> {
-    let owner_dir = default_owner_dir()?;
+    // The same directory `orient daemon` resolves for its owner lock.
+    let owner_dir =
+        match std::env::var_os("TRIBLESPACE_ORIENT_OWNER_DIR").filter(|dir| !dir.is_empty()) {
+            Some(dir) => std::path::PathBuf::from(dir),
+            None => default_owner_dir()?,
+        };
     let any_ledger = match std::fs::read_dir(&owner_dir) {
         Ok(items) => items
             .filter_map(|item| item.ok())

@@ -48,10 +48,16 @@ struct Node {
     authority: Arc<TestAuthority>,
     delivery: Delivery,
     a: Binding,
-    _stop: tokio::sync::oneshot::Sender<()>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    served: Option<std::thread::JoinHandle<()>>,
 }
 
 fn node() -> Node {
+    node_with(None)
+}
+
+/// A node whose frame bound (`Limits::response_bytes`) is `limit`, if given.
+fn node_with(limit: Option<usize>) -> Node {
     let f = Fixture::new();
     let binding = |persona, run| Binding {
         id: *ufoid(),
@@ -70,16 +76,20 @@ fn node() -> Node {
         revoked: Mutex::default(),
     });
     let delivery = Delivery::new(authority.clone(), f.path("owners"));
-    let endpoint = Endpoint::bind(
-        Config::app_loopback("127.0.0.1:0".parse().unwrap()).with_delivery(delivery.clone()),
-    )
-    .unwrap();
+    let mut config =
+        Config::app_loopback("127.0.0.1:0".parse().unwrap()).with_delivery(delivery.clone());
+    if let Some(limit) = limit {
+        config.limits.response_bytes = limit;
+    }
+    let endpoint = Endpoint::bind(config).unwrap();
     let addr = endpoint.local_addr().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    std::thread::spawn(move || {
-        let _ = endpoint.serve_until(&[], async move {
-            let _ = stopped.await;
-        });
+    let served = std::thread::spawn(move || {
+        endpoint
+            .serve_until(&[], async move {
+                let _ = stopped.await;
+            })
+            .unwrap();
     });
     Node {
         f,
@@ -87,7 +97,8 @@ fn node() -> Node {
         authority,
         delivery,
         a,
-        _stop: stop,
+        stop: Some(stop),
+        served: Some(served),
     }
 }
 
@@ -434,4 +445,183 @@ fn a_broken_stream_leaves_its_offer_held_and_a_reconnect_never_resends() {
         sse.next(Duration::from_millis(800)).is_none(),
         "settled is never redelivered"
     );
+}
+
+/// Wait until no stream is registered (a dropped client was noticed).
+fn settle_streams(n: &Node) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !n.delivery.health().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(n.delivery.health().is_empty(), "the stream ended");
+}
+
+#[test]
+fn a_report_over_the_frame_bound_is_refused_before_anything_is_claimed() {
+    // Large enough for initialize's answer, too small for this news JSON.
+    let n = node_with(Some(260));
+    let (session, echoed) = initialize(n.addr, Some(CRED_A));
+    assert!(echoed);
+    let mut sse = open(n.addr, CRED_A, &session, &[]);
+    assert_eq!(sse.status, 200);
+    assert!(
+        sse.next(Duration::from_secs(3)).is_none(),
+        "nothing offered"
+    );
+    settle_streams(&n);
+    assert!(
+        n.delivery.held(&n.f.pile, n.f.ada).unwrap().is_empty(),
+        "nothing claimed"
+    );
+    assert!(n.f.receipts().is_empty());
+    assert!(n.f.poll(n.f.ada, true).contains(BODY), "still pending");
+}
+
+/// Runs a claimed owner whose process dies after its offer is durable and
+/// before any byte is sent, when the parent names the binding.
+#[test]
+fn claim_crash_child() {
+    let Ok(spec) = std::env::var("FACULTIES_TEST_CLAIM_CRASH") else {
+        return;
+    };
+    let spec: serde_json::Value = serde_json::from_str(&spec).unwrap();
+    let id = |key: &str| Id::from_hex(spec[key].as_str().unwrap()).unwrap();
+    let path = |key: &str| std::path::PathBuf::from(spec[key].as_str().unwrap());
+    let binding = Binding {
+        id: id("binding"),
+        workspace: id("workspace"),
+        persona: id("persona"),
+        run: id("run"),
+        conversation: spec["conversation"].as_str().unwrap().to_owned(),
+    };
+    struct Crash;
+    impl crate::orient::delivery::ClaimedTransport for Crash {
+        fn admit(&mut self, _: &crate::orient::delivery::ClaimedReport) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn send(
+            &mut self,
+            _: crate::orient::delivery::ClaimedReport,
+        ) -> anyhow::Result<tokio::sync::oneshot::Receiver<()>> {
+            std::process::abort()
+        }
+    }
+    let orient = crate::orient::Orient::new(path("pile"), Some(path("key")));
+    let ledger = crate::orient::ledger::DeliveryLedger::open(
+        &path("owners"),
+        &path("pile"),
+        binding.persona,
+    )
+    .unwrap();
+    let _ = crate::orient::delivery::run_claimed_owner(
+        &orient,
+        &binding,
+        &ledger,
+        &mut Crash,
+        &crate::orient::delivery::OwnerOptions {
+            poll_interval: Duration::from_millis(10),
+            run_for: Some(Duration::from_secs(30)),
+            evaluate_habits: false,
+        },
+        &path("owners"),
+        crate::orient::delivery::OwnerStop::Signals,
+    );
+    std::process::exit(3);
+}
+
+#[test]
+fn a_process_lost_after_its_durable_claim_is_held_and_never_presented() {
+    let n = node();
+    let spec = serde_json::json!({
+        "binding": format!("{:x}", n.a.id),
+        "workspace": format!("{:x}", n.a.workspace),
+        "persona": format!("{:x}", n.a.persona),
+        "run": format!("{:x}", n.a.run),
+        "conversation": n.a.conversation,
+        "pile": n.f.pile,
+        "key": n.f.key,
+        "owners": n.f.path("owners"),
+    });
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "mcp::delivery_tests::claim_crash_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("FACULTIES_TEST_CLAIM_CRASH", spec.to_string())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the child neither offered nor ended"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(
+        status.code(),
+        None,
+        "it died by a signal (abort) mid-offer: {status:?}"
+    );
+
+    let held = n.delivery.held(&n.f.pile, n.f.ada).unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!((held[0].binding, held[0].in_flight), (n.a.id, false));
+    assert!(n.f.receipts().is_empty(), "no Presented");
+    // A fresh stream for the same binding: held, its delivery named, no news.
+    let (session, _) = initialize(n.addr, Some(CRED_A));
+    let mut sse = open(n.addr, CRED_A, &session, &[]);
+    let (_, notice) = sse.next(Duration::from_secs(20)).unwrap();
+    assert_eq!(notice["method"], "notifications/erlkonig/held");
+    assert_eq!(
+        notice["params"]["deliveries"][0]["delivery"],
+        format!("{:x}", held[0].delivery)
+    );
+    assert!(
+        sse.next(Duration::from_millis(600)).is_none(),
+        "no news while held"
+    );
+    assert!(n.f.receipts().is_empty());
+}
+
+#[test]
+fn stopping_the_endpoint_ends_connected_streams() {
+    let mut n = node();
+    // One live stream with an unconfirmed offer, one held stream: both idle
+    // and connected when the endpoint stops.
+    let (session, _) = initialize(n.addr, Some(CRED_A));
+    let mut live = open(n.addr, CRED_A, &session, &[]);
+    let (_, news) = live.next(Duration::from_secs(20)).unwrap();
+    let delivery = news["params"]["delivery"].as_str().unwrap().to_owned();
+    let (successor, _) = initialize(n.addr, Some(CRED_B));
+    let mut blocked = open(n.addr, CRED_B, &successor, &[]);
+    assert_eq!(
+        blocked.next(Duration::from_secs(20)).unwrap().1["params"]["blocked"],
+        true
+    );
+
+    drop(n.stop.take());
+    let served = n.served.take().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !served.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "serve_until still waits on connected streams"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    served.join().unwrap();
+    // The unconfirmed offer stays held for its binding; nothing was presented.
+    let held = n.delivery.held(&n.f.pile, n.f.ada).unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(format!("{:x}", held[0].delivery), delivery);
+    assert!(n.f.receipts().is_empty());
+    drop((live, blocked));
 }

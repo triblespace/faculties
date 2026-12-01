@@ -112,16 +112,22 @@ impl std::error::Error for ReleasedDelivery {}
 #[derive(Debug)]
 pub struct HeldDeliveries {
     pub ledger: PathBuf,
-    pub count: usize,
+    /// The unresolved delivery ids, so a refusal names what holds it.
+    pub deliveries: Vec<Id>,
 }
 impl fmt::Display for HeldDeliveries {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} Orient deliveries offered from this host are unresolved ({}); no owner delivers for this persona until they are settled or released",
-            self.count,
-            self.ledger.display()
-        )
+            "Orient deliveries offered from this host are unresolved, so no owner here delivers for this persona until an operator settles or releases them: "
+        )?;
+        for (index, delivery) in self.deliveries.iter().enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{delivery:x}")?;
+        }
+        write!(f, " (ledger {})", self.ledger.display())
     }
 }
 impl std::error::Error for HeldDeliveries {}
@@ -155,11 +161,15 @@ impl DeliveryLedger {
             return Ok(());
         }
         let ledger = Self { dir };
-        let count = ledger.unresolved()?.len();
-        if count > 0 {
+        let deliveries: Vec<Id> = ledger
+            .unresolved()?
+            .into_iter()
+            .map(|entry| entry.delivery)
+            .collect();
+        if !deliveries.is_empty() {
             return Err(HeldDeliveries {
                 ledger: ledger.dir,
-                count,
+                deliveries,
             }
             .into());
         }

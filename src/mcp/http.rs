@@ -353,6 +353,15 @@ impl Endpoint {
             .enable_all()
             .build()
             .context("create MCP HTTP I/O runtime")?;
+        // Delivery streams never end on their own; stop them when shutdown
+        // begins, so the graceful drain is not held open by an idle client.
+        let stopping = self.config.delivery.clone();
+        let shutdown = async move {
+            shutdown.await;
+            if let Some(delivery) = stopping {
+                delivery.shutdown();
+            }
+        };
         let (tx, mut rx) = mpsc::channel(self.config.max_requests);
         let access = match self.config.access {
             Access::Bearer(token) => RequestAccess::Bearer(token),

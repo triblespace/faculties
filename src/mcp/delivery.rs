@@ -82,6 +82,8 @@ struct Inner {
 
 #[derive(Default)]
 struct Hub {
+    /// The endpoint is stopping: no new stream opens.
+    closing: bool,
     sessions: HashMap<String, Binding>,
     /// Binding id to the session holding its stream and its owner's stop.
     streams: HashMap<Id, LiveStream>,
@@ -133,6 +135,18 @@ impl Delivery {
             .state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Stop every stream so the endpoint's graceful drain can finish: their
+    /// owners are cancelled (an unconfirmed offer stays offered, uncertain,
+    /// held) and their bodies end. No stream opens afterwards.
+    pub fn shutdown(&self) {
+        let mut hub = self.hub();
+        hub.closing = true;
+        for stream in hub.streams.values() {
+            stream.cancel.cancel();
+        }
+        hub.waiters.clear();
     }
 
     /// Live and held streams on this endpoint.
@@ -277,6 +291,9 @@ impl Delivery {
         let cancel = crate::orient::delivery::OwnerCancel::new();
         {
             let mut hub = self.hub();
+            if hub.closing {
+                return plain(StatusCode::SERVICE_UNAVAILABLE, "The endpoint is stopping");
+            }
             if hub.streams.contains_key(&binding.id) {
                 return plain(
                     StatusCode::CONFLICT,
@@ -476,8 +493,11 @@ struct StreamTransport {
 }
 
 impl StreamTransport {
-    fn frame(report: &crate::orient::delivery::ClaimedReport) -> Bytes {
-        let data = serde_json::json!({
+    /// The notification's serialized JSON: what the wire v1 frame bound
+    /// (`Limits::response_bytes`) counts. The SSE `id:`/`data:` framing
+    /// around it is not counted.
+    fn data(report: &crate::orient::delivery::ClaimedReport) -> String {
+        serde_json::json!({
             "jsonrpc": "2.0",
             "method": NEWS_METHOD,
             "params": {
@@ -485,8 +505,16 @@ impl StreamTransport {
                 "report": report.report,
                 "events": report.events.iter().map(|e| format!("{e:x}")).collect::<Vec<_>>(),
             },
-        });
-        Bytes::from(format!("id: {:x}\ndata: {data}\n\n", report.delivery))
+        })
+        .to_string()
+    }
+
+    fn frame(report: &crate::orient::delivery::ClaimedReport) -> Bytes {
+        Bytes::from(format!(
+            "id: {:x}\ndata: {}\n\n",
+            report.delivery,
+            Self::data(report)
+        ))
     }
 }
 
@@ -496,7 +524,7 @@ impl crate::orient::delivery::ClaimedTransport for StreamTransport {
             Ok(binding) if binding == self.binding => {}
             _ => bail!("delivery credential no longer authorizes this binding; nothing offered"),
         }
-        if Self::frame(report).len() > self.frame_limit {
+        if Self::data(report).len() > self.frame_limit {
             bail!("Orient report exceeds the delivery frame limit; nothing offered");
         }
         if self.tx.is_closed() || self.tx.capacity() == 0 {

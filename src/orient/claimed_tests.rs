@@ -319,3 +319,134 @@ fn settlement_records_only_into_the_route_its_claim_was_prepared_for() {
     assert_eq!(ledger.unresolved().unwrap().len(), 1, "it stays held");
     assert!(f.receipts().is_empty(), "nothing recorded");
 }
+
+/// Runs the `orient` CLI exactly as its binary's `main` does, in a child
+/// process of this test binary, when the parent names its argv.
+#[test]
+fn cli_child() {
+    let Ok(argv) = std::env::var("FACULTIES_TEST_CLI_ARGV") else {
+        return;
+    };
+    use clap::Parser;
+    let argv: Vec<String> = serde_json::from_str(&argv).unwrap();
+    let result = super::cli::Cli::try_parse_from(argv)
+        .map_err(anyhow::Error::from)
+        .and_then(|cli| crate::cli::with_output("orient", |out| super::cli::execute(cli, out)));
+    match result {
+        Ok(()) => std::process::exit(0),
+        Err(error) => {
+            eprintln!("Error: {error:#}");
+            std::process::exit(super::delivery::exit_code(&error) as i32)
+        }
+    }
+}
+
+/// One `orient` CLI run in a child process, with `env` set on that child
+/// only. Bounded: a guard that failed to refuse a wait would block here.
+fn run_cli(argv: &[String], env: &[(&str, std::path::PathBuf)]) -> std::process::Output {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "orient::claimed_tests::cli_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(
+            "FACULTIES_TEST_CLI_ARGV",
+            serde_json::to_string(argv).unwrap(),
+        )
+        .env_remove("TRIBLESPACE_ORIENT_OWNER_DIR")
+        .env_remove("PILE")
+        .env_remove("PERSONA")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("orient {argv:?} did not end: a held persona was not refused");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    child.wait_with_output().unwrap()
+}
+
+/// The consuming CLI paths a watcher runs refuse loudly while a delivery is
+/// held: a non-zero exit and an error naming the held delivery, never a
+/// quiet stop. Peeking stays allowed; another persona is unaffected.
+#[test]
+fn the_consuming_cli_paths_refuse_loudly_while_a_delivery_is_held() {
+    let f = Fixture::new();
+    let a = binding(f.ada);
+    let owner = start(&f, &a, false);
+    let (offer, accept) = owner.offers.recv_timeout(Duration::from_secs(20)).unwrap();
+    drop(accept);
+    assert!(owner.thread.join().unwrap().is_err());
+    let held = format!("{:x}", offer.delivery);
+    let base = |persona: Id| -> Vec<String> {
+        vec![
+            "orient".into(),
+            "--pile".into(),
+            f.pile.display().to_string(),
+            "--key".into(),
+            f.key.display().to_string(),
+            "--persona".into(),
+            format!("{persona:x}"),
+        ]
+    };
+    let owners = vec![("TRIBLESPACE_ORIENT_OWNER_DIR", f.path("owners"))];
+    // The default directory, $XDG_STATE_HOME/orient, set on the child only.
+    let state = f.path("xdg-state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::os::unix::fs::symlink(f.path("owners"), state.join("orient")).unwrap();
+    let xdg = vec![("XDG_STATE_HOME", state)];
+    for (args, env) in [
+        (vec!["wait", "for", "5s"], &owners),
+        (vec!["wait", "for", "5s"], &xdg),
+        (vec!["wait", "--stream", "for", "5s"], &owners),
+        (vec!["poll"], &owners),
+        (vec!["poll"], &xdg),
+    ] {
+        let mut argv = base(f.ada);
+        argv.extend(args.iter().map(|arg| arg.to_string()));
+        let output = run_cli(&argv, env);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("Error: ") && stderr.contains(&held),
+            "{args:?}: {stderr}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains(BODY),
+            "{args:?}"
+        );
+    }
+    // A peek consumes nothing, so it is not held.
+    let mut peek = base(f.ada);
+    peek.extend(["poll".to_owned(), "--peek".to_owned()]);
+    let output = run_cli(&peek, &owners);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains(BODY));
+    // Bea is not held by ada's ledger.
+    let mut bea = base(f.bea);
+    bea.push("poll".to_owned());
+    let output = run_cli(&bea, &owners);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains(BODY));
+    assert_eq!(f.receipts(), vec![Some(f.bea)], "ada still unpresented");
+}
