@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- `code` reads take the stored indexes only, and `code ingest` keeps them
+  current (goal 40638d4d). Every read (`find`, `uses`, `show`, `search`,
+  `candidates`, `share`, in the CLI and over MCP) used to maintain the
+  Succinct and Rank9 fact indexes before answering. Now a read publishes
+  nothing. A foundation no stored index reaches is named in the answer's
+  notes. Each ingest commit runs `storage::ensure_downstream`, which also
+  keeps the two BM25 covers current once `code index` has registered them,
+  so `code index` is only needed once. Removed `code::ingest::ensure_facts`
+  and `code::ingest::ensure_local_with_storage`: unused, and they maintained
+  on a read.
+
 - `code ingest --ref NAME` (repeatable; `refs` on `code_ingest`) marks a
   scan as catalogued for a ref such as `main` or `lane/x` (JP, 1 Dec: "having
   the ability to search what you're currently working on is one of the main
