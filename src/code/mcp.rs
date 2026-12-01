@@ -56,12 +56,12 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "code_definition",
         description: "Go to definition at one source position in ONE catalogued revision (repo, at). Reads the stored file text, binds the spelling with syntactic Rust 2018 path rules (module items, use/alias/re-export, crate/self/super, local scopes), and prints the declaration's exact range, the import steps, and the catalogue item. Not compiler-checked: methods, macro bodies, associated items and other crates are reported UNRESOLVED with the reason.",
-        input_schema: r#"{"type":"object","properties":{"path":{"type":"string","description":"Repo-relative file path, as code_find prints it."},"line":{"type":"integer","minimum":1},"column":{"type":"integer","minimum":1,"description":"1-based, in characters."},"repo":{"type":"string"},"at":{"type":"string"}},"required":["path","line","column"],"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"file":{"type":"string","description":"Repo-relative file path, as code_find prints it (not a path on any host)."},"line":{"type":"integer","minimum":1},"column":{"type":"integer","minimum":1,"description":"1-based, in characters."},"repo":{"type":"string"},"at":{"type":"string"}},"required":["file","line","column"],"additionalProperties":false}"#,
     },
     Tool {
         name: "code_references",
         description: "Find references to the declaration the occurrence at one source position binds to, in the same single revision: exact ranges with role and enclosing declaration. The same spelling that binds elsewhere or not at all (methods, macro tokens, locals) is listed separately by reason, with the units searched as denominator. Syntactic, not compiler-checked.",
-        input_schema: r#"{"type":"object","properties":{"path":{"type":"string"},"line":{"type":"integer","minimum":1},"column":{"type":"integer","minimum":1},"repo":{"type":"string"},"at":{"type":"string"},"limit":{"type":"integer","minimum":1}},"required":["path","line","column"],"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"file":{"type":"string","description":"Repo-relative file path, as code_find prints it (not a path on any host)."},"line":{"type":"integer","minimum":1},"column":{"type":"integer","minimum":1,"description":"1-based, in characters."},"repo":{"type":"string"},"at":{"type":"string"},"limit":{"type":"integer","minimum":1}},"required":["file","line","column"],"additionalProperties":false}"#,
     },
     Tool {
         name: "code_show",
@@ -264,7 +264,9 @@ fn default_limit() -> usize {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Navigate {
-    path: String,
+    /// Repo-relative, as `code find` prints it; named `file` like
+    /// `code_share`'s, because an MCP `path` names a file on the server's host.
+    file: String,
     line: u64,
     column: u64,
     repo: Option<String>,
@@ -279,13 +281,13 @@ fn default_references() -> usize {
 
 impl Navigate {
     fn selection(&self) -> Result<super::navigate::Selection> {
-        if self.line == 0 || self.column == 0 || self.path.is_empty() {
+        if self.line == 0 || self.column == 0 || self.file.is_empty() {
             return Err(invalid_arguments(anyhow::anyhow!(
-                "path, and 1-based line and column, are required"
+                "file, and 1-based line and column, are required"
             )));
         }
         Ok(super::navigate::Selection {
-            path: self.path.clone(),
+            path: self.file.clone(),
             line: self.line,
             column: self.column,
         })
