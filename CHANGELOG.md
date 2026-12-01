@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- `code ingest` reuses stored Rust bindings instead of resolving every
+  occurrence of each new scan (goal f078f048). An answer that read nothing
+  but its own file is kept for every unit a resolved scan already held. A
+  cross-file binding is kept when exactly one stored binding for the
+  occurrence still holds: its present and absent paths match, and each name
+  fact it relied on is either recorded as declared by the unit now at that
+  path or, evaluated on that unit's new text (`Resolver::name_fact`), has the
+  stored outcome; that unit then gets its `declares` fact. No match, several
+  matches, or a text that cannot be read means the resolver runs. The ingest
+  report says how many occurrences were resolved, reused and rechecked, and
+  how long the walk and the resolution took. `IngestOptions::fresh_bindings`
+  resolves everything (library only; the comparison switch).
+  `tests/code_incremental.rs` holds reuse against resolving everything over
+  ten revisions of a fixture.
+
 - `code` reads take the stored indexes only, and `code ingest` keeps them
   current (goal 40638d4d). Every read (`find`, `uses`, `show`, `search`,
   `candidates`, `share`, in the CLI and over MCP) used to maintain the

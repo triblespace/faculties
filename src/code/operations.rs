@@ -133,6 +133,10 @@ pub struct RepoIngest {
     pub parse_failures: usize,
     pub items: usize,
     pub commits: usize,
+    /// Occurrences stored with their Rust binding (`code def` / `code refs`).
+    pub bindings: usize,
+    /// How the binding pass went, when it ran.
+    pub binding_pass: Option<super::navigate::store::BindingReport>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -240,6 +244,11 @@ pub struct IngestOptions {
     /// an annotation: it never changes which scan a commit is.
     pub refs: Vec<String>,
     pub dry_run: bool,
+    /// Resolve every Rust occurrence of a new scan, instead of taking the
+    /// stored answers whose evidence still holds (see
+    /// [`super::navigate::store::stage_scan`]). Library-only: the comparison
+    /// and measurement switch, not a user-facing mode.
+    pub fresh_bindings: bool,
 }
 
 // ── reading ─────────────────────────────────────────────────────────────
@@ -377,7 +386,11 @@ impl Code {
             )?;
             let mut rows = Vec::new();
             for plan in plans {
-                rows.push(ingest_repository(&mut writer, plan)?);
+                rows.push(ingest_repository(
+                    &mut writer,
+                    plan,
+                    options.fresh_bindings,
+                )?);
             }
             // Publish whatever the last repository left staged.
             writer.commit_unit()?;
@@ -895,6 +908,7 @@ pub fn worktree_commit(sources: &[(String, Vec<u8>)]) -> String {
 fn ingest_repository<P>(
     writer: &mut ingest::CodeImportWriter<P>,
     plan: RepoPlan,
+    fresh_bindings: bool,
 ) -> Result<RepoIngest>
 where
     P: triblespace::core::repo::Store
@@ -995,6 +1009,29 @@ where
                 row.commits += 1;
             }
         }
+    }
+
+    // Rust bindings for `code def` / `code refs`, resolved over this scan's
+    // files and staged into the same commit. A scan already resolved by this
+    // law (an identical re-ingest) is skipped; one catalogued before the law
+    // existed is resolved now. Goal f078f048.
+    let resolution = super::navigate::store::resolution_core(scan)
+        .root()
+        .expect("resolution core has one root");
+    if !writer.holds_entity(resolution) {
+        use super::navigate::store::{stage_scan, Fresh};
+        let report = if fresh_bindings {
+            stage_scan(&plan.repo, scan, &plan.sources, &Fresh, |fragment| {
+                writer.stage_fragment(fragment)
+            })?
+        } else {
+            let catalogued = writer.catalogued();
+            stage_scan(&plan.repo, scan, &plan.sources, &catalogued, |fragment| {
+                writer.stage_fragment(fragment)
+            })?
+        };
+        row.bindings = report.stored;
+        row.binding_pass = Some(report);
     }
 
     if writer.commit_unit()?.is_some() {

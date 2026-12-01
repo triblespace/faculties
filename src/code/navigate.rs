@@ -1,0 +1,906 @@
+//! Go to definition and find references, over stored binding relations.
+//!
+//! Ingest resolves each scan's Rust once ([`store::stage_scan`], with the
+//! rules [`resolve`] documents) and stores occurrences and what they bind to.
+//! A question here then only QUERIES those relations, in one selected
+//! revision (`--repo`, `--at`):
+//!
+//! - definition: the stored occurrence whose range holds the position, then
+//!   its `binds` (or `unresolved`), either annotated on the occurrence itself
+//!   when the binding read nothing but its own file, or on the one
+//!   `KIND_BINDING` whose recorded environment (units read, paths present,
+//!   paths absent) the selected scan satisfies;
+//! - references: the same `binds` relation, inverted, restricted the same way.
+//!
+//! Nothing here parses a file or runs the resolver; [`resolve::RESOLUTIONS`]
+//! is the counter the tests read to prove it. A scan that carries no
+//! coverage mark for the resolution law is refused by name rather than
+//! answered as "no bindings".
+
+pub mod render;
+pub mod resolve;
+pub mod store;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{bail, Result};
+use triblespace::core::metadata;
+use triblespace::core::query::TriblePattern;
+use triblespace::prelude::*;
+
+use super::operations::{read_facts, read_notes, select_scans, Code, Filter, ScanSummary, Texts};
+use crate::code::{self, SpanValue, TextHandle};
+use crate::schemas::code::{
+    attrs, KIND_BINDING, KIND_DECLARATION, KIND_OCCURRENCE, KIND_RESOLUTION, RESOLVER_RUST_NAV_V1,
+    RESOLVER_RUST_NAV_V1_NAME,
+};
+use crate::storage::FactArchive;
+use resolve::{Pos, Site};
+
+/// What every answer here rests on, said the same way everywhere.
+pub const EVIDENCE: &str = "stored syntactic Rust bindings (rust-nav-v1: module items, use/alias/re-export, crate/self/super, file-path module tree, local scopes), resolved at ingest; not compiler-checked: no macro expansion, cfg, trait or method dispatch";
+
+/// A position in a file of the selected revision. Line and column are
+/// 1-based; the column counts characters, as rustc's diagnostics do.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Selection {
+    pub path: String,
+    pub line: u64,
+    pub column: u64,
+}
+
+impl Selection {
+    /// `path:line:col`, the way an editor or a compiler diagnostic prints it.
+    pub fn parse(raw: &str) -> Result<Self> {
+        let mut parts = raw.rsplitn(3, ':');
+        let (Some(column), Some(line), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            bail!("expected PATH:LINE:COLUMN (1-based), got {raw:?}");
+        };
+        let line: u64 = line
+            .parse()
+            .map_err(|_| anyhow::anyhow!("line {line:?} is not a number"))?;
+        let column: u64 = column
+            .parse()
+            .map_err(|_| anyhow::anyhow!("column {column:?} is not a number"))?;
+        if line == 0 || column == 0 || path.is_empty() {
+            bail!("expected PATH:LINE:COLUMN with 1-based line and column, got {raw:?}");
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            line,
+            column,
+        })
+    }
+}
+
+/// A stored occurrence, as a reader sees it.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct Spot {
+    pub site: Site,
+    pub role: String,
+    pub spelling: String,
+    pub id: Id,
+}
+
+/// The declaration a binding arrives at.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Declaration {
+    pub id: Id,
+    pub site: Site,
+    /// `fn`, `struct`, `mod`, `variant`, …, or `local`.
+    pub kind: String,
+    pub name: Option<String>,
+}
+
+/// What one occurrence binds to in the selected revision.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Bound {
+    Declaration(Declaration),
+    Unresolved(String),
+}
+
+/// One applicable stored answer, and the evidence it carries.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Answer {
+    pub bound: Bound,
+    /// The binding entity, when the answer depended on other files.
+    pub binding: Option<Id>,
+    /// The name facts it relied on (`path module::name = outcome`), and the
+    /// paths it needed present or absent.
+    pub reads: Vec<String>,
+    pub present: Vec<String>,
+    pub absent: Vec<String>,
+}
+
+/// The catalogue's own record of a declaration: the placement holding it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Catalogued {
+    pub item: Id,
+    pub line: u64,
+    pub end_line: u64,
+    pub kind: Option<String>,
+}
+
+/// The answer to "what is this?".
+#[derive(Clone, Debug)]
+pub struct Definition {
+    pub scan: ScanSummary,
+    pub selection: Selection,
+    /// The stored occurrence at the selection, if one is.
+    pub spot: Option<Spot>,
+    /// When none is: the stored occurrences on that line.
+    pub on_line: Vec<(u64, String)>,
+    /// Exactly one, unless the store holds conflicting answers (shown, not
+    /// chosen between) or none for this revision.
+    pub answers: Vec<Answer>,
+    pub catalogued: Option<Catalogued>,
+    pub notes: Vec<String>,
+}
+
+impl Definition {
+    pub fn declaration(&self) -> Option<&Declaration> {
+        match self.answers.as_slice() {
+            [Answer {
+                bound: Bound::Declaration(declaration),
+                ..
+            }] => Some(declaration),
+            _ => None,
+        }
+    }
+}
+
+/// One occurrence that binds to the declaration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Reference {
+    pub spot: Spot,
+    /// The innermost catalogued declaration holding it: `kind name`.
+    pub within: Option<String>,
+}
+
+/// The answer to "what refers to this?".
+#[derive(Clone, Debug)]
+pub struct References {
+    pub definition: Definition,
+    pub references: Vec<Reference>,
+    /// Stored occurrences with the same spelling that bind elsewhere:
+    /// (where, what declaration).
+    pub elsewhere: Vec<(Site, String)>,
+    /// Same spelling, not bound to a declaration, by reason (local, method,
+    /// macro, glob, …).
+    pub unbound: Vec<(String, Vec<Site>)>,
+    pub spellings: BTreeSet<String>,
+    pub units_in_scan: usize,
+}
+
+// ── relations, one find! each ───────────────────────────────────────────
+
+fn covered<P: TriblePattern + ?Sized>(facts: &P, scan: Id) -> bool {
+    find!(
+        mark: Id,
+        pattern!(facts, [{ ?mark @
+            metadata::tag: &KIND_RESOLUTION,
+            attrs::scan: scan,
+            attrs::resolver: &RESOLVER_RUST_NAV_V1,
+        }])
+    )
+    .next()
+    .is_some()
+}
+
+fn units_at_path<P: TriblePattern + ?Sized>(facts: &P, scan: Id, path: TextHandle) -> Vec<Id> {
+    find!(
+        unit: Id,
+        pattern!(facts, [
+            { scan @ attrs::holds: ?unit },
+            { ?unit @ attrs::path: path },
+        ])
+    )
+    .collect()
+}
+
+fn occurrences_in_unit<P: TriblePattern + ?Sized>(
+    facts: &P,
+    unit: Id,
+) -> Vec<(Id, SpanValue, TextHandle)> {
+    find!(
+        (occurrence: Id, range: SpanValue, spelling: TextHandle),
+        pattern!(facts, [{ ?occurrence @
+            metadata::tag: &KIND_OCCURRENCE,
+            attrs::unit: unit,
+            attrs::source_range: ?range,
+            attrs::mentions: ?spelling,
+        }])
+    )
+    .collect()
+}
+
+fn occurrence_annotations<P: TriblePattern + ?Sized>(
+    facts: &P,
+    occurrence: Id,
+) -> Vec<(TextHandle, TextHandle)> {
+    find!(
+        (role: TextHandle, spelling: TextHandle),
+        pattern!(facts, [{ occurrence @ attrs::role: ?role, attrs::mentions: ?spelling }])
+    )
+    .collect()
+}
+
+fn located<P: TriblePattern + ?Sized>(facts: &P, entity: Id) -> Vec<(Id, SpanValue)> {
+    find!(
+        (unit: Id, range: SpanValue),
+        pattern!(facts, [{ entity @ attrs::unit: ?unit, attrs::source_range: ?range }])
+    )
+    .collect()
+}
+
+fn direct_targets<P: TriblePattern + ?Sized>(facts: &P, entity: Id) -> Vec<Id> {
+    find!(target: Id, pattern!(facts, [{ entity @ attrs::binds: ?target }])).collect()
+}
+
+fn direct_reasons<P: TriblePattern + ?Sized>(facts: &P, entity: Id) -> Vec<TextHandle> {
+    find!(
+        reason: TextHandle,
+        pattern!(facts, [{ entity @ attrs::unresolved: ?reason }])
+    )
+    .collect()
+}
+
+fn bindings_of<P: TriblePattern + ?Sized>(facts: &P, occurrence: Id) -> Vec<Id> {
+    find!(
+        binding: Id,
+        pattern!(facts, [{ ?binding @
+            metadata::tag: &KIND_BINDING,
+            attrs::occurrence: occurrence,
+        }])
+    )
+    .collect()
+}
+
+fn relied_facts<P: TriblePattern + ?Sized>(
+    facts: &P,
+    binding: Id,
+) -> Vec<(TextHandle, TextHandle, TextHandle, TextHandle)> {
+    find!(
+        (path: TextHandle, module: TextHandle, name: TextHandle, outcome: TextHandle),
+        pattern!(facts, [
+            { binding @ attrs::relies: _?fact },
+            { _?fact @
+                attrs::path: ?path,
+                attrs::module: ?module,
+                attrs::mentions: ?name,
+                attrs::outcome: ?outcome },
+        ])
+    )
+    .collect()
+}
+
+fn relied<P: TriblePattern + ?Sized>(facts: &P, binding: Id) -> BTreeSet<Id> {
+    find!(fact: Id, pattern!(facts, [{ binding @ attrs::relies: ?fact }])).collect()
+}
+
+/// Relied-on name facts that a unit of this scan declares.
+fn relied_held<P: TriblePattern + ?Sized>(facts: &P, binding: Id, scan: Id) -> BTreeSet<Id> {
+    find!(
+        fact: Id,
+        pattern!(facts, [
+            { binding @ attrs::relies: ?fact },
+            { scan @ attrs::holds: _?unit },
+            { _?unit @ attrs::declares: ?fact },
+        ])
+    )
+    .collect()
+}
+
+fn tags<P: TriblePattern + ?Sized>(facts: &P, entity: Id) -> Vec<Id> {
+    find!(tag: Id, pattern!(facts, [{ entity @ metadata::tag: ?tag }])).collect()
+}
+
+fn declaration_place<P: TriblePattern + ?Sized>(
+    facts: &P,
+    declaration: Id,
+) -> Vec<(TextHandle, TextHandle)> {
+    find!(
+        (path: TextHandle, declared: TextHandle),
+        pattern!(facts, [{ declaration @ attrs::path: ?path, attrs::mentions: ?declared }])
+    )
+    .collect()
+}
+
+/// Definition or variant occurrences of a spelling in one unit.
+fn declaring_occurrences<P: TriblePattern + ?Sized>(
+    facts: &P,
+    unit: Id,
+    spelling: TextHandle,
+    role: TextHandle,
+) -> Vec<(Id, SpanValue)> {
+    find!(
+        (occurrence: Id, range: SpanValue),
+        pattern!(facts, [{ ?occurrence @
+            attrs::unit: unit,
+            attrs::mentions: spelling,
+            attrs::role: role,
+            attrs::source_range: ?range,
+        }])
+    )
+    .collect()
+}
+
+fn present_of<P: TriblePattern + ?Sized>(facts: &P, binding: Id) -> Vec<TextHandle> {
+    find!(path: TextHandle, pattern!(facts, [{ binding @ attrs::present: ?path }])).collect()
+}
+
+fn absent_of<P: TriblePattern + ?Sized>(facts: &P, binding: Id) -> Vec<TextHandle> {
+    find!(path: TextHandle, pattern!(facts, [{ binding @ attrs::absent: ?path }])).collect()
+}
+
+fn declaration_text<P: TriblePattern + ?Sized>(
+    facts: &P,
+    declaration: Id,
+) -> (Vec<TextHandle>, Vec<TextHandle>) {
+    let kinds = find!(
+        kind: TextHandle,
+        pattern!(facts, [{ declaration @ attrs::kind: ?kind }])
+    )
+    .collect();
+    let names = find!(
+        name: TextHandle,
+        pattern!(facts, [{ declaration @ metadata::name: ?name }])
+    )
+    .collect();
+    (kinds, names)
+}
+
+/// Occurrences in this scan that bind to `declaration` directly.
+fn direct_references<P: TriblePattern + ?Sized>(facts: &P, scan: Id, declaration: Id) -> Vec<Id> {
+    find!(
+        occurrence: Id,
+        pattern!(facts, [
+            { scan @ attrs::holds: _?unit },
+            { ?occurrence @ attrs::binds: declaration, attrs::unit: _?unit },
+        ])
+    )
+    .collect()
+}
+
+/// Bindings to `declaration` whose occurrence this scan holds; each still has
+/// to have its environment satisfied.
+fn environmental_references<P: TriblePattern + ?Sized>(
+    facts: &P,
+    scan: Id,
+    declaration: Id,
+) -> Vec<(Id, Id)> {
+    find!(
+        (binding: Id, occurrence: Id),
+        pattern!(facts, [
+            { scan @ attrs::holds: _?unit },
+            { ?binding @ attrs::binds: declaration, attrs::occurrence: ?occurrence },
+            { ?occurrence @ attrs::unit: _?unit },
+        ])
+    )
+    .collect()
+}
+
+/// Stored occurrences in this scan with one spelling.
+fn spelled<P: TriblePattern + ?Sized>(facts: &P, scan: Id, spelling: TextHandle) -> Vec<Id> {
+    find!(
+        occurrence: Id,
+        pattern!(facts, [
+            { scan @ attrs::holds: _?unit },
+            { ?occurrence @ attrs::mentions: spelling, attrs::unit: _?unit },
+        ])
+    )
+    .collect()
+}
+
+fn placements_in_unit<P: TriblePattern + ?Sized>(facts: &P, unit: Id) -> Vec<(Id, SpanValue)> {
+    find!(
+        (item: Id, range: SpanValue),
+        pattern!(facts, [{ _?placement @
+            attrs::unit: unit,
+            attrs::item: ?item,
+            attrs::source_range: ?range,
+        }])
+    )
+    .collect()
+}
+
+/// A stored range (0-based columns) as a 1-based [`Site`].
+fn site_of(path: String, range: SpanValue) -> Site {
+    let (line, column, end_line, end_column) = code::span_parts(range);
+    Site {
+        path,
+        start: Pos {
+            line,
+            column: column + 1,
+        },
+        end: Pos {
+            line: end_line,
+            column: end_column + 1,
+        },
+    }
+}
+
+// ── assembling answers ──────────────────────────────────────────────────
+
+/// Read-side helper over one frozen observation and one scan. Holds nothing
+/// but the blob-text memo; every relation is asked of `facts` on the spot.
+struct Reading<'a, 'r> {
+    facts: &'a FactArchive,
+    texts: Texts<'r>,
+    scan: Id,
+}
+
+impl Reading<'_, '_> {
+    fn path_of(&mut self, unit: Id) -> Result<Option<String>> {
+        match code::unit_location(self.facts, unit).into_iter().next() {
+            Some((_, path)) => Ok(Some(self.texts.get(path)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn site(&mut self, entity: Id) -> Result<Option<Site>> {
+        let Some((unit, range)) = located(self.facts, entity).into_iter().next() else {
+            return Ok(None);
+        };
+        Ok(self.path_of(unit)?.map(|path| site_of(path, range)))
+    }
+
+    fn spot(&mut self, occurrence: Id) -> Result<Option<Spot>> {
+        let Some(site) = self.site(occurrence)? else {
+            return Ok(None);
+        };
+        let Some((role, spelling)) = occurrence_annotations(self.facts, occurrence)
+            .into_iter()
+            .next()
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Spot {
+            site,
+            role: self.texts.get(role)?,
+            spelling: self.texts.get(spelling)?,
+            id: occurrence,
+        }))
+    }
+
+    fn first(&mut self, handles: Vec<TextHandle>) -> Result<Option<String>> {
+        Ok(self.texts_of(handles)?.into_iter().next())
+    }
+
+    fn texts_of(&mut self, handles: Vec<TextHandle>) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for handle in handles {
+            out.push(self.texts.get(handle)?);
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    fn declaration(&mut self, id: Id) -> Result<Option<Declaration>> {
+        let site = if tags(self.facts, id).contains(&KIND_DECLARATION) {
+            self.declared_site(id)?
+        } else {
+            self.site(id)?
+        };
+        let Some(site) = site else {
+            return Ok(None);
+        };
+        let (kinds, names) = declaration_text(self.facts, id);
+        let kind = self.first(kinds)?.unwrap_or_else(|| "?".to_owned());
+        let name = self.first(names)?;
+        Ok(Some(Declaration {
+            id,
+            site,
+            kind,
+            name,
+        }))
+    }
+
+    /// Where a declaration is in THIS revision: its definition (or variant)
+    /// occurrence in the unit at its path that binds to it, or the file's
+    /// start for a module itself.
+    fn declared_site(&mut self, declaration: Id) -> Result<Option<Site>> {
+        let Some((path, declared)) = declaration_place(self.facts, declaration)
+            .into_iter()
+            .next()
+        else {
+            return Ok(None);
+        };
+        let path_text = self.texts.get(path)?;
+        let Some(unit) = units_at_path(self.facts, self.scan, path)
+            .into_iter()
+            .next()
+        else {
+            return Ok(None);
+        };
+        let declared_text = self.texts.get(declared)?;
+        if declared_text.is_empty() {
+            return Ok(Some(Site {
+                path: path_text,
+                start: Pos { line: 1, column: 1 },
+                end: Pos { line: 1, column: 1 },
+            }));
+        }
+        let (spelling, role) = match declared_text.rsplit_once("::") {
+            Some((_, variant)) => (variant.to_owned(), "variant"),
+            None => (declared_text.clone(), "definition"),
+        };
+        for (occurrence, range) in declaring_occurrences(
+            self.facts,
+            unit,
+            code::text_handle(&spelling),
+            code::text_handle(role),
+        ) {
+            if self.binds_to(occurrence, declaration) {
+                return Ok(Some(site_of(path_text, range)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether an occurrence binds to `target` in this revision.
+    fn binds_to(&self, occurrence: Id, target: Id) -> bool {
+        if direct_targets(self.facts, occurrence).contains(&target) {
+            return true;
+        }
+        bindings_of(self.facts, occurrence)
+            .into_iter()
+            .any(|binding| {
+                direct_targets(self.facts, binding).contains(&target) && self.satisfied(binding)
+            })
+    }
+
+    fn paths_held(&self, paths: &[TextHandle]) -> usize {
+        paths
+            .iter()
+            .filter(|path| !units_at_path(self.facts, self.scan, **path).is_empty())
+            .count()
+    }
+
+    /// Whether the scan holds every unit a binding read, every path it needed
+    /// present, and none it needed absent.
+    fn satisfied(&self, binding: Id) -> bool {
+        if relied_held(self.facts, binding, self.scan) != relied(self.facts, binding) {
+            return false;
+        }
+        let present = present_of(self.facts, binding);
+        if self.paths_held(&present) != present.len() {
+            return false;
+        }
+        self.paths_held(&absent_of(self.facts, binding)) == 0
+    }
+
+    fn outcome(&mut self, entity: Id, binding: Option<Id>) -> Result<Vec<Answer>> {
+        let (reads, present, absent) = match binding {
+            Some(binding) => {
+                let mut reads = Vec::new();
+                for (path, module, name, outcome) in relied_facts(self.facts, binding) {
+                    let module = self.texts.get(module)?;
+                    reads.push(format!(
+                        "{} {}{} = {}",
+                        self.texts.get(path)?,
+                        if module.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{module}::")
+                        },
+                        self.texts.get(name)?,
+                        self.texts.get(outcome)?
+                    ));
+                }
+                reads.sort();
+                let present = self.texts_of(present_of(self.facts, binding))?;
+                let absent = self.texts_of(absent_of(self.facts, binding))?;
+                (reads, present, absent)
+            }
+            None => (Vec::new(), Vec::new(), Vec::new()),
+        };
+        let mut bounds = Vec::new();
+        for target in direct_targets(self.facts, entity) {
+            if let Some(declaration) = self.declaration(target)? {
+                bounds.push(Bound::Declaration(declaration));
+            }
+        }
+        for reason in direct_reasons(self.facts, entity) {
+            bounds.push(Bound::Unresolved(self.texts.get(reason)?));
+        }
+        Ok(bounds
+            .into_iter()
+            .map(|bound| Answer {
+                bound,
+                binding,
+                reads: reads.clone(),
+                present: present.clone(),
+                absent: absent.clone(),
+            })
+            .collect())
+    }
+
+    /// Every stored answer for one occurrence that holds in this scan.
+    fn answers(&mut self, occurrence: Id) -> Result<Vec<Answer>> {
+        let mut answers = self.outcome(occurrence, None)?;
+        for binding in bindings_of(self.facts, occurrence) {
+            if self.satisfied(binding) {
+                answers.extend(self.outcome(binding, Some(binding))?);
+            }
+        }
+        Ok(answers)
+    }
+
+    /// The innermost catalogue placement holding a site, as `kind name`.
+    fn within(&mut self, site: &Site) -> Result<Option<String>> {
+        let Some(unit) = units_at_path(self.facts, self.scan, code::text_handle(&site.path))
+            .into_iter()
+            .next()
+        else {
+            return Ok(None);
+        };
+        let line = site.start.line;
+        let best = placements_in_unit(self.facts, unit)
+            .into_iter()
+            .map(|(item, range)| {
+                let (start, _, end, _) = code::span_parts(range);
+                (item, start, end)
+            })
+            .filter(|(_, start, end)| *start <= line && line <= *end)
+            .min_by_key(|(_, start, end)| (end - start, std::cmp::Reverse(*start)));
+        let Some((item, _, _)) = best else {
+            return Ok(None);
+        };
+        let kind = code::item_row(self.facts, item)
+            .into_iter()
+            .next()
+            .map(|row| row.kind.name().to_owned())
+            .unwrap_or_else(|| "item".to_owned());
+        Ok(Some(
+            match self.first(code::item_names(self.facts, item))? {
+                Some(name) => format!("{kind} {name}"),
+                None => kind,
+            },
+        ))
+    }
+
+    /// The catalogue placement of a declaration: an item of that name placed
+    /// in that unit whose range holds the declared name.
+    fn catalogued(&mut self, declaration: &Declaration) -> Result<Option<Catalogued>> {
+        let Some(name) = &declaration.name else {
+            return Ok(None);
+        };
+        let Some(unit) = units_at_path(
+            self.facts,
+            self.scan,
+            code::text_handle(&declaration.site.path),
+        )
+        .into_iter()
+        .next() else {
+            return Ok(None);
+        };
+        let line = declaration.site.start.line;
+        let best = code::definitions_in_scan(self.facts, self.scan, code::text_handle(name))
+            .into_iter()
+            .filter(|located| located.unit == unit)
+            .map(|located| {
+                let (start, _, end, _) = code::span_parts(located.range);
+                (located.item, start, end)
+            })
+            .filter(|(_, start, end)| *start <= line && line <= *end)
+            .min_by_key(|(_, start, end)| end - start);
+        Ok(best.map(|(item, start, end)| Catalogued {
+            item,
+            line: start,
+            end_line: end,
+            kind: code::item_row(self.facts, item)
+                .into_iter()
+                .next()
+                .map(|row| row.kind.name().to_owned()),
+        }))
+    }
+}
+
+// ── the operations ──────────────────────────────────────────────────────
+
+impl Code {
+    /// What the occurrence at `selection` binds to, in exactly one revision.
+    pub fn definition(&self, selection: &Selection, filter: &Filter) -> Result<Definition> {
+        self.with_operation(|code| {
+            let observed = code.observe()?;
+            let (facts, unread) = read_facts(&observed)?;
+            let mut texts = Texts::new(observed.snapshot());
+            let scan = one_scan(&facts, &mut texts, filter)?;
+            let notes = read_notes(&unread, &[]);
+            let mut reading = Reading {
+                facts: &facts,
+                texts,
+                scan: scan.id,
+            };
+            definition_in(&mut reading, scan, selection, notes)
+        })
+    }
+
+    /// Every occurrence in the selected revision that binds to the same
+    /// declaration as the occurrence at `selection`: the `binds` relation,
+    /// inverted.
+    pub fn references(&self, selection: &Selection, filter: &Filter) -> Result<References> {
+        self.with_operation(|code| {
+            let observed = code.observe()?;
+            let (facts, unread) = read_facts(&observed)?;
+            let mut texts = Texts::new(observed.snapshot());
+            let scan = one_scan(&facts, &mut texts, filter)?;
+            let notes = read_notes(&unread, &[]);
+            let units_in_scan = code::units_in_scan(&facts, scan.id).len();
+            let mut reading = Reading {
+                facts: &facts,
+                texts,
+                scan: scan.id,
+            };
+            let definition = definition_in(&mut reading, scan, selection, notes)?;
+            let Some(declaration) = definition.declaration().cloned() else {
+                return Ok(References {
+                    definition,
+                    references: Vec::new(),
+                    elsewhere: Vec::new(),
+                    unbound: Vec::new(),
+                    spellings: BTreeSet::new(),
+                    units_in_scan,
+                });
+            };
+            references_to(&mut reading, definition, declaration, units_in_scan)
+        })
+    }
+}
+
+fn references_to(
+    reading: &mut Reading<'_, '_>,
+    definition: Definition,
+    declaration: Declaration,
+    units_in_scan: usize,
+) -> Result<References> {
+    let facts = reading.facts;
+    let mut occurrences: BTreeSet<Id> = direct_references(facts, reading.scan, declaration.id)
+        .into_iter()
+        .collect();
+    for (binding, occurrence) in environmental_references(facts, reading.scan, declaration.id) {
+        if reading.satisfied(binding) {
+            occurrences.insert(occurrence);
+        }
+    }
+    let mut references = Vec::new();
+    let mut spellings: BTreeSet<String> = declaration.name.iter().cloned().collect();
+    for occurrence in &occurrences {
+        let Some(spot) = reading.spot(*occurrence)? else {
+            continue;
+        };
+        spellings.insert(spot.spelling.clone());
+        let within = reading.within(&spot.site)?;
+        references.push(Reference { spot, within });
+    }
+    references.sort_by(|a, b| a.spot.site.cmp(&b.spot.site));
+
+    // The same spellings elsewhere: bound to something else, or not at all.
+    let mut elsewhere = Vec::new();
+    let mut unbound: BTreeMap<String, Vec<Site>> = BTreeMap::new();
+    for spelling in &spellings {
+        for occurrence in spelled(facts, reading.scan, code::text_handle(spelling)) {
+            if occurrences.contains(&occurrence) {
+                continue;
+            }
+            let Some(site) = reading.site(occurrence)? else {
+                continue;
+            };
+            for answer in reading.answers(occurrence)? {
+                match answer.bound {
+                    Bound::Declaration(other) if other.kind == "local" => unbound
+                        .entry("local".to_owned())
+                        .or_default()
+                        .push(site.clone()),
+                    Bound::Declaration(other) => elsewhere.push((
+                        site.clone(),
+                        format!(
+                            "{} {} {}",
+                            other.kind,
+                            other.name.unwrap_or_default(),
+                            other.site.label()
+                        ),
+                    )),
+                    Bound::Unresolved(reason) => {
+                        unbound.entry(reason).or_default().push(site.clone())
+                    }
+                }
+            }
+        }
+    }
+    elsewhere.sort();
+    elsewhere.dedup();
+    let unbound = unbound
+        .into_iter()
+        .map(|(reason, mut sites)| {
+            sites.sort();
+            sites.dedup();
+            (reason, sites)
+        })
+        .collect();
+    Ok(References {
+        definition,
+        references,
+        elsewhere,
+        unbound,
+        spellings,
+        units_in_scan,
+    })
+}
+
+/// Exactly one revision, or a refusal naming the ones that matched.
+fn one_scan(facts: &FactArchive, texts: &mut Texts<'_>, filter: &Filter) -> Result<ScanSummary> {
+    let mut scans = select_scans(facts, texts, filter)?;
+    match scans.len() {
+        1 => Ok(scans.remove(0)),
+        0 => bail!("no catalogued revision matches; `code stats` lists what is catalogued"),
+        _ => bail!(
+            "{} revisions match ({}); name one with --repo and --at <repo>@<commit prefix>|worktree|ref:<name>",
+            scans.len(),
+            scans
+                .iter()
+                .map(ScanSummary::label)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+fn definition_in(
+    reading: &mut Reading<'_, '_>,
+    scan: ScanSummary,
+    selection: &Selection,
+    notes: Vec<String>,
+) -> Result<Definition> {
+    if !covered(reading.facts, scan.id) {
+        bail!(
+            "{} has no stored Rust bindings ({RESOLVER_RUST_NAV_V1_NAME}): it was catalogued \
+             before they existed. Re-ingest that revision (`code ingest`, with --commit for a \
+             commit) to resolve it",
+            scan.label()
+        );
+    }
+    let units = units_at_path(reading.facts, scan.id, code::text_handle(&selection.path));
+    let Some(&unit) = units.first() else {
+        bail!(
+            "{} is not a file of {} ({} units); paths are repo-relative, as `code find` prints them",
+            selection.path,
+            scan.label(),
+            code::units_in_scan(reading.facts, scan.id).len()
+        );
+    };
+    let mut spot = None;
+    let mut on_line = Vec::new();
+    for (occurrence, range, spelling) in occurrences_in_unit(reading.facts, unit) {
+        let site = site_of(selection.path.clone(), range);
+        if site.start.line != selection.line {
+            continue;
+        }
+        if selection.column >= site.start.column && selection.column < site.end.column {
+            spot = reading.spot(occurrence)?;
+        } else {
+            on_line.push((site.start.column, reading.texts.get(spelling)?));
+        }
+    }
+    on_line.sort();
+    on_line.dedup();
+    let answers = match &spot {
+        Some(spot) => reading.answers(spot.id)?,
+        None => Vec::new(),
+    };
+    let mut definition = Definition {
+        scan,
+        selection: selection.clone(),
+        spot,
+        on_line,
+        answers,
+        catalogued: None,
+        notes,
+    };
+    if let Some(declaration) = definition.declaration().cloned() {
+        definition.catalogued = reading.catalogued(&declaration)?;
+    }
+    Ok(definition)
+}

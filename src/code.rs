@@ -62,6 +62,7 @@ pub mod git;
 pub mod index;
 pub mod ingest;
 pub mod mcp;
+pub mod navigate;
 pub mod operations;
 pub mod render;
 pub mod share;

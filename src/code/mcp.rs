@@ -54,6 +54,16 @@ const TOOLS: &[Tool] = &[
         input_schema: r#"{"type":"object","properties":{"identifier":{"type":"string"},"imports":{"type":"boolean","description":"Instead count the units whose 'use' paths start with this root."},"kind":{"type":"string"},"repo":{"type":"string"},"at":{"type":"string","description":"Revisions to answer at: <repo>@<commit prefix>, worktree, a bare commit prefix, or [<repo>@]ref:<name>. Default: the scan most recently marked main per repository, else its newest scan (the answer says which)."}},"required":["identifier"],"additionalProperties":false}"#,
     },
     Tool {
+        name: "code_definition",
+        description: "Go to definition at one source position in ONE catalogued revision (repo, at). Reads the stored file text, binds the spelling with syntactic Rust 2018 path rules (module items, use/alias/re-export, crate/self/super, local scopes), and prints the declaration's exact range, the import steps, and the catalogue item. Not compiler-checked: methods, macro bodies, associated items and other crates are reported UNRESOLVED with the reason.",
+        input_schema: r#"{"type":"object","properties":{"path":{"type":"string","description":"Repo-relative file path, as code_find prints it."},"line":{"type":"integer","minimum":1},"column":{"type":"integer","minimum":1,"description":"1-based, in characters."},"repo":{"type":"string"},"at":{"type":"string"}},"required":["path","line","column"],"additionalProperties":false}"#,
+    },
+    Tool {
+        name: "code_references",
+        description: "Find references to the declaration the occurrence at one source position binds to, in the same single revision: exact ranges with role and enclosing declaration. The same spelling that binds elsewhere or not at all (methods, macro tokens, locals) is listed separately by reason, with the units searched as denominator. Syntactic, not compiler-checked.",
+        input_schema: r#"{"type":"object","properties":{"path":{"type":"string"},"line":{"type":"integer","minimum":1},"column":{"type":"integer","minimum":1},"repo":{"type":"string"},"at":{"type":"string"},"limit":{"type":"integer","minimum":1}},"required":["path","line","column"],"additionalProperties":false}"#,
+    },
+    Tool {
         name: "code_show",
         description: "Everything the catalogue holds about one declaration, selected by item id prefix or by name, including every location it is placed in. Byte-identical code in two files is ONE item with two placements.",
         input_schema: r#"{"type":"object","properties":{"selector":{"type":"string"},"source":{"type":"boolean","description":"Include the declaration's source lines."}},"required":["selector"],"additionalProperties":false}"#,
@@ -251,6 +261,37 @@ fn default_limit() -> usize {
     10
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Navigate {
+    path: String,
+    line: u64,
+    column: u64,
+    repo: Option<String>,
+    at: Option<String>,
+    #[serde(default = "default_references")]
+    limit: usize,
+}
+
+fn default_references() -> usize {
+    50
+}
+
+impl Navigate {
+    fn selection(&self) -> Result<super::navigate::Selection> {
+        if self.line == 0 || self.column == 0 || self.path.is_empty() {
+            return Err(invalid_arguments(anyhow::anyhow!(
+                "path, and 1-based line and column, are required"
+            )));
+        }
+        Ok(super::navigate::Selection {
+            path: self.path.clone(),
+            line: self.line,
+            column: self.column,
+        })
+    }
+}
+
 fn filter(kind: Option<String>, repo: Option<String>, at: Option<String>) -> Filter {
     Filter {
         kind,
@@ -274,6 +315,7 @@ impl Faculty for Code {
                         commit: request.commit,
                         refs: request.refs,
                         dry_run: request.dry_run,
+                        ..IngestOptions::default()
                     },
                 )?;
                 render::ingest(&report, out)
@@ -301,6 +343,22 @@ impl Faculty for Code {
                 }
                 let answer = self.operations.uses(&request.identifier, &selected)?;
                 render::usage(&answer, out)
+            }
+            "code_definition" | "code_references" => {
+                let request: Navigate = decode_arguments(arguments)?;
+                let selection = request.selection()?;
+                let selected = filter(None, request.repo.clone(), request.at.clone());
+                if name == "code_definition" {
+                    return super::navigate::render::definition(
+                        &self.operations.definition(&selection, &selected)?,
+                        out,
+                    );
+                }
+                super::navigate::render::references(
+                    &self.operations.references(&selection, &selected)?,
+                    request.limit,
+                    out,
+                )
             }
             "code_show" => {
                 let request: Show = decode_arguments(arguments)?;
