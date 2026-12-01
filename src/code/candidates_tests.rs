@@ -389,3 +389,134 @@ fn a_malformed_code_foundation_fails_loudly() {
     assert!(is_fault(&error), "{error:#}");
     storage.close().unwrap();
 }
+
+/// What the store holds, by kind: (commits, merges, maps).
+fn published(storage: &crate::storage::Storage) -> (usize, usize, usize) {
+    use triblespace::core::repo::SnapshotSource as _;
+    storage
+        .with_pile(|pile, _| {
+            let found = crate::storage::discovered_records(&pile.snapshot()?)?;
+            Ok((
+                found.commits().len(),
+                found.merges().len(),
+                found.maps().len(),
+            ))
+        })
+        .unwrap()
+}
+
+/// The Code fact pair's lag as the store holds it, measured without reading
+/// through it.
+fn code_lag(storage: &crate::storage::Storage) -> crate::storage::FactLag {
+    use triblespace::core::repo::SnapshotSource as _;
+    storage
+        .with_store(|store, signer, runtime| {
+            let source = storage.open_collection_read(
+                store,
+                DEFAULT_SCOPE_ID,
+                signer.verifying_key(),
+                runtime,
+            )?;
+            let (succinct, rank9) = crate::storage::attach_fact_indexes(store, source)?;
+            crate::storage::FactLag::of(&store.snapshot()?, source, succinct, rank9)
+        })
+        .unwrap()
+}
+
+/// The writer keeps the attachments current and the reads only read: after an
+/// ingest the fact pair reaches every foundation before anyone asks, and two
+/// reads afterwards publish no record at all.
+#[test]
+fn an_ingest_leaves_the_facts_attached_and_reads_publish_nothing() {
+    use crate::storage::residual_fixture::storage;
+    let directory = tempfile::tempdir().unwrap();
+    let storage = storage(directory.path());
+    let code = Code::with_storage(storage.clone());
+    let dir = directory.path().join("repo");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("lib.rs"), SEED).unwrap();
+    code_git::initialize(&dir);
+    code.ingest(&[dir.clone()], &IngestOptions::default())
+        .unwrap();
+
+    let lag = code_lag(&storage);
+    assert!(lag.is_current(), "after ingest: {lag}");
+
+    let before = published(&storage);
+    let found = code.find("seed", &Filter::default()).unwrap();
+    assert_eq!(found.hits.len(), 1);
+    assert!(
+        found.provenance.notes.is_empty(),
+        "{:?}",
+        found.provenance.notes
+    );
+    let again = code.find("seed", &Filter::default()).unwrap();
+    assert_eq!(again.hits.len(), 1);
+    code.uses("sensor", &Filter::default()).unwrap();
+    assert_eq!(published(&storage), before, "a read published records");
+    storage.close().unwrap();
+}
+
+/// A commit nobody attached yet is lag, not loss, and a read neither hides it
+/// nor repairs it: the answer comes from what is attached, the note names the
+/// foundation, and only explicit upkeep makes it readable.
+#[test]
+fn a_lagging_attachment_is_named_by_the_read_not_rebuilt() {
+    use crate::storage::residual_fixture::{storage, unrelated_fragment};
+    let directory = tempfile::tempdir().unwrap();
+    let storage = storage(directory.path());
+    let code = Code::with_storage(storage.clone());
+    let dir = directory.path().join("repo");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("lib.rs"), SEED).unwrap();
+    code_git::initialize(&dir);
+    code.ingest(&[dir.clone()], &IngestOptions::default())
+        .unwrap();
+
+    // A commit whose bytes are here but whose writer did not ensure its
+    // attachments.
+    let lagging = storage
+        .with_pile(|pile, signer| {
+            let source =
+                storage.open_collection_local(pile, DEFAULT_SCOPE_ID, signer.verifying_key())?;
+            let commit = pile.commit(source, signer, unrelated_fragment())?;
+            Ok(hex::encode(commit.data().raw))
+        })
+        .unwrap();
+    assert!(!code_lag(&storage).is_current());
+
+    let before = published(&storage);
+    let found = code.find("seed", &Filter::default()).unwrap();
+    assert_eq!(found.hits.len(), 1);
+    assert!(
+        found
+            .provenance
+            .notes
+            .iter()
+            .any(|note| note.contains(&lagging)),
+        "{:?}",
+        found.provenance.notes
+    );
+    assert_eq!(published(&storage), before, "a read rebuilt the lag");
+    assert!(!code_lag(&storage).is_current());
+
+    storage
+        .with_store(|store, signer, runtime| {
+            let source = storage.open_collection_read(
+                store,
+                DEFAULT_SCOPE_ID,
+                signer.verifying_key(),
+                runtime,
+            )?;
+            drop(runtime.block_on(crate::storage::ensure_downstream(store, source, signer))?);
+            Ok(())
+        })
+        .unwrap();
+    let found = code.find("seed", &Filter::default()).unwrap();
+    assert!(
+        found.provenance.notes.is_empty(),
+        "{:?}",
+        found.provenance.notes
+    );
+    storage.close().unwrap();
+}
