@@ -166,20 +166,20 @@ pub(crate) fn outlook_summary(outlook: &quota::Outlook) -> String {
     match *outlook {
         Outlook::Running {
             pace,
-            used,
             resets_in_seconds,
             runs_out_early_seconds,
             ..
         } => {
-            let left = format_percent(remaining_percent(used));
+            // What is left is the card's readout beside this sentence, so
+            // the sentence carries only the pace and what it means.
             match runs_out_early_seconds {
                 Some(early) => format!(
-                    "{} · {left} left · at this rate, runs out about {} before reset",
+                    "{} · at this rate, runs out about {} before reset",
                     pace.label(),
                     format_span(early)
                 ),
                 None => format!(
-                    "{} · {left} left with {} to go",
+                    "{} · {} to go",
                     pace.label(),
                     format_span(resets_in_seconds)
                 ),
@@ -572,19 +572,19 @@ mod tests {
         };
         assert_eq!(
             outlook_summary(&running(Pace::Under, 20.0, None)),
-            "under pace · 80% left with 5d 01h to go"
+            "under pace · 5d 01h to go"
         );
         assert_eq!(
             outlook_summary(&running(Pace::On, 52.0, None)),
-            "on pace · 48% left with 5d 01h to go"
+            "on pace · 5d 01h to go"
         );
         assert_eq!(
             outlook_summary(&running(Pace::Over, 80.0, Some(2 * 86_400 + 4 * 3_600))),
-            "over pace · 20% left · at this rate, runs out about 2d 04h before reset"
+            "over pace · at this rate, runs out about 2d 04h before reset"
         );
         assert_eq!(
             outlook_summary(&running(Pace::Over, 80.0, None)),
-            "over pace · 20% left with 5d 01h to go"
+            "over pace · 5d 01h to go"
         );
         assert_eq!(
             outlook_summary(&Outlook::UsedUp {

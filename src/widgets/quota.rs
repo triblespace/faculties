@@ -434,14 +434,16 @@ fn draw_history(
         .find(|reading| reading.at < at);
     let later = allowance.readings.iter().find(|reading| reading.at > at);
     let mut chosen = clicked.unwrap_or(at);
-    ui.horizontal(|ui| {
+    // Wrapped, so at narrow widths a part that would pass the panel's edge
+    // moves to the next line instead; the time moves whole.
+    ui.horizontal_wrapped(|ui| {
         if ui
             .add_enabled(earlier.is_some(), egui::Button::new("Earlier reading"))
             .clicked()
         {
             chosen = earlier.expect("enabled").at;
         }
-        ui.label(utc(chosen, "%d %b %Y %H:%M:%S"));
+        ui.add(egui::Label::new(utc(chosen, "%d %b %Y %H:%M:%S")).extend());
         if ui
             .add_enabled(later.is_some(), egui::Button::new("Later reading"))
             .clicked()

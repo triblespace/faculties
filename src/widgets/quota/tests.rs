@@ -413,6 +413,109 @@ fn earlier_reading_click_changes_the_visible_native_observation() {
     pile.close().unwrap();
 }
 
+/// The navigation under the chart fits the panel at a narrow width: no part
+/// of it extends past the panel's right edge (Astra, on the 390 pt capture
+/// of 7796c5bb, where "Later reading" sat past it). At a wide width it stays
+/// one row.
+#[test]
+fn reading_navigation_stays_inside_a_narrow_panel() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let signer = SigningKey::from_bytes(&[55; 32]);
+    let mut pile = Pile::open_as(file.path(), signer.verifying_key()).unwrap();
+    let collection = pile.collection("quota", open()).unwrap();
+    let now = 1_790_000_000;
+    for (at, used) in [(now - 900, 10.0), (now - 600, 20.0), (now - 60, 80.0)] {
+        publish(&mut pile, &signer, collection, reading("account", at, used));
+    }
+    let observed = observe(&mut pile, &signer, Some(collection));
+    let view = observed.loaded_context().dataset(SourceKey::Quota).unwrap();
+    let now = unix_to_tai_ns(now);
+    let Projection::Ready(history) = project(view, now, DAY) else {
+        panic!("history")
+    };
+    // Inspect the middle reading, so both buttons are enabled.
+    let middle = history.allowances[0].readings[1].at;
+    // The right edge of each navigation text and of the panel it is drawn in.
+    let layout = |width: f32| {
+        let ctx = egui::Context::default();
+        // Selected up front: with no selection, draw_history selects the
+        // first allowance and forgets the inspected reading.
+        let (mut selected, mut inspected) = (Some(history.allowances[0].key), Some(middle));
+        let (mut allowance_page, mut reading_page) = (0, 0);
+        let mut panel = Rect::NOTHING;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(1_000.0, 1_200.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                ui.scope(|ui| {
+                    ui.set_max_width(width);
+                    panel = ui.max_rect();
+                    draw_history(
+                        ui,
+                        &history,
+                        now,
+                        &mut selected,
+                        &mut allowance_page,
+                        &mut inspected,
+                        &mut reading_page,
+                    );
+                });
+            },
+        );
+        let find = |wanted: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|s| text_rect(&s.shape, wanted))
+                .unwrap_or_else(|| panic!("{wanted:?} is drawn"))
+        };
+        let stamp = utc(middle, "%d %b %Y %H:%M:%S");
+        (
+            panel,
+            find("Earlier reading"),
+            find(&stamp),
+            find("Later reading"),
+        )
+    };
+    let padding = egui::Style::default().spacing.button_padding.x;
+    for width in [240.0, 300.0, 366.0] {
+        let (panel, earlier, stamp, later) = layout(width);
+        for (name, rect, pad) in [
+            ("Earlier reading", earlier, padding),
+            ("the time", stamp, 0.0),
+            ("Later reading", later, padding),
+        ] {
+            assert!(
+                rect.right() + pad <= panel.right() + 0.5,
+                "at {width} pt {name} ends at {} past the panel's {}",
+                rect.right() + pad,
+                panel.right()
+            );
+        }
+    }
+    let (_, earlier, stamp, later) = layout(900.0);
+    assert_eq!(earlier.center().y, later.center().y, "one row when it fits");
+    assert_eq!(earlier.center().y, stamp.center().y, "one row when it fits");
+    drop(observed);
+    pile.close().unwrap();
+}
+
+/// Where a text shape with exactly this text is drawn.
+fn text_rect(shape: &Shape, wanted: &str) -> Option<Rect> {
+    match shape {
+        Shape::Text(text) if text.galley.text() == wanted => {
+            Some(Rect::from_min_size(text.pos, text.galley.size()))
+        }
+        Shape::Vec(shapes) => shapes.iter().find_map(|s| text_rect(s, wanted)),
+        _ => None,
+    }
+}
+
 fn reading(account: &str, observed_at: i64, used_percent: f64) -> Observation {
     Observation {
         provider: PROVIDER_CLAUDE,
@@ -774,9 +877,19 @@ fn rows_state_pace_in_words_and_show_each_account_once() {
         "pace unknown · the last reading is older than 6h",
     );
     let has = |wanted: &str| frame.text.iter().any(|text| text.contains(wanted));
-    assert!(has("over pace · 30% left · at this rate, runs out about"));
-    assert!(has("under pace · 90% left with"));
+    assert!(has("over pace · at this rate, runs out about"));
+    let under = |text: &String| text.starts_with("under pace · ") && text.ends_with(" to go");
+    assert!(frame.text.iter().any(under));
     assert!(has("30% left"), "the remaining quota is the readout");
+    // ...and only the readout: the sentence beside it does not repeat it.
+    assert!(
+        !frame
+            .text
+            .iter()
+            .any(|text| text.contains("pace · ") && text.contains("% left")),
+        "{:?}",
+        frame.text
+    );
     assert!(has("even pace"), "the chart labels its even-spending guide");
     // The account alias appears once per allowance, never again inside a
     // repeated full label (Sol's critique of the 48.2 card).
@@ -794,7 +907,7 @@ fn rows_state_pace_in_words_and_show_each_account_once() {
     let frame = frame_containing(
         Target::Quota,
         observe(&mut pile, &signer, Some(calm)),
-        "under pace · 90% left with",
+        "under pace · ",
     );
     // The frame's chrome has its own accent marks; over pace adds meter
     // segments past the even tick (70% used against 47.9% elapsed + margin).
