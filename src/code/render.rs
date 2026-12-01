@@ -56,7 +56,14 @@ pub fn provenance(provenance: &Provenance, out: &mut Out<'_>) -> Result<()> {
         grouped(provenance.placements),
         grouped(provenance.units),
     ))?;
-    let labels: Vec<String> = provenance.scans.iter().map(|scan| scan.label()).collect();
+    let labels: Vec<String> = provenance
+        .scans
+        .iter()
+        .map(|scan| match &scan.chosen_as {
+            Some(why) => format!("{} ({why})", scan.label()),
+            None => scan.label(),
+        })
+        .collect();
     out.line(format!("  {}", labels.join(" · ")))?;
     out.line(format!("  extractor {}", provenance.extractor))
 }
@@ -367,10 +374,16 @@ pub fn ingest(report: &IngestReport, out: &mut Out<'_>) -> Result<()> {
         } else {
             row.commit.chars().take(12).collect()
         };
+        let refs = if row.refs.is_empty() {
+            String::new()
+        } else {
+            format!(" for {}", row.refs.join(", "))
+        };
         out.line(format!(
-            "{}@{}: {} file(s) seen, {} parsed, {} skipped, {} declaration(s), {} parse failure(s)",
+            "{}@{}{}: {} file(s) seen, {} parsed, {} skipped, {} declaration(s), {} parse failure(s)",
             row.repo,
             commit,
+            refs,
             grouped(row.files_seen),
             grouped(row.files_parsed),
             grouped(row.files_skipped),

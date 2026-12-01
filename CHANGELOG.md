@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- `code ingest --ref NAME` (repeatable; `refs` on `code_ingest`) marks a
+  scan as catalogued for a ref such as `main` or `lane/x` (JP, 1 Dec: "having
+  the ability to search what you're currently working on is one of the main
+  niceties"). The ref is its own small entity, core `{scan, ref name}`, so the
+  scan's identity is untouched and one commit on `main` and on a lane is one
+  scan with two marks. The default view of `find`, `uses`, `search` and the
+  rest is now, per repository, the scan most recently marked `main`, so a lane
+  commit catalogued later no longer becomes everyone's answer; a repository
+  with no scan marked `main` answers from its newest scan, and the "searched"
+  line says so. `--at [<repo>@]ref:<name>` answers from the scan most recently
+  marked with that ref. A mark is stamped only when its scan is not already
+  the newest one for that ref, so an unchanged `main` writes nothing, and a
+  fast-forward onto a commit first seen on a lane, or a reset back to an
+  older commit, makes that scan `main` again. A scan seen on two machines is
+  now one entry in a selection, not two.
+
 - `storage::fact_pair` is now `storage::attach_fact_indexes` (JP, 1 Dec:
   "do you also feel like `fact_pair` is not really a good name"). It attaches a
   source's Succinct and Rank9 read indexes; the name now says what it does.

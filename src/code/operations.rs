@@ -50,6 +50,12 @@ pub struct ScanSummary {
     pub repo: String,
     pub commit: String,
     pub observed_at: Epoch,
+    /// The refs this scan was catalogued for (`main`, `lane/x`), sorted.
+    pub refs: Vec<String>,
+    /// Why this scan answers, when the selector chose it rather than naming
+    /// it: `main`, `ref lane/x`, or that no scan of its repository is marked
+    /// `main` and this is the newest observed one.
+    pub chosen_as: Option<String>,
 }
 
 impl ScanSummary {
@@ -119,6 +125,8 @@ pub struct Answer {
 pub struct RepoIngest {
     pub repo: String,
     pub commit: String,
+    /// The refs this run catalogued the scan for.
+    pub refs: Vec<String>,
     pub files_seen: usize,
     pub files_parsed: usize,
     pub files_skipped: usize,
@@ -194,12 +202,16 @@ pub struct BlameReport {
 /// How a caller selected the revisions to answer at.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum Revision {
-    /// The newest scan of each repository.
+    /// Per repository, the scan most recently marked `main`; a repository
+    /// with no scan marked `main` answers from its newest scan, and says so.
     #[default]
     Latest,
     /// Every scan of an uncommitted working tree.
     Worktree,
-    /// `<repo>@<commit prefix>`, `<repo>@worktree`, or a bare commit prefix.
+    /// `<repo>@<commit prefix>`, `<repo>@worktree`, a bare commit prefix, or
+    /// `[<repo>@]ref:<name>`: per repository, the scan most recently marked
+    /// with that ref. A commit prefix is hex and never contains `:`, so the
+    /// `ref:` form cannot be mistaken for one.
     Selector(String),
 }
 
@@ -224,6 +236,9 @@ pub struct Filter {
 pub struct IngestOptions {
     /// Ingest one named revision from git objects instead of the working tree.
     pub commit: Option<String>,
+    /// Refs to mark the scan as catalogued for (`main`, `lane/x`). A mark is
+    /// an annotation: it never changes which scan a commit is.
+    pub refs: Vec<String>,
     pub dry_run: bool,
 }
 
@@ -344,6 +359,7 @@ impl Code {
                 report.repos.push(RepoIngest {
                     repo: plan.repo.clone(),
                     commit: plan.commit.clone(),
+                    refs: plan.refs.clone(),
                     files_seen: plan.sources.len(),
                     files_skipped: plan.skipped,
                     ..RepoIngest::default()
@@ -749,6 +765,7 @@ impl Code {
 struct RepoPlan {
     repo: String,
     commit: String,
+    refs: Vec<String>,
     mode: String,
     sources: Vec<(String, Vec<u8>)>,
     skipped: usize,
@@ -837,10 +854,25 @@ fn plan_repository(dir: &Path, options: &IngestOptions) -> Result<RepoPlan> {
     Ok(RepoPlan {
         repo,
         commit,
+        refs: ref_names(&options.refs)?,
         mode,
         sources,
         skipped,
     })
+}
+
+/// The ref names an ingest marks its scans with: trimmed, deduplicated, sorted.
+/// An empty name is refused, because it would mark a scan for nothing.
+fn ref_names(raw: &[String]) -> Result<Vec<String>> {
+    let mut names = BTreeSet::new();
+    for name in raw {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("an empty --ref names no ref");
+        }
+        names.insert(name.to_owned());
+    }
+    Ok(names.into_iter().collect())
 }
 
 /// A commit value for an uncommitted tree: the tree's own content, digested.
@@ -894,9 +926,32 @@ where
     }
     writer.stage_fragment(scan_fragment)?;
 
+    // A ref is stamped onto its mark only when this scan is not already the
+    // newest one marked with it, so an unchanged `main` re-ingested every
+    // fifteen minutes writes nothing, while a fast-forward onto a commit first
+    // seen under a lane, or a reset back to an older commit, makes that scan
+    // the newest `main` again. The mark's core is `{scan, ref}`; the scan's
+    // own core never sees the ref.
+    for name in &plan.refs {
+        let ref_handle = code::text_handle(name);
+        let mark_core = code::ref_mark_core(scan, ref_handle);
+        let mark = mark_core
+            .root()
+            .expect("ref mark core has one intrinsic root");
+        if writer.newest_ref_mark(repo_handle, ref_handle) == Some(mark) {
+            continue;
+        }
+        let mut mark_fragment = Fragment::empty();
+        let _ = mark_fragment.put::<blobencodings::UTF8String, _>(name.clone());
+        mark_fragment += mark_core;
+        mark_fragment += code::ref_mark_seen(mark, crate::clock::point_now()?);
+        writer.stage_fragment(mark_fragment)?;
+    }
+
     let mut row = RepoIngest {
         repo: plan.repo.clone(),
         commit: plan.commit.clone(),
+        refs: plan.refs.clone(),
         files_seen: plan.sources.len(),
         files_skipped: plan.skipped,
         ..RepoIngest::default()
@@ -975,24 +1030,60 @@ where
 
 /// Which scans answer this question.
 ///
-/// With no selector this is the newest scan per repository, which is the only
-/// default that does not silently mix two revisions of the same file.
+/// With no selector this is, per repository, the scan most recently marked
+/// `main`: lane commits are catalogued too, and whichever zooid committed last
+/// must not become everyone's answer. A repository with no scan marked `main`
+/// answers from its newest scan, and the scan's `chosen_as` says so. Either way
+/// it is one scan per repository, the only default that does not silently mix
+/// two revisions of the same file.
 pub(crate) fn select_scans(
     facts: &FactArchive,
     texts: &mut Texts<'_>,
     filter: &Filter,
 ) -> Result<Vec<ScanSummary>> {
-    let mut all = Vec::new();
+    // One summary per scan: a scan observed on two machines carries two
+    // `created_at` values, and the later one is when it was last seen.
+    let mut by_id: BTreeMap<Id, ScanSummary> = BTreeMap::new();
     for row in code::projected_scans(facts) {
-        let repo = texts.get(row.repo)?;
-        let commit = texts.get(row.commit)?;
         let observed_at = interval_start(row.observed_at);
-        all.push(ScanSummary {
-            id: row.id,
-            repo,
-            commit,
-            observed_at,
-        });
+        if let Some(known) = by_id.get_mut(&row.id) {
+            known.observed_at = known.observed_at.max(observed_at);
+            continue;
+        }
+        by_id.insert(
+            row.id,
+            ScanSummary {
+                id: row.id,
+                repo: texts.get(row.repo)?,
+                commit: texts.get(row.commit)?,
+                observed_at,
+                refs: Vec::new(),
+                chosen_as: None,
+            },
+        );
+    }
+
+    // When each scan was last stamped with each ref it carries.
+    let mut stamped: BTreeMap<(String, Id), i128> = BTreeMap::new();
+    for row in code::projected_ref_marks(facts) {
+        if !by_id.contains_key(&row.scan) {
+            continue;
+        }
+        let at = code::interval_lower(row.at);
+        stamped
+            .entry((texts.get(row.ref_name)?, row.scan))
+            .and_modify(|latest| *latest = (*latest).max(at))
+            .or_insert(at);
+    }
+    for (name, scan) in stamped.keys() {
+        if let Some(summary) = by_id.get_mut(scan) {
+            summary.refs.push(name.clone());
+        }
+    }
+
+    let mut all: Vec<ScanSummary> = by_id.into_values().collect();
+    for scan in &mut all {
+        scan.refs.sort();
     }
     if let Some(repo) = &filter.repo {
         all.retain(|scan| &scan.repo == repo);
@@ -1000,8 +1091,22 @@ pub(crate) fn select_scans(
 
     let mut selected = match &filter.revision {
         Revision::Latest => {
+            let marked = newest_for_ref(&all, &stamped, "main");
+            let mut chosen: BTreeMap<String, ScanSummary> = BTreeMap::new();
+            for scan in marked {
+                chosen.insert(
+                    scan.repo.clone(),
+                    ScanSummary {
+                        chosen_as: Some("main".to_owned()),
+                        ..scan
+                    },
+                );
+            }
             let mut newest: BTreeMap<String, ScanSummary> = BTreeMap::new();
             for scan in all {
+                if chosen.contains_key(&scan.repo) {
+                    continue;
+                }
                 newest
                     .entry(scan.repo.clone())
                     .and_modify(|current| {
@@ -1011,7 +1116,18 @@ pub(crate) fn select_scans(
                     })
                     .or_insert(scan);
             }
-            newest.into_values().collect::<Vec<_>>()
+            for (repo, scan) in newest {
+                chosen.insert(
+                    repo,
+                    ScanSummary {
+                        chosen_as: Some(
+                            "newest observed; no scan of this repository is marked main".to_owned(),
+                        ),
+                        ..scan
+                    },
+                );
+            }
+            chosen.into_values().collect::<Vec<_>>()
         }
         Revision::Worktree => all
             .into_iter()
@@ -1022,9 +1138,20 @@ pub(crate) fn select_scans(
                 Some((repo, revision)) => (Some(repo), revision),
                 None => (None, selector.as_str()),
             };
-            all.into_iter()
-                .filter(|scan| repo.is_none_or(|repo| scan.repo == repo))
-                .filter(|scan| {
+            let all = all
+                .into_iter()
+                .filter(|scan| repo.is_none_or(|repo| scan.repo == repo));
+            if let Some(name) = revision.strip_prefix("ref:") {
+                let all: Vec<ScanSummary> = all.collect();
+                newest_for_ref(&all, &stamped, name)
+                    .into_iter()
+                    .map(|scan| ScanSummary {
+                        chosen_as: Some(format!("ref:{name}")),
+                        ..scan
+                    })
+                    .collect()
+            } else {
+                all.filter(|scan| {
                     if revision == "worktree" {
                         scan.commit.starts_with("worktree:")
                     } else {
@@ -1032,10 +1159,35 @@ pub(crate) fn select_scans(
                     }
                 })
                 .collect()
+            }
         }
     };
     selected.sort_by(|left, right| left.repo.cmp(&right.repo));
     Ok(selected)
+}
+
+/// Per repository, the scan most recently stamped with this ref. Equal stamps
+/// go to the lower scan id, so every reader picks the same one.
+fn newest_for_ref(
+    scans: &[ScanSummary],
+    stamped: &BTreeMap<(String, Id), i128>,
+    name: &str,
+) -> Vec<ScanSummary> {
+    let mut newest: BTreeMap<&str, (i128, &ScanSummary)> = BTreeMap::new();
+    for scan in scans {
+        let Some(&at) = stamped.get(&(name.to_owned(), scan.id)) else {
+            continue;
+        };
+        newest
+            .entry(scan.repo.as_str())
+            .and_modify(|current| {
+                if at > current.0 || (at == current.0 && scan.id < current.1.id) {
+                    *current = (at, scan);
+                }
+            })
+            .or_insert((at, scan));
+    }
+    newest.into_values().map(|(_, scan)| scan.clone()).collect()
 }
 
 /// The lower bound of an observation interval.

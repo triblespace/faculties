@@ -386,3 +386,38 @@ fn swapping_a_derived_id_for_a_fresh_one_breaks_only_idempotence() {
     // Both are found; nothing errors; only the dedup is lost.
     assert_eq!(definitions_in_scan(&facts, scan, text_handle("f")).len(), 2);
 }
+
+#[test]
+fn a_ref_mark_annotates_a_scan_without_entering_its_core() {
+    let core = scan_core(text_handle("faculties"), text_handle("336a8765"));
+    let scan = core.root().expect("scan root");
+    let main = ref_mark_core(scan, text_handle("main"));
+    let lane = ref_mark_core(scan, text_handle("lane/x"));
+
+    // The scan's own id is the same whichever refs it is marked with.
+    assert_eq!(
+        scan_core(text_handle("faculties"), text_handle("336a8765")).root(),
+        Some(scan)
+    );
+    // Two refs on one scan are two marks; one ref on it, marked twice, is one.
+    assert_ne!(main.root(), lane.root());
+    assert_eq!(ref_mark_core(scan, text_handle("main")).root(), main.root());
+
+    let mut facts = TribleSet::new();
+    facts += core.facts().clone();
+    facts += main.facts().clone();
+    // An unstamped mark is not yet an observation, so it yields no row.
+    assert!(projected_ref_marks(&facts).is_empty());
+    let mark = main.root().expect("mark root");
+    facts += ref_mark_seen(mark, crate::clock::point_now().unwrap())
+        .facts()
+        .clone();
+    let rows = projected_ref_marks(&facts);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].scan, scan);
+    assert_eq!(
+        ref_marks_in_repo(&facts, text_handle("faculties"), text_handle("main")).len(),
+        1
+    );
+    assert!(ref_marks_in_repo(&facts, text_handle("other"), text_handle("main")).is_empty());
+}

@@ -48,6 +48,12 @@ enum Command {
         /// tree. An uncommitted tree is catalogued under a content digest.
         #[arg(long)]
         commit: Option<String>,
+        /// Mark the scan as catalogued for this ref (`main`, `lane/x`).
+        /// Repeatable. A ref is an annotation: the same commit under two refs
+        /// is one scan with two marks. The default view of `find`, `uses` and
+        /// `search` is the scan most recently marked `main`.
+        #[arg(long = "ref", value_name = "REF")]
+        refs: Vec<String>,
         /// Report what would be read without writing anything.
         #[arg(long)]
         dry_run: bool,
@@ -172,8 +178,11 @@ struct FilterArgs {
     /// Only this repository.
     #[arg(long)]
     repo: Option<String>,
-    /// Answer at these revisions: `<repo>@<commit prefix>`, `worktree`, or a
-    /// bare commit prefix. Defaults to the newest scan of each repository.
+    /// Answer at these revisions: `<repo>@<commit prefix>`, `worktree`, a
+    /// bare commit prefix, or `[<repo>@]ref:<name>` for the scan most recently
+    /// catalogued for that ref. Defaults to the scan most recently marked
+    /// `main` in each repository, or its newest scan when none is marked (and
+    /// the answer says so).
     #[arg(long)]
     at: Option<String>,
 }
@@ -235,10 +244,18 @@ fn execute_in(storage: &crate::storage::Storage, cli: Cli, out: &mut Out<'_>) ->
         Command::Ingest {
             dirs,
             commit,
+            refs,
             dry_run,
         } => {
             let dirs = dirs_or_cwd(dirs)?;
-            let report = code.ingest(&dirs, &IngestOptions { commit, dry_run })?;
+            let report = code.ingest(
+                &dirs,
+                &IngestOptions {
+                    commit,
+                    refs,
+                    dry_run,
+                },
+            )?;
             render::ingest(&report, out)
         }
         Command::Find { name, filter } => {
