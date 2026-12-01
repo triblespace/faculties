@@ -27,7 +27,7 @@
 //!   commit whole fragments into one scoped collection; [`discover_target`]
 //!   reports what a scope already holds.
 //! - **Attached upkeep.** Every faculty source is read through the Succinct
-//!   and Rank9 pair attached to it ([`fact_pair`]): indexes of the source's
+//!   and Rank9 indexes attached to it ([`attach_fact_indexes`]): indexes of the source's
 //!   own nodes that this host builds for itself, signed with its own key and
 //!   believed by nobody else. A write calls [`ensure_downstream`] after its
 //!   commit so the source's current frontier, the commit included, has its
@@ -1943,7 +1943,7 @@ pub(crate) mod residual_fixture {
             + triblespace::core::repo::async_store::AsyncBlobStoreAcquire
             + Send,
     {
-        let (_, rank9) = super::fact_pair(pile, source)?;
+        let (_, rank9) = super::attach_fact_indexes(pile, source)?;
         let commit = pile.commit(source, signer, unrelated_fragment())?;
         let bytes = triblespace::core::blob::Bytes::from_source(vec![0xEE; 63]);
         let attachment = pile.put::<UnknownBlob, _>(bytes)?;
@@ -2683,7 +2683,7 @@ mod tests {
             signer.verifying_key(),
         )
         .unwrap();
-        let (_, rank9) = fact_pair(&mut source, root).unwrap();
+        let (_, rank9) = attach_fact_indexes(&mut source, root).unwrap();
         let committed = source
             .commit(root, &signer, entity! { metadata::tag: &id(9) })
             .unwrap();
@@ -2735,7 +2735,7 @@ mod tests {
             signer.verifying_key(),
         )
         .unwrap();
-        let (_succinct, rank9) = fact_pair(&mut store, source).unwrap();
+        let (_succinct, rank9) = attach_fact_indexes(&mut store, source).unwrap();
         let fragment = entity! {
             metadata::tag: &id(9),
             metadata::name: "maintained facts",
@@ -2776,7 +2776,7 @@ mod tests {
             owner.verifying_key(),
         )
         .unwrap();
-        let (succinct, rank9) = fact_pair(&mut store, source).unwrap();
+        let (succinct, rank9) = attach_fact_indexes(&mut store, source).unwrap();
         let lag = |store: &mut MemoryRepo| {
             FactLag::of(&store.snapshot().unwrap(), source, succinct, rank9).unwrap()
         };
@@ -2855,7 +2855,7 @@ mod tests {
             owner.verifying_key(),
         )
         .unwrap();
-        let (_, rank9) = fact_pair(&mut host, source).unwrap();
+        let (_, rank9) = attach_fact_indexes(&mut host, source).unwrap();
         host.commit(source, &owner, entity! { metadata::name: "stored by host" })
             .unwrap();
         drop(pollster::block_on(ensure_downstream(&mut host, source, &owner)).unwrap());
@@ -2917,7 +2917,7 @@ mod tests {
             owner.verifying_key(),
         )
         .unwrap();
-        let (succinct, rank9) = fact_pair(&mut store, source).unwrap();
+        let (succinct, rank9) = attach_fact_indexes(&mut store, source).unwrap();
         let described = |store: &mut MemoryRepo, text: Blob<UTF8String>| {
             let text = store.put::<UTF8String, _>(text).unwrap();
             let mut fragment = Fragment::empty();
@@ -3157,7 +3157,7 @@ mod tests {
     }
 
     #[test]
-    fn carry_scope_opens_as_the_signer_so_the_fact_pair_attaches_its_root_merge() {
+    fn carry_scope_opens_as_the_signer_so_the_fact_indexes_attach_their_root_merge() {
         use triblespace::core::collection::{CoverageRead, MERGE_FAN_IN};
 
         let files = TestFiles::new();
@@ -3198,7 +3198,7 @@ mod tests {
         carry_scope(&files.pile, Some(&files.key), scope).unwrap();
 
         let rank9_cover = |pile: &mut Pile| -> (usize, usize) {
-            let (_, rank9) = fact_pair(pile, collection).unwrap();
+            let (_, rank9) = attach_fact_indexes(pile, collection).unwrap();
             let snapshot = pile.snapshot().unwrap();
             let attached = snapshot.attached(rank9).unwrap();
             (attached.cover().len(), attached.residual().len())
@@ -3529,12 +3529,12 @@ where
     }
 }
 
-/// Attach the Succinct and Rank9 pair every faculty source is read through.
+/// Attach the Succinct and Rank9 indexes every faculty source is read through.
 ///
 /// An attached descriptor is the source's handle and the mapping, with no
 /// policy, so this registers the same pair on every host and whatever key
 /// asks. Rank9 names the Succinct collection it reads.
-pub fn fact_pair<S>(
+pub fn attach_fact_indexes<S>(
     pile: &mut S,
     source: Collection<SimpleArchive>,
 ) -> Result<(
@@ -3597,8 +3597,8 @@ where
         .contains(&collection))
 }
 
-/// [`seed_attached`] for the fact pair, the Succinct attachments first.
-async fn seed_fact_pair<S>(
+/// [`seed_attached`] for the fact indexes, the Succinct attachments first.
+async fn seed_fact_indexes<S>(
     pile: &mut S,
     succinct: Collection<SuccinctArchiveBlob>,
     rank9: Collection<Rank9AcceleratedSuccinctArchiveBlob>,
@@ -3633,8 +3633,8 @@ pub async fn ensure_downstream<S>(
 where
     S: Store + AsyncBlobStoreAcquire + Send,
 {
-    let (succinct, rank9) = fact_pair(pile, source)?;
-    seed_fact_pair(pile, succinct, rank9, signer).await?;
+    let (succinct, rank9) = attach_fact_indexes(pile, source)?;
+    seed_fact_indexes(pile, succinct, rank9, signer).await?;
     let mut realizer = FacultiesRealizer::default();
     match core_ensure_downstream(pile, source.handle(), signer, &mut realizer).await {
         Err(CollectionRealizationError::HostMismatch { .. }) => Ok(UpkeepReport::default()),
@@ -3658,8 +3658,8 @@ pub async fn maintain_downstream<S>(
 where
     S: Store + AsyncBlobStoreAcquire + Send,
 {
-    let (succinct, rank9) = fact_pair(pile, source)?;
-    seed_fact_pair(pile, succinct, rank9, signer).await?;
+    let (succinct, rank9) = attach_fact_indexes(pile, source)?;
+    seed_fact_indexes(pile, succinct, rank9, signer).await?;
     let mut realizer = FacultiesRealizer::default();
     core_maintain_downstream(pile, source.handle(), signer, &mut realizer)
         .await

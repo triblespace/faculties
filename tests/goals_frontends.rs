@@ -190,7 +190,7 @@ fn source_writer_appends_actions_and_reads_them_without_view_grants() {
     )
     .unwrap();
     grant_collection_write(&mut pile, source.handle(), &owner, writer.verifying_key()).unwrap();
-    let (succinct, rank9) = faculties::storage::fact_pair(&mut pile, source).unwrap();
+    let (succinct, rank9) = faculties::storage::attach_fact_indexes(&mut pile, source).unwrap();
     let status = goals::status_register_collection(&mut pile, owner.verifying_key()).unwrap();
     let snapshot = pile.snapshot().unwrap();
     assert!(succinct.policy(&snapshot).is_err());

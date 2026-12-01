@@ -206,7 +206,7 @@ fn alarm_raw_arrival_stays_pending_until_host_upkeep() {
     let mut source = MemoryRepo::for_host(signer.verifying_key());
     let root = crate::collection_names::open(&mut source, DEFAULT_SCOPE_ID, signer.verifying_key())
         .unwrap();
-    let (_, rank9) = crate::storage::fact_pair(&mut source, root).unwrap();
+    let (_, rank9) = crate::storage::attach_fact_indexes(&mut source, root).unwrap();
     let (first, first_id) = raise_fragment(&raise("pile truncated")).unwrap();
     let mut late = raise("host hung");
     late.class = CLASS_HUNG_HOST;

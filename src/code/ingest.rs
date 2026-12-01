@@ -154,7 +154,7 @@ where
                 runtime,
             )?,
         };
-        let (succinct, rank9) = crate::storage::fact_pair(pile, source)?;
+        let (succinct, rank9) = crate::storage::attach_fact_indexes(pile, source)?;
         runtime
             .block_on(async {
                 crate::storage::tolerate_own_lag(pile.maintain_attached(succinct, signer).await)?;

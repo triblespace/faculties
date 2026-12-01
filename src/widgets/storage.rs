@@ -2030,7 +2030,7 @@ mod tests {
                 crate::collection_names::private_policy(signer.verifying_key()),
             )
             .unwrap();
-        let (_, rank9) = crate::storage::fact_pair(&mut store, source).unwrap();
+        let (_, rank9) = crate::storage::attach_fact_indexes(&mut store, source).unwrap();
         let (first, second, third) = (genid(), genid(), genid());
         store
             .commit(

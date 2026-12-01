@@ -537,7 +537,7 @@ pub(crate) fn ensure_acquiring_with_storage(
             signer.verifying_key(),
             runtime,
         )?;
-        let (succinct, rank9) = crate::storage::fact_pair(store, source)?;
+        let (succinct, rank9) = crate::storage::attach_fact_indexes(store, source)?;
         runtime.block_on(async {
             crate::storage::tolerate_own_lag(store.maintain_attached(succinct, signer).await)?;
             crate::storage::tolerate_own_lag(store.maintain_attached(rank9, signer).await)?;
@@ -557,7 +557,7 @@ fn fact_views(
     Collection<SuccinctArchiveBlob>,
     Collection<Rank9AcceleratedSuccinctArchiveBlob>,
 )> {
-    crate::storage::fact_pair(pile, source).context("register Archive fact collections")
+    crate::storage::attach_fact_indexes(pile, source).context("register Archive fact collections")
 }
 
 /// Carry the Archive source and attach what the carry leaves into the fact
@@ -615,7 +615,7 @@ pub fn ensure_succinct_index_with_storage(
             signer.verifying_key(),
             runtime,
         )?;
-        let (succinct, rank9) = crate::storage::fact_pair(store, source)?;
+        let (succinct, rank9) = crate::storage::attach_fact_indexes(store, source)?;
         runtime.block_on(async {
             crate::storage::tolerate_own_lag(store.maintain_attached(succinct, signer).await)?;
             crate::storage::tolerate_own_lag(store.maintain_attached(rank9, signer).await)?;
@@ -734,7 +734,7 @@ pub fn ensure_bm25_index_with_storage(
             runtime,
         )?;
         let target = store.attach(source, archive_bm25::ArchiveTextBm25Mapping)?;
-        let (succinct, rank9) = crate::storage::fact_pair(store, source)?;
+        let (succinct, rank9) = crate::storage::attach_fact_indexes(store, source)?;
         runtime.block_on(async {
             crate::storage::tolerate_own_lag(store.maintain_attached(succinct, signer).await)?;
             crate::storage::tolerate_own_lag(store.maintain_attached(rank9, signer).await)?;
@@ -921,7 +921,7 @@ pub(crate) fn search_views_within(
             runtime,
         )?;
         let target = store.attach(source, archive_bm25::ArchiveTextBm25Mapping)?;
-        let (succinct, rank9) = crate::storage::fact_pair(store, source)?;
+        let (succinct, rank9) = crate::storage::attach_fact_indexes(store, source)?;
         // BM25 hits join back to Archive facts. Publish both prerequisite
         // mappings explicitly; ordinary fact reads must never build them.
         // Use the existing upkeep traversal with an explicit input limit;
@@ -2773,7 +2773,7 @@ mod tests {
             1
         );
         assert_eq!(selected.residual().len(), 2);
-        let (_, rank9) = crate::storage::fact_pair(&mut reopened, source).unwrap();
+        let (_, rank9) = crate::storage::attach_fact_indexes(&mut reopened, source).unwrap();
         let stored_facts = reopened.snapshot().unwrap().attached(rank9).unwrap();
         let fact_read = crate::storage::acquire_attached_facts_read(&stored_facts).unwrap();
         assert_eq!(fact_read.unread().len(), 2);

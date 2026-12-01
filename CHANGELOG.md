@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- `storage::fact_pair` is now `storage::attach_fact_indexes` (JP, 1 Dec:
+  "do you also feel like `fact_pair` is not really a good name"). It attaches a
+  source's Succinct and Rank9 read indexes; the name now says what it does.
+  No alias: callers rename, and the Erlkönig app follows in its own commit.
+
 - Spawning a zooid is declaring it, and starts nothing (JP, 29 Nov: "don't
   you feel like `zooid declare` should be `zooid spawn`"; 30 Nov: "spawn
   doesn't start a local process it just needs to be a zooid declaration that

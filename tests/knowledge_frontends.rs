@@ -500,7 +500,7 @@ fn source_writer_reads_received_revisions_after_its_own_host_upkeep() {
     .unwrap();
     grant_collection_write(&mut pile, source.handle(), &owner, writer.verifying_key()).unwrap();
     for input in [source, files] {
-        let (succinct, rank9) = faculties::storage::fact_pair(&mut pile, input).unwrap();
+        let (succinct, rank9) = faculties::storage::attach_fact_indexes(&mut pile, input).unwrap();
         let snapshot = pile.snapshot().unwrap();
         assert!(succinct.policy(&snapshot).is_err());
         assert!(rank9.policy(&snapshot).is_err());

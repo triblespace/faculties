@@ -296,7 +296,7 @@ impl Code {
                 signer.verifying_key(),
                 runtime,
             )?;
-            let (succinct, rank9) = crate::storage::fact_pair(store, source)?;
+            let (succinct, rank9) = crate::storage::attach_fact_indexes(store, source)?;
             runtime.block_on(async {
                 crate::storage::tolerate_own_lag(store.maintain_attached(succinct, signer).await)?;
                 crate::storage::tolerate_own_lag(store.maintain_attached(rank9, signer).await)?;
