@@ -358,6 +358,99 @@ pub fn pace(now: i128, used: f64, resets_at: i128, window: i128) -> Pace {
     }
 }
 
+/// Why a reading gets no [`Outlook`] verdict. Each is shown as "unknown",
+/// never as a guess.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Unjudged {
+    /// The reading is older than [`STALE_AFTER_SECONDS`].
+    Stale,
+    /// No used value was recorded.
+    NoUsage,
+    /// No reset time was recorded, so the window's position is unknown.
+    NoReset,
+    /// Several used values or reset times were recorded for one reading.
+    Ambiguous,
+    /// A used value that is not a finite, non-negative percentage, or a
+    /// window that is not positive.
+    Invalid,
+}
+
+/// What one reading implies for its window at `now`: the [`pace`] verdict,
+/// plus how the window ends if spending continues at the reading's rate.
+/// It judges one window of one account; nothing here sums or compares
+/// readings across windows or accounts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Outlook {
+    Unknown(Unjudged),
+    /// The reset time has passed since the reading.
+    Reset,
+    /// At or past 100% used, with the window still running.
+    UsedUp {
+        resets_in_seconds: i64,
+    },
+    /// A running window with room left.
+    Running {
+        pace: Pace,
+        used: f64,
+        /// [`elapsed_percent`] at `now`.
+        elapsed: f64,
+        resets_in_seconds: i64,
+        /// Only for [`Pace::Over`]: how long before the reset 100% is reached
+        /// if spending continues at the reading's average rate since the
+        /// window started (measured at the reading's own time, not `now`).
+        runs_out_early_seconds: Option<i64>,
+    },
+}
+
+/// The outlook for one reading observed at `observed`. A stale reading is
+/// unknown first, whatever its values: its pace is not a fact about now.
+pub fn outlook(
+    now: i128,
+    observed: i128,
+    used: &[f64],
+    resets_at: &[i128],
+    window: i128,
+) -> Outlook {
+    let age = now.saturating_sub(observed) / NANOS_PER_SECOND;
+    if age > i128::from(STALE_AFTER_SECONDS) {
+        return Outlook::Unknown(Unjudged::Stale);
+    }
+    let (used, resets_at) = match (used, resets_at) {
+        ([], _) => return Outlook::Unknown(Unjudged::NoUsage),
+        (_, []) => return Outlook::Unknown(Unjudged::NoReset),
+        ([used], [resets_at]) => (*used, *resets_at),
+        _ => return Outlook::Unknown(Unjudged::Ambiguous),
+    };
+    if !used.is_finite() || used < 0.0 || window <= 0 {
+        return Outlook::Unknown(Unjudged::Invalid);
+    }
+    if now >= resets_at {
+        return Outlook::Reset;
+    }
+    let resets_in_seconds = i64::try_from((resets_at - now) / NANOS_PER_SECOND).unwrap_or(i64::MAX);
+    if used >= 100.0 {
+        return Outlook::UsedUp { resets_in_seconds };
+    }
+    let verdict = pace(now, used, resets_at, window);
+    let start = resets_at - window;
+    let spent = observed - start;
+    let runs_out_early_seconds = (verdict == Pace::Over && spent > 0 && used > 0.0)
+        .then(|| {
+            // At the reading's average rate, 100% is reached after
+            // spent * 100 / used of the window.
+            let runs_out = start as f64 + spent as f64 * 100.0 / used;
+            ((resets_at as f64 - runs_out) / NANOS_PER_SECOND as f64) as i64
+        })
+        .filter(|seconds| *seconds > 0);
+    Outlook::Running {
+        pace: verdict,
+        used,
+        elapsed: elapsed_percent(now, resets_at, window),
+        resets_in_seconds,
+        runs_out_early_seconds,
+    }
+}
+
 /// The local short host name: the first label of `gethostname(2)`.
 pub fn local_host() -> Result<String> {
     let mut buffer = [0_u8; 256];
@@ -582,5 +675,155 @@ mod tests {
         assert_eq!(pace(at(950), 55.0, resets, window), Pace::On);
         assert_eq!(pace(at(950), 56.0, resets, window), Pace::Over);
         assert_eq!(pace(at(1_000), 10.0, resets, window), Pace::Reset);
+    }
+
+    #[test]
+    fn outlook_reuses_pace_and_projects_only_over_pace_windows() {
+        let window = 100 * NANOS_PER_SECOND;
+        let resets = 1_000 * NANOS_PER_SECOND;
+        let at = |seconds: i128| seconds * NANOS_PER_SECOND;
+        let running =
+            |now, observed, used| outlook(at(now), at(observed), &[used], &[resets], window);
+        assert_eq!(
+            running(950, 950, 20.0),
+            Outlook::Running {
+                pace: Pace::Under,
+                used: 20.0,
+                elapsed: 50.0,
+                resets_in_seconds: 50,
+                runs_out_early_seconds: None,
+            }
+        );
+        // Within the 5-point margin either side: on pace, nothing projected.
+        for used in [45.0, 52.0, 55.0] {
+            assert!(matches!(
+                running(950, 950, used),
+                Outlook::Running {
+                    pace: Pace::On,
+                    runs_out_early_seconds: None,
+                    ..
+                }
+            ));
+        }
+        // 80% in the first 50 s reaches 100% at 62.5 s: 37 s before the reset.
+        assert!(matches!(
+            running(950, 950, 80.0),
+            Outlook::Running {
+                pace: Pace::Over,
+                runs_out_early_seconds: Some(37),
+                ..
+            }
+        ));
+        // The rate is the reading's own; the verdict is pace() at now.
+        assert!(matches!(
+            running(960, 950, 80.0),
+            Outlook::Running {
+                pace: Pace::Over,
+                elapsed,
+                resets_in_seconds: 40,
+                runs_out_early_seconds: Some(37),
+                ..
+            } if elapsed == 60.0
+        ));
+        // Every verdict agrees with pace() itself.
+        for used in [0.0, 30.0, 49.9, 56.0, 99.0] {
+            let Outlook::Running { pace: verdict, .. } = running(950, 950, used) else {
+                panic!("a fresh reading in a running window has a verdict");
+            };
+            assert_eq!(verdict, pace(at(950), used, resets, window));
+        }
+    }
+
+    #[test]
+    fn outlook_window_boundaries() {
+        let window = 100 * NANOS_PER_SECOND;
+        let resets = 1_000 * NANOS_PER_SECOND;
+        let at = |seconds: i128| seconds * NANOS_PER_SECOND;
+        let running =
+            |now, observed, used| outlook(at(now), at(observed), &[used], &[resets], window);
+        // At the window's start: nothing elapsed, so no rate to project.
+        assert!(matches!(
+            running(900, 900, 0.0),
+            Outlook::Running {
+                pace: Pace::On,
+                resets_in_seconds: 100,
+                ..
+            }
+        ));
+        assert!(matches!(
+            running(900, 900, 10.0),
+            Outlook::Running {
+                pace: Pace::Over,
+                runs_out_early_seconds: None,
+                ..
+            }
+        ));
+        // At and after the reset: the reading describes a window that is over.
+        assert_eq!(running(1_000, 950, 10.0), Outlook::Reset);
+        assert_eq!(running(1_200, 999, 10.0), Outlook::Reset);
+        // At or past 100%, the window is used up until it resets.
+        assert_eq!(
+            running(950, 950, 100.0),
+            Outlook::UsedUp {
+                resets_in_seconds: 50
+            }
+        );
+        assert_eq!(
+            running(990, 950, 104.5),
+            Outlook::UsedUp {
+                resets_in_seconds: 10
+            }
+        );
+    }
+
+    #[test]
+    fn outlook_is_unknown_rather_than_a_guess() {
+        let day = 86_400 * NANOS_PER_SECOND;
+        let window = 7 * day;
+        let observed = 10 * day;
+        let resets = 14 * day;
+        let stale_age = (STALE_AFTER_SECONDS as i128 + 1) * NANOS_PER_SECOND;
+        let fresh = observed + 3_600 * NANOS_PER_SECOND;
+        assert_eq!(
+            outlook(observed + stale_age, observed, &[20.0], &[resets], window),
+            Outlook::Unknown(Unjudged::Stale)
+        );
+        // Exactly at the stale limit it is still judged, like quota show.
+        let limit = observed + STALE_AFTER_SECONDS as i128 * NANOS_PER_SECOND;
+        assert!(matches!(
+            outlook(limit, observed, &[20.0], &[resets], window),
+            Outlook::Running { .. }
+        ));
+        // Stale wins even when the window has also reset since.
+        assert_eq!(
+            outlook(resets + stale_age, observed, &[20.0], &[resets], window),
+            Outlook::Unknown(Unjudged::Stale)
+        );
+        assert_eq!(
+            outlook(fresh, observed, &[20.0], &[], window),
+            Outlook::Unknown(Unjudged::NoReset)
+        );
+        assert_eq!(
+            outlook(fresh, observed, &[], &[resets], window),
+            Outlook::Unknown(Unjudged::NoUsage)
+        );
+        assert_eq!(
+            outlook(fresh, observed, &[20.0, 30.0], &[resets], window),
+            Outlook::Unknown(Unjudged::Ambiguous)
+        );
+        assert_eq!(
+            outlook(fresh, observed, &[20.0], &[resets, resets + day], window),
+            Outlook::Unknown(Unjudged::Ambiguous)
+        );
+        for used in [f64::NAN, f64::INFINITY, -1.0] {
+            assert_eq!(
+                outlook(fresh, observed, &[used], &[resets], window),
+                Outlook::Unknown(Unjudged::Invalid)
+            );
+        }
+        assert_eq!(
+            outlook(fresh, observed, &[20.0], &[resets], 0),
+            Outlook::Unknown(Unjudged::Invalid)
+        );
     }
 }
