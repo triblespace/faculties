@@ -25,6 +25,7 @@
 //! There is no release over MCP: reconciliation is the host operator's.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -91,6 +92,10 @@ struct Hub {
     waiters: HashMap<Id, (Id, oneshot::Sender<()>)>,
     /// Every stream's owner thread, by binding, until joined.
     owners: Vec<(Id, std::thread::JoinHandle<()>)>,
+    /// Owners that ended by panicking, by binding, with the panic's message.
+    /// Kept for the endpoint's life: shown by [`Delivery::health`] and
+    /// returned by [`Delivery::join`], never dropped by reaping.
+    panicked: Vec<(Id, String)>,
 }
 
 struct LiveStream {
@@ -99,12 +104,16 @@ struct LiveStream {
     held: bool,
 }
 
-/// One live or held stream, for the host's delivery health.
+/// One live or held stream, or an owner that panicked, for the host's
+/// delivery health.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StreamHealth {
     pub binding: Id,
     pub held: bool,
     pub in_flight: usize,
+    /// The owner for this binding panicked (its message): an operator
+    /// alert. Its stream has ended; the entry stays for the endpoint's life.
+    pub panicked: Option<String>,
 }
 
 /// One unresolved offer in a ledger, named for an operator's alert.
@@ -141,7 +150,9 @@ impl Delivery {
 
     /// Stop every stream so the endpoint's graceful drain can finish: their
     /// owners are cancelled (an unconfirmed offer stays offered, uncertain,
-    /// held) and their bodies end. No stream opens afterwards.
+    /// held) and their bodies end on the cancel itself, whether or not the
+    /// owner has stopped, so a stuck owner cannot hold the drain open. No
+    /// stream opens afterwards.
     pub fn shutdown(&self) {
         let mut hub = self.hub();
         hub.closing = true;
@@ -154,33 +165,70 @@ impl Delivery {
     /// Wait until every stream's owner thread has ended (call
     /// [`Self::shutdown`] first), at most `timeout`. Their Orient stores and
     /// owner locks are closed when this returns `Ok`. A thread still running
-    /// at the deadline is an error naming its binding, never a clean stop.
+    /// at the deadline is an error naming its binding, never a clean stop;
+    /// so is any owner that panicked while this endpoint ran.
     pub fn join(&self, timeout: std::time::Duration) -> Result<()> {
         let deadline = std::time::Instant::now() + timeout;
-        loop {
+        let stuck = loop {
             let owners = std::mem::take(&mut self.hub().owners);
             let (finished, running): (Vec<_>, Vec<_>) = owners
                 .into_iter()
                 .partition(|(_, owner)| owner.is_finished());
-            for (binding, owner) in finished {
-                if owner.join().is_err() {
-                    self.hub().owners.extend(running);
-                    bail!("the delivery owner for binding {binding:x} panicked");
-                }
-            }
+            self.reap(finished);
             if running.is_empty() {
-                return Ok(());
+                break None;
             }
             let names: Vec<String> = running.iter().map(|(b, _)| format!("{b:x}")).collect();
             self.hub().owners.extend(running);
             if std::time::Instant::now() >= deadline {
-                bail!(
+                break Some(format!(
                     "delivery owners did not stop within {timeout:?} (bindings {}); their stores may still be open",
                     names.join(", ")
-                );
+                ));
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let panicked: Vec<String> = self
+            .hub()
+            .panicked
+            .iter()
+            .map(|(binding, message)| format!("binding {binding:x}: {message}"))
+            .collect();
+        let panicked = (!panicked.is_empty()).then(|| {
+            format!(
+                "delivery owners panicked ({}); their streams ended",
+                panicked.join("; ")
+            )
+        });
+        match (stuck, panicked) {
+            (None, None) => Ok(()),
+            (Some(one), None) | (None, Some(one)) => bail!("{one}"),
+            (Some(stuck), Some(panicked)) => bail!("{stuck}; {panicked}"),
         }
+    }
+
+    /// Join ended owner threads. An owner whose thread still ended in a
+    /// panic (outside the owner's own catch) is recorded, never dropped.
+    fn reap(&self, finished: Vec<(Id, std::thread::JoinHandle<()>)>) {
+        for (binding, owner) in finished {
+            if let Err(payload) = owner.join() {
+                self.owner_panicked(binding, payload.as_ref());
+            }
+        }
+    }
+
+    /// An owner ended by panicking: say so where it ends, naming the
+    /// binding, and keep it in the delivery health.
+    fn owner_panicked(&self, binding: Id, payload: &(dyn std::any::Any + Send)) {
+        let message = payload
+            .downcast_ref::<&str>()
+            .map(|message| (*message).to_owned())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "a panic with a non-text payload".to_owned());
+        eprintln!(
+            "ALERT orient delivery owner for binding {binding:x} panicked: {message}; its stream ended and the panic stays in the delivery health"
+        );
+        self.hub().panicked.push((binding, message));
     }
 
     /// Live and held streams on this endpoint.
@@ -193,7 +241,14 @@ impl Delivery {
                 binding: *binding,
                 held: stream.held,
                 in_flight: hub.waiters.values().filter(|(b, _)| b == binding).count(),
+                panicked: None,
             })
+            .chain(hub.panicked.iter().map(|(binding, message)| StreamHealth {
+                binding: *binding,
+                held: false,
+                in_flight: 0,
+                panicked: Some(message.clone()),
+            }))
             .collect();
         out.sort_by_key(|health| health.binding);
         out
@@ -350,18 +405,29 @@ impl Delivery {
             session,
             cancel: cancel.clone(),
         };
+        // The body ends on the stop itself, not only when the owner drops its
+        // sender: a stuck owner cannot hold the stream, or the drain, open.
+        let stop: Pin<Box<dyn Future<Output = ()> + Send>> = {
+            let cancel = cancel.clone();
+            Box::pin(async move { cancel.cancelled().await })
+        };
         let delivery = self.clone();
         let binding_id = binding.id;
         let spawned = std::thread::Builder::new()
             .name("orient-delivery".to_owned())
             .spawn(move || {
-                if let Err(error) =
+                // The owner catches its own unwind so the panic is recorded
+                // where it ends, whether or not anyone reaps this thread.
+                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     delivery.run_stream(&binding, credential, tx, cancel, frame_limit)
-                {
-                    eprintln!(
+                }));
+                match ran {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => eprintln!(
                         "orient delivery stream for binding {:x} ended: {error:#}",
                         binding.id
-                    );
+                    ),
+                    Err(payload) => delivery.owner_panicked(binding.id, payload.as_ref()),
                 }
             });
         match spawned {
@@ -374,9 +440,7 @@ impl Delivery {
                 hub.owners = live;
                 hub.owners.push((binding_id, owner));
                 drop(hub);
-                for (_, owner) in done {
-                    let _ = owner.join();
-                }
+                self.reap(done);
             }
             Err(_) => {
                 drop(guard);
@@ -386,7 +450,12 @@ impl Delivery {
                 );
             }
         }
-        let mut response = Body::from_stream(SseBody { rx, _guard: guard }).into_response();
+        let mut response = Body::from_stream(SseBody {
+            stop: Some(stop),
+            rx,
+            _guard: guard,
+        })
+        .into_response();
         response.headers_mut().insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("text/event-stream"),
@@ -626,14 +695,25 @@ impl Drop for StreamGuard {
 }
 
 struct SseBody {
+    /// The owner's stop; `None` once it fired. Polled before any frame, so a
+    /// stopped stream ends however its owner is doing.
+    stop: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
     rx: mpsc::Receiver<Bytes>,
     _guard: StreamGuard,
 }
 
 impl futures_util::Stream for SseBody {
     type Item = std::result::Result<Bytes, std::convert::Infallible>;
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
-        self.rx.poll_recv(cx).map(|item| item.map(Ok))
+    fn poll_next(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let Some(stop) = this.stop.as_mut() else {
+            return Poll::Ready(None);
+        };
+        if stop.as_mut().poll(cx).is_ready() {
+            this.stop = None;
+            return Poll::Ready(None);
+        }
+        this.rx.poll_recv(cx).map(|item| item.map(Ok))
     }
 }
 

@@ -16,6 +16,24 @@ struct TestAuthority {
     key: std::path::PathBuf,
     bindings: HashMap<&'static str, Binding>,
     revoked: Mutex<HashSet<&'static str>>,
+    /// Bindings whose `open` blocks until [`TestAuthority::release`]: a stream
+    /// owner stuck while it still holds its sender.
+    stuck: Mutex<HashSet<Id>>,
+    /// How many owners are inside a stuck `open` now; and the release.
+    gate: (Mutex<(usize, bool)>, std::sync::Condvar),
+    /// Bindings whose `open` panics: an owner that dies by unwinding.
+    panics: Mutex<HashSet<Id>>,
+}
+
+impl TestAuthority {
+    fn release(&self) {
+        self.gate.0.lock().unwrap().1 = true;
+        self.gate.1.notify_all();
+    }
+
+    fn stuck_now(&self) -> usize {
+        self.gate.0.lock().unwrap().0
+    }
 }
 
 impl DeliveryAuthority for TestAuthority {
@@ -30,7 +48,18 @@ impl DeliveryAuthority for TestAuthority {
         }
         Ok(binding.clone())
     }
-    fn open(&self, _: &Binding) -> anyhow::Result<crate::orient::Orient> {
+    fn open(&self, binding: &Binding) -> anyhow::Result<crate::orient::Orient> {
+        if self.panics.lock().unwrap().contains(&binding.id) {
+            panic!("scratch owner panic for {:x}", binding.id);
+        }
+        if self.stuck.lock().unwrap().contains(&binding.id) {
+            let mut gate = self.gate.0.lock().unwrap();
+            gate.0 += 1;
+            while !gate.1 {
+                gate = self.gate.1.wait(gate).unwrap();
+            }
+            gate.0 -= 1;
+        }
         Ok(crate::orient::Orient::new(
             self.pile.clone(),
             Some(self.key.clone()),
@@ -49,7 +78,14 @@ struct Node {
     delivery: Delivery,
     a: Binding,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
-    served: Option<std::thread::JoinHandle<()>>,
+    served: Option<std::thread::JoinHandle<anyhow::Result<()>>>,
+}
+
+impl Drop for Node {
+    /// A stuck test owner is never left blocked past its test.
+    fn drop(&mut self) {
+        self.authority.release();
+    }
 }
 
 fn node() -> Node {
@@ -74,6 +110,9 @@ fn node_with(limit: Option<usize>) -> Node {
         key: f.key.clone(),
         bindings: HashMap::from([(CRED_A, a.clone()), (CRED_B, b), (CRED_BEA, bea)]),
         revoked: Mutex::default(),
+        stuck: Mutex::default(),
+        gate: Default::default(),
+        panics: Mutex::default(),
     });
     let delivery = Delivery::new(authority.clone(), f.path("owners"));
     let mut config =
@@ -85,11 +124,9 @@ fn node_with(limit: Option<usize>) -> Node {
     let addr = endpoint.local_addr().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let served = std::thread::spawn(move || {
-        endpoint
-            .serve_until(&[], async move {
-                let _ = stopped.await;
-            })
-            .unwrap();
+        endpoint.serve_until(&[], async move {
+            let _ = stopped.await;
+        })
     });
     Node {
         f,
@@ -237,6 +274,29 @@ impl Sse {
                 ) => {}
             Err(error) => panic!("{error}"),
         }
+    }
+
+    /// Whether the server ends the stream within `within`: the chunked
+    /// body's last chunk (the connection may stay alive), EOF or a reset.
+    fn closed(&mut self, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        let mut chunk = [0_u8; 65536];
+        while Instant::now() < deadline {
+            if self.buf.ends_with(b"\n0\r\n\r\n") {
+                return true;
+            }
+            match self.stream.read(&mut chunk) {
+                Ok(0) => return true,
+                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => return true,
+            }
+        }
+        false
     }
 
     /// The next event: its `id:` and its data JSON.
@@ -639,7 +699,7 @@ fn stopping_the_endpoint_ends_connected_streams() {
         std::thread::sleep(Duration::from_millis(50));
     }
     // serve_until returned Ok: every stream owner was joined, not abandoned.
-    served.join().unwrap();
+    served.join().unwrap().unwrap();
     assert!(n.delivery.health().is_empty());
     // Their owner locks are released: the persona can be owned again.
     crate::orient::delivery::OwnerLock::acquire(&n.f.path("owners"), &n.f.pile, n.f.ada).unwrap();
@@ -649,4 +709,85 @@ fn stopping_the_endpoint_ends_connected_streams() {
     assert_eq!(format!("{:x}", held[0].delivery), delivery);
     assert!(n.f.receipts().is_empty());
     drop((live, blocked));
+}
+
+/// Wait for `serve_until` to return, at most `within`.
+fn served_within(
+    served: std::thread::JoinHandle<anyhow::Result<()>>,
+    within: Duration,
+) -> anyhow::Result<()> {
+    let deadline = Instant::now() + within;
+    while !served.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "serve_until did not return within {within:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    served.join().unwrap()
+}
+
+#[test]
+fn a_stuck_owner_holds_neither_its_stream_nor_shutdown_past_the_bound() {
+    let mut n = node();
+    n.authority.stuck.lock().unwrap().insert(n.a.id);
+    let (session, _) = initialize(n.addr, Some(CRED_A));
+    let mut sse = open(n.addr, CRED_A, &session, &[]);
+    assert_eq!(sse.status, 200);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while n.authority.stuck_now() == 0 {
+        assert!(Instant::now() < deadline, "the owner never reached open");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    drop(n.stop.take());
+    // The stream ends on the stop, though its owner still holds its sender.
+    assert!(
+        sse.closed(Duration::from_secs(10)),
+        "the stream stays open while its owner is stuck"
+    );
+    // serve_until returns within the 30 s join bound, and says the owner
+    // did not stop rather than calling it a clean stop.
+    let error = served_within(n.served.take().unwrap(), Duration::from_secs(45)).unwrap_err();
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("did not stop") && text.contains(&format!("{:x}", n.a.id)),
+        "{text}"
+    );
+    assert_eq!(n.authority.stuck_now(), 1, "the owner was still stuck");
+}
+
+#[test]
+fn a_panicked_owner_stays_observable_after_it_is_reaped() {
+    let mut n = node();
+    n.authority.panics.lock().unwrap().insert(n.a.id);
+    let (session, _) = initialize(n.addr, Some(CRED_A));
+    let mut sse = open(n.addr, CRED_A, &session, &[]);
+    assert_eq!(sse.status, 200);
+    // The owner's unwind drops its sender: the stream ends.
+    assert!(sse.closed(Duration::from_secs(10)));
+    std::thread::sleep(Duration::from_millis(300));
+    // Another stream opens: the ended owner is reaped lazily here.
+    let (other, _) = initialize(n.addr, Some(CRED_BEA));
+    let bea = open(n.addr, CRED_BEA, &other, &[]);
+    assert_eq!(bea.status, 200);
+    std::thread::sleep(Duration::from_millis(300));
+    // The delivery health still names the binding and its panic.
+    let health = n.delivery.health();
+    assert!(
+        health.iter().any(|entry| entry.binding == n.a.id
+            && entry
+                .panicked
+                .as_deref()
+                .is_some_and(|message| message.contains("scratch owner panic"))),
+        "{health:?}"
+    );
+    drop(n.stop.take());
+    let error = served_within(n.served.take().unwrap(), Duration::from_secs(20)).unwrap_err();
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("panicked") && text.contains(&format!("{:x}", n.a.id)),
+        "{text}"
+    );
+    drop(bea);
 }
