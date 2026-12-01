@@ -438,15 +438,24 @@ fn the_consuming_cli_paths_refuse_loudly_while_a_delivery_is_held() {
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains(BODY));
     // Bea is not held by ada's ledger.
+    // Her first poll may be the swarm-health notice that ada's news path
+    // ended (health comes before ordinary news); her message follows.
     let mut bea = base(f.bea);
     bea.push("poll".to_owned());
-    let output = run_cli(&bea, &owners);
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(String::from_utf8_lossy(&output.stdout).contains(BODY));
+    let mut seen = String::new();
+    for _ in 0..3 {
+        let output = run_cli(&bea, &owners);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        seen.push_str(&String::from_utf8_lossy(&output.stdout));
+        if seen.contains(BODY) {
+            break;
+        }
+    }
+    assert!(seen.contains(BODY), "{seen}");
     assert_eq!(f.receipts(), vec![Some(f.bea)], "ada still unpresented");
 }

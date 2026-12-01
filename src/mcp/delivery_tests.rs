@@ -456,10 +456,31 @@ fn settle_streams(n: &Node) {
     assert!(n.delivery.health().is_empty(), "the stream ended");
 }
 
+/// A direct message to `to` whose body is `len` bytes.
+fn commit_message(f: &Fixture, to: Id, len: usize) {
+    let signer = crate::storage::load_signer(&f.pile, Some(&f.key)).unwrap();
+    let mut store = crate::storage::open_pile_strict_as(&f.pile, signer.verifying_key()).unwrap();
+    let messages = crate::collection_names::open_configured(
+        &mut store,
+        crate::schemas::message::DEFAULT_SCOPE_ID,
+        signer.verifying_key(),
+    )
+    .unwrap();
+    let (fragment, _) = crate::message::message_fragment(
+        *ufoid(),
+        &crate::message::Recipient::Person(to),
+        &"x".repeat(len),
+        crate::clock::point_now().unwrap(),
+    );
+    store.commit(messages, &signer, fragment).unwrap();
+    store.close().unwrap();
+}
+
 #[test]
 fn a_report_over_the_frame_bound_is_refused_before_anything_is_claimed() {
-    // Large enough for initialize's answer, too small for this news JSON.
-    let n = node_with(Some(260));
+    // The smallest bound Limits accepts; this report's JSON exceeds it.
+    let n = node_with(Some(4096));
+    commit_message(&n.f, n.f.ada, 6000);
     let (session, echoed) = initialize(n.addr, Some(CRED_A));
     assert!(echoed);
     let mut sse = open(n.addr, CRED_A, &session, &[]);
@@ -617,7 +638,11 @@ fn stopping_the_endpoint_ends_connected_streams() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+    // serve_until returned Ok: every stream owner was joined, not abandoned.
     served.join().unwrap();
+    assert!(n.delivery.health().is_empty());
+    // Their owner locks are released: the persona can be owned again.
+    crate::orient::delivery::OwnerLock::acquire(&n.f.path("owners"), &n.f.pile, n.f.ada).unwrap();
     // The unconfirmed offer stays held for its binding; nothing was presented.
     let held = n.delivery.held(&n.f.pile, n.f.ada).unwrap();
     assert_eq!(held.len(), 1);

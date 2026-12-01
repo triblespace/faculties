@@ -89,6 +89,8 @@ struct Hub {
     streams: HashMap<Id, LiveStream>,
     /// Delivery id to the waiting owner's acceptance.
     waiters: HashMap<Id, (Id, oneshot::Sender<()>)>,
+    /// Every stream's owner thread, by binding, until joined.
+    owners: Vec<(Id, std::thread::JoinHandle<()>)>,
 }
 
 struct LiveStream {
@@ -147,6 +149,38 @@ impl Delivery {
             stream.cancel.cancel();
         }
         hub.waiters.clear();
+    }
+
+    /// Wait until every stream's owner thread has ended (call
+    /// [`Self::shutdown`] first), at most `timeout`. Their Orient stores and
+    /// owner locks are closed when this returns `Ok`. A thread still running
+    /// at the deadline is an error naming its binding, never a clean stop.
+    pub fn join(&self, timeout: std::time::Duration) -> Result<()> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let owners = std::mem::take(&mut self.hub().owners);
+            let (finished, running): (Vec<_>, Vec<_>) = owners
+                .into_iter()
+                .partition(|(_, owner)| owner.is_finished());
+            for (binding, owner) in finished {
+                if owner.join().is_err() {
+                    self.hub().owners.extend(running);
+                    bail!("the delivery owner for binding {binding:x} panicked");
+                }
+            }
+            if running.is_empty() {
+                return Ok(());
+            }
+            let names: Vec<String> = running.iter().map(|(b, _)| format!("{b:x}")).collect();
+            self.hub().owners.extend(running);
+            if std::time::Instant::now() >= deadline {
+                bail!(
+                    "delivery owners did not stop within {timeout:?} (bindings {}); their stores may still be open",
+                    names.join(", ")
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     /// Live and held streams on this endpoint.
@@ -317,6 +351,7 @@ impl Delivery {
             cancel: cancel.clone(),
         };
         let delivery = self.clone();
+        let binding_id = binding.id;
         let spawned = std::thread::Builder::new()
             .name("orient-delivery".to_owned())
             .spawn(move || {
@@ -329,12 +364,27 @@ impl Delivery {
                     );
                 }
             });
-        if spawned.is_err() {
-            drop(guard);
-            return plain(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Could not start the delivery stream",
-            );
+        match spawned {
+            Ok(owner) => {
+                let mut hub = self.hub();
+                // Ended streams are joined lazily; only live ones accumulate.
+                let (done, live): (Vec<_>, Vec<_>) = std::mem::take(&mut hub.owners)
+                    .into_iter()
+                    .partition(|(_, owner)| owner.is_finished());
+                hub.owners = live;
+                hub.owners.push((binding_id, owner));
+                drop(hub);
+                for (_, owner) in done {
+                    let _ = owner.join();
+                }
+            }
+            Err(_) => {
+                drop(guard);
+                return plain(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Could not start the delivery stream",
+                );
+            }
         }
         let mut response = Body::from_stream(SseBody { rx, _guard: guard }).into_response();
         response.headers_mut().insert(
@@ -650,4 +700,42 @@ fn plain(status: StatusCode, message: &str) -> Response {
         serde_json::json!({ "error": message }).to_string(),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Nobody;
+    impl DeliveryAuthority for Nobody {
+        fn resolve(&self, _: &str) -> std::result::Result<Binding, DeliveryRefused> {
+            Err(DeliveryRefused::Unknown)
+        }
+        fn open(&self, _: &Binding) -> Result<crate::orient::Orient> {
+            bail!("no workspace")
+        }
+    }
+
+    #[test]
+    fn a_join_that_times_out_is_an_error_naming_the_binding_and_keeps_the_owner() {
+        let delivery = Delivery::new(Arc::new(Nobody), std::env::temp_dir());
+        let binding = *triblespace::prelude::ufoid();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let owner = std::thread::spawn(move || {
+            let _ = held.recv();
+        });
+        delivery.hub().owners.push((binding, owner));
+        let error = delivery
+            .join(std::time::Duration::from_millis(100))
+            .unwrap_err();
+        let text = format!("{error:#}");
+        assert!(
+            text.contains(&format!("{binding:x}")) && text.contains("did not stop"),
+            "{text}"
+        );
+        // Still owned, so a later join can settle it.
+        release.send(()).unwrap();
+        delivery.join(std::time::Duration::from_secs(10)).unwrap();
+        assert!(delivery.hub().owners.is_empty());
+    }
 }

@@ -356,6 +356,7 @@ impl Endpoint {
         // Delivery streams never end on their own; stop them when shutdown
         // begins, so the graceful drain is not held open by an idle client.
         let stopping = self.config.delivery.clone();
+        let joining = self.config.delivery.clone();
         let shutdown = async move {
             shutdown.await;
             if let Some(delivery) = stopping {
@@ -417,8 +418,16 @@ impl Endpoint {
                 let response = worker.dispatch(work.command, work.session, work.negotiated);
                 let _ = work.reply.send((response, work.admission));
             }
-            io.join()
-                .map_err(|_| anyhow::anyhow!("MCP HTTP I/O thread panicked"))?
+            let served = io
+                .join()
+                .map_err(|_| anyhow::anyhow!("MCP HTTP I/O thread panicked"))?;
+            // Stream owners hold Orient stores and owner locks: the endpoint
+            // has stopped only once they have, or it says that they have not.
+            if let Some(delivery) = joining {
+                delivery.shutdown();
+                delivery.join(Duration::from_secs(30))?;
+            }
+            served
         })
     }
 }
