@@ -10,8 +10,13 @@ use crate::quota::history::rows_in_range;
 use triblespace::core::{metadata, repo::BlobStoreGet};
 use triblespace::prelude::*;
 
-use crate::quota::render::{format_age, format_percent, format_window, remaining_percent};
-use crate::quota::{reading_values, tai_ns_to_unix, unix_to_tai_ns, GroupKey, STALE_AFTER_SECONDS};
+use crate::quota::render::{
+    format_age, format_percent, format_span, format_window, outlook_summary, remaining_percent,
+};
+use crate::quota::{
+    outlook, reading_values, tai_ns_to_unix, unix_to_tai_ns, GroupKey, Outlook, PACE_MARGIN_POINTS,
+    STALE_AFTER_SECONDS,
+};
 use crate::widgets::{DatasetRevision, DatasetView, SourceKey, WidgetContext};
 
 const SECOND: i128 = 1_000_000_000;
@@ -73,7 +78,12 @@ struct History {
 
 struct Allowance {
     key: GroupKey,
+    /// The full display label: provider, account alias, window and bucket.
     label: String,
+    /// Provider, window and bucket: what the row and the chart are headed by.
+    title: String,
+    /// The account alias, shown once, beside the row's title.
+    account: String,
     readings: Vec<Reading>,
 }
 
@@ -107,14 +117,15 @@ impl Reading {
         let reset = match self.resets.as_slice() {
             [reset] if now >= *reset => "reset since reading".into(),
             [reset] => format!(
-                "resets in {}",
-                format_age(i64::try_from(reset.saturating_sub(now) / SECOND).unwrap_or(i64::MAX))
+                "resets in {} ({} UTC)",
+                format_span(i64::try_from(reset.saturating_sub(now) / SECOND).unwrap_or(i64::MAX)),
+                utc(*reset, "%a %d %b %H:%M"),
             ),
             [] => "reset time unavailable".into(),
             _ => "multiple reported reset times".into(),
         };
         let stale = if self.stale(now) { " · stale" } else { "" };
-        format!("{} ago{stale} · {reset}", format_age(age))
+        format!("{reset} · read {} ago{stale}", format_age(age))
     }
 }
 
@@ -170,9 +181,12 @@ fn project(view: DatasetView<'_>, now: i128, seconds: i64) -> Projection {
         .map(|(key, mut rows)| {
             // Same total order as Quota's latest reading.
             rows.sort_by_key(|(event, reading)| (reading.at, *event));
+            let parts = allowance_parts(view, key);
             Allowance {
                 key,
-                label: allowance_label(view, key),
+                label: parts.label(),
+                title: parts.title(),
+                account: format!("Account {}", parts.account),
                 readings: rows.into_iter().map(|(_, reading)| reading).collect(),
             }
         })
@@ -185,7 +199,32 @@ fn project(view: DatasetView<'_>, now: i128, seconds: i64) -> Projection {
     })
 }
 
+struct LabelParts {
+    provider: String,
+    account: String,
+    window: String,
+    bucket: String,
+}
+
+impl LabelParts {
+    fn label(&self) -> String {
+        format!(
+            "{} · Account {} · {} · {}",
+            self.provider, self.account, self.window, self.bucket
+        )
+    }
+
+    fn title(&self) -> String {
+        format!("{} · {} · {}", self.provider, self.window, self.bucket)
+    }
+}
+
+#[cfg(test)]
 fn allowance_label(view: DatasetView<'_>, key: GroupKey) -> String {
+    allowance_parts(view, key).label()
+}
+
+fn allowance_parts(view: DatasetView<'_>, key: GroupKey) -> LabelParts {
     let provider = key.provider;
     let name = crate::quota::known_provider_name(key.provider)
         .map(str::to_owned)
@@ -215,14 +254,17 @@ fn allowance_label(view: DatasetView<'_>, key: GroupKey) -> String {
     } else {
         format!("{}ns", key.window)
     };
-    match key.bucket {
-        Some(handle) => {
-            let bucket = display_text(view.reader, handle).unwrap_or_else(|| {
-                format!("bucket {} label unavailable", hex::encode(&handle.raw[..5]))
-            });
-            format!("{provider} · Account {account} · {window} · {bucket}")
-        }
-        None => format!("{provider} · Account {account} · {window} · No bucket"),
+    let bucket = match key.bucket {
+        Some(handle) => display_text(view.reader, handle).unwrap_or_else(|| {
+            format!("bucket {} label unavailable", hex::encode(&handle.raw[..5]))
+        }),
+        None => "No bucket".into(),
+    };
+    LabelParts {
+        provider,
+        account,
+        window,
+        bucket,
     }
 }
 
@@ -353,30 +395,26 @@ fn draw_history(
         *inspected_at = None;
         *reading_page = 0;
     }
-    ui.small("Latest readings in the selected range");
+    ui.small("Latest reading of each allowance in the selected range");
     for allowance in paged(ui, allowances, allowance_page) {
-        let latest = allowance
-            .readings
-            .last()
-            .expect("one or more observations in an allowance");
-        let title = format!("{}   {}", allowance.label, latest.amount());
-        if ui
-            .selectable_label(*selected == Some(allowance.key), title)
-            .clicked()
-        {
+        ui.add_space(6.0);
+        if draw_allowance(ui, allowance, now, *selected == Some(allowance.key)) {
             *selected = Some(allowance.key);
             *inspected_at = None;
             *reading_page = 0;
         }
-        ui.weak(latest.status(now));
     }
     let allowance = allowances
         .iter()
         .find(|entry| Some(entry.key) == *selected)
         .expect("selection resolves to an allowance");
+    ui.add_space(6.0);
     ui.separator();
-    ui.strong(&allowance.label);
-    ui.small("Observed remaining allowance · UTC · Blank periods have no readings");
+    ui.label(format!("History · {}", allowance.title));
+    ui.small(
+        "Remaining allowance · UTC · Blank periods have no readings · \
+         Ticks mark resets · Dashed: even spending to each reset; points below it spent faster",
+    );
     let latest = allowance
         .readings
         .last()
@@ -388,7 +426,7 @@ fn draw_history(
     } else {
         latest
     };
-    let clicked = draw_chart(ui, history, &allowance.readings, at);
+    let clicked = draw_chart(ui, history, &allowance.readings, allowance.key.window, at);
     let earlier = allowance
         .readings
         .iter()
@@ -396,14 +434,16 @@ fn draw_history(
         .find(|reading| reading.at < at);
     let later = allowance.readings.iter().find(|reading| reading.at > at);
     let mut chosen = clicked.unwrap_or(at);
-    ui.horizontal(|ui| {
+    // Wrapped, so at narrow widths a part that would pass the panel's edge
+    // moves to the next line instead; the time moves whole.
+    ui.horizontal_wrapped(|ui| {
         if ui
             .add_enabled(earlier.is_some(), egui::Button::new("Earlier reading"))
             .clicked()
         {
             chosen = earlier.expect("enabled").at;
         }
-        ui.label(utc(chosen, "%d %b %Y %H:%M:%S"));
+        ui.add(egui::Label::new(utc(chosen, "%d %b %Y %H:%M:%S")).extend());
         if ui
             .add_enabled(later.is_some(), egui::Button::new("Later reading"))
             .clicked()
@@ -456,6 +496,78 @@ fn draw_history(
     }
 }
 
+/// One allowance: its title and account once, the remaining quota as the
+/// largest figure, a meter of used against elapsed time, the pace in words,
+/// and the reset and reading age in small type. Returns whether the title was
+/// clicked to select it for the history below.
+fn draw_allowance(ui: &mut Ui, allowance: &Allowance, now: i128, selected: bool) -> bool {
+    let latest = allowance
+        .readings
+        .last()
+        .expect("one or more observations in an allowance");
+    let clicked = ui
+        .horizontal_wrapped(|ui| {
+            let clicked = ui
+                .selectable_label(selected, egui::RichText::new(&allowance.title).strong())
+                .clicked();
+            // One unit: at narrow widths it moves to the next line whole.
+            ui.add(egui::Label::new(egui::RichText::new(&allowance.account).weak()).extend());
+            clicked
+        })
+        .inner;
+    let verdict = outlook(
+        now,
+        latest.at,
+        &latest.used,
+        &latest.resets,
+        allowance.key.window,
+    );
+    ui.horizontal(|ui| {
+        match latest.used.as_slice() {
+            [used] if valid_usage(*used) => {
+                // The readout keeps its one ink: a recoloured LCD would make
+                // over and under pace a red/green pair. Pace is carried by
+                // the meter's position and the sentence below.
+                GORBIE::widgets::lcd_readout(
+                    ui,
+                    &format!("{} left", format_percent(remaining_percent(*used))),
+                    None,
+                );
+                ui.add(meter(ui, *used, &verdict));
+            }
+            _ => {
+                ui.label(latest.amount());
+            }
+        }
+    });
+    ui.label(outlook_summary(&verdict));
+    ui.small(egui::RichText::new(latest.status(now)).weak());
+    clicked
+}
+
+/// Used percent as lit segments. When the window is running and the reading
+/// is fresh, a tick marks the elapsed share of the window (where even
+/// spending would be), and segments lit beyond the Quota faculty's pace
+/// margin past it take the accent: over pace shows by position and shape as
+/// well as hue, and the words below the meter say it too.
+fn meter(ui: &Ui, used: f64, verdict: &Outlook) -> GORBIE::widgets::ProgressBar {
+    let ink = ui.visuals().text_color();
+    let rail = ui.visuals().extreme_bg_color;
+    // Labelled: the readout beside it counts what is left, the bar what is used.
+    let bar = GORBIE::widgets::ProgressBar::new((used / 100.0).clamp(0.0, 1.0) as f32)
+        .text("used")
+        .fill(GORBIE::themes::blend(rail, ink, 0.6));
+    match *verdict {
+        Outlook::Running { elapsed, .. } => {
+            let even = (elapsed / 100.0) as f32;
+            let over = ((elapsed + PACE_MARGIN_POINTS) / 100.0) as f32;
+            bar.zone(over..=1.0, GORBIE::themes::button_light_on())
+                .scale_labels([(even, "even")])
+        }
+        _ => bar,
+    }
+}
+
 fn paged<'a, T>(ui: &mut Ui, rows: &'a [T], page: &mut usize) -> &'a [T] {
     let pages = rows.len().div_ceil(PAGE_SIZE).max(1);
     *page = (*page).min(pages - 1);
@@ -490,10 +602,11 @@ fn draw_chart(
     ui: &mut Ui,
     history: &History,
     readings: &[Reading],
+    window: i128,
     selected: i128,
 ) -> Option<i128> {
     let (response, painter) =
-        ui.allocate_painter(egui::vec2(ui.available_width(), 170.0), Sense::click());
+        ui.allocate_painter(egui::vec2(ui.available_width(), 150.0), Sense::click());
     let plot = Rect::from_min_max(
         response.rect.min + egui::vec2(40.0, 8.0),
         response.rect.max - egui::vec2(8.0, 22.0),
@@ -540,17 +653,46 @@ fn draw_chart(
                 .copied()
                 .filter(|at| *at >= reading.at)
         })
-        .filter(|at| (history.since..=history.until).contains(at))
         .collect::<BTreeSet<_>>();
-    for reset in &resets {
-        painter.vline(
-            x(*reset),
-            plot.top()..=plot.top() + 8.0,
-            Stroke::new(2.0, ink),
-        );
-    }
-    if !resets.is_empty() {
-        ui.small("Ticks above the plot mark reported reset times.");
+    // Each reported reset bounds one window. Its even-spending guide runs
+    // from 100% remaining at the window's start to 0% at the reset, drawn
+    // dashed and only over that window, so no guide or point joins across a
+    // reset; the readings stay unjoined points, and a gap stays blank.
+    let guide = Stroke::new(1.0_f32, ui.visuals().weak_text_color());
+    let clip = |at: i128| at.clamp(history.since, history.until);
+    let mut labelled = false;
+    for reset in resets.iter().rev() {
+        if (history.since..=history.until).contains(reset) {
+            painter.vline(
+                x(*reset),
+                plot.top()..=plot.top() + 8.0,
+                Stroke::new(2.0, ink),
+            );
+        }
+        if window <= 0 {
+            continue;
+        }
+        let start = reset.saturating_sub(window);
+        let (from, to) = (clip(start), clip(*reset));
+        if from >= to {
+            continue;
+        }
+        let even = |at: i128| 100.0 * (*reset - at) as f64 / window as f64;
+        let a = Pos2::new(x(from), y(even(from)));
+        let b = Pos2::new(x(to), y(even(to)));
+        painter.extend(egui::Shape::dashed_line(&[a, b], guide, 4.0, 3.0));
+        if !labelled {
+            // Label the newest guide once, above its midpoint, where the
+            // readings (on or below it when spending keeps pace) leave room.
+            painter.text(
+                Pos2::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0) + egui::vec2(4.0, -4.0),
+                Align2::LEFT_BOTTOM,
+                "even pace",
+                font.clone(),
+                ui.visuals().weak_text_color(),
+            );
+            labelled = true;
+        }
     }
     let mut plotted = false;
     for reading in readings {
