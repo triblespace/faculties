@@ -366,14 +366,14 @@ enum Command {
     },
     /// The waiter a resident's settlement starts when its context ended cleanly
     /// at its recorded context limit, run by the ended unit's own script as
-    /// `next`: once that unit is gone, start the zooid's next context the way
-    /// `zooid spawn --resident --name NAME` would, with the stored brief,
+    /// `next`: once that unit is gone, start the zooid's next context on this
+    /// host directly, as its launch started the ended one, with the stored brief,
     /// provider, effort, working directory and spawner, unless the zooid was
     /// told to rest, a newer context already started, or its contexts keep ending
     /// within minutes. Whatever stops it is messaged to the spawner.
     NextContext {
         name: String,
-        /// The ended context (hex run id), as `zooid spawn` wrote it into the script.
+        /// The ended context (hex run id), as its launch wrote it into the script.
         #[arg(long, value_name = "ID")]
         after: String,
         /// Seconds to wait for the ended context's unit to be gone.

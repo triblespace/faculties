@@ -4193,8 +4193,8 @@ impl Spawn {
 
     /// `zooid next-context`, the waiter's work: once `name`'s unit is gone
     /// (waiting at most `wait`, reading it every `poll`), start its next context
-    /// after `after` if that context is still due one ([`next_context_due`]), the
-    /// way `zooid spawn --resident --name <name>` would with its stored
+    /// after `after` if that context is still due one ([`next_context_due`]),
+    /// directly on this host, as its launch started the ended one, with its stored
     /// brief, provider, effort, working directory and spawner. A context after
     /// `after` that already started is left alone. Whatever stops it is
     /// messaged to the spawner, from the zooid, and returned.
