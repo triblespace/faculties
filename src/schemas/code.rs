@@ -62,6 +62,63 @@ pub const KIND_SCAN: Id = id_hex!("3213AAE6414EEEAAA712C17ED5CBD308");
 /// Minted with `trible genid` on 2026-12-01.
 pub const KIND_REF_MARK: Id = id_hex!("F75C256CAED79F9C6DE5624AAFC6DBCE");
 
+/// One spelled identifier at one character range of one unit: a place a
+/// navigation question can start from or arrive at.
+///
+/// Its core is `{unit, source_range}` only, so it is the same entity in every
+/// revision that holds those bytes at that path. What it binds to is either
+/// annotated here (when the binding read nothing but its own file) or held by
+/// a [`KIND_BINDING`] that names what else it read.
+///
+/// Minted with `trible genid` on 2026-12-01.
+pub const KIND_OCCURRENCE: Id = id_hex!("D86582E43075E76FB3248A6F9640BC2E");
+
+/// What one occurrence binds to, given exactly the other files it consulted.
+///
+/// Core: the occurrence, every unit whose TEXT the resolution read
+/// (`reads`), and every path whose mere existence (`present`) or absence
+/// (`absent`) it relied on. The binding is a pure function of that core, so a
+/// revision holding all those units and paths, and none of the absent ones, is
+/// a revision it is true in. An import changed in another file is a different
+/// unit, hence a different binding entity, while an unchanged environment
+/// re-derives the same one: no per-commit copy.
+///
+/// Minted with `trible genid` on 2026-12-01.
+pub const KIND_BINDING: Id = id_hex!("0883F6309A4AFF0F4D1264B221B42449");
+
+/// "This scan's occurrences were resolved by this law": the coverage mark a
+/// reader requires before it trusts an absence of bindings. Core
+/// `{scan, resolver}`.
+///
+/// Minted with `trible genid` on 2026-12-01.
+pub const KIND_RESOLUTION: Id = id_hex!("92CD3274C0B46BA11DA697725963934E");
+
+/// The syntactic Rust name-resolution law (`code::navigate::resolve`).
+///
+/// A changed law gets a new id, so a reader can tell bindings of two laws apart.
+///
+/// Minted with `trible genid` on 2026-12-01.
+pub const RESOLVER_RUST_NAV_V1: Id = id_hex!("8AB8D67958CB396919B7D114456F756F");
+
+/// Human-readable name of the resolution law above.
+pub const RESOLVER_RUST_NAV_V1_NAME: &str = "rust-nav-v1";
+
+/// The resolution law, published verbatim with its entity.
+pub const RESOLVER_RUST_NAV_V1_LAW: &str = "\
+Syntactic Rust 2018 name resolution over one revision's files, no compiler: \
+a module's own items, its use declarations (aliases, groups, self, re-exports \
+followed through other modules, globs whose target is in the revision), \
+crate/self/super, and the package's own library name from Cargo.toml; the \
+module tree from file paths (src/lib.rs, src/main.rs, src/bin/*, tests/*, \
+examples/*, benches/* are roots; src/a/b.rs and src/a/b/mod.rs are a::b; \
+inline mod nests); local bindings and generics shadow items by block. \
+Reported unresolved, with the reason: method calls, associated items, Self, \
+qualified self, macro names and macro tokens, other crates, #[path] modules, \
+ambiguous globs. Not modelled: cfg, macro-generated items, items declared \
+inside function bodies. Stored occurrences: those whose spelling names a \
+declaration (item, module or enum variant) of the revision, or is the alias \
+of a renaming import.";
+
 /// The extraction law: which declaration nodes become items, how their token
 /// stream is normalized, and what counts as a mention.
 ///
@@ -229,6 +286,56 @@ pub mod attrs {
         /// Minted with `trible genid` on 2026-12-01.
         "83D67FACD0F0995ADDC70F204DC91E05" as ref_name:
             inlineencodings::Handle<blobencodings::UTF8String>;
+
+        // ── occurrence and binding (code def / code refs) ─────────────────
+        /// How an occurrence uses what it spells: `call`, `path`, `type`,
+        /// `pattern`, `struct`, `import`, `bound`, `definition`, `variant`,
+        /// `method`, `macro`, `macro-token`.
+        ///
+        /// Minted with `trible genid` on 2026-12-01.
+        "1CA5915342B7ADC29B2FECAFFC1FF267" as role:
+            inlineencodings::Handle<blobencodings::UTF8String>;
+
+        /// The occurrence a binding is about.
+        ///
+        /// Minted with `trible genid` on 2026-12-01.
+        "D56B7871C58B55DC0EE9E8AFBF9446A0" as occurrence: inlineencodings::GenId;
+
+        /// The declaration an occurrence (or a binding of it) resolves to: an
+        /// occurrence entity at the declared name. Inverting this relation IS
+        /// find-references.
+        ///
+        /// Minted with `trible genid` on 2026-12-01.
+        "5B841B47A49053188D964AEF27FA9478" as binds: inlineencodings::GenId;
+
+        /// Why an occurrence did not bind: `method`, `macro`, `ambiguous`,
+        /// `glob`, `external`, `associated`, `path-attribute`, `not-found`.
+        ///
+        /// Minted with `trible genid` on 2026-12-01.
+        "DFE5F9FEB1363A2EF4383153DE002A72" as unresolved:
+            inlineencodings::Handle<blobencodings::UTF8String>;
+
+        /// A unit whose text a binding read. Part of the binding's core.
+        ///
+        /// Minted with `trible genid` on 2026-12-01.
+        "A111646743296A8D6C205C0992BCA587" as reads: inlineencodings::GenId;
+
+        /// A repo-relative path a binding needed to exist. Part of its core.
+        ///
+        /// Minted with `trible genid` on 2026-12-01.
+        "265223B8197909468898BAFF8BD130C8" as present:
+            inlineencodings::Handle<blobencodings::UTF8String>;
+
+        /// A repo-relative path a binding needed NOT to exist. Part of its core.
+        ///
+        /// Minted with `trible genid` on 2026-12-01.
+        "17CF8E0BDC4139AE80EF17EBABC5371E" as absent:
+            inlineencodings::Handle<blobencodings::UTF8String>;
+
+        /// The resolution law a coverage mark is for.
+        ///
+        /// Minted with `trible genid` on 2026-12-01.
+        "28220E2E37AA14D9639913394FE2F042" as resolver: inlineencodings::GenId;
 
         // ── re-declared, not minted ───────────────────────────────────────
         // These two byte identities are already published by

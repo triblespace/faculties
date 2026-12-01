@@ -133,6 +133,8 @@ pub struct RepoIngest {
     pub parse_failures: usize,
     pub items: usize,
     pub commits: usize,
+    /// Occurrences stored with their Rust binding (`code def` / `code refs`).
+    pub bindings: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -995,6 +997,21 @@ where
                 row.commits += 1;
             }
         }
+    }
+
+    // Rust bindings for `code def` / `code refs`, resolved over this scan's
+    // files and staged into the same commit. A scan already resolved by this
+    // law (an identical re-ingest) is skipped; one catalogued before the law
+    // existed is resolved now. Goal f078f048.
+    let resolution = super::navigate::store::resolution_core(scan)
+        .root()
+        .expect("resolution core has one root");
+    if !writer.holds_entity(resolution) {
+        let report =
+            super::navigate::store::stage_scan(&plan.repo, scan, &plan.sources, |fragment| {
+                writer.stage_fragment(fragment)
+            })?;
+        row.bindings = report.stored;
     }
 
     if writer.commit_unit()?.is_some() {

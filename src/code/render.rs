@@ -390,6 +390,12 @@ pub fn ingest(report: &IngestReport, out: &mut Out<'_>) -> Result<()> {
             grouped(row.items),
             grouped(row.parse_failures),
         ))?;
+        if row.bindings > 0 {
+            out.line(format!(
+                "  {} Rust occurrence(s) resolved and stored for code def/refs",
+                grouped(row.bindings)
+            ))?;
+        }
     }
     if !report.dry_run {
         out.line("")?;

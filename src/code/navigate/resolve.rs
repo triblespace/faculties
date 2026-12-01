@@ -27,7 +27,7 @@
 //! Like [`crate::code::extract`], this module names no pile type in any
 //! signature: it reads file text through [`Sources`] and returns plain values.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use proc_macro2::{LineColumn, Span, TokenStream, TokenTree};
@@ -37,6 +37,36 @@ use syn::visit::{self, Visit};
 pub trait Sources {
     /// The text of `path`, or `None` when this revision holds no such file.
     fn source(&mut self, path: &str) -> Option<String>;
+
+    /// Whether this revision holds `path`, without needing its text.
+    fn exists(&mut self, path: &str) -> bool {
+        self.source(path).is_some()
+    }
+}
+
+/// What a binding depended on, per repo-relative path other than its own file.
+///
+/// A binding is a pure function of these facts about its revision: the exact
+/// text of every file it `Read`, and whether each path it only checked is
+/// `Present` or `Absent`. Two revisions that agree on all of them give the
+/// same binding, which is what lets a stored binding serve every revision
+/// that satisfies it instead of being recomputed per commit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum Dep {
+    Read,
+    Present,
+    Absent,
+}
+
+/// Bindings computed, process-wide. Readers of stored bindings assert this
+/// does not move, which is how "no resolution at query time" is checked.
+pub static RESOLUTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn note(deps: &mut BTreeMap<String, Dep>, path: &str, dep: Dep) {
+    let entry = deps.entry(path.to_owned()).or_insert(dep);
+    if dep == Dep::Read {
+        *entry = Dep::Read;
+    }
 }
 
 impl Sources for HashMap<String, String> {
@@ -80,6 +110,8 @@ pub enum Role {
     Import,
     Bound,
     Definition,
+    /// An enum variant's own name, spelled `Enum::Variant`.
+    Variant,
     Method,
     MacroName,
     MacroToken,
@@ -96,6 +128,7 @@ impl Role {
             Role::Import => "import",
             Role::Bound => "bound",
             Role::Definition => "definition",
+            Role::Variant => "variant",
             Role::Method => "method",
             Role::MacroName => "macro",
             Role::MacroToken => "macro-token",
@@ -285,7 +318,7 @@ fn file_module(path: &str, sources: &mut dyn Sources) -> Option<FileModule> {
         });
     }
     let lib = join_dir(dir, "src/lib.rs");
-    let root_file = if sources.source(&lib).is_some() {
+    let root_file = if sources.exists(&lib) {
         lib
     } else {
         join_dir(dir, "src/main.rs")
@@ -311,7 +344,9 @@ fn file_module(path: &str, sources: &mut dyn Sources) -> Option<FileModule> {
 /// library by: `[lib] name`, else `[package] name`, hyphens as underscores.
 fn package_lib_name(root: &Root, sources: &mut dyn Sources) -> Option<String> {
     let lib = join_dir(&root.dir, "src/lib.rs");
-    sources.source(&lib)?;
+    if !sources.exists(&lib) {
+        return None;
+    }
     let manifest = sources.source(&join_dir(&root.dir, "Cargo.toml"))?;
     let value: toml::Value = toml::from_str(&manifest).ok()?;
     let name = value
@@ -533,9 +568,60 @@ type Outcome = Result<(Entity, Vec<String>), (Reason, String, Vec<Target>)>;
 /// queries it, and it is dropped with the resolver.
 pub struct Resolver<'s> {
     sources: &'s mut dyn Sources,
-    parsed: HashMap<String, Option<Rc<Parsed>>>,
+    /// `(present, parsed)` per path: a present file can still fail to parse.
+    parsed: HashMap<String, (bool, Option<Rc<Parsed>>)>,
     /// Lookups in progress, so a glob cycle ends instead of recursing.
     active: HashSet<(String, String)>,
+    /// How many lookups the cycle guard cut short; a memo is not kept for
+    /// a lookup that a cut may have truncated.
+    cuts: usize,
+    /// What the binding being computed has depended on so far.
+    deps: BTreeMap<String, Dep>,
+    lookups: HashMap<(String, String), Memo>,
+    names: HashMap<(String, String), Rc<ModuleNames>>,
+    files: HashMap<String, (Option<FileModule>, BTreeMap<String, Dep>)>,
+    packages: HashMap<String, (Option<String>, BTreeMap<String, Dep>)>,
+}
+
+type Looked = Result<Option<Entity>, (Reason, String, Vec<Target>)>;
+
+#[derive(Clone)]
+struct Memo {
+    result: Looked,
+    steps: Vec<String>,
+    deps: BTreeMap<String, Dep>,
+}
+
+/// A [`Sources`] that records what is asked of it.
+struct Recording<'a> {
+    inner: &'a mut dyn Sources,
+    deps: &'a mut BTreeMap<String, Dep>,
+}
+
+impl Sources for Recording<'_> {
+    fn source(&mut self, path: &str) -> Option<String> {
+        let text = self.inner.source(path);
+        note(
+            self.deps,
+            path,
+            if text.is_some() {
+                Dep::Read
+            } else {
+                Dep::Absent
+            },
+        );
+        text
+    }
+
+    fn exists(&mut self, path: &str) -> bool {
+        let present = self.inner.exists(path);
+        note(
+            self.deps,
+            path,
+            if present { Dep::Present } else { Dep::Absent },
+        );
+        present
+    }
 }
 
 const MAX_DEPTH: usize = 16;
@@ -546,21 +632,87 @@ impl<'s> Resolver<'s> {
             sources,
             parsed: HashMap::new(),
             active: HashSet::new(),
+            cuts: 0,
+            deps: BTreeMap::new(),
+            lookups: HashMap::new(),
+            names: HashMap::new(),
+            files: HashMap::new(),
+            packages: HashMap::new(),
+        }
+    }
+
+    fn recording(&mut self) -> Recording<'_> {
+        Recording {
+            inner: &mut *self.sources,
+            deps: &mut self.deps,
         }
     }
 
     fn parse(&mut self, path: &str) -> Option<Rc<Parsed>> {
-        if let Some(parsed) = self.parsed.get(path) {
-            return parsed.clone();
+        if let Some((present, parsed)) = self.parsed.get(path) {
+            let (present, parsed) = (*present, parsed.clone());
+            note(
+                &mut self.deps,
+                path,
+                if present { Dep::Read } else { Dep::Absent },
+            );
+            return parsed;
         }
-        let parsed = self.sources.source(path).and_then(|text| {
+        let text = self.sources.source(path);
+        let present = text.is_some();
+        note(
+            &mut self.deps,
+            path,
+            if present { Dep::Read } else { Dep::Absent },
+        );
+        let parsed = text.and_then(|text| {
             let (body, line_offset) = strip_shebang(&text);
             syn::parse_file(body)
                 .ok()
                 .map(|file| Rc::new(Parsed { file, line_offset }))
         });
-        self.parsed.insert(path.to_owned(), parsed.clone());
+        self.parsed
+            .insert(path.to_owned(), (present, parsed.clone()));
         parsed
+    }
+
+    /// Run `compute` with a fresh dependency record, then fold that record
+    /// back into the current one and hand it out for a memo.
+    fn tracked<T>(&mut self, compute: impl FnOnce(&mut Self) -> T) -> (T, BTreeMap<String, Dep>) {
+        let outer = std::mem::take(&mut self.deps);
+        let value = compute(self);
+        let inner = std::mem::replace(&mut self.deps, outer);
+        for (path, dep) in &inner {
+            note(&mut self.deps, path, *dep);
+        }
+        (value, inner)
+    }
+
+    fn replay(&mut self, deps: &BTreeMap<String, Dep>) {
+        for (path, dep) in deps {
+            note(&mut self.deps, path, *dep);
+        }
+    }
+
+    fn file_module(&mut self, path: &str) -> Option<FileModule> {
+        if let Some((module, deps)) = self.files.get(path).cloned() {
+            self.replay(&deps);
+            return module;
+        }
+        let (module, deps) = self.tracked(|this| file_module(path, &mut this.recording()));
+        self.files.insert(path.to_owned(), (module.clone(), deps));
+        module
+    }
+
+    fn package_lib_name(&mut self, root: &Root) -> Option<String> {
+        let key = format!("{}\u{0}{}", root.dir, root.file);
+        if let Some((name, deps)) = self.packages.get(&key).cloned() {
+            self.replay(&deps);
+            return name;
+        }
+        let (name, deps) = self.tracked(|this| package_lib_name(root, &mut this.recording()));
+        self.packages.insert(key, (name.clone(), deps));
+        name
     }
 
     /// Every occurrence in one file, or `None` when it does not parse.
@@ -602,8 +754,21 @@ impl<'s> Resolver<'s> {
         best
     }
 
+    /// What one occurrence binds to, and whether that answer depended on its
+    /// own file alone. A binding that read no other file holds for every
+    /// revision holding these exact bytes at this path, so it can be stored
+    /// once per unit; any other binding holds for this revision only.
+    pub fn resolve_scoped(&mut self, occurrence: &Occurrence) -> (Binding, BTreeMap<String, Dep>) {
+        self.deps.clear();
+        let binding = self.resolve(occurrence);
+        let mut deps = std::mem::take(&mut self.deps);
+        deps.remove(&occurrence.site.path);
+        (binding, deps)
+    }
+
     /// What one occurrence binds to.
     pub fn resolve(&mut self, occurrence: &Occurrence) -> Binding {
+        RESOLUTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let unresolved = |reason: Reason, detail: String| Binding::Unresolved {
             reason,
             detail,
@@ -642,7 +807,7 @@ impl<'s> Resolver<'s> {
         if let Some(site) = &occurrence.local {
             return Binding::Local { site: site.clone() };
         }
-        let Some(here) = file_module(&occurrence.site.path, self.sources) else {
+        let Some(here) = self.file_module(&occurrence.site.path) else {
             return unresolved(
                 Reason::NotFound,
                 format!(
@@ -779,7 +944,7 @@ impl<'s> Resolver<'s> {
         steps: &mut Vec<String>,
         depth: usize,
     ) -> Outcome {
-        if let Some(lib) = package_lib_name(&here.root, self.sources) {
+        if let Some(lib) = self.package_lib_name(&here.root) {
             let is_lib_root = here.root.file == join_dir(&here.root.dir, "src/lib.rs");
             if first == lib && !is_lib_root {
                 let root = Root {
@@ -891,11 +1056,31 @@ impl<'s> Resolver<'s> {
             Entity::Item(..) => unreachable!("items returned above"),
         };
         let key = (format!("{file}::{}", inline.join("::")), name.to_owned());
+        if let Some(memo) = self.lookups.get(&key).cloned() {
+            self.replay(&memo.deps);
+            steps.extend(memo.steps);
+            return memo.result;
+        }
         if !self.active.insert(key.clone()) {
+            self.cuts += 1;
             return Ok(None);
         }
-        let result = self.lookup_in(&module, &inline, &file, name, steps, depth);
+        let cuts = self.cuts;
+        let mut inner_steps = Vec::new();
+        let (result, deps) = self
+            .tracked(|this| this.lookup_in(&module, &inline, &file, name, &mut inner_steps, depth));
         self.active.remove(&key);
+        if self.cuts == cuts {
+            self.lookups.insert(
+                key,
+                Memo {
+                    result: result.clone(),
+                    steps: inner_steps.clone(),
+                    deps,
+                },
+            );
+        }
+        steps.extend(inner_steps);
         result
     }
 
@@ -915,7 +1100,15 @@ impl<'s> Resolver<'s> {
         let Some(items) = module_items(&parsed.file, &inline) else {
             return Ok(None);
         };
-        let names = module_names(items, file, parsed.line_offset);
+        let names_key = (file.to_owned(), inline.join("::"));
+        let names = match self.names.get(&names_key) {
+            Some(names) => names.clone(),
+            None => {
+                let names = Rc::new(module_names(items, file, parsed.line_offset));
+                self.names.insert(names_key, names.clone());
+                names
+            }
+        };
 
         let defs: Vec<&Def> = names.defs.iter().filter(|def| def.name == name).collect();
         // A `mod x;` and an item `x` cannot coexist; several items of one name
@@ -1309,6 +1502,18 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         self.push(true);
         self.bind_generics(&node.generics);
         for variant in &node.variants {
+            if self.nested == 0 {
+                self.out.push(Occurrence {
+                    role: Role::Variant,
+                    segments: vec![node.ident.to_string(), variant.ident.to_string()],
+                    leading_colon: false,
+                    site: self.site(variant.ident.span()),
+                    local: None,
+                    module: self.module.clone(),
+                    qualified_self: false,
+                    binds: None,
+                });
+            }
             visit::visit_fields(self, &variant.fields);
             if let Some((_, discriminant)) = &variant.discriminant {
                 self.visit_expr(discriminant);
@@ -1842,6 +2047,93 @@ mod tests {
                 );
             }
             other => panic!("expected ambiguity, got {other:?}"),
+        }
+    }
+
+    /// What storing every binding of a real tree would cost.
+    /// `NAV_MEASURE_DIR=/path/to/repo cargo test -- --ignored measure_a_real_tree --nocapture`
+    #[test]
+    #[ignore = "measurement over a real tree named by NAV_MEASURE_DIR"]
+    fn measure_a_real_tree() {
+        let root = std::path::PathBuf::from(
+            std::env::var("NAV_MEASURE_DIR").unwrap_or_else(|_| ".".to_owned()),
+        );
+        let mut sources = HashMap::new();
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if path.is_dir() {
+                    if !name.starts_with('.') && !name.starts_with("target") {
+                        stack.push(path);
+                    }
+                } else if name.ends_with(".rs") || name == "Cargo.toml" {
+                    let relative = path
+                        .strip_prefix(&root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned();
+                    sources.insert(relative, std::fs::read_to_string(&path).unwrap_or_default());
+                }
+            }
+        }
+        let paths: Vec<String> = sources
+            .keys()
+            .filter(|p| p.ends_with(".rs"))
+            .cloned()
+            .collect();
+        let started = std::time::Instant::now();
+        let mut resolver = Resolver::new(&mut sources);
+        let mut declared = BTreeSet::new();
+        let mut all = Vec::new();
+        for path in &paths {
+            for occurrence in resolver.occurrences(path).unwrap_or_default() {
+                if occurrence.role == Role::Definition {
+                    declared.insert(occurrence.spelling().to_owned());
+                }
+                all.push(occurrence);
+            }
+        }
+        let parsed = started.elapsed();
+        let mut classes: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
+        let (mut intrinsic, mut kept, mut kept_scan, mut dep_total) =
+            (0usize, 0usize, 0usize, 0usize);
+        for occurrence in &all {
+            let (binding, deps) = resolver.resolve_scoped(occurrence);
+            let own = deps.is_empty();
+            dep_total += deps.len();
+            let class = match &binding {
+                Binding::Item { .. } => "item".to_owned(),
+                Binding::Local { .. } => "local".to_owned(),
+                Binding::Unresolved { reason, .. } => reason.name().to_owned(),
+            };
+            let entry = classes.entry(class).or_default();
+            entry.0 += 1;
+            if own {
+                entry.1 += 1;
+                intrinsic += 1;
+            }
+            let keep = matches!(binding, Binding::Local { .. })
+                || declared.contains(occurrence.spelling());
+            if keep {
+                kept += 1;
+                if !own {
+                    kept_scan += 1;
+                }
+            }
+        }
+        println!(
+            "files {} occurrences {} declared-names {} parse {:?} total {:?}",
+            paths.len(),
+            all.len(),
+            declared.len(),
+            parsed,
+            started.elapsed()
+        );
+        println!("intrinsic {intrinsic} kept {kept} kept-environment-dependent {kept_scan} dependencies {dep_total}");
+        for (class, (count, own)) in classes {
+            println!("  {class:<16} {count:>8}  own-file {own:>8}");
         }
     }
 

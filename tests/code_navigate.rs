@@ -5,18 +5,26 @@
 //! with two placements and identical mentions, but `gamma` imports
 //! `alpha::helper` and `delta` imports `beta::helper`. Only the occurrence's
 //! own position and its file's imports can tell the two callers apart.
+//!
+//! Bindings are resolved at ingest and stored; the queries read them only.
+//! Tests are serialized because one of them reads the process-wide count of
+//! resolutions.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Mutex;
 
 #[path = "support/code_git.rs"]
 mod code_git;
 
-use faculties::code::navigate::resolve::{Binding, Reason, Role};
-use faculties::code::navigate::{self, Selection};
+use faculties::code::navigate::resolve::RESOLUTIONS;
+use faculties::code::navigate::{self, Bound, Selection};
 use faculties::code::operations::{Code, Filter, IngestOptions, Revision};
 use faculties::out::{Out, Part};
 use faculties::storage::initialize_signer;
+
+static SERIAL: Mutex<()> = Mutex::new(());
 
 const MANIFEST: &str = "[package]\nname = \"nav-demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
 const LIB: &str =
@@ -48,6 +56,21 @@ pub fn noisy() -> String {
 }
 "#;
 
+fn demo() -> Vec<(&'static str, String)> {
+    [
+        ("Cargo.toml", MANIFEST),
+        ("src/lib.rs", LIB),
+        ("src/alpha.rs", ALPHA),
+        ("src/beta.rs", BETA),
+        ("src/gamma.rs", GAMMA),
+        ("src/delta.rs", DELTA),
+        ("src/epsilon.rs", EPSILON),
+    ]
+    .into_iter()
+    .map(|(path, text)| (path, text.to_owned()))
+    .collect()
+}
+
 struct Fixture {
     _directory: tempfile::TempDir,
     repo: PathBuf,
@@ -56,19 +79,11 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    fn new(files: Vec<(&str, String)>) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let repo = directory.path().join("nav-demo");
         fs::create_dir_all(repo.join("src")).unwrap();
-        for (path, text) in [
-            ("Cargo.toml", MANIFEST),
-            ("src/lib.rs", LIB),
-            ("src/alpha.rs", ALPHA),
-            ("src/beta.rs", BETA),
-            ("src/gamma.rs", GAMMA),
-            ("src/delta.rs", DELTA),
-            ("src/epsilon.rs", EPSILON),
-        ] {
+        for (path, text) in files {
             fs::write(repo.join(path), text).unwrap();
         }
         code_git::initialize(&repo);
@@ -97,6 +112,10 @@ impl Fixture {
     fn head(&self) -> String {
         head(&self.repo)
     }
+
+    fn at_head(&self) -> Filter {
+        at(&format!("nav-demo@{}", &self.head()[..8]))
+    }
 }
 
 fn head(repo: &Path) -> String {
@@ -123,9 +142,19 @@ fn select(raw: &str) -> Selection {
 }
 
 fn bound(definition: &navigate::Definition) -> String {
-    match &definition.binding {
-        Some(Binding::Item { target, .. }) => target.site.label(),
-        other => panic!("expected a binding, got {other:?}"),
+    match definition.declaration() {
+        Some(declaration) => declaration.site.label(),
+        None => panic!("expected one declaration, got {:?}", definition.answers),
+    }
+}
+
+fn unresolved(definition: &navigate::Definition) -> String {
+    match definition.answers.as_slice() {
+        [answer] => match &answer.bound {
+            Bound::Unresolved(reason) => reason.clone(),
+            other => panic!("expected unresolved, got {other:?}"),
+        },
+        other => panic!("expected one answer, got {other:?}"),
     }
 }
 
@@ -143,10 +172,10 @@ fn collect(render: impl FnOnce(&mut Out<'_>) -> anyhow::Result<()>) -> String {
 
 #[test]
 fn one_spelling_in_identical_bodies_binds_to_two_definitions_by_import() {
-    let fixture = Fixture::new();
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Fixture::new(demo());
     fixture.ingest();
-    let commit = fixture.head();
-    let filter = at(&format!("nav-demo@{}", &commit[..8]));
+    let filter = fixture.at_head();
     let code = fixture.code();
 
     let gamma = code
@@ -157,75 +186,82 @@ fn one_spelling_in_identical_bodies_binds_to_two_definitions_by_import() {
         .unwrap();
     assert_eq!(bound(&gamma), "src/alpha.rs:2:8-2:14");
     assert_eq!(bound(&delta), "src/beta.rs:2:8-2:14");
-    assert_eq!(
-        gamma.occurrence.as_ref().unwrap().site.label(),
-        "src/gamma.rs:4:5-4:11"
-    );
-    assert_eq!(gamma.occurrence.as_ref().unwrap().role, Role::Call);
+    let spot = gamma.spot.as_ref().unwrap();
+    assert_eq!(spot.site.label(), "src/gamma.rs:4:5-4:11");
+    assert_eq!(spot.role, "call");
+    // The binding read the other files it went through, and says which.
+    assert_eq!(gamma.answers[0].reads, vec!["src/alpha.rs", "src/lib.rs"]);
 
-    // The catalogue agrees these are two declarations, each one placement.
     let (alpha, beta) = (
         gamma.catalogued.clone().unwrap(),
         delta.catalogued.clone().unwrap(),
     );
     assert_ne!(alpha.item, beta.item);
     assert_eq!((alpha.line, alpha.end_line), (2, 4));
-    // And that the two callers are ONE item placed twice: identity is tokens,
-    // so nothing stored per item could have split them.
+    // The two callers are ONE item placed twice: identity is tokens, so
+    // nothing stored per item could have split them.
     let run = code.find("run", &filter).unwrap();
     assert_eq!(run.hits.len(), 2);
     assert_eq!(run.hits[0].item, run.hits[1].item);
 
     let text = collect(|out| navigate::render::definition(&gamma, out));
     assert!(text.contains("fn helper  src/alpha.rs:2:8-2:14"), "{text}");
-    assert!(
-        text.contains("via src/gamma.rs:1:19-1:25 `use crate::alpha::helper`"),
-        "{text}"
-    );
     assert!(text.contains("not compiler-checked"), "{text}");
     println!("--- code def src/gamma.rs:4:5\n{text}");
 }
 
 #[test]
-fn references_select_the_true_callers_and_count_what_did_not_bind() {
-    let fixture = Fixture::new();
+fn references_invert_the_stored_relation_and_count_what_did_not_bind() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Fixture::new(demo());
     fixture.ingest();
-    let filter = at(&format!("nav-demo@{}", &fixture.head()[..8]));
+    let filter = fixture.at_head();
     let code = fixture.code();
 
     let alpha = code
         .references(&select("src/gamma.rs:4:5"), &filter)
         .unwrap();
-    let sites: Vec<(String, Role)> = alpha
+    let sites: Vec<(String, &str)> = alpha
         .references
         .iter()
-        .map(|r| (r.site.label(), r.role))
+        .map(|r| (r.spot.site.label(), r.spot.role.as_str()))
         .collect();
     assert_eq!(
         sites,
         vec![
-            ("src/alpha.rs:2:8-2:14".to_owned(), Role::Definition),
-            ("src/epsilon.rs:8:19-8:25".to_owned(), Role::Call),
-            ("src/gamma.rs:1:19-1:25".to_owned(), Role::Import),
-            ("src/gamma.rs:4:5-4:11".to_owned(), Role::Call),
+            ("src/alpha.rs:2:8-2:14".to_owned(), "definition"),
+            ("src/epsilon.rs:8:19-8:25".to_owned(), "call"),
+            ("src/gamma.rs:1:19-1:25".to_owned(), "import"),
+            ("src/gamma.rs:4:5-4:11".to_owned(), "call"),
         ]
     );
     assert_eq!(alpha.references[3].within.as_deref(), Some("fn run"));
-    // delta.rs's identical `helper(x)` is beta's: bound elsewhere, not dropped.
+    // delta.rs's identical `helper(x)` is beta's: listed as bound elsewhere.
     assert!(alpha
         .elsewhere
         .iter()
-        .any(|(site, path)| site.label() == "src/delta.rs:4:5-4:11"
-            && path == "src/lib.rs::beta::helper"));
-    assert_eq!(alpha.unbound["local"].len(), 1); // `shadowed`'s parameter use
-    assert_eq!(alpha.unbound[Reason::Method.name()].len(), 1);
-    assert_eq!(alpha.unbound[Reason::Macro.name()].len(), 1);
+        .any(
+            |(site, declaration)| site.label() == "src/delta.rs:4:5-4:11"
+                && declaration == "fn helper src/beta.rs:2:8-2:14"
+        ));
+    let unbound: std::collections::BTreeMap<_, _> = alpha
+        .unbound
+        .iter()
+        .map(|(reason, sites)| (reason.as_str(), sites.len()))
+        .collect();
+    assert_eq!(unbound.get("local"), Some(&1));
+    assert_eq!(unbound.get("method"), Some(&1));
+    assert_eq!(unbound.get("macro"), Some(&1));
 
-    // From the definition site itself, beta's references include the alias.
+    // From the definition site itself; the alias spelling is followed too.
     let beta = code
         .references(&select("src/beta.rs:2:8"), &filter)
         .unwrap();
-    let sites: Vec<String> = beta.references.iter().map(|r| r.site.label()).collect();
+    let sites: Vec<String> = beta
+        .references
+        .iter()
+        .map(|r| r.spot.site.label())
+        .collect();
     assert_eq!(
         sites,
         vec![
@@ -245,9 +281,11 @@ fn references_select_the_true_callers_and_count_what_did_not_bind() {
 
 #[test]
 fn saved_work_rebinds_and_the_previous_revision_is_unchanged() {
-    let fixture = Fixture::new();
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Fixture::new(demo());
     fixture.ingest();
     let commit = fixture.head();
+    let previous = fixture.at_head();
 
     // Saved, uncommitted work: gamma now imports beta's helper.
     fs::write(
@@ -265,50 +303,118 @@ fn saved_work_rebinds_and_the_previous_revision_is_unchanged() {
     assert_eq!(bound(&saved), "src/beta.rs:2:8-2:14");
     assert!(saved.scan.commit.starts_with("worktree:"));
 
-    let before = code
-        .definition(&selection, &at(&format!("nav-demo@{}", &commit[..8])))
-        .unwrap();
+    let before = code.definition(&selection, &previous).unwrap();
     assert_eq!(bound(&before), "src/alpha.rs:2:8-2:14");
     assert_eq!(before.scan.commit, commit);
+}
 
-    // References at each revision follow that revision's imports.
-    let alpha_now = code
-        .references(&select("src/alpha.rs:2:8"), &at("nav-demo@worktree"))
-        .unwrap();
-    assert!(alpha_now
-        .references
-        .iter()
-        .all(|r| !r.site.path.ends_with("gamma.rs")));
-    let alpha_then = code
-        .references(
-            &select("src/alpha.rs:2:8"),
-            &at(&format!("nav-demo@{}", &commit[..8])),
-        )
-        .unwrap();
-    assert!(alpha_then
-        .references
-        .iter()
-        .any(|r| r.site.label() == "src/gamma.rs:4:5-4:11"));
+/// Astra's case: `gamma.rs` is byte-identical in both revisions (one unit,
+/// one occurrence entity), and only a re-export in ANOTHER file changes. The
+/// occurrence must bind differently per revision, and neither revision may
+/// see the other's edge.
+#[test]
+fn a_binding_changed_only_by_another_file_does_not_leak_across_revisions() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let files = vec![
+        ("Cargo.toml", MANIFEST.to_owned()),
+        (
+            "src/lib.rs",
+            "pub mod alpha;\npub mod beta;\npub mod gamma;\npub mod middle;\n".to_owned(),
+        ),
+        ("src/alpha.rs", ALPHA.to_owned()),
+        ("src/beta.rs", BETA.to_owned()),
+        (
+            "src/middle.rs",
+            "pub use crate::alpha::helper;\n".to_owned(),
+        ),
+        (
+            "src/gamma.rs",
+            "use crate::middle::helper;\n\npub fn run(x: u8) -> u8 {\n    helper(x)\n}\n"
+                .to_owned(),
+        ),
+    ];
+    let fixture = Fixture::new(files);
+    fixture.ingest();
+    let then = fixture.at_head();
+    fs::write(
+        fixture.repo.join("src/middle.rs"),
+        "pub use crate::beta::helper;\n",
+    )
+    .unwrap();
+    fixture.ingest();
+    let now = at("nav-demo@worktree");
+    let code = fixture.code();
+    let call = select("src/gamma.rs:4:5");
+
+    let before = code.definition(&call, &then).unwrap();
+    let after = code.definition(&call, &now).unwrap();
+    assert_eq!(bound(&before), "src/alpha.rs:2:8-2:14");
+    assert_eq!(bound(&after), "src/beta.rs:2:8-2:14");
+    // One occurrence entity, two binding entities, each with its own reads.
+    assert_eq!(
+        before.spot.as_ref().unwrap().id,
+        after.spot.as_ref().unwrap().id
+    );
+    assert_ne!(before.answers[0].binding, after.answers[0].binding);
+    assert!(before.answers[0]
+        .reads
+        .contains(&"src/middle.rs".to_owned()));
+
+    let called = |filter: &Filter, position: &str| -> Vec<String> {
+        code.references(&select(position), filter)
+            .unwrap()
+            .references
+            .into_iter()
+            .map(|r| r.spot.site.label())
+            .filter(|label| label.starts_with("src/gamma.rs"))
+            .collect()
+    };
+    let gamma_refs = vec!["src/gamma.rs:1:20-1:26", "src/gamma.rs:4:5-4:11"];
+    assert_eq!(called(&then, "src/alpha.rs:2:8"), gamma_refs);
+    assert!(called(&now, "src/alpha.rs:2:8").is_empty());
+    assert_eq!(called(&now, "src/beta.rs:2:8"), gamma_refs);
+    assert!(called(&then, "src/beta.rs:2:8").is_empty());
 }
 
 #[test]
-fn unresolved_and_wrong_inputs_say_so() {
-    let fixture = Fixture::new();
+fn reads_after_reopening_resolve_nothing() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Fixture::new(demo());
     fixture.ingest();
-    let filter = at(&format!("nav-demo@{}", &fixture.head()[..8]));
+    let filter = fixture.at_head();
+    let resolved_at_ingest = RESOLUTIONS.load(Ordering::SeqCst);
+    assert!(resolved_at_ingest > 0);
+
+    // A fresh store open, as a separate process would make.
+    let code = fixture.code();
+    let def = code
+        .definition(&select("src/gamma.rs:4:5"), &filter)
+        .unwrap();
+    let refs = code
+        .references(&select("src/beta.rs:2:8"), &filter)
+        .unwrap();
+    assert_eq!(bound(&def), "src/alpha.rs:2:8-2:14");
+    assert_eq!(refs.references.len(), 6);
+    assert_eq!(
+        RESOLUTIONS.load(Ordering::SeqCst),
+        resolved_at_ingest,
+        "a query ran the resolver"
+    );
+}
+
+#[test]
+fn unresolved_negative_and_wrong_inputs_say_so() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Fixture::new(demo());
+    fixture.ingest();
+    let filter = fixture.at_head();
     let code = fixture.code();
 
     // A method of the same name is not bound to the free function.
     let method = code
         .definition(&select("src/epsilon.rs:16:11"), &filter)
         .unwrap();
-    assert!(matches!(
-        method.binding,
-        Some(Binding::Unresolved {
-            reason: Reason::Method,
-            ..
-        })
-    ));
+    assert_eq!(unresolved(&method), "method");
     let text = collect(|out| navigate::render::definition(&method, out));
     assert!(text.starts_with("UNRESOLVED (method)"), "{text}");
     println!("--- code def src/epsilon.rs:16:11\n{text}");
@@ -317,19 +423,22 @@ fn unresolved_and_wrong_inputs_say_so() {
     let local = code
         .definition(&select("src/epsilon.rs:12:5"), &filter)
         .unwrap();
-    assert!(matches!(local.binding, Some(Binding::Local { .. })));
-
-    // Whitespace is not an occurrence; the line's identifiers are offered.
-    let blank = code
-        .definition(&select("src/gamma.rs:4:1"), &filter)
-        .unwrap();
-    assert!(blank.binding.is_none());
+    assert_eq!(local.declaration().unwrap().kind, "local");
     assert_eq!(
-        blank.on_line,
-        vec![(5, "helper".to_owned()), (12, "x".to_owned())]
+        local.declaration().unwrap().site.label(),
+        "src/epsilon.rs:11:17-11:23"
     );
 
-    // A path this revision does not hold, and an ambiguous revision.
+    // `u8` names no declaration of this revision, so nothing is stored there.
+    let std_type = code
+        .definition(&select("src/gamma.rs:3:15"), &filter)
+        .unwrap();
+    assert!(std_type.spot.is_none());
+    assert_eq!(std_type.on_line, vec![(8, "run".to_owned())]);
+    let text = collect(|out| navigate::render::definition(&std_type, out));
+    println!("--- code def src/gamma.rs:3:15\n{text}");
+
+    // A path this revision does not hold, and a malformed position.
     let missing = code
         .definition(&select("src/zeta.rs:1:1"), &filter)
         .unwrap_err();
@@ -338,4 +447,58 @@ fn unresolved_and_wrong_inputs_say_so() {
         "{missing}"
     );
     assert!(Selection::parse("src/gamma.rs:4").is_err());
+}
+
+#[test]
+fn a_scan_catalogued_before_bindings_existed_is_refused_until_re_ingested() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Fixture::new(demo());
+    // Catalogue the commit the way a pre-binding ingest did: scan, units,
+    // items, and no resolution.
+    let commit = fixture.head();
+    {
+        use faculties::code::{self as catalogue, extract, ingest::CodeImportWriter};
+        use faculties::schemas::code::Language;
+        use triblespace::prelude::blobencodings::UTF8String;
+        let mut writer = CodeImportWriter::open(&fixture.pile, Some(&fixture.key)).unwrap();
+        let scan_core = catalogue::scan_core(
+            catalogue::text_handle("nav-demo"),
+            catalogue::text_handle(&commit),
+        );
+        let scan = scan_core.root().unwrap();
+        let mut fragment = scan_core;
+        fragment +=
+            catalogue::scan_annotation(scan, faculties::clock::point_now().unwrap(), "commit");
+        let _ = fragment.put::<UTF8String, _>("nav-demo".to_owned());
+        let _ = fragment.put::<UTF8String, _>(commit.clone());
+        writer.stage_fragment(fragment).unwrap();
+        for (path, text) in demo() {
+            let language = Language::of_path(path).unwrap();
+            let extracted = extract::extract(&text, language);
+            let (fragment, unit) =
+                catalogue::unit_fragment("nav-demo", path, language, text.as_bytes(), &extracted);
+            writer.stage_fragment(fragment).unwrap();
+            writer
+                .stage_fragment(catalogue::scan_holds(scan, unit))
+                .unwrap();
+        }
+        writer.commit_unit().unwrap();
+        writer.close(Ok(())).unwrap();
+    }
+    let filter = fixture.at_head();
+    let refused = fixture
+        .code()
+        .definition(&select("src/gamma.rs:4:5"), &filter)
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("has no stored Rust bindings"),
+        "{refused}"
+    );
+
+    fixture.ingest();
+    let def = fixture
+        .code()
+        .definition(&select("src/gamma.rs:4:5"), &filter)
+        .unwrap();
+    assert_eq!(bound(&def), "src/alpha.rs:2:8-2:14");
 }
