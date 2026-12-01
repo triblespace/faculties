@@ -7005,6 +7005,7 @@ fn show_run(out: &mut String, name: &str, run: &RunView, whole: bool) {
 mod tests {
     mod hosted_rollover;
     mod occurrences;
+    mod signer_admission;
     mod spawn_declares;
 
     use super::*;
