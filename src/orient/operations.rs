@@ -343,6 +343,56 @@ impl Orient {
             ))
         })
     }
+    /// [`Self::poll`] for a caller whose delivery crosses a boundary it
+    /// cannot make atomic with the Presented commit, such as a provider
+    /// conversation. Before the consuming report reaches `out`, `claim` is
+    /// handed the exact receipts this observation will record once `out`
+    /// accepts it. An error from `claim` delivers nothing and records nothing.
+    /// A peeking poll records nothing and offers no claim.
+    pub fn poll_claimed(
+        &self,
+        persona: &str,
+        out: &mut Out<'_>,
+        claim: &mut dyn FnMut(&PresentationClaim) -> Result<()>,
+    ) -> Result<()> {
+        self.storage.with_store(|pile, signer, runtime| {
+            runtime.block_on(cmd_poll_claimed(
+                &self.storage,
+                pile,
+                signer,
+                Some(persona),
+                false,
+                self.health_max_age,
+                self.service_events_collection,
+                out,
+                Some(claim),
+            ))
+        })
+    }
+    /// Record exactly the receipts of `claim`, which an earlier claimed
+    /// delivery offered and whose report the caller has since established was
+    /// accepted. Nothing is observed again: a fresh poll would select whatever
+    /// is pending now, not the batch that was accepted. The claim's receipt
+    /// collection must still be the one this storage selects; otherwise
+    /// nothing is recorded. Receipts are intrinsic, so recording the same
+    /// claim again adds no receipt.
+    pub fn present(&self, claim: &PresentationClaim) -> Result<()> {
+        self.storage.with_store(|pile, signer, runtime| {
+            runtime.block_on(async {
+                let receipts = ReceiptSource::open(&self.storage, pile, signer).await?;
+                if receipts.source.handle() != claim.collection {
+                    return Err(ReceiptRouteWithdrawn.into());
+                }
+                save_presentations(
+                    pile,
+                    signer,
+                    receipts.source,
+                    claim.observer,
+                    claim.events.iter().copied(),
+                )
+            })
+        })
+    }
     /// One persona's attention set as it stands, nothing consumed: every
     /// event Orient would show it, each with the `News:` text a report gives
     /// it, receipts neither read nor written. For a consumer that keeps
@@ -418,6 +468,7 @@ impl Orient {
             deadline,
             &super::delivery::OwnerStop::Signals,
             out,
+            None,
         )
         .map(drop)
     }
@@ -430,6 +481,7 @@ impl Orient {
         deadline: Option<Instant>,
         stop: &super::delivery::OwnerStop,
         out: &mut Out<'_>,
+        claim: Option<&mut dyn FnMut(&PresentationClaim) -> Result<()>>,
     ) -> Result<super::delivery::OwnerExit> {
         use super::delivery::{OwnerExit, OwnerStop};
         self.storage.with_store(|pile, signer, runtime| {
@@ -459,6 +511,7 @@ impl Orient {
                     result = cmd_observe(
                         &self.storage, pile, signer, self.storage.path(), Some(persona), options,
                         self.health_max_age, self.service_events_collection, true, deadline, out,
+                        claim,
                     ) => result.map(|()| OwnerExit::Deadline),
                 };
                 match result {
@@ -4747,6 +4800,44 @@ fn news_line(query: &OrientQuery<'_>, event: &AttentionEvent) -> String {
     }
 }
 
+/// Reborrow an optional claim hook for one call, keeping the hook usable
+/// across the loop's later calls.
+fn reborrow_claim<'s>(
+    claim: &'s mut Option<&mut dyn FnMut(&PresentationClaim) -> Result<()>>,
+) -> Option<&'s mut dyn FnMut(&PresentationClaim) -> Result<()>> {
+    match claim {
+        Some(hook) => Some(&mut **hook),
+        None => None,
+    }
+}
+
+/// The receipt collection a claim was prepared for is no longer the one this
+/// storage selects; nothing was recorded, and the delivery stays held.
+#[derive(Debug)]
+pub struct ReceiptRouteWithdrawn;
+impl std::fmt::Display for ReceiptRouteWithdrawn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "Orient receipt collection is no longer the one the claim was prepared for; nothing recorded",
+        )
+    }
+}
+impl std::error::Error for ReceiptRouteWithdrawn {}
+
+/// The exact Presented receipts a consuming delivery records once its report
+/// is accepted: the persona it was prepared for, the receipt collection
+/// selected for that observation, and the event identities, health episodes
+/// and ordinary events alike. A caller keeps it beside its own record of the
+/// report's outcome, so an accepted report whose receipt commit never
+/// happened can be recorded later with [`Orient::present`] rather than
+/// observed and delivered again.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PresentationClaim {
+    pub observer: Id,
+    pub collection: CollectionHandle,
+    pub events: Vec<Id>,
+}
+
 enum News {
     Quiet,
     /// `text` is the [`NewsForm::Report`] form, `stream` the
@@ -4965,6 +5056,46 @@ async fn apply_prepared_news<S: FacultyAccess>(
     output: &mut Out<'_>,
     on_delivery: &mut dyn FnMut(&mut S, &SigningKey, super::delivery::DeliveryNotice),
 ) -> Result<()> {
+    apply_prepared_news_claimed(
+        pile,
+        signer,
+        collection,
+        peek,
+        prepared,
+        prefix,
+        form,
+        output,
+        on_delivery,
+        None,
+        false,
+    )
+    .await
+}
+
+/// [`apply_prepared_news`], handing `on_claim` the exact receipts it will
+/// record after acceptance, before any byte of the report reaches `output`.
+/// With `host_records`, the caller records them itself ([`Orient::present`])
+/// once it has established acceptance, so none are committed here: a host
+/// whose acceptance is a later confirmation, not the sink's return.
+#[allow(clippy::too_many_arguments)]
+async fn apply_prepared_news_claimed<S: FacultyAccess>(
+    pile: &mut S,
+    signer: &SigningKey,
+    collection: Collection<SimpleArchive>,
+    peek: bool,
+    prepared: &News,
+    prefix: &str,
+    form: NewsForm,
+    output: &mut Out<'_>,
+    on_delivery: &mut dyn FnMut(&mut S, &SigningKey, super::delivery::DeliveryNotice),
+    mut on_claim: Option<&mut dyn FnMut(&PresentationClaim) -> Result<()>>,
+    host_records: bool,
+) -> Result<()> {
+    if host_records && !prefix.is_empty() {
+        // A habit report has no event ids a claim could carry; a claimed
+        // owner is passive, so this is a caller error, not news to drop.
+        bail!("a host-recorded Orient delivery carries no habit report");
+    }
     match prepared {
         News::Report {
             recipient,
@@ -4983,6 +5114,16 @@ async fn apply_prepared_news<S: FacultyAccess>(
             } else {
                 None
             };
+            if host_records && receipt_collection.is_none() {
+                bail!("a host-recorded Orient delivery must consume (no peek)");
+            }
+            if let (Some(collection), Some(on_claim)) = (receipt_collection, on_claim.as_mut()) {
+                on_claim(&PresentationClaim {
+                    observer: *recipient,
+                    collection: collection.handle(),
+                    events: events.clone(),
+                })?;
+            }
             let mut complete = String::with_capacity(prefix.len() + text.len());
             complete.push_str(prefix);
             complete.push_str(text);
@@ -4990,7 +5131,7 @@ async fn apply_prepared_news<S: FacultyAccess>(
                 on_delivery(pile, signer, notice)
             })
             .await?;
-            if let Some(collection) = receipt_collection {
+            if let Some(collection) = receipt_collection.filter(|_| !host_records) {
                 // Observation bytes stay frozen; Presented time is after the
                 // accepted output. A failed receipt commit never replays here.
                 let fragment = orient_model::receipt_fragment(
@@ -5027,6 +5168,32 @@ async fn cmd_poll(
     service_events_collection: Option<CollectionHandle>,
     output: &mut Out<'_>,
 ) -> Result<()> {
+    cmd_poll_claimed(
+        routing,
+        pile,
+        signer,
+        persona,
+        peek,
+        health_max_age,
+        service_events_collection,
+        output,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_poll_claimed(
+    routing: &Storage,
+    pile: &mut impl FacultyAccess,
+    signer: &SigningKey,
+    persona: Option<&str>,
+    peek: bool,
+    health_max_age: Duration,
+    service_events_collection: Option<CollectionHandle>,
+    output: &mut Out<'_>,
+    mut claim: Option<&mut dyn FnMut(&PresentationClaim) -> Result<()>>,
+) -> Result<()> {
     let Some(input) = persona else {
         bail!("poll requires a persona (pass --persona <label-or-hex> or set $PERSONA)");
     };
@@ -5035,7 +5202,20 @@ async fn cmd_poll(
             .await?
             .with_service_events(pile, signer, service_events_collection)
             .await?;
-        if health.poll(pile, signer, input, peek, output).await?.0 {
+        if health
+            .poll_in_claimed(
+                pile,
+                signer,
+                input,
+                peek,
+                NewsForm::Report,
+                output,
+                reborrow_claim(&mut claim),
+                false,
+            )
+            .await?
+            .0
+        {
             return Ok(());
         }
         let sources = OrientSources::open(routing, pile, signer, false).await?;
@@ -5070,7 +5250,7 @@ async fn cmd_poll(
                 output.note(note.clone())?;
             }
         }
-        apply_prepared_news(
+        apply_prepared_news_claimed(
             pile,
             signer,
             sources.presentations.source,
@@ -5080,6 +5260,8 @@ async fn cmd_poll(
             NewsForm::Report,
             output,
             &mut |_, _, _| {},
+            reborrow_claim(&mut claim),
+            false,
         )
         .await?;
         Ok(())
@@ -5684,6 +5866,7 @@ async fn cmd_wait(
         false,
         None,
         output,
+        None,
     )
     .await
 }
@@ -5703,6 +5886,7 @@ async fn cmd_observe(
     continuous: bool,
     deadline: Option<Instant>,
     output: &mut Out<'_>,
+    claim: Option<&mut dyn FnMut(&PresentationClaim) -> Result<()>>,
 ) -> Result<()> {
     let outcome = observe_wait(
         routing,
@@ -5716,6 +5900,7 @@ async fn cmd_observe(
         continuous,
         deadline,
         output,
+        claim,
         #[cfg(test)]
         None,
     )
@@ -5738,8 +5923,10 @@ async fn observe_wait(
     continuous: bool,
     deadline: Option<Instant>,
     output: &mut Out<'_>,
+    mut claim: Option<&mut dyn FnMut(&PresentationClaim) -> Result<()>>,
     #[cfg(test)] quiet_snapshot: Option<&next::quiet_snapshot_test::Rendezvous>,
 ) -> Result<WaitOutcome> {
+    let host_records = claim.is_some();
     use futures_util::FutureExt;
     let Some(persona_input) = persona else {
         bail!("wait requires a persona (pass --persona <label-or-hex> or set $PERSONA)");
@@ -5779,7 +5966,16 @@ async fn observe_wait(
         let sources = loop {
             routing.validate_workspace_at(pile, signer.verifying_key())?;
             let (fired, deadline) = health
-                .poll_in(pile, signer, persona_input, false, form, output)
+                .poll_in_claimed(
+                    pile,
+                    signer,
+                    persona_input,
+                    false,
+                    form,
+                    output,
+                    reborrow_claim(&mut claim),
+                    host_records,
+                )
                 .await?;
             next_health_change = deadline;
             if fired && !continuous {
@@ -5804,7 +6000,16 @@ async fn observe_wait(
         let initial = loop {
             routing.validate_workspace_at(pile, signer.verifying_key())?;
             let (fired, deadline) = health
-                .poll_in(pile, signer, persona_input, false, form, output)
+                .poll_in_claimed(
+                    pile,
+                    signer,
+                    persona_input,
+                    false,
+                    form,
+                    output,
+                    reborrow_claim(&mut claim),
+                    host_records,
+                )
                 .await?;
             next_health_change = deadline;
             if fired && !continuous {
@@ -6090,7 +6295,7 @@ async fn observe_wait(
                 output.note(note.clone())?;
             }
         }
-        apply_prepared_news(
+        apply_prepared_news_claimed(
             pile,
             signer,
             sources.presentations.source,
@@ -6100,6 +6305,8 @@ async fn observe_wait(
             form,
             output,
             &mut health::path_observer(health.news_path_target()),
+            reborrow_claim(&mut claim),
+            host_records,
         )
         .await?;
         commit_habit_receipts(
@@ -6140,7 +6347,16 @@ async fn observe_wait(
                     .await?;
             }
             let (fired, deadline) = health
-                .poll_in(pile, signer, persona_input, false, form, output)
+                .poll_in_claimed(
+                    pile,
+                    signer,
+                    persona_input,
+                    false,
+                    form,
+                    output,
+                    reborrow_claim(&mut claim),
+                    host_records,
+                )
                 .await?;
             next_health_change = deadline;
             if fired && !continuous {
@@ -6251,7 +6467,7 @@ async fn observe_wait(
                                 output.note(note.clone())?;
                             }
                         }
-                        apply_prepared_news(
+                        apply_prepared_news_claimed(
                             pile,
                             signer,
                             sources.presentations.source,
@@ -6261,6 +6477,8 @@ async fn observe_wait(
                             form,
                             output,
                             &mut health::path_observer(health.news_path_target()),
+                            reborrow_claim(&mut claim),
+                            host_records,
                         )
                         .await?;
                         commit_habit_receipts(
@@ -10777,6 +10995,7 @@ mod tests {
                         true,
                         deadline,
                         &mut Out::new(&mut emit),
+                        None,
                     ),
                 )
                 .await
@@ -10939,6 +11158,7 @@ mod tests {
                     true,
                     None,
                     &mut Out::new(&mut emit),
+                    None,
                 ),
             )
             .await

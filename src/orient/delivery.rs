@@ -485,6 +485,9 @@ pub fn run_callback_owner(
         .transpose()?;
     let persona_id = orient.resolve_persona(persona)?;
     let _lock = OwnerLock::acquire(owner_dir, orient.pile_path(), persona_id)?;
+    // A delivery another owner here offered and nobody settled or released
+    // is not Presented, so this owner would select and deliver it again.
+    super::ledger::DeliveryLedger::refuse_if_held(owner_dir, orient.pile_path(), persona_id)?;
     let mut retry = RetryPolicy::new(callback.retry_known_not_submitted, deadline);
     let cancel = match &stop {
         OwnerStop::Cancel(cancel) => Some(cancel.clone()),
@@ -539,6 +542,150 @@ pub fn run_callback_owner(
         deadline,
         &stop,
         &mut crate::out::Out::new(&mut deliver),
+        None,
+    )
+}
+
+/// The consuming CLI paths (`orient wait`, `poll`) honour this host's
+/// delivery ledger in the default owner directory, as the callback owner
+/// does: while a claimed delivery for (pile, persona) is unresolved here they
+/// refuse rather than present its events again. A host with no ledger at all
+/// pays one directory listing and resolves nothing.
+pub fn refuse_if_held_here(orient: &super::Orient, persona: &str) -> Result<()> {
+    let owner_dir = default_owner_dir()?;
+    let any_ledger = match std::fs::read_dir(&owner_dir) {
+        Ok(items) => items
+            .filter_map(|item| item.ok())
+            .any(|item| item.file_name().to_string_lossy().ends_with(".deliveries")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error).with_context(|| format!("list {}", owner_dir.display())),
+    };
+    if !any_ledger {
+        return Ok(());
+    }
+    let persona = orient.resolve_persona(persona)?;
+    super::ledger::DeliveryLedger::refuse_if_held(&owner_dir, orient.pile_path(), persona)
+}
+
+/// One complete report offered to a bound conversation: its minted delivery
+/// id, the exact text and the exact selected events.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaimedReport {
+    pub delivery: triblespace::prelude::Id,
+    pub report: String,
+    pub events: Vec<triblespace::prelude::Id>,
+}
+
+/// The transport side of a claimed owner.
+pub trait ClaimedTransport {
+    /// Refuse a report before anything is claimed (its frame is too large,
+    /// the binding was revoked). Nothing has been written or sent.
+    fn admit(&mut self, report: &ClaimedReport) -> Result<()>;
+    /// Send an admitted report, already durably offered. The receiver fires
+    /// once a confirmation has settled it; dropping its sender (the stream
+    /// ended) leaves the delivery uncertain and ends the owner run.
+    fn send(&mut self, report: ClaimedReport) -> Result<tokio::sync::oneshot::Receiver<()>>;
+}
+
+/// Own `binding.persona`'s notifications on this pile for one bound
+/// conversation, as [`run_callback_owner`] does for a callback: the same
+/// owner lock, observation and selection. Each complete report is offered in
+/// `ledger` before any byte reaches `transport`, and the owner waits until a
+/// confirmation settles it ([`super::ledger::DeliveryLedger::settle`], which
+/// records the receipts) before it selects again. Passive only: a habit
+/// report carries no events a claim could name, so `evaluate_habits` must be
+/// false. Refuses with [`super::ledger::HeldDeliveries`] while anything is
+/// offered and unresolved for this persona here.
+pub fn run_claimed_owner(
+    orient: &super::Orient,
+    binding: &super::ledger::Binding,
+    ledger: &super::ledger::DeliveryLedger,
+    transport: &mut dyn ClaimedTransport,
+    options: &OwnerOptions,
+    owner_dir: &std::path::Path,
+    stop: OwnerStop,
+) -> Result<OwnerExit> {
+    use super::ledger::{DeliveryEntry, DeliveryLedger, DeliveryState};
+    use std::cell::RefCell;
+    if options.evaluate_habits {
+        anyhow::bail!("a claimed Orient owner is passive: evaluate_habits must be false");
+    }
+    let deadline = options
+        .run_for
+        .map(|duration| {
+            Instant::now()
+                .checked_add(duration)
+                .context("Orient run-for deadline is out of range")
+        })
+        .transpose()?;
+    let persona = binding.persona;
+    let _lock = OwnerLock::acquire(owner_dir, orient.pile_path(), persona)?;
+    if ledger.dir() != DeliveryLedger::path(owner_dir, orient.pile_path(), persona)? {
+        anyhow::bail!("the delivery ledger is not this persona's on this pile");
+    }
+    DeliveryLedger::refuse_if_held(owner_dir, orient.pile_path(), persona)?;
+    let claimed: RefCell<Option<super::PresentationClaim>> = RefCell::new(None);
+    let mut on_claim = |claim: &super::PresentationClaim| {
+        if claim.observer != persona {
+            anyhow::bail!("a claim for another persona reached this binding's owner");
+        }
+        *claimed.borrow_mut() = Some(claim.clone());
+        Ok(())
+    };
+    let mut deliver = |part| match part {
+        crate::out::Part::Text { text } => {
+            let claim = claimed
+                .borrow_mut()
+                .take()
+                .context("a claimed owner received a report without its claim")?;
+            let report = ClaimedReport {
+                delivery: *triblespace::prelude::genid(),
+                report: super::cli::prepare_daemon_report(&text, crate::clock::now()?)?,
+                events: claim.events.clone(),
+            };
+            transport.admit(&report)?;
+            ledger.offer(&DeliveryEntry {
+                delivery: report.delivery,
+                binding: binding.clone(),
+                claim,
+                report: report.report.clone(),
+                claimed_at: crate::clock::now()?.to_tai_seconds().floor() as i64,
+                state: DeliveryState::Offered,
+            })?;
+            let settled = transport.send(report)?;
+            Err(PreparedAcceptance::new(
+                settled,
+                triblespace::core::repo::async_store::AcquiringReadControl::new(None),
+            )
+            .into())
+        }
+        crate::out::Part::Note { text } => {
+            use std::io::Write;
+            writeln!(
+                std::io::stderr().lock(),
+                "{}",
+                crate::out::labelled_note(&text)
+            )?;
+            Ok(())
+        }
+        crate::out::Part::Image { .. }
+        | crate::out::Part::Audio { .. }
+        | crate::out::Part::Blob { .. } => {
+            anyhow::bail!("a claimed Orient owner delivers complete text reports only")
+        }
+    };
+    orient.daemon_until(
+        &format!("{persona:x}"),
+        &super::WaitOptions {
+            timeout: options.run_for,
+            poll_interval: options.poll_interval.max(Duration::from_millis(1)),
+            form: super::NewsForm::Report,
+            evaluate_habits: false,
+        },
+        deadline,
+        &stop,
+        &mut crate::out::Out::new(&mut deliver),
+        Some(&mut on_claim),
     )
 }
 

@@ -296,9 +296,28 @@ impl HealthSources {
         form: NewsForm,
         output: &mut Out<'_>,
     ) -> Result<(bool, Option<Epoch>)> {
+        self.poll_in_claimed(pile, signer, input, peek, form, output, None, false)
+            .await
+    }
+
+    /// [`Self::poll_in`], handing `claim` the exact receipts of a consuming
+    /// report before any of it is written; with `host_records` the caller
+    /// records them after its own acceptance (see `apply_prepared_news_claimed`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn poll_in_claimed(
+        &mut self,
+        pile: &mut impl FacultyAccess,
+        signer: &SigningKey,
+        input: &str,
+        peek: bool,
+        form: NewsForm,
+        output: &mut Out<'_>,
+        claim: Option<&mut dyn FnMut(&PresentationClaim) -> Result<()>>,
+        host_records: bool,
+    ) -> Result<(bool, Option<Epoch>)> {
         let (news, next_change) = self.prepare(pile, signer, input, output)?;
         let fired = matches!(news, News::Report { .. });
-        apply_prepared_news(
+        apply_prepared_news_claimed(
             pile,
             signer,
             self.presentations.source,
@@ -308,6 +327,8 @@ impl HealthSources {
             form,
             output,
             &mut path_observer(self.news_path_target()),
+            claim,
+            host_records,
         )
         .await?;
         Ok((fired, next_change))

@@ -19,6 +19,9 @@
 //! to identify or reply to a possibly truncated notification.
 
 pub mod catalog;
+pub mod delivery;
+#[cfg(all(test, unix))]
+mod delivery_tests;
 pub mod http;
 pub mod input;
 pub mod object;
@@ -64,8 +67,12 @@ pub trait Faculty {
 }
 
 impl<T: Faculty + ?Sized> Faculty for Arc<T> {
-    fn tools(&self) -> &[Tool] { (**self).tools() }
-    fn input_schema<'a>(&'a self, tool: &'a Tool) -> &'a str { (**self).input_schema(tool) }
+    fn tools(&self) -> &[Tool] {
+        (**self).tools()
+    }
+    fn input_schema<'a>(&'a self, tool: &'a Tool) -> &'a str {
+        (**self).input_schema(tool)
+    }
     fn call(&self, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()> {
         (**self).call(name, arguments, out)
     }
@@ -588,7 +595,10 @@ pub fn invoke_native(
         };
         parts.push(Part::Text { text: message });
     }
-    Ok(NativeResult { parts, is_error: failed })
+    Ok(NativeResult {
+        parts,
+        is_error: failed,
+    })
 }
 
 /// Run one validated tool call, bounding its encoded content to `budget`.
@@ -601,10 +611,16 @@ fn invoke(
 ) -> std::result::Result<String, RpcError> {
     let result = invoke_native(faculty, name, arguments, budget, cancelled)
         .map_err(|error| RpcError::params(&brief(&error)))?;
-    let content = result.parts.into_iter()
+    let content = result
+        .parts
+        .into_iter()
         .map(|part| encode_part(part, budget).expect("native collector checked encoded extent"))
-        .collect::<Vec<_>>().join(",");
-    Ok(format!("{{\"content\":[{content}],\"isError\":{}}}", result.is_error))
+        .collect::<Vec<_>>()
+        .join(",");
+    Ok(format!(
+        "{{\"content\":[{content}],\"isError\":{}}}",
+        result.is_error
+    ))
 }
 
 fn result_response(limits: Limits, id: &str, result: &str) -> Result<String> {
@@ -970,7 +986,9 @@ mod native_tests {
 
     struct Ordered;
     impl Faculty for Ordered {
-        fn tools(&self) -> &[Tool] { &[] }
+        fn tools(&self) -> &[Tool] {
+            &[]
+        }
         fn call(&self, _: &str, _: Bytes, out: &mut Out<'_>) -> Result<()> {
             out.text("first")?;
             out.note("second")?;
@@ -980,24 +998,56 @@ mod native_tests {
 
     #[test]
     fn native_invocation_preserves_part_order_and_operation_failure() {
-        let result = invoke_native(&Ordered, "test", Bytes::from(b"{}".to_vec()), 4096, &AtomicBool::new(false)).unwrap();
+        let result = invoke_native(
+            &Ordered,
+            "test",
+            Bytes::from(b"{}".to_vec()),
+            4096,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert!(result.is_error);
-        assert_eq!(result.parts, vec![
-            Part::Text { text: "first".to_owned() },
-            Part::Note { text: "second".to_owned() },
-            Part::Text { text: "third: operation failed".to_owned() },
-        ]);
+        assert_eq!(
+            result.parts,
+            vec![
+                Part::Text {
+                    text: "first".to_owned()
+                },
+                Part::Note {
+                    text: "second".to_owned()
+                },
+                Part::Text {
+                    text: "third: operation failed".to_owned()
+                },
+            ]
+        );
     }
 
     #[test]
     fn native_invocation_cancellation_precedes_handler_side_effects() {
         struct MustNotRun;
         impl Faculty for MustNotRun {
-            fn tools(&self) -> &[Tool] { &[] }
-            fn call(&self, _: &str, _: Bytes, _: &mut Out<'_>) -> Result<()> { panic!("handler ran") }
+            fn tools(&self) -> &[Tool] {
+                &[]
+            }
+            fn call(&self, _: &str, _: Bytes, _: &mut Out<'_>) -> Result<()> {
+                panic!("handler ran")
+            }
         }
-        let result = invoke_native(&MustNotRun, "test", Bytes::from(b"{}".to_vec()), 4096, &AtomicBool::new(true)).unwrap();
+        let result = invoke_native(
+            &MustNotRun,
+            "test",
+            Bytes::from(b"{}".to_vec()),
+            4096,
+            &AtomicBool::new(true),
+        )
+        .unwrap();
         assert!(result.is_error);
-        assert_eq!(result.parts, vec![Part::Text { text: "MCP request was cancelled before invocation".to_owned() }]);
+        assert_eq!(
+            result.parts,
+            vec![Part::Text {
+                text: "MCP request was cancelled before invocation".to_owned()
+            }]
+        );
     }
 }

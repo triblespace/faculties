@@ -1,0 +1,437 @@
+//! Wire v1 over a real loopback endpoint, on scratch piles and scratch
+//! signers only, with an injected test authority. Raw sockets: nothing here
+//! trusts a client library to frame or retry.
+use super::delivery::{Binding, Delivery, DeliveryAuthority, DeliveryRefused};
+use super::http::{Config, Endpoint};
+use crate::orient::owner_tests::{Fixture, BODY};
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use triblespace::prelude::*;
+
+struct TestAuthority {
+    pile: std::path::PathBuf,
+    key: std::path::PathBuf,
+    bindings: HashMap<&'static str, Binding>,
+    revoked: Mutex<HashSet<&'static str>>,
+}
+
+impl DeliveryAuthority for TestAuthority {
+    fn resolve(&self, credential: &str) -> Result<Binding, DeliveryRefused> {
+        let (name, binding) = self
+            .bindings
+            .iter()
+            .find(|(name, _)| **name == credential)
+            .ok_or(DeliveryRefused::Unknown)?;
+        if self.revoked.lock().unwrap().contains(name) {
+            return Err(DeliveryRefused::Revoked);
+        }
+        Ok(binding.clone())
+    }
+    fn open(&self, _: &Binding) -> anyhow::Result<crate::orient::Orient> {
+        Ok(crate::orient::Orient::new(
+            self.pile.clone(),
+            Some(self.key.clone()),
+        ))
+    }
+}
+
+const CRED_A: &str = "scratch-credential-run-a-000000000000";
+const CRED_B: &str = "scratch-credential-run-b-000000000000";
+const CRED_BEA: &str = "scratch-credential-bea-0000000000000";
+
+struct Node {
+    f: Fixture,
+    addr: SocketAddr,
+    authority: Arc<TestAuthority>,
+    delivery: Delivery,
+    a: Binding,
+    _stop: tokio::sync::oneshot::Sender<()>,
+}
+
+fn node() -> Node {
+    let f = Fixture::new();
+    let binding = |persona, run| Binding {
+        id: *ufoid(),
+        workspace: Id::new([9; 16]).unwrap(),
+        persona,
+        run,
+        conversation: "scratch-conversation".to_owned(),
+    };
+    let a = binding(f.ada, *ufoid());
+    let b = binding(f.ada, *ufoid());
+    let bea = binding(f.bea, *ufoid());
+    let authority = Arc::new(TestAuthority {
+        pile: f.pile.clone(),
+        key: f.key.clone(),
+        bindings: HashMap::from([(CRED_A, a.clone()), (CRED_B, b), (CRED_BEA, bea)]),
+        revoked: Mutex::default(),
+    });
+    let delivery = Delivery::new(authority.clone(), f.path("owners"));
+    let endpoint = Endpoint::bind(
+        Config::app_loopback("127.0.0.1:0".parse().unwrap()).with_delivery(delivery.clone()),
+    )
+    .unwrap();
+    let addr = endpoint.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        let _ = endpoint.serve_until(&[], async move {
+            let _ = stopped.await;
+        });
+    });
+    Node {
+        f,
+        addr,
+        authority,
+        delivery,
+        a,
+        _stop: stop,
+    }
+}
+
+fn request(
+    addr: SocketAddr,
+    method: &str,
+    headers: &[String],
+    body: &str,
+) -> (u16, String, String) {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let mut head = format!("{method} / HTTP/1.1\r\nHost: {addr}\r\n");
+    for header in headers {
+        head.push_str(header);
+        head.push_str("\r\n");
+    }
+    head.push_str(&format!(
+        "Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    ));
+    stream.write_all(head.as_bytes()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let status = response[9..12].parse().unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    (status, head.to_ascii_lowercase(), body.to_owned())
+}
+
+fn json_headers(credential: Option<&str>, session: Option<&str>) -> Vec<String> {
+    let mut headers = vec![
+        "Content-Type: application/json".to_owned(),
+        "Accept: application/json, text/event-stream".to_owned(),
+    ];
+    if let Some(credential) = credential {
+        headers.push(format!("erlkonig-delivery-credential: {credential}"));
+    }
+    if let Some(session) = session {
+        headers.push(format!("Mcp-Session-Id: {session}"));
+        headers.push("MCP-Protocol-Version: 2025-06-18".to_owned());
+    }
+    headers
+}
+
+const INIT_DELIVERY: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"experimental":{"erlkonig/delivery":{}}},"clientInfo":{"name":"t","version":"0"}}}"#;
+
+/// Initialize; the session id and whether delivery was echoed.
+fn initialize(addr: SocketAddr, credential: Option<&str>) -> (String, bool) {
+    let (status, head, body) =
+        request(addr, "POST", &json_headers(credential, None), INIT_DELIVERY);
+    assert_eq!(status, 200, "{body}");
+    let session = head
+        .lines()
+        .find_map(|line| line.strip_prefix("mcp-session-id: "))
+        .unwrap()
+        .to_owned();
+    let echoed = body.contains(r#""experimental":{"erlkonig/delivery":{}}"#);
+    let initialized = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    let (status, _, _) = request(
+        addr,
+        "POST",
+        &json_headers(credential, Some(&session)),
+        initialized,
+    );
+    assert_eq!(status, 202);
+    (session, echoed)
+}
+
+fn confirm(
+    addr: SocketAddr,
+    credential: &str,
+    session: &str,
+    delivery: &str,
+) -> (u16, serde_json::Value) {
+    let body = format!(
+        r#"{{"jsonrpc":"2.0","id":7,"method":"erlkonig/delivery/confirm","params":{{"delivery":"{delivery}"}}}}"#
+    );
+    let (status, _, body) = request(
+        addr,
+        "POST",
+        &json_headers(Some(credential), Some(session)),
+        &body,
+    );
+    (
+        status,
+        serde_json::from_str(&body).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+/// A held-open GET and the SSE events read from it.
+struct Sse {
+    stream: TcpStream,
+    buf: Vec<u8>,
+    status: u16,
+}
+
+fn open(addr: SocketAddr, credential: &str, session: &str, extra: &[&str]) -> Sse {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let mut head = format!(
+        "GET / HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\nerlkonig-delivery-credential: {credential}\r\nMcp-Session-Id: {session}\r\nMCP-Protocol-Version: 2025-06-18\r\n"
+    );
+    for header in extra {
+        head.push_str(header);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).unwrap();
+    let mut sse = Sse {
+        stream,
+        buf: Vec::new(),
+        status: 0,
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while sse.status == 0 && Instant::now() < deadline {
+        sse.fill();
+        if sse.buf.len() >= 12 {
+            sse.status = String::from_utf8_lossy(&sse.buf[9..12]).parse().unwrap();
+        }
+    }
+    sse
+}
+
+impl Sse {
+    fn fill(&mut self) {
+        let mut chunk = [0_u8; 65536];
+        match self.stream.read(&mut chunk) {
+            Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    /// The next event: its `id:` and its data JSON.
+    fn next(&mut self, within: Duration) -> Option<(Option<String>, serde_json::Value)> {
+        let deadline = Instant::now() + within;
+        loop {
+            let text = String::from_utf8_lossy(&self.buf).into_owned();
+            if let Some(at) = text.find("data: ") {
+                if let Some(end) = text[at..].find("\n\n") {
+                    let event_start = text[..at]
+                        .rfind("id: ")
+                        .filter(|id| !text[*id..at].contains("\n\n"));
+                    let id = event_start.map(|start| text[start + 4..at].trim().to_owned());
+                    let data = serde_json::from_str(&text[at + 6..at + end]).unwrap();
+                    let consumed = text[..at + end + 2].len();
+                    self.buf.drain(..consumed);
+                    return Some((id, data));
+                }
+            }
+            if Instant::now() > deadline {
+                return None;
+            }
+            self.fill();
+        }
+    }
+}
+
+#[test]
+fn a_bound_session_receives_one_complete_report_and_settles_it_once() {
+    let n = node();
+    // Without a credential the session is tools-only and GET stays 405.
+    let (plain, echoed) = initialize(n.addr, None);
+    assert!(!echoed);
+    let (status, _, _) = request(
+        n.addr,
+        "GET",
+        &[
+            format!("Mcp-Session-Id: {plain}"),
+            "Accept: text/event-stream".into(),
+        ],
+        "",
+    );
+    assert_eq!(status, 405);
+
+    let (session, echoed) = initialize(n.addr, Some(CRED_A));
+    assert!(echoed, "the capability is echoed exactly");
+    let mut sse = open(n.addr, CRED_A, &session, &[]);
+    assert_eq!(sse.status, 200);
+    let (id, news) = sse.next(Duration::from_secs(20)).expect("one news event");
+    assert_eq!(news["method"], "notifications/erlkonig/news");
+    let delivery = news["params"]["delivery"].as_str().unwrap().to_owned();
+    assert_eq!(id.as_deref(), Some(delivery.as_str()));
+    assert_eq!(delivery.len(), 32);
+    assert_eq!(delivery, delivery.to_ascii_lowercase());
+    assert_eq!(
+        news["params"]["events"],
+        serde_json::json!([format!("{:x}", n.f.event)])
+    );
+    assert!(news["params"]["report"].as_str().unwrap().contains(BODY));
+    assert!(
+        n.f.receipts().is_empty(),
+        "not Presented before confirmation"
+    );
+
+    // An ordinary request on the same session answers while the stream is open.
+    let list = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+    let (status, _, body) = request(
+        n.addr,
+        "POST",
+        &json_headers(Some(CRED_A), Some(&session)),
+        list,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"tools\""));
+    // A second stream for the same binding, from another session: refused.
+    let (other, _) = initialize(n.addr, Some(CRED_A));
+    assert_eq!(open(n.addr, CRED_A, &other, &[]).status, 409);
+
+    let (status, settled) = confirm(n.addr, CRED_A, &session, &delivery);
+    assert_eq!(status, 200);
+    assert_eq!(
+        settled["result"],
+        serde_json::json!({"settled": true, "already": false})
+    );
+    // A lost reply is answered by repeating the same confirmation.
+    let (_, again) = confirm(n.addr, CRED_A, &session, &delivery);
+    assert_eq!(
+        again["result"],
+        serde_json::json!({"settled": true, "already": true})
+    );
+    assert_eq!(n.f.receipts(), vec![Some(n.f.ada)], "exactly once, to ada");
+    assert!(
+        sse.next(Duration::from_millis(800)).is_none(),
+        "nothing else is news"
+    );
+    assert_eq!(n.delivery.health().len(), 1);
+}
+
+#[test]
+fn a_successor_or_a_revoked_credential_can_neither_confirm_nor_inspect() {
+    let n = node();
+    let (session, _) = initialize(n.addr, Some(CRED_A));
+    let mut sse = open(n.addr, CRED_A, &session, &[]);
+    let (_, news) = sse.next(Duration::from_secs(20)).unwrap();
+    let delivery = news["params"]["delivery"].as_str().unwrap().to_owned();
+
+    // The successor run's own session: an unknown delivery, nothing recorded.
+    let (successor, echoed) = initialize(n.addr, Some(CRED_B));
+    assert!(echoed);
+    let (status, answer) = confirm(n.addr, CRED_B, &successor, &delivery);
+    assert_eq!(status, 200);
+    assert_eq!(answer["error"]["code"], -32602, "{answer}");
+    // Another credential on A's session: refused outright.
+    let (status, _) = confirm(n.addr, CRED_B, &session, &delivery);
+    assert_eq!(status, 403);
+    // Bea's binding never receives ada's report.
+    let (bea, _) = initialize(n.addr, Some(CRED_BEA));
+    let mut bea_stream = open(n.addr, CRED_BEA, &bea, &[]);
+    let (_, bea_news) = bea_stream.next(Duration::from_secs(20)).unwrap();
+    assert_ne!(bea_news["params"]["delivery"].as_str().unwrap(), delivery);
+
+    // Revoked: A's own credential can no longer confirm what it knows.
+    n.authority.revoked.lock().unwrap().insert(CRED_A);
+    let (status, _) = confirm(n.addr, CRED_A, &session, &delivery);
+    assert_eq!(status, 403);
+    assert!(!n.f.receipts().contains(&Some(n.f.ada)));
+}
+
+#[test]
+fn a_broken_stream_leaves_its_offer_held_and_a_reconnect_never_resends() {
+    let n = node();
+    let (session, _) = initialize(n.addr, Some(CRED_A));
+    let mut sse = open(n.addr, CRED_A, &session, &[]);
+    let (_, news) = sse.next(Duration::from_secs(20)).unwrap();
+    let delivery = news["params"]["delivery"].as_str().unwrap().to_owned();
+    drop(sse); // the connection breaks before any confirmation
+
+    // Wait for the stream's registration to end.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !n.delivery.health().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let held = n.delivery.held(&n.f.pile, n.f.ada).unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(
+        (held[0].binding, held[0].in_flight),
+        (n.a.id, false),
+        "uncertain, named by binding"
+    );
+
+    // The same binding reconnects, with and without Last-Event-ID: held, not
+    // resent, and its own delivery is named.
+    for extra in [vec![], vec![format!("Last-Event-ID: {delivery}")]] {
+        let (again, _) = initialize(n.addr, Some(CRED_A));
+        let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
+        let mut sse = open(n.addr, CRED_A, &again, &extra);
+        let (id, notice) = sse.next(Duration::from_secs(20)).unwrap();
+        assert_eq!(id, None);
+        assert_eq!(notice["method"], "notifications/erlkonig/held");
+        assert_eq!(notice["params"]["blocked"], false);
+        assert_eq!(
+            notice["params"]["deliveries"][0]["delivery"],
+            delivery.as_str()
+        );
+        assert_eq!(
+            notice["params"]["deliveries"][0]["events"],
+            serde_json::json!([format!("{:x}", n.f.event)])
+        );
+        assert!(
+            sse.next(Duration::from_millis(600)).is_none(),
+            "no news while held"
+        );
+        drop(sse);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !n.delivery.health().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    // The successor sees only that it is blocked: no ids, times or count.
+    let (successor, _) = initialize(n.addr, Some(CRED_B));
+    let mut sse = open(n.addr, CRED_B, &successor, &[]);
+    let (_, notice) = sse.next(Duration::from_secs(20)).unwrap();
+    assert_eq!(
+        notice["params"],
+        serde_json::json!({"deliveries": [], "blocked": true})
+    );
+    drop(sse);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !n.delivery.health().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // The bridge had flushed it before the break: its confirmation on a new
+    // session of the same binding settles it, once; then delivery resumes.
+    let (again, _) = initialize(n.addr, Some(CRED_A));
+    let (_, settled) = confirm(n.addr, CRED_A, &again, &delivery);
+    assert_eq!(
+        settled["result"],
+        serde_json::json!({"settled": true, "already": false})
+    );
+    assert_eq!(n.f.receipts(), vec![Some(n.f.ada)]);
+    assert!(n.delivery.held(&n.f.pile, n.f.ada).unwrap().is_empty());
+    let mut sse = open(n.addr, CRED_A, &again, &[]);
+    assert_eq!(sse.status, 200);
+    assert!(
+        sse.next(Duration::from_millis(800)).is_none(),
+        "settled is never redelivered"
+    );
+}

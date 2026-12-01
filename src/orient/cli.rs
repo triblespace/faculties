@@ -531,13 +531,15 @@ pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
             },
             out,
         ),
-        Command::Poll { peek } => orient.poll(
-            cli.persona.as_deref().ok_or_else(|| {
+        Command::Poll { peek } => {
+            let persona = cli.persona.as_deref().ok_or_else(|| {
                 anyhow!("poll requires a persona (pass --persona <label-or-hex> or set $PERSONA)")
-            })?,
-            peek,
-            out,
-        ),
+            })?;
+            if !peek {
+                super::delivery::refuse_if_held_here(&orient, persona)?;
+            }
+            orient.poll(persona, peek, out)
+        }
         Command::Baseline => {
             let persona = cli.persona.as_deref().ok_or_else(|| {
                 anyhow!(
@@ -560,18 +562,22 @@ pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
             target,
             poll_ms,
             stream: false,
-        } => orient.wait(
-            cli.persona.as_deref().ok_or_else(|| {
+        } => {
+            let persona = cli.persona.as_deref().ok_or_else(|| {
                 anyhow!("wait requires a persona (pass --persona <label-or-hex> or set $PERSONA)")
-            })?,
-            &WaitOptions {
-                timeout: parse_wait_target(target.as_ref())?,
-                poll_interval: Duration::from_millis(poll_ms.max(1)),
-                form: NewsForm::Report,
-                evaluate_habits: true,
-            },
-            out,
-        ),
+            })?;
+            super::delivery::refuse_if_held_here(&orient, persona)?;
+            orient.wait(
+                persona,
+                &WaitOptions {
+                    timeout: parse_wait_target(target.as_ref())?,
+                    poll_interval: Duration::from_millis(poll_ms.max(1)),
+                    form: NewsForm::Report,
+                    evaluate_habits: true,
+                },
+                out,
+            )
+        }
         Command::Wait {
             target,
             poll_ms,
@@ -585,6 +591,7 @@ pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
             // repeated one-shot waits run, without re-opening the pile.
             // A maintenance note is not news: the frontend delivers it as a
             // note, never as a line of the stream.
+            super::delivery::refuse_if_held_here(&orient, persona)?;
             orient.daemon(
                 persona,
                 &WaitOptions {

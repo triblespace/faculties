@@ -1,0 +1,625 @@
+//! Orient news delivered over MCP Streamable HTTP to one bound conversation
+//! (wire v1, Erlkönig goal d60905e7). Opt-in per endpoint and per session.
+//!
+//! Authority is injected: the host resolves a delivery credential, sent in
+//! its own header beside any node bearer, to the [`Binding`] it was issued for,
+//! and opens that binding's workspace. Faculties issues nothing and never
+//! trusts ids a client names. The credential is re-resolved at stream open,
+//! before every offer and at every confirmation, so revocation fences a live
+//! stream at its next step.
+//!
+//! The selector and the receipts are Orient's: the stream runs
+//! [`crate::orient::delivery::run_claimed_owner`], which writes each complete
+//! report into the host's delivery ledger before its first byte and waits for
+//! the confirmation. A confirmation settles exactly that delivery through the
+//! ledger, recording its receipts through the claim's original route.
+//!
+//! Wire: `initialize` asking `capabilities.experimental["erlkonig/delivery"]`
+//! with a resolvable credential gets the same capability echoed. `GET` on the
+//! session opens one SSE stream per binding. Each delivery is one event with
+//! `id: <delivery>` and a `notifications/erlkonig/news` notification
+//! `{delivery, report, events}`. While anything is held for the persona on
+//! this host, the stream instead opens with `notifications/erlkonig/held`
+//! `{deliveries (this binding's own), blocked}` and delivers no news.
+//! `erlkonig/delivery/confirm {delivery}` answers `{settled: true, already}`.
+//! There is no release over MCP: reconciliation is the host operator's.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll};
+
+use anyhow::{bail, Context, Result};
+use axum::body::{Body, Bytes};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use tokio::sync::{mpsc, oneshot};
+use triblespace::prelude::Id;
+use zeroize::Zeroizing;
+
+pub use crate::orient::ledger::Binding;
+use crate::orient::ledger::{DeliveryLedger, Settlement, UnknownDelivery};
+
+/// The request header carrying the delivery credential. Sensitive: never
+/// logged, never echoed, never part of a URL.
+pub const CREDENTIAL_HEADER: &str = "erlkonig-delivery-credential";
+pub const CAPABILITY: &str = "erlkonig/delivery";
+pub const NEWS_METHOD: &str = "notifications/erlkonig/news";
+pub const HELD_METHOD: &str = "notifications/erlkonig/held";
+pub const CONFIRM_METHOD: &str = "erlkonig/delivery/confirm";
+/// JSON-RPC error: the receipt route the claim was prepared for is withdrawn.
+pub const ROUTE_WITHDRAWN: i64 = -32010;
+
+/// Why a credential gives no binding. Carries no credential material.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeliveryRefused {
+    Unknown,
+    Revoked,
+}
+
+/// The host's authority, injected. `resolve` answers what a presented
+/// credential is bound to now; `open` opens exactly that binding's workspace.
+pub trait DeliveryAuthority: Send + Sync + 'static {
+    fn resolve(&self, credential: &str) -> std::result::Result<Binding, DeliveryRefused>;
+    fn open(&self, binding: &Binding) -> Result<crate::orient::Orient>;
+}
+
+/// One endpoint's delivery state: the authority, where ledgers live, which
+/// session negotiated which binding, the live stream per binding and the
+/// offers waiting for their confirmation.
+#[derive(Clone)]
+pub struct Delivery {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    authority: Arc<dyn DeliveryAuthority>,
+    ledger_dir: PathBuf,
+    poll_interval: std::time::Duration,
+    state: Mutex<Hub>,
+}
+
+#[derive(Default)]
+struct Hub {
+    sessions: HashMap<String, Binding>,
+    /// Binding id to the session holding its stream and its owner's stop.
+    streams: HashMap<Id, LiveStream>,
+    /// Delivery id to the waiting owner's acceptance.
+    waiters: HashMap<Id, (Id, oneshot::Sender<()>)>,
+}
+
+struct LiveStream {
+    session: String,
+    cancel: crate::orient::delivery::OwnerCancel,
+    held: bool,
+}
+
+/// One live or held stream, for the host's delivery health.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StreamHealth {
+    pub binding: Id,
+    pub held: bool,
+    pub in_flight: usize,
+}
+
+/// One unresolved offer in a ledger, named for an operator's alert.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HeldDelivery {
+    pub delivery: Id,
+    pub binding: Id,
+    pub events: usize,
+    /// Seconds since it was offered.
+    pub age_secs: i64,
+    /// An owner here is waiting for it right now (in flight), rather than
+    /// it being uncertain with nobody left to confirm it.
+    pub in_flight: bool,
+}
+
+impl Delivery {
+    pub fn new(authority: Arc<dyn DeliveryAuthority>, ledger_dir: PathBuf) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                authority,
+                ledger_dir,
+                poll_interval: std::time::Duration::from_millis(250),
+                state: Mutex::new(Hub::default()),
+            }),
+        }
+    }
+
+    fn hub(&self) -> std::sync::MutexGuard<'_, Hub> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Live and held streams on this endpoint.
+    pub fn health(&self) -> Vec<StreamHealth> {
+        let hub = self.hub();
+        let mut out: Vec<_> = hub
+            .streams
+            .iter()
+            .map(|(binding, stream)| StreamHealth {
+                binding: *binding,
+                held: stream.held,
+                in_flight: hub.waiters.values().filter(|(b, _)| b == binding).count(),
+            })
+            .collect();
+        out.sort_by_key(|health| health.binding);
+        out
+    }
+
+    /// Every unresolved offer in this persona's ledger on `pile`, by binding
+    /// and age. Non-empty means delivery to this persona is stopped here: an
+    /// operator alert, never a quiet status.
+    pub fn held(&self, pile: &std::path::Path, persona: Id) -> Result<Vec<HeldDelivery>> {
+        let dir = DeliveryLedger::path(&self.inner.ledger_dir, pile, persona)?;
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let ledger = DeliveryLedger::open(&self.inner.ledger_dir, pile, persona)?;
+        let now = crate::clock::now()?.to_tai_seconds().floor() as i64;
+        let hub = self.hub();
+        Ok(ledger
+            .unresolved()?
+            .into_iter()
+            .map(|entry| HeldDelivery {
+                delivery: entry.delivery,
+                binding: entry.binding.id,
+                events: entry.claim.events.len(),
+                age_secs: now - entry.claimed_at,
+                in_flight: hub.waiters.contains_key(&entry.delivery),
+            })
+            .collect())
+    }
+
+    /// Resolve the request's credential. `None` without the header.
+    fn resolve(
+        &self,
+        headers: &HeaderMap,
+    ) -> Option<std::result::Result<Binding, DeliveryRefused>> {
+        let mut values = headers.get_all(CREDENTIAL_HEADER).iter();
+        let value = values.next()?;
+        if values.next().is_some() {
+            return Some(Err(DeliveryRefused::Unknown));
+        }
+        let credential = Zeroizing::new(value.to_str().ok()?.to_owned());
+        Some(self.inner.authority.resolve(&credential))
+    }
+
+    /// The binding an `initialize` may negotiate, read on the I/O side so the
+    /// worker never sees the credential.
+    pub(super) fn negotiable(&self, headers: &HeaderMap) -> Option<Binding> {
+        self.resolve(headers)?.ok()
+    }
+
+    /// Record a negotiated session. Called by the worker after it allocated
+    /// the session id.
+    pub(super) fn bind_session(&self, session: &str, binding: Binding) {
+        self.hub().sessions.insert(session.to_owned(), binding);
+    }
+
+    /// A session ended (DELETE or expiry). Its stream, if any, stops.
+    pub(super) fn end_session(&self, session: &str) {
+        let mut hub = self.hub();
+        hub.sessions.remove(session);
+        let ended: Vec<Id> = hub
+            .streams
+            .iter()
+            .filter(|(_, stream)| stream.session == session)
+            .map(|(binding, _)| *binding)
+            .collect();
+        for binding in ended {
+            if let Some(stream) = hub.streams.remove(&binding) {
+                stream.cancel.cancel();
+            }
+            hub.waiters.retain(|_, (owner, _)| *owner != binding);
+        }
+    }
+
+    /// Whether this session negotiated delivery.
+    pub(super) fn negotiated(&self, session: &str) -> bool {
+        self.hub().sessions.contains_key(session)
+    }
+
+    /// A streaming session is live, whatever its idle clock says.
+    pub(super) fn streaming(&self, session: &str) -> bool {
+        self.hub()
+            .streams
+            .values()
+            .any(|stream| stream.session == session)
+    }
+
+    /// The session's binding, if the credential presented now still resolves
+    /// to exactly it. Otherwise the HTTP refusal to answer with.
+    fn authorized(
+        &self,
+        headers: &HeaderMap,
+        session: Option<&str>,
+    ) -> std::result::Result<Binding, Response> {
+        let Some(session) = session else {
+            return Err(plain(StatusCode::BAD_REQUEST, "Mcp-Session-Id is required"));
+        };
+        let negotiated = self.hub().sessions.get(session).cloned();
+        let Some(negotiated) = negotiated else {
+            return Err(plain(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "This session did not negotiate delivery",
+            ));
+        };
+        match self.resolve(headers) {
+            Some(Ok(binding)) if binding == negotiated => Ok(binding),
+            _ => Err(plain(
+                StatusCode::FORBIDDEN,
+                "Delivery credential does not authorize this session",
+            )),
+        }
+    }
+
+    /// `GET`: open this binding's one stream.
+    pub(super) fn open_stream(
+        &self,
+        headers: &HeaderMap,
+        session: Option<&str>,
+        frame_limit: usize,
+    ) -> Response {
+        let binding = match self.authorized(headers, session) {
+            Ok(binding) => binding,
+            Err(response) => return response,
+        };
+        let session = session.expect("authorized").to_owned();
+        let credential = match headers.get(CREDENTIAL_HEADER).and_then(|v| v.to_str().ok()) {
+            Some(value) => Zeroizing::new(value.to_owned()),
+            None => return plain(StatusCode::FORBIDDEN, "Delivery credential required"),
+        };
+        let cancel = crate::orient::delivery::OwnerCancel::new();
+        {
+            let mut hub = self.hub();
+            if hub.streams.contains_key(&binding.id) {
+                return plain(
+                    StatusCode::CONFLICT,
+                    "This binding already has a live delivery stream",
+                );
+            }
+            hub.streams.insert(
+                binding.id,
+                LiveStream {
+                    session: session.clone(),
+                    cancel: cancel.clone(),
+                    held: false,
+                },
+            );
+        }
+        let (tx, rx) = mpsc::channel::<Bytes>(4);
+        let guard = StreamGuard {
+            delivery: self.clone(),
+            binding: binding.id,
+            session,
+            cancel: cancel.clone(),
+        };
+        let delivery = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("orient-delivery".to_owned())
+            .spawn(move || {
+                if let Err(error) =
+                    delivery.run_stream(&binding, credential, tx, cancel, frame_limit)
+                {
+                    eprintln!(
+                        "orient delivery stream for binding {:x} ended: {error:#}",
+                        binding.id
+                    );
+                }
+            });
+        if spawned.is_err() {
+            drop(guard);
+            return plain(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Could not start the delivery stream",
+            );
+        }
+        let mut response = Body::from_stream(SseBody { rx, _guard: guard }).into_response();
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        response
+    }
+
+    fn run_stream(
+        &self,
+        binding: &Binding,
+        credential: Zeroizing<String>,
+        tx: mpsc::Sender<Bytes>,
+        cancel: crate::orient::delivery::OwnerCancel,
+        frame_limit: usize,
+    ) -> Result<()> {
+        let orient = self.inner.authority.open(binding)?;
+        let pile = orient.pile_path().to_owned();
+        let ledger = DeliveryLedger::open(&self.inner.ledger_dir, &pile, binding.persona)?;
+        let unresolved = ledger.unresolved()?;
+        if !unresolved.is_empty() {
+            let own: Vec<serde_json::Value> = unresolved
+                .iter()
+                .filter(|entry| entry.binding == *binding)
+                .map(|entry| {
+                    serde_json::json!({
+                        "delivery": format!("{:x}", entry.delivery),
+                        "events": entry.claim.events.iter().map(|e| format!("{e:x}")).collect::<Vec<_>>(),
+                        "claimed_at": rfc3339(entry.claimed_at),
+                    })
+                })
+                .collect();
+            let blocked = own.len() < unresolved.len();
+            if let Some(stream) = self.hub().streams.get_mut(&binding.id) {
+                stream.held = true;
+            }
+            eprintln!(
+                "ALERT orient delivery held: {} unresolved offer(s) stop delivery for persona {:x} on this host; operator reconciliation required ({})",
+                unresolved.len(),
+                binding.persona,
+                ledger.dir().display()
+            );
+            let held = serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": HELD_METHOD,
+                "params": { "deliveries": own, "blocked": blocked },
+            });
+            tx.try_send(Bytes::from(format!("data: {held}\n\n")))
+                .map_err(|_| anyhow::anyhow!("delivery stream closed before the held notice"))?;
+            // Held: no news. Keep the stream until the client or a stop ends it.
+            wait_while_held(&cancel, &tx);
+            return Ok(());
+        }
+        let mut transport = StreamTransport {
+            delivery: self.clone(),
+            binding: binding.clone(),
+            credential,
+            tx,
+            frame_limit,
+        };
+        crate::orient::delivery::run_claimed_owner(
+            &orient,
+            binding,
+            &ledger,
+            &mut transport,
+            &crate::orient::delivery::OwnerOptions {
+                poll_interval: self.inner.poll_interval,
+                run_for: None,
+                evaluate_habits: false,
+            },
+            &self.inner.ledger_dir,
+            crate::orient::delivery::OwnerStop::Cancel(cancel),
+        )
+        .map(drop)
+    }
+
+    /// `erlkonig/delivery/confirm`: settle exactly this delivery for this
+    /// session's binding. Blocking: call from a blocking context.
+    pub(super) fn confirm(
+        &self,
+        headers: &HeaderMap,
+        session: Option<&str>,
+        request_id: &serde_json::Value,
+        params: &serde_json::Value,
+    ) -> Response {
+        let binding = match self.authorized(headers, session) {
+            Ok(binding) => binding,
+            Err(response) => return response,
+        };
+        let rpc_error = |code: i64, message: &str| {
+            json_response(serde_json::json!({
+                "jsonrpc": "2.0", "id": request_id,
+                "error": { "code": code, "message": message },
+            }))
+        };
+        let Some(delivery) = params
+            .get("delivery")
+            .and_then(|value| value.as_str())
+            .filter(|value| value.len() == 32)
+            .and_then(Id::from_hex)
+        else {
+            return rpc_error(-32602, "params.delivery must be a 32-hex delivery id");
+        };
+        let outcome = (|| -> Result<Settlement> {
+            let orient = self.inner.authority.open(&binding)?;
+            let ledger =
+                DeliveryLedger::open(&self.inner.ledger_dir, orient.pile_path(), binding.persona)?;
+            ledger.settle(&binding, delivery, |claim| orient.present(claim))
+        })();
+        match outcome {
+            Ok(settlement) => {
+                let waiter = self.hub().waiters.remove(&delivery);
+                if let Some((_, accepted)) = waiter {
+                    let _ = accepted.send(());
+                }
+                json_response(serde_json::json!({
+                    "jsonrpc": "2.0", "id": request_id,
+                    "result": { "settled": true, "already": settlement == Settlement::AlreadySettled },
+                }))
+            }
+            Err(error) if error.is::<UnknownDelivery>() => {
+                rpc_error(-32602, "no such delivery for this binding")
+            }
+            Err(error) if error.is::<crate::orient::ReceiptRouteWithdrawn>() => {
+                rpc_error(ROUTE_WITHDRAWN, "receipt route withdrawn; delivery held")
+            }
+            Err(error) if error.is::<crate::orient::ledger::ReleasedDelivery>() => {
+                rpc_error(-32602, "no such delivery for this binding")
+            }
+            Err(error) => {
+                eprintln!("orient delivery confirm failed: {error:#}");
+                rpc_error(
+                    -32603,
+                    "confirmation could not be recorded; the delivery stays held",
+                )
+            }
+        }
+    }
+}
+
+/// Wait while a held stream stays open: until the owner stop, or the client
+/// goes away (the receiver is dropped).
+fn wait_while_held(cancel: &crate::orient::delivery::OwnerCancel, tx: &mpsc::Sender<Bytes>) {
+    while !cancel.is_cancelled() && !tx.is_closed() {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+struct StreamTransport {
+    delivery: Delivery,
+    binding: Binding,
+    credential: Zeroizing<String>,
+    tx: mpsc::Sender<Bytes>,
+    frame_limit: usize,
+}
+
+impl StreamTransport {
+    fn frame(report: &crate::orient::delivery::ClaimedReport) -> Bytes {
+        let data = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": NEWS_METHOD,
+            "params": {
+                "delivery": format!("{:x}", report.delivery),
+                "report": report.report,
+                "events": report.events.iter().map(|e| format!("{e:x}")).collect::<Vec<_>>(),
+            },
+        });
+        Bytes::from(format!("id: {:x}\ndata: {data}\n\n", report.delivery))
+    }
+}
+
+impl crate::orient::delivery::ClaimedTransport for StreamTransport {
+    fn admit(&mut self, report: &crate::orient::delivery::ClaimedReport) -> Result<()> {
+        match self.delivery.inner.authority.resolve(&self.credential) {
+            Ok(binding) if binding == self.binding => {}
+            _ => bail!("delivery credential no longer authorizes this binding; nothing offered"),
+        }
+        if Self::frame(report).len() > self.frame_limit {
+            bail!("Orient report exceeds the delivery frame limit; nothing offered");
+        }
+        if self.tx.is_closed() || self.tx.capacity() == 0 {
+            bail!("delivery stream is closed or stalled; nothing offered");
+        }
+        Ok(())
+    }
+
+    fn send(
+        &mut self,
+        report: crate::orient::delivery::ClaimedReport,
+    ) -> Result<oneshot::Receiver<()>> {
+        let (accepted, settled) = oneshot::channel();
+        self.delivery
+            .hub()
+            .waiters
+            .insert(report.delivery, (self.binding.id, accepted));
+        self.tx
+            .try_send(Self::frame(&report))
+            .context("delivery stream closed after the offer was written; it is uncertain")?;
+        Ok(settled)
+    }
+}
+
+/// Ends the stream's registration when its body is dropped (the client left
+/// or the connection broke), stopping the owner and abandoning its waiters:
+/// an offer whose confirmation never came stays offered, uncertain, held.
+struct StreamGuard {
+    delivery: Delivery,
+    binding: Id,
+    session: String,
+    cancel: crate::orient::delivery::OwnerCancel,
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        let mut hub = self.delivery.hub();
+        if hub
+            .streams
+            .get(&self.binding)
+            .is_some_and(|stream| stream.session == self.session)
+        {
+            hub.streams.remove(&self.binding);
+        }
+        let binding = self.binding;
+        hub.waiters.retain(|_, (owner, _)| *owner != binding);
+    }
+}
+
+struct SseBody {
+    rx: mpsc::Receiver<Bytes>,
+    _guard: StreamGuard,
+}
+
+impl futures_util::Stream for SseBody {
+    type Item = std::result::Result<Bytes, std::convert::Infallible>;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx).map(|item| item.map(Ok))
+    }
+}
+
+/// The JSON-RPC method and id of a POST body, if it is a single request.
+pub(super) fn request_method(
+    body: &[u8],
+) -> Option<(String, serde_json::Value, serde_json::Value)> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let method = value.get("method")?.as_str()?.to_owned();
+    let id = value.get("id")?.clone();
+    let params = value
+        .get("params")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    Some((method, id, params))
+}
+
+/// Whether an `initialize` asks for delivery.
+pub(super) fn requests_delivery(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .pointer(&format!(
+                    "/params/capabilities/experimental/{}",
+                    CAPABILITY.replace('/', "~1")
+                ))
+                .map(|capability| capability.is_object())
+        })
+        .unwrap_or(false)
+}
+
+/// Add the echoed capability to an `initialize` result.
+pub(super) fn echo_capability(response: &str) -> Option<String> {
+    let mut value: serde_json::Value = serde_json::from_str(response).ok()?;
+    let capabilities = value.pointer_mut("/result/capabilities")?.as_object_mut()?;
+    capabilities.insert(
+        "experimental".to_owned(),
+        serde_json::json!({ CAPABILITY: {} }),
+    );
+    Some(value.to_string())
+}
+
+fn rfc3339(tai_seconds: i64) -> String {
+    let epoch = hifitime::Epoch::from_tai_seconds(tai_seconds as f64);
+    let unix = epoch.to_unix_seconds().floor() as i64;
+    chrono::DateTime::<chrono::Utc>::from_timestamp(unix, 0)
+        .map(|at| at.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .unwrap_or_default()
+}
+
+fn json_response(value: serde_json::Value) -> Response {
+    (
+        [(header::CONTENT_TYPE, "application/json")],
+        value.to_string(),
+    )
+        .into_response()
+}
+
+fn plain(status: StatusCode, message: &str) -> Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        serde_json::json!({ "error": message }).to_string(),
+    )
+        .into_response()
+}

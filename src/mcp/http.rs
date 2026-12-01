@@ -116,6 +116,9 @@ pub struct Config {
     pub session_idle_timeout: Duration,
     pub max_requests: usize,
     pub body_timeout: Duration,
+    /// Opt-in Orient news delivery to bound conversations
+    /// ([`super::delivery`]). `None` keeps the endpoint tools-only.
+    delivery: Option<super::delivery::Delivery>,
 }
 
 impl Config {
@@ -131,8 +134,16 @@ impl Config {
         Self::with_access(bind, Access::AppLoopback)
     }
 
+    /// Offer Orient news delivery (wire v1) to sessions that negotiate it
+    /// with a credential `delivery`'s authority resolves. Off by default.
+    pub fn with_delivery(mut self, delivery: super::delivery::Delivery) -> Self {
+        self.delivery = Some(delivery);
+        self
+    }
+
     fn with_access(bind: SocketAddr, access: Access) -> Self {
         Self {
+            delivery: None,
             bind,
             access,
             allowed_origins: Vec::new(),
@@ -363,6 +374,7 @@ impl Endpoint {
             response_bytes: self.config.limits.response_bytes,
             admission: Arc::new(Semaphore::new(self.config.max_requests)),
             tx,
+            delivery: self.config.delivery.clone(),
         });
         let app = Router::new()
             .route("/", any(handle))
@@ -374,6 +386,7 @@ impl Endpoint {
             sessions: HashMap::new(),
             max_sessions: self.config.max_sessions,
             idle_timeout: self.config.session_idle_timeout,
+            delivery: self.config.delivery,
         };
         std::thread::scope(|scope| {
             let io = scope.spawn(move || {
@@ -392,7 +405,7 @@ impl Endpoint {
             while let Some(work) = rx.blocking_recv() {
                 // A closed reply receiver is not cancellation. Never skip or
                 // repeat an admitted write because the HTTP client went away.
-                let response = worker.dispatch(work.command, work.session);
+                let response = worker.dispatch(work.command, work.session, work.negotiated);
                 let _ = work.reply.send((response, work.admission));
             }
             io.join()
@@ -448,6 +461,7 @@ struct HttpState {
     response_bytes: usize,
     admission: Arc<Semaphore>,
     tx: mpsc::Sender<Work>,
+    delivery: Option<super::delivery::Delivery>,
 }
 
 enum Command {
@@ -461,6 +475,9 @@ struct Work {
     session: Option<String>,
     reply: oneshot::Sender<(Response, OwnedSemaphorePermit)>,
     admission: OwnedSemaphorePermit,
+    /// For an `initialize` asking for delivery: the binding its credential
+    /// resolved to on the I/O side. The worker never sees the credential.
+    negotiated: Option<super::delivery::Binding>,
 }
 
 async fn handle(State(state): State<Arc<HttpState>>, request: Request) -> Response {
@@ -553,6 +570,21 @@ async fn handle_request(state: Arc<HttpState>, request: Request) -> Response {
             );
         }
     }
+    // A delivery stream is long-lived and one per binding; it holds no
+    // request admission. Confirmations are answered here too, never queued
+    // behind a running tool call.
+    if let Some(delivery) = &state.delivery {
+        if method == Method::GET && session.as_deref().is_some_and(|id| delivery.negotiated(id)) {
+            if !accepts(headers, "text/event-stream") {
+                return error(
+                    StatusCode::NOT_ACCEPTABLE,
+                    "GET Accept must include text/event-stream",
+                );
+            }
+            return delivery.open_stream(headers, session.as_deref(), state.response_bytes);
+        }
+    }
+    let delivery_headers = state.delivery.as_ref().map(|_| headers.clone());
     let admission = match state.admission.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
@@ -562,6 +594,7 @@ async fn handle_request(state: Arc<HttpState>, request: Request) -> Response {
             )
         }
     };
+    let mut negotiated = None;
     let command = if method == Method::POST {
         let body = match tokio::time::timeout(state.body_timeout, Bytes::from_request(request, &()))
             .await
@@ -575,6 +608,32 @@ async fn handle_request(state: Arc<HttpState>, request: Request) -> Response {
                 )
             }
         };
+        if let (Some(delivery), Some(headers)) = (&state.delivery, &delivery_headers) {
+            if session.is_some() {
+                if let Some((method, id, params)) = super::delivery::request_method(&body) {
+                    if method == super::delivery::CONFIRM_METHOD
+                        && session.as_deref().is_some_and(|id| delivery.negotiated(id))
+                    {
+                        let delivery = delivery.clone();
+                        let headers = headers.clone();
+                        let session = session.clone();
+                        let answer = tokio::task::spawn_blocking(move || {
+                            delivery.confirm(&headers, session.as_deref(), &id, &params)
+                        })
+                        .await;
+                        drop(admission);
+                        return answer.unwrap_or_else(|_| {
+                            error(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "delivery confirmation failed; the delivery stays held",
+                            )
+                        });
+                    }
+                }
+            } else if super::delivery::requests_delivery(&body) {
+                negotiated = delivery.negotiable(headers);
+            }
+        }
         Command::Post(body.to_vec().into())
     } else if method == Method::GET {
         Command::Get
@@ -589,6 +648,7 @@ async fn handle_request(state: Arc<HttpState>, request: Request) -> Response {
             session,
             reply,
             admission,
+            negotiated,
         })
         .is_err()
     {
@@ -697,13 +757,28 @@ struct Worker<'a> {
     sessions: HashMap<String, Session<'a>>,
     max_sessions: usize,
     idle_timeout: Duration,
+    delivery: Option<super::delivery::Delivery>,
 }
 
 impl Worker<'_> {
-    fn dispatch(&mut self, command: Command, session_id: Option<String>) -> Response {
+    fn dispatch(
+        &mut self,
+        command: Command,
+        session_id: Option<String>,
+        negotiated: Option<super::delivery::Binding>,
+    ) -> Response {
         let now = Instant::now();
-        self.sessions
-            .retain(|_, session| now.duration_since(session.touched) < self.idle_timeout);
+        let delivery = self.delivery.clone();
+        self.sessions.retain(|id, session| {
+            let keep = now.duration_since(session.touched) < self.idle_timeout
+                || delivery.as_ref().is_some_and(|d| d.streaming(id));
+            if !keep {
+                if let Some(delivery) = &delivery {
+                    delivery.end_session(id);
+                }
+            }
+            keep
+        });
         if let Some(id) = &session_id {
             if !self.sessions.contains_key(id) {
                 return error(
@@ -717,6 +792,9 @@ impl Worker<'_> {
             Command::Delete => match session_id {
                 Some(id) => {
                     self.sessions.remove(&id);
+                    if let Some(delivery) = &self.delivery {
+                        delivery.end_session(&id);
+                    }
                     StatusCode::NO_CONTENT.into_response()
                 }
                 None => error(StatusCode::BAD_REQUEST, "Mcp-Session-Id is required"),
@@ -737,13 +815,17 @@ impl Worker<'_> {
                         }
                     }
                 } else {
-                    self.initialize(bytes)
+                    self.initialize(bytes, negotiated)
                 }
             }
         }
     }
 
-    fn initialize(&mut self, bytes: anybytes::Bytes) -> Response {
+    fn initialize(
+        &mut self,
+        bytes: anybytes::Bytes,
+        negotiated: Option<super::delivery::Binding>,
+    ) -> Response {
         let frame = match envelope(bytes.clone(), self.limits.json_depth) {
             Ok(frame) => frame,
             Err(_) => return error(StatusCode::BAD_REQUEST, "Invalid JSON-RPC message"),
@@ -783,6 +865,12 @@ impl Worker<'_> {
                 )
             }
         };
+        let negotiated = negotiated
+            .filter(|_| self.delivery.is_some() && rpc.state == super::State::AwaitingInitialized);
+        let response = match (&negotiated, response) {
+            (Some(_), Some(body)) => super::delivery::echo_capability(&body).or(Some(body)),
+            (_, response) => response,
+        };
         let mut response = rpc_response(response);
         // Invalid params/envelopes and notifications never reserve sessions.
         if rpc.state == super::State::AwaitingInitialized {
@@ -803,6 +891,9 @@ impl Worker<'_> {
                 SESSION_HEADER,
                 HeaderValue::from_str(&id).expect("hex header"),
             );
+            if let (Some(delivery), Some(binding)) = (&self.delivery, negotiated) {
+                delivery.bind_session(&id, binding);
+            }
             self.sessions.insert(
                 id,
                 Session {

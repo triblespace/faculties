@@ -19,17 +19,21 @@ use triblespace::prelude::*;
 
 use crate::schemas::orient::{presentation, KIND_PRESENTED};
 
+#[cfg(all(test, unix))]
+mod claimed_tests;
 pub mod cli;
 pub mod delivery;
+pub mod ledger;
 pub mod mcp;
 mod operations;
 #[cfg(all(test, unix))]
-mod owner_tests;
+pub(crate) mod owner_tests;
 #[cfg(all(test, unix))]
 mod process_tests;
 pub use operations::{
     AttentionItem, BaselineReceipt, NewsForm, Next, NextCompletion, NextKind, Orient, PendingNext,
-    PreparedReport, ShowOptions, WaitOptions, WakeOptions, WakePairsOptions, WakeTint,
+    PreparedReport, PresentationClaim, ReceiptRouteWithdrawn, ShowOptions, WaitOptions,
+    WakeOptions, WakePairsOptions, WakeTint,
 };
 
 /// The journal's default character budget for `orient wake`.

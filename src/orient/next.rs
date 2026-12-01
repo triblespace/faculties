@@ -222,7 +222,7 @@ impl Next {
                 runtime.block_on(observe_wait(
                     storage, &mut store, &signer, storage.path(), Some(&self.persona),
                     &self.options, self.orient.health_max_age, self.orient.service_events_collection,
-                    false, self.control.deadline(), &mut Out::new(&mut emit),
+                    false, self.control.deadline(), &mut Out::new(&mut emit), None,
                     #[cfg(test)]
                     self.quiet_snapshot.as_ref(),
                 ))

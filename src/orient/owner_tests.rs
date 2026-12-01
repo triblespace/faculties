@@ -15,8 +15,8 @@ use triblespace::core::metadata;
 use triblespace::macros::{entity, pattern};
 use triblespace::prelude::*;
 
-pub(super) struct Fixture {
-    pub dir: tempfile::TempDir,
+pub(crate) struct Fixture {
+    pub(crate) dir: tempfile::TempDir,
     pub pile: PathBuf,
     pub key: PathBuf,
     pub ada: Id,
@@ -24,7 +24,7 @@ pub(super) struct Fixture {
     pub event: Id,
 }
 
-pub(super) const BODY: &str = "synthetic news for the whole crew";
+pub(crate) const BODY: &str = "synthetic news for the whole crew";
 
 impl Fixture {
     /// Two recipients and one sender behind ONE signing key, as every zooid on
@@ -200,7 +200,7 @@ pub(super) fn main_receipt(event: Id) -> Fragment {
 }
 
 /// A recording callback: each invocation stores its whole stdin as one file.
-pub(super) fn recording_callback(dir: &Path) -> PathBuf {
+pub(crate) fn recording_callback(dir: &Path) -> PathBuf {
     let script = dir.join("record.sh");
     fs::write(
         &script,
@@ -210,7 +210,7 @@ pub(super) fn recording_callback(dir: &Path) -> PathBuf {
     script
 }
 
-pub(super) fn deliveries(dir: &Path) -> Vec<String> {
+pub(crate) fn deliveries(dir: &Path) -> Vec<String> {
     let mut found: Vec<_> = fs::read_dir(dir)
         .unwrap()
         .filter_map(|entry| {
@@ -227,7 +227,7 @@ pub(super) fn deliveries(dir: &Path) -> Vec<String> {
 }
 
 /// The CLI daemon, exactly as a unit runs it, against the scratch pile.
-pub(super) fn cli_daemon(
+pub(crate) fn cli_daemon(
     fixture: &Fixture,
     persona: Id,
     run_for: &str,
@@ -264,7 +264,7 @@ pub(super) fn cli_daemon(
 }
 
 /// The library owner, as the node runs it, against the scratch pile.
-pub(super) fn library_owner(
+pub(crate) fn library_owner(
     fixture: &Fixture,
     persona: Id,
     script: &Path,
