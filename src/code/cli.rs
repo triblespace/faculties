@@ -282,6 +282,7 @@ fn execute_in(storage: &crate::storage::Storage, cli: Cli, out: &mut Out<'_>) ->
                     commit,
                     refs,
                     dry_run,
+                    ..IngestOptions::default()
                 },
             )?;
             render::ingest(&report, out)

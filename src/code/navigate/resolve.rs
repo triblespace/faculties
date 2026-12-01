@@ -366,7 +366,13 @@ fn package_lib_name(root: &Root, sources: &mut dyn Sources) -> Option<String> {
         return None;
     }
     let manifest = sources.source(&join_dir(&root.dir, "Cargo.toml"))?;
-    let value: toml::Value = toml::from_str(&manifest).ok()?;
+    manifest_lib_name(&manifest)
+}
+
+/// The library crate name a manifest's text states, if any: what the
+/// `[lib]` name fact of that `Cargo.toml` records.
+fn manifest_lib_name(manifest: &str) -> Option<String> {
+    let value: toml::Value = toml::from_str(manifest).ok()?;
     let name = value
         .get("lib")
         .and_then(|lib| lib.get("name"))
@@ -829,6 +835,35 @@ impl<'s> Resolver<'s> {
             .filter(|dep| dep.path() != own)
             .collect();
         (binding, deps)
+    }
+
+    /// What a [`Dep::Name`] with this `path`, `module` and `name` would record
+    /// as its outcome in THIS revision, computed the way a resolution records
+    /// it: from that file's own text alone. A stored binding that relied on
+    /// the fact still holds for this revision exactly when this equals the
+    /// stored outcome (and its present and absent paths still hold).
+    ///
+    /// Records no dependency and counts no resolution.
+    pub fn name_fact(&mut self, path: &str, module: &str, name: &str) -> String {
+        if name == "[lib]"
+            && module.is_empty()
+            && (path == "Cargo.toml" || path.ends_with("/Cargo.toml"))
+        {
+            return self
+                .sources
+                .source(path)
+                .and_then(|manifest| manifest_lib_name(&manifest))
+                .unwrap_or_else(|| "none".to_owned());
+        }
+        let inline: Vec<String> = if module.is_empty() {
+            Vec::new()
+        } else {
+            module.split("::").map(str::to_owned).collect()
+        };
+        match self.names_of(path, &inline) {
+            Some(names) => local_outcome(&names, name),
+            None => "unreadable".to_owned(),
+        }
     }
 
     /// What one occurrence binds to.

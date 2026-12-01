@@ -27,10 +27,12 @@
 //! - A coverage mark `{scan, resolver}`, staged last: a reader trusts an
 //!   absence of bindings only in a scan that carries it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use triblespace::core::metadata;
+use triblespace::core::query::TriblePattern;
 use triblespace::prelude::*;
 
 use super::resolve::{Binding, Dep, Occurrence, Resolver, Role, Site, Sources};
@@ -62,9 +64,98 @@ pub struct BindingReport {
     pub files: usize,
     pub unparsed: usize,
     pub occurrences: usize,
+    /// Occurrences this scan answers (resolved fresh or reused).
     pub stored: usize,
-    /// Bindings that depended on other files.
+    /// Freshly resolved bindings that depended on other files.
     pub environmental: usize,
+    /// Occurrences the resolver ran for in this pass.
+    pub fresh: usize,
+    /// Own-file answers of unchanged units, taken as stored.
+    pub reused_own: usize,
+    /// Stored cross-file bindings whose every relied fact and path still
+    /// holds in this scan, taken as stored.
+    pub reused_bindings: usize,
+    /// Relied name facts whose declaring file changed, evaluated on the new
+    /// text: (held, did not hold or could not be checked).
+    pub facts_rechecked: (usize, usize),
+    /// Walking every Rust file of the scan for its occurrences.
+    pub parse: Duration,
+    /// Deciding reuse and resolving the rest.
+    pub resolve: Duration,
+}
+
+/// What earlier ingests stored, as a binding producer may consult it: the
+/// catalogue's facts and the texts their handles name. A reader that cannot
+/// produce a text returns `None`, and whatever needed it is resolved afresh.
+pub trait Recall {
+    type Facts: TriblePattern;
+    fn facts(&self) -> &Self::Facts;
+    fn text(&self, handle: TextHandle) -> Option<String>;
+}
+
+/// No earlier ingests: resolve everything.
+pub struct Fresh;
+
+impl Recall for Fresh {
+    type Facts = TribleSet;
+    fn facts(&self) -> &TribleSet {
+        static EMPTY: std::sync::OnceLock<TribleSet> = std::sync::OnceLock::new();
+        EMPTY.get_or_init(TribleSet::new)
+    }
+    fn text(&self, _: TextHandle) -> Option<String> {
+        None
+    }
+}
+
+/// Whether some scan resolved by this law held `unit`: only then are the
+/// answers stored on the unit's occurrences evidence about its bytes.
+fn unit_resolved<P: TriblePattern + ?Sized>(facts: &P, unit: Id) -> bool {
+    find!(
+        mark: Id,
+        pattern!(facts, [
+            { ?mark @
+                metadata::tag: &KIND_RESOLUTION,
+                attrs::scan: _?scan,
+                attrs::resolver: &RESOLVER_RUST_NAV_V1 },
+            { _?scan @ attrs::holds: unit },
+        ])
+    )
+    .next()
+    .is_some()
+}
+
+fn fact_rows<P: TriblePattern + ?Sized>(
+    facts: &P,
+    fact: Id,
+) -> Vec<(TextHandle, TextHandle, TextHandle, TextHandle)> {
+    find!(
+        (path: TextHandle, module: TextHandle, name: TextHandle, outcome: TextHandle),
+        pattern!(facts, [{ fact @
+            metadata::tag: &KIND_NAME_FACT,
+            attrs::path: ?path,
+            attrs::module: ?module,
+            attrs::mentions: ?name,
+            attrs::outcome: ?outcome,
+        }])
+    )
+    .collect()
+}
+
+fn unit_declares<P: TriblePattern + ?Sized>(facts: &P, unit: Id, fact: Id) -> bool {
+    find!((), pattern!(facts, [{ unit @ attrs::declares: fact }]))
+        .next()
+        .is_some()
+}
+
+/// Whether a relied fact holds in the new scan, and what staging it needs.
+#[derive(Clone)]
+enum FactCheck {
+    /// Declared by the unit this scan holds at its path, already stored.
+    Stored,
+    /// The new text at its path states it; stage `{unit declares fact}`.
+    Rechecked { unit: Id, fragment: Fragment },
+    /// Does not hold, or could not be checked: resolve afresh.
+    Fails,
 }
 
 /// A stored range: `(line, column, end line, end column)`, columns 0-based as
@@ -140,10 +231,28 @@ pub fn law_fragment() -> Fragment {
 /// `sources` are the scan's `(path, bytes)` exactly as ingest catalogued them;
 /// unit ids are derived from them the way ingest derives them, from the
 /// unit's own core.
-pub fn stage_scan(
+///
+/// `recall` is what earlier ingests stored. An occurrence of a unit that a
+/// scan resolved by this law already held is answered from it when the
+/// evidence is complete, and resolved afresh otherwise:
+///
+/// - an answer annotated on the occurrence itself read nothing but these
+///   bytes, so it holds as stored;
+/// - a stored [`KIND_BINDING`] holds when every path it needed present is
+///   here, none it needed absent is, and every name fact it relied on is
+///   either declared by the unit now at that path or, evaluated on that
+///   unit's new text, has the stored outcome. Exactly one such binding is
+///   taken; none, several, or a text that cannot be read means the resolver
+///   runs. A fact that held on changed text gets its `declares` staged, so
+///   readers find the binding satisfied exactly as a fresh resolution would
+///   have left it.
+///
+/// Pass [`Fresh`] to resolve everything.
+pub fn stage_scan<R: Recall>(
     repo: &str,
     scan: Id,
     sources: &[(String, Vec<u8>)],
+    recall: &R,
     mut stage: impl FnMut(Fragment) -> Result<()>,
 ) -> Result<BindingReport> {
     let repo_handle = code::text_handle(repo);
@@ -158,6 +267,12 @@ pub fn stage_scan(
             (path.as_str(), core.root().expect("unit core has one root"))
         })
         .collect();
+    // Paths by text handle: relied facts and paths name them by handle, so
+    // whether this scan holds one needs no text read.
+    let by_handle: HashMap<[u8; 32], &str> = sources
+        .iter()
+        .map(|(path, _)| (code::text_handle(path).raw, path.as_str()))
+        .collect();
     let mut files = ScanFiles {
         files: sources
             .iter()
@@ -171,6 +286,7 @@ pub fn stage_scan(
         .collect();
 
     let mut report = BindingReport::default();
+    let started = Instant::now();
     let mut resolver = Resolver::new(&mut files);
     let mut per_file: Vec<(&str, Vec<Occurrence>)> = Vec::new();
     let mut declared: BTreeSet<String> = BTreeSet::new();
@@ -195,6 +311,17 @@ pub fn stage_scan(
         report.occurrences += occurrences.len();
         per_file.push((path, occurrences));
     }
+    report.parse = started.elapsed();
+    let started = Instant::now();
+
+    let facts = recall.facts();
+    let resolved_units: HashSet<Id> = per_file
+        .iter()
+        .map(|(path, _)| units[path])
+        .filter(|unit| unit_resolved(facts, *unit))
+        .collect();
+    let mut checks: HashMap<Id, FactCheck> = HashMap::new();
+    let mut texts: HashMap<[u8; 32], Option<String>> = HashMap::new();
 
     // Three kinds of fragment, because the writer keeps a whole fragment once
     // any one of its facts is new: a file's occurrences and own-file answers
@@ -209,16 +336,92 @@ pub fn stage_scan(
     let mut declarations: HashMap<Id, Fragment> = HashMap::new();
     for (path, occurrences) in per_file {
         let unit = units[path];
+        let known = resolved_units.contains(&unit);
         let mut local = Fragment::empty();
         let mut environment = Fragment::empty();
         for occurrence in occurrences
             .iter()
             .filter(|o| declared.contains(o.spelling()))
         {
-            let (binding, deps) = resolver.resolve_scoped(occurrence);
             report.stored += 1;
             let core = occurrence_core(unit, range_of(&occurrence.site));
             let occ = core.root().expect("occurrence core has one root");
+
+            if known {
+                if !super::direct_targets(facts, occ).is_empty()
+                    || !super::direct_reasons(facts, occ).is_empty()
+                {
+                    report.reused_own += 1;
+                    continue;
+                }
+                let mut satisfied: Vec<Vec<(Id, Fragment)>> = Vec::new();
+                for binding in super::bindings_of(facts, occ) {
+                    if super::direct_targets(facts, binding).is_empty()
+                        && super::direct_reasons(facts, binding).is_empty()
+                    {
+                        continue;
+                    }
+                    if !super::present_of(facts, binding)
+                        .iter()
+                        .all(|path| by_handle.contains_key(&path.raw))
+                        || super::absent_of(facts, binding)
+                            .iter()
+                            .any(|path| by_handle.contains_key(&path.raw))
+                    {
+                        continue;
+                    }
+                    let mut staging = Vec::new();
+                    let mut holds = true;
+                    for fact in super::relied(facts, binding) {
+                        let check = match checks.get(&fact) {
+                            Some(check) => check.clone(),
+                            None => {
+                                let check = check_fact(
+                                    facts,
+                                    recall,
+                                    &mut texts,
+                                    &mut resolver,
+                                    &units,
+                                    &by_handle,
+                                    fact,
+                                );
+                                match &check {
+                                    FactCheck::Stored => {}
+                                    FactCheck::Rechecked { .. } => report.facts_rechecked.0 += 1,
+                                    FactCheck::Fails => report.facts_rechecked.1 += 1,
+                                }
+                                checks.insert(fact, check.clone());
+                                check
+                            }
+                        };
+                        match check {
+                            FactCheck::Stored => {}
+                            FactCheck::Rechecked { unit, fragment } => {
+                                staging.push((unit, fragment))
+                            }
+                            FactCheck::Fails => {
+                                holds = false;
+                                break;
+                            }
+                        }
+                    }
+                    if holds {
+                        satisfied.push(staging);
+                    }
+                }
+                if satisfied.len() == 1 {
+                    for (declaring, fragment) in satisfied.pop().expect("one") {
+                        *declarations
+                            .entry(declaring)
+                            .or_insert_with(Fragment::empty) += fragment;
+                    }
+                    report.reused_bindings += 1;
+                    continue;
+                }
+            }
+
+            report.fresh += 1;
+            let (binding, deps) = resolver.resolve_scoped(occurrence);
             local += core.clone();
             let role = text(&mut local, occurrence.role.name());
             let spelling = text(&mut local, occurrence.spelling());
@@ -324,8 +527,63 @@ pub fn stage_scan(
         stage(declares)?;
     }
 
+    report.resolve = started.elapsed();
+
     let mut mark = law_fragment();
     mark += resolution_core(scan);
     stage(mark)?;
     Ok(report)
+}
+
+/// Whether one relied name fact holds in the new scan. See [`stage_scan`].
+fn check_fact<R: Recall>(
+    facts: &R::Facts,
+    recall: &R,
+    texts: &mut HashMap<[u8; 32], Option<String>>,
+    resolver: &mut Resolver<'_>,
+    units: &HashMap<&str, Id>,
+    by_handle: &HashMap<[u8; 32], &str>,
+    fact: Id,
+) -> FactCheck {
+    let rows = fact_rows(facts, fact);
+    let [(path_handle, module, name, outcome)] = rows.as_slice() else {
+        return FactCheck::Fails;
+    };
+    // Only a unit at that path can declare it; without one it does not hold.
+    let Some(path) = by_handle.get(&path_handle.raw).copied() else {
+        return FactCheck::Fails;
+    };
+    let unit = units[path];
+    if unit_declares(facts, unit, fact) {
+        return FactCheck::Stored;
+    }
+    let mut read = |handle: &TextHandle| -> Option<String> {
+        texts
+            .entry(handle.raw)
+            .or_insert_with(|| recall.text(*handle))
+            .clone()
+    };
+    let (Some(module), Some(name), Some(outcome)) = (read(module), read(name), read(outcome))
+    else {
+        return FactCheck::Fails;
+    };
+    if resolver.name_fact(path, &module, &name) != outcome {
+        return FactCheck::Fails;
+    }
+    let mut fragment = Fragment::empty();
+    let put = |fragment: &mut Fragment, value: &str| -> TextHandle {
+        fragment.put::<blobencodings::UTF8String, _>(value.to_owned())
+    };
+    let path_handle = put(&mut fragment, path);
+    let module = put(&mut fragment, &module);
+    let name = put(&mut fragment, &name);
+    let outcome = put(&mut fragment, &outcome);
+    let core = name_fact_core(path_handle, module, name, outcome);
+    if core.root() != Some(fact) {
+        // The stored texts do not rebuild the fact they came from.
+        return FactCheck::Fails;
+    }
+    fragment += core;
+    fragment += entity! { ExclusiveId::force_ref(&unit) @ attrs::declares: &fact };
+    FactCheck::Rechecked { unit, fragment }
 }

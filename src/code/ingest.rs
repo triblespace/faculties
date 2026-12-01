@@ -28,14 +28,16 @@ use triblespace::core::repo::{BlobStorePut, SnapshotSource, StorageClose, Store}
 use triblespace::prelude::*;
 
 use crate::schemas::code::DEFAULT_SCOPE_ID;
-use crate::storage::{FactArchive, FacultyStore};
+use crate::storage::{AcquiringReader, FactArchive, FacultyStore};
 
 /// Stage Code fragments for commit-last publication.
-pub struct CodeImportWriter<P = FacultyStore> {
+pub struct CodeImportWriter<P: SnapshotSource = FacultyStore> {
     pile: P,
     collection: Collection<SimpleArchive>,
     signer: SigningKey,
     current: FactArchive,
+    /// The open-time observation, for the texts `current`'s facts name.
+    reader: AcquiringReader<P::Snapshot>,
     delta: Fragment,
     runtime: Arc<tokio::runtime::Runtime>,
 }
@@ -49,12 +51,13 @@ impl CodeImportWriter {
         let mut pile = crate::storage::open_store_as(pile_path, signer.verifying_key())?;
         let result = Self::prepare(&mut pile, &signer, &runtime, None);
         match result {
-            Ok((collection, current)) => {
+            Ok((collection, current, reader)) => {
                 let mut writer = Self {
                     pile,
                     collection,
                     signer,
                     current,
+                    reader,
                     delta: Fragment::empty(),
                     runtime,
                 };
@@ -106,12 +109,13 @@ where
         runtime: Arc<tokio::runtime::Runtime>,
         storage: Option<&crate::storage::Storage>,
     ) -> Result<Self> {
-        let (source, current) = Self::prepare(&mut pile, signer, &runtime, storage)?;
+        let (source, current, reader) = Self::prepare(&mut pile, signer, &runtime, storage)?;
         let mut writer = Self {
             pile,
             collection: source,
             signer: signer.clone(),
             current,
+            reader,
             delta: Fragment::empty(),
             runtime,
         };
@@ -124,7 +128,11 @@ where
         signer: &SigningKey,
         runtime: &Arc<tokio::runtime::Runtime>,
         storage: Option<&crate::storage::Storage>,
-    ) -> Result<(Collection<SimpleArchive>, FactArchive)> {
+    ) -> Result<(
+        Collection<SimpleArchive>,
+        FactArchive,
+        AcquiringReader<P::Snapshot>,
+    )> {
         let source = match storage {
             Some(storage) => {
                 storage.open_collection_read(
@@ -161,7 +169,7 @@ where
         // never seen what that foundation holds.
         let current =
             crate::storage::acquire_facts(&reader, rank9).context("read Code import facts")?;
-        Ok((source, current))
+        Ok((source, current, reader))
     }
 
     /// Whether this exact entity is already catalogued.
@@ -189,6 +197,17 @@ where
             .map(|row| (crate::code::interval_lower(row.at), row.mark))
             .max_by(|left, right| left.0.cmp(&right.0).then(right.1.cmp(&left.1)))
             .map(|(_, mark)| mark)
+    }
+
+    /// What was catalogued before this run's staged delta, as the binding
+    /// producer recalls it: the facts, and their texts as of this writer's
+    /// opening (a text published since reads as absent, which only means the
+    /// answer needing it is resolved afresh).
+    pub fn catalogued(&self) -> Catalogued<P::Snapshot> {
+        Catalogued {
+            facts: self.current.clone(),
+            reader: self.reader.clone(),
+        }
     }
 
     pub fn stage_fragment(&mut self, fragment: Fragment) -> Result<()> {
@@ -273,6 +292,29 @@ impl CodeImportWriter {
             result,
             "closing Code pile after failure also failed",
         )
+    }
+}
+
+/// See [`CodeImportWriter::catalogued`].
+pub struct Catalogued<S> {
+    facts: FactArchive,
+    reader: AcquiringReader<S>,
+}
+
+impl<S> crate::code::navigate::store::Recall for Catalogued<S>
+where
+    S: AsyncBlobStoreGet + triblespace::core::repo::StoreSnapshot,
+{
+    type Facts = FactArchive;
+
+    fn facts(&self) -> &FactArchive {
+        &self.facts
+    }
+
+    fn text(&self, handle: crate::code::TextHandle) -> Option<String> {
+        use triblespace::core::repo::BlobStoreGet;
+        let value: View<str> = BlobStoreGet::get(&self.reader, handle).ok()?;
+        Some(value.to_string())
     }
 }
 

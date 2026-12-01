@@ -88,6 +88,7 @@ impl Fixture {
                     commit: Some(commit.to_owned()),
                     refs: refs.iter().map(|name| (*name).to_owned()).collect(),
                     dry_run: false,
+                    ..IngestOptions::default()
                 },
             )
             .expect("ingest the fixture repository");

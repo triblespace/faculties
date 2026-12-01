@@ -390,10 +390,17 @@ pub fn ingest(report: &IngestReport, out: &mut Out<'_>) -> Result<()> {
             grouped(row.items),
             grouped(row.parse_failures),
         ))?;
-        if row.bindings > 0 {
+        if let Some(pass) = &row.binding_pass {
             out.line(format!(
-                "  {} Rust occurrence(s) resolved and stored for code def/refs",
-                grouped(row.bindings)
+                "  {} Rust occurrence(s) answered for code def/refs: {} resolved, {} own-file and {} cross-file answer(s) reused as stored ({} relied fact(s) rechecked on changed text, {} did not hold); walk {:.1?}, resolution {:.1?}",
+                grouped(pass.stored),
+                grouped(pass.fresh),
+                grouped(pass.reused_own),
+                grouped(pass.reused_bindings),
+                grouped(pass.facts_rechecked.0),
+                grouped(pass.facts_rechecked.1),
+                pass.parse,
+                pass.resolve,
             ))?;
         }
     }

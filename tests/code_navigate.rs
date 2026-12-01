@@ -652,6 +652,7 @@ fn real_tree_cost_and_two_real_callers() {
         "faculties",
         triblespace::prelude::Id::from_hex("0000000000000000000000000000000A").unwrap(),
         &sources,
+        &navigate::store::Fresh,
         |fragment| {
             facts += fragment.facts().len();
             Ok(())
@@ -804,16 +805,22 @@ fn attribute_growth_by_record_type() {
         let mut bindings = TribleSet::new();
         let mut blobs = HashMap::new();
         let before = RESOLUTIONS.load(Ordering::SeqCst);
-        navigate::store::stage_scan("faculties", scan, files, |fragment| {
-            bindings += fragment.facts().clone();
-            for (handle, blob) in
-                triblespace::core::repo::SnapshotSource::snapshot(&mut fragment.blobs().clone())
-                    .unwrap()
-            {
-                blobs.insert(handle.raw, blob.bytes.len());
-            }
-            Ok(())
-        })
+        navigate::store::stage_scan(
+            "faculties",
+            scan,
+            files,
+            &navigate::store::Fresh,
+            |fragment| {
+                bindings += fragment.facts().clone();
+                for (handle, blob) in
+                    triblespace::core::repo::SnapshotSource::snapshot(&mut fragment.blobs().clone())
+                        .unwrap()
+                {
+                    blobs.insert(handle.raw, blob.bytes.len());
+                }
+                Ok(())
+            },
+        )
         .unwrap();
         let resolved = RESOLUTIONS.load(Ordering::SeqCst) - before;
         let mut catalogue_facts = TribleSet::new();
@@ -944,9 +951,13 @@ fn attribute_growth_by_record_type() {
                     .unwrap();
             }
             if with_bindings {
-                navigate::store::stage_scan("faculties", scan, files, |fragment| {
-                    writer.stage_fragment(fragment)
-                })
+                navigate::store::stage_scan(
+                    "faculties",
+                    scan,
+                    files,
+                    &navigate::store::Fresh,
+                    |fragment| writer.stage_fragment(fragment),
+                )
                 .unwrap();
             }
             writer.commit_unit().unwrap();

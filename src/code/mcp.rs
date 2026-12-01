@@ -315,6 +315,7 @@ impl Faculty for Code {
                         commit: request.commit,
                         refs: request.refs,
                         dry_run: request.dry_run,
+                        ..IngestOptions::default()
                     },
                 )?;
                 render::ingest(&report, out)
