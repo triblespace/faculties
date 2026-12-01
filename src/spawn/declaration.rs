@@ -197,6 +197,27 @@ pub fn heads<P: TriblePattern>(facts: &P, zooid: Id) -> BTreeSet<Id> {
         .collect()
 }
 
+/// The declarations under which the zooid has been living since it was last
+/// placed from rest: `head`, and every declaration it follows back to, not
+/// across, a rest. A move or a changed launch follows the declaration before
+/// it, so contexts realising that one count as the zooid's; a placement after
+/// a rest (a despawn, anyone's rest) begins anew.
+pub(super) fn since_rest<P: TriblePattern>(facts: &P, head: Id) -> BTreeSet<Id> {
+    let mut lineage = BTreeSet::new();
+    let mut todo = vec![head];
+    while let Some(id) = todo.pop() {
+        if !lineage.insert(id) {
+            continue;
+        }
+        for earlier in find!(earlier: Id, pattern!(facts, [{ id @ attrs::follows: ?earlier }])) {
+            if !exists!(pattern!(facts, [{ earlier @ attrs::place: PLACE_AT_REST }])) {
+                todo.push(earlier);
+            }
+        }
+    }
+    lineage
+}
+
 /// One declaration as an observation holds it. Every field is a list, for a
 /// merge can hold several values and a partial replica none.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -485,8 +506,16 @@ pub struct Placement {
     pub launch: LaunchWish,
     /// Its one pending occurrence, when a schedule submitted a due turn no
     /// run has realised yet ([`super::occurrence`]): realise it with
-    /// [`RealiseRequest::occurrence`]. Older ones are superseded.
+    /// [`RealiseRequest::occurrence`]. Older ones are superseded. It is
+    /// pending whatever declaration it was submitted under: a due turn is the
+    /// zooid's, and moves with it.
     pub pending: Option<Id>,
+    /// Why the pending occurrence cannot start on this host, when it cannot:
+    /// it carries another host's working directory. Realising the zooid here
+    /// is then refused, whether the occurrence is named or taken up by
+    /// default, and nothing starts in its place; it stays pending until a
+    /// later slot supersedes it.
+    pub pending_refusal: Option<Refusal>,
 }
 
 impl Placement {
@@ -600,10 +629,12 @@ fn placed_here<R: BlobStoreGet + ?Sized>(
         );
     }
     let launch = head.launch()?;
-    // A pending turn submitted under another declaration does not start.
-    let pending = super::occurrence::pending(&occurrences_of(facts, reader, zooid))
-        .filter(|occurrence| occurrence_refusal(occurrence, head.id).is_none())
-        .map(|occurrence| occurrence.id);
+    // A pending turn is the zooid's, whatever declaration it was submitted
+    // under; one this host cannot run is shown with why.
+    let occurrences = occurrences_of(facts, reader, zooid);
+    let pending = super::occurrence::pending(&occurrences);
+    let pending_refusal = pending.and_then(|occurrence| occurrence_refusal(occurrence, host));
+    let pending = pending.map(|occurrence| occurrence.id);
     Ok(Placement {
         declaration: head.id,
         zooid,
@@ -612,6 +643,7 @@ fn placed_here<R: BlobStoreGet + ?Sized>(
         tip: None,
         launch,
         pending,
+        pending_refusal,
     })
 }
 
@@ -1141,18 +1173,23 @@ impl Spawn {
         })
     }
 
-    /// A run of `zooid` that realises `declaration`, if one does.
+    /// A run of `zooid` that realises `declaration`, or a declaration it
+    /// follows since the zooid was last at rest ([`since_rest`]), if one
+    /// does: the zooid has lived under this placement already.
     pub(super) fn realised_by(&self, zooid: Id, declaration: Id) -> Result<Option<Id>> {
         observe_scope(self.storage(), DEFAULT_SCOPE_ID, "Spawn", |facts, _, _| {
+            let lineage = since_rest(facts, declaration);
             Ok(find!(
-                run: Id,
+                (run: Id, realised: Id),
                 pattern!(facts, [{ ?run @
                     metadata::tag: KIND_RUN,
                     attrs::of: zooid,
-                    attrs::realises: declaration,
+                    attrs::realises: ?realised,
                 }])
             )
-            .next())
+            .filter(|(_, realised)| lineage.contains(realised))
+            .map(|(run, _)| run)
+            .min())
         })
     }
 
@@ -1283,17 +1320,21 @@ pub struct RealiseRequest {
     /// read the placement first passes it, so a successor placement it has
     /// not seen yet is never started on its behalf.
     pub declaration: Option<Id>,
-    /// Refuse when a run already realises the standing declaration
-    /// ([`Refusal::AlreadyRealised`]): a node's repeated ticks or a restart
-    /// then never start a second initial context after a short one ended. A
+    /// Refuse when a run already realises the standing declaration, or one
+    /// it follows since the zooid was last at rest
+    /// ([`Refusal::AlreadyRealised`]): a node's repeated ticks, a restart or
+    /// a move then never start a second initial context after one ended. A
     /// context ending at its limit starts its next one by itself (`zooid
     /// next-context`), never through here.
     pub first_only: bool,
     /// The occurrence to realise: one due turn its schedule submitted
     /// ([`Placement::pending`]). It is refused once a run names it, when a
-    /// later occurrence superseded it, or when the declaration it was
-    /// submitted under no longer stands. `None` takes up the zooid's one
-    /// pending occurrence under the standing declaration, when it has one.
+    /// later occurrence superseded it, or when it carries another host's
+    /// working directory. The declaration it was submitted under does not
+    /// matter: a due turn is the zooid's, which lives by its standing
+    /// declaration. `None` takes up the zooid's one pending occurrence, when
+    /// it has one, and is refused, starting nothing, when that one cannot
+    /// start here.
     /// With an occurrence, `first_only` is not asked: a standing zooid's
     /// later turns realise the same declaration again.
     pub occurrence: Option<Id>,
@@ -1329,19 +1370,13 @@ pub enum Refusal {
     /// Another declaration stands than the one the caller expected.
     Changed { expected: Id, standing: Vec<Id> },
     /// Asked for a first context only, and this run already realises the
-    /// standing declaration.
+    /// standing declaration, or one it follows since the zooid was last at
+    /// rest: a move or a changed launch is the same zooid living on.
     AlreadyRealised { run: Id },
     /// The occurrence asked for is started already: these runs name it.
     OccurrenceStarted { occurrence: Id, runs: Vec<Id> },
     /// The occurrence asked for was superseded by a later one.
     Superseded { occurrence: Id, by: Id },
-    /// The occurrence was submitted under another declaration than the one
-    /// standing now.
-    StaleOccurrence {
-        occurrence: Id,
-        under: Vec<Id>,
-        standing: Id,
-    },
 }
 
 /// A [`Refusal`] found under the zooid's lock, inside the launch, after the
@@ -1386,8 +1421,8 @@ impl Refusal {
                 }
             ),
             Refusal::AlreadyRealised { run } => format!(
-                "{name}'s standing declaration is already realised by run {run:x}; nothing \
-                 started"
+                "{name} has lived since it was last placed from rest (run {run:x} realises its \
+                 standing declaration or one it follows); nothing is due, nothing started"
             ),
             Refusal::OccurrenceStarted { occurrence, runs } => format!(
                 "{name}'s occurrence {occurrence:x} is started already (run {}); nothing started",
@@ -1395,15 +1430,6 @@ impl Refusal {
             ),
             Refusal::Superseded { occurrence, by } => format!(
                 "{name}'s occurrence {occurrence:x} is superseded by {by:x}; nothing started"
-            ),
-            Refusal::StaleOccurrence {
-                occurrence,
-                under,
-                standing,
-            } => format!(
-                "{name}'s occurrence {occurrence:x} was submitted under declaration {}, and \
-                 {standing:x} stands now; nothing started",
-                ids(under)
             ),
         }
     }
@@ -1663,34 +1689,40 @@ impl Spawn {
             }
         };
         let occurrence = match request.occurrence {
-            // A due turn waiting under this declaration is what any start of
-            // the zooid realises: a node that asks for a first context, or
-            // someone by hand, takes it up rather than starting beside it.
-            None => super::occurrence::pending(&view.occurrences)
-                .filter(|pending| occurrence_refusal(pending, head.id).is_none()),
+            // A due turn waiting for the zooid is what any start of it
+            // realises: a node that asks for a first context, or someone by
+            // hand, takes it up rather than starting beside it. One this host
+            // cannot run refuses the start: a fresh context in its place
+            // would answer a turn it never ran.
+            None => super::occurrence::pending(&view.occurrences),
             Some(id) => {
                 let Some(occurrence) = view.occurrences.iter().find(|o| o.id == id) else {
                     bail!("occurrence {id:x} is not {}'s", view.name);
                 };
-                if let Some(refusal) = occurrence_refusal(occurrence, head.id) {
-                    return Ok(Realised::Refused(refusal));
-                }
                 Some(occurrence)
             }
         };
+        if let Some(refusal) = occurrence.and_then(|o| occurrence_refusal(o, host)) {
+            return Ok(Realised::Refused(refusal));
+        }
         let unit = super::unit_for(&view.name);
         let state = self.unit_state(&unit)?;
         if super::operations::is_running(&state) {
             // One context at a time: the occurrence stays pending.
             return Ok(Realised::Refused(Refusal::AlreadyRunning { unit, state }));
         }
+        // Nothing due: a first context only for a zooid that has not lived
+        // since it was last placed from rest. A move continues the zooid; it
+        // never mints a fresh first context of one that already lived.
         if request.first_only && occurrence.is_none() {
-            if let Some(run) = view.runs.iter().find(|run| run.realises.contains(&head.id)) {
-                return Ok(Realised::Refused(Refusal::AlreadyRealised { run: run.id }));
+            if let Some(run) = self.realised_by(view.id, head.id)? {
+                return Ok(Realised::Refused(Refusal::AlreadyRealised { run }));
             }
         }
         let local_workdir = match occurrence.map(|o| o.workdir_on(host)).transpose() {
             Ok(workdir) => workdir.flatten(),
+            // occurrence_refusal said yes; a merge between the two reads
+            // still refuses rather than starts.
             Err(why) => {
                 return Ok(Realised::Refused(Refusal::NotPlacedHere(format!(
                     "{why:#}"
@@ -1830,10 +1862,11 @@ impl Spawn {
     }
 }
 
-/// Why `occurrence` is not this host's to start under the declaration
-/// `standing`, or `None` when it is pending under it. An occurrence that
-/// names no declaration is not held to one.
-pub(super) fn occurrence_refusal(occurrence: &Occurrence, standing: Id) -> Option<Refusal> {
+/// Why `occurrence` is not `host`'s to start, or `None` when it is pending
+/// and this host can run it. The declaration it was submitted under is an
+/// annotation and decides nothing: a due turn is the zooid's, and whether the
+/// zooid lives here is its standing declaration's to say.
+pub(super) fn occurrence_refusal(occurrence: &Occurrence, host: HostKey) -> Option<Refusal> {
     match &occurrence.disposition {
         Disposition::Started { runs, .. } => {
             return Some(Refusal::OccurrenceStarted {
@@ -1849,15 +1882,12 @@ pub(super) fn occurrence_refusal(occurrence: &Occurrence, standing: Id) -> Optio
         }
         Disposition::Pending => {}
     }
-    match occurrence.under.as_slice() {
-        [] => None,
-        [under] if *under == standing => None,
-        under => Some(Refusal::StaleOccurrence {
-            occurrence: occurrence.id,
-            under: under.to_vec(),
-            standing,
-        }),
-    }
+    // A host-local working directory is the only part of a turn bound to a
+    // host.
+    occurrence
+        .workdir_on(host)
+        .err()
+        .map(|why| Refusal::NotPlacedHere(format!("{why:#}")))
 }
 
 /// Where this host resolves a portable working directory: `root`, else
@@ -2039,6 +2069,7 @@ mod tests {
                 tip: Some(tip),
                 launch: LaunchWish::default(),
                 pending: None,
+                pending_refusal: None,
             }]
         );
         // The collections it was read from, for the caller to bind.

@@ -6,7 +6,9 @@
 //! intrinsic core is the zooid and the slot, so a retry of the same slot names
 //! the same occurrence and the next slot names a new one. The declaration it
 //! was submitted under, and a host-local working directory with the host it
-//! belongs to, annotate it.
+//! belongs to, annotate it. The declaration decides nothing: a due turn is
+//! the zooid's and moves with it, to whichever host its standing declaration
+//! places it on. Only a host-local directory binds a turn to a host.
 //!
 //! Three facts stay apart. Submitted: the occurrence exists. Started: a run
 //! names it ([`attrs::occurrence`]). Completed: that run's settlement (its

@@ -2976,12 +2976,16 @@ impl Spawn {
                 .into_iter()
                 .find(|o| o.id == occurrence)
                 .ok_or_else(|| anyhow!("occurrence {occurrence:x} is not {name}'s"))?;
-            let standing = realises.ok_or_else(|| {
-                anyhow!(super::declaration::Refused(super::Refusal::NotPlacedHere(
-                    "no one declaration places it here".to_owned()
-                )))
-            })?;
-            if let Some(refusal) = super::declaration::occurrence_refusal(&found, standing) {
+            // The zooid still lives here (a move or a rest while this launch
+            // waited refuses), and the turn is still this host's to run.
+            if realises.is_none() {
+                return Err(anyhow!(super::declaration::Refused(
+                    super::Refusal::NotPlacedHere("no one declaration places it here".to_owned())
+                )));
+            }
+            if let Some(refusal) =
+                super::declaration::occurrence_refusal(&found, self.local_host()?)
+            {
                 return Err(anyhow!(super::declaration::Refused(refusal)));
             }
         }

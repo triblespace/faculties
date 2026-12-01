@@ -315,14 +315,16 @@ fn a_slot_due_while_a_context_runs_waits_and_only_the_newest_starts() {
 }
 
 #[test]
-fn an_occurrence_under_a_declaration_that_no_longer_stands_does_not_start() {
+fn an_occurrence_under_a_changed_declaration_starts_under_the_standing_one() {
+    // A due turn belongs to the zooid, which lives by its standing
+    // declaration: re-declaring it does not drop the turn.
     let f = fixture();
-    let first = spawn_slot(&f.spawn, "occ-stale", Some("s/1"), medium());
+    let first = spawn_slot(&f.spawn, "occ-redeclared", Some("s/1"), medium());
     let occurrence = first.submitted.unwrap().occurrence;
     // Re-declared with another effort before any host realised the turn.
-    let moved = spawn_slot(
+    let changed = spawn_slot(
         &f.spawn,
-        "occ-stale",
+        "occ-redeclared",
         None,
         LaunchWish {
             effort: Some("high".to_owned()),
@@ -330,23 +332,28 @@ fn an_occurrence_under_a_declaration_that_no_longer_stands_does_not_start() {
         },
     );
     assert!(
-        !moved.declaring.already,
+        !changed.declaring.already,
         "another launch is another declaration"
     );
-    let refusal = refused(
+    let launched = started(
         f.spawn
             .realise(&realising(
-                "occ-stale",
+                "occ-redeclared",
                 Some(occurrence),
                 Some(f.directory.path().join("lane")),
             ))
             .unwrap(),
     );
-    assert!(
-        matches!(refusal, Refusal::StaleOccurrence { .. }),
-        "{refusal:?}"
+    assert_eq!(launched.occurrence, Some(occurrence));
+    let view = f.spawn.show("occ-redeclared").unwrap();
+    let run = view.runs.iter().find(|run| run.id == launched.run).unwrap();
+    assert_eq!(
+        run.effort,
+        vec!["high".to_owned()],
+        "the standing declaration's launch"
     );
-    assert_eq!(units(&f.launcher), 0);
+    assert_eq!(run.realises, vec![changed.declaring.declaration]);
+    assert_eq!(units(&f.launcher), 1);
 }
 
 #[test]
@@ -624,4 +631,416 @@ fn a_new_declaration_with_no_prior_run_starts_on_another_host_in_its_own_layout(
     let run = view.runs.iter().find(|run| run.id == launched.run).unwrap();
     assert_eq!(run.occurrence, vec![occurrence]);
     assert_eq!(run.effort, vec!["medium".to_owned()]);
+}
+
+/// A node's call on `host`: the placement it read, a first context unless a
+/// turn is due.
+fn node_realise(spawn: &Spawn, host: HostKey, name: &str, root: &Path) -> Result<Realised> {
+    let placed = spawn.placed(host)?;
+    let placement = placed
+        .here()
+        .find(|p| p.name == name)
+        .unwrap_or_else(|| panic!("{name} is not placed on this host"))
+        .clone();
+    spawn.realise(&RealiseRequest {
+        declaration: Some(placement.declaration),
+        first_only: true,
+        workdir_root: Some(root.to_path_buf()),
+        ..realising(name, placement.pending, None)
+    })
+}
+
+fn portable() -> LaunchWish {
+    LaunchWish {
+        relative_workdir: Some("scratch/moving".to_owned()),
+        ..medium()
+    }
+}
+
+#[test]
+fn a_pending_portable_turn_survives_a_move_to_another_host() {
+    let h = two_hosts();
+    let host_b = h.b.local_host().unwrap();
+    // Placed on A, its turn due, not realised yet.
+    let first = spawn_at(
+        &h.a.spawn,
+        "occ-moving",
+        PlaceWish::Here,
+        Some("daily/2026-12-02"),
+        None,
+        portable(),
+    );
+    let occurrence = first.submitted.unwrap().occurrence;
+    // Moved to B before A started it.
+    let moved = spawn_at(
+        &h.a.spawn,
+        "occ-moving",
+        PlaceWish::At(Place::Host(host_b)),
+        None,
+        None,
+        portable(),
+    );
+    assert_ne!(moved.declaring.declaration, first.declaring.declaration);
+    // A is not where it lives now.
+    assert!(matches!(
+        refused(
+            h.a.spawn
+                .realise(&realising("occ-moving", Some(occurrence), None))
+                .unwrap()
+        ),
+        Refusal::NotPlacedHere(_)
+    ));
+    // B reads the turn as pending and realises it under the standing one.
+    h.upkeep(&h.b);
+    let placed = h.b.placed(host_b).unwrap();
+    let placement = placed.here().find(|p| p.name == "occ-moving").unwrap();
+    assert_eq!(placement.pending, Some(occurrence));
+    let launched = started(node_realise(&h.b, host_b, "occ-moving", h.b_root.path()).unwrap());
+    assert_eq!(launched.occurrence, Some(occurrence));
+    let view = h.b.show("occ-moving").unwrap();
+    let run = view.runs.iter().find(|run| run.id == launched.run).unwrap();
+    assert_eq!(run.occurrence, vec![occurrence], "the run names the turn");
+    assert_eq!(run.realises, vec![moved.declaring.declaration]);
+    assert_eq!(units(&h.a.launcher), 0);
+    assert_eq!(units(&h.b_launcher), 1);
+}
+
+/// A default adoption on `host`: what a node's first-only tick asks when it
+/// names no occurrence.
+fn adopt(spawn: &Spawn, host: HostKey, name: &str, root: &Path) -> Result<Realised> {
+    let placed = spawn.placed(host)?;
+    let declaration = placed.here().find(|p| p.name == name).unwrap().declaration;
+    spawn.realise(&RealiseRequest {
+        declaration: Some(declaration),
+        first_only: true,
+        workdir_root: Some(root.to_path_buf()),
+        ..realising(name, None, None)
+    })
+}
+
+/// Moved to B before its portable turn started, then the same slot retried
+/// on B (Astra's two-node case on 2ac03a47).
+fn moved_then_retried(h: &TwoHosts, name: &str) -> (Spawned, Spawned) {
+    let host_b = h.b.local_host().unwrap();
+    let first = spawn_at(
+        &h.a.spawn,
+        name,
+        PlaceWish::Here,
+        Some("daily/2026-12-02"),
+        None,
+        portable(),
+    );
+    let moved = spawn_at(
+        &h.a.spawn,
+        name,
+        PlaceWish::At(Place::Host(host_b)),
+        None,
+        None,
+        portable(),
+    );
+    h.upkeep(&h.b);
+    let again = spawn_at(
+        &h.b,
+        name,
+        PlaceWish::Here,
+        Some("daily/2026-12-02"),
+        None,
+        portable(),
+    );
+    assert!(
+        again.declaring.already,
+        "B adopts the declaration that places it there"
+    );
+    let resubmitted = again.submitted.clone().unwrap();
+    assert!(resubmitted.already, "the same slot writes nothing");
+    assert_eq!(
+        resubmitted.occurrence,
+        first.submitted.clone().unwrap().occurrence
+    );
+    (first, moved)
+}
+
+/// Every run of `name` names an occurrence; returns how many runs there are.
+fn all_runs_linked(spawn: &Spawn, name: &str) -> usize {
+    let view = spawn.show(name).unwrap();
+    for run in &view.runs {
+        assert!(
+            !run.occurrence.is_empty(),
+            "run {:x} is linked to no occurrence",
+            run.id
+        );
+    }
+    view.runs.len()
+}
+
+#[test]
+fn the_same_slot_submitted_again_after_a_move_starts_once() {
+    let h = two_hosts();
+    let host_b = h.b.local_host().unwrap();
+    let (first, moved) = moved_then_retried(&h, "occ-resubmit");
+    let occurrence = first.submitted.unwrap().occurrence;
+    // B's tick takes the turn up by default, under the declaration placing
+    // it on B, and links its run to it.
+    let launched = started(adopt(&h.b, host_b, "occ-resubmit", h.b_root.path()).unwrap());
+    assert_eq!(launched.occurrence, Some(occurrence));
+    let view = h.b.show("occ-resubmit").unwrap();
+    let run = view.runs.iter().find(|run| run.id == launched.run).unwrap();
+    assert_eq!(run.occurrence, vec![occurrence]);
+    assert_eq!(run.realises, vec![moved.declaring.declaration]);
+    // The next tick, after the context ended, starts nothing.
+    set_state(&h.b_launcher, "inactive");
+    assert!(matches!(
+        refused(adopt(&h.b, host_b, "occ-resubmit", h.b_root.path()).unwrap()),
+        Refusal::AlreadyRealised { .. }
+    ));
+    assert!(matches!(
+        refused(
+            h.b.realise(&realising("occ-resubmit", Some(occurrence), None))
+                .unwrap()
+        ),
+        Refusal::OccurrenceStarted { .. }
+    ));
+    assert_eq!(units(&h.b_launcher), 1);
+    assert_eq!(units(&h.a.launcher), 0);
+    assert_eq!(all_runs_linked(&h.b, "occ-resubmit"), 1, "no unlinked run");
+}
+
+#[test]
+fn a_slot_submitted_under_two_declarations_by_two_replicas_starts_once() {
+    let h = two_hosts();
+    let host_b = h.b.local_host().unwrap();
+    let (first, moved) = moved_then_retried(&h, "occ-merged");
+    let occurrence = first.submitted.unwrap().occurrence;
+    // A replica that had not seen the first submission submitted the slot
+    // under the new declaration: a second `under`, which decides nothing.
+    let (fragment, id) =
+        crate::spawn::occurrence::occurrence_fragment(&crate::spawn::occurrence::OccurrenceFacts {
+            zooid: first.zooid,
+            slot: "daily/2026-12-02".to_owned(),
+            under: Some(moved.declaring.declaration),
+            local: None,
+            author: None,
+            submitted_at: None,
+            reason: None,
+        });
+    assert_eq!(id, occurrence);
+    h.b.publish(fragment).unwrap();
+    let occurrences = h.b.occurrences(first.zooid).unwrap();
+    assert_eq!(occurrences.len(), 1);
+    assert_eq!(occurrences[0].under.len(), 2, "{:?}", occurrences[0]);
+    let placed = h.b.placed(host_b).unwrap();
+    let placement = placed.here().find(|p| p.name == "occ-merged").unwrap();
+    assert_eq!(placement.pending, Some(occurrence));
+    assert_eq!(placement.pending_refusal, None);
+    let launched = started(node_realise(&h.b, host_b, "occ-merged", h.b_root.path()).unwrap());
+    assert_eq!(launched.occurrence, Some(occurrence));
+    set_state(&h.b_launcher, "inactive");
+    assert!(matches!(
+        refused(adopt(&h.b, host_b, "occ-merged", h.b_root.path()).unwrap()),
+        Refusal::AlreadyRealised { .. }
+    ));
+    assert_eq!(units(&h.b_launcher), 1);
+    assert_eq!(all_runs_linked(&h.b, "occ-merged"), 1);
+}
+
+#[test]
+fn a_turn_with_another_hosts_directory_is_refused_by_name_and_by_default() {
+    let h = two_hosts();
+    let host_a = h.a.spawn.local_host().unwrap();
+    let host_b = h.b.local_host().unwrap();
+    let night = h.a.directory.path().join("nightly").join("2026-12-02");
+    let first = spawn_at(
+        &h.a.spawn,
+        "occ-local",
+        PlaceWish::Here,
+        Some("nightly/2026-12-02"),
+        Some(night.clone()),
+        portable(),
+    );
+    let occurrence = first.submitted.unwrap().occurrence;
+    // Moved to B: a declaration no run has realised yet.
+    spawn_at(
+        &h.a.spawn,
+        "occ-local",
+        PlaceWish::At(Place::Host(host_b)),
+        None,
+        None,
+        portable(),
+    );
+    h.upkeep(&h.b);
+    let names_a = |refusal: &Refusal| match refusal {
+        Refusal::NotPlacedHere(why) => {
+            assert!(why.contains(&crate::spawn::host_text(host_a)), "{why}");
+            assert!(refusal.line("occ-local").contains("belongs to host"));
+        }
+        other => panic!("{other:?}"),
+    };
+    // B's placement shows the turn pending, and why it cannot start here.
+    let placed = h.b.placed(host_b).unwrap();
+    let placement = placed.here().find(|p| p.name == "occ-local").unwrap();
+    assert_eq!(placement.pending, Some(occurrence));
+    names_a(placement.pending_refusal.as_ref().expect("ineligible here"));
+    // Asked for by name, B refuses it.
+    names_a(&refused(
+        h.b.realise(&realising("occ-local", Some(occurrence), None))
+            .unwrap(),
+    ));
+    // The node's tick, as it reads the placement, refuses the same way.
+    names_a(&refused(
+        node_realise(&h.b, host_b, "occ-local", h.b_root.path()).unwrap(),
+    ));
+    // So does a first-only tick that takes up whatever is due: it never
+    // starts a slotless first context in the turn's place.
+    names_a(&refused(
+        adopt(&h.b, host_b, "occ-local", h.b_root.path()).unwrap(),
+    ));
+    assert_eq!(units(&h.b_launcher), 0, "nothing started on B");
+    assert_eq!(units(&h.a.launcher), 0);
+    assert!(h.b.show("occ-local").unwrap().runs.is_empty(), "no run");
+    assert!(!night.exists(), "A's directory is not made on B");
+    // It stays pending, until a later slot supersedes it and starts.
+    let occurrences = h.b.occurrences(first.zooid).unwrap();
+    assert_eq!(occurrences[0].disposition, Disposition::Pending);
+    let next = spawn_at(
+        &h.b,
+        "occ-local",
+        PlaceWish::Here,
+        Some("nightly/2026-12-03"),
+        None,
+        portable(),
+    )
+    .submitted
+    .unwrap()
+    .occurrence;
+    let launched = started(node_realise(&h.b, host_b, "occ-local", h.b_root.path()).unwrap());
+    assert_eq!(launched.occurrence, Some(next));
+    assert_eq!(units(&h.b_launcher), 1);
+}
+
+#[test]
+fn a_turn_started_before_a_move_is_not_started_again() {
+    let h = two_hosts();
+    let host_b = h.b.local_host().unwrap();
+    let first = spawn_at(
+        &h.a.spawn,
+        "occ-done",
+        PlaceWish::Here,
+        Some("daily/2026-12-02"),
+        None,
+        portable(),
+    );
+    let occurrence = first.submitted.unwrap().occurrence;
+    let ran = started(
+        h.a.spawn
+            .realise(&RealiseRequest {
+                workdir_root: Some(h.a.directory.path().to_path_buf()),
+                ..realising("occ-done", Some(occurrence), None)
+            })
+            .unwrap(),
+    );
+    h.a.settle("occ-done", &ran).unwrap();
+    spawn_at(
+        &h.a.spawn,
+        "occ-done",
+        PlaceWish::At(Place::Host(host_b)),
+        None,
+        None,
+        portable(),
+    );
+    h.upkeep(&h.b);
+    let placed = h.b.placed(host_b).unwrap();
+    let placement = placed.here().find(|p| p.name == "occ-done").unwrap();
+    assert_eq!(placement.pending, None);
+    assert!(matches!(
+        refused(
+            h.b.realise(&realising("occ-done", Some(occurrence), None))
+                .unwrap()
+        ),
+        Refusal::OccurrenceStarted { .. }
+    ));
+    // Nothing is due: B's tick does not mint a fresh first context of a
+    // zooid that already lived, though no run realises the new declaration.
+    for _ in 0..2 {
+        assert!(matches!(
+            refused(node_realise(&h.b, host_b, "occ-done", h.b_root.path()).unwrap()),
+            Refusal::AlreadyRealised { run } if run == ran.run
+        ));
+        assert!(matches!(
+            refused(adopt(&h.b, host_b, "occ-done", h.b_root.path()).unwrap()),
+            Refusal::AlreadyRealised { .. }
+        ));
+    }
+    assert_eq!(units(&h.a.launcher), 1);
+    assert_eq!(units(&h.b_launcher), 0, "no child on B");
+    // A later slot, due independently, starts on B, linked to its turn.
+    let next = spawn_at(
+        &h.b,
+        "occ-done",
+        PlaceWish::Here,
+        Some("daily/2026-12-03"),
+        None,
+        portable(),
+    )
+    .submitted
+    .unwrap()
+    .occurrence;
+    let launched = started(adopt(&h.b, host_b, "occ-done", h.b_root.path()).unwrap());
+    assert_eq!(launched.occurrence, Some(next));
+    assert_eq!(units(&h.b_launcher), 1);
+    assert_eq!(all_runs_linked(&h.b, "occ-done"), 2);
+}
+
+#[test]
+fn a_first_context_starts_once_for_a_new_zooid_and_again_after_a_rest() {
+    let h = two_hosts();
+    let host_b = h.b.local_host().unwrap();
+    // Declared on A for B, no slot, never run: B's tick starts its first
+    // context, once.
+    spawn_at(
+        &h.a.spawn,
+        "occ-first",
+        PlaceWish::At(Place::Host(host_b)),
+        None,
+        None,
+        portable(),
+    );
+    h.upkeep(&h.b);
+    let first = started(adopt(&h.b, host_b, "occ-first", h.b_root.path()).unwrap());
+    assert_eq!(first.occurrence, None);
+    h.b.settle(&SettleRequest {
+        name: "occ-first".to_owned(),
+        run: first.run,
+        exit: Exit::from_systemd("exited", "0", "success"),
+        report: Some(first.report.clone()),
+        usage: None,
+    })
+    .unwrap();
+    set_state(&h.b_launcher, "inactive");
+    assert!(matches!(
+        refused(adopt(&h.b, host_b, "occ-first", h.b_root.path()).unwrap()),
+        Refusal::AlreadyRealised { .. }
+    ));
+    // Put at rest, then placed again (on A, from B): a placement after a rest
+    // begins anew, so A's tick starts a first context.
+    h.b.despawn(&crate::spawn::DespawnRequest {
+        name: "occ-first".to_owned(),
+        persona: "agent-cc".to_owned(),
+        report: None,
+        reason: None,
+    })
+    .unwrap();
+    let host_a = h.a.spawn.local_host().unwrap();
+    spawn_at(
+        &h.b,
+        "occ-first",
+        PlaceWish::At(Place::Host(host_a)),
+        None,
+        None,
+        portable(),
+    );
+    h.upkeep(&h.a.spawn);
+    let again = started(adopt(&h.a.spawn, host_a, "occ-first", h.b_root.path()).unwrap());
+    assert_eq!(again.occurrence, None);
+    assert_eq!(units(&h.b_launcher), 1);
+    assert_eq!(units(&h.a.launcher), 1);
 }
