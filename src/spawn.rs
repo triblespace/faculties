@@ -23,6 +23,7 @@ pub mod drive_task;
 mod hosted;
 pub mod lived;
 pub mod mcp;
+pub mod occurrence;
 pub mod operations;
 pub mod rebrief;
 pub mod wake_files;
@@ -32,9 +33,9 @@ pub use colony::{
     ParentSource, ParentView,
 };
 pub use declaration::{
-    placed, Declaration, DeclareRequest, DeclareWish, Declared, DeclaredZooid, Declaring,
-    DespawnRequest, Despawning, Place, PlaceWish, Placed, Placement, RealiseRequest, Realised,
-    Refusal, SpawnRequest, Spawned, Standing,
+    placed, workdir_root, Declaration, DeclareRequest, DeclareWish, Declared, DeclaredZooid,
+    Declaring, DespawnRequest, Despawning, LaunchWish, OccurrenceWish, Place, PlaceWish, Placed,
+    Placement, RealiseRequest, Realised, Refusal, SpawnRequest, Spawned, Standing, Submitted,
 };
 pub use operations::{
     choose_provider, context_span, inbox_failure, next_context_due, CoverWish, FeedEnd,

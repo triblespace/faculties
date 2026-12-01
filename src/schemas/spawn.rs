@@ -22,6 +22,11 @@
 //! its writer saw, so the ones nothing follows are what the zooid declares
 //! now, and two of them are two declarations, never a choice.
 //!
+//! An occurrence is one due turn of a standing zooid: a schedule (a timer)
+//! submits one per logical slot, and the run that realises it names it. It
+//! is how a zooid that already stands gets a new context each day without a
+//! second declaration.
+//!
 //! Requests and outcomes are past vocabulary. A host-addressed queue wrote
 //! them from 2026-11-17 until it was removed on 2026-11-24: a request asked
 //! one host to run a zooid, and outcomes recorded what that host did about
@@ -134,6 +139,21 @@ pub const TAG_DESPAWN: Id = id_hex!("C8070539C436F2D7952D44DB244ADAA7");
 /// `22B86FB7D8D1342060A5763791C0EDCF`.
 pub const KIND_BRIEF: Id = id_hex!("22B86FB7D8D1342060A5763791C0EDCF");
 
+/// Kind marker of an occurrence: one due turn of a standing zooid, asking
+/// for a new context of it. A schedule that owns the zooid's turns (a timer)
+/// submits one per logical slot. Its intrinsic core is the kind, the zooid
+/// and the slot, so submitting the same slot again names the same occurrence,
+/// and the next slot names a new one. The declaration it was submitted under,
+/// a host-local working directory with the host it belongs to, who submitted
+/// it and when annotate it. Nothing answers it: a run that realises it names
+/// it ([`spawn::occurrence`]), and its end is that run's settlement. It is
+/// not the past run request ([`KIND_REQUEST`]): that asked one host for a run
+/// at a time, and its core held the time it was asked.
+///
+/// Minted with `trible genid` on 2026-12-01:
+/// `DBDECB78E00C485E6844851521CF5979`.
+pub const KIND_OCCURRENCE: Id = id_hex!("DBDECB78E00C485E6844851521CF5979");
+
 /// Kind marker of a declaration of where and how a zooid lives.
 ///
 /// Minted with `trible genid` on 2026-11-24:
@@ -161,9 +181,12 @@ pub mod spawn {
         "2BCEF6826BC5474FCE933A22DB55ACE5" as persona: inlineencodings::GenId;
         /// The systemd user unit the run was started in.
         "11B1B5FFE49B3131764DF6F64A3B5E0A" as unit: inlineencodings::Handle<blobencodings::UTF8String>;
-        /// The directory the zooid started in, on the spawning host.
+        /// The directory the zooid started in, on the spawning host. On an
+        /// occurrence (from 2026-12-01), the host-local directory its context
+        /// begins in, valid only on the occurrence's [`host`].
         "94D1C5DA8C9B004162DBB2D8B0FDDF76" as workdir: inlineencodings::Handle<blobencodings::UTF8String>;
-        /// The Claude effort level the run was started with.
+        /// The Claude effort level the run was started with. On a declaration
+        /// (from 2026-12-01), the effort asked for, in its core.
         "D819F708F4213FA6188A80F778C33C78" as effort: inlineencodings::Handle<blobencodings::UTF8String>;
         /// The run's prompt file, byte for byte: the opening context (wake,
         /// tail, preamble, brief), which claude, codex, vibe and agy read as
@@ -219,6 +242,8 @@ pub mod spawn {
         /// Minted 2026-11-16.
         "719C02B24197877361926DEA741AE59C" as goal_note: inlineencodings::GenId;
         /// Which agent ran the zooid (`claude`, `codex`). Never part of the name.
+        /// On a declaration (from 2026-12-01), the provider asked for (`auto`
+        /// included), in its core: the realising host supplies the login.
         /// Minted 2026-11-16.
         "793766C6AE1354A9EBD0036458FD06D2" as provider: inlineencodings::Handle<blobencodings::UTF8String>;
         /// Why that provider was chosen: the quota readings that decided an
@@ -410,5 +435,22 @@ pub mod spawn {
         /// predecessor left no history, or the launch looked for none.
         /// Minted with `trible genid` on 2026-11-29.
         "A7412745127D9D7E57D6F03BB889491A" as predecessor_end: inlineencodings::GenId;
+        /// An occurrence's slot: the schedule's own name for one due turn,
+        /// e.g. `nightly-care/wiki/2026-12-02` (the purpose and its Berlin
+        /// service date). In the occurrence's core. Minted with
+        /// `trible genid` on 2026-12-01, like every attribute below.
+        "AB8983E78FA510797BC4D31F934ECA45" as slot: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// The occurrence a run realised. On the run; a run that has it is
+        /// the occurrence started, and its settlement is the occurrence's
+        /// end.
+        "70EC617BA754A3F21C82695FA35D9425" as occurrence: inlineencodings::GenId;
+        /// A portable working directory: a relative path that each host
+        /// resolves under its own workdir root, so a declaration made on
+        /// one host names a directory on whichever host realises it. On a
+        /// declaration, in its core; on an occurrence, an annotation.
+        "EECB5BDBE3BA570E2FD584131CD29F18" as relative_workdir: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// The declaration an occurrence was submitted under. An annotation:
+        /// the occurrence is realised only while that declaration stands.
+        "2D38BD68C971E8755D88FF81FF9750C1" as under: inlineencodings::GenId;
     }
 }

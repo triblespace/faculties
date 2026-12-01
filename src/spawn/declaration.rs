@@ -31,6 +31,9 @@ use triblespace::core::repo::BlobStoreGet;
 use triblespace::prelude::blobencodings::UTF8String;
 use triblespace::prelude::*;
 
+use super::occurrence::{
+    occurrence_fragment, occurrence_id, occurrences_of, Disposition, Occurrence, OccurrenceFacts,
+};
 use super::operations::{ids, join, observe_scope, read_text, stored_names};
 use super::{
     host_text, Briefing, CoverWish, HostKey, IntervalValue, Launched, Provider, Spawn, SpawnView,
@@ -39,8 +42,8 @@ use super::{
 use crate::relations::Relations;
 use crate::schemas::archive::archive as archive_attrs;
 use crate::schemas::spawn::{
-    spawn as attrs, DEFAULT_SCOPE_ID, KIND_DECLARATION, KIND_RUN, KIND_SPAWN, PLACE_ANY_HOST,
-    PLACE_AT_REST, TAG_DESPAWN,
+    spawn as attrs, DEFAULT_SCOPE_ID, KIND_DECLARATION, KIND_OCCURRENCE, KIND_RUN, KIND_SPAWN,
+    PLACE_ANY_HOST, PLACE_AT_REST, TAG_DESPAWN,
 };
 use crate::storage::{FactArchive, Storage};
 use std::path::PathBuf;
@@ -91,6 +94,9 @@ pub struct DeclarationFacts {
     pub model_spec: Option<Id>,
     /// The declarations it follows.
     pub follows: Vec<Id>,
+    /// How its contexts start where a harness starts them: provider,
+    /// effort, portable working directory. In its core.
+    pub launch: LaunchWish,
     /// Who recorded it. Like everything below, an annotation.
     pub author: Option<Id>,
     pub declared_at: Option<IntervalValue>,
@@ -108,6 +114,9 @@ pub struct DeclarationFacts {
 /// intrinsic core, the rest as annotations. Returns the fragment and the id.
 pub fn declaration_fragment(declaration: &DeclarationFacts) -> (Fragment, Id) {
     let follows = declaration.follows.clone();
+    let launch = &declaration.launch;
+    let provider = launch.provider.map(|provider| provider.name().to_owned());
+    let handle = |text: &Option<String>| text.as_deref().map(super::text_handle);
     let core = entity! { _ @
         metadata::tag: KIND_DECLARATION,
         attrs::zooid: declaration.zooid,
@@ -115,10 +124,19 @@ pub fn declaration_fragment(declaration: &DeclarationFacts) -> (Fragment, Id) {
         attrs::place?: declaration.place.open(),
         attrs::model_spec?: declaration.model_spec,
         attrs::follows*: follows,
+        attrs::provider?: handle(&provider),
+        attrs::effort?: handle(&launch.effort),
+        attrs::relative_workdir?: handle(&launch.relative_workdir),
     };
     let id = core.root().expect("a declaration has one intrinsic root");
     let mut fragment = Fragment::empty();
     fragment += core;
+    for text in [&provider, &launch.effort, &launch.relative_workdir]
+        .into_iter()
+        .flatten()
+    {
+        fragment.put::<UTF8String, _>(text.clone());
+    }
     let mut text = |text: &Option<String>| {
         text.as_ref()
             .map(|text| fragment.put::<UTF8String, _>(text.clone()))
@@ -190,6 +208,11 @@ pub struct Declaration {
     pub place: Vec<Id>,
     pub model_spec: Vec<Id>,
     pub follows: Vec<Id>,
+    /// The provider, effort and portable working directory it asks for (from
+    /// 2026-12-01; older declarations ask none).
+    pub provider: Vec<String>,
+    pub effort: Vec<String>,
+    pub relative_workdir: Vec<String>,
     pub author: Vec<Id>,
     pub declared_at: Vec<IntervalValue>,
     pub host_label: Vec<String>,
@@ -233,10 +256,38 @@ impl Declaration {
         }
     }
 
-    /// Whether this says exactly that place and that bound model.
-    fn says(&self, place: Place, model_spec: Option<Id>) -> bool {
+    /// Whether this says exactly that place, that bound model and that
+    /// launch.
+    fn says(&self, place: Place, model_spec: Option<Id>, launch: &LaunchWish) -> bool {
+        let one = |value: &Option<String>| value.iter().cloned().collect::<Vec<_>>();
         self.single_place().is_ok_and(|own| own == place)
             && self.model_spec == model_spec.into_iter().collect::<Vec<_>>()
+            && self.provider == one(&launch.provider.map(|p| p.name().to_owned()))
+            && self.effort == one(&launch.effort)
+            && self.relative_workdir == one(&launch.relative_workdir)
+    }
+
+    /// The launch it asks for, one value each: several values of one field
+    /// (a merge of two writers) are an error saying which.
+    pub fn launch(&self) -> Result<LaunchWish> {
+        let one = |what: &str, values: &[String]| -> Result<Option<String>> {
+            match values {
+                [] => Ok(None),
+                [value] => Ok(Some(value.clone())),
+                several => bail!(
+                    "declaration {:x} asks for several {what}: {}",
+                    self.id,
+                    join(several)
+                ),
+            }
+        };
+        Ok(LaunchWish {
+            provider: one("providers", &self.provider)?
+                .map(|name| Provider::parse(&name))
+                .transpose()?,
+            effort: one("efforts", &self.effort)?,
+            relative_workdir: one("relative working directories", &self.relative_workdir)?,
+        })
     }
 
     /// Its place or places, in words.
@@ -276,6 +327,16 @@ pub(super) fn declaration_view<R: BlobStoreGet + ?Sized>(
         place: find!(place: Id, pattern!(facts, [{ id @ attrs::place: ?place }])).collect(),
         model_spec: find!(spec: Id, pattern!(facts, [{ id @ attrs::model_spec: ?spec }])).collect(),
         follows: find!(to: Id, pattern!(facts, [{ id @ attrs::follows: ?to }])).collect(),
+        provider: texts(
+            find!(text: TextHandle, pattern!(facts, [{ id @ attrs::provider: ?text }])).collect(),
+        ),
+        effort: texts(
+            find!(text: TextHandle, pattern!(facts, [{ id @ attrs::effort: ?text }])).collect(),
+        ),
+        relative_workdir: texts(
+            find!(text: TextHandle, pattern!(facts, [{ id @ attrs::relative_workdir: ?text }]))
+                .collect(),
+        ),
         author: find!(who: Id, pattern!(facts, [{ id @ archive_attrs::author: ?who }])).collect(),
         declared_at: find!(
             at: IntervalValue,
@@ -363,6 +424,15 @@ impl Declared {
             if !head.model_label.is_empty() {
                 writeln!(out, "  model label: {}", join(&head.model_label)).unwrap();
             }
+            for (what, values) in [
+                ("provider", &head.provider),
+                ("effort", &head.effort),
+                ("relative_workdir", &head.relative_workdir),
+            ] {
+                if !values.is_empty() {
+                    writeln!(out, "  asks {what}: {}", join(values)).unwrap();
+                }
+            }
             for why in &head.reason {
                 writeln!(out, "  why: {why}").unwrap();
             }
@@ -410,6 +480,13 @@ pub struct Placement {
     /// The archived node its history ended at in this scope, or `None` for a
     /// beginning. An observation: check it again before opening.
     pub tip: Option<Id>,
+    /// How its declaration asks its contexts to start (provider, effort,
+    /// portable working directory); each absent field is the host's to choose.
+    pub launch: LaunchWish,
+    /// Its one pending occurrence, when a schedule submitted a due turn no
+    /// run has realised yet ([`super::occurrence`]): realise it with
+    /// [`RealiseRequest::occurrence`]. Older ones are superseded.
+    pub pending: Option<Id>,
 }
 
 impl Placement {
@@ -522,12 +599,19 @@ fn placed_here<R: BlobStoreGet + ?Sized>(
             ids(&sharing.into_iter().collect::<Vec<_>>())
         );
     }
+    let launch = head.launch()?;
+    // A pending turn submitted under another declaration does not start.
+    let pending = super::occurrence::pending(&occurrences_of(facts, reader, zooid))
+        .filter(|occurrence| occurrence_refusal(occurrence, head.id).is_none())
+        .map(|occurrence| occurrence.id);
     Ok(Placement {
         declaration: head.id,
         zooid,
         name,
         model_spec,
         tip: None,
+        launch,
+        pending,
     })
 }
 
@@ -759,6 +843,47 @@ pub struct DeclareWish {
     pub model_spec: Option<Id>,
     pub model_label: Option<String>,
     pub reason: Option<String>,
+    /// How its contexts start where a harness starts them.
+    pub launch: LaunchWish,
+}
+
+/// How a declaration asks its contexts to start where a provider harness
+/// starts them: the provider (`auto` included), the effort, and a portable
+/// relative working directory, a relative path the realising host resolves under its own
+/// workdir root. In the declaration's core, so two declarations asking
+/// differently stay two. Each absent field leaves the host's default (the
+/// zooid's latest run's, then the built-in one), as older declarations do.
+/// The host supplies the login, the executable and its own policy.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaunchWish {
+    pub provider: Option<Provider>,
+    pub effort: Option<String>,
+    pub relative_workdir: Option<String>,
+}
+
+impl LaunchWish {
+    /// Asks nothing.
+    pub fn is_empty(&self) -> bool {
+        self.provider.is_none() && self.effort.is_none() && self.relative_workdir.is_none()
+    }
+
+    /// The same wish, its effort trimmed and its relative working directory normalised, or
+    /// why it cannot be declared.
+    pub fn checked(&self) -> Result<Self> {
+        let effort = match self.effort.as_deref().map(str::trim) {
+            Some("") => bail!("the effort is empty"),
+            other => other.map(str::to_owned),
+        };
+        Ok(LaunchWish {
+            provider: self.provider,
+            effort,
+            relative_workdir: self
+                .relative_workdir
+                .as_deref()
+                .map(super::occurrence::portable_workdir)
+                .transpose()?,
+        })
+    }
 }
 
 impl Spawn {
@@ -777,6 +902,7 @@ impl Spawn {
                 model_spec: request.model_spec,
                 model_label: request.model_label.clone(),
                 reason: request.reason.clone(),
+                launch: LaunchWish::default(),
             },
             author,
         )
@@ -818,6 +944,10 @@ impl Spawn {
         if place == Place::Rest && (wish.model_spec.is_some() || wish.model_label.is_some()) {
             bail!("a zooid at rest binds no model");
         }
+        if place == Place::Rest && !wish.launch.is_empty() {
+            bail!("a zooid at rest asks for no provider, effort or working directory");
+        }
+        let launch = wish.launch.checked()?;
         let declared = observe_scope(
             self.storage(),
             DEFAULT_SCOPE_ID,
@@ -825,7 +955,7 @@ impl Spawn {
             |facts, reader, _| Ok(declared_view(facts, reader, zooid)),
         )?;
         if let [head] = declared.heads.as_slice() {
-            if head.says(place, wish.model_spec) {
+            if head.says(place, wish.model_spec, &launch) {
                 return Ok(Declaring {
                     declaration: head.id,
                     place,
@@ -840,6 +970,7 @@ impl Spawn {
             place,
             model_spec: wish.model_spec,
             follows: follows.clone(),
+            launch,
             author: Some(author),
             declared_at: Some(crate::clock::point_now()?),
             host_label,
@@ -898,7 +1029,7 @@ impl Spawn {
             if head.despawn == despawn
                 && report.is_none()
                 && reason.is_none()
-                && head.says(Place::Rest, None)
+                && head.says(Place::Rest, None, &LaunchWish::default())
             {
                 return Ok(Despawning {
                     declaration: head.id,
@@ -915,6 +1046,7 @@ impl Spawn {
             place: Place::Rest,
             model_spec: None,
             follows: follows.clone(),
+            launch: LaunchWish::default(),
             author: Some(author),
             declared_at: Some(crate::clock::point_now()?),
             host_label: None,
@@ -1054,6 +1186,62 @@ pub struct SpawnRequest {
     /// The spawning persona: who records the declaration and any brief
     /// revision, and whose colony prefix a new hash-named zooid takes.
     pub spawner: String,
+    /// A due turn to submit under the declaration that stands after the
+    /// spawn: one occurrence per slot ([`super::occurrence`]).
+    pub occurrence: Option<OccurrenceWish>,
+}
+
+/// One due turn of a standing zooid, as its schedule submits it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OccurrenceWish {
+    /// The schedule's name for the turn: the same slot names the same
+    /// occurrence, so a retry submits nothing new.
+    pub slot: String,
+    /// A working directory on this host, for this occurrence only: an
+    /// absolute path, valid only while the zooid is placed here.
+    pub workdir: Option<PathBuf>,
+    pub reason: Option<String>,
+}
+
+/// What a submission recorded, or found already there.
+#[derive(Clone, Debug)]
+pub struct Submitted {
+    pub occurrence: Id,
+    pub slot: String,
+    /// The declaration it was submitted under.
+    pub under: Id,
+    /// The slot was submitted before: nothing was written.
+    pub already: bool,
+    /// What became of it, read after the submission.
+    pub disposition: Option<Disposition>,
+}
+
+impl Submitted {
+    pub(super) fn line(&self, name: &str) -> String {
+        let state = match &self.disposition {
+            Some(Disposition::Pending) | None => {
+                "pending: a host it is placed on starts its next context for it".to_owned()
+            }
+            Some(Disposition::Superseded { by }) => {
+                format!("superseded by {by:x}; it will not start")
+            }
+            Some(Disposition::Started { runs, finished }) => format!(
+                "started by run {}{}",
+                ids(runs),
+                if *finished { ", ended" } else { "" }
+            ),
+        };
+        format!(
+            "{name} occurrence {:x} for slot {}: {} ({state})",
+            self.occurrence,
+            self.slot,
+            if self.already {
+                "already submitted, nothing written".to_owned()
+            } else {
+                format!("submitted under declaration {:x}", self.under)
+            }
+        )
+    }
 }
 
 /// What a spawn recorded.
@@ -1067,6 +1255,8 @@ pub struct Spawned {
     pub declaring: Declaring,
     /// The note a goal spawn added to its goal.
     pub goal_note: Option<Id>,
+    /// The occurrence submitted under the declaration, when one was asked.
+    pub submitted: Option<Submitted>,
     /// What went wrong after the declaration stood.
     pub warnings: Vec<String>,
 }
@@ -1099,6 +1289,17 @@ pub struct RealiseRequest {
     /// context ending at its limit starts its next one by itself (`zooid
     /// next-context`), never through here.
     pub first_only: bool,
+    /// The occurrence to realise: one due turn its schedule submitted
+    /// ([`Placement::pending`]). It is refused once a run names it, when a
+    /// later occurrence superseded it, or when the declaration it was
+    /// submitted under no longer stands. `None` takes up the zooid's one
+    /// pending occurrence under the standing declaration, when it has one.
+    /// With an occurrence, `first_only` is not asked: a standing zooid's
+    /// later turns realise the same declaration again.
+    pub occurrence: Option<Id>,
+    /// Where this host resolves a declaration's portable working directory. Default:
+    /// `$ZOOID_WORKDIR_ROOT`, else `$HOME`.
+    pub workdir_root: Option<PathBuf>,
 }
 
 /// What a realisation did.
@@ -1130,6 +1331,17 @@ pub enum Refusal {
     /// Asked for a first context only, and this run already realises the
     /// standing declaration.
     AlreadyRealised { run: Id },
+    /// The occurrence asked for is started already: these runs name it.
+    OccurrenceStarted { occurrence: Id, runs: Vec<Id> },
+    /// The occurrence asked for was superseded by a later one.
+    Superseded { occurrence: Id, by: Id },
+    /// The occurrence was submitted under another declaration than the one
+    /// standing now.
+    StaleOccurrence {
+        occurrence: Id,
+        under: Vec<Id>,
+        standing: Id,
+    },
 }
 
 /// A [`Refusal`] found under the zooid's lock, inside the launch, after the
@@ -1176,6 +1388,22 @@ impl Refusal {
             Refusal::AlreadyRealised { run } => format!(
                 "{name}'s standing declaration is already realised by run {run:x}; nothing \
                  started"
+            ),
+            Refusal::OccurrenceStarted { occurrence, runs } => format!(
+                "{name}'s occurrence {occurrence:x} is started already (run {}); nothing started",
+                ids(runs)
+            ),
+            Refusal::Superseded { occurrence, by } => format!(
+                "{name}'s occurrence {occurrence:x} is superseded by {by:x}; nothing started"
+            ),
+            Refusal::StaleOccurrence {
+                occurrence,
+                under,
+                standing,
+            } => format!(
+                "{name}'s occurrence {occurrence:x} was submitted under declaration {}, and \
+                 {standing:x} stands now; nothing started",
+                ids(under)
             ),
         }
     }
@@ -1258,14 +1486,110 @@ impl Spawn {
             }
         };
         let declaring = self.declare_zooid(zooid, place, host_label, &request.declare, spawner)?;
+        let submitted = match &request.occurrence {
+            Some(wish) => Some(self.submit(zooid, &declaring, wish, spawner)?),
+            None => None,
+        };
         Ok(Spawned {
             name,
             zooid,
             briefing,
             declaring,
             goal_note: None,
+            submitted,
             warnings: Vec::new(),
         })
+    }
+
+    /// Submit one due turn of `zooid` under the declaration `declaring`
+    /// stands for, recorded by `author`. The same slot names the same
+    /// occurrence: one already there is returned and nothing is written,
+    /// whatever its annotations say. A host-local working directory is
+    /// allowed only while the zooid is placed on this host.
+    pub(super) fn submit(
+        &self,
+        zooid: Id,
+        declaring: &Declaring,
+        wish: &OccurrenceWish,
+        author: Id,
+    ) -> Result<Submitted> {
+        let slot = super::occurrence::slot_text(&wish.slot)?;
+        if declaring.place == Place::Rest {
+            bail!("a zooid at rest has no turns: `zooid spawn` places it again");
+        }
+        let local = match &wish.workdir {
+            None => None,
+            Some(workdir) => {
+                if !workdir.is_absolute() {
+                    bail!(
+                        "an occurrence's working directory is a path on this host and must be \
+                         absolute ({}); a portable one is the declaration's --relative-workdir",
+                        workdir.display()
+                    );
+                }
+                let host = self.local_host()?;
+                if declaring.place != Place::Host(host) {
+                    bail!(
+                        "an occurrence's working directory is this host's, and the zooid is not \
+                         placed here: its declaration {:x} says it lives {}",
+                        declaring.declaration,
+                        match declaring.place {
+                            Place::Host(other) => format!("on host {}", host_text(other)),
+                            Place::AnyHost => "on any host".to_owned(),
+                            Place::Rest => "at rest".to_owned(),
+                        }
+                    );
+                }
+                let text = workdir.to_str().ok_or_else(|| {
+                    anyhow!("working directory {} is not UTF-8", workdir.display())
+                })?;
+                Some((host, text.to_owned()))
+            }
+        };
+        let id = occurrence_id(zooid, &slot);
+        let exists = |this: &Self| -> Result<bool> {
+            observe_scope(this.storage(), DEFAULT_SCOPE_ID, "Spawn", |facts, _, _| {
+                Ok(exists!(
+                    pattern!(facts, [{ id @ metadata::tag: KIND_OCCURRENCE }])
+                ))
+            })
+        };
+        let already = exists(self)?;
+        if !already {
+            let (fragment, written) = occurrence_fragment(&OccurrenceFacts {
+                zooid,
+                slot: slot.clone(),
+                under: Some(declaring.declaration),
+                local,
+                author: Some(author),
+                submitted_at: Some(crate::clock::point_now()?),
+                reason: wish.reason.clone(),
+            });
+            debug_assert_eq!(written, id);
+            self.publish(fragment)?;
+        }
+        let disposition = self
+            .occurrences(zooid)?
+            .into_iter()
+            .find(|occurrence| occurrence.id == id)
+            .map(|occurrence| occurrence.disposition);
+        Ok(Submitted {
+            occurrence: id,
+            slot,
+            under: declaring.declaration,
+            already,
+            disposition,
+        })
+    }
+
+    /// Every occurrence of `zooid`, oldest submission first.
+    pub fn occurrences(&self, zooid: Id) -> Result<Vec<Occurrence>> {
+        observe_scope(
+            self.storage(),
+            DEFAULT_SCOPE_ID,
+            "Spawn",
+            |facts, reader, _| Ok(occurrences_of(facts, reader, zooid)),
+        )
     }
 
     /// `zooid realise`: start one context for the zooid `request.name`,
@@ -1330,16 +1654,49 @@ impl Spawn {
                 ))))
             }
         }
+        let launch = match head.launch() {
+            Ok(launch) => launch,
+            Err(why) => {
+                return Ok(Realised::Refused(Refusal::NotPlacedHere(format!(
+                    "{why:#}"
+                ))))
+            }
+        };
+        let occurrence = match request.occurrence {
+            // A due turn waiting under this declaration is what any start of
+            // the zooid realises: a node that asks for a first context, or
+            // someone by hand, takes it up rather than starting beside it.
+            None => super::occurrence::pending(&view.occurrences)
+                .filter(|pending| occurrence_refusal(pending, head.id).is_none()),
+            Some(id) => {
+                let Some(occurrence) = view.occurrences.iter().find(|o| o.id == id) else {
+                    bail!("occurrence {id:x} is not {}'s", view.name);
+                };
+                if let Some(refusal) = occurrence_refusal(occurrence, head.id) {
+                    return Ok(Realised::Refused(refusal));
+                }
+                Some(occurrence)
+            }
+        };
         let unit = super::unit_for(&view.name);
         let state = self.unit_state(&unit)?;
         if super::operations::is_running(&state) {
+            // One context at a time: the occurrence stays pending.
             return Ok(Realised::Refused(Refusal::AlreadyRunning { unit, state }));
         }
-        if request.first_only {
+        if request.first_only && occurrence.is_none() {
             if let Some(run) = view.runs.iter().find(|run| run.realises.contains(&head.id)) {
                 return Ok(Realised::Refused(Refusal::AlreadyRealised { run: run.id }));
             }
         }
+        let local_workdir = match occurrence.map(|o| o.workdir_on(host)).transpose() {
+            Ok(workdir) => workdir.flatten(),
+            Err(why) => {
+                return Ok(Realised::Refused(Refusal::NotPlacedHere(format!(
+                    "{why:#}"
+                ))))
+            }
+        };
         let brief = view.briefed.current_text.clone().ok_or_else(|| {
             anyhow!(
                 "its brief {} is not here",
@@ -1351,11 +1708,29 @@ impl Spawn {
             [value] => Some(value.clone()),
             _ => None,
         };
-        let workdir = match (&request.workdir, latest.and_then(|run| one(&run.workdir))) {
-            (Some(workdir), _) => workdir.clone(),
-            (None, Some(workdir)) => PathBuf::from(workdir),
-            (None, None) => bail!(
-                "a context of {} needs a working directory (--workdir): {}",
+        // The caller's own, then the occurrence's directory on this host,
+        // then the declaration's portable working directory under this host's root,
+        // then the latest run's.
+        let made = |dir: PathBuf| -> Result<PathBuf> {
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| anyhow!("working directory {}: {e}", dir.display()))?;
+            Ok(dir)
+        };
+        let workdir = match (
+            &request.workdir,
+            local_workdir,
+            &launch.relative_workdir,
+            latest.and_then(|run| one(&run.workdir)),
+        ) {
+            (Some(workdir), ..) => workdir.clone(),
+            (None, Some(workdir), ..) => made(PathBuf::from(workdir))?,
+            (None, None, Some(relative_workdir), _) => {
+                made(workdir_root(request.workdir_root.as_deref())?.join(relative_workdir))?
+            }
+            (None, None, None, Some(workdir)) => PathBuf::from(workdir),
+            (None, None, None, None) => bail!(
+                "a context of {} needs a working directory (--workdir, or a --relative-workdir on its \
+                 declaration): {}",
                 view.name,
                 if latest.is_some() {
                     "its latest run records none, or several"
@@ -1367,12 +1742,18 @@ impl Spawn {
         let effort = request
             .effort
             .clone()
+            .or_else(|| launch.effort.clone())
             .or_else(|| latest.and_then(|run| one(&run.effort)))
             .unwrap_or_else(|| "high".to_owned());
-        let provider = match (request.provider, latest.and_then(|run| one(&run.provider))) {
-            (Some(provider), _) => provider,
-            (None, Some(name)) => Provider::parse(&name)?,
-            (None, None) => Provider::Claude,
+        let provider = match (
+            request.provider,
+            launch.provider,
+            latest.and_then(|run| one(&run.provider)),
+        ) {
+            (Some(provider), ..) => provider,
+            (None, Some(provider), _) => provider,
+            (None, None, Some(name)) => Provider::parse(&name)?,
+            (None, None, None) => Provider::Claude,
         };
         let cover = match (request.cover.percent, request.cover.window, latest) {
             (None, None, Some(run)) => super::operations::inherited_cover(run)?,
@@ -1416,7 +1797,8 @@ impl Spawn {
                     previous_context: None,
                     declare: None,
                     realising: Some(head.id),
-                    first_only: request.first_only,
+                    first_only: request.first_only && occurrence.is_none(),
+                    occurrence: occurrence.map(|o| o.id),
                 },
             },
             goal,
@@ -1446,6 +1828,50 @@ impl Spawn {
         }
         self.show(name).map(Some)
     }
+}
+
+/// Why `occurrence` is not this host's to start under the declaration
+/// `standing`, or `None` when it is pending under it. An occurrence that
+/// names no declaration is not held to one.
+pub(super) fn occurrence_refusal(occurrence: &Occurrence, standing: Id) -> Option<Refusal> {
+    match &occurrence.disposition {
+        Disposition::Started { runs, .. } => {
+            return Some(Refusal::OccurrenceStarted {
+                occurrence: occurrence.id,
+                runs: runs.clone(),
+            })
+        }
+        Disposition::Superseded { by } => {
+            return Some(Refusal::Superseded {
+                occurrence: occurrence.id,
+                by: *by,
+            })
+        }
+        Disposition::Pending => {}
+    }
+    match occurrence.under.as_slice() {
+        [] => None,
+        [under] if *under == standing => None,
+        under => Some(Refusal::StaleOccurrence {
+            occurrence: occurrence.id,
+            under: under.to_vec(),
+            standing,
+        }),
+    }
+}
+
+/// Where this host resolves a portable working directory: `root`, else
+/// `$ZOOID_WORKDIR_ROOT`, else `$HOME`.
+pub fn workdir_root(root: Option<&std::path::Path>) -> Result<PathBuf> {
+    if let Some(root) = root {
+        return Ok(root.to_owned());
+    }
+    for var in ["ZOOID_WORKDIR_ROOT", "HOME"] {
+        if let Some(value) = std::env::var_os(var).filter(|value| !value.is_empty()) {
+            return Ok(PathBuf::from(value));
+        }
+    }
+    bail!("no workdir root: set ZOOID_WORKDIR_ROOT or HOME")
 }
 
 /// This host's readable name, when it has one at hand.
@@ -1560,6 +1986,7 @@ mod tests {
             place,
             model_spec: spec,
             follows: follows.to_vec(),
+            launch: LaunchWish::default(),
             author: None,
             declared_at: None,
             host_label: None,
@@ -1610,6 +2037,8 @@ mod tests {
                 name: name.clone(),
                 model_spec: None,
                 tip: Some(tip),
+                launch: LaunchWish::default(),
+                pending: None,
             }]
         );
         // The collections it was read from, for the caller to bind.
@@ -1738,6 +2167,7 @@ mod tests {
             place: Place::AnyHost,
             model_spec: None,
             follows: vec![byte_id(9), byte_id(8)],
+            launch: LaunchWish::default(),
             author: None,
             declared_at: None,
             host_label: None,

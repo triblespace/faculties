@@ -14,6 +14,7 @@ fn wish(brief: Option<&str>, name: Option<&str>, place: PlaceWish) -> SpawnReque
         place,
         declare: DeclareWish::default(),
         spawner: "agent-cc".to_owned(),
+        occurrence: None,
     }
 }
 
@@ -32,6 +33,8 @@ fn realising(f: &Fixture, name: &str) -> RealiseRequest {
         spawner: None,
         declaration: None,
         first_only: false,
+        occurrence: None,
+        workdir_root: None,
     }
 }
 

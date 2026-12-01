@@ -1275,6 +1275,7 @@ impl LocalSpawn {
                     declare: None,
                     realising: None,
                     first_only: false,
+                    occurrence: None,
                 },
             ))
             .unwrap()

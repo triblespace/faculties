@@ -22,12 +22,12 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "zooid_spawn",
         description: "Spawn a zooid: declare its brief and where it lives. It starts nothing, here included, and leaves a running context alone. Spawning is declaring: the declaration (place, and the model it binds when it binds one) follows every one standing for the zooid, and when the one standing already says the same nothing is written. here (the default) is the MCP server's host's own key: the same placement as naming that key with host. A host that reads declarations starts a context for a zooid placed on it with zooid_realise, which can also be called by hand (no such host runs yet). Without name the brief names the zooid (its hash as two proquints). With name, an existing zooid keeps its brief when brief is omitted, and a different brief is recorded as a step in its lineage first, as zooid_brief records it. Moving a zooid is spawning it again with another place; zooid_despawn puts it at rest. Returns the zooid's name.",
-        input_schema: r#"{"type":"object","properties":{"brief":{"type":"string","minLength":1,"description":"The whole brief as text. Needed unless name names an existing zooid."},"name":{"type":"string","minLength":1,"description":"The zooid's name (lowercase letters, digits and dashes) instead of the brief's proquints; an existing zooid of that name is the one spawned."},"spawner":{"type":"string","minLength":1,"description":"The spawning persona (label or id): records the declaration."},"here":{"type":"boolean","description":"Live on the MCP server's host: its signing key, the same placement as naming that key with host. The default."},"host":{"type":"string","minLength":1,"description":"Live on the host with this node key (64 hex digits)."},"any_host":{"type":"boolean","description":"Live on whichever host takes it up."},"model_spec":{"type":"string","minLength":1,"description":"Bind this model (hex id): the immutable entity a native runtime names it by in the archive. Without it the node chooses."},"model_label":{"type":"string","minLength":1,"description":"A model label to show. It binds nothing."},"why":{"type":"string","minLength":1,"description":"Why, in words: recorded on the declaration and on a brief revision it records."}},"required":["spawner"],"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"brief":{"type":"string","minLength":1,"description":"The whole brief as text. Needed unless name names an existing zooid."},"name":{"type":"string","minLength":1,"description":"The zooid's name (lowercase letters, digits and dashes) instead of the brief's proquints; an existing zooid of that name is the one spawned."},"spawner":{"type":"string","minLength":1,"description":"The spawning persona (label or id): records the declaration."},"here":{"type":"boolean","description":"Live on the MCP server's host: its signing key, the same placement as naming that key with host. The default."},"host":{"type":"string","minLength":1,"description":"Live on the host with this node key (64 hex digits)."},"any_host":{"type":"boolean","description":"Live on whichever host takes it up."},"model_spec":{"type":"string","minLength":1,"description":"Bind this model (hex id): the immutable entity a native runtime names it by in the archive. Without it the node chooses."},"model_label":{"type":"string","minLength":1,"description":"A model label to show. It binds nothing."},"why":{"type":"string","minLength":1,"description":"Why, in words: recorded on the declaration and on a brief revision it records, and on the occurrence a slot submits."},"provider":{"type":"string","enum":["claude","codex","mistral","agy","auto","local"],"description":"The provider its contexts ask for, on the declaration (auto included): the realising host supplies the login. Default: the host's (the latest run's, else claude)."},"effort":{"type":"string","enum":["low","medium","high","xhigh","max"],"description":"The effort its contexts ask for, on the declaration."},"relative_workdir":{"type":"string","minLength":1,"description":"A portable working directory on the declaration: a relative path each realising host resolves under its own workdir root ($ZOOID_WORKDIR_ROOT, else $HOME)."},"slot":{"type":"string","minLength":1,"description":"Submit one due turn for this slot (e.g. nightly-care/wiki/2026-12-02) under the declaration standing after the spawn: an occurrence. The same slot again submits nothing; the next slot is a new occurrence, which the next context a host starts realises. Only the newest unstarted one is pending."},"slot_workdir":{"type":"string","minLength":1,"description":"With slot: an absolute directory on the MCP server's host for that occurrence's context only. Allowed only while the zooid is placed on this host."}},"required":["spawner"],"additionalProperties":false}"#,
     },
     Tool {
         name: "zooid_realise",
         description: "Start one context for a zooid whose one standing declaration places it on the MCP server's host: a headless agent session (Claude by default) in its own systemd user unit that outlives the caller, from the zooid's brief now. It wakes into the shared self plus recollection chosen for the brief; when it ends its report is recorded and the spawner is messaged by the zooid; the run records the declaration it realises. The entry point a host that reads declarations calls; callable by hand while none runs. It starts nothing, and says why, when the zooid is not placed on this host (another host, any host, several declarations standing, none), is at rest, binds a model a provider harness cannot run, or already runs here. workdir, effort, provider and cover default to the zooid's latest run's, then high, claude and the plain cover; a zooid that never ran needs workdir.",
-        input_schema: r#"{"type":"object","properties":{"name":{"type":"string","minLength":1,"description":"The zooid's name."},"workdir":{"type":"string","minLength":1,"description":"Directory on the MCP server's host the context begins in."},"effort":{"type":"string","enum":["low","medium","high","xhigh","max"]},"spawner":{"type":"string","minLength":1,"description":"Who is messaged when the context ends (label or id). Default: the latest run's spawner, else the declaration's author."},"provider":{"type":"string","enum":["claude","codex","mistral","agy","auto","local"],"description":"The agent. mistral runs Mistral Large 4 through vibe and bills money per token, capped per run; it is only used when named. agy runs the Antigravity CLI headless on this host's Google login, with its own HOME per zooid and no compaction; only used when named. auto picks whichever of claude and codex the latest fresh quota readings show with the most headroom, never mistral or agy; local runs the host's own executor, configured by SPAWN_LOCAL_EXECUTOR (an argv template with {prompt}, {message}, {name}, {effort}, {script}, {runtime}, {brief} (the zooid's first input: who she is and the brief, without the wake), {spawner} (the spawning persona) and {resume}, the archived node the zooid's history ends at or empty; it reads the prompt on stdin and may write the zooid's closing message to the {message} file, which is optional), and is refused on a host without one, never falling back to a hosted model; SPAWN_LOCAL_MAX_RUNTIME (seconds) optionally bounds a local unit, and a run stopped by it settles as a failure. Default: the zooid's latest run's, else claude."},"cover_percent":{"type":"number","exclusiveMinimum":0,"maximum":100,"description":"The cover's wished share of the worker's context window, in percent, for memories, beliefs and goals together (e.g. 20). Ranked Knowledge pages have an allowance of their own beside the journal's budget. Goals render whole. Sizing is returned and recorded. Default: the latest run's, else 240,000 journal characters, and up to 40,000 of Knowledge readings."},"window":{"type":"integer","minimum":1,"description":"The worker model's context window in tokens, before any other source. Only used with cover_percent."},"declaration":{"type":"string","minLength":1,"description":"The declaration (hex id) the caller observed placing the zooid here; when another stands now, nothing starts."},"first_only":{"type":"boolean","description":"Start nothing when a run already realises the standing declaration."}},"required":["name"],"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"name":{"type":"string","minLength":1,"description":"The zooid's name."},"workdir":{"type":"string","minLength":1,"description":"Directory on the MCP server's host the context begins in."},"effort":{"type":"string","enum":["low","medium","high","xhigh","max"]},"spawner":{"type":"string","minLength":1,"description":"Who is messaged when the context ends (label or id). Default: the latest run's spawner, else the declaration's author."},"provider":{"type":"string","enum":["claude","codex","mistral","agy","auto","local"],"description":"The agent. mistral runs Mistral Large 4 through vibe and bills money per token, capped per run; it is only used when named. agy runs the Antigravity CLI headless on this host's Google login, with its own HOME per zooid and no compaction; only used when named. auto picks whichever of claude and codex the latest fresh quota readings show with the most headroom, never mistral or agy; local runs the host's own executor, configured by SPAWN_LOCAL_EXECUTOR (an argv template with {prompt}, {message}, {name}, {effort}, {script}, {runtime}, {brief} (the zooid's first input: who she is and the brief, without the wake), {spawner} (the spawning persona) and {resume}, the archived node the zooid's history ends at or empty; it reads the prompt on stdin and may write the zooid's closing message to the {message} file, which is optional), and is refused on a host without one, never falling back to a hosted model; SPAWN_LOCAL_MAX_RUNTIME (seconds) optionally bounds a local unit, and a run stopped by it settles as a failure. Default: the zooid's latest run's, else claude."},"cover_percent":{"type":"number","exclusiveMinimum":0,"maximum":100,"description":"The cover's wished share of the worker's context window, in percent, for memories, beliefs and goals together (e.g. 20). Ranked Knowledge pages have an allowance of their own beside the journal's budget. Goals render whole. Sizing is returned and recorded. Default: the latest run's, else 240,000 journal characters, and up to 40,000 of Knowledge readings."},"window":{"type":"integer","minimum":1,"description":"The worker model's context window in tokens, before any other source. Only used with cover_percent."},"declaration":{"type":"string","minLength":1,"description":"The declaration (hex id) the caller observed placing the zooid here; when another stands now, nothing starts."},"first_only":{"type":"boolean","description":"Start nothing when a run already realises the standing declaration. Not asked when an occurrence is realised."},"occurrence":{"type":"string","minLength":1,"description":"The occurrence (hex id) to realise: a due turn its schedule submitted. Nothing starts once a run names it, when a later one superseded it, or when the declaration it was submitted under no longer stands; while a context runs it stays pending. Without it, the zooid's one pending occurrence under its standing declaration, if any, is the one realised."}},"required":["name"],"additionalProperties":false}"#,
     },
     Tool {
         name: "zooid_goal",
@@ -104,6 +104,7 @@ impl Placing {
             model_spec,
             model_label: self.model_label,
             reason: self.why,
+            launch: Default::default(),
         })
     }
 }
@@ -128,6 +129,16 @@ struct Run {
     model_label: Option<String>,
     #[serde(default)]
     why: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
+    relative_workdir: Option<String>,
+    #[serde(default)]
+    slot: Option<String>,
+    #[serde(default)]
+    slot_workdir: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -173,6 +184,8 @@ struct Realise {
     declaration: Option<String>,
     #[serde(default)]
     first_only: bool,
+    #[serde(default)]
+    occurrence: Option<String>,
 }
 
 fn provider(name: Option<&str>) -> Result<Option<Provider>> {
@@ -197,6 +210,9 @@ fn launched_line(launched: &Launched) -> String {
     if let Some(why) = &launched.unprefixed {
         line.push_str(&format!("\n{why}"));
     }
+    if let Some(occurrence) = launched.occurrence {
+        line.push_str(&format!("\nrealises occurrence {occurrence:x}"));
+    }
     if let Some(why) = &launched.lexical_fallback {
         line.push_str(&format!(
             "\nsemantic tint unavailable (used the lexical cue): {why}"
@@ -220,6 +236,9 @@ fn spawned_line(spawned: &Spawned) -> String {
         line.push_str(&format!("\n{}", briefing.line(&spawned.name)));
     }
     line.push_str(&format!("\n{}", spawned.declaring.line(&spawned.name)));
+    if let Some(submitted) = &spawned.submitted {
+        line.push_str(&format!("\n{}", submitted.line(&spawned.name)));
+    }
     if let Some(note) = spawned.goal_note {
         line.push_str(&format!("\nnoted on its goal: {note:x}"));
     }
@@ -320,14 +339,33 @@ impl Faculty for Spawn {
                     return Err(invalid_arguments("brief is empty"));
                 }
                 let (brief, name, spawner) = (args.brief, args.name, args.spawner);
+                let launch = super::LaunchWish {
+                    provider: provider(args.provider.as_deref())?,
+                    effort: args.effort,
+                    relative_workdir: args.relative_workdir,
+                };
+                let occurrence = match (args.slot, args.slot_workdir) {
+                    (Some(slot), workdir) => Some(super::OccurrenceWish {
+                        slot,
+                        workdir: workdir.map(PathBuf::from),
+                        reason: args.why.clone(),
+                    }),
+                    (None, Some(_)) => {
+                        return Err(invalid_arguments("slot_workdir needs slot"));
+                    }
+                    (None, None) => None,
+                };
                 let placing = placing!(args);
                 let place = placing.place()?;
+                let mut declare = placing.declare()?;
+                declare.launch = launch;
                 let spawned = self.operations()?.spawn(&SpawnRequest {
                     brief,
                     name,
                     place,
-                    declare: placing.declare()?,
+                    declare,
                     spawner,
+                    occurrence,
                 })?;
                 out.line(spawned_line(&spawned))
             }
@@ -369,6 +407,15 @@ impl Faculty for Spawn {
                     spawner: args.spawner,
                     declaration,
                     first_only: args.first_only,
+                    occurrence: args
+                        .occurrence
+                        .map(|text| {
+                            Id::from_hex(text.trim()).ok_or_else(|| {
+                                invalid_arguments(format!("invalid occurrence id {text}"))
+                            })
+                        })
+                        .transpose()?,
+                    workdir_root: None,
                 })? {
                     Realised::Started(launched) => out.line(launched_line(&launched)),
                     Realised::Refused(refusal) => out.line(refusal.line(&args.name)),

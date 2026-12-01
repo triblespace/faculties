@@ -974,6 +974,10 @@ pub struct ZooidWish {
     /// With `realising`: start nothing when a run already realises it
     /// ([`super::Refusal::AlreadyRealised`]).
     pub first_only: bool,
+    /// The occurrence the run realises, checked again under the zooid's
+    /// lock: when a run names it already or a later one superseded it,
+    /// nothing starts. Recorded on the run ([`attrs::occurrence`]).
+    pub occurrence: Option<Id>,
 }
 
 /// What a launch asks of its cover's size: `percent` of the worker's
@@ -1046,6 +1050,8 @@ pub struct Launched {
     pub declaring: Option<super::Declaring>,
     /// The declaration the run realises, if any.
     pub realises: Option<Id>,
+    /// The occurrence the run realises, if any.
+    pub occurrence: Option<Id>,
     /// What went wrong after the unit had started. The zooid runs anyway.
     pub warnings: Vec<String>,
 }
@@ -1231,6 +1237,8 @@ pub struct SpawnView {
     pub briefed: super::rebrief::Briefed,
     /// Oldest first.
     pub runs: Vec<RunView>,
+    /// Its due turns, oldest submission first, each with what became of it.
+    pub occurrences: Vec<super::occurrence::Occurrence>,
     /// What the removed host queue recorded about this zooid, oldest first.
     /// History: nothing answers these.
     pub requests: Vec<RequestView>,
@@ -1269,6 +1277,8 @@ pub struct RunView {
     pub resumes: Vec<Id>,
     /// The declaration(s) the run made true.
     pub realises: Vec<Id>,
+    /// The occurrence(s) the run realised.
+    pub occurrence: Vec<Id>,
     pub message: Vec<Id>,
     pub settle_failure: Vec<String>,
     pub goal_note: Vec<Id>,
@@ -1853,6 +1863,7 @@ impl Spawn {
             place: request.place,
             declare: request.declare.clone(),
             spawner: request.spawner.clone(),
+            occurrence: None,
         })?;
         let name = spawned.name.clone();
         self.publish(super::goal_fragment(
@@ -2957,6 +2968,23 @@ impl Spawn {
                 }
             }
         }
+        if let Some(occurrence) = zooid.occurrence {
+            // Again under the lock: a realiser that read the occurrence
+            // pending may have waited here while another started it.
+            let found = self
+                .occurrences(spawn)?
+                .into_iter()
+                .find(|o| o.id == occurrence)
+                .ok_or_else(|| anyhow!("occurrence {occurrence:x} is not {name}'s"))?;
+            let standing = realises.ok_or_else(|| {
+                anyhow!(super::declaration::Refused(super::Refusal::NotPlacedHere(
+                    "no one declaration places it here".to_owned()
+                )))
+            })?;
+            if let Some(refusal) = super::declaration::occurrence_refusal(&found, standing) {
+                return Err(anyhow!(super::declaration::Refused(refusal)));
+            }
+        }
         // Whether this launch made the persona live: only then does a launch
         // that never started retire it again. A launch adopts a live one: no
         // kind of zooid is special (JP, 29 Nov), so every persona outlives
@@ -3387,6 +3415,9 @@ impl Spawn {
             if let Some(declaration) = realises {
                 record += super::declaration::realises_fragment(run, declaration);
             }
+            if let Some(occurrence) = zooid.occurrence {
+                record += super::occurrence::started_fragment(run, occurrence);
+            }
             self.publish(record).with_context(|| {
                 format!("{unit} is running, but its spawn record was not published")
             })?;
@@ -3451,6 +3482,7 @@ impl Spawn {
                 goal_note,
                 declaring: declaring.clone(),
                 realises,
+                occurrence: zooid.occurrence,
                 warnings,
             })
         })();
@@ -4233,6 +4265,7 @@ impl Spawn {
                     declare: None,
                     realising: None,
                     first_only: false,
+                    occurrence: None,
                 },
             };
             Ok(NextContext::Started(self.run(&request)?))
@@ -5788,6 +5821,7 @@ fn spawn_view<R: BlobStoreGet + ?Sized>(
         declared: super::declaration::declared_view(facts, reader, spawn),
         briefed: super::rebrief::briefed_view(facts, reader, spawn, brief),
         runs,
+        occurrences: super::occurrence::occurrences_of(facts, reader, spawn),
         requests: requests_of(facts, reader, spawn),
     })
 }
@@ -5887,7 +5921,7 @@ pub(super) fn predecessor_ends(facts: &FactArchive, spawn: Id) -> Vec<Id> {
 }
 
 /// The earliest start of these times; an undecodable one sorts first.
-fn earliest(times: &[IntervalValue]) -> i128 {
+pub(super) fn earliest(times: &[IntervalValue]) -> i128 {
     times
         .iter()
         .map(|at| {
@@ -5979,6 +6013,7 @@ fn run_view<R: BlobStoreGet + ?Sized>(
         ),
         resumes: find!(node: Id, pattern!(facts, [{ run @ attrs::resumes: ?node }])).collect(),
         realises: find!(id: Id, pattern!(facts, [{ run @ attrs::realises: ?id }])).collect(),
+        occurrence: find!(id: Id, pattern!(facts, [{ run @ attrs::occurrence: ?id }])).collect(),
         previous_context: find!(id: Id, pattern!(facts, [{ run @ attrs::previous_life: ?id }]))
             .collect(),
         predecessor_end: find!(node: Id, pattern!(facts, [{ run @ attrs::predecessor_end: ?node }]))
@@ -6737,6 +6772,14 @@ pub fn shown_runs(all: bool, run: Option<&str>) -> Result<ShownRuns> {
 }
 
 /// [`render_show_runs`] with the default selection, [`ShownRuns::Latest`].
+/// The occurrences `zooid show` prints: the latest few, and every pending
+/// one (there is at most one).
+fn shown_occurrences(
+    occurrences: &[super::occurrence::Occurrence],
+) -> impl Iterator<Item = &super::occurrence::Occurrence> {
+    occurrences.iter().skip(occurrences.len().saturating_sub(3))
+}
+
 pub fn render_show(spawn: &SpawnView, with_brief: bool) -> String {
     render_show_runs(spawn, with_brief, ShownRuns::Latest).expect("the latest runs are always here")
 }
@@ -6762,6 +6805,9 @@ fn show_header(out: &mut String, spawn: &SpawnView) {
         writeln!(out, "goal revision: {}", ids(&spawn.goal_revision)).unwrap();
     }
     spawn.declared.show(out);
+    for occurrence in shown_occurrences(&spawn.occurrences) {
+        writeln!(out, "{}", occurrence.line()).unwrap();
+    }
 }
 
 /// One run; `whole` prints its report, otherwise how to.
@@ -6954,6 +7000,7 @@ fn show_run(out: &mut String, name: &str, run: &RunView, whole: bool) {
 #[cfg(test)]
 mod tests {
     mod hosted_rollover;
+    mod occurrences;
     mod spawn_declares;
 
     use super::*;
@@ -8122,6 +8169,7 @@ mod tests {
             declare: None,
             realising: None,
             first_only: false,
+            occurrence: None,
         };
         let next = spawn.run(&request).unwrap();
         assert_eq!(next.name, first.name);
@@ -8277,6 +8325,7 @@ mod tests {
             declare: None,
             realising: None,
             first_only: false,
+            occurrence: None,
         };
         let next = spawn.run(&request).unwrap();
         assert_eq!(newest_run(&spawn, &next).predecessor_end, [tail]);
@@ -11742,6 +11791,8 @@ mod tests {
                 spawner: None,
                 declaration: Some(spawned.declaring.declaration),
                 first_only: true,
+                occurrence: None,
+                workdir_root: None,
             })
             .unwrap()
         else {

@@ -49,6 +49,14 @@ enum Command {
     /// (no such host runs yet). Moving a zooid is spawning it again with
     /// another place; `zooid despawn` puts it at rest.
     ///
+    /// --provider, --effort and --relative-workdir go on the declaration, so a host
+    /// that never saw a run of the zooid starts it as asked, in its own
+    /// layout. --slot submits one due turn (an occurrence) under the
+    /// declaration that stands after the spawn: a timer that owns a standing
+    /// zooid's turns calls `zooid spawn ... --slot SLOT` each time, the same
+    /// slot submitting nothing twice, and the next context started for the
+    /// zooid realises the newest one.
+    ///
     /// Without --name the zooid is named by its brief's hash as two
     /// proquints, so an identical brief is the same zooid. With --name an
     /// existing zooid keeps its name; spawning it without --brief keeps its
@@ -90,6 +98,33 @@ enum Command {
         /// $PERSONA.
         #[arg(long, value_name = "PERSONA")]
         spawner: Option<String>,
+        /// The provider its contexts ask for, on the declaration (claude,
+        /// codex, mistral, agy, auto or local): the host that realises it
+        /// supplies the login. Without it the host chooses (the latest run's,
+        /// else claude).
+        #[arg(long)]
+        provider: Option<String>,
+        /// The effort its contexts ask for, on the declaration.
+        #[arg(long)]
+        effort: Option<String>,
+        /// A portable working directory, on the declaration: a relative path
+        /// each host that realises it resolves under its own workdir root
+        /// ($ZOOID_WORKDIR_ROOT, else $HOME).
+        #[arg(long, value_name = "RELATIVE")]
+        relative_workdir: Option<String>,
+        /// Submit one due turn under the declaration standing after this
+        /// spawn: an occurrence for this slot (e.g.
+        /// nightly-care/wiki/2026-12-02). The same slot again writes nothing
+        /// and exits 0; the next slot is a new occurrence. The next context a
+        /// host starts for the zooid realises it; while one runs it stays
+        /// pending, and a later slot supersedes it.
+        #[arg(long, value_name = "SLOT")]
+        slot: Option<String>,
+        /// With --slot: an absolute directory on this host for that
+        /// occurrence's context only. Allowed only while the zooid is placed
+        /// here.
+        #[arg(long, value_name = "DIR", requires = "slot")]
+        slot_workdir: Option<PathBuf>,
     },
     /// Start one context for a zooid whose declaration places it on this
     /// host, the way `zooid spawn` used to start one, and print its name.
@@ -143,6 +178,17 @@ enum Command {
         /// lifecycle decision depends on it.
         #[arg(long)]
         resident: bool,
+        /// Realise this occurrence (hex id): a due turn its schedule
+        /// submitted. Nothing starts once a run names it, when a later one
+        /// superseded it, or when its declaration no longer stands.
+        /// Without it, the zooid's one pending occurrence, if any, is the one
+        /// realised.
+        #[arg(long, value_name = "ID")]
+        occurrence: Option<String>,
+        /// Where a declaration's relative working directory is resolved on
+        /// this host. Default: $ZOOID_WORKDIR_ROOT, else $HOME.
+        #[arg(long, value_name = "DIR")]
+        workdir_root: Option<PathBuf>,
     },
     /// Spawn a zooid for a goal: the brief is rendered from the goal's
     /// title, its parent chain and its latest notes, plus the zooid's
@@ -555,6 +601,9 @@ fn print_spawned(spawned: &Spawned) -> Result<()> {
             out.note(briefing.line(&spawned.name))?;
         }
         out.note(spawned.declaring.line(&spawned.name))?;
+        if let Some(submitted) = &spawned.submitted {
+            out.note(submitted.line(&spawned.name))?;
+        }
         if let Some(note) = spawned.goal_note {
             out.note(format!("noted on its goal: {note:x}"))?;
         }
@@ -590,6 +639,9 @@ fn print_launched(launched: &Launched) -> Result<()> {
         }
         if let Some(why) = &launched.unprefixed {
             out.note(why)?;
+        }
+        if let Some(occurrence) = launched.occurrence {
+            out.note(format!("realises occurrence {occurrence:x}"))?;
         }
         if let Some(note) = launched.goal_note {
             out.note(format!("noted the launch on the goal: {note:x}"))?;
@@ -726,7 +778,17 @@ pub fn run() -> Result<()> {
                 model_label,
                 why,
                 spawner,
+                provider,
+                effort,
+                relative_workdir,
+                slot,
+                slot_workdir,
             } => {
+                let occurrence = slot.map(|slot| super::OccurrenceWish {
+                    slot,
+                    workdir: slot_workdir,
+                    reason: why.clone(),
+                });
                 let spawned = spawn.spawn(&SpawnRequest {
                     brief: brief.as_deref().map(read_brief).transpose()?,
                     name,
@@ -735,8 +797,14 @@ pub fn run() -> Result<()> {
                         model_spec: model_spec_id(model_spec)?,
                         model_label,
                         reason: why,
+                        launch: super::LaunchWish {
+                            provider: provider.as_deref().map(Provider::parse).transpose()?,
+                            effort,
+                            relative_workdir,
+                        },
                     },
                     spawner: spawner_or_persona(spawner)?,
+                    occurrence,
                 })?;
                 print_spawned(&spawned)
             }
@@ -749,7 +817,15 @@ pub fn run() -> Result<()> {
                 cover,
                 window,
                 resident,
+                occurrence,
+                workdir_root,
             } => {
+                let occurrence = occurrence
+                    .map(|text| {
+                        Id::from_hex(text.trim())
+                            .ok_or_else(|| anyhow!("invalid occurrence id {text}"))
+                    })
+                    .transpose()?;
                 match spawn.realise(&RealiseRequest {
                     name: name.clone(),
                     workdir,
@@ -763,6 +839,8 @@ pub fn run() -> Result<()> {
                     spawner,
                     declaration: None,
                     first_only: false,
+                    occurrence,
+                    workdir_root,
                 })? {
                     Realised::Started(launched) => print_launched(&launched),
                     Realised::Refused(refusal) => {
@@ -792,6 +870,7 @@ pub fn run() -> Result<()> {
                         model_spec: model_spec_id(model_spec)?,
                         model_label,
                         reason: why,
+                        launch: Default::default(),
                     },
                     spawner: spawner_or_persona(spawner)?,
                 })?;
@@ -972,6 +1051,21 @@ mod tests {
                 "--model-label",
                 "m",
             ],
+            // Launch facts on the declaration, and one due turn.
+            &[
+                "--name",
+                "a-name",
+                "--provider",
+                "agy",
+                "--effort",
+                "medium",
+                "--relative-workdir",
+                "scratch/a",
+                "--slot",
+                "a/2026-12-02",
+                "--slot-workdir",
+                "/night",
+            ],
         ] {
             assert!(parses(good), "{good:?}");
         }
@@ -981,7 +1075,8 @@ mod tests {
             &["--here", "--host", "00"],
             &["--rest"],
             &["--brief", "b.md", "--workdir", "."],
-            &["--name", "a-name", "--provider", "agy"],
+            &["--name", "a-name", "--slot-workdir", "/night"],
+            &["--name", "a-name", "--workdir", "."],
         ] {
             assert!(!parses(bad), "{bad:?}");
         }
