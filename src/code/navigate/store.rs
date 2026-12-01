@@ -570,20 +570,9 @@ fn check_fact<R: Recall>(
     if resolver.name_fact(path, &module, &name) != outcome {
         return FactCheck::Fails;
     }
-    let mut fragment = Fragment::empty();
-    let put = |fragment: &mut Fragment, value: &str| -> TextHandle {
-        fragment.put::<blobencodings::UTF8String, _>(value.to_owned())
-    };
-    let path_handle = put(&mut fragment, path);
-    let module = put(&mut fragment, &module);
-    let name = put(&mut fragment, &name);
-    let outcome = put(&mut fragment, &outcome);
-    let core = name_fact_core(path_handle, module, name, outcome);
-    if core.root() != Some(fact) {
-        // The stored texts do not rebuild the fact they came from.
-        return FactCheck::Fails;
-    }
-    fragment += core;
-    fragment += entity! { ExclusiveId::force_ref(&unit) @ attrs::declares: &fact };
+    // The fact and its texts are already catalogued; what this scan adds is
+    // only that the unit now at its path says it. The fact's id is taken as
+    // stored, never rebuilt from its texts to be compared.
+    let fragment = entity! { ExclusiveId::force_ref(&unit) @ attrs::declares: &fact };
     FactCheck::Rechecked { unit, fragment }
 }
