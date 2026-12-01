@@ -144,6 +144,8 @@ fn stored_mentions_drive_retrieval_even_when_not_in_the_source_tokens() {
             fragment += entity! { ExclusiveId::force_ref(&seed) @ attrs::mentions: mention };
             fragment += entity! { ExclusiveId::force_ref(&other) @ attrs::mentions: mention };
             store.commit(collection, signer, fragment)?;
+            // What a writer does after its commit; reads never attach.
+            drop(runtime.block_on(crate::storage::ensure_downstream(store, collection, signer))?);
             Ok(())
         })
         .unwrap();
@@ -378,13 +380,30 @@ fn questions_answer_while_a_code_foundation_is_away() {
     storage.close().unwrap();
 }
 
+/// A malformed raw foundation is upkeep's to refuse: a read, which takes the
+/// stored attachments only, leaves it pending and names it. A malformed
+/// attachment the read actually selects fails loudly.
 #[test]
-fn a_malformed_code_foundation_fails_loudly() {
-    use crate::storage::residual_fixture::{is_fault, malformed_in, storage};
+fn code_names_a_raw_pending_foundation_but_rejects_a_malformed_attachment() {
+    use crate::storage::residual_fixture::{
+        is_fault, malformed_attachment_in, malformed_in, storage,
+    };
     let directory = tempfile::tempdir().unwrap();
     let storage = storage(directory.path());
     let code = Code::with_storage(storage.clone());
-    malformed_in(&storage, DEFAULT_SCOPE_ID);
+    let pending = malformed_in(&storage, DEFAULT_SCOPE_ID);
+    let found = code.find("seed", &Filter::default()).unwrap();
+    assert!(found.hits.is_empty());
+    assert!(
+        found
+            .provenance
+            .notes
+            .iter()
+            .any(|note| note.contains(&pending)),
+        "{:?}",
+        found.provenance.notes
+    );
+    malformed_attachment_in(&storage, DEFAULT_SCOPE_ID);
     let error = code.find("seed", &Filter::default()).unwrap_err();
     assert!(is_fault(&error), "{error:#}");
     storage.close().unwrap();
