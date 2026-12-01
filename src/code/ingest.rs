@@ -2,12 +2,10 @@
 //!
 //! This is a near-verbatim copy of `ArchiveImportWriter` with the Archive scope
 //! replaced by the Code scope and the block-DAG vocabulary replaced by the
-//! extraction law. The two helpers it needs from `archive_collection.rs`
-//! (`ensure_facts` and `fact_archive_contains`) are private there and that file
-//! is in another agent's working set right now, so they are copied rather than
-//! widened. Generalizing both into one `CollectionImportWriter<S>` is the
-//! follow-up once that work lands; doing it first would mean editing a file
-//! somebody else is holding.
+//! extraction law. The helper it needs from `archive_collection.rs`
+//! (`fact_archive_contains`) is private there, so it is copied rather than
+//! widened. Generalizing both writers into one `CollectionImportWriter<S>` is
+//! the follow-up.
 //!
 //! Commit granularity is one COMMIT per repository per run, never one per file.
 //! `ArchiveImportWriter`'s own measurement is the reason: ~9.3 s of pile-opening
@@ -15,13 +13,9 @@
 //! opening when the open was paid per unit. Pay it once.
 
 use std::sync::Arc;
-use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
-use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
-use triblespace::core::collection::AttachedSnapshot;
 
 use anyhow::{anyhow, Context, Result};
 use ed25519_dalek::SigningKey;
-use triblespace::core::blob::encodings::succinctarchive::Rank9AcceleratedSuccinctArchiveBlob;
 use triblespace::core::blob::encodings::{simplearchive::SimpleArchive, UnknownBlob};
 use triblespace::core::blob::Blob;
 use triblespace::core::collection::{
@@ -30,7 +24,6 @@ use triblespace::core::collection::{
 use triblespace::core::inline::encodings::UnknownInline;
 use triblespace::core::query::TriblePattern;
 use triblespace::core::repo::async_store::{AsyncBlobStoreAcquire, AsyncBlobStoreGet};
-use triblespace::core::repo::pile::{Pile, PileSnapshot};
 use triblespace::core::repo::{BlobStorePut, SnapshotSource, StorageClose, Store};
 use triblespace::prelude::*;
 
@@ -236,6 +229,19 @@ where
             .commit(self.collection, &self.signer, fragment)
             .context("commit authored Code projection unit")?;
         self.current = extend_archive(&self.current, &published);
+        // What every faculty write does: attach the new frontier into each
+        // collection attached to the source (the fact pair, and the lexical
+        // covers once `code index` has registered them), so reads, which
+        // take stored attachments only, see this commit.
+        drop(
+            self.runtime
+                .block_on(crate::storage::ensure_downstream(
+                    &mut self.pile,
+                    self.collection,
+                    &self.signer,
+                ))
+                .context("Code unit was committed, but ensuring its attachments failed")?,
+        );
         Ok(Some(commit))
     }
 }
@@ -304,55 +310,4 @@ fn close_pile<T>(pile: impl StorageClose, result: Result<T>, failure_context: &s
             Err(error.context(format!("{failure_context} also failed: {close_error}")))
         }
     }
-}
-
-/// Maintain the Code collection's attached fact pair and return the attached
-/// read. Storage work, not domain decoding: consumers choose their own typed
-/// queries over [`crate::storage::FactView::facts`].
-pub async fn ensure_facts(
-    pile: &mut Pile,
-    source: Collection<SimpleArchive>,
-    signer: &SigningKey,
-) -> Result<AttachedSnapshot<PileSnapshot, Rank9AcceleratedSuccinctArchiveBlob>> {
-    let succinct = pile
-        .attach(source, simple_to_succinct())
-        .context("register Succinct Code fact collection")?;
-    let rank9 = pile
-        .attach(source, raw_to_rank9(succinct))
-        .context("register Rank9 Code fact collection")?;
-    // The source is carried and its frontier attached, Succinct first; a
-    // commit left unattached is read from its own bytes.
-    crate::storage::tolerate_own_lag(pile.maintain_attached(succinct, signer).await)
-        .context("maintain Succinct Code fact collection")?;
-    crate::storage::tolerate_own_lag(pile.maintain_attached(rank9, signer).await)
-        .context("maintain Rank9 Code fact collection")?;
-    pile.snapshot()
-        .context("freeze maintained Code facts")?
-        .attached(rank9)
-        .context("attach Code fact collection")
-}
-
-/// Attach the Code facts for reading.
-///
-/// A read ensures the collection's own accelerated FACT representation, which
-/// is what `pattern!` is answered from and therefore not optional. It does not
-/// touch the LEXICAL covers: `code index` maintains those, once and explicitly.
-/// Correctness never depends on a BM25 cover — a stale one makes `code search`
-/// say so and name the verb that fixes it — and a collection this size that
-/// re-indexed itself on every read would make `code find` cost what an `orient
-/// wake` costs.
-pub fn ensure_local_with_storage(
-    storage: &crate::storage::Storage,
-) -> Result<AttachedSnapshot<PileSnapshot, Rank9AcceleratedSuccinctArchiveBlob>> {
-    storage.with_store(|store, signer, runtime| {
-        let source = storage.open_collection_read(
-            store,
-            DEFAULT_SCOPE_ID,
-            signer.verifying_key(),
-            runtime,
-        )?;
-        let mut local = store.store();
-        let pile = &mut *local;
-        pollster::block_on(ensure_facts(pile, source, signer))
-    })
 }

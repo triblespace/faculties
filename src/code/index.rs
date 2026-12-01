@@ -21,10 +21,11 @@
 //! and returns confident hits from a corpus containing none. Absence is an empty
 //! `find!`, and an empty `find!` IS the answer.
 //!
-//! Maintenance is a separate verb. `code ingest` never maintains an index and
-//! neither does a read; `code index` does, once, explicitly. Correctness does
-//! not depend on it — a union archive answers `pattern!` without the
-//! acceleration — only speed does. A collection this size that re-indexed itself
+//! A read never maintains an index. `code index` registers the two lexical
+//! covers and brings them up to date; from then on each `code ingest` keeps
+//! them current, because a write attaches its commit into every collection
+//! attached to the source, these included. A cover that is behind its facts
+//! makes `code search` say so; a collection this size that re-indexed itself
 //! on every read would make `code find` cost what an `orient wake` costs.
 
 use crate::storage::{AcquiringReader, FacultyStore};
@@ -146,7 +147,8 @@ fn register(
 }
 
 impl Code {
-    /// Build or refresh both lexical covers. The only verb that maintains.
+    /// Register both lexical covers and bring them up to date. After that,
+    /// each `code ingest` keeps them current; reads never do.
     pub fn index(&self) -> Result<IndexReport> {
         self.storage().with_store(|store, signer, runtime| {
             let source = self.storage().open_collection_read(

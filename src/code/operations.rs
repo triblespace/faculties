@@ -288,6 +288,11 @@ impl Code {
         Self { storage }
     }
 
+    /// One frozen observation of the Code facts through the stored Rank9
+    /// attachments. A read publishes nothing: `code ingest` ensures the
+    /// attachments of what it commits, and the maintenance daemon carries the
+    /// rest. A foundation no stored attachment reaches stays out of the facts
+    /// and is named beside the answer ([`read_notes`]), never rebuilt here.
     pub(crate) fn observe(&self) -> Result<Observed> {
         self.storage.with_store(|store, signer, runtime| {
             let source = self.storage.open_collection_read(
@@ -296,12 +301,7 @@ impl Code {
                 signer.verifying_key(),
                 runtime,
             )?;
-            let (succinct, rank9) = crate::storage::attach_fact_indexes(store, source)?;
-            runtime.block_on(async {
-                crate::storage::tolerate_own_lag(store.maintain_attached(succinct, signer).await)?;
-                crate::storage::tolerate_own_lag(store.maintain_attached(rank9, signer).await)?;
-                Ok::<_, anyhow::Error>(())
-            })?;
+            let (_, rank9) = crate::storage::attach_fact_indexes(store, source)?;
             AcquiringReader::new(store.snapshot()?, runtime.clone())
                 .attached_acquiring(rank9)
                 .context("attach Code facts from one frozen observation")

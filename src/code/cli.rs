@@ -127,7 +127,7 @@ enum Command {
         #[command(flatten)]
         filter: FilterArgs,
     },
-    /// Build or refresh the lexical covers. The only verb that maintains one.
+    /// Register the lexical covers and bring them up to date; ingests keep them current after that.
     Index,
     /// The capability question: what do we already have that is about this?
     Search {

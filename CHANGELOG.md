@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- `code` reads take the stored indexes only, and `code ingest` keeps them
+  current (goal 40638d4d). Every read (`find`, `uses`, `show`, `search`,
+  `candidates`, `share`, in the CLI and over MCP) used to maintain the
+  Succinct and Rank9 fact indexes before answering. Now a read publishes
+  nothing. A foundation no stored index reaches is named in the answer's
+  notes. Each ingest commit runs `storage::ensure_downstream`, which also
+  keeps the two BM25 covers current once `code index` has registered them,
+  so `code index` is only needed once. Removed `code::ingest::ensure_facts`
+  and `code::ingest::ensure_local_with_storage`: unused, and they maintained
+  on a read.
+
 - `storage::fact_pair` is now `storage::attach_fact_indexes` (JP, 1 Dec:
   "do you also feel like `fact_pair` is not really a good name"). It attaches a
   source's Succinct and Rank9 read indexes; the name now says what it does.
