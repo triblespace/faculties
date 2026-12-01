@@ -695,3 +695,282 @@ fn real_tree_cost_and_two_real_callers() {
         "a query resolved"
     );
 }
+
+/// What each ingest scenario adds, by record type: the facts and blob bytes
+/// the binding producer and the catalogue stage that the previous revisions
+/// did not, next to the pile's actual growth and a catalogue-only control.
+#[test]
+#[ignore = "real-tree attribution; reads the package's own sources"]
+fn attribute_growth_by_record_type() {
+    use faculties::code::{self as catalogue, extract, ingest::CodeImportWriter};
+    use faculties::schemas::code::{attrs, Language};
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use triblespace::core::metadata;
+    use triblespace::prelude::blobencodings::UTF8String;
+    use triblespace::prelude::{Id, TribleSet};
+
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let source = PathBuf::from(std::env::var("NAV_REAL_DIR").unwrap_or_else(|_| ".".to_owned()));
+    let mut base: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut stack = vec![source.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if !name.starts_with('.') && !name.starts_with("target") {
+                    stack.push(path);
+                }
+            } else if name.ends_with(".rs") || name.ends_with(".toml") {
+                let relative = path
+                    .strip_prefix(&source)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                base.push((relative, fs::read(&path).unwrap()));
+            }
+        }
+    }
+    base.sort();
+    let edit = |files: &[(String, Vec<u8>)], target: &str, suffix: &str| {
+        files
+            .iter()
+            .map(|(path, bytes)| {
+                let mut bytes = bytes.clone();
+                if path == target {
+                    bytes.extend_from_slice(suffix.as_bytes());
+                }
+                (path.clone(), bytes)
+            })
+            .collect::<Vec<_>>()
+    };
+    let leaf = edit(&base, "src/code/navigate/render.rs", "\n// an edit\n");
+    let root = edit(&leaf, "src/lib.rs", "\n// an edit at the root\n");
+
+    let names: Vec<(Id, &str)> = vec![
+        (metadata::tag.id(), "tag"),
+        (metadata::name.id(), "name"),
+        (metadata::description.id(), "description"),
+        (metadata::created_at.id(), "created_at"),
+        (attrs::unit.id(), "unit"),
+        (attrs::source_range.id(), "source_range"),
+        (attrs::role.id(), "role"),
+        (attrs::mentions.id(), "mentions"),
+        (attrs::binds.id(), "binds"),
+        (attrs::unresolved.id(), "unresolved"),
+        (attrs::occurrence.id(), "occurrence"),
+        (attrs::relies.id(), "relies"),
+        (attrs::declares.id(), "declares"),
+        (attrs::present.id(), "present"),
+        (attrs::absent.id(), "absent"),
+        (attrs::path.id(), "path"),
+        (attrs::module.id(), "module"),
+        (attrs::outcome.id(), "outcome"),
+        (attrs::kind.id(), "kind"),
+        (attrs::scan.id(), "scan"),
+        (attrs::resolver.id(), "resolver"),
+        (attrs::holds.id(), "holds"),
+        (attrs::item.id(), "item"),
+        (attrs::within.id(), "within"),
+        (attrs::source_tokens.id(), "source_tokens"),
+        (attrs::signature.id(), "signature"),
+        (attrs::doc.id(), "doc"),
+        (attrs::visibility.id(), "visibility"),
+        (attrs::language.id(), "language"),
+        (attrs::repo.id(), "repo"),
+        (attrs::import_root.id(), "import_root"),
+    ];
+    let label = |a: &Id| -> &str {
+        names
+            .iter()
+            .find(|(id, _)| id == a)
+            .map(|(_, name)| *name)
+            .unwrap_or("other")
+    };
+
+    struct Staged {
+        bindings: TribleSet,
+        catalogue: TribleSet,
+        blobs: HashMap<[u8; 32], usize>,
+        resolved: usize,
+    }
+    let stage = |files: &[(String, Vec<u8>)], commit: &str| -> Staged {
+        let scan = catalogue::scan_core(
+            catalogue::text_handle("faculties"),
+            catalogue::text_handle(commit),
+        )
+        .root()
+        .unwrap();
+        let mut bindings = TribleSet::new();
+        let mut blobs = HashMap::new();
+        let before = RESOLUTIONS.load(Ordering::SeqCst);
+        navigate::store::stage_scan("faculties", scan, files, |fragment| {
+            bindings += fragment.facts().clone();
+            for (handle, blob) in
+                triblespace::core::repo::SnapshotSource::snapshot(&mut fragment.blobs().clone())
+                    .unwrap()
+            {
+                blobs.insert(handle.raw, blob.bytes.len());
+            }
+            Ok(())
+        })
+        .unwrap();
+        let resolved = RESOLUTIONS.load(Ordering::SeqCst) - before;
+        let mut catalogue_facts = TribleSet::new();
+        for (path, bytes) in files {
+            let Some(language) = Language::of_path(path) else {
+                continue;
+            };
+            let extracted = extract::extract(&String::from_utf8_lossy(bytes), language);
+            let (fragment, unit) =
+                catalogue::unit_fragment("faculties", path, language, bytes, &extracted);
+            catalogue_facts += fragment.facts().clone();
+            catalogue_facts += catalogue::scan_holds(scan, unit).facts().clone();
+            for (handle, blob) in
+                triblespace::core::repo::SnapshotSource::snapshot(&mut fragment.blobs().clone())
+                    .unwrap()
+            {
+                blobs.insert(handle.raw, blob.bytes.len());
+            }
+        }
+        Staged {
+            bindings,
+            catalogue: catalogue_facts,
+            blobs,
+            resolved,
+        }
+    };
+
+    let report = |name: &str, now: &Staged, seen: &[&Staged]| {
+        let mut bindings = now.bindings.clone();
+        let mut catalogue_new = now.catalogue.clone();
+        let mut blob_keys: HashSet<[u8; 32]> = now.blobs.keys().copied().collect();
+        for earlier in seen {
+            bindings = bindings.difference(&earlier.bindings);
+            catalogue_new = catalogue_new.difference(&earlier.catalogue);
+            blob_keys.retain(|key| !earlier.blobs.contains_key(key));
+        }
+        let blob_bytes: usize = blob_keys.iter().map(|key| now.blobs[key]).sum();
+        let mut by_attribute: BTreeMap<&str, usize> = BTreeMap::new();
+        for trible in bindings.iter() {
+            *by_attribute.entry(label(trible.a())).or_default() += 1;
+        }
+        println!(
+            "{name}: resolved {} occurrences; new binding facts {} (x64 = {} bytes), new catalogue facts {}, new blobs {} ({} bytes)",
+            now.resolved,
+            bindings.len(),
+            bindings.len() * 64,
+            catalogue_new.len(),
+            blob_keys.len(),
+            blob_bytes
+        );
+        println!("  binding facts by attribute: {by_attribute:?}");
+    };
+
+    let a = stage(&base, "A");
+    report("initial", &a, &[]);
+    let noop = stage(&base, "A");
+    report("no-op (same revision)", &noop, &[&a]);
+    let b = stage(&leaf, "B");
+    report("leaf edit", &b, &[&a]);
+    let c = stage(&root, "C");
+    report("root comment", &c, &[&a, &b]);
+
+    // Cross-file rebinding: only a re-export in another file changes.
+    let fixture = |middle: &str| -> Vec<(String, Vec<u8>)> {
+        [
+            ("Cargo.toml", MANIFEST),
+            (
+                "src/lib.rs",
+                "pub mod alpha;\npub mod beta;\npub mod gamma;\npub mod middle;\n",
+            ),
+            ("src/alpha.rs", ALPHA),
+            ("src/beta.rs", BETA),
+            ("src/middle.rs", middle),
+            (
+                "src/gamma.rs",
+                "use crate::middle::helper;\n\npub fn run(x: u8) -> u8 {\n    helper(x)\n}\n",
+            ),
+        ]
+        .into_iter()
+        .map(|(path, text)| (path.to_owned(), text.as_bytes().to_vec()))
+        .collect()
+    };
+    let then = stage(&fixture("pub use crate::alpha::helper;\n"), "M1");
+    let now = stage(&fixture("pub use crate::beta::helper;\n"), "M2");
+    report("cross-file rebinding (fixture)", &now, &[&then]);
+
+    // Pile growth: the same three revisions ingested with bindings, and a
+    // catalogue-only control written the pre-binding way.
+    // Kept beside the build (not a tempdir) so the records can be inspected.
+    let keep = PathBuf::from("../../target/attr-piles");
+    let _ = fs::remove_dir_all(&keep);
+    fs::create_dir_all(&keep).unwrap();
+    let measure = |with_bindings: bool| -> Vec<u64> {
+        let pile = keep.join(if with_bindings {
+            "with.pile"
+        } else {
+            "without.pile"
+        });
+        let key = keep.join(if with_bindings {
+            "with.key"
+        } else {
+            "without.key"
+        });
+        fs::File::create(&pile).unwrap();
+        initialize_signer(&pile, Some(&key)).unwrap();
+        let mut sizes = vec![fs::metadata(&pile).unwrap().len()];
+        for (files, commit) in [(&base, "A"), (&base, "A"), (&leaf, "B"), (&root, "C")] {
+            let mut writer = CodeImportWriter::open(&pile, Some(&key)).unwrap();
+            let scan_core = catalogue::scan_core(
+                catalogue::text_handle("faculties"),
+                catalogue::text_handle(commit),
+            );
+            let scan = scan_core.root().unwrap();
+            let mut fragment = scan_core;
+            let _ = fragment.put::<UTF8String, _>("faculties".to_owned());
+            let _ = fragment.put::<UTF8String, _>(commit.to_owned());
+            writer.stage_fragment(fragment).unwrap();
+            for (path, bytes) in files.iter() {
+                let Some(language) = Language::of_path(path) else {
+                    continue;
+                };
+                let extracted = extract::extract(&String::from_utf8_lossy(bytes), language);
+                let (fragment, unit) =
+                    catalogue::unit_fragment("faculties", path, language, bytes, &extracted);
+                writer.stage_fragment(fragment).unwrap();
+                writer
+                    .stage_fragment(catalogue::scan_holds(scan, unit))
+                    .unwrap();
+            }
+            if with_bindings {
+                navigate::store::stage_scan("faculties", scan, files, |fragment| {
+                    writer.stage_fragment(fragment)
+                })
+                .unwrap();
+            }
+            writer.commit_unit().unwrap();
+            writer.close(Ok(())).unwrap();
+            sizes.push(fs::metadata(&pile).unwrap().len());
+        }
+        fs::write(
+            pile.with_extension("sizes"),
+            sizes
+                .iter()
+                .map(|size| format!("{size}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        sizes
+    };
+    for (label, sizes) in [
+        ("with bindings", measure(true)),
+        ("catalogue only", measure(false)),
+    ] {
+        let steps: Vec<u64> = sizes.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        println!(
+            "pile growth {label}: initial {} · no-op {} · leaf {} · root comment {}",
+            steps[0], steps[1], steps[2], steps[3]
+        );
+    }
+}

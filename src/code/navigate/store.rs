@@ -196,12 +196,21 @@ pub fn stage_scan(
         per_file.push((path, occurrences));
     }
 
+    // Three kinds of fragment, because the writer keeps a whole fragment once
+    // any one of its facts is new: a file's occurrences and own-file answers
+    // (new only when that file changed), its bindings that relied on other
+    // files (new only when one of those bindings changed), and per declaring
+    // unit the name facts its bytes make true (new only for a changed unit).
+    // One fragment per file holding all three re-staged every relying file's
+    // bindings when a comment changed src/lib.rs: 21 MB for 2,200 new facts.
+    let text = |fragment: &mut Fragment, value: &str| -> TextHandle {
+        fragment.put::<blobencodings::UTF8String, _>(value.to_owned())
+    };
+    let mut declarations: HashMap<Id, Fragment> = HashMap::new();
     for (path, occurrences) in per_file {
         let unit = units[path];
-        let mut fragment = Fragment::empty();
-        let text = |fragment: &mut Fragment, value: &str| -> TextHandle {
-            fragment.put::<blobencodings::UTF8String, _>(value.to_owned())
-        };
+        let mut local = Fragment::empty();
+        let mut environment = Fragment::empty();
         for occurrence in occurrences
             .iter()
             .filter(|o| declared.contains(o.spelling()))
@@ -210,26 +219,28 @@ pub fn stage_scan(
             report.stored += 1;
             let core = occurrence_core(unit, range_of(&occurrence.site));
             let occ = core.root().expect("occurrence core has one root");
-            fragment += core;
-            let role = text(&mut fragment, occurrence.role.name());
-            let spelling = text(&mut fragment, occurrence.spelling());
-            fragment += entity! { ExclusiveId::force_ref(&occ) @
+            local += core.clone();
+            let role = text(&mut local, occurrence.role.name());
+            let spelling = text(&mut local, occurrence.spelling());
+            local += entity! { ExclusiveId::force_ref(&occ) @
                 attrs::role: role,
                 attrs::mentions: spelling,
             };
 
-            // The answer: a declaration, a local's binding site, or a reason.
+            // The answer: a declaration, a local's binding site, or a reason,
+            // with its closure, added to whichever fragment holds the answer.
+            let mut answer = Fragment::empty();
             let (target, reason) = match &binding {
                 Binding::Item { target, .. } => {
-                    let path = text(&mut fragment, &target.file);
-                    let module = text(&mut fragment, &target.module);
-                    let declared = text(&mut fragment, &target.declared);
+                    let path = text(&mut answer, &target.file);
+                    let module = text(&mut answer, &target.module);
+                    let declared = text(&mut answer, &target.declared);
                     let core = declaration_core(path, module, declared);
                     let id = core.root().expect("declaration core has one root");
-                    fragment += core;
-                    let kind = text(&mut fragment, target.kind);
-                    let name = text(&mut fragment, &target.name);
-                    fragment += entity! { ExclusiveId::force_ref(&id) @
+                    answer += core;
+                    let kind = text(&mut answer, target.kind);
+                    let name = text(&mut answer, &target.name);
+                    answer += entity! { ExclusiveId::force_ref(&id) @
                         attrs::kind: kind,
                         metadata::name: name,
                     };
@@ -238,24 +249,27 @@ pub fn stage_scan(
                 Binding::Local { site } => {
                     let core = occurrence_core(unit, range_of(site));
                     let id = core.root().expect("occurrence core has one root");
-                    fragment += core;
-                    let kind = text(&mut fragment, "local");
-                    fragment += entity! { ExclusiveId::force_ref(&id) @ attrs::kind: kind };
+                    answer += core;
+                    let kind = text(&mut answer, "local");
+                    answer += entity! { ExclusiveId::force_ref(&id) @ attrs::kind: kind };
                     (Some(id), None)
                 }
                 Binding::Unresolved { reason, .. } => {
-                    (None, Some(text(&mut fragment, reason.name())))
+                    (None, Some(text(&mut answer, reason.name())))
                 }
             };
 
             if deps.is_empty() {
-                fragment += entity! { ExclusiveId::force_ref(&occ) @
+                local += answer;
+                local += entity! { ExclusiveId::force_ref(&occ) @
                     attrs::binds?: target.as_ref(),
                     attrs::unresolved?: reason,
                 };
                 continue;
             }
             report.environmental += 1;
+            environment += answer;
+            environment += core;
             let mut relies: Vec<Id> = Vec::new();
             let mut present: Vec<TextHandle> = Vec::new();
             let mut absent: Vec<TextHandle> = Vec::new();
@@ -267,20 +281,26 @@ pub fn stage_scan(
                         name,
                         outcome,
                     } => {
-                        let path_handle = text(&mut fragment, path);
-                        let module = text(&mut fragment, module);
-                        let name = text(&mut fragment, name);
-                        let outcome = text(&mut fragment, outcome);
+                        let mut fact_fragment = Fragment::empty();
+                        let path_handle = text(&mut fact_fragment, path);
+                        let module = text(&mut fact_fragment, module);
+                        let name = text(&mut fact_fragment, name);
+                        let outcome = text(&mut fact_fragment, outcome);
                         let core = name_fact_core(path_handle, module, name, outcome);
                         let fact = core.root().expect("name fact core has one root");
-                        fragment += core;
+                        fact_fragment += core;
                         if let Some(declaring) = units.get(path.as_str()) {
-                            fragment += entity! { ExclusiveId::force_ref(declaring) @ attrs::declares: &fact };
+                            let declares = declarations
+                                .entry(*declaring)
+                                .or_insert_with(Fragment::empty);
+                            *declares += fact_fragment.clone();
+                            *declares += entity! { ExclusiveId::force_ref(declaring) @ attrs::declares: &fact };
                         }
+                        environment += fact_fragment;
                         relies.push(fact);
                     }
-                    Dep::Present(path) => present.push(text(&mut fragment, path)),
-                    Dep::Absent(path) => absent.push(text(&mut fragment, path)),
+                    Dep::Present(path) => present.push(text(&mut environment, path)),
+                    Dep::Absent(path) => absent.push(text(&mut environment, path)),
                 }
             }
             let core = entity! { _ @
@@ -291,13 +311,17 @@ pub fn stage_scan(
                 attrs::absent*: absent,
             };
             let id = core.root().expect("binding core has one root");
-            fragment += core;
-            fragment += entity! { ExclusiveId::force_ref(&id) @
+            environment += core;
+            environment += entity! { ExclusiveId::force_ref(&id) @
                 attrs::binds?: target.as_ref(),
                 attrs::unresolved?: reason,
             };
         }
-        stage(fragment)?;
+        stage(local)?;
+        stage(environment)?;
+    }
+    for (_, declares) in declarations {
+        stage(declares)?;
     }
 
     let mut mark = law_fragment();
