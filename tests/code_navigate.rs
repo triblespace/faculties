@@ -189,8 +189,12 @@ fn one_spelling_in_identical_bodies_binds_to_two_definitions_by_import() {
     let spot = gamma.spot.as_ref().unwrap();
     assert_eq!(spot.site.label(), "src/gamma.rs:4:5-4:11");
     assert_eq!(spot.role, "call");
-    // The binding read the other files it went through, and says which.
-    assert_eq!(gamma.answers[0].reads, vec!["src/alpha.rs", "src/lib.rs"]);
+    // The binding names the facts it relied on in the files it went through.
+    assert_eq!(
+        gamma.answers[0].reads,
+        vec!["src/alpha.rs helper = def:fn", "src/lib.rs alpha = def:mod"]
+    );
+    assert_eq!(gamma.answers[0].present, vec!["src/alpha.rs", "src/lib.rs"]);
 
     let (alpha, beta) = (
         gamma.catalogued.clone().unwrap(),
@@ -358,7 +362,10 @@ fn a_binding_changed_only_by_another_file_does_not_leak_across_revisions() {
     assert_ne!(before.answers[0].binding, after.answers[0].binding);
     assert!(before.answers[0]
         .reads
-        .contains(&"src/middle.rs".to_owned()));
+        .contains(&"src/middle.rs helper = use:crate::alpha::helper".to_owned()));
+    assert!(after.answers[0]
+        .reads
+        .contains(&"src/middle.rs helper = use:crate::beta::helper".to_owned()));
 
     let called = |filter: &Filter, position: &str| -> Vec<String> {
         code.references(&select(position), filter)
@@ -501,4 +508,190 @@ fn a_scan_catalogued_before_bindings_existed_is_refused_until_re_ingested() {
         .definition(&select("src/gamma.rs:4:5"), &filter)
         .unwrap();
     assert_eq!(bound(&def), "src/alpha.rs:2:8-2:14");
+}
+
+/// The faculties tree itself, catalogued into a scratch pile: what the stored
+/// bindings cost against the catalogue alone, what one edit adds, and two real
+/// callers that spell `render::definition` and mean different functions.
+/// `NAV_REAL_DIR` defaults to this package's own directory.
+#[test]
+#[ignore = "real-tree measurement; reads the package's own sources"]
+fn real_tree_cost_and_two_real_callers() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let source = PathBuf::from(std::env::var("NAV_REAL_DIR").unwrap_or_else(|_| ".".to_owned()));
+    let directory = tempfile::tempdir().unwrap();
+    let repo = directory.path().join("faculties");
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut stack = vec![source.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if !name.starts_with('.') && !name.starts_with("target") {
+                    stack.push(path);
+                }
+            } else if name.ends_with(".rs") || name.ends_with(".toml") {
+                let relative = path
+                    .strip_prefix(&source)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                files.push((relative, fs::read(&path).unwrap()));
+            }
+        }
+    }
+    for (path, bytes) in &files {
+        let target = repo.join(path);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(target, bytes).unwrap();
+    }
+    code_git::initialize(&repo);
+    let commit = head(&repo);
+    let pile = directory.path().join("code.pile");
+    let key = directory.path().join("code.key");
+    fs::File::create(&pile).unwrap();
+    initialize_signer(&pile, Some(&key)).unwrap();
+    let size = || fs::metadata(&pile).unwrap().len();
+
+    // Baseline: the catalogue as a pre-binding ingest wrote it.
+    let started = std::time::Instant::now();
+    {
+        use faculties::code::{self as catalogue, extract, ingest::CodeImportWriter};
+        use faculties::schemas::code::Language;
+        use triblespace::prelude::blobencodings::UTF8String;
+        let mut writer = CodeImportWriter::open(&pile, Some(&key)).unwrap();
+        let scan_core = catalogue::scan_core(
+            catalogue::text_handle("faculties"),
+            catalogue::text_handle(&commit),
+        );
+        let scan = scan_core.root().unwrap();
+        let mut fragment = scan_core;
+        fragment +=
+            catalogue::scan_annotation(scan, faculties::clock::point_now().unwrap(), "commit");
+        let _ = fragment.put::<UTF8String, _>("faculties".to_owned());
+        let _ = fragment.put::<UTF8String, _>(commit.clone());
+        writer.stage_fragment(fragment).unwrap();
+        for (path, bytes) in &files {
+            let Some(language) = Language::of_path(path) else {
+                continue;
+            };
+            let extracted = extract::extract(&String::from_utf8_lossy(bytes), language);
+            let (fragment, unit) =
+                catalogue::unit_fragment("faculties", path, language, bytes, &extracted);
+            writer.stage_fragment(fragment).unwrap();
+            writer
+                .stage_fragment(catalogue::scan_holds(scan, unit))
+                .unwrap();
+        }
+        writer.commit_unit().unwrap();
+        writer.close(Ok(())).unwrap();
+    }
+    let code = Code::new(pile.clone(), Some(key.clone()));
+    code.stats(&Filter::default()).unwrap();
+    let catalogue_bytes = size();
+    println!(
+        "catalogue only: {} files, {catalogue_bytes} bytes, {:?}",
+        files.len(),
+        started.elapsed()
+    );
+
+    let started = std::time::Instant::now();
+    let report = code
+        .ingest(&[repo.clone()], &IngestOptions::default())
+        .unwrap();
+    code.stats(&Filter::default()).unwrap();
+    println!(
+        "bindings: {} occurrences stored, +{} bytes, {:?}",
+        report.repos[0].bindings,
+        size() - catalogue_bytes,
+        started.elapsed()
+    );
+
+    // One edit in a file few others read, saved but not committed.
+    let edited = repo.join("src/code/navigate/render.rs");
+    let mut text = fs::read_to_string(&edited).unwrap();
+    text.push_str("\n// an edit\n");
+    fs::write(&edited, text).unwrap();
+    let before = size();
+    let started = std::time::Instant::now();
+    let report = code
+        .ingest(&[repo.clone()], &IngestOptions::default())
+        .unwrap();
+    code.stats(&Filter::default()).unwrap();
+    println!(
+        "one-file edit: worktree scan, {} occurrences resolved, +{} bytes, {:?}",
+        report.repos[0].bindings,
+        size() - before,
+        started.elapsed()
+    );
+
+    // The worst case: an edit to the crate root, which nearly every binding read.
+    let root = repo.join("src/lib.rs");
+    let mut text = fs::read_to_string(&root).unwrap();
+    text.push_str("\n// an edit at the root\n");
+    fs::write(&root, text).unwrap();
+    let before = size();
+    let started = std::time::Instant::now();
+    let report = code
+        .ingest(&[repo.clone()], &IngestOptions::default())
+        .unwrap();
+    code.stats(&Filter::default()).unwrap();
+    println!(
+        "src/lib.rs edit: worktree scan, {} occurrences resolved, +{} bytes, {:?}",
+        report.repos[0].bindings,
+        size() - before,
+        started.elapsed()
+    );
+
+    // Resolution alone, staged into nothing.
+    let sources: Vec<(String, Vec<u8>)> = files.clone();
+    let started = std::time::Instant::now();
+    let mut facts = 0usize;
+    let resolved = navigate::store::stage_scan(
+        "faculties",
+        triblespace::prelude::Id::from_hex("0000000000000000000000000000000A").unwrap(),
+        &sources,
+        |fragment| {
+            facts += fragment.facts().len();
+            Ok(())
+        },
+    )
+    .unwrap();
+    println!(
+        "resolution alone: {} files, {} occurrences seen, {} stored, {} environmental, {facts} facts, {:?}",
+        resolved.files,
+        resolved.occurrences,
+        resolved.stored,
+        resolved.environmental,
+        started.elapsed()
+    );
+
+    let filter = Filter {
+        kind: None,
+        repo: Some("faculties".to_owned()),
+        revision: Revision::parse(Some(&format!("faculties@{}", &commit[..8]))),
+    };
+    let resolved = RESOLUTIONS.load(Ordering::SeqCst);
+    let fresh = Code::new(pile.clone(), Some(key.clone()));
+    for position in ["src/code/cli.rs:291:21", "src/code/cli.rs:317:38"] {
+        let started = std::time::Instant::now();
+        let definition = fresh.definition(&select(position), &filter).unwrap();
+        let text = collect(|out| navigate::render::definition(&definition, out));
+        println!("--- code def {position} ({:?})\n{text}", started.elapsed());
+    }
+    let started = std::time::Instant::now();
+    let references = fresh
+        .references(&select("src/code/cli.rs:291:21"), &filter)
+        .unwrap();
+    let text = collect(|out| navigate::render::references(&references, 12, out));
+    println!(
+        "--- code refs src/code/cli.rs:291:21 ({:?})\n{text}",
+        started.elapsed()
+    );
+    assert_eq!(
+        RESOLUTIONS.load(Ordering::SeqCst),
+        resolved,
+        "a query resolved"
+    );
 }

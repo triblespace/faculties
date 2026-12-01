@@ -27,7 +27,7 @@
 //! Like [`crate::code::extract`], this module names no pile type in any
 //! signature: it reads file text through [`Sources`] and returns plain values.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use proc_macro2::{LineColumn, Span, TokenStream, TokenTree};
@@ -44,30 +44,42 @@ pub trait Sources {
     }
 }
 
-/// What a binding depended on, per repo-relative path other than its own file.
+/// One fact about a revision a binding relied on, other than its own file.
 ///
-/// A binding is a pure function of these facts about its revision: the exact
-/// text of every file it `Read`, and whether each path it only checked is
-/// `Present` or `Absent`. Two revisions that agree on all of them give the
-/// same binding, which is what lets a stored binding serve every revision
-/// that satisfies it instead of being recomputed per commit.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+/// A binding is a pure function of these facts. They are deliberately
+/// LOGICAL rather than textual: a comment or a function body edited in a
+/// file the resolution passed through changes no `Name` outcome, so the
+/// stored binding stays the same entity, while a changed import, a new item
+/// of the same name or a moved module does change one.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum Dep {
-    Read,
-    Present,
-    Absent,
+    /// This repo-relative path exists in the revision.
+    Present(String),
+    /// This repo-relative path does not.
+    Absent(String),
+    /// In file `path`, inline module `module` (`a::b`, empty at file level),
+    /// the name `name` has this local outcome: what that file itself declares
+    /// or imports under it (see [`local_outcome`]).
+    Name {
+        path: String,
+        module: String,
+        name: String,
+        outcome: String,
+    },
+}
+
+impl Dep {
+    pub fn path(&self) -> &str {
+        match self {
+            Dep::Present(path) | Dep::Absent(path) => path,
+            Dep::Name { path, .. } => path,
+        }
+    }
 }
 
 /// Bindings computed, process-wide. Readers of stored bindings assert this
 /// does not move, which is how "no resolution at query time" is checked.
 pub static RESOLUTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-fn note(deps: &mut BTreeMap<String, Dep>, path: &str, dep: Dep) {
-    let entry = deps.entry(path.to_owned()).or_insert(dep);
-    if dep == Dep::Read {
-        *entry = Dep::Read;
-    }
-}
 
 impl Sources for HashMap<String, String> {
     fn source(&mut self, path: &str) -> Option<String> {
@@ -145,6 +157,12 @@ pub struct Target {
     pub name: String,
     /// The declared name's own range.
     pub site: Site,
+    /// Where the declaration lives, independent of the file's bytes: the
+    /// file, the inline module inside it, and the declared name
+    /// (`Enum::Variant` for a variant, empty for a module itself).
+    pub file: String,
+    pub module: String,
+    pub declared: String,
 }
 
 /// Why a spelling did not bind to a declaration in this revision.
@@ -366,6 +384,8 @@ struct Def {
     site: Site,
     /// For a `mod x;` or `mod x { }` declaration: whether it carries `#[path]`.
     path_attribute: bool,
+    /// For a `mod x { }`: its items are inline, not in another file.
+    inline_content: bool,
     /// For enums: variant names with their sites.
     variants: Vec<(String, Site)>,
 }
@@ -545,6 +565,7 @@ fn module_names(items: &[syn::Item], path: &str, offset: u64) -> ModuleNames {
             name: ident.to_string(),
             site: site_of(path, ident.span(), offset),
             path_attribute: kind == "mod" && has_path_attribute(attrs),
+            inline_content: matches!(item, syn::Item::Mod(node) if node.content.is_some()),
             variants,
         });
     }
@@ -576,11 +597,11 @@ pub struct Resolver<'s> {
     /// a lookup that a cut may have truncated.
     cuts: usize,
     /// What the binding being computed has depended on so far.
-    deps: BTreeMap<String, Dep>,
+    deps: BTreeSet<Dep>,
     lookups: HashMap<(String, String), Memo>,
     names: HashMap<(String, String), Rc<ModuleNames>>,
-    files: HashMap<String, (Option<FileModule>, BTreeMap<String, Dep>)>,
-    packages: HashMap<String, (Option<String>, BTreeMap<String, Dep>)>,
+    files: HashMap<String, (Option<FileModule>, BTreeSet<Dep>)>,
+    packages: HashMap<String, (Option<String>, BTreeSet<Dep>)>,
 }
 
 type Looked = Result<Option<Entity>, (Reason, String, Vec<Target>)>;
@@ -589,37 +610,29 @@ type Looked = Result<Option<Entity>, (Reason, String, Vec<Target>)>;
 struct Memo {
     result: Looked,
     steps: Vec<String>,
-    deps: BTreeMap<String, Dep>,
+    deps: BTreeSet<Dep>,
 }
 
-/// A [`Sources`] that records what is asked of it.
+/// A [`Sources`] whose existence checks are recorded as dependencies. Text it
+/// hands out is not: what a resolution reads from a file is recorded as the
+/// [`Dep::Name`] outcomes it used.
 struct Recording<'a> {
     inner: &'a mut dyn Sources,
-    deps: &'a mut BTreeMap<String, Dep>,
+    deps: &'a mut BTreeSet<Dep>,
 }
 
 impl Sources for Recording<'_> {
     fn source(&mut self, path: &str) -> Option<String> {
-        let text = self.inner.source(path);
-        note(
-            self.deps,
-            path,
-            if text.is_some() {
-                Dep::Read
-            } else {
-                Dep::Absent
-            },
-        );
-        text
+        self.inner.source(path)
     }
 
     fn exists(&mut self, path: &str) -> bool {
         let present = self.inner.exists(path);
-        note(
-            self.deps,
-            path,
-            if present { Dep::Present } else { Dep::Absent },
-        );
+        self.deps.insert(if present {
+            Dep::Present(path.to_owned())
+        } else {
+            Dep::Absent(path.to_owned())
+        });
         present
     }
 }
@@ -633,7 +646,7 @@ impl<'s> Resolver<'s> {
             parsed: HashMap::new(),
             active: HashSet::new(),
             cuts: 0,
-            deps: BTreeMap::new(),
+            deps: BTreeSet::new(),
             lookups: HashMap::new(),
             names: HashMap::new(),
             files: HashMap::new(),
@@ -648,23 +661,19 @@ impl<'s> Resolver<'s> {
         }
     }
 
+    /// The parsed file, memoised. Records nothing: what a resolution uses
+    /// from a file is recorded as the outcomes it read ([`Dep::Name`]) and
+    /// the file's existence ([`Resolver::present`]).
     fn parse(&mut self, path: &str) -> Option<Rc<Parsed>> {
+        self.load(path).1
+    }
+
+    fn load(&mut self, path: &str) -> (bool, Option<Rc<Parsed>>) {
         if let Some((present, parsed)) = self.parsed.get(path) {
-            let (present, parsed) = (*present, parsed.clone());
-            note(
-                &mut self.deps,
-                path,
-                if present { Dep::Read } else { Dep::Absent },
-            );
-            return parsed;
+            return (*present, parsed.clone());
         }
         let text = self.sources.source(path);
         let present = text.is_some();
-        note(
-            &mut self.deps,
-            path,
-            if present { Dep::Read } else { Dep::Absent },
-        );
         let parsed = text.and_then(|text| {
             let (body, line_offset) = strip_shebang(&text);
             syn::parse_file(body)
@@ -673,25 +682,61 @@ impl<'s> Resolver<'s> {
         });
         self.parsed
             .insert(path.to_owned(), (present, parsed.clone()));
-        parsed
+        (present, parsed)
+    }
+
+    /// Whether the revision holds `path`, recorded as a dependency.
+    fn present(&mut self, path: &str) -> bool {
+        let present = self.load(path).0;
+        self.deps.insert(if present {
+            Dep::Present(path.to_owned())
+        } else {
+            Dep::Absent(path.to_owned())
+        });
+        present
+    }
+
+    /// What `file` itself says under `name` in inline module `inline`,
+    /// recorded as a dependency, and the module's names when it parses.
+    fn outcome(&mut self, file: &str, inline: &[String], name: &str) -> Option<Rc<ModuleNames>> {
+        let names = self.names_of(file, inline);
+        let outcome = match &names {
+            Some(names) => local_outcome(names, name),
+            None => "unreadable".to_owned(),
+        };
+        self.deps.insert(Dep::Name {
+            path: file.to_owned(),
+            module: inline.join("::"),
+            name: name.to_owned(),
+            outcome,
+        });
+        names
+    }
+
+    fn names_of(&mut self, file: &str, inline: &[String]) -> Option<Rc<ModuleNames>> {
+        let key = (file.to_owned(), inline.join("::"));
+        if let Some(names) = self.names.get(&key) {
+            return Some(names.clone());
+        }
+        let parsed = self.parse(file)?;
+        let items = module_items(&parsed.file, inline)?;
+        let names = Rc::new(module_names(items, file, parsed.line_offset));
+        self.names.insert(key, names.clone());
+        Some(names)
     }
 
     /// Run `compute` with a fresh dependency record, then fold that record
     /// back into the current one and hand it out for a memo.
-    fn tracked<T>(&mut self, compute: impl FnOnce(&mut Self) -> T) -> (T, BTreeMap<String, Dep>) {
+    fn tracked<T>(&mut self, compute: impl FnOnce(&mut Self) -> T) -> (T, BTreeSet<Dep>) {
         let outer = std::mem::take(&mut self.deps);
         let value = compute(self);
         let inner = std::mem::replace(&mut self.deps, outer);
-        for (path, dep) in &inner {
-            note(&mut self.deps, path, *dep);
-        }
+        self.deps.extend(inner.iter().cloned());
         (value, inner)
     }
 
-    fn replay(&mut self, deps: &BTreeMap<String, Dep>) {
-        for (path, dep) in deps {
-            note(&mut self.deps, path, *dep);
-        }
+    fn replay(&mut self, deps: &BTreeSet<Dep>) {
+        self.deps.extend(deps.iter().cloned());
     }
 
     fn file_module(&mut self, path: &str) -> Option<FileModule> {
@@ -710,7 +755,24 @@ impl<'s> Resolver<'s> {
             self.replay(&deps);
             return name;
         }
-        let (name, deps) = self.tracked(|this| package_lib_name(root, &mut this.recording()));
+        let (name, deps) = self.tracked(|this| {
+            let lib = join_dir(&root.dir, "src/lib.rs");
+            if !this.present(&lib) {
+                return None;
+            }
+            let manifest = join_dir(&root.dir, "Cargo.toml");
+            if !this.present(&manifest) {
+                return None;
+            }
+            let name = package_lib_name(root, &mut this.recording());
+            this.deps.insert(Dep::Name {
+                path: manifest,
+                module: String::new(),
+                name: "[lib]".to_owned(),
+                outcome: name.clone().unwrap_or_else(|| "none".to_owned()),
+            });
+            name
+        });
         self.packages.insert(key, (name.clone(), deps));
         name
     }
@@ -758,11 +820,14 @@ impl<'s> Resolver<'s> {
     /// own file alone. A binding that read no other file holds for every
     /// revision holding these exact bytes at this path, so it can be stored
     /// once per unit; any other binding holds for this revision only.
-    pub fn resolve_scoped(&mut self, occurrence: &Occurrence) -> (Binding, BTreeMap<String, Dep>) {
+    pub fn resolve_scoped(&mut self, occurrence: &Occurrence) -> (Binding, BTreeSet<Dep>) {
         self.deps.clear();
         let binding = self.resolve(occurrence);
-        let mut deps = std::mem::take(&mut self.deps);
-        deps.remove(&occurrence.site.path);
+        let own = occurrence.site.path.as_str();
+        let deps = std::mem::take(&mut self.deps)
+            .into_iter()
+            .filter(|dep| dep.path() != own)
+            .collect();
         (binding, deps)
     }
 
@@ -837,6 +902,9 @@ impl<'s> Resolver<'s> {
                         qualified: qualified(&module, &inline),
                         kind: "mod",
                         name,
+                        file: site.path.clone(),
+                        module: inline.join("::"),
+                        declared: String::new(),
                         site,
                     },
                     steps,
@@ -995,10 +1063,20 @@ impl<'s> Resolver<'s> {
                 ]
             };
             for candidate in candidates {
-                let Some(parsed) = self.parse(&candidate) else {
+                if !self.present(&candidate) {
                     continue;
+                }
+                // Each inline step is a name the file itself declares.
+                for depth in 0..inline.len() {
+                    self.outcome(&candidate, &inline[..depth], &inline[depth]);
+                }
+                let found = match self.parse(&candidate) {
+                    Some(parsed) => module_items(&parsed.file, inline).is_some(),
+                    // A file that does not parse is still the module its path
+                    // names; lookups inside it record that it was unreadable.
+                    None => inline.is_empty(),
                 };
-                if module_items(&parsed.file, inline).is_some() {
+                if found {
                     let module = FileModule {
                         root: root.clone(),
                         path: files.to_vec(),
@@ -1037,6 +1115,9 @@ impl<'s> Resolver<'s> {
                             kind: "variant",
                             name: name.to_owned(),
                             site: site.clone(),
+                            file: target.file.clone(),
+                            module: target.module.clone(),
+                            declared: format!("{}::{name}", target.declared),
                         },
                         Vec::new(),
                     )));
@@ -1094,20 +1175,8 @@ impl<'s> Resolver<'s> {
         depth: usize,
     ) -> Result<Option<Entity>, (Reason, String, Vec<Target>)> {
         let (module, inline) = (module.clone(), inline.to_vec());
-        let Some(parsed) = self.parse(file) else {
+        let Some(names) = self.outcome(file, &inline, name) else {
             return Ok(None);
-        };
-        let Some(items) = module_items(&parsed.file, &inline) else {
-            return Ok(None);
-        };
-        let names_key = (file.to_owned(), inline.join("::"));
-        let names = match self.names.get(&names_key) {
-            Some(names) => names.clone(),
-            None => {
-                let names = Rc::new(module_names(items, file, parsed.line_offset));
-                self.names.insert(names_key, names.clone());
-                names
-            }
         };
 
         let defs: Vec<&Def> = names.defs.iter().filter(|def| def.name == name).collect();
@@ -1241,7 +1310,68 @@ fn target_of(module: &FileModule, inline: &[String], def: &Def) -> Target {
         kind: def.kind,
         name: def.name.clone(),
         site: def.site.clone(),
+        file: def.site.path.clone(),
+        module: inline.join("::"),
+        declared: def.name.clone(),
     }
+}
+
+/// What a module's own text says under one name, as one comparable string:
+/// the kinds declared there (a module's form, an enum's variants), else the
+/// imports binding it, else that nothing does and which globs could.
+///
+/// Exactly the inputs [`Resolver::lookup_in`] decides from, and nothing else,
+/// so an edit that leaves this string alone cannot change a binding that
+/// relied on it.
+fn local_outcome(names: &ModuleNames, name: &str) -> String {
+    let mut defs: Vec<String> = names
+        .defs
+        .iter()
+        .filter(|def| def.name == name)
+        .map(|def| match def.kind {
+            "mod" if def.path_attribute => "mod#path".to_owned(),
+            "mod" if def.inline_content => "mod{}".to_owned(),
+            "mod" => "mod".to_owned(),
+            "enum" => format!(
+                "enum[{}]",
+                def.variants
+                    .iter()
+                    .map(|(variant, _)| variant.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            kind => kind.to_owned(),
+        })
+        .collect();
+    if !defs.is_empty() {
+        defs.sort();
+        return format!("def:{}", defs.join(";"));
+    }
+    let spell = |entry: &UseEntry| {
+        format!(
+            "{}{}",
+            if entry.leading_colon { "::" } else { "" },
+            entry.path.join("::")
+        )
+    };
+    let mut uses: Vec<String> = names
+        .uses
+        .iter()
+        .filter(|entry| entry.name.as_deref() == Some(name))
+        .map(spell)
+        .collect();
+    if !uses.is_empty() {
+        uses.sort();
+        return format!("use:{}", uses.join(";"));
+    }
+    let mut globs: Vec<String> = names
+        .uses
+        .iter()
+        .filter(|entry| entry.name.is_none())
+        .map(spell)
+        .collect();
+    globs.sort();
+    format!("none;globs:{}", globs.join(";"))
 }
 
 fn describe(entity: &Entity) -> String {

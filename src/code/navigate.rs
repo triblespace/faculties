@@ -31,7 +31,7 @@ use triblespace::prelude::*;
 use super::operations::{read_facts, read_notes, select_scans, Code, Filter, ScanSummary, Texts};
 use crate::code::{self, SpanValue, TextHandle};
 use crate::schemas::code::{
-    attrs, KIND_BINDING, KIND_OCCURRENCE, KIND_RESOLUTION, RESOLVER_RUST_NAV_V1,
+    attrs, KIND_BINDING, KIND_DECLARATION, KIND_OCCURRENCE, KIND_RESOLUTION, RESOLVER_RUST_NAV_V1,
     RESOLVER_RUST_NAV_V1_NAME,
 };
 use crate::storage::FactArchive;
@@ -106,7 +106,8 @@ pub struct Answer {
     pub bound: Bound,
     /// The binding entity, when the answer depended on other files.
     pub binding: Option<Id>,
-    /// Repo-relative paths it read, and paths it needed present or absent.
+    /// The name facts it relied on (`path module::name = outcome`), and the
+    /// paths it needed present or absent.
     pub reads: Vec<String>,
     pub present: Vec<String>,
     pub absent: Vec<String>,
@@ -256,19 +257,73 @@ fn bindings_of<P: TriblePattern + ?Sized>(facts: &P, occurrence: Id) -> Vec<Id> 
     .collect()
 }
 
-fn reads_of<P: TriblePattern + ?Sized>(facts: &P, binding: Id) -> Vec<Id> {
-    find!(unit: Id, pattern!(facts, [{ binding @ attrs::reads: ?unit }])).collect()
-}
-
-fn reads_held<P: TriblePattern + ?Sized>(facts: &P, binding: Id, scan: Id) -> usize {
+fn relied_facts<P: TriblePattern + ?Sized>(
+    facts: &P,
+    binding: Id,
+) -> Vec<(TextHandle, TextHandle, TextHandle, TextHandle)> {
     find!(
-        unit: Id,
+        (path: TextHandle, module: TextHandle, name: TextHandle, outcome: TextHandle),
         pattern!(facts, [
-            { binding @ attrs::reads: ?unit },
-            { scan @ attrs::holds: ?unit },
+            { binding @ attrs::relies: _?fact },
+            { _?fact @
+                attrs::path: ?path,
+                attrs::module: ?module,
+                attrs::mentions: ?name,
+                attrs::outcome: ?outcome },
         ])
     )
-    .count()
+    .collect()
+}
+
+fn relied<P: TriblePattern + ?Sized>(facts: &P, binding: Id) -> BTreeSet<Id> {
+    find!(fact: Id, pattern!(facts, [{ binding @ attrs::relies: ?fact }])).collect()
+}
+
+/// Relied-on name facts that a unit of this scan declares.
+fn relied_held<P: TriblePattern + ?Sized>(facts: &P, binding: Id, scan: Id) -> BTreeSet<Id> {
+    find!(
+        fact: Id,
+        pattern!(facts, [
+            { binding @ attrs::relies: ?fact },
+            { scan @ attrs::holds: _?unit },
+            { _?unit @ attrs::declares: ?fact },
+        ])
+    )
+    .collect()
+}
+
+fn tags<P: TriblePattern + ?Sized>(facts: &P, entity: Id) -> Vec<Id> {
+    find!(tag: Id, pattern!(facts, [{ entity @ metadata::tag: ?tag }])).collect()
+}
+
+fn declaration_place<P: TriblePattern + ?Sized>(
+    facts: &P,
+    declaration: Id,
+) -> Vec<(TextHandle, TextHandle)> {
+    find!(
+        (path: TextHandle, declared: TextHandle),
+        pattern!(facts, [{ declaration @ attrs::path: ?path, attrs::mentions: ?declared }])
+    )
+    .collect()
+}
+
+/// Definition or variant occurrences of a spelling in one unit.
+fn declaring_occurrences<P: TriblePattern + ?Sized>(
+    facts: &P,
+    unit: Id,
+    spelling: TextHandle,
+    role: TextHandle,
+) -> Vec<(Id, SpanValue)> {
+    find!(
+        (occurrence: Id, range: SpanValue),
+        pattern!(facts, [{ ?occurrence @
+            attrs::unit: unit,
+            attrs::mentions: spelling,
+            attrs::role: role,
+            attrs::source_range: ?range,
+        }])
+    )
+    .collect()
 }
 
 fn present_of<P: TriblePattern + ?Sized>(facts: &P, binding: Id) -> Vec<TextHandle> {
@@ -423,7 +478,12 @@ impl Reading<'_, '_> {
     }
 
     fn declaration(&mut self, id: Id) -> Result<Option<Declaration>> {
-        let Some(site) = self.site(id)? else {
+        let site = if tags(self.facts, id).contains(&KIND_DECLARATION) {
+            self.declared_site(id)?
+        } else {
+            self.site(id)?
+        };
+        let Some(site) = site else {
             return Ok(None);
         };
         let (kinds, names) = declaration_text(self.facts, id);
@@ -437,6 +497,60 @@ impl Reading<'_, '_> {
         }))
     }
 
+    /// Where a declaration is in THIS revision: its definition (or variant)
+    /// occurrence in the unit at its path that binds to it, or the file's
+    /// start for a module itself.
+    fn declared_site(&mut self, declaration: Id) -> Result<Option<Site>> {
+        let Some((path, declared)) = declaration_place(self.facts, declaration)
+            .into_iter()
+            .next()
+        else {
+            return Ok(None);
+        };
+        let path_text = self.texts.get(path)?;
+        let Some(unit) = units_at_path(self.facts, self.scan, path)
+            .into_iter()
+            .next()
+        else {
+            return Ok(None);
+        };
+        let declared_text = self.texts.get(declared)?;
+        if declared_text.is_empty() {
+            return Ok(Some(Site {
+                path: path_text,
+                start: Pos { line: 1, column: 1 },
+                end: Pos { line: 1, column: 1 },
+            }));
+        }
+        let (spelling, role) = match declared_text.rsplit_once("::") {
+            Some((_, variant)) => (variant.to_owned(), "variant"),
+            None => (declared_text.clone(), "definition"),
+        };
+        for (occurrence, range) in declaring_occurrences(
+            self.facts,
+            unit,
+            code::text_handle(&spelling),
+            code::text_handle(role),
+        ) {
+            if self.binds_to(occurrence, declaration) {
+                return Ok(Some(site_of(path_text, range)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether an occurrence binds to `target` in this revision.
+    fn binds_to(&self, occurrence: Id, target: Id) -> bool {
+        if direct_targets(self.facts, occurrence).contains(&target) {
+            return true;
+        }
+        bindings_of(self.facts, occurrence)
+            .into_iter()
+            .any(|binding| {
+                direct_targets(self.facts, binding).contains(&target) && self.satisfied(binding)
+            })
+    }
+
     fn paths_held(&self, paths: &[TextHandle]) -> usize {
         paths
             .iter()
@@ -447,7 +561,7 @@ impl Reading<'_, '_> {
     /// Whether the scan holds every unit a binding read, every path it needed
     /// present, and none it needed absent.
     fn satisfied(&self, binding: Id) -> bool {
-        if reads_held(self.facts, binding, self.scan) != reads_of(self.facts, binding).len() {
+        if relied_held(self.facts, binding, self.scan) != relied(self.facts, binding) {
             return false;
         }
         let present = present_of(self.facts, binding);
@@ -461,8 +575,19 @@ impl Reading<'_, '_> {
         let (reads, present, absent) = match binding {
             Some(binding) => {
                 let mut reads = Vec::new();
-                for unit in reads_of(self.facts, binding) {
-                    reads.extend(self.path_of(unit)?);
+                for (path, module, name, outcome) in relied_facts(self.facts, binding) {
+                    let module = self.texts.get(module)?;
+                    reads.push(format!(
+                        "{} {}{} = {}",
+                        self.texts.get(path)?,
+                        if module.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{module}::")
+                        },
+                        self.texts.get(name)?,
+                        self.texts.get(outcome)?
+                    ));
                 }
                 reads.sort();
                 let present = self.texts_of(present_of(self.facts, binding))?;

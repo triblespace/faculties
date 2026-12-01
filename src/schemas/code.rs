@@ -73,18 +73,37 @@ pub const KIND_REF_MARK: Id = id_hex!("F75C256CAED79F9C6DE5624AAFC6DBCE");
 /// Minted with `trible genid` on 2026-12-01.
 pub const KIND_OCCURRENCE: Id = id_hex!("D86582E43075E76FB3248A6F9640BC2E");
 
-/// What one occurrence binds to, given exactly the other files it consulted.
+/// What one occurrence binds to, given exactly what it relied on elsewhere.
 ///
-/// Core: the occurrence, every unit whose TEXT the resolution read
-/// (`reads`), and every path whose mere existence (`present`) or absence
+/// Core: the occurrence, every [`KIND_NAME_FACT`] the resolution relied on
+/// (`relies`), and every path whose existence (`present`) or absence
 /// (`absent`) it relied on. The binding is a pure function of that core, so a
-/// revision holding all those units and paths, and none of the absent ones, is
-/// a revision it is true in. An import changed in another file is a different
-/// unit, hence a different binding entity, while an unchanged environment
-/// re-derives the same one: no per-commit copy.
+/// revision whose units declare all those name facts, and holds all present
+/// paths and none of the absent ones, is a revision it is true in. A changed
+/// import elsewhere changes a name fact, hence mints a different binding; a
+/// comment or a body edited in a file it passed through changes no name fact,
+/// so the same binding entity is re-derived and nothing grows.
 ///
 /// Minted with `trible genid` on 2026-12-01.
 pub const KIND_BINDING: Id = id_hex!("0883F6309A4AFF0F4D1264B221B42449");
+
+/// What one file says under one name in one of its modules: core
+/// `{path, module, mentions (the name), outcome}`, e.g. `use:crate::a::f` or
+/// `def:fn`. Deliberately keyed by PATH, not unit, so an edit elsewhere in the
+/// file leaves it the same entity; each unit whose bytes say it carries
+/// `declares` to it.
+///
+/// Minted with `trible genid` on 2026-12-01.
+pub const KIND_NAME_FACT: Id = id_hex!("E163134AEC29412C338C9720F681EE17");
+
+/// A declaration's place, independent of its file's bytes: core `{path,
+/// module, mentions (the declared name, `Enum::Variant` for a variant, empty
+/// for a module itself)}`. What `binds` arrives at for items, so references
+/// survive edits to the declaring file; its definition occurrence in a given
+/// revision gives the exact range.
+///
+/// Minted with `trible genid` on 2026-12-01.
+pub const KIND_DECLARATION: Id = id_hex!("FF341B7607788A63B7971BBB0356E074");
 
 /// "This scan's occurrences were resolved by this law": the coverage mark a
 /// reader requires before it trusts an absence of bindings. Core
@@ -301,9 +320,9 @@ pub mod attrs {
         /// Minted with `trible genid` on 2026-12-01.
         "D56B7871C58B55DC0EE9E8AFBF9446A0" as occurrence: inlineencodings::GenId;
 
-        /// The declaration an occurrence (or a binding of it) resolves to: an
-        /// occurrence entity at the declared name. Inverting this relation IS
-        /// find-references.
+        /// What an occurrence (or a binding of it) resolves to: a
+        /// [`KIND_DECLARATION`], or for a local the occurrence of the binding
+        /// pattern. Inverting this relation IS find-references.
         ///
         /// Minted with `trible genid` on 2026-12-01.
         "5B841B47A49053188D964AEF27FA9478" as binds: inlineencodings::GenId;
@@ -315,10 +334,27 @@ pub mod attrs {
         "DFE5F9FEB1363A2EF4383153DE002A72" as unresolved:
             inlineencodings::Handle<blobencodings::UTF8String>;
 
-        /// A unit whose text a binding read. Part of the binding's core.
+        /// A name fact a binding relied on. Part of the binding's core.
         ///
         /// Minted with `trible genid` on 2026-12-01.
-        "A111646743296A8D6C205C0992BCA587" as reads: inlineencodings::GenId;
+        "A111646743296A8D6C205C0992BCA587" as relies: inlineencodings::GenId;
+
+        /// A name fact this unit's bytes make true.
+        ///
+        /// Minted with `trible genid` on 2026-12-01.
+        "A9E5F1A73B92C28F496F52CCEBBA487C" as declares: inlineencodings::GenId;
+
+        /// An inline module path inside a file, `a::b`, empty at file level.
+        ///
+        /// Minted with `trible genid` on 2026-12-01.
+        "87F7C0338E53AF4258791FBE92098147" as module:
+            inlineencodings::Handle<blobencodings::UTF8String>;
+
+        /// What a name fact says the file declares or imports under the name.
+        ///
+        /// Minted with `trible genid` on 2026-12-01.
+        "C47E14A5D1A323B85E42FDBC21A571EF" as outcome:
+            inlineencodings::Handle<blobencodings::UTF8String>;
 
         /// A repo-relative path a binding needed to exist. Part of its core.
         ///

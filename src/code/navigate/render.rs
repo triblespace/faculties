@@ -40,10 +40,12 @@ fn environment(answer: &Answer, out: &mut Out<'_>) -> Result<()> {
         None => out.line("  depends on this file alone"),
         Some(binding) => {
             out.line(format!(
-                "  depends on {} (binding {})",
-                answer.reads.join(", "),
+                "  relies on (binding {}):",
                 &format!("{binding:x}")[..8]
             ))?;
+            for fact in &answer.reads {
+                out.line(format!("    {fact}"))?;
+            }
             if !answer.present.is_empty() {
                 out.line(format!(
                     "  and on these existing: {}",

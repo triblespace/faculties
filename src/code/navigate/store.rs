@@ -16,10 +16,14 @@
 //! - A binding that read nothing but its own file (locals, methods, macro
 //!   tokens, items of the same module) is annotated on the occurrence itself:
 //!   true in every revision holding those bytes, stored once.
-//! - Any other binding is a [`KIND_BINDING`] whose core names what it read,
-//!   so an unchanged environment re-derives the same entity on the next
-//!   commit and nothing grows, while a changed import elsewhere mints a new
-//!   one that only the revisions holding that import satisfy.
+//! - Any other binding is a [`KIND_BINDING`] whose core names the name facts
+//!   (`{path, module, name} -> outcome`, declared by the units whose bytes
+//!   make them true) and path existences it relied on. An edit that changes
+//!   none of them re-derives the same entity and nothing grows; a changed
+//!   import elsewhere mints a new one only revisions holding it satisfy.
+//! - Items bind to a [`KIND_DECLARATION`] keyed by path, module and name, not
+//!   by the declaring file's bytes, so editing that file's bodies leaves every
+//!   caller's binding alone.
 //! - A coverage mark `{scan, resolver}`, staged last: a reader trusts an
 //!   absence of bindings only in a scan that carries it.
 
@@ -32,8 +36,8 @@ use triblespace::prelude::*;
 use super::resolve::{Binding, Dep, Occurrence, Resolver, Role, Site, Sources};
 use crate::code::{self, SpanValue, TextHandle};
 use crate::schemas::code::{
-    attrs, Language, KIND_BINDING, KIND_OCCURRENCE, KIND_RESOLUTION, RESOLVER_RUST_NAV_V1,
-    RESOLVER_RUST_NAV_V1_LAW, RESOLVER_RUST_NAV_V1_NAME,
+    attrs, Language, KIND_BINDING, KIND_DECLARATION, KIND_NAME_FACT, KIND_OCCURRENCE,
+    KIND_RESOLUTION, RESOLVER_RUST_NAV_V1, RESOLVER_RUST_NAV_V1_LAW, RESOLVER_RUST_NAV_V1_NAME,
 };
 
 /// One scan's files, by repo-relative path, as ingest holds them.
@@ -81,6 +85,32 @@ pub fn occurrence_core(unit: Id, range: SpanValue) -> Fragment {
         metadata::tag: &KIND_OCCURRENCE,
         attrs::unit: &unit,
         attrs::source_range: range,
+    }
+}
+
+/// A declaration's place, independent of its file's bytes.
+pub fn declaration_core(path: TextHandle, module: TextHandle, declared: TextHandle) -> Fragment {
+    entity! { _ @
+        metadata::tag: &KIND_DECLARATION,
+        attrs::path: path,
+        attrs::module: module,
+        attrs::mentions: declared,
+    }
+}
+
+/// What one file says under one name in one of its modules.
+pub fn name_fact_core(
+    path: TextHandle,
+    module: TextHandle,
+    name: TextHandle,
+    outcome: TextHandle,
+) -> Fragment {
+    entity! { _ @
+        metadata::tag: &KIND_NAME_FACT,
+        attrs::path: path,
+        attrs::module: module,
+        attrs::mentions: name,
+        attrs::outcome: outcome,
     }
 }
 
@@ -188,14 +218,14 @@ pub fn stage_scan(
                 attrs::mentions: spelling,
             };
 
-            // The answer: a declaration occurrence, or a reason.
+            // The answer: a declaration, a local's binding site, or a reason.
             let (target, reason) = match &binding {
                 Binding::Item { target, .. } => {
-                    let Some(&target_unit) = units.get(target.site.path.as_str()) else {
-                        continue;
-                    };
-                    let core = occurrence_core(target_unit, range_of(&target.site));
-                    let id = core.root().expect("occurrence core has one root");
+                    let path = text(&mut fragment, &target.file);
+                    let module = text(&mut fragment, &target.module);
+                    let declared = text(&mut fragment, &target.declared);
+                    let core = declaration_core(path, module, declared);
+                    let id = core.root().expect("declaration core has one root");
                     fragment += core;
                     let kind = text(&mut fragment, target.kind);
                     let name = text(&mut fragment, &target.name);
@@ -226,23 +256,37 @@ pub fn stage_scan(
                 continue;
             }
             report.environmental += 1;
-            let mut reads: Vec<Id> = Vec::new();
+            let mut relies: Vec<Id> = Vec::new();
             let mut present: Vec<TextHandle> = Vec::new();
             let mut absent: Vec<TextHandle> = Vec::new();
-            for (dep_path, dep) in &deps {
+            for dep in &deps {
                 match dep {
-                    Dep::Read => match units.get(dep_path.as_str()) {
-                        Some(unit) => reads.push(*unit),
-                        None => absent.push(text(&mut fragment, dep_path)),
-                    },
-                    Dep::Present => present.push(text(&mut fragment, dep_path)),
-                    Dep::Absent => absent.push(text(&mut fragment, dep_path)),
+                    Dep::Name {
+                        path,
+                        module,
+                        name,
+                        outcome,
+                    } => {
+                        let path_handle = text(&mut fragment, path);
+                        let module = text(&mut fragment, module);
+                        let name = text(&mut fragment, name);
+                        let outcome = text(&mut fragment, outcome);
+                        let core = name_fact_core(path_handle, module, name, outcome);
+                        let fact = core.root().expect("name fact core has one root");
+                        fragment += core;
+                        if let Some(declaring) = units.get(path.as_str()) {
+                            fragment += entity! { ExclusiveId::force_ref(declaring) @ attrs::declares: &fact };
+                        }
+                        relies.push(fact);
+                    }
+                    Dep::Present(path) => present.push(text(&mut fragment, path)),
+                    Dep::Absent(path) => absent.push(text(&mut fragment, path)),
                 }
             }
             let core = entity! { _ @
                 metadata::tag: &KIND_BINDING,
                 attrs::occurrence: &occ,
-                attrs::reads*: reads.iter(),
+                attrs::relies*: relies.iter(),
                 attrs::present*: present,
                 attrs::absent*: absent,
             };
