@@ -75,6 +75,34 @@ enum Command {
         #[command(flatten)]
         filter: FilterArgs,
     },
+    /// Go to definition: what the occurrence at PATH:LINE:COLUMN binds to,
+    /// in ONE catalogued revision (--repo, --at). Reads the stored file text,
+    /// not the working tree. Syntactic Rust resolution, not compiler-checked;
+    /// what it cannot bind is reported with the reason.
+    Def {
+        /// Repo-relative `path:line:column`, 1-based, column in characters.
+        position: String,
+        /// The repository, when the pile catalogues more than one.
+        #[arg(long)]
+        repo: Option<String>,
+        /// `<repo>@<commit prefix>`, `worktree`, or a bare commit prefix.
+        #[arg(long)]
+        at: Option<String>,
+    },
+    /// Find references: every occurrence in the same revision that binds to
+    /// the declaration the occurrence at PATH:LINE:COLUMN binds to, plus the
+    /// same spelling that did not bind (methods, macros), counted by reason.
+    Refs {
+        /// Repo-relative `path:line:column`, 1-based, column in characters.
+        position: String,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        at: Option<String>,
+        /// Print at most this many references.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
     /// Everything the catalogue holds about one item.
     Show {
         /// An item id prefix, or a declaration name.
@@ -279,6 +307,29 @@ fn execute_in(storage: &crate::storage::Storage, cli: Cli, out: &mut Out<'_>) ->
             let answer = code.uses(&identifier, &filter)?;
             render::usage(&answer, out)
         }
+        Command::Def { position, repo, at } => {
+            let selection = super::navigate::Selection::parse(&position)?;
+            let filter = Filter {
+                kind: None,
+                repo,
+                revision: Revision::parse(at.as_deref()),
+            };
+            super::navigate::render::definition(&code.definition(&selection, &filter)?, out)
+        }
+        Command::Refs {
+            position,
+            repo,
+            at,
+            limit,
+        } => {
+            let selection = super::navigate::Selection::parse(&position)?;
+            let filter = Filter {
+                kind: None,
+                repo,
+                revision: Revision::parse(at.as_deref()),
+            };
+            super::navigate::render::references(&code.references(&selection, &filter)?, limit, out)
+        }
         Command::Show { selector, source } => {
             let detail = code.show(&selector, source)?;
             render::detail(&detail, out)
@@ -381,6 +432,8 @@ mod tests {
                 "ingest",
                 "find",
                 "uses",
+                "def",
+                "refs",
                 "show",
                 "share",
                 "dup",
