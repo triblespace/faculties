@@ -5674,22 +5674,32 @@ impl Spawn {
             .with_store(|pile, _, runtime| {
                 for (scope, faculty, reader_hint) in [
                     (DEFAULT_SCOPE_ID, "Spawn", "zooid list"),
-                    (crate::schemas::message::DEFAULT_SCOPE_ID, "Message", "message list"),
+                    (
+                        crate::schemas::message::DEFAULT_SCOPE_ID,
+                        "Message",
+                        "message list",
+                    ),
                 ] {
-                    let collection = self.storage.open_collection_write(
-                        pile,
-                        scope,
-                        signer.verifying_key(),
-                        runtime,
-                    )?;
-                    crate::collection_names::require_command_write_admission_acquiring(
-                        pile,
-                        collection,
-                        &signer,
-                        faculty,
-                        reader_hint,
-                        runtime,
-                    )?;
+                    // An explicit workspace route refuses an unadmitted
+                    // writer already on opening; either refusal names the
+                    // collection here.
+                    (|| {
+                        let collection = self.storage.open_collection_write(
+                            pile,
+                            scope,
+                            signer.verifying_key(),
+                            runtime,
+                        )?;
+                        crate::collection_names::require_command_write_admission_acquiring(
+                            pile,
+                            collection,
+                            &signer,
+                            faculty,
+                            reader_hint,
+                            runtime,
+                        )
+                    })()
+                    .with_context(|| format!("check WRITE on the {faculty} collection"))?;
                 }
                 Ok(())
             })

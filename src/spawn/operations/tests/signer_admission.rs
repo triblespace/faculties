@@ -99,9 +99,13 @@ fn refused(f: &Fixture, spawn: &Spawn, brief: &str, faculty: &str) {
             .is_none(),
         "no persona {name} was made: {message}"
     );
+    // The route's opener or the command guard refuses, depending on how
+    // the collection is routed; both say the key is not admitted, and the
+    // launch says which collection it checked.
+    assert!(message.contains("not admitted to"), "{message}");
     assert!(
-        message.contains(&format!("not admitted to write the {faculty} collection")),
-        "{message}"
+        message.contains(&format!("WRITE on the {faculty} collection")),
+        "the refusal names the collection: {message}"
     );
     assert!(
         message.contains(&hex::encode_upper(signer.verifying_key().to_bytes())),
