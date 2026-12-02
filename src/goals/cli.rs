@@ -94,6 +94,19 @@ enum Command {
         #[arg(long, required = true)]
         status: Vec<String>,
     },
+    /// Count attributed status moves and notes per UTC day since a cutoff:
+    /// one line per day (moves, notes, goals touched), then per actor with
+    /// --by-actor. A measuring aid for comparing days, e.g. a quiet day
+    /// without JP against a normal one. Events without an actor are not counted.
+    Activity {
+        /// Inclusive lower bound with an explicit time scale, e.g.
+        /// "2026-11-15T00:00:00 UTC"
+        #[arg(long)]
+        since: Epoch,
+        /// Also print one line per day and actor (exact hex id)
+        #[arg(long)]
+        by_actor: bool,
+    },
     /// Show priority layers and explicit/child-before-parent relations
     Priorities {
         /// Show done goals too; hidden goals still contribute ordering evidence
@@ -217,6 +230,49 @@ pub fn execute(cli: Cli, output: &mut Out<'_>) -> Result<()> {
             output.line(serde_json::to_string(
                 &goals.has_activity(actor, since, &status)?,
             )?)
+        }
+        Command::Activity { since, by_actor } => {
+            let mut days: std::collections::BTreeMap<
+                i64,
+                (usize, usize, std::collections::BTreeSet<Id>),
+            > = Default::default();
+            let mut actors: std::collections::BTreeMap<(i64, Id), (usize, usize)> =
+                Default::default();
+            for (at, actor, goal, note) in goals.activity(since)? {
+                let day = (at.to_unix_seconds() / 86_400.0).floor() as i64;
+                let d = days.entry(day).or_default();
+                let a = actors.entry((day, actor)).or_default();
+                if note {
+                    d.1 += 1;
+                    a.1 += 1;
+                } else {
+                    d.0 += 1;
+                    a.0 += 1;
+                }
+                d.2.insert(goal);
+            }
+            let date = |day: i64| {
+                let e = Epoch::from_unix_seconds((day * 86_400) as f64);
+                let (y, m, dd, ..) = e.to_gregorian_utc();
+                format!("{y:04}-{m:02}-{dd:02}")
+            };
+            output.line("day (UTC)   moves  notes  goals".to_string())?;
+            for (day, (moves, notes, goals)) in &days {
+                output.line(format!(
+                    "{}  {moves:>5}  {notes:>5}  {:>5}",
+                    date(*day),
+                    goals.len()
+                ))?;
+            }
+            if by_actor {
+                for ((day, actor), (moves, notes)) in &actors {
+                    output.line(format!(
+                        "{}  {actor:x}  moves {moves}  notes {notes}",
+                        date(*day)
+                    ))?;
+                }
+            }
+            Ok(())
         }
         Command::Priorities { status, tag, all } => render::board(
             &goals.priorities(ListOptions {

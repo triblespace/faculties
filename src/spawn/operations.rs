@@ -2427,8 +2427,9 @@ impl Spawn {
     /// latest agy run. Only when that run recorded its conversation
     /// (`session/<id>`), ran in the same workdir (agy scopes conversations
     /// to it), and its transcript in the zooid's home shows room for more
-    /// context; otherwise the launch starts fresh into the cover, and the
-    /// reason says which.
+    /// context, and no agy run of the zooid that named the conversation was
+    /// recorded at settlement as past its context limit; otherwise the
+    /// launch starts fresh into the cover, and the reason says which.
     fn agy_resume(&self, spawn: Id, workdir: &str, home: &Path, wake: &Path) -> AgyResume {
         let fresh = |reason: String| AgyResume {
             conversation: None,
@@ -2510,6 +2511,64 @@ impl Spawn {
                 ))
             }
         };
+        // A context that ended stays ended. Any agy run of this zooid that
+        // named the conversation and whose settlement recorded it past the
+        // limit then decides, not today's pricing of the transcript: a
+        // lowered growth floor raised the limit on 26 Nov 2026 and continued
+        // a conversation that had ended (run 80ad63de, goal 25af8807). Only
+        // that positive record counts; without one (no run's settlement saw
+        // the context over, or the run was settled before the record existed)
+        // the transcript is priced as below, and nothing is inferred from how
+        // runs exited.
+        let locator: TextHandle = format!("session/{conversation}").to_blob().get_handle();
+        let ended = self.observe(|facts, _| {
+            let mut ended = find!(
+                (
+                    run: Id,
+                    started: IntervalValue,
+                    occupancy: Inline<inlineencodings::U256BE>,
+                    limit: Inline<inlineencodings::U256BE>
+                ),
+                pattern!(facts, [{ ?run @
+                    metadata::tag: KIND_RUN,
+                    attrs::of: spawn,
+                    attrs::provider: Provider::Agy.name(),
+                    metadata::started_at: ?started,
+                    crate::schemas::blockdag::source_projection::source_locator: locator,
+                    attrs::life_occupancy: ?occupancy,
+                    attrs::life_limit: ?limit,
+                }])
+            )
+            .filter_map(|(run, started, occupancy, limit)| {
+                let (from, _) = started.try_from_inline::<(Epoch, Epoch)>().ok()?;
+                Some((
+                    from,
+                    run,
+                    occupancy.try_from_inline::<u64>().ok()?,
+                    limit.try_from_inline::<u64>().ok()?,
+                ))
+            })
+            .collect::<Vec<_>>();
+            ended.sort();
+            Ok(ended.into_iter().next())
+        });
+        match ended {
+            Ok(Some((_, ended, occupancy, limit))) => {
+                return fresh(format!(
+                    "fresh: conversation {conversation} ended its context: run {ended:x}'s \
+                     settlement recorded its context at {occupancy} tokens, past its context \
+                     limit then of {limit}, and a context that ended stays ended whatever the \
+                     limit is now"
+                ))
+            }
+            Ok(None) => {}
+            Err(error) => {
+                return fresh(format!(
+                    "fresh: reading whether conversation {conversation} ended its context \
+                     failed: {error:#}"
+                ))
+            }
+        }
         if run.workdir.iter().all(|dir| dir != workdir) {
             return fresh(format!(
                 "fresh: conversation {conversation} ran in {}, and agy scopes conversations to \
@@ -11037,10 +11096,11 @@ mod tests {
         let third = f.spawn.run(&request).unwrap();
         assert_eq!(third.agy_resume.conversation, None);
         assert!(
-            third
-                .agy_resume
-                .reason
-                .contains("ended its context at 400000 of 512000"),
+            third.agy_resume.reason.contains(&format!(
+                "ended its context: run {:x}'s settlement recorded its context at 400000 \
+                 tokens, past its context limit then of ",
+                again.run
+            )),
             "{}",
             third.agy_resume.reason
         );
@@ -12383,6 +12443,138 @@ mod tests {
         let run = &f.spawn.show(&short.name).unwrap().runs[0];
         assert!(run.context_occupancy.is_empty() && run.context_limit.is_empty());
         assert!(!f.told(&short.name).contains("past its context limit"));
+    }
+
+    /// The limit a launch prices a transcript with is raised the way a
+    /// lowered GROWTH_FLOOR raised it on 26 Nov 2026 (370,198 to 399,314):
+    /// the fixture cannot change the floor, so it widens the window, which
+    /// moves W - g - R the same way.
+    fn raise_the_limit(f: &mut Fixture) {
+        f.spawn.launch.agy_window = 1_000_000;
+    }
+
+    #[test]
+    fn a_context_recorded_as_ended_at_its_limit_stays_ended_when_the_limit_is_raised() {
+        let mut f = fixture();
+        let mut request = f.request("Agy context that ends at its limit.");
+        request.provider = Provider::Agy;
+        let a = f.spawn.run(&request).unwrap();
+        let name = a.name.clone();
+        let home = agy_home_of(&f, &name);
+        agy_ran(&home, &a.report, "c-1", &[50_000, 400_000]);
+        settle_as(&f, &a, Exit::from_systemd("exited", "0", "success")).unwrap();
+        let ended = &f.spawn.show(&name).unwrap().runs[0];
+        assert_eq!(ended.context_occupancy, [400_000]);
+        assert_eq!(ended.context_limit, [124_786]);
+
+        // A control: an ordinary context with room, under the same raise.
+        let mut control = f.request("Agy context with room.");
+        control.provider = Provider::Agy;
+        let short = f.spawn.run(&control).unwrap();
+        let short_home = agy_home_of(&f, &short.name);
+        agy_ran(&short_home, &short.report, "c-9", &[50_000, 120_000]);
+        settle_as(&f, &short, Exit::from_systemd("exited", "0", "success")).unwrap();
+
+        // Priced today, c-1 has room again (1,000,000 - 350,000 - 37,214
+        // = 612,786 > 400,000); its recorded end still stands.
+        raise_the_limit(&mut f);
+        set_unit(&f, "inactive");
+        let b = f.spawn.run(&request).unwrap();
+        assert_eq!(b.name, name);
+        assert_eq!(b.agy_resume.conversation, None, "{}", b.agy_resume.reason);
+        let reason = &b.agy_resume.reason;
+        assert!(
+            reason.contains("conversation c-1 ended its context"),
+            "{reason}"
+        );
+        assert!(reason.contains(&format!("run {:x}", a.run)), "{reason}");
+        assert!(
+            reason.contains("400000 tokens, past its context limit then of 124786"),
+            "{reason}"
+        );
+        assert!(!f.script(2).contains("--conversation"));
+
+        // The ordinary context still continues under today's rules.
+        set_unit(&f, "inactive");
+        let again = f.spawn.run(&control).unwrap();
+        assert_eq!(again.name, short.name);
+        assert_eq!(
+            again.agy_resume.conversation.as_deref(),
+            Some("c-9"),
+            "{}",
+            again.agy_resume.reason
+        );
+
+        // The fresh context's own conversation does not inherit c-1's end.
+        agy_ran(&home, &b.report, "c-2", &[50_000, 120_000]);
+        settle_as(&f, &b, Exit::from_systemd("exited", "0", "success")).unwrap();
+        set_unit(&f, "inactive");
+        let c = f.spawn.run(&request).unwrap();
+        assert_eq!(
+            c.agy_resume.conversation.as_deref(),
+            Some("c-2"),
+            "{}",
+            c.agy_resume.reason
+        );
+    }
+
+    #[test]
+    fn a_later_run_of_the_conversation_below_a_raised_limit_does_not_hide_its_recorded_end() {
+        let mut f = fixture();
+        let mut request = f.request("Agy context resumed past its end.");
+        request.provider = Provider::Agy;
+        let a = f.spawn.run(&request).unwrap();
+        let name = a.name.clone();
+        let home = agy_home_of(&f, &name);
+        agy_ran(&home, &a.report, "c-1", &[50_000, 400_000]);
+        settle_as(&f, &a, Exit::from_systemd("exited", "0", "success")).unwrap();
+        assert_eq!(
+            f.spawn.show(&name).unwrap().runs[0].context_limit,
+            [124_786]
+        );
+
+        // B continued c-1 anyway, as a build that re-priced it did (run
+        // 80ad63de on 26 Nov): it names c-1 from launch, whatever this
+        // build's launch decided for it.
+        set_unit(&f, "inactive");
+        let b = f.spawn.run(&request).unwrap();
+        let mut fragment = Fragment::empty();
+        let locator = fragment.put::<blobencodings::UTF8String, _>("session/c-1".to_owned());
+        fragment += entity! { ExclusiveId::force_ref(&b.run) @
+            crate::schemas::blockdag::source_projection::source_locator: locator,
+        };
+        f.spawn.publish(fragment).unwrap();
+        let path = super::super::agy::transcript(&home, "c-1").unwrap();
+        append(&path, &agy_line(3, 410_000));
+        std::fs::write(
+            &b.report,
+            r#"{"conversation_id":"c-1","status":"SUCCESS","response":"the report","num_turns":1,"usage":{"input_tokens":3000,"output_tokens":30,"thinking_tokens":0,"cache_read_tokens":40000,"total_tokens":43030}}"#,
+        )
+        .unwrap();
+        // It ends below the raised limit, so its settlement records no end.
+        raise_the_limit(&mut f);
+        settle_as(&f, &b, Exit::from_systemd("exited", "0", "success")).unwrap();
+        let later = f
+            .spawn
+            .show(&name)
+            .unwrap()
+            .runs
+            .into_iter()
+            .find(|run| run.id == b.run)
+            .unwrap();
+        assert_eq!(later.source_locator, ["session/c-1"]);
+        assert!(later.context_occupancy.is_empty() && later.context_limit.is_empty());
+
+        // The latest run says nothing of an end; the earlier one did.
+        set_unit(&f, "inactive");
+        let c = f.spawn.run(&request).unwrap();
+        assert_eq!(c.agy_resume.conversation, None, "{}", c.agy_resume.reason);
+        let reason = &c.agy_resume.reason;
+        assert!(reason.contains(&format!("run {:x}", a.run)), "{reason}");
+        assert!(
+            reason.contains("400000 tokens, past its context limit then of 124786"),
+            "{reason}"
+        );
     }
 
     #[test]
