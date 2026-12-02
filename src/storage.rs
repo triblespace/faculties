@@ -3156,6 +3156,193 @@ mod tests {
         assert!(!facts.is_empty());
     }
 
+    /// Scratch measurement, not a gate: `COMMITS` commits of `FACTS` facts
+    /// each, written with no upkeep, then the union read against the
+    /// caught-up index read, cold, unchanged, after one append and after a
+    /// restart. Run with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn scratch_union_against_caught_up_index() {
+        use std::time::Instant;
+        #[allow(unused_imports)]
+        use triblespace::core::{id::Id, trible::Fragment};
+        use triblespace::prelude::{find, pattern};
+        let env = |name: &str, default: usize| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(default)
+        };
+        let (commits, facts_per) = (env("COMMITS", 4000), env("FACTS", 24));
+        let files = TestFiles::new();
+        initialize_signer(&files.pile, Some(&files.key)).unwrap();
+        let bytes = || fs::metadata(&files.pile).unwrap().len();
+        let rss = || {
+            fs::read_to_string("/proc/self/status")
+                .unwrap()
+                .lines()
+                .find(|l| l.starts_with("VmRSS"))
+                .unwrap_or("")
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("0")
+                .to_owned()
+        };
+        let storage = Storage::shared_local(files.pile.clone(), Some(files.key.clone()));
+        let source = storage
+            .with_store(|store, signer, _| {
+                Ok(store.collection(
+                    "scratch-source",
+                    crate::collection_names::private_policy(signer.verifying_key()),
+                )?)
+            })
+            .unwrap();
+        let started = Instant::now();
+        storage
+            .with_store(|store, signer, _| {
+                for commit in 0..commits {
+                    let mut fragment = Fragment::default();
+                    for fact in 0..facts_per {
+                        fragment += entity! { _ @ metadata::name:
+                        format!("commit {commit} fact {fact}: {}", "x".repeat(160)) };
+                    }
+                    store.commit(source, signer, fragment)?;
+                }
+                store.flush()?;
+                Ok(())
+            })
+            .unwrap();
+        let written = bytes();
+        println!(
+            "write {commits}x{facts_per}: {:?}, pile {written} B",
+            started.elapsed()
+        );
+        let union = |storage: &Storage, label: &str| {
+            let started = Instant::now();
+            let len = storage
+                .with_store(|store, _, runtime| {
+                    let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
+                    Ok(read_fact_collection(source, &reader)?.0.len())
+                })
+                .unwrap();
+            println!(
+                "union {label}: {:?}, {len} tribles, rss {} kB",
+                started.elapsed(),
+                rss()
+            );
+        };
+        let indexed = |storage: &Storage, label: &str| {
+            let started = Instant::now();
+            let attached = storage
+                .with_store(|store, signer, runtime| {
+                    caught_up_facts(store, source, signer, runtime)
+                })
+                .unwrap();
+            let caught = started.elapsed();
+            let residual = attached.residual().len();
+            let facts = acquire_attached_facts(&attached).unwrap();
+            let read = started.elapsed() - caught;
+            let probe = format!("commit {} fact 0: {}", commits - 1, "x".repeat(160));
+            let found =
+                find!(e: Id, pattern!(&facts, [{ ?e @ metadata::name: probe.as_str() }])).count();
+            println!(
+                "index {label}: catch-up {caught:?}, read {read:?}, residual {residual}, \
+                 probe {found}, pile {} B, rss {} kB",
+                bytes(),
+                rss()
+            );
+        };
+        union(&storage, "warm");
+        indexed(&storage, "cold");
+        println!("pair bytes: {} B", bytes() - written);
+        indexed(&storage, "unchanged");
+        storage
+            .with_store(|store, signer, _| {
+                store.commit(source, signer, entity! { _ @ metadata::name: "appended" })?;
+                store.flush()?;
+                Ok(())
+            })
+            .unwrap();
+        indexed(&storage, "after one append");
+        storage.close().unwrap();
+        let restarted = Storage::shared_local(files.pile.clone(), Some(files.key.clone()));
+        let started = Instant::now();
+        restarted
+            .with_store(|store, _, _| Ok(store.snapshot().map(drop)?))
+            .unwrap();
+        println!("restart open: {:?}", started.elapsed());
+        indexed(&restarted, "after restart");
+        union(&restarted, "after restart");
+        restarted.close().unwrap();
+        let _ = fs::remove_dir_all(&files.directory);
+    }
+
+    #[test]
+    fn caught_up_facts_reads_a_source_through_its_index_across_an_append_and_a_restart() {
+        #[allow(unused_imports)]
+        use triblespace::core::{id::Id, trible::Fragment};
+        use triblespace::prelude::{find, pattern};
+        // A writer that runs no upkeep, so the reader's catch-up is what
+        // makes each commit visible.
+        let files = TestFiles::new();
+        initialize_signer(&files.pile, Some(&files.key)).unwrap();
+        let names =
+            |storage: &Storage, source: Collection<SimpleArchive>| -> (Vec<String>, usize) {
+                let attached = storage
+                    .with_store(|store, signer, runtime| {
+                        caught_up_facts(store, source, signer, runtime)
+                    })
+                    .unwrap();
+                let residual = attached.residual().len();
+                let facts = acquire_attached_facts(&attached).unwrap();
+                let mut names =
+                    find!(name: String, pattern!(&facts, [{ _?e @ metadata::name: ?name }]))
+                        .collect::<Vec<_>>();
+                names.sort();
+                (names, residual)
+            };
+        let commit = |storage: &Storage, source: Collection<SimpleArchive>, name: &str| {
+            storage
+                .with_store(|store, signer, _| {
+                    store.commit(source, signer, entity! { _ @ metadata::name: name })?;
+                    store.flush()?;
+                    Ok(())
+                })
+                .unwrap();
+        };
+        let storage = Storage::shared_local(files.pile.clone(), Some(files.key.clone()));
+        let source = storage
+            .with_store(|store, signer, _| {
+                Ok(store.collection(
+                    "caught-up-source",
+                    crate::collection_names::private_policy(signer.verifying_key()),
+                )?)
+            })
+            .unwrap();
+        commit(&storage, source, "first");
+        assert_eq!(names(&storage, source), (vec!["first".to_owned()], 0));
+        // An unchanged read reads the same.
+        assert_eq!(names(&storage, source), (vec!["first".to_owned()], 0));
+        // A fresh append is visible to the next read.
+        commit(&storage, source, "second");
+        assert_eq!(
+            names(&storage, source),
+            (vec!["first".to_owned(), "second".to_owned()], 0)
+        );
+        storage.close().unwrap();
+        // So is everything after a restart.
+        let restarted = Storage::shared_local(files.pile.clone(), Some(files.key.clone()));
+        commit(&restarted, source, "third");
+        assert_eq!(
+            names(&restarted, source),
+            (
+                vec!["first".to_owned(), "second".to_owned(), "third".to_owned()],
+                0
+            )
+        );
+        restarted.close().unwrap();
+    }
+
     #[test]
     fn carry_scope_opens_as_the_signer_so_the_fact_pair_attaches_its_root_merge() {
         use triblespace::core::collection::{CoverageRead, MERGE_FAN_IN};
@@ -3551,6 +3738,39 @@ where
         .attach(source, raw_to_rank9(succinct))
         .map_err(|error| anyhow!("attach the Rank9 collection: {error}"))?;
     Ok((succinct, rank9))
+}
+
+/// The facts of `source` as its Rank9 index holds them, the index caught up
+/// first: the read every SimpleArchive source is meant to have. The
+/// SimpleArchive itself is the ground truth the pair is built from and is
+/// never unioned here.
+///
+/// Registers the pair ([`fact_pair`]), lets this host attach whatever of the
+/// source's frontier no attachment reaches yet (incremental: a current pair
+/// costs a listing, one new commit costs that commit), then selects the stored
+/// Rank9 cover in a fresh snapshot. Upkeep that only this host's key may do is
+/// tolerated as lag ([`tolerate_own_lag`]); what still has no usable
+/// attachment is the returned observation's residual, which
+/// [`acquire_attached_facts`] refuses by name and
+/// [`acquire_attached_facts_noted`] reports beside its answer.
+pub fn caught_up_facts(
+    store: &mut FacultyStore,
+    source: Collection<SimpleArchive>,
+    signer: &SigningKey,
+    runtime: &Arc<tokio::runtime::Runtime>,
+) -> Result<AttachedSnapshot<AcquiringReader<FacultySnapshot>, Rank9AcceleratedSuccinctArchiveBlob>>
+{
+    let (succinct, rank9) = fact_pair(store, source)?;
+    runtime.block_on(async {
+        tolerate_own_lag(store.maintain_attached(succinct, signer).await)
+            .context("catch up the Succinct fact collection")?;
+        tolerate_own_lag(store.maintain_attached(rank9, signer).await)
+            .context("catch up the Rank9 fact collection")?;
+        Ok::<_, anyhow::Error>(())
+    })?;
+    AcquiringReader::new(store.snapshot()?, runtime.clone())
+        .attached_acquiring(rank9)
+        .context("select the caught-up Rank9 fact cover")
 }
 
 /// Attach the parent's current frontier into an attached collection once if

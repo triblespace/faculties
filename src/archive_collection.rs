@@ -537,14 +537,7 @@ pub(crate) fn ensure_acquiring_with_storage(
             signer.verifying_key(),
             runtime,
         )?;
-        let (succinct, rank9) = crate::storage::fact_pair(store, source)?;
-        runtime.block_on(async {
-            crate::storage::tolerate_own_lag(store.maintain_attached(succinct, signer).await)?;
-            crate::storage::tolerate_own_lag(store.maintain_attached(rank9, signer).await)?;
-            Ok::<_, anyhow::Error>(())
-        })?;
-        crate::storage::AcquiringReader::new(store.snapshot()?, runtime.clone())
-            .attached_acquiring(rank9)
+        crate::storage::caught_up_facts(store, source, signer, runtime)
             .context("attach frozen Archive facts")
     })
 }
