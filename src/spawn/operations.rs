@@ -2916,8 +2916,17 @@ impl Spawn {
         }
         let pile = std::fs::canonicalize(self.storage.path())
             .with_context(|| format!("pile {}", self.storage.path().display()))?;
-        let key = crate::storage::signer_path(&pile, self.storage.key_path());
+        // The key the launch itself signs with: resolved beside the pile as
+        // given, as its Storage resolves it, never beside the pile's
+        // canonical path. On sky the home pile is a symlink into
+        // custody/, whose adjacent key the colony does not admit; deriving
+        // the key from the canonical pile wrote that one into the script,
+        // and the zooid's settlement failed hours after it had run (1 Dec).
+        let key = crate::storage::signer_path(self.storage.path(), self.storage.key_path());
         let key = std::fs::canonicalize(&key).with_context(|| format!("key {}", key.display()))?;
+        // Before anything is written: a run whose settlement cannot record
+        // its end, or message its spawner, must not start.
+        self.require_settlement_signer(&key)?;
 
         // Held until the run record is published (or the failed launch has
         // retired the persona), so a replayed settlement of an earlier run
@@ -5655,6 +5664,56 @@ impl Spawn {
         .with_context(|| format!("find where zooid {name}'s archived history ends"))
     }
 
+    /// Refuse a launch whose unit script would carry `key` when that key is
+    /// not admitted to write the Spawn and Message collections settlement
+    /// records into: the same check every write of theirs makes, made before
+    /// any persona, lock, script or unit exists rather than hours later.
+    fn require_settlement_signer(&self, key: &Path) -> Result<()> {
+        let signer = crate::storage::load_signer(self.storage.path(), Some(key))?;
+        self.storage
+            .with_store(|pile, _, runtime| {
+                for (scope, faculty, reader_hint) in [
+                    (DEFAULT_SCOPE_ID, "Spawn", "zooid list"),
+                    (
+                        crate::schemas::message::DEFAULT_SCOPE_ID,
+                        "Message",
+                        "message list",
+                    ),
+                ] {
+                    // An explicit workspace route refuses an unadmitted
+                    // writer already on opening; either refusal names the
+                    // collection here.
+                    (|| {
+                        let collection = self.storage.open_collection_write(
+                            pile,
+                            scope,
+                            signer.verifying_key(),
+                            runtime,
+                        )?;
+                        crate::collection_names::require_command_write_admission_acquiring(
+                            pile,
+                            collection,
+                            &signer,
+                            faculty,
+                            reader_hint,
+                            runtime,
+                        )
+                    })()
+                    .with_context(|| format!("check WRITE on the {faculty} collection"))?;
+                }
+                Ok(())
+            })
+            .with_context(|| {
+                format!(
+                    "the unit script would sign with {} (key {}), so the zooid's settlement \
+                     could not record its run. Nothing was started; set TRIBLESPACE_KEY to a \
+                     key admitted to write Spawn and Message",
+                    key.display(),
+                    hex::encode_upper(signer.verifying_key().to_bytes())
+                )
+            })
+    }
+
     pub(super) fn publish(&self, fragment: Fragment) -> Result<()> {
         self.storage.with_store(|pile, signer, runtime| {
             let collection = self.storage.open_collection_write(
@@ -7005,6 +7064,7 @@ fn show_run(out: &mut String, name: &str, run: &RunView, whole: bool) {
 mod tests {
     mod hosted_rollover;
     mod occurrences;
+    mod signer_admission;
     mod spawn_declares;
 
     use super::*;
