@@ -1053,6 +1053,158 @@ fn a_mini_binding_takes_the_recorded_cue_author_and_budget() {
     );
 }
 
+/// A Mini binding that names a shared host hands Drive its socket as
+/// `--mini-host PATH`, one word each; omitted, Drive runs standalone.
+#[test]
+fn a_mini_host_reaches_drive_as_its_own_flag_and_omitted_adds_nothing() {
+    let setup = setup();
+    let routes = [route("archive")];
+    let standalone = adapter(&setup, &routes, "", "silent");
+    assert!(standalone.status.success(), "{}", stderr(&standalone));
+    let plain = argv0(&setup.out);
+    assert!(!plain.iter().any(|arg| arg == "--mini-host"), "{plain:?}");
+
+    let socket = setup.root.join("run dir").join("mini host.sock");
+    let mut binding: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&setup.binding).unwrap()).unwrap();
+    binding["mini-host"] = serde_json::json!(socket);
+    std::fs::write(&setup.binding, binding.to_string()).unwrap();
+    // The socket need not exist here: connecting is Drive's, and so is its refusal.
+    let shared = adapter(&setup, &routes, "", "silent");
+    assert!(shared.status.success(), "{}", stderr(&shared));
+    let args = argv0(&setup.out);
+    let socket = socket.display().to_string();
+    assert_eq!(
+        args.windows(2)
+            .filter(|pair| pair[0] == "--mini-host")
+            .collect::<Vec<_>>(),
+        [["--mini-host", socket.as_str()]]
+    );
+    let at = args.iter().position(|arg| arg == "--mini-host").unwrap();
+    let mut without = args.clone();
+    without.drain(at..at + 2);
+    assert_eq!(without, plain);
+}
+
+/// An established resident attaching to a shared host (Makap's case): a
+/// full Mini binding resumed with spawn's cue, writer and budget execs
+/// exactly the argv it did without `mini-host`, plus only `--mini-host PATH`.
+#[test]
+fn a_mini_host_only_adds_its_flag_to_a_full_resumed_mini_life() {
+    let setup = setup();
+    let routes = [
+        route("archive"),
+        route("compass"),
+        route("memory-journal"),
+        route("message"),
+    ];
+    let node = "0123456789abcdef0123456789abcdef";
+    let mut binding: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&setup.binding).unwrap()).unwrap();
+    binding["context-window"] = 1_048_576.into();
+    binding["memory-chars"] = 600_000.into();
+    binding["mini-vision"] = true.into();
+    binding["organ"] = serde_json::json!({
+        "key": "/fixture/organ dir/organ.key", "peers": ["fixture-peer"], "port": 41000
+    });
+    let life = |binding: &serde_json::Value| {
+        std::fs::write(&setup.binding, binding.to_string()).unwrap();
+        let output = adapter_with(
+            &setup,
+            &routes,
+            node,
+            &[
+                ("SPAWN_BRIEF_TOPIC", topic(&setup.brief, BRIEF, CUE)),
+                (
+                    "SPAWN_PREFERRED_AUTHOR",
+                    "fedcba9876543210fedcba9876543210".to_owned(),
+                ),
+                ("SPAWN_MEMORY_CHARS", "77777".to_owned()),
+            ],
+        );
+        assert!(output.status.success(), "{}", stderr(&output));
+        argv0(&setup.out)
+    };
+    let standalone = life(&binding);
+    // Every input the parity covers is in the standalone argv to begin with.
+    let home = setup.root.join("drive home");
+    for pair in [
+        ["--native-resume", node],
+        ["--native-persona", "zooid-name"],
+        ["--brief-from", "tutor"],
+        ["--home", &home.join("session.pile").display().to_string()],
+        [
+            "--home-key",
+            &home.join("session.key").display().to_string(),
+        ],
+        ["--tenant", "fake-tenant"],
+        ["--context-window", "1048576"],
+        ["--memory-chars", "77777"],
+        ["--organ-key", "/fixture/organ dir/organ.key"],
+    ] {
+        assert!(
+            standalone.windows(2).any(|words| words == pair),
+            "{pair:?}: {standalone:?}"
+        );
+    }
+    for word in [
+        format!("--about={CUE}"),
+        "--author=fedcba9876543210fedcba9876543210".to_owned(),
+        "--mini-vision".to_owned(),
+    ] {
+        assert!(standalone.contains(&word), "{word}: {standalone:?}");
+    }
+    assert_eq!(
+        standalone
+            .iter()
+            .filter(|arg| *arg == "--native-collection")
+            .count(),
+        4
+    );
+
+    binding["mini-host"] = "/run/mini owner/mini.sock".into();
+    let shared = life(&binding);
+    let at = shared.iter().position(|arg| arg == "--mini-host").unwrap();
+    assert_eq!(shared[at + 1], "/run/mini owner/mini.sock");
+    assert_eq!(shared[at - 1], "--mini-vision");
+    let mut without = shared.clone();
+    without.drain(at..at + 2);
+    assert_eq!(without, standalone);
+}
+
+/// A relative or empty host, or a host on a Nemotron binding, refuses
+/// before Drive starts.
+#[test]
+fn a_mini_host_refuses_relative_empty_or_on_nemotron_before_drive_starts() {
+    let setup = setup();
+    let routes = [route("archive")];
+    let full: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&setup.binding).unwrap()).unwrap();
+    for (path, why) in [
+        ("", "binding key mini-host is empty"),
+        ("mini.sock", "must be an absolute socket path"),
+        ("run dir/mini.sock", "must be an absolute socket path"),
+    ] {
+        let mut binding = full.clone();
+        binding["mini-host"] = path.into();
+        std::fs::write(&setup.binding, binding.to_string()).unwrap();
+        let output = adapter(&setup, &routes, "", "silent");
+        refused(&setup, &output, why);
+    }
+
+    let setup = nemotron_setup();
+    let mut binding = nemotron_binding(&setup, &setup.pile, &setup.key);
+    binding["mini-host"] = "/run/user/1000/mini.sock".into();
+    std::fs::write(&setup.binding, binding.to_string()).unwrap();
+    let output = adapter_with(
+        &setup,
+        &routes,
+        "",
+        &[("SPAWN_BRIEF_TOPIC", topic(&setup.brief, BRIEF, CUE))],
+    );
+    refused(&setup, &output, "require a Mini binding");
+}
+
 #[test]
 fn named_mini_launches_and_resumes_through_the_spawn_unit() {
     use faculties::{archive_v3, schemas::archive_v3 as schema};

@@ -389,7 +389,10 @@ enum Command {
     /// `drive run` with the binding's mind, Mini or Nemotron. Both take
     /// Spawn's wake cue, preferred author and recorded journal allowance.
     /// A Nemotron binding requires the run's PILE and TRIBLESPACE_KEY.
-    /// Mini also accepts mini-vision and organ in its binding. The adapter opens no pile.
+    /// Mini also accepts mini-vision, organ and mini-host in its binding:
+    /// mini-host, an absolute Unix socket path, is Drive's --mini-host, a
+    /// shared Mini host the zooid's inference attaches to; omitted, Drive
+    /// loads the model itself. The adapter opens no pile and no model.
     /// A route variable naming no
     /// faculties collection, a malformed or repeated route, a missing archive
     /// route, a missing or extra binding key, or an empty brief or one over
