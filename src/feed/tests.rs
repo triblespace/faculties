@@ -179,3 +179,11 @@ fn a_null_answer_is_counted_and_never_a_version() {
     );
     let _ = Answer::Null;
 }
+
+#[test]
+fn in_ranges_holds_exactly_the_covered_ids() {
+    let covered = merge_intervals([(0, 3), (5, 7), (9, 10)]);
+    let held: Vec<u64> = (0..=12).filter(|id| in_ranges(&covered, *id)).collect();
+    assert_eq!(held, vec![1, 2, 3, 6, 7, 10]);
+    assert!(!in_ranges(&Vec::new(), 1));
+}

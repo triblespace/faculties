@@ -79,7 +79,9 @@ enum Command {
         top: usize,
     },
     /// What a numbered source's ids look like in the pile: answered (items
-    /// and nulls) and unanswered (failed or never asked).
+    /// and nulls) and unanswered (failed or never asked). Items count
+    /// answered ids only; an item seen only through `updates.json` outside
+    /// every answered range is counted apart.
     Coverage {
         #[arg(long, default_value = "hn")]
         source: String,
@@ -114,13 +116,16 @@ enum HnCommand {
         #[arg(long)]
         max_ids: Option<usize>,
     },
-    /// The live tail: every unanswered id above the oldest cutoff (the
-    /// backfill's end) through the API's maxitem, which it records as a new
-    /// cutoff, then a refetch of every item `updates.json` names. A killed or
-    /// failed tail loses nothing: what it did not answer is asked by the next
-    /// one. A run with failures exits non-zero and names them. `updates.json`
-    /// lists only recent changes, so versions are what the pile saw, not a
-    /// complete edit history.
+    /// The live tail: discovery of every unanswered id above the oldest
+    /// cutoff (the backfill's end) through the API's maxitem, which it
+    /// records as a new cutoff, then a refetch of every item `updates.json`
+    /// names. Discovery loses nothing to a killed or failed tail: an id it did
+    /// not answer is asked by the next one. Refetches have no such guarantee:
+    /// `updates.json` lists only recent changes and may never name an item
+    /// again, so an edit a failed refetch (or a killed tail's missing one)
+    /// would have seen can be lost. Versions are what the pile saw, not a
+    /// complete edit history. A run with failures exits non-zero and names
+    /// them.
     Tail {
         #[command(flatten)]
         fetch: FetchArgs,
@@ -313,11 +318,6 @@ fn tail(feed: &Feed, fetch: &FetchArgs, out: &mut Out<'_>) -> Result<()> {
         new_ids.len()
     ))?;
     let failed = run_ids(feed, &new_ids, fetch, true, out)?;
-    let updated: BTreeSet<u64> = client.updates(fetch.attempts)?.into_iter().collect();
-    let updated: Vec<u64> = updated.into_iter().filter(|id| *id <= max).collect();
-    out.line(format!("tail: {} updated items to refetch", updated.len()))?;
-    // A refetch is a sighting of an id already answered: no receipt.
-    let refetch_failed = run_ids(feed, &updated, fetch, false, out)?;
     let mut reasons = Vec::new();
     if !failed.is_empty() {
         reasons.push(format!(
@@ -326,12 +326,27 @@ fn tail(feed: &Feed, fetch: &FetchArgs, out: &mut Out<'_>) -> Result<()> {
             id_ranges(&failed)
         ));
     }
-    if !refetch_failed.is_empty() {
-        reasons.push(format!(
-            "{} refetches failed (their earlier answers stand): {}",
-            refetch_failed.len(),
-            id_ranges(&refetch_failed)
-        ));
+    // An updates.json failure does not hide the discovery failures above.
+    match client.updates(fetch.attempts) {
+        Err(error) => reasons.push(format!(
+            "reading updates.json failed, so no edits were refetched (the next tail reads it \
+again, but edits it no longer lists can be lost): {error:#}"
+        )),
+        Ok(updated) => {
+            let updated: BTreeSet<u64> = updated.into_iter().collect();
+            let updated: Vec<u64> = updated.into_iter().filter(|id| *id <= max).collect();
+            out.line(format!("tail: {} updated items to refetch", updated.len()))?;
+            // A refetch is a sighting of an id already answered: no receipt.
+            let refetch_failed = run_ids(feed, &updated, fetch, false, out)?;
+            if !refetch_failed.is_empty() {
+                reasons.push(format!(
+                    "{} refetches failed: {}. Their earlier answers stand, but updates.json may \
+never name these items again, so the edits they would have seen can be lost",
+                    refetch_failed.len(),
+                    id_ranges(&refetch_failed)
+                ));
+            }
+        }
     }
     if !reasons.is_empty() {
         bail!("{}", reasons.join("; "));
@@ -511,16 +526,29 @@ pub fn coverage(
         }
         let covered = merge_intervals(coverage_intervals(facts, source.id)?);
         let latest = cutoffs(facts, source.id)?.last().copied();
-        let to = match (to, latest) {
-            (Some(to), _) => to,
-            (None, Some(latest)) => latest,
-            (None, None) => covered.last().map(|r| r.1).unwrap_or(from),
+        let (to, whence) = match (to, latest) {
+            (Some(to), _) => (to, "--to"),
+            (None, Some(latest)) => (latest, "the newest cutoff"),
+            (None, None) => (
+                covered.last().map(|r| r.1).unwrap_or(from),
+                "the highest answered id",
+            ),
         };
+        if to < from {
+            bail!("coverage --from {from} is above --to {to} ({whence})");
+        }
         let answered = covered_count(&covered, from, to);
-        let with_items = numbers_with_versions(facts, source.id)?
-            .range(from..=to)
-            .count() as u64;
-        let total = if to >= from { to - from + 1 } else { 0 };
+        // Items count answered ids only: a version seen through updates.json
+        // outside every receipt is not an item inside the answered ids.
+        let (mut with_items, mut outside) = (0u64, 0u64);
+        for number in numbers_with_versions(facts, source.id)?.range(from..=to) {
+            if super::in_ranges(&covered, *number) {
+                with_items += 1;
+            } else {
+                outside += 1;
+            }
+        }
+        let total = to - from + 1;
         let holes = gaps(&covered, from, to);
         out.line(format!(
             "{} ids {from}..={to} (newest cutoff {}): {total} ids, answered {answered} \
@@ -529,10 +557,15 @@ pub fn coverage(
             latest
                 .map(|l| l.to_string())
                 .unwrap_or_else(|| "none".into()),
-            answered.saturating_sub(with_items),
+            answered - with_items,
             total - answered,
             holes.len(),
         ))?;
+        if outside > 0 {
+            out.line(format!(
+                "  {outside} items seen only through updates.json, outside every answered range"
+            ))?;
+        }
         for (a, b) in holes.iter().take(max_gaps) {
             out.line(format!("  unanswered {a}..={b}"))?;
         }

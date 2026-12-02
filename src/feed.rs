@@ -347,6 +347,12 @@ pub fn covered_count(covered: &Ranges, lo: u64, hi: u64) -> u64 {
         .sum()
 }
 
+/// Whether one of the merged ranges holds `id`.
+pub fn in_ranges(covered: &Ranges, id: u64) -> bool {
+    let at = covered.partition_point(|&(_, hi)| hi < id);
+    covered.get(at).is_some_and(|&(lo, _)| lo <= id)
+}
+
 /// The maximal runs of consecutive answered ids, as receipt intervals
 /// `(first - 1, last]`. `answered` must be sorted.
 pub fn answered_runs(answered: &[u64]) -> Vec<(u64, u64)> {
