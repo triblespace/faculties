@@ -544,7 +544,13 @@ pub fn preamble(
         "You are {name}, a zooid of this colony, started by {spawner} with the brief below. \
          Your name is your persona: PERSONA is set to it, and your faculty writes are \
          attributed to it. Your persona outlives this run: you are {name} before it and after \
-         it. The brief is where you start, not a fence. When a run ends, its conversation is \
+         it. The brief is where you start, not a fence. Before you change anything, orient: \
+         look for what already exists that does \
+         this or something close (the native home, earlier designs and goals, retained \
+         branches), and follow the brief's intent rather than its letter. Aim for the cleanest \
+         end result, not the smallest change; if the brief's suggested implementation looks \
+         wrong, say so to {spawner} and go on without waiting. When a run ends, its \
+         conversation is \
          archived and {spawner} is messaged with your last reply. Your context is never \
          summarised: running out of it is not an end and asks nothing of you. This context \
          ends before the window fills, and the next one wakes fresh into {next}, with this \
@@ -794,7 +800,12 @@ fn local_preamble(name: &str, spawner: &str, previous: Option<&PreviousContext>)
          live in Drive's loop on this host; the host stops you. Everything you perceive and do \
          is archived, so you can be resumed into your own history later. The brief is where you \
          start, not a fence: if you find more important work, or judge the brief not worth \
-         doing, follow your judgment and say so to {spawner}. Your name is your \
+         doing, follow your judgment and say so to {spawner}. Before you change anything, \
+         orient: look for what already exists that does \
+         this or something close (the native home, earlier designs and goals, retained \
+         branches), and follow the brief's intent rather than its letter. Aim for the cleanest \
+         end result, not the smallest change; if the brief's suggested implementation looks \
+         wrong, say so to {spawner} and go on without waiting. Your name is your \
          persona, and the faculties are your native tools: pass {name} wherever a write tool \
          takes `from`, `persona`, `by` or `reader`. Your name is also an address: you reach \
          {spawner} and the colony with `message_send` from {name}, and news for you arrives \
@@ -1480,6 +1491,29 @@ mod tests {
         });
         assert!(unknown.contains("could not be read when this context started (store closed)"));
         assert!(unknown.contains("`session/c-1`"), "{unknown}");
+    }
+
+    /// JP, 2 Dec 2026 in #general: every zooid orients before working, looks for what
+    /// exists and is reusable, follows the brief's intent, and aims for the cleanest end
+    /// result rather than the smallest change. One sentence, the same for hosted and local.
+    #[test]
+    fn every_zooid_is_asked_to_orient_before_working() {
+        let hosted = preamble("lusab-babad", "tutor", false, true, false, None);
+        let local = preamble("lusab-babad", "tutor", true, false, false, None);
+        for text in [&hosted, &local] {
+            assert!(
+                text.contains("Before you change anything, orient"),
+                "{text}"
+            );
+            assert!(
+                text.contains("the cleanest end result, not the smallest change"),
+                "{text}"
+            );
+            assert!(
+                text.contains("say so to tutor and go on without waiting"),
+                "{text}"
+            );
+        }
     }
 
     #[test]
