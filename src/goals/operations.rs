@@ -286,6 +286,53 @@ impl Goals {
         })
     }
 
+    /// Every attributed status move and note with `created_at` at or after
+    /// `since`, as (start of `created_at`, actor, goal, is_note). Events
+    /// without `board::by` are not attributed and are not returned.
+    pub fn activity(&self, since: Epoch) -> Result<Vec<(Epoch, Id, Id, bool)>> {
+        let min = clock::point(since)?;
+        let max = IntervalValue::new([255; 32]);
+        self.storage()
+            .with_view(|space, _reader, _status_register| {
+                let moves = find!(
+                    (event: Id, goal: Id, actor: Id, at: (Epoch, Epoch)),
+                    temp!((payload), and!(
+                        pattern!(space, [{ ?event @
+                            metadata::tag: &KIND_STATUS_ID,
+                            board::status_of: ?goal,
+                            board::status: ?payload,
+                            board::by: ?actor,
+                            metadata::created_at: ?at,
+                        }]),
+                        value_range(at, min, max),
+                    ))
+                )
+                .map(|(event, goal, actor, at)| (event, at.0, actor, goal, false));
+                let notes = find!(
+                    (event: Id, goal: Id, actor: Id, at: (Epoch, Epoch)),
+                    temp!((payload), and!(
+                        pattern!(space, [{ ?event @
+                            metadata::tag: &KIND_NOTE_ID,
+                            board::task: ?goal,
+                            board::note: ?payload,
+                            board::by: ?actor,
+                            metadata::created_at: ?at,
+                        }]),
+                        value_range(at, min, max),
+                    ))
+                )
+                .map(|(event, goal, actor, at)| (event, at.0, actor, goal, true));
+                // An event joined through several words/times can repeat; count
+                // each event once.
+                let mut seen = HashSet::new();
+                Ok(moves
+                    .chain(notes)
+                    .filter(|(event, ..)| seen.insert(*event))
+                    .map(|(_, at, actor, goal, note)| (at, actor, goal, note))
+                    .collect())
+            })
+    }
+
     /// Show priority layers and direct relations across status columns.
     /// Filters select displayed goals, never remove ordering evidence.
     pub fn priorities(&self, options: ListOptions<'_>) -> Result<Board> {
@@ -3062,6 +3109,62 @@ mod tests {
         let (goal, id) = goals::goal_fragment(title, vec![], None, point(seconds)).unwrap();
         *fragment += goal;
         id
+    }
+
+    #[test]
+    fn activity_returns_attributed_moves_and_notes_since_the_cutoff_once_each() {
+        let actor = genid().id;
+        let other = genid().id;
+        let mut fragment = Fragment::empty();
+        let first = plain_goal(&mut fragment, "first", 1.0);
+        let second = plain_goal(&mut fragment, "second", 1.0);
+        // Unattributed: never counted, whenever it happened.
+        fragment += goals::status_fragment(first, "todo", None, point(2.0)).unwrap();
+        fragment += goals::status_fragment(first, "doing", None, point(200.0)).unwrap();
+        // Before the cutoff.
+        fragment += goals::status_fragment(first, "doing", Some(actor), point(99.0)).unwrap();
+        // At and after the cutoff.
+        fragment += goals::status_fragment(first, "blocked", Some(actor), point(100.0)).unwrap();
+        fragment += goals::status_fragment(second, "doing", Some(other), point(90_000.0)).unwrap();
+        for (goal, by, at) in [
+            (first, Some(actor), 150.0),
+            (second, Some(other), 90_100.0),
+            (second, None, 90_200.0),
+            (first, Some(actor), 50.0),
+        ] {
+            fragment += goals::note_fragment(goal, "body", vec![], vec![], vec![], by, point(at))
+                .unwrap()
+                .0;
+        }
+        // A priority event carries board::by but is neither a move nor a note.
+        fragment += entity! {
+            metadata::tag: &crate::schemas::compass::KIND_PRIORITY_ID,
+            board::task: &first,
+            board::by: &actor,
+            metadata::created_at: point(500.0),
+        };
+        let (_directory, storage) = raw_pile(fragment);
+        let goals = Goals::with_storage(storage);
+        let mut found: Vec<(f64, Id, Id, bool)> = goals
+            .activity(Epoch::from_unix_seconds(100.0))
+            .unwrap()
+            .into_iter()
+            .map(|(at, actor, goal, note)| (at.to_unix_seconds(), actor, goal, note))
+            .collect();
+        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(
+            found,
+            vec![
+                (100.0, actor, first, false),
+                (150.0, actor, first, true),
+                (90_000.0, other, second, false),
+                (90_100.0, other, second, true),
+            ]
+        );
+        assert!(goals
+            .activity(Epoch::from_unix_seconds(90_100.000001))
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
