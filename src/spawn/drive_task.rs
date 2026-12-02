@@ -16,8 +16,14 @@
 //! in effect. The binding may also show a Mini mind images (`mini-vision`,
 //! Drive's `--mini-vision`) and serve her an organ senses push into (`organ`,
 //! Drive's `--organ-key`, `--organ-peer` and `--organ-port`); omitted, Drive
-//! runs without either. Nothing is truncated or falls back to a hosted model. Every
-//! pinned faculties route is passed on;
+//! runs without either. A Mini binding may also name a shared Mini host
+//! (`mini-host`, Drive's `--mini-host`): the absolute path of the Unix socket
+//! of a model already loaded on this host. The zooid keeps its own `drive run`,
+//! its shell, tools and archive, and only its inference goes to that host.
+//! Omitted, Drive loads the model itself. A named host is passed on as named:
+//! if Drive cannot connect, Drive refuses, and this adapter neither retries
+//! without it nor opens a model. Nothing is truncated or falls back to a
+//! hosted model. Every pinned faculties route is passed on;
 //! a route variable that names no faculties collection, a malformed or
 //! repeated route, or a missing archive route refuses before Drive starts,
 //! naming the routes. Which roles Drive accepts is Drive's own table.
@@ -47,7 +53,7 @@ use triblespace::prelude::Id;
 pub const ARCHIVE_ROLE: &str = "archive";
 
 /// Everything a host provisions for its local zooids. Only `mind`,
-/// `memory-chars`, `mini-vision` and `organ` may be omitted.
+/// `memory-chars`, `mini-vision`, `mini-host` and `organ` may be omitted.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Binding {
@@ -78,6 +84,10 @@ pub struct Binding {
     /// shown, as without it.
     #[serde(default)]
     pub mini_vision: bool,
+    /// Drive's `--mini-host`: the absolute path of the Unix socket of a
+    /// shared Mini host on this machine, which the zooid's inference attaches
+    /// to. Mini only. Omitted: Drive loads the model itself, standalone.
+    pub mini_host: Option<PathBuf>,
     /// Drive's organ: the endpoint senses push media into. Omitted: no organ.
     pub organ: Option<Organ>,
     /// The largest brief file passed on; a larger one refuses.
@@ -199,8 +209,8 @@ impl Binding {
         }
         if let Mind::Nemotron(admission) = &self.mind {
             ensure!(
-                !self.mini_vision && self.organ.is_none(),
-                "mini-vision and organ require a Mini binding"
+                !self.mini_vision && self.organ.is_none() && self.mini_host.is_none(),
+                "mini-vision, mini-host and organ require a Mini binding"
             );
             for (key, value) in [
                 ("resident-bytes", admission.resident_bytes),
@@ -211,6 +221,17 @@ impl Binding {
                     "binding key mind.nemotron.{key} must be positive"
                 );
             }
+        }
+        if let Some(host) = &self.mini_host {
+            ensure!(
+                !host.as_os_str().is_empty(),
+                "binding key mini-host is empty"
+            );
+            ensure!(
+                host.is_absolute(),
+                "binding key mini-host must be an absolute socket path, not {}",
+                host.display()
+            );
         }
         if let Some(organ) = &self.organ {
             ensure!(
@@ -649,6 +670,9 @@ pub fn plan(
     }
     if binding.mini_vision {
         args.push("--mini-vision".into());
+    }
+    if let Some(host) = &binding.mini_host {
+        args.extend(["--mini-host".into(), host.clone().into()]);
     }
     if let Some(organ) = &binding.organ {
         args.extend(["--organ-key".into(), organ.key.clone().into()]);
