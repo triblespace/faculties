@@ -1048,6 +1048,67 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_mini_host_is_drives_mini_host_and_omitted_adds_nothing() {
+        let pinned = routes(&["archive"]);
+        let plain = strings(&plan(&binding(), &run(&pinned), 500, None).unwrap());
+        assert!(!plain.iter().any(|arg| arg == "--mini-host"), "{plain:?}");
+
+        let mut json: serde_json::Value = serde_json::from_str(FAKE_BINDING).unwrap();
+        json["mini-host"] = "/run/user/1000/mini host/mini.sock".into();
+        let shared =
+            Binding::parse(json.to_string().as_bytes(), Path::new("/fake binding.json")).unwrap();
+        let args = strings(&plan(&shared, &run(&pinned), 500, None).unwrap());
+        let at = args.iter().position(|arg| arg == "--mini-host").unwrap();
+        assert_eq!(args[at + 1], "/run/user/1000/mini host/mini.sock");
+        assert_eq!(args.iter().filter(|arg| *arg == "--mini-host").count(), 1);
+        // Everything else is the standalone plan's, in order.
+        let mut without = args.clone();
+        without.drain(at..at + 2);
+        assert_eq!(without, plain);
+
+        // Beside vision and an organ: after --mini-vision, before the organ.
+        json["mini-vision"] = true.into();
+        json["organ"] = serde_json::json!({"key": "/k", "peers": []});
+        let all =
+            Binding::parse(json.to_string().as_bytes(), Path::new("/fake binding.json")).unwrap();
+        let args = strings(&plan(&all, &run(&pinned), 500, None).unwrap());
+        let at = args.iter().position(|arg| arg == "--mini-vision").unwrap();
+        assert_eq!(
+            args[at..at + 5],
+            [
+                "--mini-vision",
+                "--mini-host",
+                "/run/user/1000/mini host/mini.sock",
+                "--organ-key",
+                "/k"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_mini_host_that_is_relative_empty_or_on_nemotron_refuses() {
+        let parse = |json: &serde_json::Value| {
+            Binding::parse(json.to_string().as_bytes(), Path::new("/fake binding.json"))
+        };
+        let mut json: serde_json::Value = serde_json::from_str(FAKE_BINDING).unwrap();
+        for (path, why) in [
+            ("", "binding key mini-host is empty"),
+            ("mini.sock", "must be an absolute socket path"),
+            ("./run/mini.sock", "must be an absolute socket path"),
+        ] {
+            json["mini-host"] = path.into();
+            let error = format!("{:#}", parse(&json).unwrap_err());
+            assert!(error.contains(why), "{path:?}: {error}");
+        }
+
+        json["mini-host"] = "/run/user/1000/mini.sock".into();
+        json["mind"] = serde_json::json!({"nemotron": {
+            "resident-bytes": 1, "chunk-bytes": 1}});
+        let error = format!("{:#}", parse(&json).unwrap_err());
+        assert!(error.contains("require a Mini binding"), "{error}");
+    }
+
+    #[test]
     fn a_found_continuation_is_drives_native_resume_and_none_adds_nothing() {
         let pinned = routes(&["archive", "compass"]);
         let fresh = strings(&plan(&binding(), &run(&pinned), 500, None).unwrap());

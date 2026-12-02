@@ -1053,6 +1053,72 @@ fn a_mini_binding_takes_the_recorded_cue_author_and_budget() {
     );
 }
 
+/// A Mini binding that names a shared host hands Drive its socket as
+/// `--mini-host PATH`, one word each; omitted, Drive runs standalone.
+#[test]
+fn a_mini_host_reaches_drive_as_its_own_flag_and_omitted_adds_nothing() {
+    let setup = setup();
+    let routes = [route("archive")];
+    let standalone = adapter(&setup, &routes, "", "silent");
+    assert!(standalone.status.success(), "{}", stderr(&standalone));
+    let plain = argv0(&setup.out);
+    assert!(!plain.iter().any(|arg| arg == "--mini-host"), "{plain:?}");
+
+    let socket = setup.root.join("run dir").join("mini host.sock");
+    let mut binding: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&setup.binding).unwrap()).unwrap();
+    binding["mini-host"] = serde_json::json!(socket);
+    std::fs::write(&setup.binding, binding.to_string()).unwrap();
+    // The socket need not exist here: connecting is Drive's, and so is its refusal.
+    let shared = adapter(&setup, &routes, "", "silent");
+    assert!(shared.status.success(), "{}", stderr(&shared));
+    let args = argv0(&setup.out);
+    let socket = socket.display().to_string();
+    assert_eq!(
+        args.windows(2)
+            .filter(|pair| pair[0] == "--mini-host")
+            .collect::<Vec<_>>(),
+        [["--mini-host", socket.as_str()]]
+    );
+    let at = args.iter().position(|arg| arg == "--mini-host").unwrap();
+    let mut without = args.clone();
+    without.drain(at..at + 2);
+    assert_eq!(without, plain);
+}
+
+/// A relative or empty host, or a host on a Nemotron binding, refuses
+/// before Drive starts.
+#[test]
+fn a_mini_host_refuses_relative_empty_or_on_nemotron_before_drive_starts() {
+    let setup = setup();
+    let routes = [route("archive")];
+    let full: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&setup.binding).unwrap()).unwrap();
+    for (path, why) in [
+        ("", "binding key mini-host is empty"),
+        ("mini.sock", "must be an absolute socket path"),
+        ("run dir/mini.sock", "must be an absolute socket path"),
+    ] {
+        let mut binding = full.clone();
+        binding["mini-host"] = path.into();
+        std::fs::write(&setup.binding, binding.to_string()).unwrap();
+        let output = adapter(&setup, &routes, "", "silent");
+        refused(&setup, &output, why);
+    }
+
+    let setup = nemotron_setup();
+    let mut binding = nemotron_binding(&setup, &setup.pile, &setup.key);
+    binding["mini-host"] = "/run/user/1000/mini.sock".into();
+    std::fs::write(&setup.binding, binding.to_string()).unwrap();
+    let output = adapter_with(
+        &setup,
+        &routes,
+        "",
+        &[("SPAWN_BRIEF_TOPIC", topic(&setup.brief, BRIEF, CUE))],
+    );
+    refused(&setup, &output, "require a Mini binding");
+}
+
 #[test]
 fn named_mini_launches_and_resumes_through_the_spawn_unit() {
     use faculties::{archive_v3, schemas::archive_v3 as schema};
