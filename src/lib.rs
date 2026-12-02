@@ -70,6 +70,7 @@ pub mod diagnostics;
 pub mod discord;
 pub mod duplex;
 pub mod events;
+pub mod feed;
 pub mod files;
 pub mod goals;
 pub mod habits;

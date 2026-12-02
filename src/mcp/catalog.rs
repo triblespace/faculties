@@ -13,9 +13,9 @@ use super::Faculty;
 use crate::storage::Storage;
 use crate::{
     alarm, archive, body, bootstrap, care, code, cognition, decisions, diagnostics, discord,
-    duplex, events, files, goals, habits, hear, home, imagine, knowledge, linkedin, mail, memory,
-    message, orient, patience, posture, profiles, quota, reason, relations, schema_catalog, search,
-    secrets, spawn, teams, viewer, voice, web, world,
+    duplex, events, feed, files, goals, habits, hear, home, imagine, knowledge, linkedin, mail,
+    memory, message, orient, patience, posture, profiles, quota, reason, relations, schema_catalog,
+    search, secrets, spawn, teams, viewer, voice, web, world,
 };
 
 /// Trusted launcher configuration, never supplied as MCP tool arguments.
@@ -119,6 +119,7 @@ impl Catalog {
             Box::new(discord),
             Box::new(duplex::mcp::Duplex::new(duplex_session)),
             Box::new(events::mcp::Events::with_storage(storage.clone())),
+            Box::new(feed::mcp::FeedMcp::with_storage(storage.clone())),
             Box::new(files::mcp::Files::with_storage(storage.clone())),
             Box::new(goals::mcp::Goals::with_storage(storage.clone())),
             Box::new(habits::mcp::Habits::with_storage(storage.clone())),

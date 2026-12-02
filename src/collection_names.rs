@@ -35,7 +35,7 @@ use triblespace::core::trible::TribleSet;
 
 use crate::schemas::{
     alarm, atlas, blockdag, body, code, cognition, compass, config, decide, discord, embeddings,
-    files, habit, headspace, home, imagine, mail, memory, message, models, orient, planner,
+    feed, files, habit, headspace, home, imagine, mail, memory, message, models, orient, planner,
     posture, quota, relations, rules, spawn, status, swarm_health, teams, voice, web, wiki,
 };
 use crate::secrets::DEFAULT_SCOPE_ID as SECRETS_SCOPE_ID;
@@ -76,6 +76,7 @@ pub fn table() -> Vec<(Id, &'static str)> {
         (decide::DEFAULT_SCOPE_ID, "decide"),
         (discord::DEFAULT_SCOPE_ID, "discord"),
         (embeddings::DEFAULT_SCOPE_ID, "embeddings"),
+        (feed::DEFAULT_SCOPE_ID, "feed"),
         (files::DEFAULT_SCOPE_ID, "files"),
         (habit::DEFAULT_SCOPE_ID, "habit"),
         (headspace::DEFAULT_SCOPE_ID, "headspace"),

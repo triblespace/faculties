@@ -14,6 +14,7 @@ pub mod config;
 pub mod decide;
 pub mod discord;
 pub mod embeddings;
+pub mod feed;
 pub mod files;
 pub mod habit;
 pub mod headspace;

@@ -753,6 +753,7 @@ schemas describe exact arguments and effects.
 | `orient` | Situation awareness and directed news; CLI background waits |
 | `patience` | Explicit execution timeout-extension requests |
 | `events` | Calendar events, recurrence windows, notes and resident iCalendar import |
+| `feed` | Outside feeds (Hacker News first) into their own collection: item anchors, versions and per-fetch sightings, resumable backfill with coverage receipts that tell failed from null, the live tail, show and BM25 search; MCP is read-only |
 | `posture` | Disclosure candidates, coverage and policy over resident documents |
 | `quota` | Provider-reported subscription quota per window: record readings, show latest, pace and staleness |
 | `reason` | Reasoning notes and intended-action evidence |
