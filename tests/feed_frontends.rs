@@ -28,6 +28,8 @@ struct Api {
     base: String,
     maxitem: Arc<Mutex<u64>>,
     updates: Arc<Mutex<Vec<u64>>>,
+    /// `updates.json` answers 500 while set.
+    updates_fail: Arc<AtomicBool>,
     rule: Arc<Mutex<Box<dyn Fn(u64) -> Reply + Send>>>,
     release: Arc<AtomicBool>,
 }
@@ -40,25 +42,30 @@ impl Api {
             base,
             maxitem: Arc::new(Mutex::new(maxitem)),
             updates: Arc::new(Mutex::new(Vec::new())),
+            updates_fail: Arc::new(AtomicBool::new(false)),
             rule: Arc::new(Mutex::new(Box::new(rule))),
             release: Arc::new(AtomicBool::new(false)),
         };
-        let (maxitem, updates, rule, release) = (
+        let (maxitem, updates, updates_fail, rule, release) = (
             api.maxitem.clone(),
             api.updates.clone(),
+            api.updates_fail.clone(),
             api.rule.clone(),
             api.release.clone(),
         );
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
-                let (maxitem, updates, rule, release) = (
+                let (maxitem, updates, updates_fail, rule, release) = (
                     maxitem.clone(),
                     updates.clone(),
+                    updates_fail.clone(),
                     rule.clone(),
                     release.clone(),
                 );
-                std::thread::spawn(move || serve(stream, &maxitem, &updates, &rule, &release));
+                std::thread::spawn(move || {
+                    serve(stream, &maxitem, &updates, &updates_fail, &rule, &release)
+                });
             }
         });
         api
@@ -79,6 +86,7 @@ fn serve(
     mut stream: TcpStream,
     maxitem: &Mutex<u64>,
     updates: &Mutex<Vec<u64>>,
+    updates_fail: &AtomicBool,
     rule: &Mutex<Box<dyn Fn(u64) -> Reply + Send>>,
     release: &AtomicBool,
 ) {
@@ -97,10 +105,8 @@ fn serve(
     let body = if path == "/v0/maxitem.json" {
         Some(maxitem.lock().unwrap().to_string())
     } else if path == "/v0/updates.json" {
-        Some(format!(
-            r#"{{"items":{:?},"profiles":[]}}"#,
-            updates.lock().unwrap()
-        ))
+        (!updates_fail.load(Ordering::SeqCst))
+            .then(|| format!(r#"{{"items":{:?},"profiles":[]}}"#, updates.lock().unwrap()))
     } else if let Some(id) = path
         .strip_prefix("/v0/item/")
         .and_then(|rest| rest.strip_suffix(".json"))
@@ -431,5 +437,159 @@ fn feed_index_needs_a_destination() {
         before,
         std::fs::read(&pile).unwrap(),
         "a refused index wrote"
+    );
+}
+
+/// Whitespace collapsed, so a check of wording does not depend on wrapping.
+fn flat(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `feed hn tail --help`, flattened.
+fn tail_help(pile: &Path, key: &Path) -> String {
+    let output = feed_cli(pile, key)
+        .args(["hn", "tail", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    flat(&text(&output.stdout))
+}
+
+/// `--from` above the resolved `--to` (here the newest cutoff, by default)
+/// is refused with a clear error on a populated pile, from the CLI and from
+/// MCP, instead of panicking in a reversed range.
+#[test]
+fn coverage_refuses_from_above_the_resolved_to() {
+    use faculties::mcp::Faculty;
+
+    let (_directory, pile, key) = fresh_pile();
+    let api = Api::start(3, |_| Reply::Item);
+    let output = feed_cli(&pile, &key)
+        .args(["--standalone", "hn", "backfill", "--range", "1-3"])
+        .args(fetch_args(&api))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    record_cutoff(&pile, &key, 3);
+
+    for args in [
+        vec!["coverage", "--from", "5"],
+        vec!["coverage", "--from", "5", "--to", "4"],
+    ] {
+        let output = feed_cli(&pile, &key).args(&args).output().unwrap();
+        let stderr = text(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "{args:?}: {}",
+            text(&output.stdout)
+        );
+        assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+        assert!(stderr.contains("--from 5"), "{args:?}: {stderr}");
+    }
+
+    let mcp =
+        faculties::feed::mcp::FeedMcp::with_storage(Storage::new(pile.clone(), Some(key.clone())));
+    let mut emitted = Vec::new();
+    let mut emit = |part: faculties::out::Part| -> anyhow::Result<()> {
+        emitted.push(format!("{part:?}"));
+        Ok(())
+    };
+    let mut out = faculties::out::Out::new(&mut emit);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        mcp.call(
+            "feed_coverage",
+            anybytes::Bytes::from(br#"{"from":5}"#.to_vec()),
+            &mut out,
+        )
+    }));
+    let error = result
+        .expect("feed_coverage panicked on from above the newest cutoff")
+        .expect_err("feed_coverage answered from above the newest cutoff");
+    assert!(format!("{error:#}").contains("--from 5"), "{error:#}");
+}
+
+/// An item seen only through `updates.json`, below the backfill's frontier,
+/// is not an item inside the answered ids: items count answered ids only.
+#[test]
+fn coverage_counts_items_only_within_answered_ranges() {
+    let (_directory, pile, key) = fresh_pile();
+    // 1..=3 items, 4 null.
+    let api = Api::start(10, |id| if id == 4 { Reply::Null } else { Reply::Item });
+    let output = feed_cli(&pile, &key)
+        .args(["--standalone", "hn", "backfill", "--range", "1-4"])
+        .args(fetch_args(&api))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    record_cutoff(&pile, &key, 10);
+    // A tail with nothing new to discover refetches 7, which no receipt covers.
+    *api.updates.lock().unwrap() = vec![7];
+    let output = feed_cli(&pile, &key)
+        .args(["--standalone", "hn", "tail"])
+        .args(fetch_args(&api))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let (summary, holes) = coverage(&pile, &key, 1, 10);
+    assert!(
+        summary.contains("answered 4 (items 3, nulls 1)"),
+        "{summary}"
+    );
+    assert_eq!(holes, vec!["5..=10"]);
+    // Only the updates-only sighting, inside zero answered ids.
+    let (summary, _) = coverage(&pile, &key, 7, 7);
+    assert!(
+        summary.contains("answered 0 (items 0, nulls 0)"),
+        "{summary}"
+    );
+}
+
+/// A failed edit refetch is reported, and both the error and the help say
+/// that `updates.json` may never name the item again, so the edit can be
+/// lost.
+#[test]
+fn a_failed_refetch_says_the_edit_can_be_lost() {
+    let (_directory, pile, key) = fresh_pile();
+    record_cutoff(&pile, &key, 10);
+    let api = Api::start(10, |id| if id == 3 { Reply::Fail } else { Reply::Item });
+    *api.updates.lock().unwrap() = vec![3];
+    let output = feed_cli(&pile, &key)
+        .args(["--standalone", "hn", "tail"])
+        .args(fetch_args(&api))
+        .output()
+        .unwrap();
+    let stderr = flat(&text(&output.stderr));
+    assert!(!output.status.success(), "{}", text(&output.stdout));
+    assert!(stderr.contains("3..=3"), "{stderr}");
+    assert!(stderr.contains("may never name"), "{stderr}");
+    assert!(stderr.contains("can be lost"), "{stderr}");
+    let help = tail_help(&pile, &key);
+    assert!(help.contains("can be lost"), "{help}");
+}
+
+/// When `updates.json` fails after discovery ids failed, both failures are
+/// in the error, and the help scopes its restart guarantee to discovery ids.
+#[test]
+fn a_failed_updates_read_keeps_the_discovery_failures() {
+    let (_directory, pile, key) = fresh_pile();
+    record_cutoff(&pile, &key, 10);
+    let api = Api::start(13, |id| if id == 12 { Reply::Fail } else { Reply::Item });
+    api.updates_fail.store(true, Ordering::SeqCst);
+    let output = feed_cli(&pile, &key)
+        .args(["--standalone", "hn", "tail"])
+        .args(fetch_args(&api))
+        .output()
+        .unwrap();
+    let stderr = flat(&text(&output.stderr));
+    assert!(!output.status.success(), "{}", text(&output.stdout));
+    assert!(stderr.contains("12..=12"), "{stderr}");
+    assert!(stderr.contains("updates.json"), "{stderr}");
+    let (_, holes) = coverage(&pile, &key, 11, 13);
+    assert_eq!(holes, vec!["12..=12"]);
+    let help = tail_help(&pile, &key);
+    assert!(help.contains("Discovery loses nothing"), "{help}");
+    assert!(
+        !help.contains("A killed or failed tail loses nothing"),
+        "{help}"
     );
 }
