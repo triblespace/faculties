@@ -102,7 +102,8 @@ enum HnCommand {
     Cutoff,
     /// Fetch every unanswered id in the ranges (default: 1 through the newest
     /// cutoff). Resumable: answered ids are skipped, a killed run resumes from
-    /// its last committed batch, and a failed request stays unanswered.
+    /// its last committed batch, and a failed request stays unanswered. A run
+    /// with failures exits non-zero and names the failed ranges.
     Backfill {
         /// An inclusive range `A-B`. Repeatable.
         #[arg(long = "range", value_name = "A-B")]
@@ -113,8 +114,13 @@ enum HnCommand {
         #[arg(long)]
         max_ids: Option<usize>,
     },
-    /// The live tail: ids above the newest cutoff (recording a new one), and
-    /// a refetch of every item `updates.json` names.
+    /// The live tail: every unanswered id above the oldest cutoff (the
+    /// backfill's end) through the API's maxitem, which it records as a new
+    /// cutoff, then a refetch of every item `updates.json` names. A killed or
+    /// failed tail loses nothing: what it did not answer is asked by the next
+    /// one. A run with failures exits non-zero and names them. `updates.json`
+    /// lists only recent changes, so versions are what the pile saw, not a
+    /// complete edit history.
     Tail {
         #[command(flatten)]
         fetch: FetchArgs,
@@ -190,6 +196,8 @@ pile's own Feed collection (scratch and test piles)"
             gaps,
         } => coverage(&feed, &source_by_label(&source)?, from, to, gaps, out),
         Command::Index => {
+            // Registering and maintaining the covers publishes: a write.
+            require_destination()?;
             let (titles, texts) = feed.index()?;
             out.line(format!("indexed: {titles} titles, {texts} texts"))
         }
@@ -263,19 +271,31 @@ fn backfill(
         fetch.batch,
         if fetch.no_raw { "off" } else { "on" },
     ))?;
-    run_ids(feed, &ids, fetch, true, out)
+    let failed = run_ids(feed, &ids, fetch, true, out)?;
+    if !failed.is_empty() {
+        bail!(
+            "{} ids failed and stay unanswered (the next backfill asks them again): {}",
+            failed.len(),
+            id_ranges(&failed)
+        );
+    }
+    Ok(())
 }
 
 fn tail(feed: &Feed, fetch: &FetchArgs, out: &mut Out<'_>) -> Result<()> {
     let client = hn::Client::new(&fetch.api)?;
     feed.ensure()?;
-    let (covered, latest) = feed.read(|facts, _, _| {
+    // The tail's ids start above the OLDEST cutoff, the backfill's end, and
+    // are read from coverage: a cutoff records what maxitem said, not what was
+    // fetched, so neither a killed or failed tail nor a later cutoff can move
+    // the start past an id nobody answered.
+    let (covered, oldest) = feed.read(|facts, _, _| {
         Ok((
             merge_intervals(coverage_intervals(facts, HACKER_NEWS.id)?),
-            cutoffs(facts, HACKER_NEWS.id)?.last().copied(),
+            cutoffs(facts, HACKER_NEWS.id)?.first().copied(),
         ))
     })?;
-    let Some(latest) = latest else {
+    let Some(oldest) = oldest else {
         bail!("no cutoff recorded: the tail starts above the backfill's cutoff (`feed hn cutoff`)");
     };
     let max = client.maxitem(fetch.attempts)?;
@@ -285,35 +305,69 @@ fn tail(feed: &Feed, fetch: &FetchArgs, out: &mut Out<'_>) -> Result<()> {
         false,
     )?;
     let mut new_ids = Vec::new();
-    for (a, b) in gaps(&covered, latest + 1, max) {
+    for (a, b) in gaps(&covered, oldest + 1, max) {
         new_ids.extend(a..=b);
     }
     out.line(format!(
-        "tail: {} new ids in ({latest}, {max}]",
+        "tail: {} unanswered ids in ({oldest}, {max}]",
         new_ids.len()
     ))?;
-    run_ids(feed, &new_ids, fetch, true, out)?;
+    let failed = run_ids(feed, &new_ids, fetch, true, out)?;
     let updated: BTreeSet<u64> = client.updates(fetch.attempts)?.into_iter().collect();
     let updated: Vec<u64> = updated.into_iter().filter(|id| *id <= max).collect();
     out.line(format!("tail: {} updated items to refetch", updated.len()))?;
     // A refetch is a sighting of an id already answered: no receipt.
-    run_ids(feed, &updated, fetch, false, out)
+    let refetch_failed = run_ids(feed, &updated, fetch, false, out)?;
+    let mut reasons = Vec::new();
+    if !failed.is_empty() {
+        reasons.push(format!(
+            "{} ids failed and stay unanswered (the next tail asks them again): {}",
+            failed.len(),
+            id_ranges(&failed)
+        ));
+    }
+    if !refetch_failed.is_empty() {
+        reasons.push(format!(
+            "{} refetches failed (their earlier answers stand): {}",
+            refetch_failed.len(),
+            id_ranges(&refetch_failed)
+        ));
+    }
+    if !reasons.is_empty() {
+        bail!("{}", reasons.join("; "));
+    }
+    Ok(())
+}
+
+/// Sorted ids as `a..=b` ranges, at most 20 listed.
+fn id_ranges(ids: &[u64]) -> String {
+    let runs: Vec<String> = super::answered_runs(ids)
+        .into_iter()
+        .map(|(after, through)| format!("{}..={through}", after + 1))
+        .collect();
+    let mut text = runs.iter().take(20).cloned().collect::<Vec<_>>().join(", ");
+    if runs.len() > 20 {
+        text.push_str(&format!(" and {} more ranges", runs.len() - 20));
+    }
+    text
 }
 
 /// Fetch `ids` (ascending) in batches, committing each batch with the
-/// receipts of its answered runs when `receipts`.
+/// receipts of its answered runs when `receipts`. Returns the ids whose
+/// requests failed, ascending.
 fn run_ids(
     feed: &Feed,
     ids: &[u64],
     fetch: &FetchArgs,
     receipts: bool,
     out: &mut Out<'_>,
-) -> Result<()> {
+) -> Result<Vec<u64>> {
     let client = hn::Client::new(&fetch.api)?;
     let started = Instant::now();
     let (mut items, mut nulls, mut failed, mut raw_bytes) = (0usize, 0usize, 0usize, 0usize);
     let (mut fetch_secs, mut commit_secs) = (0f64, 0f64);
     let mut first = true;
+    let mut failed_ids = Vec::new();
     let batch_size = fetch.batch.max(1);
     let chunks: Vec<&[u64]> = ids.chunks(batch_size).collect();
     for (index, chunk) in chunks.iter().enumerate() {
@@ -337,6 +391,7 @@ fn run_ids(
         items += batch.items;
         nulls += batch.nulls;
         failed += batch.failed.len();
+        failed_ids.extend(batch.failed.iter().map(|(id, _)| *id));
         raw_bytes += batch.raw_bytes;
         for (id, error) in batch.failed.iter().take(3) {
             eprintln!("failed: hn {id}: {error}");
@@ -365,7 +420,10 @@ commit {:.1}s{}",
 (fetch {fetch_secs:.1}s, commit {commit_secs:.1}s)",
         ids.len(),
         started.elapsed().as_secs_f64(),
-    ))
+    ))?;
+    failed_ids.sort_unstable();
+    failed_ids.dedup();
+    Ok(failed_ids)
 }
 
 fn fetch_all(

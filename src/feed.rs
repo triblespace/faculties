@@ -16,6 +16,25 @@
 //! [`hn::parse_item`]'s mapping half; a version names the mapping that
 //! produced it ([`feed::mapping`]), so the two can stand side by side.
 //!
+//! What the pile can and cannot say (Astra's review, 2 Dec 2026):
+//!
+//! - Deleted and dead items are versions like any other. HN answers a
+//!   deleted item with most fields gone and `deleted: true`, a dead one with
+//!   `dead: true`; each is a new version tagged [`KIND_DELETED`] or
+//!   [`KIND_DEAD`] beside the versions seen before. Nothing is retracted.
+//! - A null answer leaves no durable null sighting. An id answered `null` is
+//!   covered by a receipt and has no anchor; that is all a null is. If the
+//!   item later appears (a refetch), the id then has a version and coverage
+//!   counts it as an item: the pile no longer shows that it was once null.
+//! - `updates.json` lists only recently changed items, at the moment it is
+//!   read. Edits between two tails that it no longer lists, and several edits
+//!   between two refetches, are never seen. Versions are what the pile saw,
+//!   not a complete edit history.
+//! - Coverage receipts name answered ids only. A failed request leaves its id
+//!   unanswered, so the next backfill or tail asks it again; the tail asks
+//!   every unanswered id above the oldest cutoff, so a cutoff records what
+//!   maxitem said and never claims anything was fetched.
+//!
 //! Reads follow the code faculty's discipline: every relation is one
 //! `find!` over the facts of one frozen observation, ids are opaque and
 //! never rebuilt to look something up, and nothing read outlives the command.
@@ -621,10 +640,11 @@ impl Feed {
     }
 
     /// Register the two lexical covers (titles, texts) and bring them up to
-    /// date. Afterwards each ensured commit keeps them current.
+    /// date. Afterwards each ensured commit keeps them current. This
+    /// publishes, so it opens the destination as a write.
     pub fn index(&self) -> Result<(usize, usize)> {
         self.storage.with_store(|store, signer, runtime| {
-            let source = self.storage.open_collection_read(
+            let source = self.storage.open_collection_write(
                 store,
                 DEFAULT_SCOPE_ID,
                 signer.verifying_key(),
