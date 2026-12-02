@@ -23,8 +23,12 @@ use triblespace::prelude::blobencodings::UTF8String;
 use triblespace::prelude::*;
 
 use crate::code::{self, extract, git, ingest, TextHandle};
-use crate::schemas::code::{ItemKind, Language, EXTRACTOR_RUST_SYN_V1_NAME};
+use crate::schemas::code::{
+    attrs, ItemKind, Language, EXTRACTOR_RUST_SYN_V1_NAME, KIND_RESOLUTION, KIND_UNIT,
+    RESOLVER_RUST_NAV_V1,
+};
 use crate::storage::{FactArchive, Storage};
+use triblespace::core::metadata;
 
 /// Largest file this build will hold in a unit's content blob.
 ///
@@ -971,6 +975,9 @@ where
         ..RepoIngest::default()
     };
 
+    // The unit each path is catalogued under, as found or staged below; the
+    // binding producer takes these ids as given.
+    let mut units: HashMap<String, Id> = HashMap::new();
     for (path, bytes) in &plan.sources {
         let Some(language) = Language::of_path(path) else {
             // Unreachable: the plan only collects paths with a language. Kept
@@ -981,17 +988,40 @@ where
         };
         let path_handle = code::text_handle(path);
         let content_handle = code::bytes_handle(bytes);
-        let unit_core = code::unit_core(repo_handle, path_handle, content_handle);
-        let unit = unit_core.root().expect("unit core has one intrinsic root");
 
-        // Always assert membership: it is cheap, it converges, and it is what
-        // makes a re-scan of an unchanged tree zero-growth rather than absent.
-        writer.stage_fragment(code::scan_holds(scan, unit))?;
-
-        if writer.holds_entity(unit) {
-            // These exact bytes at this exact path are already catalogued. No
-            // parse at all — one Blake3 and one existence probe per unchanged
-            // file is what makes a steady-state ingest cost ten parses.
+        // The unit already catalogued for these bytes at this path, found by
+        // what it says, never by an id rebuilt from its core: whatever id it
+        // was stored under, it is the same evidence. One row is a hit: no
+        // parse at all, one Blake3 and one query per unchanged file. None, or
+        // several (which one would be a guess), means the file is parsed and
+        // its unit staged afresh.
+        let mut stored: Vec<Id> = find!(
+            unit: Id,
+            pattern!(writer.published(), [{ ?unit @
+                metadata::tag: &KIND_UNIT,
+                attrs::repo: repo_handle,
+                attrs::path: path_handle,
+                crate::schemas::files::file::content: content_handle,
+            }])
+        )
+        .chain(find!(
+            unit: Id,
+            pattern!(writer.staged(), [{ ?unit @
+                metadata::tag: &KIND_UNIT,
+                attrs::repo: repo_handle,
+                attrs::path: path_handle,
+                crate::schemas::files::file::content: content_handle,
+            }])
+        ))
+        .collect();
+        stored.sort();
+        stored.dedup();
+        if let [unit] = stored[..] {
+            // Always assert membership: it is cheap, it converges, and it is
+            // what makes a re-scan of an unchanged tree zero-growth rather
+            // than absent.
+            writer.stage_fragment(code::scan_holds(scan, unit))?;
+            units.insert(path.clone(), unit);
             continue;
         }
 
@@ -1001,8 +1031,10 @@ where
         }
         row.files_parsed += 1;
         row.items += extracted.items.len();
-        let (fragment, _) = code::unit_fragment(&plan.repo, path, language, bytes, &extracted);
+        let (fragment, unit) = code::unit_fragment(&plan.repo, path, language, bytes, &extracted);
         writer.stage_fragment(fragment)?;
+        writer.stage_fragment(code::scan_holds(scan, unit))?;
+        units.insert(path.clone(), unit);
 
         if writer.delta_len() > MAX_STAGED_FACTS {
             if writer.commit_unit()?.is_some() {
@@ -1015,18 +1047,32 @@ where
     // files and staged into the same commit. A scan already resolved by this
     // law (an identical re-ingest) is skipped; one catalogued before the law
     // existed is resolved now. Goal f078f048.
-    let resolution = super::navigate::store::resolution_core(scan)
-        .root()
-        .expect("resolution core has one root");
-    if !writer.holds_entity(resolution) {
+    // Whether the scan is resolved is asked of the coverage marks themselves,
+    // not of an id rebuilt from the mark's core.
+    let resolved = exists!(
+        (mark: Id),
+        pattern!(writer.published(), [{ ?mark @
+            metadata::tag: &KIND_RESOLUTION,
+            attrs::scan: scan,
+            attrs::resolver: &RESOLVER_RUST_NAV_V1,
+        }])
+    ) || exists!(
+        (mark: Id),
+        pattern!(writer.staged(), [{ ?mark @
+            metadata::tag: &KIND_RESOLUTION,
+            attrs::scan: scan,
+            attrs::resolver: &RESOLVER_RUST_NAV_V1,
+        }])
+    );
+    if !resolved {
         use super::navigate::store::{stage_scan, Fresh};
         let report = if fresh_bindings {
-            stage_scan(&plan.repo, scan, &plan.sources, &Fresh, |fragment| {
+            stage_scan(scan, &plan.sources, &units, &Fresh, |fragment| {
                 writer.stage_fragment(fragment)
             })?
         } else {
             let catalogued = writer.catalogued();
-            stage_scan(&plan.repo, scan, &plan.sources, &catalogued, |fragment| {
+            stage_scan(scan, &plan.sources, &units, &catalogued, |fragment| {
                 writer.stage_fragment(fragment)
             })?
         };

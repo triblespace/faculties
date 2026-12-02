@@ -724,3 +724,165 @@ fn real_tree_incremental_against_fresh() {
             .join("\n\n")
     );
 }
+
+/// The mechanical test of "derived ids are opaque", made concrete: a
+/// catalogue whose unit, occurrence and resolution ids could not have come
+/// from their cores still lets the next ingest reuse its work.
+///
+/// One pile is built by the ordinary ingest of the base revision. Another is
+/// built from the same staged facts, every unit, occurrence and resolution
+/// renamed to a fresh `genid` wherever it appears, as subject or as value.
+/// The next revision (a comment in `src/hub.rs`) is then ingested into both.
+/// Reuse must not depend on which ids the catalogue happens to use: the
+/// opaque pile parses only the changed files, reuses exactly what the
+/// ordinary one reuses, and answers `code def` and `code refs` the same.
+#[test]
+fn reuse_finds_stored_work_by_its_facts_not_by_rebuilt_ids() {
+    use faculties::code::{self as catalogue, extract, ingest::CodeImportWriter};
+    use faculties::schemas::code::{Language, KIND_OCCURRENCE, KIND_RESOLUTION, KIND_UNIT};
+    use std::collections::HashMap;
+    use triblespace::core::metadata;
+    use triblespace::core::trible::Trible;
+    use triblespace::prelude::*;
+
+    let revisions = revisions();
+    let (_, base) = &revisions[0];
+    let (label, next) = &revisions[3];
+    let base_checkout = checkout(0, base);
+    let next_checkout = checkout(3, next);
+
+    // The ordinary history: base, then the next revision.
+    let ordinary = crate::Pile::new();
+    let base_row = ordinary.ingest(&base_checkout.repo, false);
+    let ordinary_row = ordinary.ingest(&next_checkout.repo, false);
+    let ordinary_pass = ordinary_row.binding_pass.clone().unwrap();
+
+    // The base revision's catalogue, staged as the ingest stages it.
+    let mut staged = Fragment::empty();
+    let scan_core = catalogue::scan_core(
+        staged.put::<blobencodings::UTF8String, _>(base_row.repo.clone()),
+        staged.put::<blobencodings::UTF8String, _>(base_row.commit.clone()),
+    );
+    let scan = scan_core.root().unwrap();
+    staged += scan_core;
+    let mut sources: Vec<(String, Vec<u8>)> = base
+        .iter()
+        .map(|(path, text)| ((*path).to_owned(), text.clone().into_bytes()))
+        .collect();
+    sources.push(("STEP.txt".to_owned(), b"0\n".to_vec()));
+    sources.retain(|(path, _)| Language::of_path(path).is_some());
+    sources.sort();
+    let mut units = HashMap::new();
+    for (path, bytes) in &sources {
+        let language = Language::of_path(path).unwrap();
+        let extracted = extract::extract(&String::from_utf8_lossy(bytes), language);
+        let (fragment, unit) =
+            catalogue::unit_fragment(&base_row.repo, path, language, bytes, &extracted);
+        staged += fragment;
+        staged += catalogue::scan_holds(scan, unit);
+        units.insert(path.clone(), unit);
+    }
+    catalogue::navigate::store::stage_scan(
+        scan,
+        &sources,
+        &units,
+        &catalogue::navigate::store::Fresh,
+        |fragment| {
+            staged += fragment;
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    // Every unit, occurrence and resolution gets a fresh id.
+    let (_, facts, metafacts, blobs) = staged.into_parts();
+    let renamed: HashMap<[u8; 16], [u8; 16]> = [KIND_UNIT, KIND_OCCURRENCE, KIND_RESOLUTION]
+        .into_iter()
+        .flat_map(|kind| {
+            find!(entity: Id, pattern!(&facts, [{ ?entity @ metadata::tag: &kind }]))
+                .collect::<Vec<_>>()
+        })
+        .map(|entity| {
+            let fresh: Id = *genid();
+            (*entity, *fresh)
+        })
+        .collect();
+    let units_renamed = units
+        .values()
+        .filter(|unit| renamed.contains_key(&***unit))
+        .count();
+    assert_eq!(units_renamed, units.len(), "every unit is renamed");
+    assert!(
+        renamed.len() > units.len() + 1,
+        "occurrences and the mark are renamed too"
+    );
+    let mut opaque = TribleSet::new();
+    for trible in facts.iter() {
+        let mut raw = *trible.as_raw();
+        let entity: [u8; 16] = raw[0..16].try_into().unwrap();
+        if let Some(fresh) = renamed.get(&entity) {
+            raw[0..16].copy_from_slice(fresh);
+        }
+        let value: [u8; 16] = raw[48..64].try_into().unwrap();
+        if raw[32..48] == [0u8; 16] {
+            if let Some(fresh) = renamed.get(&value) {
+                raw[48..64].copy_from_slice(fresh);
+            }
+        }
+        opaque.insert(&Trible::force_raw(raw).unwrap());
+    }
+
+    let renaming = crate::Pile::new();
+    let mut writer = CodeImportWriter::open(&renaming.pile, Some(&renaming.key)).unwrap();
+    writer
+        .stage_fragment(Fragment::from_parts(opaque, metafacts, blobs))
+        .unwrap();
+    writer.commit_unit().unwrap();
+    writer.close(Ok(())).unwrap();
+
+    let opaque_row = renaming.ingest(&next_checkout.repo, false);
+    let opaque_pass = opaque_row.binding_pass.clone().unwrap();
+    println!(
+        "{label}: ordinary parsed {} files, {} resolved, {} own reused, {} cross-file reused, facts rechecked {:?}; opaque parsed {} files, {} resolved, {} own reused, {} cross-file reused, facts rechecked {:?}",
+        ordinary_row.files_parsed,
+        ordinary_pass.fresh,
+        ordinary_pass.reused_own,
+        ordinary_pass.reused_bindings,
+        ordinary_pass.facts_rechecked,
+        opaque_row.files_parsed,
+        opaque_pass.fresh,
+        opaque_pass.reused_own,
+        opaque_pass.reused_bindings,
+        opaque_pass.facts_rechecked,
+    );
+    assert!(ordinary_pass.reused_own > 0 && ordinary_pass.reused_bindings > 0);
+    assert_eq!(
+        opaque_row.files_parsed, ordinary_row.files_parsed,
+        "an unchanged file under an opaque unit id is found, not parsed again"
+    );
+    assert_eq!(
+        (
+            opaque_pass.fresh,
+            opaque_pass.reused_own,
+            opaque_pass.reused_bindings,
+            opaque_pass.facts_rechecked
+        ),
+        (
+            ordinary_pass.fresh,
+            ordinary_pass.reused_own,
+            ordinary_pass.reused_bindings,
+            ordinary_pass.facts_rechecked
+        ),
+        "work stored under opaque ids is reused exactly as work stored under derived ids"
+    );
+
+    let seen_ordinary = observations(&ordinary, next, &next_checkout.commit, None);
+    let seen_opaque = observations(&renaming, next, &next_checkout.commit, None);
+    let differ = differences(&seen_opaque, &seen_ordinary);
+    assert!(
+        differ.is_empty(),
+        "answers over the opaque catalogue differ at {} position(s):\n{}",
+        differ.len(),
+        differ.join("\n\n")
+    );
+}

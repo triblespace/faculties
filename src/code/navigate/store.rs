@@ -228,13 +228,16 @@ pub fn law_fragment() -> Fragment {
 
 /// Resolve every stored-worthy occurrence of one scan and stage it.
 ///
-/// `sources` are the scan's `(path, bytes)` exactly as ingest catalogued them;
-/// unit ids are derived from them the way ingest derives them, from the
-/// unit's own core.
+/// `sources` are the scan's `(path, bytes)` exactly as ingest catalogued them,
+/// and `units` the unit each path is catalogued under, as ingest found or
+/// staged it. Those ids are taken as given, never rebuilt from the bytes: a
+/// unit stored under any id is the same evidence.
 ///
 /// `recall` is what earlier ingests stored. An occurrence of a unit that a
 /// scan resolved by this law already held is answered from it when the
-/// evidence is complete, and resolved afresh otherwise:
+/// evidence is complete, and resolved afresh otherwise. The stored occurrence
+/// is the one row at this unit and range, found by those facts; none, or
+/// several, mean the resolver runs.
 ///
 /// - an answer annotated on the occurrence itself read nothing but these
 ///   bytes, so it holds as stored;
@@ -249,24 +252,17 @@ pub fn law_fragment() -> Fragment {
 ///
 /// Pass [`Fresh`] to resolve everything.
 pub fn stage_scan<R: Recall>(
-    repo: &str,
     scan: Id,
     sources: &[(String, Vec<u8>)],
+    units: &HashMap<String, Id>,
     recall: &R,
     mut stage: impl FnMut(Fragment) -> Result<()>,
 ) -> Result<BindingReport> {
-    let repo_handle = code::text_handle(repo);
-    let units: HashMap<&str, Id> = sources
-        .iter()
-        .map(|(path, bytes)| {
-            let core = code::unit_core(
-                repo_handle,
-                code::text_handle(path),
-                code::bytes_handle(bytes),
-            );
-            (path.as_str(), core.root().expect("unit core has one root"))
-        })
-        .collect();
+    if let Some((path, _)) = sources.iter().find(|(path, _)| {
+        Language::of_path(path) == Some(Language::Rust) && !units.contains_key(path)
+    }) {
+        anyhow::bail!("no catalogued unit was given for {path}");
+    }
     // Paths by text handle: relied facts and paths name them by handle, so
     // whether this scan holds one needs no text read.
     let by_handle: HashMap<[u8; 32], &str> = sources
@@ -317,7 +313,7 @@ pub fn stage_scan<R: Recall>(
     let facts = recall.facts();
     let resolved_units: HashSet<Id> = per_file
         .iter()
-        .map(|(path, _)| units[path])
+        .map(|(path, _)| units[*path])
         .filter(|unit| unit_resolved(facts, *unit))
         .collect();
     let mut checks: HashMap<Id, FactCheck> = HashMap::new();
@@ -344,10 +340,25 @@ pub fn stage_scan<R: Recall>(
             .filter(|o| declared.contains(o.spelling()))
         {
             report.stored += 1;
-            let core = occurrence_core(unit, range_of(&occurrence.site));
-            let occ = core.root().expect("occurrence core has one root");
+            let range = range_of(&occurrence.site);
 
-            if known {
+            // The occurrence an earlier scan stored at this site, found by
+            // what it says rather than by an id rebuilt from its core: one row
+            // is evidence, and none or several mean the resolver runs.
+            let stored: BTreeSet<Id> = if known {
+                find!(
+                    occ: Id,
+                    pattern!(facts, [{ ?occ @
+                        metadata::tag: &KIND_OCCURRENCE,
+                        attrs::unit: unit,
+                        attrs::source_range: range,
+                    }])
+                )
+                .collect()
+            } else {
+                BTreeSet::new()
+            };
+            if let (1, Some(&occ)) = (stored.len(), stored.first()) {
                 if !super::direct_targets(facts, occ).is_empty()
                     || !super::direct_reasons(facts, occ).is_empty()
                 {
@@ -421,6 +432,8 @@ pub fn stage_scan<R: Recall>(
             }
 
             report.fresh += 1;
+            let core = occurrence_core(unit, range);
+            let occ = core.root().expect("occurrence core has one root");
             let (binding, deps) = resolver.resolve_scoped(occurrence);
             local += core.clone();
             let role = text(&mut local, occurrence.role.name());
@@ -541,7 +554,7 @@ fn check_fact<R: Recall>(
     recall: &R,
     texts: &mut HashMap<[u8; 32], Option<String>>,
     resolver: &mut Resolver<'_>,
-    units: &HashMap<&str, Id>,
+    units: &HashMap<String, Id>,
     by_handle: &HashMap<[u8; 32], &str>,
     fact: Id,
 ) -> FactCheck {
@@ -553,7 +566,9 @@ fn check_fact<R: Recall>(
     let Some(path) = by_handle.get(&path_handle.raw).copied() else {
         return FactCheck::Fails;
     };
-    let unit = units[path];
+    let Some(&unit) = units.get(path) else {
+        return FactCheck::Fails;
+    };
     if unit_declares(facts, unit, fact) {
         return FactCheck::Stored;
     }

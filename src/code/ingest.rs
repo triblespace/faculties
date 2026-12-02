@@ -184,6 +184,17 @@ where
             || exists!((tag: Id), pattern!(self.delta.facts(), [{ entity @ metadata::tag: ?tag }]))
     }
 
+    /// The facts already published, as of this writer's opening plus every
+    /// unit it has committed since. Ingest queries them at the point of use.
+    pub fn published(&self) -> &FactArchive {
+        &self.current
+    }
+
+    /// The facts staged in this run and not yet committed.
+    pub fn staged(&self) -> &TribleSet {
+        self.delta.facts()
+    }
+
     /// The mark with this ref name that was most recently stamped on a scan of
     /// this repository, among what was already catalogued when this writer
     /// opened. Ties go to the lower mark id, so two readers agree.

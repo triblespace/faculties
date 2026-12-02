@@ -170,6 +170,26 @@ fn collect(render: impl FnOnce(&mut Out<'_>) -> anyhow::Result<()>) -> String {
     text
 }
 
+/// The unit each Rust file of `files` would be catalogued under in an empty
+/// pile, for staging bindings with no ingest in front of them.
+fn fresh_units(
+    repo: &str,
+    files: &[(String, Vec<u8>)],
+) -> std::collections::HashMap<String, triblespace::prelude::Id> {
+    use faculties::code as catalogue;
+    files
+        .iter()
+        .map(|(path, bytes)| {
+            let core = catalogue::unit_core(
+                catalogue::text_handle(repo),
+                catalogue::text_handle(path),
+                catalogue::bytes_handle(bytes),
+            );
+            (path.clone(), core.root().unwrap())
+        })
+        .collect()
+}
+
 #[test]
 fn one_spelling_in_identical_bodies_binds_to_two_definitions_by_import() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -649,9 +669,9 @@ fn real_tree_cost_and_two_real_callers() {
     let started = std::time::Instant::now();
     let mut facts = 0usize;
     let resolved = navigate::store::stage_scan(
-        "faculties",
         triblespace::prelude::Id::from_hex("0000000000000000000000000000000A").unwrap(),
         &sources,
+        &fresh_units("faculties", &sources),
         &navigate::store::Fresh,
         |fragment| {
             facts += fragment.facts().len();
@@ -806,9 +826,9 @@ fn attribute_growth_by_record_type() {
         let mut blobs = HashMap::new();
         let before = RESOLUTIONS.load(Ordering::SeqCst);
         navigate::store::stage_scan(
-            "faculties",
             scan,
             files,
+            &fresh_units("faculties", files),
             &navigate::store::Fresh,
             |fragment| {
                 bindings += fragment.facts().clone();
@@ -938,6 +958,7 @@ fn attribute_growth_by_record_type() {
             let _ = fragment.put::<UTF8String, _>("faculties".to_owned());
             let _ = fragment.put::<UTF8String, _>(commit.to_owned());
             writer.stage_fragment(fragment).unwrap();
+            let mut units = HashMap::new();
             for (path, bytes) in files.iter() {
                 let Some(language) = Language::of_path(path) else {
                     continue;
@@ -949,12 +970,13 @@ fn attribute_growth_by_record_type() {
                 writer
                     .stage_fragment(catalogue::scan_holds(scan, unit))
                     .unwrap();
+                units.insert(path.clone(), unit);
             }
             if with_bindings {
                 navigate::store::stage_scan(
-                    "faculties",
                     scan,
                     files,
+                    &units,
                     &navigate::store::Fresh,
                     |fragment| writer.stage_fragment(fragment),
                 )
