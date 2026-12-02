@@ -23,7 +23,7 @@ use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
 use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use anybytes::View;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use hifitime::Epoch;
 use triblespace::core::collection::{CollectionHandle, CollectionStoreExt};
 use triblespace::core::metadata;
@@ -353,6 +353,9 @@ pub struct LaunchConfig {
     /// `None` is no limit. Units of other providers never get one.
     /// `SPAWN_LOCAL_MAX_RUNTIME` sets it.
     pub local_max_runtime: Option<u64>,
+    /// Optional cgroup MemoryMax for a local executor, set by SPAWN_LOCAL_MEMORY_MAX.
+    /// Device allocations must be admitted separately.
+    pub local_memory_max: Option<String>,
     /// codex's model catalog (`models_cache.json` of the ambient codex
     /// home), read for a `--cover` launch's window when a codex model is
     /// named. `None` reads none.
@@ -476,6 +479,7 @@ impl LaunchConfig {
             faculties: PathBuf::from("faculties"),
             local: None,
             local_max_runtime: None,
+            local_memory_max: None,
             codex_models: Some(home.join(".codex/models_cache.json")),
             claude_projects: Some(home.join(".claude/projects")),
         }
@@ -521,8 +525,8 @@ impl LaunchConfig {
     /// `SPAWN_CODEX_AUTH`, the vibe command from `SPAWN_VIBE`, the Mistral
     /// key's Secrets version from `SPAWN_MISTRAL_KEY_SECRET`, a mistral
     /// run's price cap from `SPAWN_MISTRAL_MAX_PRICE`, the local executor
-    /// from `SPAWN_LOCAL_EXECUTOR` and a local unit's runtime limit from
-    /// `SPAWN_LOCAL_MAX_RUNTIME`, each when set and not blank. A price cap
+    /// from `SPAWN_LOCAL_EXECUTOR`, and the local unit's limits from
+    /// `SPAWN_LOCAL_MAX_RUNTIME` and `SPAWN_LOCAL_MEMORY_MAX`, when set. A price cap
     /// that is not a positive number, a malformed executor template and a
     /// runtime limit that is not a positive whole number of seconds are
     /// refused.
@@ -565,6 +569,15 @@ impl LaunchConfig {
         }
         if let Some(template) = set("SPAWN_LOCAL_EXECUTOR") {
             self.local = Some(parse_local_executor(&template)?);
+        }
+        if let Some(size) = set("SPAWN_LOCAL_MEMORY_MAX") {
+            let digits = size.strip_suffix(['K', 'M', 'G', 'T']).unwrap_or(&size);
+            ensure!(
+                !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+                    && digits.parse::<u64>().is_ok_and(|bytes| bytes > 0),
+                "SPAWN_LOCAL_MEMORY_MAX must be a positive integer with an optional K, M, G or T suffix"
+            );
+            self.local_memory_max = Some(size);
         }
         if let Some(seconds) = set("SPAWN_LOCAL_MAX_RUNTIME") {
             self.local_max_runtime = match seconds.parse::<u64>() {
@@ -3438,7 +3451,10 @@ impl Spawn {
                 workdir: workdir.clone(),
                 script: script_path.clone(),
                 log: log_path.clone(),
-                memory_max: launch.memory_max.clone(),
+                memory_max: match (provider, &launch.local_memory_max) {
+                    (Provider::Local, Some(limit)) => limit.clone(),
+                    _ => launch.memory_max.clone(),
+                },
                 runtime_max: (provider == Provider::Local)
                     .then_some(launch.local_max_runtime)
                     .flatten(),
@@ -7279,6 +7295,7 @@ mod tests {
             faculties: PathBuf::from("faculties"),
             local: None,
             local_max_runtime: None,
+            local_memory_max: None,
             codex_models: Some(directory.path().join("codex-models.json")),
             claude_projects: Some(directory.path().join("claude-projects")),
         };
@@ -8135,6 +8152,25 @@ mod tests {
         assert!(ended_clean(&run, true));
         let told = f.told(&launched.name);
         assert!(told.contains("no closing message"), "{told}");
+    }
+
+    #[test]
+    fn a_local_memory_limit_leaves_the_hosted_limit_alone() {
+        let f = fixture();
+        let executor = local_executor(&f, "local-memory", "true");
+        let spawn = f.relaunch(|launch| {
+            launch.local = Some(parse_local_executor(executor.to_str().unwrap()).unwrap());
+            launch
+                .override_from(|name| (name == "SPAWN_LOCAL_MEMORY_MAX").then(|| "48G".into()))
+                .unwrap();
+        });
+        spawn
+            .run(&local_request(&f, "Named local memory limit."))
+            .unwrap();
+        spawn.run(&f.request("Hosted keeps the default.")).unwrap();
+        let started = f.launcher.started.lock().unwrap();
+        assert_eq!(started[0].memory_max, "48G");
+        assert_eq!(started[1].memory_max, "24G");
     }
 
     #[test]
