@@ -16,4 +16,10 @@
 /// Install the sync transport's provider as the process-wide rustls default.
 ///
 /// Idempotent: if a default is already installed, it is kept.
-pub fn install_default_provider() {}
+pub fn install_default_provider() {
+    let provider = std::sync::Arc::unwrap_or_clone(
+        triblespace_net::transport::iroh::transport_crypto_provider(),
+    );
+    // Err only means a default is already installed; that one stays.
+    let _ = provider.install_default();
+}

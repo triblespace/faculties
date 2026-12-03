@@ -1,4 +1,5 @@
 fn main() -> std::process::ExitCode {
+    faculties::tls::install_default_provider();
     match faculties::orient::cli::run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {

@@ -1,6 +1,7 @@
 //! Minimal capture target for iterating on the discord widget.
 
 fn main() -> anyhow::Result<()> {
+    faculties::tls::install_default_provider();
     faculties::viewer::cli::run(env!("CARGO_BIN_NAME"), notebook)
 }
 

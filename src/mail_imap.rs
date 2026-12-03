@@ -1044,10 +1044,7 @@ pub fn connect_implicit_tls(
         }
     }
 
-    // Faculties selects rustls's ring backend.  Installation is process-global
-    // and idempotent; an already selected provider is not an error here.
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
+    // The process default is installed at start-up (`crate::tls`).
     let native = rustls_native_certs::load_native_certs();
     let mut roots = RootCertStore::empty();
     let (usable, _) = roots.add_parsable_certificates(native.certs);
