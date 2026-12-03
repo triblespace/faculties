@@ -3559,8 +3559,11 @@ fn moved_ago(now: i128, at: Option<i128>) -> String {
 /// The Horizons section of `orient wake`: every goal tagged `horizon` whose
 /// current status is not done, the one that has gone longest without moving
 /// first, so an idle moment can ask which of them moves today. All of them
-/// are shown. With none, the section is the empty string, not an empty
-/// header. A status that cannot be read is said rather than guessed at.
+/// are shown. Under each row, its newest note's first line: a goal's title is
+/// its identity and cannot change, so where a horizon stands lives in its
+/// notes, and the wake has to show it. With none, the section is the empty
+/// string, not an empty header. A status that cannot be read is said rather
+/// than guessed at.
 fn render_native_horizons(
     query: &GoalsQuery<'_>,
     unreadable: &crate::storage::Unreadable<'_>,
@@ -3601,11 +3604,72 @@ fn render_native_horizons(
     for (at, goal) in rows {
         let row = goal_row(query, goal, unreadable, Some(HORIZON_TAG))?;
         writeln!(out, "{row} — {}", moved_ago(now, at)).unwrap();
+        if let Some(note) = newest_note_line(query, goal, unreadable)? {
+            writeln!(out, "    {note}").unwrap();
+        }
     }
     for line in unplaced {
         writeln!(out, "{line}").unwrap();
     }
     Ok(out)
+}
+
+/// How many characters of a note's first line a Horizons row shows.
+const NOTE_LINE_CHARS: usize = 160;
+
+/// A goal's newest note as one line: `newest note (3 Dec 2026): <first
+/// line>`, the date in UTC and the first non-empty line cut to
+/// [`NOTE_LINE_CHARS`] characters. Notes at the same time are not an error;
+/// the larger note id is taken, and of one note's several bodies the larger
+/// handle. A note whose time does not decode is skipped, as in `goals show`.
+/// `None` when the goal has no note; a body that `unreadable` accepts is said.
+fn newest_note_line(
+    query: &GoalsQuery<'_>,
+    goal: Id,
+    unreadable: &crate::storage::Unreadable<'_>,
+) -> Result<Option<String>> {
+    let newest = find!(
+        (note: Id, handle: goals::TextHandle, at: IntervalValue),
+        pattern!(query.goals, [{ ?note @
+            metadata::tag: &KIND_NOTE_ID,
+            board::task: &goal,
+            board::note: ?handle,
+            metadata::created_at: ?at,
+        }])
+    )
+    .filter_map(|(note, handle, at)| {
+        let (lower, _): (Epoch, Epoch) = at.try_from_inline().ok()?;
+        Some((interval_key(at)?, note, handle, lower))
+    })
+    .max_by_key(|(key, note, handle, _)| (*key, *note, handle.raw));
+    let Some((_, _, handle, at)) = newest else {
+        return Ok(None);
+    };
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (year, month, day, ..) = at.to_gregorian_utc();
+    let date = format!(
+        "{day} {} {year}",
+        MONTHS[usize::from(month.clamp(1, 12)) - 1]
+    );
+    let line = match read_utf8(&query.payloads, handle, "Goals note") {
+        Ok(text) => match text.lines().map(str::trim).find(|line| !line.is_empty()) {
+            Some(line) if line.chars().count() > NOTE_LINE_CHARS => {
+                format!(
+                    "{}…",
+                    line.chars().take(NOTE_LINE_CHARS).collect::<String>()
+                )
+            }
+            Some(line) => line.to_owned(),
+            None => "(empty)".to_owned(),
+        },
+        Err(error) => match unreadable(&error) {
+            Some(reason) => format!("(not readable: {reason})"),
+            None => return Err(error),
+        },
+    };
+    Ok(Some(format!("newest note ({date}): {line}")))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -12589,7 +12653,7 @@ mod tests {
             let query = observation.query(&observation.snapshot);
             let horizons = render_native_horizons(&query.goals(), &|_| None).unwrap();
             let lines: Vec<&str> = horizons.lines().collect();
-            assert_eq!(lines.len(), 3, "{horizons}");
+            assert_eq!(lines.len(), 4, "{horizons}");
             assert_eq!(lines[0], "Horizons (2, longest unmoved first):");
             assert!(
                 lines[1].starts_with(&format!(
@@ -12605,10 +12669,91 @@ mod tests {
                 )),
                 "{horizons}"
             );
+            assert!(lines[3].starts_with("    newest note ("), "{horizons}");
+            assert!(lines[3].ends_with("): a step"), "{horizons}");
             assert!(lines[1].ends_with(" days ago"), "{horizons}");
             assert!(!horizons.contains("done horizon"), "{horizons}");
             assert!(!horizons.contains("ordinary goal"), "{horizons}");
             assert!(!horizons.contains("#horizon"), "{horizons}");
+            pile.close().unwrap();
+        });
+    }
+
+    /// Each horizon row is followed by its newest note's first line with the
+    /// note's date, so the wake shows where a horizon stands; a horizon with no
+    /// notes gets no extra line, and a long first line is cut.
+    #[test]
+    fn horizons_show_each_newest_note_first_line() {
+        test_block_on(async {
+            let fixture = TestPile::new();
+            let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+                .await
+                .unwrap();
+            let day = |y: i32, m: u8, d: u8| {
+                clock::point(Epoch::from_gregorian_utc_at_midnight(y, m, d)).unwrap()
+            };
+            let goal = |title: &str, created| {
+                goals::goal_fragment(title, vec!["horizon".to_owned()], None, created).unwrap()
+            };
+            let note = |goal: Id, body: &str, at| {
+                goals::note_fragment(goal, body.to_owned(), vec![], vec![], vec![], None, at)
+                    .unwrap()
+                    .0
+            };
+            let (reading, reading_id) = goal("reading horizon", day(2026, 11, 1));
+            let (quiet, quiet_id) = goal("quiet horizon", day(2026, 11, 2));
+            let (long, long_id) = goal("long horizon", day(2026, 11, 3));
+            let long_line = "x".repeat(300);
+            pile.commit(
+                sources.goals.source,
+                &fixture.signer,
+                reading
+                    + note(
+                        reading_id,
+                        "Read poem one; next is poem two.",
+                        day(2026, 12, 1),
+                    )
+                    + note(
+                        reading_id,
+                        "\nRead \"David singt vor Saul\"; next is \"Josuas Landtag\".\nmore detail",
+                        day(2026, 12, 3),
+                    )
+                    + quiet
+                    + long
+                    + note(long_id, &long_line, day(2026, 11, 20)),
+            )
+            .unwrap();
+            maintain_sources(&mut pile, &fixture.signer, &sources)
+                .await
+                .unwrap();
+            let observation = observe_snapshot(pile.snapshot().unwrap(), &sources).unwrap();
+            let query = observation.query(&observation.snapshot);
+            let horizons = render_native_horizons(&query.goals(), &|_| None).unwrap();
+            let lines: Vec<&str> = horizons.lines().collect();
+            let after = |id: Id| {
+                let at = lines
+                    .iter()
+                    .position(|line| line.starts_with(&format!("- [{}]", fmt_id(id))))
+                    .unwrap_or_else(|| panic!("{horizons}"));
+                lines.get(at + 1).copied()
+            };
+            assert_eq!(
+                after(reading_id),
+                Some("    newest note (3 Dec 2026): Read \"David singt vor Saul\"; next is \"Josuas Landtag\"."),
+                "{horizons}"
+            );
+            assert!(!horizons.contains("poem one"), "{horizons}");
+            assert!(!horizons.contains("more detail"), "{horizons}");
+            assert!(
+                after(quiet_id).is_none_or(|line| line.starts_with("- [")),
+                "{horizons}"
+            );
+            assert_eq!(
+                after(long_id),
+                Some(format!("    newest note (20 Nov 2026): {}…", "x".repeat(160)).as_str()),
+                "{horizons}"
+            );
             pile.close().unwrap();
         });
     }
