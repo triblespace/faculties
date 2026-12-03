@@ -10605,6 +10605,68 @@ mod tests {
         assert_eq!(config.faculties_binary().unwrap(), bin);
     }
 
+    /// A resident's next context is a new launch: its waiter runs the host's
+    /// installed `zooid`, so the next context pins the activated build, not
+    /// the one that launched the ended context. The ended context's own
+    /// settlement stays on the build that launched it. A host with no
+    /// installed `zooid` still gets its next context, from the launching
+    /// build.
+    #[test]
+    fn a_next_context_starts_from_the_installed_zooid_and_settlement_from_the_launching_build() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let f = fixture();
+        let dir = f.directory.path();
+        let fake_zooid = |bin: &Path, said: &str| {
+            std::fs::create_dir_all(bin).unwrap();
+            let file = bin.join("zooid");
+            std::fs::write(&file, format!("#!/bin/sh\necho \"{said} $*\"\n")).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            file
+        };
+        let installed = dir.join("installed");
+        let built = dir.join("releases").join("x").join("bin");
+        let installed_zooid = fake_zooid(&installed, "installed");
+        fake_zooid(&built, "launching");
+        let spawn = f.relaunch(|launch| {
+            launch.path = format!(
+                "{}:/usr/bin:/bin:{}",
+                installed.display(),
+                dir.join("bin").display()
+            );
+            launch.own_build_first(&built);
+        });
+        let launched = spawn.run(&f.request("Next context.")).unwrap();
+        let script = f.launcher.started.lock().unwrap()[0].script.clone();
+        let run_as = |arg: &str| {
+            let output = std::process::Command::new("/bin/bash")
+                .arg(&script)
+                .arg(arg)
+                .env_clear()
+                .output()
+                .unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let after = format!("{:x}", launched.run);
+        let next = run_as("next");
+        assert_eq!(
+            next,
+            format!("installed next-context {} --after {after}\n", launched.name),
+            "{}",
+            f.script(0)
+        );
+        let settle = run_as("settle");
+        assert!(
+            settle.starts_with(&format!("launching settle {} --run {after}", launched.name)),
+            "{settle}"
+        );
+        // Without an installed zooid the launching build starts it.
+        std::fs::remove_file(&installed_zooid).unwrap();
+        assert_eq!(
+            run_as("next"),
+            format!("launching next-context {} --after {after}\n", launched.name)
+        );
+    }
+
     #[test]
     fn a_launch_without_a_faculties_binary_starts_nothing() {
         let f = fixture();
