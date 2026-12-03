@@ -56,7 +56,7 @@ use crate::storage::{FactArchive, FactLag, FacultyStore};
 #[cfg(test)]
 use crate::collection_names::open_configured;
 #[cfg(test)]
-use triblespace::core::collection::{CollectionAttachment, CollectionMap};
+use triblespace::core::collection::{CollectionAttach, CollectionAttachment};
 use triblespace::core::collection::{CollectionRecord, CollectionStore};
 use triblespace::core::repo::BlobStoreMeta;
 
@@ -977,7 +977,7 @@ pub fn ensure_search_local_with_storage(
 /// budget. This is not an aggregate memory, dependency-I/O or time limit.
 /// Each pass permits one initial successful foundation whatever its size,
 /// so a search on a store whose index reaches nothing still
-/// leaves an attachment, and so a MAP record naming the index.
+/// leaves an attachment, and so an ATTACH record naming the index.
 ///
 /// Measured read-only on sky's pile, 2026-11-12 (lane
 /// attached-bm25-20261112), per search, with no Archive commit attached
@@ -998,7 +998,7 @@ pub const SEARCH_BUILD_BUDGET: u64 = 16 << 20;
 /// merges are descended; one initial oversized leaf can succeed.
 /// Missing dependencies stay pending;
 /// attempts and dependency/output sizes are not bounded by that input budget.
-/// Images and host-signed MAPs are
+/// Images and host-signed ATTACHes are
 /// persisted before the query. The query uses only the resulting stored
 /// cover; what the budget leaves out is reported as lag. This does not carry
 /// the source into a new merge, or force an oversized merged frontier through
@@ -1052,7 +1052,7 @@ pub(crate) fn search_views_within(
                 store.ensure_attached_limited(succinct, signer, limit).await,
             )
             .context("publish bounded Archive Succinct attachments")?;
-            // Normal upkeep selects afresh, seeing Succinct's published MAP.
+            // Normal upkeep selects afresh, seeing Succinct's published ATTACH.
             crate::storage::tolerate_own_lag(
                 store.ensure_attached_limited(rank9, signer, limit).await,
             )
@@ -2059,7 +2059,7 @@ mod tests {
     }
 
     /// A writer publishes its COMMITs and attaches each unit into the fact
-    /// pair (MAPs), but merges nothing, however many units it imports. A
+    /// pair (ATTACHes), but merges nothing, however many units it imports. A
     /// stored read, which does no upkeep, then reads every unit.
     #[test]
     fn a_writer_attaches_its_units_and_merges_nothing() {
@@ -2098,7 +2098,10 @@ mod tests {
             "two COMMITs per unit and the vocabulary's"
         );
         assert!(records.merges().is_empty(), "the writer merged");
-        assert!(!records.maps().is_empty(), "the writer attached nothing");
+        assert!(
+            !records.attaches().is_empty(),
+            "the writer attached nothing"
+        );
         drop(snapshot);
         reopened.close().unwrap();
 
@@ -2300,7 +2303,7 @@ mod tests {
             discovered_records(&store_snapshot).unwrap()
         };
         let maps = records
-            .maps()
+            .attaches()
             .iter()
             .filter(|map| map.node() == commit.data())
             .count();
@@ -2451,18 +2454,18 @@ mod tests {
             discovered_records(&store_snapshot).unwrap()
         };
         let map = records
-            .maps()
+            .attaches()
             .iter()
             .find(|map| map.attached() == raw_target.handle())
             .copied()
-            .expect("stored Archive raw-Succinct MAP");
-        // The MAP names its parent node by handle: the commit it stands for.
+            .expect("stored Archive raw-Succinct ATTACH");
+        // The ATTACH names its parent node by handle: the commit it stands for.
         let commit = records
             .commits()
             .iter()
             .find(|commit| commit.data() == map.node())
             .copied()
-            .expect("the MAP names an Archive commit");
+            .expect("the ATTACH names an Archive commit");
         let reader = pile.snapshot().unwrap();
         let input: Blob<SimpleArchive> = reader
             .get(Handle::<SimpleArchive>::from_hash(commit.data()))
@@ -2509,7 +2512,7 @@ mod tests {
             discovered_records(&store_snapshot).unwrap()
         };
         let maps = records
-            .maps()
+            .attaches()
             .iter()
             .filter(|map| map.attached() == target.handle())
             .count();
@@ -2654,7 +2657,7 @@ mod tests {
         let mut pile = open_pile_strict_as(&pile_path, signer.verifying_key()).unwrap();
         let records = discovered_records(&pile.snapshot().unwrap()).unwrap();
         let attached_nodes: BTreeSet<_> = records
-            .maps()
+            .attaches()
             .iter()
             .filter(|map| map.attached() == target.handle())
             .map(|map| map.node())
@@ -2712,7 +2715,7 @@ mod tests {
         let bm25_maps = |pile: &mut Pile| {
             let records = discovered_records(&pile.snapshot().unwrap()).unwrap();
             records
-                .maps()
+                .attaches()
                 .iter()
                 .filter(|map| map.attached() == target.handle())
                 .copied()
@@ -2799,7 +2802,7 @@ mod tests {
             let store_snapshot = pile.snapshot().unwrap();
             discovered_records(&store_snapshot)
                 .unwrap()
-                .maps()
+                .attaches()
                 .iter()
                 .filter(|map| map.attached() == target.handle())
                 .count()
@@ -2929,7 +2932,7 @@ mod tests {
         next.close().unwrap();
     }
 
-    /// A believed MAP whose attachment bytes are not here is not usable: the
+    /// A believed ATTACH whose attachment bytes are not here is not usable: the
     /// read descends past it, and maintenance builds the same attachment
     /// again, after which the read takes it.
     #[test]
@@ -2950,10 +2953,10 @@ mod tests {
             .unwrap();
         let output = archive_bm25::derive_element(&store_snapshot, input).unwrap();
         let output_data = Handle::<PortableBM25Blob>::to_hash(output.get_handle());
-        let pending = CollectionMap::sign(&signer, target.handle(), commit.data(), output_data);
+        let pending = CollectionAttach::sign(&signer, target.handle(), commit.data(), output_data);
         drop(output);
         drop(store_snapshot);
-        CollectionStore::insert(&mut pile, CollectionRecord::Map(pending)).unwrap();
+        CollectionStore::insert(&mut pile, CollectionRecord::Attach(pending)).unwrap();
         let before = pile.snapshot().unwrap();
         assert!(before
             .metadata(Handle::<PortableBM25Blob>::from_hash(output_data))
@@ -2985,11 +2988,11 @@ mod tests {
         };
         assert!(
             records
-                .maps()
+                .attaches()
                 .iter()
                 .filter(|map| map.attached() == target.handle())
                 .all(|map| *map == pending),
-            "the rebuilt attachment is the same deterministic MAP"
+            "the rebuilt attachment is the same deterministic ATTACH"
         );
         pile.close().unwrap();
     }

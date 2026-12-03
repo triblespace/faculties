@@ -97,7 +97,7 @@ impl SecretsCollection {
 
     /// Attach the source's current frontier into both encodings, Succinct
     /// first, without carrying the source. The store must be opened as
-    /// `signer`: only its host's MAPs are believed.
+    /// `signer`: only its host's ATTACHes are believed.
     pub async fn ensure<S>(self, store: &mut S, signer: &SigningKey) -> Result<S::Snapshot>
     where
         S: Store + CollectionStoreExt + AsyncBlobStoreAcquire + Send,
@@ -951,7 +951,7 @@ mod tests {
         (secret, commit, blobs)
     }
 
-    /// A replica believes only its own host's MAPs. Another key's
+    /// A replica believes only its own host's ATTACHes. Another key's
     /// attachments of a commit whose payload is not here read as nothing;
     /// the host attaches only nodes it holds, fetching nothing and recording
     /// no WANT, and once the payload arrives the host attaches the commit
@@ -989,7 +989,7 @@ mod tests {
             let attached = collection.ensure(&mut staging, &writer).await.unwrap();
             assert!(snapshot(attached, collection).unwrap().contains(secret));
 
-            // Replicate the writer's records, its MAPs among them, and its
+            // Replicate the writer's records, its ATTACHes among them, and its
             // attachments, but not the commit's payload.
             let realized = staging.snapshot().unwrap();
             let mut store = AcquiringStore::for_host(authority.verifying_key());
@@ -1011,7 +1011,10 @@ mod tests {
             let before = store.snapshot().unwrap();
             let records_before = before.records().unwrap().count();
             let read = snapshot(before, collection).unwrap();
-            assert!(!read.contains(secret), "another key's MAPs are not used");
+            assert!(
+                !read.contains(secret),
+                "another key's ATTACHes are not used"
+            );
             assert_eq!(
                 read.lag(),
                 SecretsLag {

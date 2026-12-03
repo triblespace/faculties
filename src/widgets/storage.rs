@@ -157,7 +157,7 @@ fn source_closure(sources: impl IntoIterator<Item = SourceKey>) -> BTreeSet<Sour
 /// its already-attached resident cover, and what the read took beside the
 /// cover: the residual foundations and unread support. A raw-only commit
 /// moves the token because it adds a known pending gap; raw payload arrival
-/// alone does not make that commit visible. A later stored MAP changes the
+/// alone does not make that commit visible. A later stored ATTACH changes the
 /// visible cover. It is a widget cache token, not a durable collection
 /// record or an authorization proof. Equivalent physical compaction may
 /// invalidate a cached projection, but computing the token never resolves
@@ -2137,7 +2137,7 @@ mod tests {
         assert_eq!(
             pile.snapshot().unwrap().records().unwrap().count(),
             before,
-            "ordinary Data observation must publish no MAP or merge"
+            "ordinary Data observation must publish no ATTACH or merge"
         );
         drop(
             pollster::block_on(crate::storage::ensure_downstream(

@@ -1084,9 +1084,9 @@ COMMIT-list facade.
 
 Maintenance receives the same existing durable signing key as COMMIT
 publication, and opens the store as that host. COMMIT and DERIVE foundations
-require WRITE admission. MERGE and MAP are host-local choices: the fold drives
+require WRITE admission. MERGE and ATTACH are host-local choices: the fold drives
 only its host's records over believed inputs, without a separate WRITE check;
-foreign MERGE and MAP records remain inert. Attached indexes have no independent
+foreign MERGE and ATTACH records remain inert. Attached indexes have no independent
 policy. Audit unfamiliar piles explicitly before accepting them as trusted
 local storage, whose record signatures are not reverified during replay.
 

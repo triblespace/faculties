@@ -3261,7 +3261,7 @@ mod tests {
 
     /// The first search on a store whose BM25 index reaches nothing builds
     /// the index's images and keeps them: the store's records then name the
-    /// index (a host-signed MAP), and the next search reads it with no
+    /// index (a host-signed ATTACH), and the next search reads it with no
     /// residual and builds nothing.
     #[test]
     fn the_first_search_keeps_its_index_and_the_next_reads_it() {
@@ -3336,7 +3336,7 @@ mod tests {
             "the first search indexed it all: {notes:?}"
         );
         assert!(first.contains("quasar needle"), "{first}");
-        // Kept: three MAPs, nothing left. Two of the three commits may map to
+        // Kept: three ATTACHes, nothing left. Two of the three commits may map to
         // one image (no text is the empty index), and a cover is a set.
         let (named, cover, residual) = observe();
         assert!(
@@ -3416,7 +3416,7 @@ mod tests {
         assert_eq!(lagging(), 2, "the attached index is left to its owner");
     }
 
-    /// The daemon's attached pass finds the BM25 index once a search's MAP
+    /// The daemon's attached pass finds the BM25 index once a search's ATTACH
     /// names it, and after new commits maintains it until a search has
     /// nothing left to build; with nothing new it does nothing.
     #[test]

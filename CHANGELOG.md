@@ -1162,7 +1162,7 @@ All notable changes to this project will be documented in this file.
   attachment yet is still read. `FactLag` counts the foundations each
   collection of the pair does not reach. Stores are opened as the signing key,
   whose MAPs are the only ones believed. The Archive BM25 mapping implements
-  `MapMapping`: a node holding a block that references a part it lacks is
+  `AttachMapping`: a node holding a block that references a part it lacks is
   refused and the block is represented at a merged node that holds both, but
   a node holding only some of a block's parts is indexed from those parts
   with nothing refused, so its law holds for covers whose nodes hold whole
