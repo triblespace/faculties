@@ -1457,7 +1457,11 @@ mod tests {
         let thread = text.find("`session/c-1`").expect(&text);
         assert!(pending < thread, "{text}");
         assert!(
-            text.contains("then `message_ack` each (by lusab-babad)"),
+            text.contains("Your previous context may already have read them"),
+            "{text}"
+        );
+        assert!(
+            text.contains("`message_ack` (by lusab-babad) marks one handled"),
             "{text}"
         );
         assert!(
@@ -1484,6 +1488,86 @@ mod tests {
         });
         assert!(unknown.contains("could not be read when this context started (store closed)"));
         assert!(unknown.contains("`session/c-1`"), "{unknown}");
+    }
+
+    /// What a zooid wakes into states its situation and what it can do,
+    /// never how to behave (JP, 3 Dec 2026: no hardcoded instructions,
+    /// "especially none that make you tool shaped"). Where an instruction
+    /// carried a fact, the fact stays.
+    #[test]
+    fn what_a_zooid_wakes_into_states_facts_not_instructions() {
+        let instructions = [
+            "Write memories as you go",
+            "Handle them before anything else",
+            "worth writing from it only",
+            "Read your inbox first",
+            "carry on with the brief",
+            "Do not arm a colony watcher",
+            "check it first",
+        ];
+        let base = PreviousContext {
+            name: "lusab-babad".to_owned(),
+            run: Id::new([7; 16]).unwrap(),
+            locators: vec!["session/c-1".to_owned()],
+            tail: None,
+            lived: None,
+            journal: JournalStop::None,
+            waiting: Waiting::Messages(vec![WaitingMessage::new(
+                Id::new([9; 16]).unwrap(),
+                "agent-cc",
+                "hello",
+            )]),
+        };
+        let unknown = PreviousContext {
+            waiting: Waiting::Unknown("store closed".to_owned()),
+            ..base.clone()
+        };
+        let mut texts = Vec::new();
+        for fed in [false, true] {
+            for by_files in [false, true] {
+                for previous in [None, Some(&base), Some(&unknown)] {
+                    texts.push(preamble(
+                        "lusab-babad",
+                        "tutor",
+                        false,
+                        fed,
+                        by_files,
+                        previous,
+                    ));
+                }
+            }
+        }
+        texts.push(agy_resume_prompt("lusab-babad", "tutor", "c-1"));
+        for text in &texts {
+            for instruction in instructions {
+                assert!(!text.contains(instruction), "{instruction}: {text}");
+            }
+        }
+        // The facts the instructions carried.
+        let hosted = preamble("lusab-babad", "tutor", false, false, false, None);
+        assert!(
+            hosted.contains("Once a context is ending, no tool runs any more."),
+            "{hosted}"
+        );
+        let waiting = previous_context_text(&base);
+        assert!(
+            waiting.contains("Your previous context may already have read them"),
+            "{waiting}"
+        );
+        assert!(
+            waiting.contains("`message_ack` (by lusab-babad) marks one handled"),
+            "{waiting}"
+        );
+        let unread = previous_context_text(&unknown);
+        assert!(
+            unread.contains("`orient_poll` (persona lusab-babad, peek true) reads it"),
+            "{unread}"
+        );
+        let resumed = agy_resume_prompt("lusab-babad", "tutor", "c-1");
+        assert!(
+            resumed.contains("`orient_poll` (persona lusab-babad, peek true) reads your inbox"),
+            "{resumed}"
+        );
     }
 
     #[test]

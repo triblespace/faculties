@@ -9121,7 +9121,7 @@ mod tests {
         assert!(!prompt.contains("# Recollection for this task"));
         assert!(at("started by agent-cc") < brief_at);
         assert!(prompt.trim_end().ends_with(brief));
-        assert!(prompt.contains("Do not arm a colony watcher"));
+        assert!(!prompt.contains("Do not arm a colony watcher"));
         assert!(launched.untinted.is_none() && launched.lexical_fallback.is_none());
         let ordinary = f.spawn.show(&launched.name).unwrap();
         assert!(ordinary.runs[0].lexical_fallback.is_empty());
