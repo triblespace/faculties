@@ -3897,6 +3897,62 @@ impl std::fmt::Display for NoStoredFactIndex {
 
 impl std::error::Error for NoStoredFactIndex {}
 
+/// [`stored_facts`] read for an answer: the facts the stored Rank9 index of
+/// `source` holds, and the source foundations it does not reach yet. With no
+/// index stored at all nothing was read through one, so the facts are empty
+/// and every foundation of the source is unread; a source without commits
+/// is then read completely, as empty. Like [`stored_facts`] this registers,
+/// attaches, ensures and maintains nothing.
+pub fn stored_facts_read<R>(
+    reader: &R,
+    source: Collection<SimpleArchive>,
+) -> Result<(FactArchive, Support<SimpleArchive>)>
+where
+    R: StoreRead + Clone,
+{
+    match stored_facts(reader, source) {
+        Ok(attached) => Ok(acquire_attached_facts_read(&attached)?.into_parts()),
+        Err(error) if error.downcast_ref::<NoStoredFactIndex>().is_some() => {
+            let observed = reader
+                .collection(source)
+                .context("observe the source collection")?;
+            let unread = observed
+                .support()
+                .context("resolve the source collection's foundations")?
+                .clone();
+            Ok((empty_facts()?, unread))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// [`stored_facts_read`] for a read whose answer a later write builds on:
+/// the facts only when the stored index reaches every foundation of
+/// `source`, and otherwise [`IncompleteAttachedRead`] naming the rest.
+pub fn stored_facts_complete<R>(
+    reader: &R,
+    source: Collection<SimpleArchive>,
+) -> Result<FactArchive>
+where
+    R: StoreRead + Clone,
+{
+    let (facts, unread) = stored_facts_read(reader, source)?;
+    if unread.is_empty() {
+        Ok(facts)
+    } else {
+        Err(IncompleteAttachedRead { unread }.into())
+    }
+}
+
+/// The facts of nothing: one empty shard, as an attached read over an empty
+/// cover answers.
+fn empty_facts() -> Result<FactArchive> {
+    let empty = succinctarchive_union::empty()
+        .try_from_blob()
+        .map_err(|error| anyhow!("read the empty fact archive: {error:?}"))?;
+    Ok(UnionArchive::new(vec![empty]))
+}
+
 /// Attach the parent's current frontier into an attached collection once if
 /// nothing lists it yet.
 ///

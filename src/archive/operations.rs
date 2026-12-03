@@ -305,9 +305,6 @@ use std::fmt::Write as _;
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
-use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
-use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
-use triblespace::core::collection::AttachedSnapshot;
 
 use crate::archive_agy::{self, ProjectionSummary as AgyProjectionSummary};
 use crate::archive_chatgpt::{self, ProjectionSummary as ChatGptProjectionSummary};
@@ -342,6 +339,7 @@ use triblespace::core::trible::Fragment;
 
 use anybytes::View;
 use triblespace::core::blob::encodings::succinctarchive::Rank9AcceleratedSuccinctArchiveBlob;
+use triblespace::core::collection::AttachedSnapshot;
 use triblespace::core::metadata;
 use triblespace::prelude::blobencodings::{RawBytes, UTF8String};
 use triblespace::prelude::inlineencodings::Handle;
@@ -349,7 +347,6 @@ use triblespace::prelude::{and, exists, find, pattern};
 use triblespace_search::tokens::hash_tokens;
 
 type PileSnapshot = AcquiringReader<FacultySnapshot>;
-type FactSnapshot = AttachedSnapshot<PileSnapshot, Rank9AcceleratedSuccinctArchiveBlob>;
 type TextHandle = Inline<Handle<UTF8String>>;
 type RawHandle = Inline<Handle<RawBytes>>;
 
@@ -364,28 +361,54 @@ struct ArchiveStorage<'a> {
 }
 
 struct ReplayView {
-    archive: FactSnapshot,
+    archive: archive_collection::StoredArchive,
     comb_facts: FactArchive,
 }
 
 impl ArchiveStorage<'_> {
-    /// The facts `observed` holds here, its unread foundations named beside
-    /// the answer on `out` (and kept for an error to carry). Bytes that are
-    /// here but form no archive still fail the read.
-    fn read_facts(&self, observed: &FactSnapshot, out: &mut Out<'_>) -> Result<FactArchive> {
+    /// The facts `observed` holds, its unread foundations named beside the
+    /// answer on `out` (and kept for an error to carry).
+    fn read_facts(
+        &self,
+        observed: &archive_collection::StoredArchive,
+        out: &mut Out<'_>,
+    ) -> Result<FactArchive> {
+        let notes = crate::storage::unread_foundations_note("Archive", observed.unread())
+            .into_iter()
+            .collect();
+        self.keep_notes(notes, out)?;
+        Ok(observed.facts().clone())
+    }
+
+    /// [`Self::read_facts`] over search's own observation, which its bounded
+    /// upkeep took. Bytes that are here but form no archive fail the read.
+    fn read_search_facts(
+        &self,
+        observed: &AttachedSnapshot<PileSnapshot, Rank9AcceleratedSuccinctArchiveBlob>,
+        out: &mut Out<'_>,
+    ) -> Result<FactArchive> {
         let mut notes = Vec::new();
         let facts = crate::storage::acquire_attached_facts_noted(observed, "Archive", &mut notes)?;
+        self.keep_notes(notes, out)?;
+        Ok(facts)
+    }
+
+    /// Name `notes` beside the answer on `out`, and keep them for an error.
+    fn keep_notes(&self, notes: Vec<String>, out: &mut Out<'_>) -> Result<()> {
         out.notes(&notes)?;
         if let Some(kept) = self.notes {
             kept.borrow_mut().extend(notes);
         }
-        Ok(facts)
+        Ok(())
     }
 
-    fn load(&self) -> Result<FactSnapshot> {
-        archive_collection::ensure_acquiring_with_storage(self.storage)
+    fn load(&self) -> Result<archive_collection::StoredArchive> {
+        archive_collection::stored_with_storage(self.storage)
     }
 
+    /// The Comb's cursors, strictly: a cursor update supersedes the cursor it
+    /// read, so a cursor the stored index does not reach refuses the read
+    /// rather than forking the track.
     fn load_comb(&self) -> Result<FactArchive> {
         self.storage.with_store(|store, signer, runtime| {
             let source = self.storage.open_collection_read(
@@ -394,33 +417,16 @@ impl ArchiveStorage<'_> {
                 signer.verifying_key(),
                 runtime,
             )?;
-            let pile = store;
-            let rank9 = runtime.block_on(async {
-                let succinct = pile
-                    .attach(source, simple_to_succinct())
-                    .context("register Succinct Comb cursor collection")?;
-                let rank9 = pile
-                    .attach(source, raw_to_rank9(succinct))
-                    .context("register Rank9 Comb cursor collection")?;
-                // The source is carried and its frontier attached; the strict
-                // read below refuses any cursor still left unattached.
-                crate::storage::tolerate_own_lag(pile.maintain_attached(succinct, signer).await)
-                    .context("maintain Succinct Comb cursor collection")?;
-                crate::storage::tolerate_own_lag(pile.maintain_attached(rank9, signer).await)
-                    .context("maintain Rank9 Comb cursor collection")?;
-                Ok::<_, anyhow::Error>(rank9)
-            })?;
-            let reader = AcquiringReader::new(pile.snapshot()?, runtime.clone());
-            // A cursor update supersedes the cursor it read, so a cursor held
-            // only in a foundation that is away refuses it rather than forking.
-            crate::storage::acquire_facts(&reader, rank9).context("read Comb cursor collection")
+            let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
+            crate::storage::stored_facts_complete(&reader, source)
+                .context("read the stored Comb index")
         })
     }
 
-    /// Attach Archive and its separate Comb cursor collection at one watermark.
-    ///
-    /// Both maintained views are observed through Archive's final immutable
-    /// store snapshot. Later payload reads keep that same boundary.
+    /// The Archive and its separate Comb cursor collection at one watermark,
+    /// both through their stored Rank9 indexes. The Archive is only read;
+    /// payload reads below keep the same boundary and never advance the
+    /// cursor boundary.
     fn load_replay(&self) -> Result<ReplayView> {
         self.storage.with_store(|store, signer, runtime| {
             let archive_source = self.storage.open_collection_read(
@@ -435,50 +441,15 @@ impl ArchiveStorage<'_> {
                 signer.verifying_key(),
                 runtime,
             )?;
-            let pile = store;
-            let (archive_rank9, comb_rank9) = runtime.block_on(async {
-                let archive_succinct = pile
-                    .attach(archive_source, simple_to_succinct())
-                    .context("register Succinct Archive fact collection")?;
-                let archive_rank9 = pile
-                    .attach(archive_source, raw_to_rank9(archive_succinct))
-                    .context("register Rank9 Archive fact collection")?;
-                let comb_succinct = pile
-                    .attach(comb_source, simple_to_succinct())
-                    .context("register Succinct Comb cursor collection")?;
-                let comb_rank9 = pile
-                    .attach(comb_source, raw_to_rank9(comb_succinct))
-                    .context("register Rank9 Comb cursor collection")?;
-
-                // Maintain locally, then freeze both views once. Foreground
-                // acquisition below fills only that snapshot's residual and
-                // queried bodies; it never advances the cursor boundary.
-                crate::storage::tolerate_own_lag(
-                    pile.maintain_attached(comb_succinct, signer).await,
-                )
-                .context("maintain Succinct Comb cursor collection")?;
-                crate::storage::tolerate_own_lag(pile.maintain_attached(comb_rank9, signer).await)
-                    .context("maintain Rank9 Comb cursor collection")?;
-                crate::storage::tolerate_own_lag(
-                    pile.maintain_attached(archive_succinct, signer).await,
-                )
-                .context("maintain Succinct Archive replay facts")?;
-                crate::storage::tolerate_own_lag(
-                    pile.maintain_attached(archive_rank9, signer).await,
-                )
-                .context("maintain Rank9 Archive replay facts")?;
-                Ok::<_, anyhow::Error>((archive_rank9, comb_rank9))
-            })?;
             let after = AcquiringReader::new(
-                pile.snapshot()
-                    .context("freeze maintained Archive replay snapshot")?,
+                store
+                    .snapshot()
+                    .context("freeze the Archive replay snapshot")?,
                 runtime.clone(),
             );
-            let archive = after
-                .attached_acquiring(archive_rank9)
-                .context("attach Archive replay facts")?;
-            let comb_facts = crate::storage::acquire_facts(&after, comb_rank9)
-                .context("read Comb cursor collection")?;
+            let comb_facts = crate::storage::stored_facts_complete(&after, comb_source)
+                .context("read the stored Comb index")?;
+            let archive = archive_collection::StoredArchive::read(after, archive_source)?;
             Ok(ReplayView {
                 archive,
                 comb_facts,
@@ -2114,7 +2085,7 @@ fn run_search(
             archive_collection::SEARCH_BUILD_BUDGET >> 20,
         ))?;
     }
-    let facts = storage.read_facts(&observed, out)?;
+    let facts = storage.read_search_facts(&observed, out)?;
     let query = index.query().context("prepare Archive BM25 query")?;
     // The documents are texts. Walk them best first and join each to the
     // nodes holding it; a node holding several hits is shown once, at its
@@ -2337,7 +2308,7 @@ fn run_replay(
     validate_persona(persona)?;
     let replay = storage.load_replay()?;
     let cursor = active_archive_cursor(&replay.comb_facts, REPLAY_STREAM, persona)?;
-    let facts = crate::storage::acquire_attached_facts(&replay.archive)?;
+    let facts = replay.archive.complete_facts()?.clone();
     let timeline = archive_collection::timeline(&facts, cursor)?.filter(|item| {
         with_tools
             || item.as_ref().map_or(true, |item| {
@@ -2452,6 +2423,107 @@ mod tests {
         archive_collection::ensure_succinct_index_with_storage(&fixture.storage)
             .unwrap()
             .source_elements
+    }
+
+    /// The resident maintainer's pass over the Archive: carries its source
+    /// into the stored fact pair, as `maintain-all` does on the hosts.
+    fn maintainer_pass(fixture: &Fixture) {
+        fixture
+            .storage
+            .with_store(|store, signer, runtime| {
+                let source = crate::collection_names::open_configured(
+                    store,
+                    archive_schema::DEFAULT_SCOPE_ID,
+                    signer.verifying_key(),
+                )?;
+                runtime
+                    .block_on(crate::storage::maintain_downstream(store, source, signer))
+                    .map(drop)
+            })
+            .unwrap();
+    }
+
+    /// Reads do no upkeep. The importer attaches its own unit, so a read
+    /// sees it at once; a commit that arrived with no upkeep, as one synced
+    /// from another host does, is the read's named lag, and no read writes a
+    /// byte. After the maintainer's pass the read reaches it.
+    #[test]
+    fn archive_reads_write_nothing_name_their_lag_and_recover_after_upkeep() {
+        let fixture = fixture();
+        let archive = Archive::with_storage(fixture.storage.clone());
+        archive
+            .import(
+                ImportSource::ChatGpt,
+                "conversations.json",
+                br#"[{"id":"stored-read","mapping":{"node":{"id":"node","parent":null,"message":{"id":"message","author":{"role":"user"},"content":{"content_type":"text","parts":["indexed by its importer"]}}}}}]"#.to_vec().into(),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        let observed = storage(&fixture).load().unwrap();
+        assert_eq!(observed.unread().len(), 0, "the importer attached its unit");
+        assert!(!projection_ids(&observed.facts().clone()).is_empty());
+        drop(observed);
+
+        let marker = triblespace::core::id::ufoid();
+        fixture
+            .storage
+            .with_pile(|pile, signer| {
+                let source = crate::collection_names::open_configured(
+                    pile,
+                    archive_schema::DEFAULT_SCOPE_ID,
+                    signer.verifying_key(),
+                )?;
+                pile.commit(
+                    source,
+                    signer,
+                    triblespace::prelude::entity! { &marker @ metadata::tag: &marker },
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let tagged = |facts: &FactArchive| {
+            find!(id: Id, pattern!(facts, [{ ?id @ metadata::tag: &marker }])).count()
+        };
+        let bytes = || fs::metadata(&fixture.pile).unwrap().len();
+        let before = bytes();
+        let observed = storage(&fixture).load().unwrap();
+        assert_eq!(
+            observed.unread().len(),
+            1,
+            "the unattached commit is the lag"
+        );
+        let mut printed = Vec::new();
+        let facts = storage(&fixture)
+            .read_facts(
+                &observed,
+                &mut Out::new(&mut |part| {
+                    printed.push(format!("{part:?}"));
+                    Ok(())
+                }),
+            )
+            .unwrap();
+        assert_eq!(tagged(&facts), 0);
+        assert!(
+            printed
+                .iter()
+                .any(|part| part.contains("could not be loaded")),
+            "{printed:?}"
+        );
+        drop((facts, observed));
+        run_list(
+            storage(&fixture),
+            10,
+            Reading::default(),
+            &mut Out::new(&mut |_| Ok(())),
+        )
+        .unwrap();
+        assert_eq!(storage(&fixture).load().unwrap().unread().len(), 1);
+        assert_eq!(bytes(), before, "a read wrote to the pile");
+
+        maintainer_pass(&fixture);
+        let observed = storage(&fixture).load().unwrap();
+        assert_eq!(observed.unread().len(), 0);
+        assert_eq!(tagged(&observed.facts().clone()), 1);
     }
 
     fn projection_ids(facts: &FactArchive) -> Vec<Id> {
@@ -2730,7 +2802,7 @@ mod tests {
         assert_eq!(archive_root_payloads(&fixture), 11);
 
         assert_eq!(
-            projection_ids(&storage(&fixture).load().unwrap().facts().unwrap()).len(),
+            projection_ids(&storage(&fixture).load().unwrap().facts().clone()).len(),
             7,
             "one receipt per message; envelopes store nothing"
         );
@@ -2749,7 +2821,7 @@ mod tests {
         run_import(storage(&fixture), &source, CliImportSource::ClaudeCode).unwrap();
         archive_root_payloads(&fixture);
         let before = storage(&fixture).load().unwrap();
-        let before_facts = before.facts().unwrap();
+        let before_facts = before.facts().clone();
         let receipts = projection_ids(&before_facts);
         assert_eq!(receipts.len(), 1);
         let receipt = receipts[0];
@@ -2773,7 +2845,7 @@ mod tests {
         run_import(storage(&fixture), &source, CliImportSource::ClaudeCode).unwrap();
         let enriched_payloads = archive_root_payloads(&fixture);
         let observed = storage(&fixture).load().unwrap();
-        let facts = observed.facts().unwrap();
+        let facts = observed.facts().clone();
         assert_eq!(projection_ids(&facts), receipts);
         assert!(exists!(pattern!(&facts, [{
             receipt @ archive_schema::source_projection::projects_to: block,
@@ -2841,7 +2913,7 @@ mod tests {
         run_import(storage(&fixture), &source, CliImportSource::ClaudeCode).unwrap();
         assert_eq!(archive_root_payloads(&fixture), 3);
         let archive = storage(&fixture).load().unwrap();
-        assert_eq!(projection_ids(&archive.facts().unwrap()).len(), 2);
+        assert_eq!(projection_ids(&archive.facts().clone()).len(), 2);
         drop(archive);
         let after_first = fs::metadata(&fixture.pile).unwrap().len();
 
@@ -2880,7 +2952,7 @@ mod tests {
         run_import(storage(&fixture), &second, CliImportSource::Codex).unwrap();
 
         let archive = storage(&fixture).load().unwrap();
-        let facts = archive.facts().unwrap();
+        let facts = archive.facts().clone();
         let ids = projection_ids(&facts);
         // A Codex receipt is keyed by its block, so both occurrences annotate
         // one receipt: two locators and two timestamps.
@@ -3044,7 +3116,7 @@ mod tests {
             "two COMMITs per path and the vocabulary's"
         );
         let archive = storage(&fixture).load().unwrap();
-        assert_eq!(projection_ids(&archive.facts().unwrap()).len(), 6);
+        assert_eq!(projection_ids(&archive.facts().clone()).len(), 6);
         drop(archive);
         let after_first = fs::metadata(&fixture.pile).unwrap().len();
 
@@ -3115,7 +3187,7 @@ mod tests {
         fs::write(&new, export("69aa-0000-83ab-new", "u-new", "a-new")).unwrap();
 
         assert!(appended(&chatgpt_outcome(&fixture, &old)) > 0);
-        let facts = storage(&fixture).load().unwrap().facts().unwrap();
+        let facts = storage(&fixture).load().unwrap().facts().clone();
         let blocks_before: BTreeSet<Id> = find!(
             block: Id,
             pattern!(&facts, [{ ?block @ metadata::tag: &archive_schema::block::KIND }])
@@ -3130,7 +3202,7 @@ mod tests {
         // The new ids and path land on the same blocks and receipts: the
         // re-export's commit holds its conversation id and path on the leaf.
         assert!(appended(&chatgpt_outcome(&fixture, &new)) > 0);
-        let facts = storage(&fixture).load().unwrap().facts().unwrap();
+        let facts = storage(&fixture).load().unwrap().facts().clone();
         let blocks_after: BTreeSet<Id> = find!(
             block: Id,
             pattern!(&facts, [{ ?block @ metadata::tag: &archive_schema::block::KIND }])
@@ -3178,7 +3250,7 @@ mod tests {
             "the earlier COMMITs stay"
         );
         let archive = storage(&fixture).load().unwrap();
-        assert_eq!(projection_ids(&archive.facts().unwrap()).len(), 2);
+        assert_eq!(projection_ids(&archive.facts().clone()).len(), 2);
         drop(archive);
 
         let (result, outcomes) = import_outcomes(&fixture, &[first, later]);
@@ -3479,7 +3551,7 @@ mod tests {
         let before = fs::metadata(&fixture.pile).unwrap().len();
 
         let archive = storage(&fixture).load().unwrap();
-        let facts = archive.facts().unwrap();
+        let facts = archive.facts().clone();
         let id = projection_ids(&facts)[0];
         assert!(
             render_projection(&facts, archive.snapshot(), id, Reading::default())
@@ -3583,7 +3655,7 @@ mod tests {
         drop(index);
 
         let archive = storage(&fixture).load().unwrap();
-        let facts = archive.facts().unwrap();
+        let facts = archive.facts().clone();
         let holders: BTreeSet<Id> = find!(
             block: Id,
             pattern!(&facts, [
@@ -4186,6 +4258,7 @@ mod tests {
             .unwrap();
             pile.commit(collection, &signer, self.fragment).unwrap();
             pile.close().unwrap();
+            maintainer_pass(fixture);
         }
     }
 
@@ -4262,7 +4335,7 @@ mod tests {
     /// forward walk withholds one at a time.
     fn assert_bulk_agrees(fixture: &Fixture) {
         let archive = storage(fixture).load().unwrap();
-        let facts = archive.facts().unwrap();
+        let facts = archive.facts().clone();
         let nodes: BTreeSet<Id> = find!(
             node: Id,
             pattern!(&facts, [{ ?node @ archive_schema::block::holds: _?fact }])
@@ -4304,7 +4377,7 @@ mod tests {
     /// The nodes holding `text`, as full hexadecimal ids.
     fn holders(fixture: &Fixture, text: &str) -> Vec<String> {
         let archive = storage(fixture).load().unwrap();
-        let facts = archive.facts().unwrap();
+        let facts = archive.facts().clone();
         find!(
             block: Id,
             pattern!(&facts, [
@@ -4516,7 +4589,7 @@ mod tests {
         let result = holder(&fixture, "Interrupted");
         let image = {
             let archive = storage(&fixture).load().unwrap();
-            let facts = archive.facts().unwrap();
+            let facts = archive.facts().clone();
             let mut images: Vec<String> = find!(
                 block: Id,
                 pattern!(&facts, [
@@ -4571,7 +4644,7 @@ mod tests {
         .unwrap();
         run_import(storage(&fixture), &source, CliImportSource::ClaudeCode).unwrap();
         let archive = storage(&fixture).load().unwrap();
-        let facts = archive.facts().unwrap();
+        let facts = archive.facts().clone();
         let joined = projection_ids(&facts)
             .into_iter()
             .find(|id| {
@@ -4701,7 +4774,7 @@ mod tests {
         fs::write(&source, lines).unwrap();
         run_import(storage(&fixture), &source, CliImportSource::ClaudeCode).unwrap();
         let archive = storage(&fixture).load().unwrap();
-        let facts = archive.facts().unwrap();
+        let facts = archive.facts().clone();
         let last = projection_ids(&facts)
             .into_iter()
             .find(|id| {
@@ -4875,7 +4948,7 @@ mod tests {
         run_import(storage(&fixture), &source, CliImportSource::ClaudeCode).unwrap();
 
         let archive = storage(&fixture).load().unwrap();
-        let facts = archive.facts().unwrap();
+        let facts = archive.facts().clone();
         let timeline =
             archive_collection::timeline_after(&facts, ArchiveTimelineCursor::AfterTime(i128::MIN))
                 .unwrap();
@@ -4988,9 +5061,10 @@ mod tests {
         .unwrap();
         pile.commit(collection, &signer, fragment).unwrap();
         pile.close().unwrap();
+        maintainer_pass(&fixture);
 
         let observed = storage(&fixture).load().unwrap();
-        let facts = observed.facts().unwrap();
+        let facts = observed.facts().clone();
         let rendered =
             render_projection(&facts, observed.snapshot(), projection, Reading::default()).unwrap();
         assert!(rendered.contains("one author"));
@@ -5116,6 +5190,7 @@ mod tests {
         .unwrap();
         pile.commit(collection, &signer, catalog).unwrap();
         pile.close().unwrap();
+        maintainer_pass(&fixture);
 
         let bodies = [
             "foreign modality body",

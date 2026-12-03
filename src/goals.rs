@@ -877,12 +877,10 @@ pub fn require_text_payloads(reader: &impl BlobStoreGet, facts: &TribleSet) -> R
 }
 
 /// Materialize the complete WRITE-authorized Goals collection through an
-/// already-open pile.
-///
-/// The view is the collection's facts, as they are: nothing is checked
-/// against a closed shape, and a text that is not resident is only a missing
-/// blob for whichever reader later asks for it.
-pub fn materialize_collection(
+/// already-open pile, for tests: the collection's facts, as they are.
+/// Readers go through the stored indexes ([`materialize_indexed_collection`]).
+#[cfg(test)]
+pub(crate) fn materialize_collection(
     pile: &mut Pile,
     signer: &SigningKey,
 ) -> Result<(TribleSet, PileSnapshot)> {

@@ -536,12 +536,9 @@ struct LoadedComb {
     comb: CombView,
 }
 
-/// The Comb read straight from its source collection: a few hundred cursor
-/// commits, unioned. No derived image stands between a cursor commit and
-/// the next call that asks for it, so nothing here waits on maintenance
-/// authority the signer may not hold.
+/// The Comb's cursor facts, read through its stored Rank9 index.
 struct CombView {
-    facts: TribleSet,
+    facts: FactArchive,
 }
 
 struct LoadedProvenance {
@@ -574,30 +571,32 @@ impl MemoryStorage<'_> {
         })
     }
 
+    /// The facts of `source` as its stored Rank9 index holds them, for a
+    /// read a write builds on: refused while the index does not reach every
+    /// foundation ([`crate::storage::stored_facts_complete`]).
     fn attach_collection(
-        collection: Collection<Rank9AcceleratedSuccinctArchiveBlob>,
+        source: Collection<blobencodings::SimpleArchive>,
         store_snapshot: &PileSnapshot,
         label: &str,
     ) -> Result<CollectionView> {
-        let facts = crate::storage::acquire_facts(store_snapshot, collection)
-            .with_context(|| format!("attach maintained {label} collection"))?;
+        let facts = crate::storage::stored_facts_complete(store_snapshot, source)
+            .with_context(|| format!("read the stored {label} index"))?;
         Ok(CollectionView {
             facts,
             reader: store_snapshot.clone(),
         })
     }
 
-    /// [`Self::attach_collection`] for an answer over what is here: the
-    /// foundations this observation could read, and the ones it could not,
-    /// so the caller can say so ([`note_unread`]).
+    /// [`Self::attach_collection`] for an answer over what is stored: the
+    /// facts the index holds, and the foundations it does not reach yet, so
+    /// the caller can say so ([`note_unread`]).
     fn attach_collection_read(
-        collection: Collection<Rank9AcceleratedSuccinctArchiveBlob>,
+        source: Collection<blobencodings::SimpleArchive>,
         store_snapshot: &PileSnapshot,
         label: &str,
     ) -> Result<(CollectionView, Support<blobencodings::SimpleArchive>)> {
-        let (facts, unread) = crate::storage::acquire_facts_read(store_snapshot, collection)
-            .with_context(|| format!("attach maintained {label} collection"))?
-            .into_parts();
+        let (facts, unread) = crate::storage::stored_facts_read(store_snapshot, source)
+            .with_context(|| format!("read the stored {label} index"))?;
         Ok((
             CollectionView {
                 facts,
@@ -607,34 +606,31 @@ impl MemoryStorage<'_> {
         ))
     }
 
-    fn load_memory_from_snapshot(
-        collection: Collection<Rank9AcceleratedSuccinctArchiveBlob>,
-        store_snapshot: &PileSnapshot,
-    ) -> Result<LoadedMemory> {
-        let memory = Self::attach_collection(collection, store_snapshot, "Memory")?;
-        Ok(LoadedMemory { memory })
-    }
-
-    /// Freeze maintained Memory alone, with the foundations the observation
-    /// could not load. Every view reads this and says what it omits; only a
-    /// write that supersedes what it saw calls [`Self::load`].
+    /// Memory alone, as stored, with the foundations its index does not
+    /// reach yet. Every view reads this and says what it omits; only a write
+    /// that supersedes what it saw calls [`Self::load`].
     fn load_read(&self) -> Result<(LoadedMemory, Support<blobencodings::SimpleArchive>)> {
         self.load_with(Self::attach_collection_read)
             .map(|(loaded, unread, _)| (loaded, unread))
     }
 
-    /// Freeze maintained Memory alone for ordinary commands.
+    /// Memory alone, as stored, refused while its index lags: for a write
+    /// that supersedes what it read.
     fn load(&self) -> Result<LoadedMemory> {
-        self.load_with(|collection, snapshot, label| {
-            Self::attach_collection(collection, snapshot, label).map(|view| (view, ()))
+        self.load_with(|source, snapshot, label| {
+            Self::attach_collection(source, snapshot, label).map(|view| (view, ()))
         })
         .map(|(loaded, (), _)| loaded)
     }
 
+    /// Read Memory through its stored Rank9 index, and only read: nothing is
+    /// registered, attached, ensured or maintained here. The writers'
+    /// `ensure_downstream` and the resident maintainer keep the index; what
+    /// it does not reach yet is the read's lag, refused or noted by `attach`.
     fn load_with<U>(
         &self,
         attach: impl FnOnce(
-            Collection<Rank9AcceleratedSuccinctArchiveBlob>,
+            Collection<blobencodings::SimpleArchive>,
             &PileSnapshot,
             &str,
         ) -> Result<(CollectionView, U)>,
@@ -644,82 +640,48 @@ impl MemoryStorage<'_> {
         triblespace::core::collection::CollectionHandle,
     )> {
         self.with_store(&[MEMORY_SCOPE_ID], |pile, signer, runtime| {
-            let (source, collection) = runtime.block_on(async {
-                let source = self.storage.open_collection_local(
-                    pile,
-                    MEMORY_SCOPE_ID,
-                    signer.verifying_key(),
-                )?;
-                let succinct = pile
-                    .attach(source, simple_to_succinct())
-                    .context("register Succinct Memory collection")?;
-                let collection = pile
-                    .attach(source, raw_to_rank9(succinct))
-                    .context("register Rank9 Memory collection")?;
-                // Read the resident target, not a complete historical root.
-                // Carry the source and attach its frontier; a commit left
-                // unattached is read from its own bytes.
-                crate::storage::tolerate_own_lag(pile.maintain_attached(succinct, signer).await)
-                    .context("maintain Succinct Memory collection")?;
-                crate::storage::tolerate_own_lag(pile.maintain_attached(collection, signer).await)
-                    .context("maintain Rank9 Memory collection")?;
-                Ok::<_, anyhow::Error>((source, collection))
-            })?;
+            let source = self.storage.open_collection_local(
+                pile,
+                MEMORY_SCOPE_ID,
+                signer.verifying_key(),
+            )?;
             let store_snapshot = AcquiringReader::new(
-                pile.snapshot()
-                    .context("freeze maintained Memory snapshot")?,
+                pile.snapshot().context("freeze the Memory snapshot")?,
                 runtime.clone(),
             );
-            let (memory, extra) = attach(collection, &store_snapshot, "Memory")?;
+            let (memory, extra) = attach(source, &store_snapshot, "Memory")?;
             Ok((LoadedMemory { memory }, extra, source.handle()))
         })
     }
 
-    /// Freeze Memory and Comb together for cursor transitions.
+    /// Memory and the Comb at one snapshot for cursor transitions, both read
+    /// strictly through their stored Rank9 indexes: a cursor update
+    /// supersedes the cursor it read, so a read that leaves anything out is
+    /// refused rather than forking a track.
     fn load_comb(&self) -> Result<LoadedComb> {
         self.with_store(
             &[MEMORY_SCOPE_ID, DEFAULT_COMB_SCOPE_ID],
             |pile, signer, runtime| {
-                let (memory_collection, comb_source) = runtime.block_on(async {
-                    let memory_source = self.storage.open_collection_local(
-                        pile,
-                        MEMORY_SCOPE_ID,
-                        signer.verifying_key(),
-                    )?;
-                    let memory_succinct = pile
-                        .attach(memory_source, simple_to_succinct())
-                        .context("register Succinct Memory collection")?;
-                    let memory_collection = pile
-                        .attach(memory_source, raw_to_rank9(memory_succinct))
-                        .context("register Rank9 Memory collection")?;
-                    let comb_source = self.storage.open_collection_local(
-                        pile,
-                        DEFAULT_COMB_SCOPE_ID,
-                        signer.verifying_key(),
-                    )?;
-                    crate::storage::tolerate_own_lag(
-                        pile.maintain_attached(memory_succinct, signer).await,
-                    )
-                    .context("maintain Succinct Memory collection")?;
-                    crate::storage::tolerate_own_lag(
-                        pile.maintain_attached(memory_collection, signer).await,
-                    )
-                    .context("maintain Rank9 Memory collection")?;
-                    Ok::<_, anyhow::Error>((memory_collection, comb_source))
-                })?;
+                let memory_source = self.storage.open_collection_local(
+                    pile,
+                    MEMORY_SCOPE_ID,
+                    signer.verifying_key(),
+                )?;
+                let comb_source = self.storage.open_collection_local(
+                    pile,
+                    DEFAULT_COMB_SCOPE_ID,
+                    signer.verifying_key(),
+                )?;
                 let store_snapshot = AcquiringReader::new(
                     pile.snapshot()
-                        .context("freeze maintained Memory and Comb snapshot")?,
+                        .context("freeze the Memory and Comb snapshot")?,
                     runtime.clone(),
                 );
-                let memory = Self::load_memory_from_snapshot(memory_collection, &store_snapshot)?;
-                // The Comb is read from its selected source; acquiring a payload
-                // never replaces its captured foundations with a newer frontier.
-                let facts = store_snapshot
-                    .collection_acquiring(comb_source)
-                    .context("observe Comb source collection")?
-                    .view::<TribleSet>()
-                    .context("read Comb source collection")?;
+                let memory = LoadedMemory {
+                    memory: Self::attach_collection(memory_source, &store_snapshot, "Memory")?,
+                };
+                let facts = crate::storage::stored_facts_complete(&store_snapshot, comb_source)
+                    .context("read the stored Comb index")?;
                 Ok(LoadedComb {
                     memory,
                     comb: CombView { facts },
@@ -728,9 +690,9 @@ impl MemoryStorage<'_> {
         )
     }
 
-    /// Freeze Memory, Cognition, and Archive from exactly one pile snapshot
-    /// for a coherent cross-scope provenance read, each read from what is
-    /// here, with a note for every collection that left something out.
+    /// Memory, Cognition and Archive from exactly one pile snapshot for a
+    /// coherent cross-scope provenance read, each through its stored index,
+    /// with a note for every collection whose index leaves something out.
     fn load_provenance(&self) -> Result<LoadedProvenance> {
         let scopes = [
             MEMORY_SCOPE_ID,
@@ -738,78 +700,30 @@ impl MemoryStorage<'_> {
             archive_schema::DEFAULT_SCOPE_ID,
         ];
         self.with_store(&scopes, |pile, signer, runtime| {
-            let (memory_collection, cognition_collection, archive_collection) =
-                runtime.block_on(async {
-                    let memory_source = self.storage.open_collection_local(
-                        pile,
-                        MEMORY_SCOPE_ID,
-                        signer.verifying_key(),
-                    )?;
-                    let cognition_source = self.storage.open_collection_local(
-                        pile,
-                        cognition_schema::DEFAULT_SCOPE_ID,
-                        signer.verifying_key(),
-                    )?;
-                    let archive_source = self.storage.open_collection_local(
-                        pile,
-                        archive_schema::DEFAULT_SCOPE_ID,
-                        signer.verifying_key(),
-                    )?;
-                    let memory_succinct = pile
-                        .attach(memory_source, simple_to_succinct())
-                        .context("register Succinct Memory collection")?;
-                    let memory_collection = pile
-                        .attach(memory_source, raw_to_rank9(memory_succinct))
-                        .context("register Rank9 Memory collection")?;
-                    let cognition_succinct = pile
-                        .attach(cognition_source, simple_to_succinct())
-                        .context("register Succinct Cognition collection")?;
-                    let cognition_collection = pile
-                        .attach(cognition_source, raw_to_rank9(cognition_succinct))
-                        .context("register Rank9 Cognition collection")?;
-                    let archive_succinct = pile
-                        .attach(archive_source, simple_to_succinct())
-                        .context("register Succinct Archive collection")?;
-                    let archive_collection = pile
-                        .attach(archive_source, raw_to_rank9(archive_succinct))
-                        .context("register Rank9 Archive collection")?;
-                    for (succinct, collection, label) in [
-                        (memory_succinct, memory_collection, "Memory"),
-                        (cognition_succinct, cognition_collection, "Cognition"),
-                        (archive_succinct, archive_collection, "Archive"),
-                    ] {
-                        crate::storage::tolerate_own_lag(
-                            pile.maintain_attached(succinct, signer).await,
-                        )
-                        .with_context(|| format!("maintain Succinct {label} collection"))?;
-                        crate::storage::tolerate_own_lag(
-                            pile.maintain_attached(collection, signer).await,
-                        )
-                        .with_context(|| format!("maintain Rank9 {label} collection"))?;
-                    }
-                    Ok::<_, anyhow::Error>((
-                        memory_collection,
-                        cognition_collection,
-                        archive_collection,
-                    ))
-                })?;
+            let mut sources = Vec::with_capacity(scopes.len());
+            for scope in scopes {
+                sources.push(self.storage.open_collection_local(
+                    pile,
+                    scope,
+                    signer.verifying_key(),
+                )?);
+            }
             let store_snapshot = AcquiringReader::new(
                 pile.snapshot()
-                    .context("freeze maintained Memory/Cognition/Archive snapshot")?,
+                    .context("freeze the Memory/Cognition/Archive snapshot")?,
                 runtime.clone(),
             );
             let mut unread = Vec::new();
-            let mut read = |collection, label| {
-                let (view, missing) =
-                    Self::attach_collection_read(collection, &store_snapshot, label)?;
+            let mut read = |source, label| {
+                let (view, missing) = Self::attach_collection_read(source, &store_snapshot, label)?;
                 unread.extend(crate::storage::unread_foundations_note(label, &missing));
                 Ok::<_, anyhow::Error>(view)
             };
             let memory = LoadedMemory {
-                memory: read(memory_collection, "Memory")?,
+                memory: read(sources[0], "Memory")?,
             };
-            let cognition = read(cognition_collection, "Cognition")?;
-            let archive = read(archive_collection, "Archive")?;
+            let cognition = read(sources[1], "Cognition")?;
+            let archive = read(sources[2], "Archive")?;
             Ok(LoadedProvenance {
                 memory,
                 cognition,
@@ -1016,8 +930,8 @@ fn search_hits(
     if query.is_empty() {
         bail!("memory search requires a query");
     }
-    let (loaded, (), collection) = storage.load_with(|collection, snapshot, label| {
-        MemoryStorage::attach_collection(collection, snapshot, label).map(|view| (view, ()))
+    let (loaded, (), collection) = storage.load_with(|source, snapshot, label| {
+        MemoryStorage::attach_collection(source, snapshot, label).map(|view| (view, ()))
     })?;
     Ok(crate::search::SourceRead {
         collection,
@@ -3954,10 +3868,12 @@ mod tests {
         assert_eq!(incomplete.unread.members().collect::<Vec<_>>(), vec![cold]);
     }
 
-    /// Bytes that are here and form no archive are a fault, not a gap: every
-    /// read fails loudly rather than answering without them.
+    /// A stored read never parses the source, so a malformed raw foundation
+    /// is pending to it like any other the index does not reach: the noted
+    /// read names it and the strict read refuses it as unread. Malformed
+    /// bytes in the selected attachment are a fault every read fails on.
     #[test]
-    fn memory_reads_fail_loudly_on_a_malformed_foundation() {
+    fn memory_names_a_raw_malformed_foundation_but_rejects_a_malformed_attachment() {
         let fixture = TestPile::new();
         let storage = fixture.storage();
         let memory = Memory::with_storage(fixture.storage.clone());
@@ -3969,25 +3885,152 @@ mod tests {
                 "2026-09-01T01:00:00",
             ),
         );
-        fixture
-            .storage
-            .with_pile(|pile, signer| {
-                let source = open_configured(pile, MEMORY_SCOPE_ID, signer.verifying_key())?;
-                crate::storage::residual_fixture::malformed(pile, source, signer)?;
-                Ok(())
-            })
+        let pending =
+            crate::storage::residual_fixture::malformed_in(&fixture.storage, MEMORY_SCOPE_ID);
+        let (_, unread) = storage.load_read().unwrap();
+        assert_eq!(
+            unread
+                .members()
+                .map(|handle| hex::encode(handle.raw))
+                .collect::<Vec<_>>(),
+            [pending.clone()]
+        );
+        let refused = storage
+            .load()
+            .err()
+            .expect("a strict read refuses the pending foundation");
+        assert!(
+            crate::storage::residual_fixture::refuses_incomplete(&refused, &pending),
+            "{refused:#}"
+        );
+        memory
+            .show(&format!("{warm:x}"), &mut Out::new(&mut |_| Ok(())))
             .unwrap();
+
+        crate::storage::residual_fixture::malformed_attachment_in(
+            &fixture.storage,
+            MEMORY_SCOPE_ID,
+        );
         let error = memory
             .show(&format!("{warm:x}"), &mut Out::new(&mut |_| Ok(())))
             .unwrap_err();
         assert!(
-            error
-                .downcast_ref::<crate::storage::IncompleteAttachedRead>()
-                .is_none(),
+            crate::storage::residual_fixture::is_fault(&error),
             "a fault is not an unread gap: {error:#}"
         );
         assert!(memory.context(&CoverOpts::plain(100_000)).is_err());
         assert!(storage.load_read().is_err());
+    }
+
+    /// What the resident maintainer does between a write and a read: carry
+    /// each source and attach it into everything attached to it. The test is
+    /// the maintainer here; reads never do this.
+    fn maintainer_pass(fixture: &TestPile, scopes: &[Id]) {
+        fixture
+            .storage
+            .with_store(|store, signer, runtime| {
+                for &scope in scopes {
+                    let source = open_configured(store, scope, signer.verifying_key())?;
+                    runtime.block_on(crate::storage::maintain_downstream(store, source, signer))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// Reads do no upkeep. A memory committed with no upkeep, as one synced
+    /// from another host arrives, is the read's named lag: the noted read
+    /// answers without it, the strict read refuses naming it, and neither
+    /// writes a byte. After the maintainer's pass both read it.
+    #[test]
+    fn memory_reads_write_nothing_name_their_lag_and_recover_after_upkeep() {
+        let fixture = TestPile::new();
+        let storage = fixture.storage();
+        let warm = publish_chunk(
+            storage,
+            text_draft(
+                "indexed by its writer",
+                "2026-09-01T00:00:00",
+                "2026-09-01T01:00:00",
+            ),
+        );
+        let cold = ufoid();
+        fixture
+            .storage
+            .with_pile(|pile, signer| {
+                let source = open_configured(pile, MEMORY_SCOPE_ID, signer.verifying_key())?;
+                pile.commit(source, signer, entity! { &cold @ metadata::tag: &cold })?;
+                Ok(())
+            })
+            .unwrap();
+        let tagged = |loaded: &LoadedMemory| {
+            find!(id: Id, pattern!(&loaded.memory.facts, [{ ?id @ metadata::tag: &cold }])).count()
+        };
+        let bytes = || std::fs::metadata(&fixture.pile).unwrap().len();
+        let before = bytes();
+
+        let (loaded, unread) = storage.load_read().unwrap();
+        assert_eq!(unread.len(), 1, "the unattached commit is the lag");
+        assert_eq!(
+            resolve_chunk_id(&loaded, &format!("{warm:x}")).unwrap(),
+            warm
+        );
+        assert_eq!(tagged(&loaded), 0);
+        let refused = storage.load().err().expect("a strict read refuses its lag");
+        let incomplete = refused
+            .downcast_ref::<crate::storage::IncompleteAttachedRead>()
+            .unwrap_or_else(|| panic!("{refused:#}"));
+        assert_eq!(incomplete.unread.len(), 1);
+        assert_eq!(
+            storage.load_read().unwrap().1.len(),
+            1,
+            "a read caught nothing up"
+        );
+        assert_eq!(bytes(), before, "a read wrote to the pile");
+
+        maintainer_pass(&fixture, &[MEMORY_SCOPE_ID]);
+        let (loaded, unread) = storage.load_read().unwrap();
+        assert!(unread.is_empty());
+        assert_eq!(tagged(&loaded), 1);
+        assert_eq!(tagged(&storage.load().unwrap()), 1);
+    }
+
+    /// The Comb is read through its stored Rank9 index, not unioned, and
+    /// strictly: a cursor commit the index does not reach refuses the read,
+    /// writes nothing, and is read once the maintainer has carried it.
+    #[test]
+    fn the_comb_is_read_through_its_stored_index() {
+        let fixture = TestPile::new();
+        let storage = fixture.storage();
+        let marker = ufoid();
+        fixture
+            .storage
+            .with_pile(|pile, signer| {
+                // Name Memory too, so the read below opens what exists.
+                open_configured(pile, MEMORY_SCOPE_ID, signer.verifying_key())?;
+                let source = open_configured(pile, DEFAULT_COMB_SCOPE_ID, signer.verifying_key())?;
+                pile.commit(source, signer, entity! { &marker @ metadata::tag: &marker })?;
+                Ok(())
+            })
+            .unwrap();
+        let bytes = || std::fs::metadata(&fixture.pile).unwrap().len();
+        let before = bytes();
+        let refused = match storage.load_comb() {
+            Ok(_) => panic!("a cursor read must refuse a Comb its index does not reach"),
+            Err(error) => error,
+        };
+        let incomplete = refused
+            .downcast_ref::<crate::storage::IncompleteAttachedRead>()
+            .unwrap_or_else(|| panic!("{refused:#}"));
+        assert_eq!(incomplete.unread.len(), 1);
+        assert_eq!(bytes(), before, "a cursor read wrote to the pile");
+
+        maintainer_pass(&fixture, &[DEFAULT_COMB_SCOPE_ID]);
+        let comb = storage.load_comb().unwrap();
+        assert_eq!(
+            find!(id: Id, pattern!(&comb.comb.facts, [{ ?id @ metadata::tag: &marker }])).count(),
+            1
+        );
     }
 
     #[test]
@@ -4022,6 +4065,7 @@ mod tests {
                     .collect::<Result<Vec<_>>>()
             })
             .unwrap();
+        maintainer_pass(&fixture, &scopes);
         let context = storage.load().unwrap();
         let comb = storage.load_comb().unwrap();
         let provenance = storage.load_provenance().unwrap();

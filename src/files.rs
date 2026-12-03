@@ -484,30 +484,6 @@ where
     Ok(fragment)
 }
 
-/// Materialize the complete WRITE-authorized Files collection through an already
-/// open pile.
-///
-/// Opening the scope introduces no second pile handle or lifecycle policy.
-/// The returned immutable reader is the same coherent snapshot which admitted
-/// the materialized facts.
-pub fn materialize_collection(
-    pile: &mut Pile,
-    signer: &SigningKey,
-) -> Result<(TribleSet, PileSnapshot)> {
-    let collection = open_configured(
-        pile,
-        crate::schemas::files::DEFAULT_SCOPE_ID,
-        signer.verifying_key(),
-    )?;
-    let store_snapshot = pile.snapshot().context("freeze Files store snapshot")?;
-    let facts = store_snapshot
-        .collection(collection)
-        .context("attach Files collection")?
-        .view::<TribleSet>()
-        .context("read Files collection")?;
-    Ok((facts, store_snapshot))
-}
-
 /// Publish one complete Files fragment through an already open pile.
 ///
 /// This is the Files-first boundary used by attachment producers. The signed

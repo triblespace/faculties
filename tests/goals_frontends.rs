@@ -16,8 +16,10 @@ use faculties::schemas::compass::{board, KIND_NOTE_ID, KIND_STATUS_ID};
 use faculties::storage::{
     carry_facts, initialize_signer, load_signer, open_pile_strict_as, publish_fragment,
 };
+use triblespace::core::collection::CollectionSnapshotExt;
 use triblespace::core::metadata;
 use triblespace::core::repo::pile::PileSnapshot;
+use triblespace::core::repo::SnapshotSource;
 use triblespace::prelude::*;
 
 struct Fixture {
@@ -51,9 +53,22 @@ impl Fixture {
     fn snapshot(&self) -> (TribleSet, PileSnapshot) {
         let signer = load_signer(&self.pile, Some(&self.key)).unwrap();
         let mut pile = Pile::open_as(&self.pile, signer.verifying_key()).unwrap();
-        let result = goals::materialize_collection(&mut pile, &signer).unwrap();
+        // The whole collection, as the test wrote it: a test may union it;
+        // the faculty reads through its stored indexes.
+        let collection = open_configured(
+            &mut pile,
+            faculties::schemas::compass::DEFAULT_SCOPE_ID,
+            signer.verifying_key(),
+        )
+        .unwrap();
+        let reader = pile.snapshot().unwrap();
+        let facts = reader
+            .collection(collection)
+            .unwrap()
+            .view::<TribleSet>()
+            .unwrap();
         pile.close().unwrap();
-        result
+        (facts, reader)
     }
 
     /// What the maintenance worker does between a write and a read: carry

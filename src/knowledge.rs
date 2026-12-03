@@ -1182,11 +1182,11 @@ impl FrontierModel {
     }
 }
 
-/// The complete Knowledge collection's facts, as they are, for migrations and
-/// tests: nothing is checked against a closed shape, and a text that is not
-/// resident is only a missing blob for whichever reader later asks for it.
-/// Durable application readers use [`query_snapshot`] instead.
-pub fn materialize_collection(
+/// The complete Knowledge collection's facts, as they are, for tests:
+/// nothing is checked against a closed shape. Readers use
+/// [`query_snapshot`] instead.
+#[cfg(test)]
+pub(crate) fn materialize_collection(
     pile: &mut Pile,
     signer: &SigningKey,
 ) -> Result<(TribleSet, PileSnapshot)> {

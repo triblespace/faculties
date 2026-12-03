@@ -29,6 +29,7 @@ use triblespace::core::blob::encodings::{simplearchive::SimpleArchive, UnknownBl
 use triblespace::core::blob::{Blob, IntoBlob};
 use triblespace::core::collection::{
     Collection, CollectionCommit, CollectionData, CollectionSnapshotExt, CollectionStoreExt,
+    Support,
 };
 use triblespace::core::inline::encodings::UnknownInline;
 use triblespace::core::inline::RawInline;
@@ -341,10 +342,14 @@ where
     /// rerunning the import inserts every record again, the present ones at
     /// no cost, and completes the unit.
     ///
-    /// Nothing here carries the collection or attaches its views. Every
-    /// read prepares what it reads (`maintain_attached` carries the source
-    /// first), and on hosts running `trible pile collection maintain-all`
-    /// over the Archive's Rank9 target both stay current in the background.
+    /// Then, as every faculty writer does after its commit, the unit is
+    /// attached into the Archive's Succinct and Rank9 fact indexes (no merge
+    /// is published), so a read, which never catches up on its own, sees it
+    /// on a host without a resident maintainer too. Hosts running
+    /// `trible pile collection maintain-all` over the Archive carry it in the
+    /// background. Only the fact pair: the Archive's BM25 index is not kept
+    /// by the writer, since attaching a large merged frontier into it is
+    /// unbounded (`search_views_within` and `archive index` keep it).
     pub fn commit_unit(&mut self) -> Result<UnitPublication> {
         self.publish_piece()?;
         let commits = std::mem::take(&mut self.pending);
@@ -352,9 +357,29 @@ where
             CollectionStore::insert(&mut self.pile, CollectionRecord::Commit(*commit))
                 .map_err(|error| anyhow!("insert an Archive piece COMMIT: {error}"))?;
         }
+        if !commits.is_empty() {
+            self.attach_facts()?;
+        }
         Ok(UnitPublication {
             pieces: std::mem::take(&mut self.pieces),
             commits,
+        })
+    }
+
+    /// Attach the source's frontier into the fact pair, registering and
+    /// seeding it first; a key that is not the store's host attaches nothing,
+    /// and a commit the mapping cannot represent stays the pair's lag.
+    fn attach_facts(&mut self) -> Result<()> {
+        let (succinct, rank9) =
+            crate::storage::attach_fact_indexes(&mut self.pile, self.collection)?;
+        let (pile, signer) = (&mut self.pile, &self.signer);
+        self.runtime.block_on(async {
+            crate::storage::tolerate_own_lag(pile.ensure_attached(succinct, signer).await)
+                .map_err(|error| {
+                    anyhow!("attach the unit into the Succinct Archive facts: {error}")
+                })?;
+            crate::storage::tolerate_own_lag(pile.ensure_attached(rank9, signer).await)
+                .map_err(|error| anyhow!("attach the unit into the Rank9 Archive facts: {error}"))
         })
     }
 
@@ -520,16 +545,83 @@ pub fn ensure_local_with_storage(
     })
 }
 
-/// Foreground observation. The caller retains its `Storage::scope` through
-/// its last payload read; the observation itself does not extend store life.
-pub(crate) fn ensure_acquiring_with_storage(
-    storage: &crate::storage::Storage,
-) -> Result<
-    AttachedSnapshot<
-        crate::storage::AcquiringReader<crate::storage::FacultySnapshot>,
-        Rank9AcceleratedSuccinctArchiveBlob,
-    >,
-> {
+/// The Archive at one snapshot as its stored Rank9 index holds it, and only
+/// read: nothing is registered, attached, ensured or maintained
+/// ([`crate::storage::stored_facts_read`]). The importer's own upkeep and the
+/// resident maintainer keep the index; the foundations it does not reach yet
+/// are [`Self::unread`], which each read refuses or notes. With no index
+/// stored yet the facts are empty and every foundation is unread, so an
+/// Archive nothing has been imported into reads, completely, as empty.
+pub(crate) struct StoredArchive {
+    snapshot: crate::storage::AcquiringReader<crate::storage::FacultySnapshot>,
+    source: Collection<SimpleArchive>,
+    facts: crate::storage::FactArchive,
+    unread: Support<SimpleArchive>,
+}
+
+impl StoredArchive {
+    /// Read `source` through its stored index at `snapshot`.
+    pub(crate) fn read(
+        snapshot: crate::storage::AcquiringReader<crate::storage::FacultySnapshot>,
+        source: Collection<SimpleArchive>,
+    ) -> Result<Self> {
+        let (facts, unread) = crate::storage::stored_facts_read(&snapshot, source)
+            .context("read the stored Archive facts")?;
+        Ok(Self {
+            snapshot,
+            source,
+            facts,
+            unread,
+        })
+    }
+
+    /// The snapshot the facts were read at, for the payloads they name.
+    pub(crate) fn snapshot(
+        &self,
+    ) -> &crate::storage::AcquiringReader<crate::storage::FacultySnapshot> {
+        &self.snapshot
+    }
+
+    /// The facts the stored index holds.
+    pub(crate) fn facts(&self) -> &crate::storage::FactArchive {
+        &self.facts
+    }
+
+    /// The foundations of the Archive the stored index does not reach.
+    pub(crate) fn unread(&self) -> &Support<SimpleArchive> {
+        &self.unread
+    }
+
+    /// The facts only if the stored index reaches every foundation, for a
+    /// read a write builds on; otherwise
+    /// [`crate::storage::IncompleteAttachedRead`] naming the rest.
+    pub(crate) fn complete_facts(&self) -> Result<&crate::storage::FactArchive> {
+        if self.unread.is_empty() {
+            Ok(&self.facts)
+        } else {
+            Err(crate::storage::IncompleteAttachedRead {
+                unread: self.unread.clone(),
+            }
+            .into())
+        }
+    }
+
+    /// Every foundation of the Archive at the snapshot.
+    #[cfg(test)]
+    pub(crate) fn support(&self) -> Support<SimpleArchive> {
+        self.snapshot
+            .collection(self.source)
+            .unwrap()
+            .support()
+            .unwrap()
+            .clone()
+    }
+}
+
+/// [`StoredArchive`] at the store's current snapshot. The caller retains its
+/// `Storage::scope` through its last payload read; the observation itself
+/// does not extend store life.
+pub(crate) fn stored_with_storage(storage: &crate::storage::Storage) -> Result<StoredArchive> {
     storage.with_store(|store, signer, runtime| {
         let source = storage.open_collection_read(
             store,
@@ -537,15 +629,10 @@ pub(crate) fn ensure_acquiring_with_storage(
             signer.verifying_key(),
             runtime,
         )?;
-        let (succinct, rank9) = crate::storage::attach_fact_indexes(store, source)?;
-        runtime.block_on(async {
-            crate::storage::tolerate_own_lag(store.maintain_attached(succinct, signer).await)?;
-            crate::storage::tolerate_own_lag(store.maintain_attached(rank9, signer).await)?;
-            Ok::<_, anyhow::Error>(())
-        })?;
-        crate::storage::AcquiringReader::new(store.snapshot()?, runtime.clone())
-            .attached_acquiring(rank9)
-            .context("attach frozen Archive facts")
+        StoredArchive::read(
+            crate::storage::AcquiringReader::new(store.snapshot()?, runtime.clone()),
+            source,
+        )
     })
 }
 
@@ -1938,11 +2025,11 @@ mod tests {
         assert_eq!(std::fs::metadata(&pile).unwrap().len(), length);
     }
 
-    /// A writer publishes COMMITs and nothing else: no MERGE and no MAP,
-    /// however many units it imports. The next read carries the source and
-    /// attaches its views, and reads every unit.
+    /// A writer publishes its COMMITs and attaches each unit into the fact
+    /// pair (MAPs), but merges nothing, however many units it imports. A
+    /// stored read, which does no upkeep, then reads every unit.
     #[test]
-    fn a_writer_leaves_carrying_to_the_reader() {
+    fn a_writer_attaches_its_units_and_merges_nothing() {
         use triblespace::core::collection::MERGE_FAN_IN;
 
         let directory = TempDir::new().unwrap();
@@ -1978,14 +2065,18 @@ mod tests {
             "two COMMITs per unit and the vocabulary's"
         );
         assert!(records.merges().is_empty(), "the writer merged");
-        assert!(records.maps().is_empty(), "the writer attached");
+        assert!(!records.maps().is_empty(), "the writer attached nothing");
         drop(snapshot);
         reopened.close().unwrap();
 
-        let observed = pollster::block_on(ensure_local(&pile, Some(&key))).unwrap();
+        let observed = stored_with_storage(&crate::storage::Storage::new(
+            pile.clone(),
+            Some(key.clone()),
+        ))
+        .unwrap();
         assert_eq!(observed.support().len(), 2 * units + 1);
-        assert!(observed.residual().is_empty());
-        assert_eq!(projection_ids(&observed.facts().unwrap()).len(), units);
+        assert!(observed.unread().is_empty());
+        assert_eq!(projection_ids(observed.facts()).len(), units);
     }
 
     #[derive(Clone, Debug, Eq, PartialEq)]
