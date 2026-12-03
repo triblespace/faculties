@@ -304,6 +304,64 @@ pub fn context_fill(calls: &[Call], window: u64) -> ContextFill {
     }
 }
 
+/// What an agy transcript shows about how its turns ended
+/// ([`turn_evidence`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TurnEvidence {
+    /// The context-limit hook ended a turn: a `SYSTEM_SDK` `ERROR_MESSAGE`
+    /// step whose error begins with [`CONTEXT_LIMIT_MARKER`], what agy writes
+    /// for the PreInvocation hook's terminate (runs 8118a74c and e90ba275,
+    /// 3 Dec 2026). A PreToolUse deny alone ends no turn and does not count.
+    pub hook_ended_turn: bool,
+    /// Background tasks it started that had not reported back by the
+    /// transcript's end, by task id: a `GENERIC` step saying "Tool is running
+    /// as a background task with task id: <id>", and no later
+    /// `SYSTEM_MESSAGE` from `sender=<id>`. Read from agy 1.5.x transcripts
+    /// on sky (3 Dec 2026); a completion the hook kept from being delivered
+    /// is not in the transcript, so such a task counts as unfinished here.
+    pub unfinished_tasks: Vec<String>,
+}
+
+const BACKGROUND_TASK: &str = "Tool is running as a background task with task id: ";
+
+/// [`TurnEvidence`] from the lines of an agy `transcript_full.jsonl`. Lines
+/// that are not JSON are skipped.
+pub fn turn_evidence<L: AsRef<str>>(lines: impl IntoIterator<Item = L>) -> TurnEvidence {
+    let mut evidence = TurnEvidence::default();
+    for line in lines {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line.as_ref()) else {
+            continue;
+        };
+        let content = value["content"].as_str().unwrap_or("");
+        match value["type"].as_str() {
+            Some("ERROR_MESSAGE")
+                if value["source"] == "SYSTEM_SDK"
+                    && value["error"]
+                        .as_str()
+                        .is_some_and(|error| error.starts_with(CONTEXT_LIMIT_MARKER)) =>
+            {
+                evidence.hook_ended_turn = true;
+            }
+            Some("GENERIC") => {
+                if let Some(rest) = content.split_once(BACKGROUND_TASK).map(|(_, rest)| rest) {
+                    let id: String = rest.chars().take_while(|c| !c.is_whitespace()).collect();
+                    if !id.is_empty() && !evidence.unfinished_tasks.contains(&id) {
+                        evidence.unfinished_tasks.push(id);
+                    }
+                }
+            }
+            Some("SYSTEM_MESSAGE") => evidence.unfinished_tasks.retain(|id| {
+                !content
+                    .split("sender=")
+                    .skip(1)
+                    .any(|sender| sender.split_whitespace().next() == Some(id.as_str()))
+            }),
+            _ => {}
+        }
+    }
+    evidence
+}
+
 /// How every message that ends a context at its limit begins. The
 /// PreInvocation hook ends the turn with it ([`hook_answer`]), agy writes
 /// it as its result's error and exits 3 (agy 1.5.20, probed on sky 29 Nov
@@ -730,6 +788,34 @@ fn system_step(text: &str) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The steps of run e90ba275's end (conversation c0c43eb4, 3 Dec 2026),
+    /// trimmed: a background task started, a finished one reported back, the
+    /// hook denied a tool call and then ended the turn.
+    #[test]
+    fn turn_evidence_reads_the_hooks_end_and_unreported_background_tasks() {
+        let lines = [
+            r#"{"step_index":124,"source":"MODEL","type":"GENERIC","status":"RUNNING","content":"Created At: x\nTool is running as a background task with task id: c-1/task-124\nTask Description: wait"}"#,
+            r#"{"step_index":126,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=t sender=c-1/task-124 priority=P content=done"}"#,
+            r#"{"step_index":146,"source":"MODEL","type":"GENERIC","status":"RUNNING","content":"Created At: x\nTool is running as a background task with task id: c-1/task-146\nTask Description: wait"}"#,
+            r#"{"step_index":148,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] timestamp=t sender=system priority=HIGH content=idle"}"#,
+            r#"{"step_index":152,"source":"MODEL","type":"GENERIC","status":"ERROR","content":"x","error":"tool call denied by pre-tool hook: zooid context limit: your context holds 392375"}"#,
+            "not json",
+        ];
+        let before_end = turn_evidence(lines);
+        assert_eq!(
+            before_end,
+            TurnEvidence {
+                hook_ended_turn: false,
+                unfinished_tasks: vec!["c-1/task-146".to_owned()],
+            },
+            "a deny alone ends no turn"
+        );
+        let end = r#"{"step_index":153,"source":"SYSTEM_SDK","type":"ERROR_MESSAGE","status":"DONE","error":"zooid context limit: your context holds 392375 of 512000 tokens"}"#;
+        let evidence = turn_evidence(lines.iter().copied().chain([end]));
+        assert!(evidence.hook_ended_turn);
+        assert_eq!(evidence.unfinished_tasks, ["c-1/task-146"]);
+    }
 
     /// One planner record in agy 1.5.17's shape (keys as written on sky,
     /// 25 Nov 2026; the numbers are what matters).

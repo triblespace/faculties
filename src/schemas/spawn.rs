@@ -123,13 +123,37 @@ pub const TAG_COMPACTED_RUN: Id = id_hex!("BB2B440593ED250B24048DB483CA1F39");
 /// Tag of a fed run whose agent did not exit after its feeder closed its
 /// input at the context limit, so the feeder asked for its unit to be
 /// stopped. Written only by the feeder, before it asks: settlement reads it
-/// however fast the stop ends the agent. Such an end is never clean, so no
-/// next context starts by itself (run e790ebeb, 1 to 3 Dec 2026, spun for
-/// 40 hours instead of exiting).
+/// however fast the stop ends the agent. Such an end is clean only when
+/// settlement recorded the context past its limit (`reached_its_limit`):
+/// then the stop only ended a process that could do nothing more, as in
+/// runs 8118a74c and e90ba275 (3 Dec 2026), where the hook had ended the
+/// turn and a background task kept agy waiting. Run e790ebeb (1 to 3 Dec
+/// 2026) spun for 40 hours instead of exiting; the stop bounds that.
 ///
 /// Minted with `trible genid` on 2026-12-03:
 /// `AF0350A01A22B52AB2E492E5443F186F`.
 pub const TAG_STOPPED_UNEXITED_RUN: Id = id_hex!("AF0350A01A22B52AB2E492E5443F186F");
+
+/// Tag of an agy run whose own part of its transcript shows its
+/// context-limit hook ending a turn: the PreInvocation hook's terminate,
+/// written by agy as a `SYSTEM_SDK` `ERROR_MESSAGE` step whose error begins
+/// with the hook's marker (`agy::turn_evidence`). Evidence of what happened
+/// in the conversation, not of how the process ended: agy's result is read
+/// for that ([`TAG_LIMIT_ENDED_RUN`]). Written only by settlement.
+///
+/// Minted with `trible genid` on 2026-12-03:
+/// `2FED7A9BA185ED5208C6DE7FE8BCA98C`.
+pub const TAG_HOOK_ENDED_TURN_RUN: Id = id_hex!("2FED7A9BA185ED5208C6DE7FE8BCA98C");
+
+/// Tag of an agy run whose own part of its transcript shows a background
+/// task it started that had not reported back by the transcript's end
+/// (`agy::turn_evidence`): agy does not exit while one runs. Read beside
+/// [`TAG_STOPPED_UNEXITED_RUN`], it says why the agent outlived its input.
+/// Written only by settlement.
+///
+/// Minted with `trible genid` on 2026-12-03:
+/// `F752048ADB05F5064CEF345198C74347`.
+pub const TAG_TASK_UNFINISHED_RUN: Id = id_hex!("F752048ADB05F5064CEF345198C74347");
 
 /// Tag of a declaration that is a despawn: the zooid at rest by its own
 /// word, or its spawner's, saying its purpose is fulfilled. An annotation

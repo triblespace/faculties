@@ -42,7 +42,8 @@ use crate::schemas::imagine::imagine as imagine_attrs;
 use crate::schemas::spawn::{
     spawn as attrs, DEFAULT_SCOPE_ID, KIND_OUTCOME, KIND_REQUEST, KIND_RUN, KIND_SPAWN,
     OUTCOME_ACCEPTED, OUTCOME_REFUSED, OUTCOME_RUNNING, OUTCOME_TERMINAL, TAG_COMPACTED_RUN,
-    TAG_LIMIT_ENDED_RUN, TAG_RESIDENT_RUN, TAG_STOPPED_UNEXITED_RUN,
+    TAG_HOOK_ENDED_TURN_RUN, TAG_LIMIT_ENDED_RUN, TAG_RESIDENT_RUN, TAG_STOPPED_UNEXITED_RUN,
+    TAG_TASK_UNFINISHED_RUN,
 };
 use crate::storage::{AcquiringReader, FactArchive, FacultySnapshot, Storage};
 
@@ -1370,9 +1371,15 @@ pub struct RunView {
     /// ([`reached_its_limit`]).
     pub compacted: bool,
     /// Its agent did not exit after its feeder closed its input, and the
-    /// feeder had its unit stopped ([`TAG_STOPPED_UNEXITED_RUN`]): never a
-    /// clean end.
+    /// feeder had its unit stopped ([`TAG_STOPPED_UNEXITED_RUN`]): a clean
+    /// end only past its recorded limit ([`stopped_at_its_limit`]).
     pub stopped_unexited: bool,
+    /// Its transcript shows its context-limit hook ending a turn
+    /// ([`TAG_HOOK_ENDED_TURN_RUN`]).
+    pub hook_ended_turn: bool,
+    /// Its transcript shows a background task that had not reported back
+    /// ([`TAG_TASK_UNFINISHED_RUN`]).
+    pub task_unfinished: bool,
 }
 
 /// A BLAKE3 digest as the pile stores it.
@@ -1704,7 +1711,8 @@ pub struct FeedRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FeedEnd {
     /// The context is past its limit: the agent's input is closed, so it ends
-    /// once its turn under way, if any, has ended. Nothing is asked of it.
+    /// once its turn under way, if any, has ended and no background task of
+    /// its runs. Nothing is asked of it.
     ContextOver,
     /// The zooid despawned during this context: its input is closed.
     Despawned,
@@ -1740,8 +1748,11 @@ fn process_alive(pid: u32) -> bool {
 /// call starts (PreInvocation ends the turn first), so what is left is the
 /// model call under way and agy's own shutdown: in every earlier rollover
 /// (log of 1 Dec 2026) the agent was gone within the minute its input
-/// closed. Five minutes is that several times over; past it, the agent is
-/// not ending, as run e790ebeb's 40 hours of empty error steps showed.
+/// closed. Five minutes is that several times over. An agy with a background
+/// task still running does not exit at all: it waits for the task, and when
+/// the task's completion cannot be delivered past the limit, it retries in a
+/// loop (runs 8118a74c and e90ba275, 3 Dec 2026; run e790ebeb's 40 hours of
+/// empty error steps).
 pub const INPUT_CLOSED_GRACE: Duration = Duration::from_secs(5 * 60);
 
 /// What a fed resident's feeder watches once it has closed the agent's
@@ -3870,6 +3881,22 @@ impl Spawn {
                             );
                             if fill.over {
                                 let mut observed = Fragment::empty();
+                                // What this run's own part of the transcript
+                                // shows of how its turns ended: the hook's
+                                // terminate, and background tasks that had
+                                // not reported back (agy waits for them, so
+                                // they can keep it from exiting).
+                                let evidence = super::agy::turn_evidence(own.lines());
+                                if evidence.hook_ended_turn {
+                                    observed += entity! { ExclusiveId::force_ref(&run) @
+                                        metadata::tag: TAG_HOOK_ENDED_TURN_RUN,
+                                    };
+                                }
+                                if !evidence.unfinished_tasks.is_empty() {
+                                    observed += entity! { ExclusiveId::force_ref(&run) @
+                                        metadata::tag: TAG_TASK_UNFINISHED_RUN,
+                                    };
+                                }
                                 // Past the limit: how large it was, and the
                                 // limit. A summarised context is usually
                                 // below it, and records only that it was
@@ -5350,7 +5377,9 @@ impl Spawn {
                     // Running out of context is no goodbye: the input
                     // closes and nothing is asked for. A turn under way is
                     // ended by the hooks; a context that crossed its limit as
-                    // a turn ended simply ends here.
+                    // a turn ended simply ends here. agy exits once its input
+                    // is closed and no background task of its runs; one that
+                    // does not is stopped ([`Spawn::outlive_input`]).
                     return Ok(FeedEnd::ContextOver);
                 }
                 // A zooid that despawned during this context, by its own word or
@@ -6422,6 +6451,14 @@ fn run_view<R: BlobStoreGet + ?Sized>(
             facts,
             [{ run @ metadata::tag: TAG_STOPPED_UNEXITED_RUN }]
         )),
+        hook_ended_turn: exists!(pattern!(
+            facts,
+            [{ run @ metadata::tag: TAG_HOOK_ENDED_TURN_RUN }]
+        )),
+        task_unfinished: exists!(pattern!(
+            facts,
+            [{ run @ metadata::tag: TAG_TASK_UNFINISHED_RUN }]
+        )),
         context_occupancy: counts(
             find!(
                 count: Inline<inlineencodings::U256BE>,
@@ -6578,9 +6615,25 @@ pub fn describe_end(run: &RunView) -> String {
         "ended, exit unknown".to_owned()
     };
     if run.stopped_unexited {
+        let hook = if run.hook_ended_turn {
+            "its context-limit hook ended its turn, but "
+        } else {
+            ""
+        };
+        let task = if run.task_unfinished {
+            " (a background task it started had not reported back)"
+        } else {
+            ""
+        };
+        if stopped_at_its_limit(run) {
+            return format!(
+                "{end}, ended at its context limit (a clean end): {hook}its agent did not exit \
+                 after its input closed{task}, so its feeder had its unit stopped"
+            );
+        }
         return format!(
-            "{end}, its agent did not exit after its input closed at its context limit, so its \
-             feeder had its unit stopped (not a clean end)"
+            "{end}, its agent did not exit after its input closed{task}, so its feeder had its \
+             unit stopped (not a clean end: its context is not recorded past its limit)"
         );
     }
     if run
@@ -6645,11 +6698,14 @@ fn lifecycle_text(local: bool, report: Option<TextHandle>, clean: bool, at_limit
 ///
 /// The other clean end is a confirmed context limit ([`ended_by_its_limit`]).
 /// Agy's hook and the hosted providers can report this as an error exit.
-/// A run whose agent its feeder had stopped is never clean, whatever its
-/// exit ([`TAG_STOPPED_UNEXITED_RUN`]).
+/// A run whose agent its feeder had stopped ([`TAG_STOPPED_UNEXITED_RUN`])
+/// is judged by its recorded context alone ([`stopped_at_its_limit`]),
+/// whatever its exit: the exit is the stop's.
 pub fn ended_clean(run: &RunView, local: bool) -> bool {
+    if run.stopped_unexited {
+        return stopped_at_its_limit(run);
+    }
     (run.exit_code == [0] || ended_by_its_limit(run))
-        && !run.stopped_unexited
         && run.signal.is_empty()
         && (local
             || !run
@@ -6667,6 +6723,20 @@ pub fn ended_by_its_limit(run: &RunView) -> bool {
         && run.exit_code.len() == 1
         && run.signal.is_empty()
         && reached_its_limit(run).is_ok()
+}
+
+/// A fed agy run whose feeder had its unit stopped after its input closed
+/// ([`TAG_STOPPED_UNEXITED_RUN`]), whose settlement recorded its context
+/// past its limit (or summarised): the context ended at its limit, by the
+/// same measure its hooks and feeder use, and the stop only ended a process
+/// that could do nothing more (no tool call runs and no model call starts
+/// past the limit). In runs 8118a74c and e90ba275 (3 Dec 2026) the hook had
+/// ended the turn and a background task kept agy from exiting. agy's
+/// interrupted result is never read as the hook's end
+/// ([`super::agy::ended_by_limit`]); this reads only what the transcript
+/// measured.
+pub fn stopped_at_its_limit(run: &RunView) -> bool {
+    run.stopped_unexited && !has_hosted_capacity_adapter(run) && reached_its_limit(run).is_ok()
 }
 
 /// Whether settlement recorded a context limit. Agy measures occupancy in
@@ -6812,7 +6882,7 @@ pub fn next_context_due(
         .iter()
         .rev()
         .take_while(|context| {
-            span(context).is_some_and(|seconds| seconds < QUICK_CONTEXT.as_secs_f64())
+            span(context).is_some_and(|seconds| quick_context(seconds, context.stopped_unexited))
         })
         .count();
     if quick >= QUICK_CONTEXTS {
@@ -6822,6 +6892,21 @@ pub fn next_context_due(
         ));
     }
     Ok(context)
+}
+
+/// Whether a context that lasted `seconds` counts toward [`QUICK_CONTEXTS`].
+/// A context whose feeder had its unit stopped lasted at least
+/// [`INPUT_CLOSED_GRACE`] longer than its conversation: that wait is the
+/// stop's, not the context's, so it is not counted, and a context that
+/// fills fast and is stopped every time still trips the guard.
+fn quick_context(seconds: f64, stopped: bool) -> bool {
+    let limit = QUICK_CONTEXT
+        + if stopped {
+            INPUT_CLOSED_GRACE
+        } else {
+            Duration::ZERO
+        };
+    seconds < limit.as_secs_f64()
 }
 
 /// What [`Spawn::next_context`] did.
@@ -14009,72 +14094,166 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_fed_agent_that_outlives_its_closed_input_is_stopped_and_not_relaunched() {
-        let f = fixture();
-        let first = agy_at_limit_without_result(&f, "spin-test");
-        // Past its limit: the feeder closes the agent's input.
-        let (end, _) = feed_once(&f.spawn, "spin-test", first.run, 5);
-        assert_eq!(end, FeedEnd::ContextOver);
-        let agent = spinning_agent(&first.report);
-        // The stop is requested only once the run says why: a stop that
-        // settles at once still finds the tag.
-        let (spawn, run) = (f.spawn.clone(), first.run);
+    /// Stop `agent`, a fed agy whose input its feeder closed at the
+    /// context limit and which did not exit, as `outlive_input` and systemd
+    /// do: the run is tagged before the stop, agy writes the hook's stale
+    /// error as interrupted and exits 1 (run e790ebeb's last report line,
+    /// 2 Dec 2026), and settlement runs.
+    fn stop_and_settle(f: &Fixture, name: &str, launched: &Launched, agent: Reaped) -> RunView {
+        let (spawn, run, owned) = (f.spawn.clone(), launched.run, name.to_owned());
         *f.launcher.before_stop.lock().unwrap() = Some(Box::new(move |_unit: &str| {
-            let view = spawn.show("spin-test").unwrap();
+            let view = spawn.show(&owned).unwrap();
             let run = view.runs.iter().find(|context| context.id == run).unwrap();
             assert!(run.stopped_unexited, "the stop came before the tag");
         }));
-        set_unit(&f, "active");
+        set_unit(f, "active");
         let ended = f
             .spawn
             .outlive_input(&watch(
-                "spin-test",
-                first.run,
+                name,
+                launched.run,
                 agent.0.id(),
                 Duration::from_millis(300),
             ))
             .unwrap();
         assert_eq!(ended, AgentEnd::Stopped);
-        assert_eq!(*f.launcher.stopped.lock().unwrap(), ["spawn-spin-test"]);
-        // systemd's stop: agy writes the hook's stale error as interrupted and exits 1.
+        assert_eq!(
+            *f.launcher.stopped.lock().unwrap(),
+            [format!("spawn-{name}")]
+        );
         drop(agent);
         let mut report = std::fs::OpenOptions::new()
             .append(true)
-            .open(&first.report)
+            .create(true)
+            .open(&launched.report)
             .unwrap();
         std::io::Write::write_all(
             &mut report,
             interrupted("zooid context limit: this context ends here").as_bytes(),
         )
         .unwrap();
-        set_unit(&f, "deactivating");
-        settle_as(&f, &first, Exit::from_systemd("exited", "1", "exit-code")).unwrap();
-        let run = newest_run(&f.spawn, &first);
+        set_unit(f, "deactivating");
+        settle_as(f, launched, Exit::from_systemd("exited", "1", "exit-code")).unwrap();
+        newest_run(&f.spawn, launched)
+    }
+
+    /// Runs 8118a74c and e90ba275 (3 Dec 2026): the hook ended the turn at
+    /// the limit, but a background task of agy's was still running, so agy
+    /// did not exit when its feeder closed its input, and the feeder had the
+    /// unit stopped. The context still ended at its limit, so this is a clean
+    /// end and the next context starts; the record says the agent was
+    /// stopped, and never that the interrupted result was the hook's end.
+    #[test]
+    fn a_fed_agent_stopped_after_its_input_closed_at_its_limit_goes_on() {
+        let f = fixture();
+        let first = agy_at_limit_without_result(&f, "spin-test");
+        // Past its limit: the feeder closes the agent's input.
+        let (end, _) = feed_once(&f.spawn, "spin-test", first.run, 5);
+        assert_eq!(end, FeedEnd::ContextOver);
+        let run = stop_and_settle(&f, "spin-test", &first, spinning_agent(&first.report));
         assert!(run.stopped_unexited);
         assert!(
             !run.limit_ended,
             "the stale hook error is not the hook's end"
         );
+        assert_eq!(run.context_occupancy, [400_000]);
+        assert!(ended_clean(&run, false), "{}", describe_end(&run));
+        let end = describe_end(&run);
+        assert!(end.contains("did not exit after its input closed"), "{end}");
+        assert!(end.contains("at its context limit (a clean end)"), "{end}");
+        // Not run e790ebeb's mislabel: the stop's interrupted result is not
+        // the hook's end.
+        assert!(!end.contains("context-limit hook"), "{end}");
+        assert_eq!(f.launcher.waiters.lock().unwrap().len(), 1);
+        set_unit(&f, "inactive");
+        let NextContext::Started(second) = next(&f, "spin-test", first.run).unwrap() else {
+            panic!("no next context started");
+        };
+        assert_eq!(newest_run(&f.spawn, &second).previous_context, [first.run]);
+    }
+
+    /// What the end says follows what the run's transcript shows: run
+    /// e90ba275's hook ended the turn at 10:01:28Z while its background task
+    /// task-146 was still running, so agy did not exit until it was stopped.
+    #[test]
+    fn a_stopped_end_says_what_its_transcript_shows() {
+        let f = fixture();
+        let mut request = named(&f, "Resident evidence going on.", "evidence-test", true);
+        request.provider = Provider::Agy;
+        let first = f.spawn.run(&request).unwrap();
+        let _ = std::fs::remove_file(&first.report);
+        let path = agy_transcript(
+            &agy_home_of(&f, "evidence-test"),
+            "c-1",
+            &[
+                agy_line(0, 0),
+                agy_line(1, 50_000),
+                r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"RUNNING","content":"Tool is running as a background task with task id: c-1/task-2\nTask Description: wait"}"#.to_owned(),
+                agy_line(3, 400_000),
+                r#"{"step_index":4,"source":"SYSTEM_SDK","type":"ERROR_MESSAGE","status":"DONE","error":"zooid context limit: your context holds 400000"}"#.to_owned(),
+            ],
+            "",
+        );
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() + Duration::from_secs(1))
+            .unwrap();
+        let run = stop_and_settle(&f, "evidence-test", &first, spinning_agent(&first.report));
+        assert!(run.hook_ended_turn && run.task_unfinished);
+        assert!(!run.limit_ended);
+        assert!(ended_clean(&run, false));
+        let end = describe_end(&run);
+        assert!(
+            end.contains("its context-limit hook ended its turn, but its agent did not exit")
+                && end.contains("(a background task it started had not reported back)"),
+            "{end}"
+        );
+    }
+
+    #[test]
+    fn a_stopped_context_is_quick_by_its_own_time_not_the_stops() {
+        let quick = QUICK_CONTEXT.as_secs_f64();
+        let grace = INPUT_CLOSED_GRACE.as_secs_f64();
+        assert!(quick_context(quick - 1.0, false));
+        assert!(!quick_context(quick + 1.0, false));
+        // A stopped context waited the grace before its stop.
+        assert!(quick_context(quick + grace - 1.0, true));
+        assert!(!quick_context(quick + grace + 1.0, true));
+    }
+
+    /// A stopped agent whose recorded context is below its limit did not end
+    /// at its limit: never a clean end, and no next context starts.
+    #[test]
+    fn a_fed_agent_stopped_below_its_limit_is_not_relaunched() {
+        let f = fixture();
+        let mut request = named(&f, "Resident below going on.", "below-test", true);
+        request.provider = Provider::Agy;
+        let first = f.spawn.run(&request).unwrap();
+        let _ = std::fs::remove_file(&first.report);
+        let path = agy_transcript(
+            &agy_home_of(&f, "below-test"),
+            "c-1",
+            &[agy_line(0, 0), agy_line(1, 50_000), agy_line(2, 100_000)],
+            "",
+        );
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() + Duration::from_secs(1))
+            .unwrap();
+        let run = stop_and_settle(&f, "below-test", &first, spinning_agent(&first.report));
+        assert!(run.stopped_unexited);
+        assert!(run.context_occupancy.is_empty());
         assert!(!ended_clean(&run, false), "{}", describe_end(&run));
         let end = describe_end(&run);
         assert!(end.contains("did not exit after its input closed"), "{end}");
-        // Not run e790ebeb's mislabel: "ended by its context-limit hook at
-        // its limit (a clean end)".
-        assert!(
-            !end.contains("(a clean end)") && !end.contains("context-limit hook"),
-            "{end}"
-        );
-        // No next context starts, and the spawner is told why.
+        assert!(!end.contains("(a clean end)"), "{end}");
         assert!(f.launcher.waiters.lock().unwrap().is_empty());
-        let told = f.told("spin-test");
+        let told = f.told("below-test");
         assert!(
             told.contains("Its next context does not start by itself")
                 && told.contains("did not exit after its input closed"),
             "{told}"
         );
         set_unit(&f, "inactive");
-        assert!(next(&f, "spin-test", first.run).is_err());
+        assert!(next(&f, "below-test", first.run).is_err());
     }
 
     #[test]
