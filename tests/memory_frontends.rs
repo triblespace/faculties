@@ -83,6 +83,21 @@ fn text(parts: &[Part]) -> String {
         })
         .collect()
 }
+/// A `memory_meta` output with its `written_at:` lines removed: the time a
+/// pile recorded its write is that pile's own observation.
+fn meta_without_written_at(parts: &[Part]) -> Vec<String> {
+    parts
+        .iter()
+        .map(|part| match part {
+            Part::Text { text } => text
+                .lines()
+                .filter(|line| !line.starts_with("written_at: "))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            other => format!("{other:?}"),
+        })
+        .collect()
+}
 /// The answer of an output whose other parts are notes about it.
 fn answer(parts: &[Part]) -> String {
     parts
@@ -747,9 +762,11 @@ fn image_by_file_id_and_by_path_store_what_the_byte_api_stores() {
     );
     assert_eq!(by_id.call("memory_show", json!({"selector": id})), shown);
     assert_eq!(by_path.call("memory_show", json!({"selector": id})), shown);
+    // Each pile records when its own write happened, so written_at may fall
+    // on different seconds; everything else in the meta must agree.
     assert_eq!(
-        by_id.call("memory_meta", json!({"selector": id})),
-        by_bytes.call("memory_meta", json!({"selector": id}))
+        meta_without_written_at(&by_id.call("memory_meta", json!({"selector": id}))),
+        meta_without_written_at(&by_bytes.call("memory_meta", json!({"selector": id})))
     );
     // On one pile, the second route stores the same memory, not a new one.
     let again = by_id.call("memory_image", json!({"when": RANGE, "path": image_path}));
