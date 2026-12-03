@@ -104,7 +104,7 @@ fn receipt_id(parts: &[Part]) -> String {
 const RANGE: &str = "2026-09-01T00:00:00..2026-09-02T00:00:00";
 
 #[test]
-fn distinct_reader_shows_warm_memory_without_writing_or_fetching_a_cold_root() {
+fn distinct_reader_writes_nothing_fetches_no_cold_root_and_names_what_it_cannot_believe() {
     use std::collections::BTreeSet;
     use std::process::Command;
 
@@ -127,7 +127,7 @@ fn distinct_reader_shows_warm_memory_without_writing_or_fetching_a_cold_root() {
     let reader_key = fixture.directory.path().join("reader.key");
     let reader = initialize_signer(&fixture.pile, Some(&reader_key)).unwrap();
     let storage = Storage::new(fixture.pile.clone(), Some(fixture.key.clone()));
-    let (source, cold, before, warm_id) = storage
+    let (source, warm, cold, before, warm_id) = storage
         .with_pile(|pile, owner| {
             assert_ne!(reader.verifying_key(), owner.verifying_key());
             let source = open(pile, DEFAULT_SCOPE_ID, owner.verifying_key())?;
@@ -178,7 +178,7 @@ fn distinct_reader_shows_warm_memory_without_writing_or_fetching_a_cold_root() {
             assert!(!source.writer_is_admitted(&snapshot, reader.verifying_key())?);
             assert_eq!(snapshot.wants()?.count(), 0);
             let before = snapshot.records()?.collect::<Result<Vec<_>, _>>()?;
-            Ok((source, cold, before, warm_id))
+            Ok((source, warm, cold, before, warm_id))
         })
         .unwrap();
 
@@ -197,20 +197,22 @@ fn distinct_reader_shows_warm_memory_without_writing_or_fetching_a_cold_root() {
         .env_remove("DRIVE_ENDPOINT")
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "memory show failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(output.stdout, b"already resident history\n");
+    // Reads do no upkeep, and a store believes only the MAPs its own key
+    // signed: the owner's index is not this reader's, and the reader no
+    // longer attaches one for itself. The read answers over nothing it can
+    // believe and names both foundations as unread, the warm one included.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(output.stdout.is_empty());
+    for unread in [warm, cold] {
+        assert!(stderr.contains(&hex::encode(unread.raw)), "{stderr}");
+    }
     storage
         .with_pile(|pile, _| {
             let after = pile.snapshot()?;
-            // Compare all native records, not just this collection's COMMITs.
-            // A key that opens the pile is the host of its own store, so its
-            // read may attach the warm commit under its own key -- MAPs no
-            // other key believes -- and nothing else: no COMMIT, MERGE or
-            // DERIVE, no want, and the cold root is never fetched.
+            // Compare all native records, not just this collection's COMMITs:
+            // the read wrote nothing at all, not even MAPs under its own key,
+            // registered no want, and never fetched the cold root.
             let before: BTreeSet<_> = before.into_iter().collect();
             let added: Vec<CollectionRecord> = after
                 .records()?
@@ -218,13 +220,7 @@ fn distinct_reader_shows_warm_memory_without_writing_or_fetching_a_cold_root() {
                 .into_iter()
                 .filter(|record| !before.contains(record))
                 .collect();
-            assert!(
-                added.iter().all(|record| matches!(record,
-                    CollectionRecord::Map(map)
-                        if map.public_key().raw == reader.verifying_key().to_bytes()
-                )),
-                "{added:?}"
-            );
+            assert!(added.is_empty(), "{added:?}");
             assert_eq!(after.wants()?.count(), 0);
             assert!(!after.contains_blob(cold)?);
             Ok(())
