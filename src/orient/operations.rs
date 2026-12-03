@@ -8147,7 +8147,7 @@ mod tests {
     fn resident_wake_keeps_standing_beliefs_and_prefers_its_own_work_on_rollover() {
         use clap::Parser;
 
-        let (fixture, key, own) = test_block_on(async {
+        let (fixture, key, own, other, successor) = test_block_on(async {
             let fixture = TestPile::new();
             let key = fixture.dir.join("orient.key");
             let signer = crate::storage::initialize_signer(&fixture.path, Some(&key)).unwrap();
@@ -8163,6 +8163,7 @@ mod tests {
                     .unwrap();
             let own = *ufoid();
             let other = *ufoid();
+            let other_writer = other;
             let piece = (crate::memory_cover::PIECE_NS / 1_000_000_000) as f64;
             let mut journal = Fragment::empty();
             for (text, start, end, writer) in [
@@ -8177,6 +8178,12 @@ mod tests {
                     256.0,
                     0.93 * piece + 256.0,
                     Some(own),
+                ),
+                (
+                    "Other distinct memory".into(),
+                    3.0 * piece + 10.0,
+                    3.0 * piece + 20.0,
+                    Some(other),
                 ),
                 (
                     "Legacy shared memory".into(),
@@ -8203,6 +8210,23 @@ mod tests {
                 }
             }
             pile.commit(memory.source, signer, journal).unwrap();
+            let people_source =
+                OrientSource::open(&routing, &mut pile, signer, RELATIONS_SCOPE_ID, "Relations")
+                    .await
+                    .unwrap();
+            let mut people = Fragment::empty();
+            for (person, label) in [(own, "astrolabe-keeper"), (other, "instrument-peer")] {
+                people += relations::person_fragment(
+                    person,
+                    relations::ProfileInput {
+                        label: label.to_owned(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .0;
+            }
+            pile.commit(people_source.source, signer, people).unwrap();
 
             let (mut wiki, signer_author) = knowledge_model::author_record(&signer.verifying_key());
             let (tag, cover_tag, _) = knowledge_model::tag_record("cover").unwrap();
@@ -8345,16 +8369,33 @@ mod tests {
             assert_eq!(first, unknown);
             assert_eq!(first, signer_only);
             pile.close().unwrap();
-            (fixture, key, own)
+            (fixture, key, own, other_writer, successor)
         });
-        let pairs = |preferred_author: Option<Id>| {
-            let author = preferred_author.map(|id| format!("{id:x}"));
+        let orient = |command: &[&str]| -> Result<String> {
             let mut argv = vec![
                 "orient",
                 "--pile",
                 fixture.path.to_str().unwrap(),
                 "--key",
                 key.to_str().unwrap(),
+            ];
+            argv.extend(command);
+            let cli = super::super::cli::Cli::try_parse_from(argv).unwrap();
+            let mut output = String::new();
+            super::super::cli::execute(
+                cli,
+                &mut Out::new(&mut |part| {
+                    let crate::out::Part::Text { text } = part else {
+                        bail!("expected wake text")
+                    };
+                    output.push_str(&text);
+                    Ok(())
+                }),
+            )?;
+            Ok(output)
+        };
+        let wake_pairs = |selection: &[&str]| {
+            let mut command = vec![
                 "--persona",
                 "not-an-attention-recipient",
                 "wake",
@@ -8366,23 +8407,17 @@ mod tests {
                 "--chars",
                 "2000",
             ];
+            command.extend(selection);
+            orient(&command)
+        };
+        let pairs = |preferred_author: Option<Id>| {
+            let author = preferred_author.map(|id| format!("{id:x}"));
+            let mut selection = Vec::new();
             if let Some(author) = &author {
-                argv.extend(["--preferred-author", author]);
+                selection.extend(["--preferred-author", author.as_str()]);
             }
-            let cli = super::super::cli::Cli::try_parse_from(argv).unwrap();
-            let mut output = String::new();
-            super::super::cli::execute(
-                cli,
-                &mut Out::new(&mut |part| {
-                    let crate::out::Part::Text { text } = part else {
-                        bail!("expected wake JSON lines")
-                    };
-                    output.push_str(&text);
-                    Ok(())
-                }),
-            )
-            .unwrap();
-            output
+            wake_pairs(&selection)
+                .unwrap()
                 .lines()
                 .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
                 .collect::<Vec<_>>()
@@ -8416,6 +8451,64 @@ mod tests {
                 );
             }
         }
+
+        // `--for` names the person whose recollections come forward: its
+        // label or hex resolves through Relations to the same preference.
+        let (own_hex, other_hex) = (format!("{own:x}"), format!("{other:x}"));
+        let preferred = wake_pairs(&["--preferred-author", &own_hex]).unwrap();
+        for selection in [
+            &["--for", "astrolabe-keeper"][..],
+            &["--for", &own_hex],
+            &["--for", "astrolabe-keeper", "--preferred-author", &own_hex],
+        ] {
+            assert_eq!(wake_pairs(selection).unwrap(), preferred, "{selection:?}");
+        }
+        assert_ne!(wake_pairs(&[]).unwrap(), preferred);
+        for shared in [
+            "Other distinct memory",
+            "Legacy shared memory",
+            "Relevant shared reading",
+        ] {
+            assert_eq!(
+                preferred.matches(shared).count(),
+                1,
+                "{shared}: {preferred}"
+            );
+        }
+        let refused = wake_pairs(&[
+            "--for",
+            "astrolabe-keeper",
+            "--preferred-author",
+            &other_hex,
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(
+            refused.contains(&own_hex) && refused.contains(&other_hex),
+            "{refused}"
+        );
+        // The report wake takes `--for` too, without a persona to record.
+        let report = orient(&[
+            "wake",
+            "--about",
+            "astrolabe",
+            "--chars",
+            "2000",
+            "--for",
+            "astrolabe-keeper",
+        ])
+        .unwrap();
+        // The CLI adds build diagnostics after the wake; the wake itself is
+        // the preferred-author render.
+        let wake = |report: &str| {
+            report
+                .split("\nMemory diagnostics")
+                .next()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(wake(&report), wake(&successor));
+        assert!(report.contains("Other distinct memory"), "{report}");
         if let Some(path) = std::env::var_os("FACULTIES_EXPORT_AUTHOR_WAKE_FIXTURE") {
             let path = PathBuf::from(path);
             fs::create_dir(&path).unwrap();

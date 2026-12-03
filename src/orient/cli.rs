@@ -176,6 +176,13 @@ enum Command {
             Id::from_hex(input).ok_or("expected one full nonzero 32-hex Relations ID")
         })]
         preferred_author: Option<Id>,
+        /// Bring this persona's own recollections forward: its Relations label
+        /// or 32-hex ID, resolved as `--persona` is and given to the same
+        /// ranking as `--preferred-author`. The shared cover stays; nothing is
+        /// recorded and no workspace is chosen by it. With `--preferred-author`
+        /// both must name the same person.
+        #[arg(long = "for", value_name = "PERSONA")]
+        recipient: Option<String>,
     },
     /// The Goals section of `orient wake`: priority-ranked doing and todo
     /// goals, then every not-done `horizon` goal, longest unmoved first.
@@ -434,6 +441,27 @@ fn chrono_duration_to_std(duration: ChronoDuration) -> Duration {
     }
 }
 
+/// The writer a wake prefers: `--for`'s persona, resolved as `--persona` is,
+/// or the `--preferred-author` ID installed callers pass. Both may be given
+/// when they name the same person.
+fn wake_author(
+    orient: &Orient,
+    recipient: Option<&str>,
+    explicit: Option<Id>,
+) -> Result<Option<Id>> {
+    let Some(recipient) = recipient else {
+        return Ok(explicit);
+    };
+    let resolved = orient.resolve_persona(recipient)?;
+    match explicit {
+        Some(explicit) if explicit != resolved => bail!(
+            "--for {recipient} names {resolved:x}, but --preferred-author names {explicit:x}; \
+             give one of them, or both naming the same person"
+        ),
+        _ => Ok(Some(resolved)),
+    }
+}
+
 pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
     let Some(command) = cli.command else {
         out.line(Cli::command().render_help().to_string())?;
@@ -490,7 +518,9 @@ pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
             about,
             keep_standing_beliefs,
             preferred_author,
+            recipient,
         } => {
+            let preferred_author = wake_author(&orient, recipient.as_deref(), preferred_author)?;
             // Diagnostics are about the memory selection, not part of any
             // pair, and stdout carries nothing but the pairs.
             let diagnostics = orient.wake_pairs(
@@ -521,18 +551,22 @@ pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
             todo_limit,
             pairs: false,
             about,
+            recipient,
             ..
-        } => orient.wake(
-            cli.persona.as_deref(),
-            &WakeOptions {
-                chars,
-                doing_limit,
-                todo_limit,
-                tint: about.map(|about| orient.topic(&about, chars)),
-                preferred_author: None,
-            },
-            out,
-        ),
+        } => {
+            let preferred_author = wake_author(&orient, recipient.as_deref(), None)?;
+            orient.wake(
+                cli.persona.as_deref(),
+                &WakeOptions {
+                    chars,
+                    doing_limit,
+                    todo_limit,
+                    tint: about.map(|about| orient.topic(&about, chars)),
+                    preferred_author,
+                },
+                out,
+            )
+        }
         Command::Poll { peek } => {
             let persona = cli.persona.as_deref().ok_or_else(|| {
                 anyhow!("poll requires a persona (pass --persona <label-or-hex> or set $PERSONA)")
