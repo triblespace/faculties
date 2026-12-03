@@ -36,7 +36,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
+#[cfg(test)]
 use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+#[cfg(test)]
 use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 use triblespace::core::collection::{Collection, CollectionCommit, CollectionStoreExt};
 use triblespace::core::metadata;
@@ -342,7 +344,11 @@ impl Posture {
     pub fn scan_path(&self, path: &Path, dry_run: bool) -> Result<ScanReport> {
         self.with_operation(|storage| cmd_scan(storage, path, dry_run))
     }
-    pub fn list(&self, options: ListOptions) -> Result<FindingList> {
+    /// The finding groups, read over what is here: the notes name each scan
+    /// or Decide foundation that could not be loaded. A finding a missing
+    /// Decide foundation settles is listed as unsettled; one a missing scan
+    /// holds is not listed. No check reads this.
+    pub fn list(&self, options: ListOptions) -> Result<Noted<FindingList>> {
         self.with_operation(|storage| {
             cmd_list(
                 storage,
@@ -374,7 +380,9 @@ impl Posture {
     ) -> Result<PolicyReceipt> {
         self.with_operation(|storage| cmd_vocab_release(storage, term, channel, why))
     }
-    pub fn vocab_list(&self, channel: Option<&str>) -> Result<Vec<VocabularyChannel>> {
+    /// The protected and released terms, read over what is here, with notes
+    /// as [`Self::coverage`] has them. Checks read the policy completely.
+    pub fn vocab_list(&self, channel: Option<&str>) -> Result<Noted<Vec<VocabularyChannel>>> {
         self.with_operation(|storage| cmd_vocab_list(storage, channel))
     }
     /// Explicit local-model work; unavailable without the local-embed feature.
@@ -2191,6 +2199,13 @@ impl PostureStorage<'_> {
 
     /// `complete` refuses a read that could not load every foundation;
     /// otherwise each view's notes name the ones it could not.
+    ///
+    /// Each collection is read through its stored Rank9 index, and only
+    /// read: nothing is registered, attached, ensured or maintained here.
+    /// The writers' `ensure_downstream` and the resident maintainer keep the
+    /// index; what it does not reach yet is the read's lag, refused
+    /// ([`crate::storage::stored_facts_complete`]) or noted
+    /// ([`crate::storage::stored_facts_read`]).
     fn load_scopes_read(
         &self,
         scopes: &[(Id, &str)],
@@ -2199,6 +2214,7 @@ impl PostureStorage<'_> {
         // Authority is loaded before storage is touched. Ordinary reads and
         // writes never mint an identity or substitute an ephemeral signer.
         self.storage.with_store(|store, signer, runtime| {
+            let mut sources = Vec::with_capacity(scopes.len());
             for (scope, _) in scopes {
                 self.storage.open_collection_read(
                     store,
@@ -2206,81 +2222,52 @@ impl PostureStorage<'_> {
                     signer.verifying_key(),
                     runtime,
                 )?;
+                sources.push(self.storage.open_collection_local(
+                    store,
+                    *scope,
+                    signer.verifying_key(),
+                )?);
             }
-            let pile = store;
-            let result = (|| {
-                // Register every descriptor before advancing the fact chains.
-                let mut succinct = Vec::with_capacity(scopes.len());
-                let mut rank9 = Vec::with_capacity(scopes.len());
-                for (scope, label) in scopes {
-                    let collection =
-                        self.storage
-                            .open_collection_local(pile, *scope, signer.verifying_key())?;
-                    let succinct_collection = pile
-                        .attach(collection, simple_to_succinct())
-                        .with_context(|| format!("register succinct Posture {label} collection"))?;
-                    let rank9_collection = pile
-                        .attach(collection, raw_to_rank9(succinct_collection))
-                        .with_context(|| format!("register Rank9 Posture {label} collection"))?;
-                    succinct.push(succinct_collection);
-                    rank9.push(rank9_collection);
-                }
-                // Carry each root and attach its frontier; a commit left
-                // unattached is read from its own bytes.
-                runtime.block_on(async {
-                    for (index, (_, label)) in scopes.iter().enumerate() {
-                        crate::storage::tolerate_own_lag(
-                            pile.maintain_attached(succinct[index], signer).await,
-                        )
-                        .with_context(|| format!("maintain succinct Posture {label} collection"))?;
-                        crate::storage::tolerate_own_lag(
-                            pile.maintain_attached(rank9[index], signer).await,
-                        )
-                        .with_context(|| format!("maintain Posture {label} collection"))?;
-                    }
-                    Ok::<_, anyhow::Error>(())
-                })?;
-
-                // Every logical view is attached through this one immutable
-                // post-maintenance watermark.
-                let reader = AcquiringReader::new(
-                    pile.snapshot()
-                        .context("freeze maintained Posture store snapshot")?,
-                    runtime.clone(),
-                );
-                scopes
-                    .iter()
-                    .zip(rank9)
-                    .map(|((_, label), collection)| {
-                        let mut notes = Vec::new();
-                        let facts = if complete {
-                            crate::storage::acquire_facts(&reader, collection)
-                        } else {
-                            crate::storage::acquire_facts_noted(
-                                &reader,
-                                collection,
-                                &format!("Posture {label}"),
-                                &mut notes,
-                            )
-                        }
-                        .with_context(|| format!("read maintained Posture {label} collection"))?;
-                        Ok(CollectionView {
-                            facts,
-                            reader: reader.clone(),
-                            notes,
+            // Every logical view is read through this one snapshot.
+            let reader = AcquiringReader::new(
+                store.snapshot().context("freeze the Posture snapshot")?,
+                runtime.clone(),
+            );
+            scopes
+                .iter()
+                .zip(sources)
+                .map(|((_, label), source)| {
+                    let label = format!("Posture {label}");
+                    let mut notes = Vec::new();
+                    let facts = if complete {
+                        crate::storage::stored_facts_complete(&reader, source)
+                    } else {
+                        crate::storage::stored_facts_read(&reader, source).map(|(facts, unread)| {
+                            notes.extend(crate::storage::unread_foundations_note(&label, &unread));
+                            facts
                         })
+                    }
+                    .with_context(|| format!("read the stored {label} index"))?;
+                    Ok(CollectionView {
+                        facts,
+                        reader: reader.clone(),
+                        notes,
                     })
-                    .collect()
-            })();
-            result
+                })
+                .collect()
         })
     }
 
-    fn scan_and_decide_views(&self) -> Result<(CollectionView, CollectionView)> {
-        let mut views = self.load_scopes(&[
-            (DEFAULT_SCAN_SCOPE_ID, "scan"),
-            (DEFAULT_DECISIONS_SCOPE_ID, "Decisions"),
-        ])?;
+    /// The scan and Decide views over what is here, for the findings
+    /// listing a person reads: each view's notes name what it omits.
+    fn scan_and_decide_views_read(&self) -> Result<(CollectionView, CollectionView)> {
+        let mut views = self.load_scopes_read(
+            &[
+                (DEFAULT_SCAN_SCOPE_ID, "scan"),
+                (DEFAULT_DECISIONS_SCOPE_ID, "Decisions"),
+            ],
+            false,
+        )?;
         let decisions = views.pop().expect("two requested Posture views");
         let scans = views.pop().expect("two requested Posture views");
         Ok((scans, decisions))
@@ -3521,8 +3508,27 @@ fn cmd_list(
     scan: Option<String>,
     examples: usize,
     all: bool,
+) -> Result<Noted<FindingList>> {
+    let (view, decisions) = storage.scan_and_decide_views_read()?;
+    let notes = view
+        .notes
+        .iter()
+        .chain(&decisions.notes)
+        .cloned()
+        .collect::<Vec<_>>();
+    match list_from(&view, &decisions, scan, examples, all) {
+        Ok(value) => Ok(Noted { value, notes }),
+        Err(error) => Err(crate::storage::with_unread_notes(error, &notes)),
+    }
+}
+
+fn list_from(
+    view: &CollectionView,
+    decisions: &CollectionView,
+    scan: Option<String>,
+    examples: usize,
+    all: bool,
 ) -> Result<FindingList> {
-    let (view, decisions) = storage.scan_and_decide_views()?;
     let want = parse_scan_id(scan.as_deref())?;
     if let Some(scan) = want {
         if !all_scan_ids(&view.facts).contains(&scan) {
@@ -4161,8 +4167,17 @@ fn cmd_vocab_release(
 fn cmd_vocab_list(
     storage: PostureStorage<'_>,
     channel: Option<&str>,
-) -> Result<Vec<VocabularyChannel>> {
-    let view = storage.policy_view()?;
+) -> Result<Noted<Vec<VocabularyChannel>>> {
+    let view = storage.load_scope_read(DEFAULT_POLICY_SCOPE_ID, "policy", false)?;
+    vocabulary_from(&view, channel)
+        .map(|value| Noted {
+            value,
+            notes: view.notes.clone(),
+        })
+        .map_err(|error| crate::storage::with_unread_notes(error, &view.notes))
+}
+
+fn vocabulary_from(view: &CollectionView, channel: Option<&str>) -> Result<Vec<VocabularyChannel>> {
     let wanted = channel.map(canonical_channel).transpose()?;
     let mut channels = Vec::new();
     for (id, handle) in find!(

@@ -238,15 +238,15 @@ fn execute_in(storage: &crate::storage::Storage, cli: Cli, out: &mut Out<'_>) ->
             examples,
             all,
             ids,
-        } => presentation::list(
-            &posture.list(ListOptions {
+        } => {
+            let list = posture.list(ListOptions {
                 scan: scan_id(scan.as_deref())?,
                 examples,
                 include_resolved: all,
-            })?,
-            ids,
-            out,
-        ),
+            })?;
+            out.notes(&list.notes)?;
+            presentation::list(&list, ids, out)
+        }
         Command::Coverage { scan } => {
             let coverage = posture.coverage(scan_id(scan.as_deref())?)?;
             out.notes(&coverage.notes)?;
@@ -266,7 +266,9 @@ fn execute_in(storage: &crate::storage::Storage, cli: Cli, out: &mut Out<'_>) ->
                 out,
             ),
             VocabCommand::List { channel } => {
-                presentation::vocabulary(&posture.vocab_list(channel.as_deref())?, out)
+                let channels = posture.vocab_list(channel.as_deref())?;
+                out.notes(&channels.notes)?;
+                presentation::vocabulary(&channels, out)
             }
         },
         Command::Exemplar {

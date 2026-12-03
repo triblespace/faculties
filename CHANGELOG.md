@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- Posture's reads are stored-only (goal 66b1b2d0). A read goes through each
+  scope's stored Rank9 index and registers, attaches, ensures and maintains
+  nothing; the writers already attach and seed through `ensure_downstream`,
+  and the maintainer does the rest. `posture list` and `posture vocab list`
+  are noted reads: they answer from the stored index and name what it does
+  not reach yet (`Posture::list` and `Posture::vocab_list` return `Noted`).
+  The checks that decide something stay strict and refuse a lagging index by
+  name: scan, the git hook, sweep, semantic, exemplar, and vocab add and
+  release. A test holds that such reads leave the pile byte for byte
+  unchanged, name an unattached scan as the listing's lag, refuse a vocab
+  add over an unattached term, and read both once `maintain_downstream` has
+  run.
+
 - `storage::stored_facts_read` with no stored index now names every
   foundation the source admits as unread, whether its bytes are here or not
   (goal 66b1b2d0). It used to name only the resident cover, so a source whose

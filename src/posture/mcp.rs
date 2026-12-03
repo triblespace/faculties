@@ -208,15 +208,13 @@ impl Faculty for Posture {
             }
             "posture_list" => {
                 let args: List = decode_arguments(arguments)?;
-                presentation::list(
-                    &self.operations.list(ListOptions {
-                        scan: scan_id(args.scan.as_deref())?,
-                        examples: args.examples,
-                        include_resolved: args.include_resolved,
-                    })?,
-                    true,
-                    out,
-                )
+                let list = self.operations.list(ListOptions {
+                    scan: scan_id(args.scan.as_deref())?,
+                    examples: args.examples,
+                    include_resolved: args.include_resolved,
+                })?;
+                out.notes(&list.notes)?;
+                presentation::list(&list, true, out)
             }
             "posture_coverage" => {
                 let args: Coverage = decode_arguments(arguments)?;
@@ -257,7 +255,9 @@ impl Faculty for Posture {
                 if let Some(channel) = &args.channel {
                     super::validate_channel(channel).map_err(invalid_arguments)?;
                 }
-                presentation::vocabulary(&self.operations.vocab_list(args.channel.as_deref())?, out)
+                let channels = self.operations.vocab_list(args.channel.as_deref())?;
+                out.notes(&channels.notes)?;
+                presentation::vocabulary(&channels, out)
             }
             "posture_exemplar" => {
                 let args: Exemplar = decode_arguments(arguments)?;

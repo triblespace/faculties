@@ -2207,8 +2207,9 @@ fn git_subprocess_errors_fail_closed() {
 /// A foundation is stranded on another host: the recorded scans and their
 /// coverage answer over what is here and name it, and a scan is still
 /// recorded, while every check that decides on the policy fails closed:
-/// a vocabulary foundation that is away refuses the audit and the listing
-/// of protected terms instead of passing with fewer terms.
+/// a vocabulary foundation that is away refuses the audit and a policy write
+/// instead of passing with fewer terms. The listings a person reads (the
+/// findings and the protected terms) answer and name what they omit.
 #[test]
 fn recorded_scans_read_but_checks_fail_closed_while_a_posture_foundation_is_away() {
     use crate::storage::residual_fixture::{
@@ -2238,10 +2239,29 @@ fn recorded_scans_read_but_checks_fail_closed_while_a_posture_foundation_is_away
     assert!(coverage.notes.iter().any(|note| note.contains(&scans_away)));
     let error = posture.coverage(Some(genid().id)).unwrap_err();
     assert!(format!("{error:#}").contains(&scans_away), "{error:#}");
+    let findings = posture.list(ListOptions::default()).unwrap();
+    assert!(
+        findings.notes.iter().any(|note| note.contains(&scans_away)),
+        "{:?}",
+        findings.notes
+    );
 
+    let vocabulary = posture.vocab_list(None).unwrap();
+    assert!(
+        vocabulary
+            .notes
+            .iter()
+            .any(|note| note.contains(&policy_away)),
+        "{:?}",
+        vocabulary.notes
+    );
     let refused =
         |error: anyhow::Error| assert!(refuses_incomplete(&error, &policy_away), "{error:#}");
-    refused(posture.vocab_list(None).unwrap_err());
+    refused(
+        posture
+            .vocab_add("another-term", "public", None)
+            .unwrap_err(),
+    );
     refused(
         posture
             .git(directory.path(), &["HEAD".to_owned()], "github-public")
