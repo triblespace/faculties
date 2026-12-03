@@ -342,8 +342,11 @@ fn import_paths_with_storage(
             )
             .with_context(|| format!("import {}", path.display()))?;
         }
-        // Each successful path committed its unit. On error the borrowed
-        // writer drops its unfinished staging; Storage closes the owner.
+        // Each successful path committed its unit; the import's end attaches
+        // them all into the fact indexes once. On error the borrowed writer
+        // drops its unfinished staging, its committed units are left to the
+        // next writer or the maintainer, and Storage closes the owner.
+        writer.end()?;
         Ok(())
     })
 }

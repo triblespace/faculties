@@ -176,7 +176,7 @@ impl Archive {
                 }
             };
             let summary = projection?;
-            let publication = writer.commit_unit()?;
+            let publication = writer.end()?;
             Ok(ImportReceipt {
                 summary,
                 publication,
@@ -198,7 +198,7 @@ impl Archive {
             for piece in pieces {
                 writer.stage(piece.fragment, piece.identity)?;
             }
-            writer.commit_unit()
+            writer.end()
         })
     }
 

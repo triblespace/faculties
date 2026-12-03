@@ -347,8 +347,9 @@ where
     /// no cost, and completes the unit.
     ///
     /// A unit is not attached into the fact indexes here: an import is one
-    /// write, and [`Self::close`] or [`Self::finish`] attaches everything it
-    /// inserted once, at its end (see [`Self::attach_facts`]).
+    /// write, and its end ([`Self::end`] for a writer over a borrowed store,
+    /// [`Self::close`] or [`Self::finish`] for one that owns its pile)
+    /// attaches everything it inserted once (see [`Self::attach_facts`]).
     pub fn commit_unit(&mut self) -> Result<UnitPublication> {
         self.publish_piece()?;
         let commits = std::mem::take(&mut self.pending);
@@ -363,6 +364,19 @@ where
             pieces: std::mem::take(&mut self.pieces),
             commits,
         })
+    }
+
+    /// End this write: publish the unit being staged, then attach everything
+    /// this writer inserted into the fact indexes, once. A writer over a
+    /// borrowed store calls it where its import ends; dropping the writer
+    /// instead leaves its units to the next writer's attach or the resident
+    /// maintainer, as a failed import does.
+    pub fn end(mut self) -> Result<UnitPublication> {
+        let publication = self.commit_unit()?;
+        if self.published {
+            self.attach_facts()?;
+        }
+        Ok(publication)
     }
 
     /// Attach the source's frontier into the fact pair, registering and

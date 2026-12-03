@@ -708,7 +708,8 @@ impl Archive {
                 no_symlink_components(&root.path)?;
                 if bound_path(&root.path)? != *observed { bail!("session root changed: {:?}", root.path); }
             }
-            drop(writer);
+            // The pass is one write: attach everything it inserted, once.
+            writer.end()?;
             // with_store closes one-shot storage, but shared owners deliberately
             // keep their store open. Progress requires an explicit flush in BOTH
             // cases, not an inference from the closure returning successfully.
