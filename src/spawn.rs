@@ -1022,6 +1022,10 @@ pub struct ScriptFacts<'a> {
     pub pile: &'a str,
     pub key: &'a str,
     pub path: &'a str,
+    /// The PATH the `next` waiter finds `zooid` on: the host's installed
+    /// one first, the launching build last
+    /// ([`operations::LaunchConfig::next_context_path`]).
+    pub next_path: &'a str,
     pub colony_env: Option<&'a str>,
     /// `TRIBLESPACE_COLLECTION_*` variable and value for every collection
     /// route the launch itself resolved. Exported after the colony file, so
@@ -1133,11 +1137,15 @@ pub fn unit_script(facts: &ScriptFacts<'_>) -> String {
     ));
     script.push_str("fi\n");
     // Run as `next` it is the waiter settlement starts when this context ended
-    // at its limit: in this unit's own environment (the routes, pile, key
-    // and PATH exported above, never the user manager's), it waits for this
-    // unit to be gone and then starts the zooid's next context.
+    // at its limit: in this unit's own environment (the routes, pile and key
+    // exported above, never the user manager's), it waits for this unit to be
+    // gone and then starts the zooid's next context. A next context is a new
+    // launch, so its `zooid` is the host's installed one, found on the PATH
+    // with the launching build last; settlement above stays on the build
+    // that launched this context.
     script.push_str(&format!(
-        "if [ \"${{1:-}}\" = next ]; then exec {} next-context {} --after {:x}; fi\n",
+        "if [ \"${{1:-}}\" = next ]; then PATH={}; exec {} next-context {} --after {:x}; fi\n",
+        q(facts.next_path),
         q(facts.spawn),
         q(facts.name),
         facts.run
@@ -1747,6 +1755,7 @@ mod tests {
             pile: "/p/self.pile",
             key: "/p/self.key",
             path: "/bin",
+            next_path: "/bin",
             colony_env: Some("/c/colony.env"),
             routes: &[(
                 "TRIBLESPACE_COLLECTION_SPAWN".to_owned(),
@@ -1792,7 +1801,7 @@ mod tests {
         // pinned routes, pile, key and PATH, before anything of the agent's.
         let next = script
             .find(&format!(
-                "if [ \"${{1:-}}\" = next ]; then exec zooid next-context lusab-babad --after {run:x}; fi\n"
+                "if [ \"${{1:-}}\" = next ]; then PATH=/bin; exec zooid next-context lusab-babad --after {run:x}; fi\n"
             ))
             .unwrap();
         let exported = script.find("export PILE=/p/self.pile").unwrap();
@@ -1836,6 +1845,7 @@ mod tests {
             pile: "/p/self.pile",
             key: "/p/self.key",
             path: "/usr/bin:/bin",
+            next_path: "/usr/bin:/bin",
             colony_env: None,
             routes: &[],
             agent: &[agent],
@@ -1890,6 +1900,7 @@ mod tests {
             pile: "/p/self.pile",
             key: "/p/self.key",
             path: "/bin",
+            next_path: "/bin",
             colony_env: None,
             routes: &[],
             agent: &["codex".to_owned(), "exec".to_owned(), "-".to_owned()],

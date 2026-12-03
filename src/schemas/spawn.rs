@@ -260,6 +260,12 @@ pub mod spawn {
         /// The optional semantic scorer failed and the worker used its lexical cue.
         /// The value describes the failure. Minted with `trible genid` on 2026-11-24.
         "41333785A26BD7647F89E83BE1979357" as lexical_fallback: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// The directory of the `zooid` build that launched the run, when it put
+        /// itself first on the zooid's PATH (a release generation's `bin`, or a
+        /// lane's target): which build a run, its settlement and the next
+        /// context's waiter ran, readable without reconstructing it. An
+        /// annotation. Minted with `trible genid` on 2026-12-03.
+        "228DB6EC16072C7BA72CF1C3BBCDC087" as launched_by: inlineencodings::Handle<blobencodings::UTF8String>;
         /// The Compass goal a spawn's brief was rendered from (`zooid goal`).
         /// Minted 2026-11-16.
         "FD3241C45361C64F87ED5A597F772BFF" as goal: inlineencodings::GenId;

@@ -356,6 +356,11 @@ pub struct LaunchConfig {
     /// the launch lacks.
     pub colony_env: Option<PathBuf>,
     pub path: String,
+    /// The directory of the build that launched the zooid, put first on
+    /// `path` by [`Self::own_build_first`]; `None` when nothing was put
+    /// there. A next context is started on the PATH without it first
+    /// ([`Self::next_context_path`]).
+    pub own_build: Option<String>,
     pub memory_max: String,
     /// The command settlement runs, found on `path` inside the unit.
     pub spawn: String,
@@ -492,6 +497,7 @@ impl LaunchConfig {
             secrets: "secrets".to_owned(),
             colony_env: Some(home.join(".config/triblespace/faculty-collections.env")),
             path,
+            own_build: None,
             memory_max: "24G".to_owned(),
             spawn: "zooid".to_owned(),
             faculties: PathBuf::from("faculties"),
@@ -537,6 +543,25 @@ impl LaunchConfig {
         {
             self.path = format!("{dir}:{}", self.path);
         }
+        self.own_build = Some(dir);
+    }
+
+    /// The PATH a zooid's next context is started on: `path` with the
+    /// launching build ([`Self::own_build`]) moved last. A next context is a
+    /// new launch, so the host's installed `zooid` starts it and the new
+    /// context then puts that build first, rather than the ended context's
+    /// build carrying itself forward for ever. A host without an installed
+    /// `zooid` still finds the launching build's.
+    pub fn next_context_path(&self) -> String {
+        let Some(own) = &self.own_build else {
+            return self.path.clone();
+        };
+        self.path
+            .split(':')
+            .filter(|dir| dir != own)
+            .chain([own.as_str()])
+            .collect::<Vec<_>>()
+            .join(":")
     }
 
     /// The codex model from `SPAWN_CODEX_MODEL`, the codex login file from
@@ -1304,6 +1329,8 @@ pub struct RunView {
     pub model_unset: Vec<String>,
     pub untinted: Vec<String>,
     pub lexical_fallback: Vec<String>,
+    /// The directory of the build that launched the run ([`attrs::launched_by`]).
+    pub launched_by: Vec<String>,
     /// The archived node(s) a local run continued its zooid's history from.
     pub resumes: Vec<Id>,
     /// The declaration(s) the run made true.
@@ -3467,6 +3494,7 @@ impl Spawn {
                 pile: &text(&pile),
                 key: &text(&key),
                 path: &launch.path,
+                next_path: &launch.next_context_path(),
                 colony_env: launch.colony_env.as_deref().map(text).as_deref(),
                 routes: &routes,
                 agent: &agent.argv,
@@ -3576,6 +3604,10 @@ impl Spawn {
                 record += entity! { ExclusiveId::force_ref(&run) @
                     crate::schemas::blockdag::source_projection::source_locator: locator,
                 };
+            }
+            if let Some(build) = &launch.own_build {
+                let build = record.put::<blobencodings::UTF8String, _>(build.clone());
+                record += entity! { ExclusiveId::force_ref(&run) @ attrs::launched_by: build };
             }
             if let Some(why) = &lexical_fallback {
                 record +=
@@ -6305,6 +6337,10 @@ fn run_view<R: BlobStoreGet + ?Sized>(
         lexical_fallback: texts(
             find!(handle: TextHandle, pattern!(facts, [{ run @ attrs::lexical_fallback: ?handle }])).collect(),
         ),
+        launched_by: texts(
+            find!(handle: TextHandle, pattern!(facts, [{ run @ attrs::launched_by: ?handle }]))
+                .collect(),
+        ),
         resumes: find!(node: Id, pattern!(facts, [{ run @ attrs::resumes: ?node }])).collect(),
         realises: find!(id: Id, pattern!(facts, [{ run @ attrs::realises: ?id }])).collect(),
         occurrence: find!(id: Id, pattern!(facts, [{ run @ attrs::occurrence: ?id }])).collect(),
@@ -7215,6 +7251,9 @@ fn show_run(out: &mut String, name: &str, run: &RunView, whole: bool) {
     for why in &run.untinted {
         writeln!(out, "  untinted recollection: {why}").unwrap();
     }
+    for build in &run.launched_by {
+        writeln!(out, "  launched by: {build}").unwrap();
+    }
     for why in &run.lexical_fallback {
         writeln!(
             out,
@@ -7531,6 +7570,7 @@ mod tests {
             secrets: "secrets".to_owned(),
             colony_env: Some(env),
             path: format!("/usr/bin:/bin:{}", directory.path().join("bin").display()),
+            own_build: None,
             memory_max: "24G".to_owned(),
             spawn: "zooid".to_owned(),
             faculties: PathBuf::from("faculties"),
@@ -10590,11 +10630,21 @@ mod tests {
         let home = Path::new("/h");
         let mut config = LaunchConfig::under_home(home);
         let installed = config.path.clone();
+        assert_eq!(config.next_context_path(), installed);
         config.own_build_first(Path::new("/g/releases/x/bin"));
         assert_eq!(config.path, format!("/g/releases/x/bin:{installed}"));
+        // A next context starts from the installed build, the launching one last.
+        assert_eq!(
+            config.next_context_path(),
+            format!("{installed}:/g/releases/x/bin")
+        );
         // Launching again from the same build does not stack it twice.
         config.own_build_first(Path::new("/g/releases/x/bin"));
         assert_eq!(config.path, format!("/g/releases/x/bin:{installed}"));
+        assert_eq!(
+            config.next_context_path(),
+            format!("{installed}:/g/releases/x/bin")
+        );
         // And `faculties` is then found in that build, not on the host.
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("faculties");
@@ -10636,6 +10686,11 @@ mod tests {
             launch.own_build_first(&built);
         });
         let launched = spawn.run(&f.request("Next context.")).unwrap();
+        // The run records the build that launched it.
+        assert_eq!(
+            newest_run(&spawn, &launched).launched_by,
+            [built.display().to_string()]
+        );
         let script = f.launcher.started.lock().unwrap()[0].script.clone();
         let run_as = |arg: &str| {
             let output = std::process::Command::new("/bin/bash")
