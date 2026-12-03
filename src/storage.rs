@@ -2725,6 +2725,61 @@ mod tests {
             .is_some());
     }
 
+    /// With no Rank9 index stored yet, every admitted foundation of the
+    /// source is the read's lag, including one whose bytes are not here: a
+    /// commit synced from another host before anything here attached it.
+    /// The noted read names it and the strict read refuses, rather than
+    /// answering over nothing as if complete.
+    #[test]
+    fn an_unindexed_source_names_every_admitted_foundation_even_one_away() {
+        use triblespace::core::repo::BlobStorePut;
+        let signer = SigningKey::from_bytes(&[7; 32]);
+        let mut source = MemoryRepo::for_host(signer.verifying_key());
+        let root = crate::collection_names::open(
+            &mut source,
+            crate::schemas::wiki::DEFAULT_SCOPE_ID,
+            signer.verifying_key(),
+        )
+        .unwrap();
+        let resident = source
+            .commit(root, &signer, entity! { metadata::tag: &id(10) })
+            .unwrap()
+            .data();
+        let away = source
+            .commit(root, &signer, entity! { metadata::tag: &id(11) })
+            .unwrap()
+            .data();
+        let full = source.snapshot().unwrap();
+        let mut local = MemoryRepo::for_host(signer.verifying_key());
+        for blob in full.blobs() {
+            let handle = blob.unwrap().handle;
+            if handle.raw != away.raw {
+                local
+                    .put::<UnknownBlob, _>(full.get::<anybytes::Bytes, _>(handle).unwrap())
+                    .unwrap();
+            }
+        }
+        for record in full.records().unwrap() {
+            local.insert(record.unwrap()).unwrap();
+        }
+        let frozen = local.snapshot().unwrap();
+        assert!(stored_facts(&frozen, root)
+            .err()
+            .unwrap()
+            .downcast_ref::<NoStoredFactIndex>()
+            .is_some());
+
+        let (_, unread) = stored_facts_read(&frozen, root).unwrap();
+        assert_eq!(unread.len(), 2);
+        assert!(unread.contains(resident.into()));
+        assert!(unread.contains(away.into()));
+        let error = stored_facts_complete(&frozen, root).err().unwrap();
+        let incomplete = error
+            .downcast_ref::<IncompleteAttachedRead>()
+            .unwrap_or_else(|| panic!("{error:#}"));
+        assert_eq!(incomplete.unread.len(), 2);
+    }
+
     #[test]
     fn the_attached_pair_maintains_a_shard_preserving_rank9_view() {
         let signer = SigningKey::from_bytes(&[7; 32]);
