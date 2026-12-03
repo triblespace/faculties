@@ -288,6 +288,26 @@ impl Orient {
             ))
         })
     }
+    /// [`Self::wake_pairs`] under the caller's cancellation and deadline.
+    pub fn wake_pairs_controlled(
+        &self,
+        options: &WakePairsOptions,
+        out: &mut Out<'_>,
+        control: triblespace::core::repo::async_store::AcquiringReadControl,
+    ) -> Result<Vec<String>> {
+        self.wake_pairs_borrowed(options, out, control, |_| {})
+    }
+    fn wake_pairs_borrowed(
+        &self,
+        options: &WakePairsOptions,
+        out: &mut Out<'_>,
+        control: triblespace::core::repo::async_store::AcquiringReadControl,
+        _equip: impl FnOnce(&mut crate::storage::BorrowedStore),
+    ) -> Result<Vec<String>> {
+        // RED stub: what main can do today.
+        let _ = control;
+        self.wake_pairs(options, out)
+    }
     /// Resolve the cue once before opening the store for a render. A missing
     /// model or index leaves the affected domain on its lexical reader.
     pub fn topic(&self, about: &str, chars: usize) -> WakeTint {

@@ -480,6 +480,196 @@ mod tests {
     use crate::storage::{initialize_signer, CollectionRoutes};
     use triblespace::core::collection::{AdmissionPolicy, CollectionPolicy};
 
+    /// One wake's complete text output and its diagnostics.
+    type WakeCapture = (Result<Vec<String>>, String);
+
+    fn capture_wake(wake: impl FnOnce(&mut Out<'_>) -> Result<Vec<String>>) -> WakeCapture {
+        let mut output = String::new();
+        let result = wake(&mut Out::new(&mut |part| {
+            if let Part::Text { text } = part {
+                output.push_str(&text);
+            }
+            Ok(())
+        }));
+        (result, output)
+    }
+
+    /// The pre-borrow path: the whole wake inside one Storage borrow.
+    fn whole_borrow_wake(storage: &Storage, options: &WakePairsOptions) -> (Vec<String>, String) {
+        let (result, output) = capture_wake(|out| {
+            storage.with_store(|store, signer, runtime| {
+                runtime.block_on(cmd_wake_pairs(storage, store, signer, options, None, out))
+            })
+        });
+        (result.unwrap(), output)
+    }
+
+    fn settled(capture: WakeCapture) -> (Vec<String>, String) {
+        (capture.0.unwrap(), capture.1)
+    }
+
+    fn commit_memory(storage: &Storage, text: &str) {
+        storage
+            .with_store(|store, signer, runtime| {
+                let memory = runtime.block_on(OrientSource::open(
+                    storage,
+                    store,
+                    signer,
+                    MEMORY_SCOPE_ID,
+                    "Memory",
+                ))?;
+                let at = |seconds| clock::point(Epoch::from_tai_seconds(seconds));
+                let (chunk, _) = crate::memory::chunk_fragment(crate::memory::ChunkDraft {
+                    content: crate::memory::ChunkDraftContent::Text(text.into()),
+                    start_at: at(1.0)?,
+                    end_at: at(2.0)?,
+                    tags: Default::default(),
+                    references: Default::default(),
+                    about_exec_result: None,
+                    about_archive_message: None,
+                    observed_at: Default::default(),
+                    aliases: Default::default(),
+                })?;
+                store.commit(memory.source, signer, chunk)?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn controlled_wake_cancelled_in_held_memory_maintenance_is_typed_and_retry_matches() {
+        let fixture = Fixture::new();
+        commit_memory(&fixture.storage, "An evening already remembered.");
+        let orient = Orient::with_storage(fixture.storage.clone());
+        let options = WakePairsOptions {
+            chars: 2048,
+            ..Default::default()
+        };
+        let whole = whole_borrow_wake(&fixture.storage, &options);
+        assert!(
+            whole.1.contains("An evening already remembered."),
+            "{}",
+            whole.1
+        );
+        let control = AcquiringReadControl::new(None);
+        let (hook, entered, release) =
+            crate::storage::registration_test::Rendezvous::at("Memory", "maintain Succinct");
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                capture_wake(|out| {
+                    orient.wake_pairs_borrowed(&options, out, control.clone(), |store| {
+                        store.registration = Some(hook)
+                    })
+                })
+            });
+            // Release on assertion unwind as well, before the scope joins.
+            let release = crate::storage::registration_test::Release(Some(release));
+            assert_eq!(
+                entered
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("the wake pauses in Memory maintenance outside any store borrow"),
+                "Memory"
+            );
+            assert!(!worker.is_finished());
+            // An independent operation on the same shared owner proceeds.
+            fixture
+                .storage
+                .try_with_store(|store, _, _| Ok(store.snapshot()?))
+                .unwrap()
+                .expect("a held wake step must not hold the shared Storage borrow");
+            control.cancel();
+            drop(release);
+            let (result, output) = worker.join().unwrap();
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<AcquiringReadInterrupted>(),
+                Some(&AcquiringReadInterrupted::Cancelled),
+                "{error:#}"
+            );
+            assert!(output.is_empty(), "an interrupted wake renders no pairs");
+        });
+        let retry = settled(capture_wake(|out| {
+            orient.wake_pairs_controlled(&options, out, AcquiringReadControl::new(None))
+        }));
+        assert_eq!(retry, whole);
+        assert_eq!(
+            settled(capture_wake(|out| orient.wake_pairs(&options, out))),
+            whole
+        );
+    }
+
+    #[test]
+    fn controlled_wake_keeps_deadline_typed_before_any_report() {
+        let fixture = Fixture::new();
+        let orient = Orient::with_storage(fixture.storage.clone());
+        let (result, output) = capture_wake(|out| {
+            orient.wake_pairs_controlled(
+                &WakePairsOptions::default(),
+                out,
+                AcquiringReadControl::new(Some(Instant::now())),
+            )
+        });
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<AcquiringReadInterrupted>(),
+            Some(&AcquiringReadInterrupted::DeadlineExceeded),
+            "{error:#}"
+        );
+        assert!(output.is_empty());
+    }
+
+    /// Short borrows let other writers land during a wake. What it renders
+    /// still comes from the one snapshot it freezes after its upkeep: a
+    /// Memory commit landing after Memory's upkeep is named as unread, never
+    /// silently mixed in, and the next wake carries and shows it.
+    #[test]
+    fn controlled_wake_reads_one_snapshot_and_names_a_commit_landing_after_its_upkeep() {
+        let fixture = Fixture::new();
+        let orient = Orient::with_storage(fixture.storage.clone());
+        let options = WakePairsOptions {
+            chars: 4096,
+            ..Default::default()
+        };
+        let late = "A memory written while the wake was reading.";
+        let (hook, entered, release) =
+            crate::storage::registration_test::Rendezvous::at("Knowledge", "maintain Succinct");
+        let (diagnostics, output) = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                capture_wake(|out| {
+                    orient.wake_pairs_borrowed(
+                        &options,
+                        out,
+                        AcquiringReadControl::new(None),
+                        |store| store.registration = Some(hook),
+                    )
+                })
+            });
+            let release = crate::storage::registration_test::Release(Some(release));
+            assert_eq!(
+                entered
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("the wake pauses after Memory upkeep, outside any store borrow"),
+                "Knowledge"
+            );
+            commit_memory(&fixture.storage, late);
+            drop(release);
+            settled(worker.join().unwrap())
+        });
+        assert!(!output.contains(late), "{output}");
+        assert!(
+            diagnostics
+                .iter()
+                .any(|line| line.contains("foundation(s) of Memory could not be loaded")),
+            "{diagnostics:?}"
+        );
+        let (diagnostics, output) = settled(capture_wake(|out| orient.wake_pairs(&options, out)));
+        assert!(output.contains(late), "{output}");
+        assert!(
+            !diagnostics.iter().any(|line| line.contains("of Memory")),
+            "{diagnostics:?}"
+        );
+    }
+
     #[test]
     fn next_health_relations_registration_cancellation_settles_without_output() {
         let fixture = Fixture::new();
