@@ -110,6 +110,9 @@ pub struct ArchiveImportWriter<P = FacultyStore> {
     /// Signed COMMITs of the unit's pieces, in insertion order, whose bytes
     /// are already appended; the records are inserted when the unit ends.
     pending: Vec<CollectionCommit>,
+    /// Whether this writer has inserted any COMMIT, so its close attaches
+    /// them into the fact indexes once.
+    published: bool,
     /// Trailing zero bits of a node id that end a piece.
     piece_bits: u32,
     /// Keeps the runtime the descriptor was acquired through alive until close.
@@ -235,6 +238,7 @@ where
             vocabulary: true,
             pieces: 0,
             pending: Vec::new(),
+            published: false,
             piece_bits: PIECE_BITS,
             runtime,
         }
@@ -342,14 +346,9 @@ where
     /// rerunning the import inserts every record again, the present ones at
     /// no cost, and completes the unit.
     ///
-    /// Then, as every faculty writer does after its commit, the unit is
-    /// attached into the Archive's Succinct and Rank9 fact indexes (no merge
-    /// is published), so a read, which never catches up on its own, sees it
-    /// on a host without a resident maintainer too. Hosts running
-    /// `trible pile collection maintain-all` over the Archive carry it in the
-    /// background. Only the fact pair: the Archive's BM25 index is not kept
-    /// by the writer, since attaching a large merged frontier into it is
-    /// unbounded (`search_views_within` and `archive index` keep it).
+    /// A unit is not attached into the fact indexes here: an import is one
+    /// write, and [`Self::close`] or [`Self::finish`] attaches everything it
+    /// inserted once, at its end (see [`Self::attach_facts`]).
     pub fn commit_unit(&mut self) -> Result<UnitPublication> {
         self.publish_piece()?;
         let commits = std::mem::take(&mut self.pending);
@@ -358,7 +357,7 @@ where
                 .map_err(|error| anyhow!("insert an Archive piece COMMIT: {error}"))?;
         }
         if !commits.is_empty() {
-            self.attach_facts()?;
+            self.published = true;
         }
         Ok(UnitPublication {
             pieces: std::mem::take(&mut self.pieces),
@@ -369,6 +368,20 @@ where
     /// Attach the source's frontier into the fact pair, registering and
     /// seeding it first; a key that is not the store's host attaches nothing,
     /// and a commit the mapping cannot represent stays the pair's lag.
+    ///
+    /// As every faculty writer does after its write, the import's COMMITs are
+    /// attached into the Archive's Succinct and Rank9 fact indexes (no merge
+    /// is published), so a read, which never catches up on its own, sees them
+    /// on a host without a resident maintainer too. It runs once per import,
+    /// at its end: one attach costs about 24 µs per Archive commit whatever
+    /// it adds (measured on scratch Archives of 51 to 4,029 commits, goal
+    /// 66b1b2d0), so attaching after every unit made an import quadratic.
+    /// An import that fails leaves its inserted units to the next writer's
+    /// attach or the resident maintainer. Hosts running
+    /// `trible pile collection maintain-all` over the Archive carry it in the
+    /// background. Only the fact pair: the Archive's BM25 index is not kept
+    /// by the writer, since attaching a large merged frontier into it is
+    /// unbounded (`search_views_within` and `archive index` keep it).
     fn attach_facts(&mut self) -> Result<()> {
         let (succinct, rank9) =
             crate::storage::attach_fact_indexes(&mut self.pile, self.collection)?;
@@ -435,6 +448,9 @@ impl ArchiveImportWriter {
     pub fn close<T>(mut self, surrounding: Result<T>) -> Result<T> {
         let result = surrounding.and_then(|value| {
             self.commit_unit()?;
+            if self.published {
+                self.attach_facts()?;
+            }
             Ok(value)
         });
         close_pile(
@@ -447,6 +463,9 @@ impl ArchiveImportWriter {
     pub fn finish<T>(mut self, surrounding: Result<T>) -> Result<(T, UnitPublication)> {
         let result = surrounding.and_then(|value| {
             let publication = self.commit_unit()?;
+            if self.published {
+                self.attach_facts()?;
+            }
             Ok((value, publication))
         });
         close_pile(
