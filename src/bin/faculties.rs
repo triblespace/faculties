@@ -156,6 +156,7 @@ enum WorkspaceCommand {
 }
 
 fn main() -> Result<()> {
+    faculties::tls::install_default_provider();
     let Cli { command } = Cli::parse();
     run(command)
 }

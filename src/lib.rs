@@ -118,6 +118,7 @@ pub mod spawn;
 pub mod spec;
 pub mod storage;
 pub mod teams;
+pub mod tls;
 pub mod tokens;
 pub mod turntaking;
 pub mod viewer;
