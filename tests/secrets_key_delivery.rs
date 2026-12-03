@@ -134,7 +134,7 @@ fn legacy_local_get_and_list_need_no_replication_or_delivery_authority() {
     // The owner, opening the store as its host, publishes the encodings.
     // A local reader with its own key is the host of the store it opens: it
     // reads without WRITE or current READ/delivery, and at most attaches for
-    // itself, publishing MAPs no other key believes.
+    // itself, publishing ATTACHes no other key believes.
     pile.close().unwrap();
     let mut pile = Pile::open_as(&path, owner.verifying_key()).unwrap();
     drop(
@@ -188,7 +188,7 @@ fn legacy_local_get_and_list_need_no_replication_or_delivery_authority() {
             .iter()
             .filter(|record| !produced_records.contains(record))
             .all(|record| matches!(record,
-                triblespace::core::collection::CollectionRecord::Map(map)
+                triblespace::core::collection::CollectionRecord::Attach(map)
                     if map.public_key().raw == recipient.verifying_key().to_bytes()
             )),
         "foreign get/list publish nothing but their own attachments",

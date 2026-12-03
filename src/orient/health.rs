@@ -3665,7 +3665,7 @@ mod tests {
             pattern!(observed.facts.view(), [{ ?report @ metadata::tag: &schema::KIND_REPORT }])
         )
         .collect::<BTreeSet<_>>();
-        // The other signer cannot publish this store's MAPs. Its read retains
+        // The other signer cannot publish this store's ATTACHes. Its read retains
         // the first stored report and exposes the second as pending.
         assert_eq!(reports, BTreeSet::from([first_id]));
         assert_eq!(observed.facts.collection.residual().len(), 1);

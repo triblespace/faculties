@@ -354,7 +354,11 @@ fn transfer_requires_explicit_host_upkeep_for_received_source_commits() {
             .is_some(),
         "resident raw source is pending, not a missing revision: {error:#}"
     );
-    assert_eq!(records(), before, "transfer must not publish source MAPs");
+    assert_eq!(
+        records(),
+        before,
+        "transfer must not publish source ATTACHes"
+    );
 
     fixture.ensure_source_views();
     let report = fixture

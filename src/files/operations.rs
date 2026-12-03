@@ -3366,7 +3366,7 @@ mod tests {
         assert!(pending
             .downcast_ref::<crate::storage::IncompleteAttachedRead>()
             .is_some());
-        // A different local host cannot use the owner's MAPs as its cover.
+        // A different local host cannot use the owner's ATTACHes as its cover.
         let reader_key = test_pile.dir.join("reader.key");
         initialize_signer(&test_pile.path, Some(&reader_key)).unwrap();
         let reader = Storage::new(test_pile.path.clone(), Some(reader_key));
@@ -3384,7 +3384,7 @@ mod tests {
                     |_, _, _, _, _, _| Ok(()),
                 )
             })
-            .expect_err("foreign MAPs must not satisfy the strict reader");
+            .expect_err("foreign ATTACHes must not satisfy the strict reader");
 
         // Each host explicitly maintains its own cover before strict reading.
         with_files_store(&owner, |store, collection, signer, _| {

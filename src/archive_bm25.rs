@@ -33,7 +33,7 @@ use triblespace::core::blob::encodings::utf8string::UTF8String;
 use triblespace::core::blob::{Blob, IntoBlob};
 use triblespace::core::collection::records::{mapping_algorithm, KIND_COLLECTION_MAPPING};
 use triblespace::core::collection::{
-    simplearchive_union, CollectionData, CollectionOperationError, MapMapping,
+    simplearchive_union, AttachMapping, CollectionData, CollectionOperationError,
 };
 use triblespace::core::id::{id_hex, Id};
 use triblespace::core::inline::encodings::hash::Handle;
@@ -98,7 +98,7 @@ impl MetaDescribe for ArchiveTextBm25MappingV3 {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ArchiveTextBm25Mapping;
 
-impl MapMapping for ArchiveTextBm25Mapping {
+impl AttachMapping for ArchiveTextBm25Mapping {
     type Target = PortableBM25Blob;
 
     fn fragment(&self) -> Fragment {
@@ -447,7 +447,7 @@ mod tests {
             .unwrap(),
             1
         );
-        // Query a new snapshot only after the writer has stored its image/MAP.
+        // Query a new snapshot only after the writer has stored its image/ATTACH.
         let fresh = store.snapshot().unwrap();
         let fresh_selected = fresh.attached(target).unwrap();
         assert!(fresh_selected.residual().is_empty());
@@ -749,9 +749,9 @@ mod tests {
     fn archive_block_covers_answer_like_the_index_of_what_they_read() {
         use ed25519_dalek::SigningKey;
         use triblespace::core::collection::{
-            simplearchive_union, AdmissionPolicy, CollectionMap, CollectionMerge, CollectionPolicy,
-            CollectionRecord, CollectionSnapshotExt, CollectionStore, CollectionStoreExt,
-            CoverageRead, TryFromCover,
+            simplearchive_union, AdmissionPolicy, CollectionAttach, CollectionMerge,
+            CollectionPolicy, CollectionRecord, CollectionSnapshotExt, CollectionStore,
+            CollectionStoreExt, CoverageRead, TryFromCover,
         };
         use triblespace::core::repo::memoryrepo::MemoryRepo;
 
@@ -862,7 +862,7 @@ mod tests {
                 };
                 let attachment = store.put::<PortableBM25Blob, _>(image).unwrap();
                 store
-                    .insert(CollectionRecord::Map(CollectionMap::sign(
+                    .insert(CollectionRecord::Attach(CollectionAttach::sign(
                         &key,
                         target.handle(),
                         node,

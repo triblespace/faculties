@@ -99,7 +99,7 @@ impl Cognition {
                 None::<&triblespace::core::repo::pile::PileSnapshot>,
                 rows,
             )
-                .map_err(|error| crate::storage::with_unread_notes(error, &notes))?;
+            .map_err(|error| crate::storage::with_unread_notes(error, &notes))?;
             Ok(CheckReport { facts, notes })
         })
     }
@@ -149,7 +149,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             before, after,
-            "diagnostic validation must not publish MAPs or merges"
+            "diagnostic validation must not publish ATTACHes or merges"
         );
         let away = strand_in(&storage, DEFAULT_SCOPE_ID, unrelated_fragment());
         let report = cognition.check().unwrap();

@@ -212,7 +212,7 @@ fn distinct_reader_writes_nothing_fetches_no_cold_root_and_names_what_it_cannot_
         .env_remove("DRIVE_ENDPOINT")
         .output()
         .unwrap();
-    // Reads do no upkeep, and a store believes only the MAPs its own key
+    // Reads do no upkeep, and a store believes only the ATTACHes its own key
     // signed: the owner's index is not this reader's, and the reader no
     // longer attaches one for itself. The read answers over nothing it can
     // believe and names both foundations as unread, the warm one included.
@@ -226,7 +226,7 @@ fn distinct_reader_writes_nothing_fetches_no_cold_root_and_names_what_it_cannot_
         .with_pile(|pile, _| {
             let after = pile.snapshot()?;
             // Compare all native records, not just this collection's COMMITs:
-            // the read wrote nothing at all, not even MAPs under its own key,
+            // the read wrote nothing at all, not even ATTACHes under its own key,
             // registered no want, and never fetched the cold root.
             let before: BTreeSet<_> = before.into_iter().collect();
             let added: Vec<CollectionRecord> = after
