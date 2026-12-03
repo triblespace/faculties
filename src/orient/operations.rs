@@ -271,24 +271,26 @@ impl Orient {
     }
     /// `orient wake --pairs`: the plain wake as command/result JSON lines.
     /// Returns the memory diagnostics outside the charged cover.
+    ///
+    /// Each store operation borrows the shared owner only for itself, so
+    /// other callers proceed between them; see [`Self::wake_pairs_controlled`].
     pub fn wake_pairs(&self, options: &WakePairsOptions, out: &mut Out<'_>) -> Result<Vec<String>> {
-        let tint = options.about.as_ref().map(|about| {
-            let mut tint = self.topic(about, options.chars);
-            tint.keep_standing_beliefs = options.keep_standing_beliefs;
-            tint
-        });
-        self.storage.with_store(|pile, signer, runtime| {
-            runtime.block_on(cmd_wake_pairs(
-                &self.storage,
-                pile,
-                signer,
-                options,
-                tint.as_ref(),
-                out,
-            ))
-        })
+        self.wake_pairs_controlled(
+            options,
+            out,
+            triblespace::core::repo::async_store::AcquiringReadControl::new(None),
+        )
     }
     /// [`Self::wake_pairs`] under the caller's cancellation and deadline.
+    ///
+    /// The control is checked at every store borrow, at every exact
+    /// acquisition, and once more before the report is written. A cancelled
+    /// or expired wake returns [`AcquiringReadInterrupted`] itself, writes
+    /// nothing to `out`, and is not reported as a partial cover or unread
+    /// foundations. Synchronous materialization already running inside one
+    /// step finishes before the interruption is observed.
+    ///
+    /// [`AcquiringReadInterrupted`]: triblespace::core::repo::async_store::AcquiringReadInterrupted
     pub fn wake_pairs_controlled(
         &self,
         options: &WakePairsOptions,
@@ -297,44 +299,51 @@ impl Orient {
     ) -> Result<Vec<String>> {
         self.wake_pairs_borrowed(options, out, control, |_| {})
     }
+    /// `equip` is test equipment: it sees the borrowed store before use.
     fn wake_pairs_borrowed(
         &self,
         options: &WakePairsOptions,
         out: &mut Out<'_>,
         control: triblespace::core::repo::async_store::AcquiringReadControl,
-        _equip: impl FnOnce(&mut crate::storage::BorrowedStore),
+        equip: impl FnOnce(&mut crate::storage::BorrowedStore),
     ) -> Result<Vec<String>> {
-        // RED stub: what main can do today.
-        let _ = control;
-        self.wake_pairs(options, out)
+        self.storage.scope(|storage| {
+            let result = (|| {
+                control.check()?;
+                let tint = options.about.as_ref().map(|about| {
+                    let mut tint = topic_in(storage, about, options.chars, &control);
+                    tint.keep_standing_beliefs = options.keep_standing_beliefs;
+                    tint
+                });
+                let (mut store, signer, runtime) = crate::storage::BorrowedStore::open(
+                    storage.clone(),
+                    control.clone(),
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                )?;
+                equip(&mut store);
+                runtime.block_on(cmd_wake_pairs(
+                    storage,
+                    &mut store,
+                    &signer,
+                    options,
+                    tint.as_ref(),
+                    out,
+                ))
+            })();
+            // Settled inside the scope: a later close failure is never
+            // mistaken for this call's interruption.
+            settle_controlled_wake(result, &control)
+        })
     }
     /// Resolve the cue once before opening the store for a render. A missing
     /// model or index leaves the affected domain on its lexical reader.
     pub fn topic(&self, about: &str, chars: usize) -> WakeTint {
-        let mut tint = WakeTint {
-            about: about.to_owned(),
-            ..Default::default()
-        };
-        if about.trim().is_empty() || chars == 0 {
-            return tint;
-        }
-        #[cfg(feature = "wemm")]
-        {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::wemm::score_wake(&self.storage, about, &mut tint)
-            }));
-            match result {
-                Ok(Ok(())) => (),
-                Ok(Err(e)) => tint.diagnostics.push(format!("WeMM unavailable: {e:#}")),
-                Err(_) => tint
-                    .diagnostics
-                    .push("WeMM unavailable: inference panicked".into()),
-            }
-        }
-        #[cfg(not(feature = "wemm"))]
-        tint.diagnostics
-            .push("WeMM unavailable: this build has no WeMM support".into());
-        tint
+        topic_in(
+            &self.storage,
+            about,
+            chars,
+            &triblespace::core::repo::async_store::AcquiringReadControl::new(None),
+        )
     }
     /// `orient goals`: the Goals and Horizons sections of the wake, alone.
     pub fn goals(&self, doing_limit: usize, todo_limit: usize, out: &mut Out<'_>) -> Result<()> {
@@ -1746,6 +1755,83 @@ impl OrientQuery<'_> {
     }
 }
 
+/// Resolve a wake's cue once, before its render. A missing model or index
+/// leaves the affected domain on its lexical reader.
+fn topic_in(
+    storage: &Storage,
+    about: &str,
+    chars: usize,
+    _control: &triblespace::core::repo::async_store::AcquiringReadControl,
+) -> WakeTint {
+    let mut tint = WakeTint {
+        about: about.to_owned(),
+        ..Default::default()
+    };
+    if about.trim().is_empty() || chars == 0 {
+        return tint;
+    }
+    #[cfg(feature = "wemm")]
+    {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::wemm::score_wake(storage, about, &mut tint)
+        }));
+        match result {
+            Ok(Ok(())) => (),
+            Ok(Err(e)) => tint.diagnostics.push(format!("WeMM unavailable: {e:#}")),
+            Err(_) => tint
+                .diagnostics
+                .push("WeMM unavailable: inference panicked".into()),
+        }
+    }
+    #[cfg(not(feature = "wemm"))]
+    {
+        let _ = storage;
+        tint.diagnostics
+            .push("WeMM unavailable: this build has no WeMM support".into());
+    }
+    tint
+}
+
+/// A controlled wake's failure, as its caller should see it. Once the
+/// control itself reports an interruption, a failure caused by one is that
+/// interruption, returned bare. Nothing inside the wake settles or closes
+/// anything, so no context in its chain can describe an independent failure
+/// (unlike the strict `is_cancelled` of Orient next). Any other failure
+/// keeps its whole chain.
+fn settle_controlled_wake<T>(
+    result: Result<T>,
+    control: &triblespace::core::repo::async_store::AcquiringReadControl,
+) -> Result<T> {
+    use triblespace::core::repo::async_store::AcquiringReadInterrupted;
+    let error = match result {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    if control.check().is_err() {
+        if let Some(interrupted) = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<AcquiringReadInterrupted>())
+        {
+            return Err((*interrupted).into());
+        }
+    }
+    Err(error)
+}
+
+/// A reader of one frozen observation, under the caller's control when the
+/// store carries one. A blocking worker using it is joined, never detached.
+fn frozen_reader(
+    snapshot: FacultySnapshot,
+    runtime: tokio::runtime::Handle,
+    control: Option<triblespace::core::repo::async_store::AcquiringReadControl>,
+) -> crate::storage::AcquiringReader<FacultySnapshot> {
+    let reader = crate::storage::AcquiringReader::with_handle(snapshot, runtime);
+    match control {
+        Some(control) => reader.with_control(control),
+        None => reader,
+    }
+}
+
 struct GoalsSources {
     facts: OrientSource,
     status: Collection<LwwRegisterBlob>,
@@ -1754,7 +1840,7 @@ struct GoalsSources {
 impl GoalsSources {
     async fn prepare(
         routing: &Storage,
-        store: &mut FacultyStore,
+        store: &mut impl FacultyAccess,
         signer: &SigningKey,
     ) -> Result<Self> {
         let facts = OrientSource::open(routing, store, signer, GOALS_SCOPE_ID, "Goals").await?;
@@ -1767,17 +1853,18 @@ impl GoalsSources {
 
     async fn overview(
         self,
-        store: &mut FacultyStore,
+        store: &mut impl FacultyAccess,
         snapshot: &FacultySnapshot,
         doing: usize,
         todo: usize,
     ) -> Result<(String, Vec<String>)> {
         let frozen = snapshot.clone();
         let runtime = tokio::runtime::Handle::current();
+        let control = store.read_control();
         // Over what is here: the overview names each Goals
         // foundation it could not load instead of refusing the wake.
         let (facts, status, notes) = tokio::task::spawn_blocking(move || {
-            let reader = crate::storage::AcquiringReader::with_handle(frozen, runtime);
+            let reader = frozen_reader(frozen, runtime, control);
             let (facts, unread_facts) =
                 crate::storage::acquire_facts_read(&reader, self.facts.rank9)?.into_parts();
             let status = reader.attached_acquiring(self.status)?;
@@ -6867,7 +6954,7 @@ struct WakeSelection {
 #[allow(clippy::too_many_arguments)]
 async fn wake_selection(
     routing: &Storage,
-    storage: &mut FacultyStore,
+    storage: &mut impl FacultyAccess,
     signer: &SigningKey,
     persona: Option<&str>,
     mut cover_opts: CoverOpts,
@@ -6921,9 +7008,9 @@ async fn wake_selection(
                     let selected = storage.snapshot()?;
                     let writer = signer.clone();
                     let runtime = tokio::runtime::Handle::current();
+                    let control = storage.read_control();
                     let prepared = tokio::task::spawn_blocking(move || {
-                        let reader =
-                            crate::storage::AcquiringReader::with_handle(selected, runtime);
+                        let reader = frozen_reader(selected, runtime, control);
                         triblespace::core::collection::prepare_attached::<
                             triblespace_search::portable_bm25::PortableBM25Blob,
                             _,
@@ -6959,12 +7046,13 @@ async fn wake_selection(
     // shows afterward must not impose a historical receipt-read barrier.
     let frozen = snapshot.clone();
     let runtime = tokio::runtime::Handle::current();
+    let control = storage.read_control();
     // The wake reads what is here: a foundation of Memory or
     // Knowledge the acquisition could not bring is named among the cover's
     // diagnostics, not a reason to wake with nothing.
     let (memory_facts, knowledge_view, topic_read, unread_notes) =
         tokio::task::spawn_blocking(move || {
-            let reader = crate::storage::AcquiringReader::with_handle(frozen, runtime);
+            let reader = frozen_reader(frozen, runtime, control);
             let (memory_facts, unread_memory) =
                 crate::storage::acquire_facts_read(&reader, memory_collection.rank9)
                     .context("read selected Memory collection")?
@@ -7143,7 +7231,10 @@ async fn wake_selection(
     cover.diagnostics.append(&mut topic.skipped);
     let (goals, presented) = match goals_source {
         GoalSources::Attention(sources) => {
-            let observation = observe_snapshot_acquiring(snapshot.clone(), &sources, false).await?;
+            let observation =
+                start_observation(snapshot.clone(), &sources, false, storage.read_control())
+                    .await
+                    .context("join frozen Orient input selection")??;
             cover.diagnostics.extend(observation.notes.iter().cloned());
             let persona_id = read(storage, &snapshot, |reader| {
                 let query = observation.query(reader);
@@ -7432,7 +7523,7 @@ fn serialize_wake_pair(pair: &WakePair) -> serde_json::Value {
 /// neither the pairs nor stdout.
 async fn cmd_wake_pairs(
     routing: &Storage,
-    storage: &mut FacultyStore,
+    storage: &mut impl FacultyAccess,
     signer: &SigningKey,
     options: &WakePairsOptions,
     tint: Option<&WakeTint>,
@@ -7459,6 +7550,11 @@ async fn cmd_wake_pairs(
         let object = serialize_wake_pair(&pair);
         lines.push_str(&serde_json::to_string(&object)?);
         lines.push('\n');
+    }
+    // An interruption during selection may have left only notes where an
+    // acquisition stopped; such a selection is never reported as the wake.
+    if let Some(control) = storage.read_control() {
+        control.check()?;
     }
     write_complete_report(output, &lines, "Orient wake pairs", &mut |_| {}).await?;
     let mut diagnostics = selection.cover.diagnostics;
