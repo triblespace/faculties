@@ -225,6 +225,24 @@ pub(crate) fn ask_without_text(storage: &Storage, identity: WemmIdentity, text: 
     query
 }
 
+/// Test-only: commit an answer to `query` the way [`serve`] does, but stop
+/// before its upkeep, as a maintainer killed between the two leaves it.
+#[cfg(test)]
+pub(crate) fn answer_without_upkeep(storage: &Storage, query: Id, vector: Vec<f32>) {
+    storage
+        .with_store(|store, signer, _| {
+            let collection = open(store, signer.verifying_key())?;
+            let mut fragment = Fragment::empty();
+            let handle = fragment.put::<Embedding, _>(vector);
+            fragment += entity! { schema::answers: query, schema::embedding: handle };
+            store
+                .commit(collection, signer, fragment)
+                .context("answer without upkeep")?;
+            Ok(())
+        })
+        .unwrap();
+}
+
 /// Test-only: whether this process tried to read `query`'s text and could
 /// not ([`serve`] names such a query once).
 #[cfg(test)]
