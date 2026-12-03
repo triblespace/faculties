@@ -12613,6 +12613,85 @@ mod tests {
         });
     }
 
+    /// Each horizon row is followed by its newest note's first line with the
+    /// note's date, so the wake shows where a horizon stands; a horizon with no
+    /// notes gets no extra line, and a long first line is cut.
+    #[test]
+    fn horizons_show_each_newest_note_first_line() {
+        test_block_on(async {
+            let fixture = TestPile::new();
+            let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+                .await
+                .unwrap();
+            let day = |y: i32, m: u8, d: u8| {
+                clock::point(Epoch::from_gregorian_utc_at_midnight(y, m, d)).unwrap()
+            };
+            let goal = |title: &str, created| {
+                goals::goal_fragment(title, vec!["horizon".to_owned()], None, created).unwrap()
+            };
+            let note = |goal: Id, body: &str, at| {
+                goals::note_fragment(goal, body.to_owned(), vec![], vec![], vec![], None, at)
+                    .unwrap()
+                    .0
+            };
+            let (reading, reading_id) = goal("reading horizon", day(2026, 11, 1));
+            let (quiet, quiet_id) = goal("quiet horizon", day(2026, 11, 2));
+            let (long, long_id) = goal("long horizon", day(2026, 11, 3));
+            let long_line = "x".repeat(300);
+            pile.commit(
+                sources.goals.source,
+                &fixture.signer,
+                reading
+                    + note(
+                        reading_id,
+                        "Read poem one; next is poem two.",
+                        day(2026, 12, 1),
+                    )
+                    + note(
+                        reading_id,
+                        "\nRead \"David singt vor Saul\"; next is \"Josuas Landtag\".\nmore detail",
+                        day(2026, 12, 3),
+                    )
+                    + quiet
+                    + long
+                    + note(long_id, &long_line, day(2026, 11, 20)),
+            )
+            .unwrap();
+            maintain_sources(&mut pile, &fixture.signer, &sources)
+                .await
+                .unwrap();
+            let observation = observe_snapshot(pile.snapshot().unwrap(), &sources).unwrap();
+            let query = observation.query(&observation.snapshot);
+            let horizons = render_native_horizons(&query.goals(), &|_| None).unwrap();
+            let lines: Vec<&str> = horizons.lines().collect();
+            let after = |id: Id| {
+                let at = lines
+                    .iter()
+                    .position(|line| line.starts_with(&format!("- [{}]", fmt_id(id))))
+                    .unwrap_or_else(|| panic!("{horizons}"));
+                lines.get(at + 1).copied()
+            };
+            assert_eq!(
+                after(reading_id),
+                Some("    newest note (3 Dec 2026): Read \"David singt vor Saul\"; next is \"Josuas Landtag\"."),
+                "{horizons}"
+            );
+            assert!(!horizons.contains("poem one"), "{horizons}");
+            assert!(!horizons.contains("more detail"), "{horizons}");
+            assert!(
+                after(quiet_id).is_none_or(|line| line.starts_with("- [")),
+                "{horizons}"
+            );
+            assert_eq!(
+                after(long_id),
+                Some(format!("    newest note (20 Nov 2026): {}…", "x".repeat(160)).as_str()),
+                "{horizons}"
+            );
+            pile.close().unwrap();
+        });
+    }
+
     #[test]
     fn moved_ago_reads_days_then_hours() {
         let hour = 60 * 60 * 1_000_000_000_i128;
