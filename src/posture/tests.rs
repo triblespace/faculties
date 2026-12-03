@@ -2249,3 +2249,116 @@ fn recorded_scans_read_but_checks_fail_closed_while_a_posture_foundation_is_away
     );
     storage.close().unwrap();
 }
+
+/// What the resident maintainer does between a write and a read: carry each
+/// source and attach it into everything attached to it. The test is the
+/// maintainer here; reads never do this.
+fn maintainer_pass(storage: &crate::storage::Storage, scopes: &[Id]) {
+    storage
+        .with_store(|store, signer, runtime| {
+            for &scope in scopes {
+                let source = open_configured(store, scope, signer.verifying_key())?;
+                runtime.block_on(crate::storage::maintain_downstream(store, source, signer))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Reads do no upkeep. A policy commit and a scan committed with no upkeep,
+/// as they arrive synced from another host, are each read's named lag: the
+/// recorded-scans listing answers without the scan and names it, a check
+/// over the policy refuses naming its commit, and neither read writes a
+/// byte. After the maintainer's pass both read what they missed.
+#[test]
+fn posture_reads_write_nothing_name_their_lag_and_recover_after_upkeep() {
+    let store = TestStore::new();
+    let posture = Posture::with_storage(store.storage.clone());
+    posture.vocab_add("warm-term", "public", None).unwrap();
+    posture
+        .scan(
+            "indexed by its writer",
+            &[DocumentInput {
+                name: "warm.txt",
+                bytes: b"plain words",
+            }],
+            false,
+        )
+        .unwrap();
+
+    let (files, omissions) = sample_scan_inputs();
+    let (scan_fragment, cold_scan) = build_scan_fragment(
+        Path::new("synced-corpus"),
+        &files,
+        &omissions,
+        point_interval(Epoch::from_unix_seconds(5_000.0)),
+        None,
+        IMPLEMENTED.iter().copied().collect(),
+    );
+    let mut policy_fragment = Fragment::default();
+    let channel = append_channel(&mut policy_fragment, "public");
+    append_test_term(&mut policy_fragment, channel, "cold-term", None);
+    let (policy_commit, scan_commit) = store
+        .storage
+        .with_pile(|pile, signer| {
+            let policy = open_configured(pile, DEFAULT_POLICY_SCOPE_ID, signer.verifying_key())?;
+            let scans = open_configured(pile, DEFAULT_SCAN_SCOPE_ID, signer.verifying_key())?;
+            let mut policy_fragment = policy_fragment;
+            policy_fragment
+                .describe_with(entity! { metadata::description: "synced policy".to_owned() });
+            let mut scan_fragment = scan_fragment;
+            scan_fragment
+                .describe_with(entity! { metadata::description: "synced scan".to_owned() });
+            Ok((
+                pile.commit(policy, signer, policy_fragment)?,
+                pile.commit(scans, signer, scan_fragment)?,
+            ))
+        })
+        .unwrap();
+    let foundation = |commit: CollectionCommit| {
+        hex::encode(
+            triblespace::core::inline::encodings::hash::Handle::<SimpleArchive>::from_hash(
+                commit.data(),
+            )
+            .raw,
+        )
+    };
+    let policy_away = foundation(policy_commit);
+    let scan_away = foundation(scan_commit);
+    let bytes = || std::fs::metadata(&store.pile).unwrap().len();
+    let before = bytes();
+
+    let scans = posture.scans().unwrap();
+    assert_eq!(scans.len(), 1, "the unattached scan is the listing's lag");
+    assert!(
+        scans.notes.iter().any(|note| note.contains(&scan_away)),
+        "{:?}",
+        scans.notes
+    );
+    let refused = posture
+        .vocab_add("another-term", "public", None)
+        .expect_err("a policy write refuses the policy its read cannot reach");
+    assert!(
+        crate::storage::residual_fixture::refuses_incomplete(&refused, &policy_away),
+        "{refused:#}"
+    );
+    assert_eq!(
+        posture.scans().unwrap().len(),
+        1,
+        "a read caught nothing up"
+    );
+    assert_eq!(bytes(), before, "a read wrote to the pile");
+
+    maintainer_pass(
+        &store.storage,
+        &[DEFAULT_POLICY_SCOPE_ID, DEFAULT_SCAN_SCOPE_ID],
+    );
+    let scans = posture.scans().unwrap();
+    assert!(scans.notes.is_empty(), "{:?}", scans.notes);
+    assert!(scans.iter().any(|scan| scan.id == cold_scan));
+    let terms = load_terms(store.storage(), "public").unwrap();
+    assert!(
+        terms.iter().any(|(term, _)| term == "cold-term"),
+        "{terms:?}"
+    );
+}
