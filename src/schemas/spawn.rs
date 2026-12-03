@@ -120,6 +120,17 @@ pub const TAG_LIMIT_ENDED_RUN: Id = id_hex!("E94708BFD665E0BE05542D0F93727815");
 /// `BB2B440593ED250B24048DB483CA1F39`.
 pub const TAG_COMPACTED_RUN: Id = id_hex!("BB2B440593ED250B24048DB483CA1F39");
 
+/// Tag of a fed run whose agent did not exit after its feeder closed its
+/// input at the context limit, so the feeder asked for its unit to be
+/// stopped. Written only by the feeder, before it asks: settlement reads it
+/// however fast the stop ends the agent. Such an end is never clean, so no
+/// next context starts by itself (run e790ebeb, 1 to 3 Dec 2026, spun for
+/// 40 hours instead of exiting).
+///
+/// Minted with `trible genid` on 2026-12-03:
+/// `AF0350A01A22B52AB2E492E5443F186F`.
+pub const TAG_STOPPED_UNEXITED_RUN: Id = id_hex!("AF0350A01A22B52AB2E492E5443F186F");
+
 /// Tag of a declaration that is a despawn: the zooid at rest by its own
 /// word, or its spawner's, saying its purpose is fulfilled. An annotation
 /// beside the place at rest, outside the declaration's identity core; the

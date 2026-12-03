@@ -16,6 +16,21 @@ All notable changes to this project will be documented in this file.
   one-commit lag before and after a restart, and read the new commit once
   `maintain_downstream` has run.
 
+- A fed resident's feeder now bounds its agent's end (goal 74a01013). After
+  it closes the agent's input at the context limit, `zooid feed --agent PID`
+  (the unit script passes `$$`, which the exec makes the agent's pid) waits
+  `INPUT_CLOSED_GRACE` (five minutes) for the agent to exit. If it is still
+  there, the feeder tags the run `TAG_STOPPED_UNEXITED_RUN` and only then asks
+  for the unit's ordinary stop (`Launcher::stop`, `systemctl --user stop
+  --no-block`). Such an end is never clean: `zooid show` says the agent did
+  not exit after its input closed, and no next context starts by itself.
+  agy's result after a stop (`finished_reason` `interrupted`, carrying the
+  limit hook's stale error) is no longer read as the hook's end. Run e790ebeb
+  (1 Dec 07:03Z to 2 Dec 23:53Z, 2026) wrote empty error steps for 40 hours instead of exiting,
+  and its stop was then settled as a clean limit end. A despawned zooid's
+  feeder has no such deadline: hooks don't refuse tools after a despawn, so
+  a long turn there can be ordinary.
+
 - `code ingest` reuses stored Rust bindings instead of resolving every
   occurrence of each new scan (goal f078f048). An answer that read nothing
   but its own file is kept for every unit a resolved scan already held. A

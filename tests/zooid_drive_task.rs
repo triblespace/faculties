@@ -396,6 +396,11 @@ impl Launcher for FakeLauncher {
         }
         .to_owned())
     }
+    fn stop(&self, _unit: &str) -> Result<()> {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
 }
 
 struct StubRenderer;

@@ -38,11 +38,11 @@ pub use declaration::{
     Placement, RealiseRequest, Realised, Refusal, SpawnRequest, Spawned, Standing, Submitted,
 };
 pub use operations::{
-    choose_provider, context_span, inbox_failure, next_context_due, CoverWish, FeedEnd,
-    FeedRequest, GoalRequest, InboxAnswer, InboxHook, InboxRequest, LaunchConfig, Launched,
-    Launcher, LibraryRenderer, NewsItem, NewsSource, NextContext, OrientNews, Provider, Renderer,
-    RequestView, RunRequest, RunView, SettleRequest, Settled, Spawn, SpawnView, SystemdLauncher,
-    UnitSpec, WaiterSpec, ZooidWish,
+    choose_provider, context_span, inbox_failure, next_context_due, AgentEnd, AgentWatch,
+    CoverWish, FeedEnd, FeedRequest, GoalRequest, InboxAnswer, InboxHook, InboxRequest,
+    LaunchConfig, Launched, Launcher, LibraryRenderer, NewsItem, NewsSource, NextContext,
+    OrientNews, Provider, Renderer, RequestView, RunRequest, RunView, SettleRequest, Settled,
+    Spawn, SpawnView, SystemdLauncher, UnitSpec, WaiterSpec, ZooidWish,
 };
 pub use rebrief::{BriefRequest, BriefRevision, Briefed, Briefing};
 
@@ -1195,7 +1195,11 @@ pub fn unit_script(facts: &ScriptFacts<'_>) -> String {
         // (a process substitution, which the shell does not wait for): the
         // unit ends when the agent does, however quiet the news, and the
         // unit's stop ends the feeder with it. The feeder closes the
-        // agent's input itself once the context is over.
+        // agent's input itself once the context is over, and then gives the
+        // agent its grace to exit before it has the unit stopped
+        // ([`operations::Spawn::outlive_input`]). `$$` in the substitution
+        // is this shell's pid, which the exec makes the agent's. The feeder
+        // execs too, so no shell beside it holds the agent's input open.
         let home = facts
             .home
             .map(|home| format!("HOME={} ", q(home)))
@@ -1206,7 +1210,7 @@ pub fn unit_script(facts: &ScriptFacts<'_>) -> String {
             String::new()
         };
         script.push_str(&format!(
-            "exec {agent} < <({home}{} feed {} --run {:x} 2>> {}){report}\n",
+            "exec {agent} < <({home}exec {} feed {} --run {:x} --agent $$ 2>> {}){report}\n",
             q(facts.spawn),
             q(facts.name),
             facts.run,
