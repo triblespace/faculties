@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- `storage::stored_facts` reads a source through its stored Rank9 index and
+  nothing else (goal 150068d4). The index is found among what the store lists
+  as attached to the source (`attached_to`, then `Collection::open`), so the
+  read registers, attaches, ensures and maintains nothing and serves a
+  read-only store. What the stored cover does not reach yet is the
+  observation's residual: `acquire_attached_facts` refuses it by count and
+  name, `acquire_attached_facts_noted` reports it. A source with no stored
+  index is refused as `NoStoredFactIndex`.
+
 - Memories and Knowledge revisions record which zooid wrote them. `memory
   create` and `knowledge` writes take the writer from PERSONA; `memory_create`,
   `knowledge_create` and `knowledge_edit` take an optional `persona`, never

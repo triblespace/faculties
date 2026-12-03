@@ -1999,7 +1999,7 @@ mod tests {
     use triblespace::core::inline::Inline;
     use triblespace::core::metadata;
     use triblespace::core::repo::memoryrepo::MemoryRepo;
-    use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
+    use triblespace::core::repo::{BlobStoreGet, SnapshotSource, StorageFlush};
     use triblespace::core::trible::TribleSet;
     use triblespace::macros::entity;
 
@@ -3156,17 +3156,71 @@ mod tests {
         assert!(!facts.is_empty());
     }
 
+    /// Names under `metadata::name` in `facts`, sorted, read through `reader`.
+    fn stored_names<R: BlobStoreGet>(facts: &FactArchive, reader: &R) -> Result<Vec<String>> {
+        use triblespace::prelude::{find, pattern};
+        let mut names = find!(
+            name: Inline<Handle<UTF8String>>,
+            pattern!(facts, [{ _?e @ metadata::name: ?name }])
+        )
+        .map(|name| {
+            reader
+                .get::<View<str>, UTF8String>(name)
+                .map(|text| text.to_string())
+                .map_err(|error| anyhow!("read a name: {error:?}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+        names.sort();
+        Ok(names)
+    }
+
+    /// One stored read of `source`: its residual and the strict facts' names.
+    fn stored_read(
+        storage: &Storage,
+        source: Collection<SimpleArchive>,
+    ) -> Result<(usize, Result<Vec<String>>)> {
+        storage.with_store(|store, _, runtime| {
+            let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
+            let attached = stored_facts(&reader, source)?;
+            let strict =
+                acquire_attached_facts(&attached).and_then(|facts| stored_names(&facts, &reader));
+            Ok((attached.residual().len(), strict))
+        })
+    }
+
+    /// A commit as a writer makes it with the maintainer paused: no upkeep.
+    fn commit_paused(storage: &Storage, source: Collection<SimpleArchive>, name: &str) {
+        storage
+            .with_store(|store, signer, _| {
+                store.commit(source, signer, entity! { _ @ metadata::name: name })?;
+                store.flush()?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// The maintainer's pass over `source`, as the daemon runs it.
+    fn maintainer_pass(storage: &Storage, source: Collection<SimpleArchive>) {
+        storage
+            .with_store(|store, signer, runtime| {
+                runtime.block_on(maintain_downstream(store, source, signer))?;
+                store.flush()?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
     /// Scratch measurement, not a gate: `COMMITS` commits of `FACTS` facts
-    /// each, written with no upkeep, then the union read against the
-    /// caught-up index read, cold, unchanged, after one append and after a
-    /// restart. Run with `--ignored --nocapture`.
+    /// each, written with the maintainer paused, then the whole-collection
+    /// union (the old resume read) against the stored Rank9 read: the
+    /// maintainer's catch-up, an unchanged read, an append the maintainer has
+    /// not seen, the same after its pass, and both after a restart. Run with
+    /// `--ignored --nocapture`.
     #[test]
     #[ignore]
-    fn scratch_union_against_caught_up_index() {
+    fn scratch_union_against_stored_index() {
         use std::time::Instant;
-        #[allow(unused_imports)]
-        use triblespace::core::{id::Id, trible::Fragment};
-        use triblespace::prelude::{find, pattern};
+        use triblespace::core::trible::Fragment;
         let env = |name: &str, default: usize| {
             std::env::var(name)
                 .ok()
@@ -3214,7 +3268,7 @@ mod tests {
             .unwrap();
         let written = bytes();
         println!(
-            "write {commits}x{facts_per}: {:?}, pile {written} B",
+            "write {commits}x{facts_per} with the maintainer paused: {:?}, pile {written} B",
             started.elapsed()
         );
         let union = |storage: &Storage, label: &str| {
@@ -3231,39 +3285,59 @@ mod tests {
                 rss()
             );
         };
-        let indexed = |storage: &Storage, label: &str| {
+        let stored = |storage: &Storage, label: &str| {
+            let before = bytes();
             let started = Instant::now();
-            let attached = storage
-                .with_store(|store, signer, runtime| {
-                    caught_up_facts(store, source, signer, runtime)
+            let (residual, read) = storage
+                .with_store(|store, _, runtime| {
+                    let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
+                    let attached = stored_facts(&reader, source)?;
+                    let selected = started.elapsed();
+                    let read = acquire_attached_facts(&attached).map(|facts| {
+                        let read = started.elapsed() - selected;
+                        let last = format!("commit {} fact 0: {}", commits - 1, "x".repeat(160));
+                        let names = stored_names(&facts, &reader).unwrap();
+                        (
+                            selected,
+                            read,
+                            names.contains(&last),
+                            names.iter().any(|name| name == "appended"),
+                        )
+                    });
+                    Ok((attached.residual().len(), read))
                 })
                 .unwrap();
-            let caught = started.elapsed();
-            let residual = attached.residual().len();
-            let facts = acquire_attached_facts(&attached).unwrap();
-            let read = started.elapsed() - caught;
-            let probe = format!("commit {} fact 0: {}", commits - 1, "x".repeat(160));
-            let found =
-                find!(e: Id, pattern!(&facts, [{ ?e @ metadata::name: probe.as_str() }])).count();
-            println!(
-                "index {label}: catch-up {caught:?}, read {read:?}, residual {residual}, \
-                 probe {found}, pile {} B, rss {} kB",
-                bytes(),
-                rss()
-            );
+            match read {
+                Ok((selected, read, last, appended)) => println!(
+                    "stored {label}: select {selected:?}, read {read:?}, residual {residual}, \
+                     last commit {last}, appended {appended}, wrote {} B, rss {} kB",
+                    bytes() - before,
+                    rss()
+                ),
+                Err(error) => println!(
+                    "stored {label}: refused after {:?}, residual {residual}: {error:#}, \
+                     wrote {} B",
+                    started.elapsed(),
+                    bytes() - before
+                ),
+            }
         };
         union(&storage, "warm");
-        indexed(&storage, "cold");
-        println!("pair bytes: {} B", bytes() - written);
-        indexed(&storage, "unchanged");
-        storage
-            .with_store(|store, signer, _| {
-                store.commit(source, signer, entity! { _ @ metadata::name: "appended" })?;
-                store.flush()?;
-                Ok(())
-            })
-            .unwrap();
-        indexed(&storage, "after one append");
+        let started = Instant::now();
+        maintainer_pass(&storage, source);
+        println!(
+            "maintainer catch-up: {:?}, pair {} B",
+            started.elapsed(),
+            bytes() - written
+        );
+        stored(&storage, "cold after the maintainer");
+        stored(&storage, "unchanged");
+        commit_paused(&storage, source, "appended");
+        stored(&storage, "after one append, maintainer paused");
+        let started = Instant::now();
+        maintainer_pass(&storage, source);
+        println!("maintainer pass over one append: {:?}", started.elapsed());
+        stored(&storage, "after the maintainer's pass");
         storage.close().unwrap();
         let restarted = Storage::shared_local(files.pile.clone(), Some(files.key.clone()));
         let started = Instant::now();
@@ -3271,76 +3345,93 @@ mod tests {
             .with_store(|store, _, _| Ok(store.snapshot().map(drop)?))
             .unwrap();
         println!("restart open: {:?}", started.elapsed());
-        indexed(&restarted, "after restart");
+        stored(&restarted, "after restart");
         union(&restarted, "after restart");
         restarted.close().unwrap();
         let _ = fs::remove_dir_all(&files.directory);
     }
 
     #[test]
-    fn caught_up_facts_reads_a_source_through_its_index_across_an_append_and_a_restart() {
-        #[allow(unused_imports)]
-        use triblespace::core::{id::Id, trible::Fragment};
-        use triblespace::prelude::{find, pattern};
-        // A writer that runs no upkeep, so the reader's catch-up is what
-        // makes each commit visible.
+    fn a_stored_read_publishes_nothing_names_its_lag_and_recovers_after_upkeep() {
         let files = TestFiles::new();
         initialize_signer(&files.pile, Some(&files.key)).unwrap();
-        let names =
-            |storage: &Storage, source: Collection<SimpleArchive>| -> (Vec<String>, usize) {
-                let attached = storage
-                    .with_store(|store, signer, runtime| {
-                        caught_up_facts(store, source, signer, runtime)
-                    })
-                    .unwrap();
-                let residual = attached.residual().len();
-                let facts = acquire_attached_facts(&attached).unwrap();
-                let mut names =
-                    find!(name: String, pattern!(&facts, [{ _?e @ metadata::name: ?name }]))
-                        .collect::<Vec<_>>();
-                names.sort();
-                (names, residual)
-            };
-        let commit = |storage: &Storage, source: Collection<SimpleArchive>, name: &str| {
+        let bytes = || fs::metadata(&files.pile).unwrap().len();
+        // Every read below runs with the maintainer paused and must leave
+        // the pile byte for byte as it found it: no descriptor put, no MAP.
+        let unwritten = |storage: &Storage, source| {
+            let before = bytes();
+            let read = stored_read(storage, source);
             storage
-                .with_store(|store, signer, _| {
-                    store.commit(source, signer, entity! { _ @ metadata::name: name })?;
-                    store.flush()?;
-                    Ok(())
-                })
+                .with_store(|store, _, _| Ok(store.flush()?))
                 .unwrap();
+            assert_eq!(bytes(), before, "a stored read wrote to the pile");
+            read
         };
         let storage = Storage::shared_local(files.pile.clone(), Some(files.key.clone()));
         let source = storage
             .with_store(|store, signer, _| {
                 Ok(store.collection(
-                    "caught-up-source",
+                    "stored-source",
                     crate::collection_names::private_policy(signer.verifying_key()),
                 )?)
             })
             .unwrap();
-        commit(&storage, source, "first");
-        assert_eq!(names(&storage, source), (vec!["first".to_owned()], 0));
-        // An unchanged read reads the same.
-        assert_eq!(names(&storage, source), (vec!["first".to_owned()], 0));
-        // A fresh append is visible to the next read.
-        commit(&storage, source, "second");
-        assert_eq!(
-            names(&storage, source),
-            (vec!["first".to_owned(), "second".to_owned()], 0)
+
+        // Nothing has attached an index: the read says so and attaches none.
+        commit_paused(&storage, source, "first");
+        let error = unwritten(&storage, source).unwrap_err();
+        assert!(
+            error.downcast_ref::<NoStoredFactIndex>().is_some(),
+            "{error:#}"
         );
+
+        // Caught up by the maintainer: the whole window, nothing residual.
+        maintainer_pass(&storage, source);
+        let (residual, names) = unwritten(&storage, source).unwrap();
+        assert_eq!((residual, names.unwrap()), (0, vec!["first".to_owned()]));
+
+        // One turn behind: the strict read refuses and names the one
+        // foundation; the noted read answers the stored window and says
+        // what it omits. Neither catches up.
+        commit_paused(&storage, source, "second");
+        let (residual, names) = unwritten(&storage, source).unwrap();
+        assert_eq!(residual, 1);
+        let refused = names.unwrap_err();
+        let incomplete = refused
+            .downcast_ref::<IncompleteAttachedRead>()
+            .unwrap_or_else(|| panic!("{refused:#}"));
+        assert_eq!(incomplete.unread.len(), 1);
+        let named = hex::encode(incomplete.unread.members().next().unwrap().raw);
+        assert!(refused.to_string().contains(&named), "{refused:#}");
+        let (noted, notes) = storage
+            .with_store(|store, _, runtime| {
+                let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
+                let mut notes = Vec::new();
+                let facts =
+                    acquire_attached_facts_noted(&stored_facts(&reader, source)?, "N", &mut notes)?;
+                Ok((stored_names(&facts, &reader)?, notes))
+            })
+            .unwrap();
+        assert_eq!(noted, vec!["first".to_owned()]);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains(&named), "{notes:?}");
+
+        // A restart catches nothing up either.
         storage.close().unwrap();
-        // So is everything after a restart.
         let restarted = Storage::shared_local(files.pile.clone(), Some(files.key.clone()));
-        commit(&restarted, source, "third");
-        assert_eq!(
-            names(&restarted, source),
-            (
-                vec!["first".to_owned(), "second".to_owned(), "third".to_owned()],
-                0
-            )
-        );
+        assert_eq!(unwritten(&restarted, source).unwrap().0, 1);
+
+        // The maintainer's pass, then a restart: the new turn is read.
+        maintainer_pass(&restarted, source);
         restarted.close().unwrap();
+        let recovered = Storage::shared_local(files.pile.clone(), Some(files.key.clone()));
+        let (residual, names) = unwritten(&recovered, source).unwrap();
+        assert_eq!(
+            (residual, names.unwrap()),
+            (0, vec!["first".to_owned(), "second".to_owned()])
+        );
+        recovered.close().unwrap();
+        let _ = fs::remove_dir_all(&files.directory);
     }
 
     #[test]
@@ -3740,38 +3831,71 @@ where
     Ok((succinct, rank9))
 }
 
-/// The facts of `source` as its Rank9 index holds them, the index caught up
-/// first: the read every SimpleArchive source is meant to have. The
-/// SimpleArchive itself is the ground truth the pair is built from and is
-/// never unioned here.
+/// The stored Rank9 index of `source`, selected as `reader` has it: the read
+/// every SimpleArchive source is meant to have. The SimpleArchive is the
+/// ground truth the index is built from and is never unioned here.
 ///
-/// Registers the pair ([`fact_pair`]), lets this host attach whatever of the
-/// source's frontier no attachment reaches yet (incremental: a current pair
-/// costs a listing, one new commit costs that commit), then selects the stored
-/// Rank9 cover in a fresh snapshot. Upkeep that only this host's key may do is
-/// tolerated as lag ([`tolerate_own_lag`]); what still has no usable
-/// attachment is the returned observation's residual, which
-/// [`acquire_attached_facts`] refuses by name and
-/// [`acquire_attached_facts_noted`] reports beside its answer.
-pub fn caught_up_facts(
-    store: &mut FacultyStore,
+/// A read, and only a read: the index is found in the store's collection
+/// listing among what is attached to `source` ([`attached_to`]), never
+/// registered, attached, ensured or maintained, so a read-only store serves
+/// it and nothing is published. Upkeep is the writer's
+/// ([`ensure_downstream`]) and the maintainer's. What the stored cover does
+/// not reach yet is the returned observation's residual, by name:
+/// [`acquire_attached_facts`] refuses it and
+/// [`acquire_attached_facts_noted`] reports it beside its answer. A listed
+/// attachment that is not a Rank9 fact index is passed over; of several, the
+/// one reaching the most is taken.
+///
+/// [`attached_to`]: triblespace::core::collection::attached_to
+pub fn stored_facts<R>(
+    reader: &R,
     source: Collection<SimpleArchive>,
-    signer: &SigningKey,
-    runtime: &Arc<tokio::runtime::Runtime>,
-) -> Result<AttachedSnapshot<AcquiringReader<FacultySnapshot>, Rank9AcceleratedSuccinctArchiveBlob>>
+) -> Result<AttachedSnapshot<R, Rank9AcceleratedSuccinctArchiveBlob>>
+where
+    R: StoreRead + Clone,
 {
-    let (succinct, rank9) = fact_pair(store, source)?;
-    runtime.block_on(async {
-        tolerate_own_lag(store.maintain_attached(succinct, signer).await)
-            .context("catch up the Succinct fact collection")?;
-        tolerate_own_lag(store.maintain_attached(rank9, signer).await)
-            .context("catch up the Rank9 fact collection")?;
-        Ok::<_, anyhow::Error>(())
-    })?;
-    AcquiringReader::new(store.snapshot()?, runtime.clone())
-        .attached_acquiring(rank9)
-        .context("select the caught-up Rank9 fact cover")
+    let mut best: Option<AttachedSnapshot<R, Rank9AcceleratedSuccinctArchiveBlob>> = None;
+    for attached in triblespace::core::collection::attached_to(reader, source.handle())
+        .map_err(|error| anyhow!("list the collections attached to the source: {error}"))?
+    {
+        let Ok(rank9) =
+            Collection::<Rank9AcceleratedSuccinctArchiveBlob>::open(reader, attached.handle)
+        else {
+            continue;
+        };
+        let selected = reader
+            .attached_acquiring(rank9)
+            .context("select the stored Rank9 fact cover")?;
+        if best
+            .as_ref()
+            .is_none_or(|best| selected.residual().len() < best.residual().len())
+        {
+            best = Some(selected);
+        }
+    }
+    best.ok_or_else(|| NoStoredFactIndex { source }.into())
 }
+
+/// No Rank9 fact index is stored for a source yet: nothing has attached one
+/// and published its first MAP. The writer's [`ensure_downstream`] or the
+/// maintainer does; a read never does.
+#[derive(Debug)]
+pub struct NoStoredFactIndex {
+    pub source: Collection<SimpleArchive>,
+}
+
+impl std::fmt::Display for NoStoredFactIndex {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "no Rank9 fact index is stored for collection {} yet, so none of its \
+             foundations can be read through one; its writer or maintainer attaches it",
+            hex::encode(self.source.handle().raw)
+        )
+    }
+}
+
+impl std::error::Error for NoStoredFactIndex {}
 
 /// Attach the parent's current frontier into an attached collection once if
 /// nothing lists it yet.
