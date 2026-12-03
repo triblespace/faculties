@@ -3955,7 +3955,8 @@ impl std::error::Error for NoStoredFactIndex {}
 /// [`stored_facts`] read for an answer: the facts the stored Rank9 index of
 /// `source` holds, and the source foundations it does not reach yet. With no
 /// index stored at all nothing was read through one, so the facts are empty
-/// and every foundation of the source is unread; a source without commits
+/// and every admitted foundation of the source is unread, whether its bytes
+/// are here or not; a source without commits
 /// is then read completely, as empty. Like [`stored_facts`] this registers,
 /// attaches, ensures and maintains nothing.
 pub fn stored_facts_read<R>(
@@ -3968,13 +3969,12 @@ where
     match stored_facts(reader, source) {
         Ok(attached) => Ok(acquire_attached_facts_read(&attached)?.into_parts()),
         Err(error) if error.downcast_ref::<NoStoredFactIndex>().is_some() => {
-            let observed = reader
-                .collection(source)
-                .context("observe the source collection")?;
-            let unread = observed
-                .support()
-                .context("resolve the source collection's foundations")?
-                .clone();
+            // Every admitted foundation is unread, resident or not: the
+            // resident cover alone would leave out a foundation whose bytes
+            // are away, and an empty answer would then read as complete.
+            let unread = source
+                .admitted(reader)
+                .context("resolve the source collection's admitted foundations")?;
             Ok((empty_facts()?, unread))
         }
         Err(error) => Err(error),

@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- `storage::stored_facts_read` with no stored index now names every
+  foundation the source admits as unread, whether its bytes are here or not
+  (goal 66b1b2d0). It used to name only the resident cover, so a source whose
+  one commit was away read as empty and complete, and
+  `stored_facts_complete` let it through. A test with one foundation
+  resident and one away holds that both are named and the strict read
+  refuses them.
+
 - `Orient::wake_pairs_controlled(options, out, AcquiringReadControl)` (goal
   c61ba0a9): the native wake pairs under the caller's cancellation and
   deadline. The wake and a directed wake's WeMM scoring borrow the shared
