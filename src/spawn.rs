@@ -548,14 +548,13 @@ pub fn preamble(
          archived and {spawner} is messaged with your last reply. Your context is never \
          summarised: running out of it is not an end and asks nothing of you. This context \
          ends before the window fills, and the next one wakes fresh into {next}, with this \
-         conversation in the Archive to read as much of as it needs. Write memories as you go \
-         anyway: once the context is ending no tool runs any more. When you feel your purpose is \
-         fulfilled, you may despawn yourself: `zooid despawn` (or the MCP tool \
-         `zooid_despawn`, name and persona {name}), with a report if you want to leave one; a \
-         report is never required. Then no next context starts. Do not arm a colony watcher (no \
-         `orient wait`, no `orient_next`). You have the faculties MCP tools, served for you \
-         alone. Their write tools never read PERSONA, so pass {name} wherever a write tool \
-         takes `from`, `persona`, `by` or `reader`. {news} {wake}\n"
+         conversation in the Archive to read as much of as it needs. Once a context is ending, no \
+         tool runs any more. When you feel your purpose is fulfilled, you may despawn yourself: \
+         `zooid despawn` (or the MCP tool `zooid_despawn`, name and persona {name}), with a \
+         report if you want to leave one; a report is never required. Then no next context \
+         starts. You have the faculties MCP tools, served for you alone. Their write tools \
+         never read PERSONA, so pass {name} wherever a write tool takes `from`, `persona`, \
+         `by` or `reader`. {news} {wake}\n"
     );
     if let Some(previous) = previous {
         text.push('\n');
@@ -669,8 +668,8 @@ pub fn previous_context_text(previous: &PreviousContext) -> String {
     match &previous.waiting {
         Waiting::Messages(messages) if !messages.is_empty() => {
             text.push_str(&format!(
-                "{} message(s) sent to you are still unacknowledged. Handle them before anything \
-                 else, then `message_ack` each (by {name}): ",
+                "{} message(s) sent to you are still unacknowledged. Your previous context may \
+                 already have read them. `message_ack` (by {name}) marks one handled. They are: ",
                 messages.len()
             ));
             let shown: Vec<String> = messages
@@ -697,8 +696,8 @@ pub fn previous_context_text(previous: &PreviousContext) -> String {
         }
         Waiting::Messages(_) => {}
         Waiting::Unknown(why) => text.push_str(&format!(
-            "Your inbox could not be read when this context started ({why}): check it first \
-             with `orient_poll` (persona {name}, peek true). "
+            "Your inbox could not be read when this context started ({why}); `orient_poll` \
+             (persona {name}, peek true) reads it. "
         )),
     }
     match previous.locators.as_slice() {
@@ -756,9 +755,7 @@ pub fn previous_context_text(previous: &PreviousContext) -> String {
     text.push_str(
         "All of it is there on demand: read as much or as little as you need (`archive \
          thread`, `archive show`, `archive search`, or the MCP tools of those names), or none, \
-         and go straight on with your work if nothing you need is missing. A memory or \
-         knowledge entry is worth writing from it only for something genuinely worth keeping, \
-         such as a meta insight.\n",
+         and go straight on with your work if nothing you need is missing.\n",
     );
     text
 }
@@ -848,8 +845,7 @@ pub fn agy_resume_prompt(name: &str, spawner: &str, conversation: &str) -> Strin
          your own conversation {conversation}, continued: your wake, the brief and everything \
          you did are above. Your previous run ended; anything you had begun may be unfinished, \
          and a tool call you made then may or may not have taken effect, so check before you \
-         repeat it. Read your inbox first (`orient_poll`, persona {name}, peek true), then \
-         carry on with the brief.\n"
+         repeat it. `orient_poll` (persona {name}, peek true) reads your inbox.\n"
     )
 }
 
@@ -1430,7 +1426,7 @@ mod tests {
 
     /// Messages a predecessor never acknowledged come first in the section,
     /// before the read of its conversation, each by id and sender with the
-    /// start of its text; acknowledging is asked after handling.
+    /// start of its text, beside what acknowledging one does.
     #[test]
     fn a_next_context_is_told_its_unacknowledged_messages_first() {
         let worker = Id::new([9; 16]).unwrap();
