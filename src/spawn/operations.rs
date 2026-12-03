@@ -42,7 +42,7 @@ use crate::schemas::imagine::imagine as imagine_attrs;
 use crate::schemas::spawn::{
     spawn as attrs, DEFAULT_SCOPE_ID, KIND_OUTCOME, KIND_REQUEST, KIND_RUN, KIND_SPAWN,
     OUTCOME_ACCEPTED, OUTCOME_REFUSED, OUTCOME_RUNNING, OUTCOME_TERMINAL, TAG_COMPACTED_RUN,
-    TAG_LIMIT_ENDED_RUN, TAG_RESIDENT_RUN,
+    TAG_LIMIT_ENDED_RUN, TAG_RESIDENT_RUN, TAG_STOPPED_UNEXITED_RUN,
 };
 use crate::storage::{AcquiringReader, FactArchive, FacultySnapshot, Storage};
 
@@ -57,6 +57,9 @@ pub trait Launcher: Send + Sync {
     /// systemd's `ActiveState` for the unit. A collected unit that has ended
     /// reads `inactive`.
     fn state(&self, unit: &str) -> Result<String>;
+    /// Ask for the unit to be stopped, and return once systemd has queued
+    /// the stop (not once it is done): a unit may ask this of itself.
+    fn stop(&self, unit: &str) -> Result<()>;
 }
 
 /// Whether an `ActiveState` means the unit has not finished yet. A unit in
@@ -215,6 +218,20 @@ impl Launcher for SystemdLauncher {
             );
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    fn stop(&self, unit: &str) -> Result<()> {
+        // `--no-block`: the caller may be in the unit, and the stop ends it.
+        // The stop is the unit's ordinary one: SIGTERM to all of it,
+        // `TimeoutStopSec` before SIGKILL, then the stop-post settlement.
+        let status = Command::new("systemctl")
+            .args(["--user", "stop", "--no-block", unit])
+            .status()
+            .context("run systemctl")?;
+        if !status.success() {
+            bail!("systemctl refused to stop {unit}: {status}");
+        }
+        Ok(())
     }
 }
 
@@ -1352,6 +1369,10 @@ pub struct RunView {
     /// context is over below its limit, a clean end like the limit's
     /// ([`reached_its_limit`]).
     pub compacted: bool,
+    /// Its agent did not exit after its feeder closed its input, and the
+    /// feeder had its unit stopped ([`TAG_STOPPED_UNEXITED_RUN`]): never a
+    /// clean end.
+    pub stopped_unexited: bool,
 }
 
 /// A BLAKE3 digest as the pile stores it.
@@ -1691,6 +1712,41 @@ pub enum FeedEnd {
     AgentGone,
     /// The requested number of reads.
     Rounds,
+}
+
+/// How long a fed resident's agent has to exit after its feeder closed its
+/// input at the context limit, before the feeder has its unit stopped.
+/// Past the limit no tool runs (PreToolUse refuses every call) and no model
+/// call starts (PreInvocation ends the turn first), so what is left is the
+/// model call under way and agy's own shutdown: in every earlier rollover
+/// (log of 1 Dec 2026) the agent was gone within the minute its input
+/// closed. Five minutes is that several times over; past it, the agent is
+/// not ending, as run e790ebeb's 40 hours of empty error steps showed.
+pub const INPUT_CLOSED_GRACE: Duration = Duration::from_secs(5 * 60);
+
+/// What a fed resident's feeder watches once it has closed the agent's
+/// input at the context limit ([`Spawn::outlive_input`]).
+#[derive(Clone, Debug)]
+pub struct AgentWatch {
+    pub name: String,
+    pub run: Id,
+    /// The agent's process id: the unit's main process, which the script
+    /// passes the feeder as `$$` before it execs the agent.
+    pub agent: u32,
+    /// How long the agent has to exit ([`INPUT_CLOSED_GRACE`]).
+    pub grace: Duration,
+    /// Between two looks.
+    pub poll: Duration,
+}
+
+/// How an agent whose input closed ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentEnd {
+    /// It exited within its grace.
+    Exited,
+    /// It had not exited at the end of its grace: the run was tagged
+    /// [`TAG_STOPPED_UNEXITED_RUN`] and its unit's stop was asked for.
+    Stopped,
 }
 
 /// Write `text` as one user event: whether all of it was written and
@@ -5321,6 +5377,13 @@ impl Spawn {
         }
     }
 
+    /// Watch an agent whose input this feeder has closed at the context
+    /// limit.
+    pub fn outlive_input(&self, watch: &AgentWatch) -> Result<AgentEnd> {
+        let _ = watch;
+        Ok(AgentEnd::Exited)
+    }
+
     /// When `run` started, and the conversation it continues, once its
     /// record is here; `None` before. Both are in the launch's record: a
     /// continued conversation is recorded on the run as it launches.
@@ -6291,6 +6354,10 @@ fn run_view<R: BlobStoreGet + ?Sized>(
         resident: exists!(pattern!(facts, [{ run @ metadata::tag: TAG_RESIDENT_RUN }])),
         limit_ended: exists!(pattern!(facts, [{ run @ metadata::tag: TAG_LIMIT_ENDED_RUN }])),
         compacted: exists!(pattern!(facts, [{ run @ metadata::tag: TAG_COMPACTED_RUN }])),
+        stopped_unexited: exists!(pattern!(
+            facts,
+            [{ run @ metadata::tag: TAG_STOPPED_UNEXITED_RUN }]
+        )),
         context_occupancy: counts(
             find!(
                 count: Inline<inlineencodings::U256BE>,
@@ -7153,6 +7220,10 @@ mod tests {
         waiters: Mutex<Vec<WaiterSpec>>,
         state: Mutex<String>,
         refuse: bool,
+        /// The units a stop was asked of, in order.
+        stopped: Mutex<Vec<String>>,
+        /// Run as a stop is asked, before it is recorded.
+        before_stop: Mutex<Option<Box<dyn Fn(&str) + Send>>>,
     }
 
     impl Launcher for FakeLauncher {
@@ -7173,6 +7244,13 @@ mod tests {
         }
         fn state(&self, _unit: &str) -> Result<String> {
             Ok(self.state.lock().unwrap().clone())
+        }
+        fn stop(&self, unit: &str) -> Result<()> {
+            if let Some(check) = self.before_stop.lock().unwrap().as_ref() {
+                check(unit);
+            }
+            self.stopped.lock().unwrap().push(unit.to_owned());
+            Ok(())
         }
     }
 
@@ -13425,7 +13503,7 @@ mod tests {
         assert!(!line.split_whitespace().any(|word| word == "-p"), "{line}");
         assert!(
             line.contains(&format!(
-                " < <(HOME={real} zooid feed fed-test --run {:x} 2>> ",
+                " < <(HOME={real} exec zooid feed fed-test --run {:x} --agent $$ 2>> ",
                 launched.run
             )),
             "{line}"
@@ -13681,6 +13759,153 @@ mod tests {
             )
             .unwrap();
         assert_eq!(end, FeedEnd::AgentGone);
+    }
+
+    /// A fake agy for a fed resident whose input has closed, as agy 1.5.x was
+    /// in run e790ebeb (1 to 3 Dec 2026): it ignores the end of its input
+    /// and writes empty error steps to its report until it is stopped.
+    fn spinning_agent(report: &Path) -> std::process::Child {
+        std::process::Command::new("/bin/bash")
+            .arg("-c")
+            .arg(
+                "exec 0<&-; while :; do echo '{\"event\":\"step_update\",\"step_update\":\
+                 {\"state\":\"DONE\",\"step_type\":\"error_message\"}}' >> \"$0\"; \
+                 sleep 0.01; done",
+            )
+            .arg(report)
+            .spawn()
+            .unwrap()
+    }
+
+    /// What agy 1.5.x writes when it is stopped (SIGTERM) after its context
+    /// hook has ended a turn: the hook's stale error, interrupted, exit 1
+    /// (run e790ebeb's last report line, 2 Dec 2026).
+    fn interrupted(error: &str) -> String {
+        serde_json::json!({"event": "result", "result": {
+            "conversation_id": "c-1", "status": "ERROR", "response": "Waiting for a test.",
+            "error": error, "num_turns": 1, "finished_reason": "interrupted",
+            "usage": {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0,
+                      "cache_read_tokens": 0, "total_tokens": 0}}})
+        .to_string()
+            + "\n"
+    }
+
+    fn watch(name: &str, run: Id, agent: u32, grace: Duration) -> AgentWatch {
+        AgentWatch {
+            name: name.to_owned(),
+            run,
+            agent,
+            grace,
+            poll: Duration::from_millis(10),
+        }
+    }
+
+    #[test]
+    fn a_fed_agent_that_outlives_its_closed_input_is_stopped_and_not_relaunched() {
+        let f = fixture();
+        let first = agy_at_limit_without_result(&f, "spin-test");
+        // Past its limit: the feeder closes the agent's input.
+        let (end, _) = feed_once(&f.spawn, "spin-test", first.run, 5);
+        assert_eq!(end, FeedEnd::ContextOver);
+        let mut agent = spinning_agent(&first.report);
+        // The stop is requested only once the run says why: a stop that
+        // settles at once still finds the tag.
+        let (spawn, run) = (f.spawn.clone(), first.run);
+        *f.launcher.before_stop.lock().unwrap() = Some(Box::new(move |_unit: &str| {
+            let view = spawn.show("spin-test").unwrap();
+            let run = view.runs.iter().find(|context| context.id == run).unwrap();
+            assert!(run.stopped_unexited, "the stop came before the tag");
+        }));
+        set_unit(&f, "active");
+        let ended = f
+            .spawn
+            .outlive_input(&watch(
+                "spin-test",
+                first.run,
+                agent.id(),
+                Duration::from_millis(300),
+            ))
+            .unwrap();
+        assert_eq!(ended, AgentEnd::Stopped);
+        assert_eq!(*f.launcher.stopped.lock().unwrap(), ["spawn-spin-test"]);
+        // systemd's stop: agy writes the hook's stale error as interrupted and exits 1.
+        agent.kill().unwrap();
+        agent.wait().unwrap();
+        let mut report = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&first.report)
+            .unwrap();
+        std::io::Write::write_all(
+            &mut report,
+            interrupted("zooid context limit: this context ends here").as_bytes(),
+        )
+        .unwrap();
+        set_unit(&f, "deactivating");
+        settle_as(&f, &first, Exit::from_systemd("exited", "1", "exit-code")).unwrap();
+        let run = newest_run(&f.spawn, &first);
+        assert!(run.stopped_unexited);
+        assert!(
+            !run.limit_ended,
+            "the stale hook error is not the hook's end"
+        );
+        assert!(!ended_clean(&run, false), "{}", describe_end(&run));
+        let end = describe_end(&run);
+        assert!(end.contains("did not exit after its input closed"), "{end}");
+        assert!(!end.contains("clean end"), "{end}");
+        // No next context starts, and the spawner is told why.
+        assert!(f.launcher.waiters.lock().unwrap().is_empty());
+        let told = f.told("spin-test");
+        assert!(
+            told.contains("Its next context does not start by itself")
+                && told.contains("did not exit after its input closed"),
+            "{told}"
+        );
+        set_unit(&f, "inactive");
+        assert!(next(&f, "spin-test", first.run).is_err());
+    }
+
+    #[test]
+    fn a_fed_agent_that_exits_after_its_input_closed_is_left_alone() {
+        let f = fixture();
+        let first = agy_at_limit_without_result(&f, "exits-test");
+        let mut agent = std::process::Command::new("/bin/bash")
+            .args(["-c", "sleep 0.1"])
+            .spawn()
+            .unwrap();
+        // Exited and not reaped (a zombie) counts as exited.
+        let ended = f
+            .spawn
+            .outlive_input(&watch(
+                "exits-test",
+                first.run,
+                agent.id(),
+                Duration::from_secs(30),
+            ))
+            .unwrap();
+        assert_eq!(ended, AgentEnd::Exited);
+        agent.wait().unwrap();
+        assert!(f.launcher.stopped.lock().unwrap().is_empty());
+        let view = f.spawn.show("exits-test").unwrap();
+        assert!(!view.runs.iter().any(|run| run.stopped_unexited));
+    }
+
+    /// The tag's write can fail: an interrupted result alone is still not
+    /// read as the hook's end.
+    #[test]
+    fn an_interrupted_result_with_the_hooks_stale_error_is_not_a_limit_end() {
+        let f = fixture();
+        let first = agy_at_limit_without_result(&f, "stale-test");
+        std::fs::write(
+            &first.report,
+            interrupted("zooid context limit: this context ends here"),
+        )
+        .unwrap();
+        set_unit(&f, "deactivating");
+        settle_as(&f, &first, Exit::from_systemd("exited", "1", "exit-code")).unwrap();
+        let run = newest_run(&f.spawn, &first);
+        assert!(!run.limit_ended);
+        assert!(!ended_clean(&run, false), "{}", describe_end(&run));
+        assert!(f.launcher.waiters.lock().unwrap().is_empty());
     }
 
     /// The shared-key case: two personas on one host sign with one key.

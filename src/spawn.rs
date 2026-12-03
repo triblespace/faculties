@@ -38,11 +38,11 @@ pub use declaration::{
     Placement, RealiseRequest, Realised, Refusal, SpawnRequest, Spawned, Standing, Submitted,
 };
 pub use operations::{
-    choose_provider, context_span, inbox_failure, next_context_due, CoverWish, FeedEnd,
-    FeedRequest, GoalRequest, InboxAnswer, InboxHook, InboxRequest, LaunchConfig, Launched,
-    Launcher, LibraryRenderer, NewsItem, NewsSource, NextContext, OrientNews, Provider, Renderer,
-    RequestView, RunRequest, RunView, SettleRequest, Settled, Spawn, SpawnView, SystemdLauncher,
-    UnitSpec, WaiterSpec, ZooidWish,
+    choose_provider, context_span, inbox_failure, next_context_due, AgentEnd, AgentWatch,
+    CoverWish, FeedEnd, FeedRequest, GoalRequest, InboxAnswer, InboxHook, InboxRequest,
+    LaunchConfig, Launched, Launcher, LibraryRenderer, NewsItem, NewsSource, NextContext,
+    OrientNews, Provider, Renderer, RequestView, RunRequest, RunView, SettleRequest, Settled,
+    Spawn, SpawnView, SystemdLauncher, UnitSpec, WaiterSpec, ZooidWish,
 };
 pub use rebrief::{BriefRequest, BriefRevision, Briefed, Briefing};
 
