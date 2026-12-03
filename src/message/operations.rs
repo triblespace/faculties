@@ -907,7 +907,7 @@ mod tests {
             Self::open(remote, None)
         }
 
-        /// A store whose MAPs are signed by `host`, so its attachments are
+        /// A store whose ATTACHes are signed by `host`, so its attachments are
         /// believed.
         fn hosted(remote: MemoryBlobStore, host: ed25519_dalek::VerifyingKey) -> Self {
             Self::open(remote, Some(host))
@@ -1446,7 +1446,7 @@ mod tests {
         assert!(!pending_notes.is_empty());
         assert_eq!(listed.entries[0].status, MessageStatus::Unread);
 
-        // The host's worker attaches them: a MAP is a function of the node,
+        // The host's worker attaches them: an ATTACH is a function of the node,
         // so no grant is needed, and the next read sees the new facts.
         carry(&mut pile, &runtime, message_source, &owner);
         assert!(lag(&mut pile).is_current(), "{:?}", lag(&mut pile));
@@ -2576,7 +2576,7 @@ mod tests {
             .collect::<BTreeSet<_>>();
         assert!(after.difference(&before).all(|record| matches!(
             record,
-            CollectionRecord::Map(_) | CollectionRecord::Merge(_)
+            CollectionRecord::Attach(_) | CollectionRecord::Merge(_)
         )));
         let bytes_after = std::fs::metadata(file.path()).unwrap().len();
         let (_, relation_facts, message_facts, _) = runtime

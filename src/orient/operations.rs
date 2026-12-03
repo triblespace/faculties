@@ -1110,7 +1110,7 @@ impl OrientSource {
 
     /// Carry the source and attach what the carry leaves, Succinct first,
     /// before selecting the immutable query views. Attached collections need
-    /// no WRITE: the store is opened as this signer, whose MAPs are the ones
+    /// no WRITE: the store is opened as this signer, whose ATTACHes are the ones
     /// believed. A foundation left unattached remains pending in the read.
     async fn maintain(&self, pile: &mut impl FacultyAccess, signer: &SigningKey) -> Result<()> {
         #[cfg(test)]
@@ -1618,7 +1618,7 @@ fn start_observation(
             reader = reader.with_control(control.clone());
         }
         // Each source reads its stored cover: a foundation without a usable
-        // attachment is named in the observation's notes. A later stored MAP
+        // attachment is named in the observation's notes. A later stored ATTACH
         // can expose it on reobservation. Receipts are per event, so nothing held only there is
         // receipted meanwhile: it is news when it can be read.
         let unread = std::cell::RefCell::new(Vec::<(
@@ -7165,7 +7165,7 @@ async fn wake_selection(
                     unread_order,
                 ));
             }
-            // Only stored MAPs from the explicit upkeep above are queried.
+            // Only stored ATTACHes from the explicit upkeep above are queried.
             let topic_read = topic_index.map(|target| -> Result<_> {
                 let selected = reader.attached_acquiring(target?)?;
                 let index = selected.view::<knowledge_model::recall::TopicIndex>()?;
@@ -9314,7 +9314,7 @@ mod tests {
             );
 
             // The actual local host can attach both external input and the
-            // other signer's receipt. Nonhost MAPs did not supply visibility.
+            // other signer's receipt. Nonhost ATTACHes did not supply visibility.
             sources
                 .relations
                 .maintain(&mut pile, &fixture.signer)

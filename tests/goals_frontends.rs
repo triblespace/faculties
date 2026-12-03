@@ -134,7 +134,7 @@ fn clean_child(command: &mut Command) {
 /// A writer with source WRITE and nothing else appends, and every command
 /// succeeds. The CLI opens the store as the writer's key, so the writer is
 /// the host of that store: its write attaches what it wrote under its own
-/// key -- MAPs no other key believes -- and its own reads see it at once,
+/// key -- ATTACHes no other key believes -- and its own reads see it at once,
 /// prefixes included. The owner's reads see the same actions from their
 /// bytes before its worker attaches them, and after. The attached fact pair
 /// and status register name no policy, so there is no grant to give.
@@ -218,7 +218,7 @@ fn source_writer_appends_actions_and_reads_them_without_view_grants() {
     pile.close().unwrap();
 
     // This command uses a different local host key. Its existing input
-    // must be maintained under that host; the owner's MAPs are not cover.
+    // must be maintained under that host; the owner's ATTACHes are not cover.
     let mut writer_pile = Pile::open_as(&fixture.pile, writer.verifying_key()).unwrap();
     carry_facts(&mut writer_pile, relations, &writer);
     carry_facts(&mut writer_pile, source, &writer);
@@ -283,7 +283,7 @@ fn source_writer_appends_actions_and_reads_them_without_view_grants() {
                 CollectionRecord::Commit(commit) =>
                     commit.collection() == source.handle()
                         && commit.public_key().raw == writer.verifying_key().to_bytes(),
-                CollectionRecord::Map(map) =>
+                CollectionRecord::Attach(map) =>
                     map.public_key().raw == writer.verifying_key().to_bytes(),
                 _ => false,
             }),
@@ -397,7 +397,7 @@ fn source_writer_appends_actions_and_reads_them_without_view_grants() {
     check(&before, &priority);
 
     // The owner's stored view remains pending until its maintenance carries
-    // the other host's actions. The writer's MAPs are not a substitute.
+    // the other host's actions. The writer's ATTACHes are not a substitute.
     for carried in [false, true] {
         if carried {
             fixture.carry();

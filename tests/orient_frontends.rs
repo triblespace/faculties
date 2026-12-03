@@ -767,7 +767,7 @@ fn authorized_reporting_frontends_maintain_lagging_targets_without_a_daemon() {
         assert!(
             appended
                 .iter()
-                .any(|record| matches!(record, CollectionRecord::Map(_))),
+                .any(|record| matches!(record, CollectionRecord::Attach(_))),
             "{frontend} must attach the raw input before reporting"
         );
         assert!(before.iter().all(|record| after.contains(record)));
@@ -785,7 +785,7 @@ fn authorized_reporting_frontends_maintain_lagging_targets_without_a_daemon() {
             );
             assert!(appended.iter().all(|record| matches!(
                 record,
-                CollectionRecord::Merge(_) | CollectionRecord::Map(_)
+                CollectionRecord::Merge(_) | CollectionRecord::Attach(_)
             )));
         }
     }
@@ -930,7 +930,7 @@ fn distinct_signers_keep_private_receipts_over_shared_domain_views() {
     let other = faculties::storage::initialize_signer(&f.pile, Some(&other_key)).unwrap();
     let owner = faculties::storage::load_signer(&f.pile, Some(&f.key)).unwrap();
     assert_ne!(owner.verifying_key(), other.verifying_key());
-    // Opened as the owner, whose MAPs this store believes.
+    // Opened as the owner, whose ATTACHes this store believes.
     let mut pile = faculties::storage::open_pile_strict_as(&f.pile, owner.verifying_key()).unwrap();
     let mut overrides = Vec::new();
     for scope in [

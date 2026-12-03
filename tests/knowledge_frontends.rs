@@ -457,7 +457,7 @@ fn mcp_tools_are_explicit_finite_and_have_valid_independent_schemas() {
 }
 
 /// Source WRITE admits the writer's commits, but does not make another
-/// host's MAPs usable. Explicit upkeep first makes the received revisions
+/// host's ATTACHes usable. Explicit upkeep first makes the received revisions
 /// readable to the writer. Its subsequent creates, imports and edits then
 /// attach their own writes. The owner retains its stored prefix until its
 /// own upkeep carries the received revisions. The attached fact pairs and
@@ -572,7 +572,7 @@ fn source_writer_reads_received_revisions_after_its_own_host_upkeep() {
                 CollectionRecord::Commit(commit) =>
                     commit.collection() == source.handle()
                         && commit.public_key().raw == writer.verifying_key().to_bytes(),
-                CollectionRecord::Map(map) =>
+                CollectionRecord::Attach(map) =>
                     map.public_key().raw == writer.verifying_key().to_bytes(),
                 _ => false,
             }),

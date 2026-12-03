@@ -475,7 +475,7 @@ impl<'a> OnePasswordArchive<'a> {
         // This synchronous writer verifies its publication through stored views.
         // Publish the ordinary host's two attachment hops before selecting the
         // receipt; a read must not construct a transient replacement for them.
-        // Completed MAPs survive a later failure, just like the source COMMIT.
+        // Completed ATTACHes survive a later failure, just like the source COMMIT.
         let upkeep = (|| -> Result<()> {
             prepare_attached(
                 &store.snapshot()?,
@@ -1372,7 +1372,7 @@ pub(crate) mod tests {
         assert_eq!(
             raw.records()
                 .unwrap()
-                .filter(|record| matches!(record.as_ref().unwrap(), CollectionRecord::Map(_)))
+                .filter(|record| matches!(record.as_ref().unwrap(), CollectionRecord::Attach(_)))
                 .count(),
             0
         );
@@ -1380,7 +1380,7 @@ pub(crate) mod tests {
         assert_eq!(pending.support().len(), 0);
         assert_eq!(pending.lag().rank9, 1);
         // The actual host can complete the immutable publication; the writer
-        // then verifies that exact receipt without another commit or MAP.
+        // then verifies that exact receipt without another commit or ATTACH.
         drop(pollster::block_on(collection.ensure(&mut store, &host)).unwrap());
         let observed =
             super::super::storage::snapshot(store.snapshot().unwrap(), collection).unwrap();

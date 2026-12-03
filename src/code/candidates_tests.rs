@@ -418,7 +418,7 @@ fn published(storage: &crate::storage::Storage) -> (usize, usize, usize) {
             Ok((
                 found.commits().len(),
                 found.merges().len(),
-                found.maps().len(),
+                found.attaches().len(),
             ))
         })
         .unwrap()

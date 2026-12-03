@@ -8,15 +8,15 @@
 //!   explicit initialization mints. No faculty falls back to an ephemeral
 //!   identity.
 //! - **Opening.** A faculty opens a pile as a host exactly when what it does
-//!   depends on which MERGEs and MAPs the fold believes: it publishes them (a
+//!   depends on which MERGEs and ATTACHes the fold believes: it publishes them (a
 //!   carry, or attaching after a write) or reads through them (an attached
-//!   read). It then opens as the key it signs with, whose MERGEs and MAPs the
+//!   read). It then opens as the key it signs with, whose MERGEs and ATTACHes the
 //!   fold believes and no other key's: [`Storage`] does so for every
 //!   operation, and [`open_pile_signed`] loads the signer and opens as it in
 //!   one step, so the host is the signing key by construction.
 //!   [`open_store_as`] and [`open_pile_strict_as`] take the host explicitly.
 //!   [`open_store`] and [`open_pile_strict`] open with no host and believe no
-//!   MERGE or MAP: right for a reader that holds no key (attached reads report
+//!   MERGE or ATTACH: right for a reader that holds no key (attached reads report
 //!   the unrepresented foundations as pending), and for a record writer that neither
 //!   publishes nor reads merges or attachments, such as the
 //!   `faculties-migrations` crate. [`open_store`] and [`open_store_as`]
@@ -1130,8 +1130,8 @@ where
             CollectionRecord::Commit(commit) => commits.push(commit),
             CollectionRecord::Merge(merge) => merges.push(merge),
             CollectionRecord::Derive(derive) => derives.push(derive),
-            // A root collection holds no MAP of its own.
-            CollectionRecord::Map(_) => {}
+            // A root collection holds no ATTACH of its own.
+            CollectionRecord::Attach(_) => {}
         }
     }
 
@@ -1921,7 +1921,7 @@ pub(crate) mod residual_fixture {
         hex::encode(handle.raw)
     }
 
-    /// Valid source facts, but a host-signed MAP selects malformed Rank9
+    /// Valid source facts, but a host-signed ATTACH selects malformed Rank9
     /// bytes. This tests ordinary readers' validation of their actual cover,
     /// separately from a malformed raw foundation they correctly leave pending.
     pub fn malformed_attachment_in(storage: &super::Storage, scope: triblespace::prelude::Id) {
@@ -1947,8 +1947,8 @@ pub(crate) mod residual_fixture {
         let commit = pile.commit(source, signer, unrelated_fragment())?;
         let bytes = triblespace::core::blob::Bytes::from_source(vec![0xEE; 63]);
         let attachment = pile.put::<UnknownBlob, _>(bytes)?;
-        pile.insert(CollectionRecord::Map(
-            triblespace::core::collection::CollectionMap::sign(
+        pile.insert(CollectionRecord::Attach(
+            triblespace::core::collection::CollectionAttach::sign(
                 signer,
                 rank9.handle(),
                 commit.data(),
@@ -2813,7 +2813,7 @@ mod tests {
         assert_eq!(observed.support().len(), 1);
         assert!(observed.residual().is_empty());
         assert_eq!(view.segment_count(), 1);
-        assert_eq!(discovered_records(&after).unwrap().maps().len(), 2);
+        assert_eq!(discovered_records(&after).unwrap().attaches().len(), 2);
     }
 
     /// Raw arrival and a non-host write remain pending. Only explicit upkeep
@@ -2872,7 +2872,7 @@ mod tests {
             (written.clone() + own.clone()).facts().clone()
         );
 
-        // A key that is not the store's host attaches nothing -- its MAPs
+        // A key that is not the store's host attaches nothing -- its ATTACHes
         // would be believed nowhere -- and its write remains pending.
         let later = entity! { metadata::name: "later" };
         store.commit(source, &writer, later.clone()).unwrap();
@@ -2897,7 +2897,7 @@ mod tests {
             .is_empty());
     }
 
-    /// A keyless reader cannot borrow another host's MAP authority. Raw facts
+    /// A keyless reader cannot borrow another host's ATTACH authority. Raw facts
     /// and copied stored attachments do not make its attached view complete.
     #[test]
     fn keyless_attached_read_reports_gap_without_publishing_or_building() {
@@ -3412,7 +3412,7 @@ mod tests {
         initialize_signer(&files.pile, Some(&files.key)).unwrap();
         let bytes = || fs::metadata(&files.pile).unwrap().len();
         // Every read below runs with the maintainer paused and must leave
-        // the pile byte for byte as it found it: no descriptor put, no MAP.
+        // the pile byte for byte as it found it: no descriptor put, no ATTACH.
         let unwritten = |storage: &Storage, source| {
             let before = bytes();
             let read = stored_read(storage, source);
@@ -3526,8 +3526,8 @@ mod tests {
 
         // The daemon's stand-in attaches the fact pair to the node the
         // signer's root merge produced. It can only do so opened as the
-        // signer: a store that believes no merge and no MAP has neither the
-        // merged node to attach nor the right to publish a MAP.
+        // signer: a store that believes no merge and no ATTACH has neither the
+        // merged node to attach nor the right to publish an ATTACH.
         carry_scope(&files.pile, Some(&files.key), scope).unwrap();
 
         let rank9_cover = |pile: &mut Pile| -> (usize, usize) {
@@ -3543,7 +3543,7 @@ mod tests {
             "one attachment of the merged node covers the tier"
         );
         pile.close().unwrap();
-        // With no host nothing is believed: no merge, no MAP, so every
+        // With no host nothing is believed: no merge, no ATTACH, so every
         // commit is residual and read from its bytes.
         let mut keyless = open_pile_strict(&files.pile).unwrap();
         assert_eq!(rank9_cover(&mut keyless), (0, MERGE_FAN_IN));
@@ -3744,13 +3744,13 @@ pub(crate) struct DiscoveredRecords {
     commits: Vec<triblespace::core::collection::CollectionCommit>,
     merges: Vec<triblespace::core::collection::CollectionMerge>,
     derives: Vec<triblespace::core::collection::CollectionDerive>,
-    maps: Vec<triblespace::core::collection::CollectionMap>,
+    attaches: Vec<triblespace::core::collection::CollectionAttach>,
 }
 
 #[cfg(test)]
 impl DiscoveredRecords {
-    pub(crate) fn maps(&self) -> &[triblespace::core::collection::CollectionMap] {
-        &self.maps
+    pub(crate) fn attaches(&self) -> &[triblespace::core::collection::CollectionAttach] {
+        &self.attaches
     }
 
     pub(crate) fn commits(&self) -> &[triblespace::core::collection::CollectionCommit] {
@@ -3775,7 +3775,7 @@ pub(crate) fn discovered_records<S: triblespace::core::collection::CollectionRea
         commits: Vec::new(),
         merges: Vec::new(),
         derives: Vec::new(),
-        maps: Vec::new(),
+        attaches: Vec::new(),
     };
     for record in snapshot
         .records()
@@ -3785,7 +3785,7 @@ pub(crate) fn discovered_records<S: triblespace::core::collection::CollectionRea
             CollectionRecord::Commit(commit) => discovered.commits.push(commit),
             CollectionRecord::Merge(merge) => discovered.merges.push(merge),
             CollectionRecord::Derive(derive) => discovered.derives.push(derive),
-            CollectionRecord::Map(map) => discovered.maps.push(map),
+            CollectionRecord::Attach(map) => discovered.attaches.push(map),
         }
     }
     Ok(discovered)
@@ -3932,7 +3932,7 @@ where
 }
 
 /// No Rank9 fact index is stored for a source yet: nothing has attached one
-/// and published its first MAP. The writer's [`ensure_downstream`] or the
+/// and published its first ATTACH. The writer's [`ensure_downstream`] or the
 /// maintainer does; a read never does.
 #[derive(Debug)]
 pub struct NoStoredFactIndex {
@@ -4011,12 +4011,12 @@ fn empty_facts() -> Result<FactArchive> {
 /// Attach the parent's current frontier into an attached collection once if
 /// nothing lists it yet.
 ///
-/// An attached collection joins a store's listing with its first MAP, and
+/// An attached collection joins a store's listing with its first ATTACH, and
 /// until then no pass over what is attached to its parent can find it. So
 /// whoever registers one attaches the parent's frontier right then; from
 /// then on every write's [`ensure_downstream`] finds it. Costs one listing
 /// when the collection is already listed, which is every time but the first.
-/// The store must be opened as `signer`, whose MAPs are the only ones
+/// The store must be opened as `signer`, whose ATTACHes are the only ones
 /// believed.
 pub async fn seed_attached<S, T>(
     pile: &mut S,
@@ -4072,12 +4072,12 @@ where
 /// it and derive the signer's own missing leaves into every collection
 /// derived from it, so what the signer wrote is readable through each of
 /// them. No merge is published; the maintenance daemon carries the source
-/// later. The store must be opened as `signer`: only its MAPs are believed.
+/// later. The store must be opened as `signer`: only its ATTACHes are believed.
 ///
 /// A commit whose attachment could not be built -- its mapping refused it,
 /// or a dependency is not here -- remains committed but pending in attached
 /// reads. A writer that is not the store's host likewise attaches nothing;
-/// host upkeep must publish a usable MAP before attached readers see it.
+/// host upkeep must publish a usable ATTACH before attached readers see it.
 /// An attached collection whose upkeep fails is named
 /// in the report's `failed_attached`, and the others are still attached.
 pub async fn ensure_downstream<S>(
