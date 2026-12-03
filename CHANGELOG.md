@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- `storage::stored_facts` reads a source through its stored Rank9 index and
+  nothing else (goal 150068d4). The index is found among what the store lists
+  as attached to the source (`attached_to`, then `Collection::open`), so the
+  read registers, attaches, ensures and maintains nothing and serves a
+  read-only store. What the stored cover does not reach yet is the
+  observation's residual: `acquire_attached_facts` refuses it by count and
+  name, `acquire_attached_facts_noted` reports it. A source with no stored
+  index is refused as `NoStoredFactIndex`. Tests hold that such reads leave
+  the pile byte for byte unchanged with the maintainer paused, name a
+  one-commit lag before and after a restart, and read the new commit once
+  `maintain_downstream` has run.
+
 - `code ingest` reuses stored Rust bindings instead of resolving every
   occurrence of each new scan (goal f078f048). An answer that read nothing
   but its own file is kept for every unit a resolved scan already held. A
