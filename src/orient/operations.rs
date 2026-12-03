@@ -76,7 +76,11 @@ pub struct WakeTint {
     pub memory_contents: Option<std::sync::Arc<triblespace_search::nvfp4::ReconstructedCosines>>,
     pub knowledge_contents: Option<std::sync::Arc<Vec<(crate::schemas::wiki::TextHandle, f32)>>>,
     pub diagnostics: Vec<String>,
-    /// A resident adds topical readings beside its full standing beliefs.
+    /// Keep the workspace's full standing beliefs beside the topical readings,
+    /// which then skip pages already standing. Spawn sets it for every launch,
+    /// task or resident, hosted or local (Drive passes `--keep-standing-beliefs`
+    /// whenever it has a cue): a task tints the cover, it doesn't remove its
+    /// shared context. Off, a topic replaces the standing beliefs.
     pub keep_standing_beliefs: bool,
 }
 impl WakeTint {

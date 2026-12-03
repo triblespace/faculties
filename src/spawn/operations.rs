@@ -7398,7 +7398,11 @@ mod tests {
         )
     }
 
-    fn fixture_full(launcher: FakeLauncher, renderer: StubRenderer, colony_env: &str) -> Fixture {
+    fn fixture_full<R: Renderer + 'static>(
+        launcher: FakeLauncher,
+        renderer: R,
+        colony_env: &str,
+    ) -> Fixture {
         let directory = tempfile::tempdir().unwrap();
         let pile = directory.path().join("spawn.pile");
         let key = directory.path().join("spawn.key");
@@ -9974,6 +9978,110 @@ mod tests {
         let text = wake("warp", budget);
         assert!(!text.contains("Warp manual"));
         assert!(text.contains("didn't fit the") && text.contains(&format!("{long:x}")));
+    }
+
+    /// What a zooid is told beyond its launch facts lives in editable beliefs,
+    /// not in Spawn's source (JP, 3 Dec 2026: "there should be no hardcoded
+    /// instructions"). So a cover belief reaches a task zooid as a standing
+    /// belief, beside the readings its brief selects: hosted in its prompt,
+    /// local in the wake pairs Drive asks Orient for. An edit reaches the next
+    /// launch with no rebuild, and an earlier launch's recorded input stays
+    /// what it was. Where it appears matters: a cover belief can also come in
+    /// as one of the brief's readings, which says nothing about the standing
+    /// cover.
+    #[test]
+    fn a_cover_belief_reaches_every_first_wake_at_its_current_revision() {
+        let f = fixture_full(
+            FakeLauncher::default(),
+            LibraryRenderer,
+            "export TRIBLESPACE_PEERS=none\n",
+        );
+        let knowledge = crate::knowledge::Knowledge::with_storage(f.storage.clone());
+        let first = "Leave the campsite cleaner than you found it.";
+        let second = "Leave the riverbank quieter than you found it.";
+        let belief = knowledge
+            .create("Scratch standing belief", first, &["cover".into()], false)
+            .unwrap();
+        knowledge
+            .create("Brakes", "Bicycle brake pads wear unevenly.", &[], false)
+            .unwrap();
+        // The hosted prompt's standing section: after its heading, before the
+        // brief's readings.
+        let standing = |prompt: &str| -> String {
+            let (_, rest) = prompt.split_once("Beliefs (cover):").expect(prompt);
+            rest.split_once(crate::knowledge::recall::HEADING)
+                .map_or(rest, |(standing, _)| standing)
+                .to_owned()
+        };
+        // Drive's own call for a local zooid's wake (drive src/context.rs
+        // read_cover): pairs, the brief's cue, standing beliefs kept. A
+        // standing belief is `knowledge show <revision>`; a reading is
+        // `knowledge show --exact <revision>`.
+        let local_pairs = |cue: &str| -> Vec<(String, String)> {
+            let mut opts = crate::orient::WakePairsOptions::default();
+            opts.chars = PLAIN_MEMORY_CHARS;
+            opts.about = Some(cue.into());
+            opts.keep_standing_beliefs = true;
+            let mut lines = String::new();
+            crate::orient::Orient::with_storage(f.storage.clone())
+                .wake_pairs(
+                    &opts,
+                    &mut Out::new(&mut |part| {
+                        if let Part::Text { text } = part {
+                            lines.push_str(&text);
+                        }
+                        Ok(())
+                    }),
+                )
+                .unwrap();
+            lines
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .map(|pair| {
+                    let text = |key: &str| pair[key].as_str().unwrap_or_default().to_owned();
+                    (text("command"), text("output"))
+                })
+                .collect()
+        };
+        let carries = |pairs: &[(String, String)], body: &str| -> Vec<String> {
+            pairs
+                .iter()
+                .filter(|(_, output)| output.contains(body))
+                .map(|(command, _)| command.clone())
+                .collect()
+        };
+
+        let brief = "Tune the bicycle brakes.";
+        let launched = f.spawn.run(&f.request(brief)).unwrap();
+        let prompt = prompt_of(&f, 0);
+        assert!(prompt.contains("Bicycle brake pads"), "{prompt}");
+        assert!(standing(&prompt).contains(first), "{prompt}");
+        assert_eq!(prompt.matches(first).count(), 1, "{prompt}");
+        let local = local_pairs(brief);
+        assert_eq!(
+            carries(&local, first),
+            [format!("knowledge show {belief:x}")]
+        );
+        assert_eq!(carries(&local, "Bicycle brake pads").len(), 1, "{local:?}");
+
+        let edited = knowledge
+            .edit(&format!("{belief:x}"), Some(second), None, &[], false)
+            .unwrap();
+        let brief = "Oil the bicycle brakes.";
+        f.spawn.run(&f.request(brief)).unwrap();
+        let prompt = prompt_of(&f, 1);
+        assert!(standing(&prompt).contains(second), "{prompt}");
+        assert!(!prompt.contains(first), "{prompt}");
+        let local = local_pairs(brief);
+        assert_eq!(
+            carries(&local, second),
+            [format!("knowledge show {edited:x}")]
+        );
+        assert!(carries(&local, first).is_empty(), "{local:?}");
+        // The first launch's input is still the one it was given.
+        let recorded = f.spawn.show(&launched.name).unwrap().runs[0].prompt[0];
+        assert_eq!(recorded, super::super::text_handle(&prompt_of(&f, 0)));
+        assert!(prompt_of(&f, 0).contains(first));
     }
 
     #[test]
