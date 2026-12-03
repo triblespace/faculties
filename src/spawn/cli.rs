@@ -7,11 +7,14 @@ use anyhow::{anyhow, bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use triblespace::prelude::Id;
 
-use super::operations::{describe_end, render_list, render_show, render_show_runs, shown_runs};
+use super::operations::{
+    describe_end, render_list, render_show, render_show_runs, shown_runs, INPUT_CLOSED_GRACE,
+};
 use super::{
-    inbox_failure, BriefRequest, CoverWish, DeclareWish, DespawnRequest, Exit, FeedRequest,
-    GoalRequest, InboxHook, InboxRequest, LaunchConfig, Launched, NextContext, PlaceWish, Provider,
-    RealiseRequest, Realised, SettleRequest, Spawn, SpawnRequest, Spawned,
+    inbox_failure, AgentEnd, AgentWatch, BriefRequest, CoverWish, DeclareWish, DespawnRequest,
+    Exit, FeedEnd, FeedRequest, GoalRequest, InboxHook, InboxRequest, LaunchConfig, Launched,
+    NextContext, PlaceWish, Provider, RealiseRequest, Realised, SettleRequest, Spawn, SpawnRequest,
+    Spawned,
 };
 
 #[derive(Parser)]
@@ -336,6 +339,12 @@ enum Command {
         /// Seconds between reads of the news.
         #[arg(long, default_value_t = 15)]
         interval: u64,
+        /// The agent's process id (the unit script's `$$`). Given, a feeder
+        /// that closed the agent's input at the context limit waits for it
+        /// to exit, and has its unit stopped if it does not
+        /// ([`INPUT_CLOSED_GRACE`]).
+        #[arg(long, value_name = "PID")]
+        agent: Option<u32>,
     },
     /// The unit's stop-post step: record the end, message the spawner as the
     /// zooid, then retire the persona. Safe to run again after a failure: an
@@ -438,6 +447,23 @@ enum Command {
         #[arg(long)]
         hook: String,
     },
+}
+
+/// Point stdout at `/dev/null`: the fed agent's input is this process's
+/// stdout, and it ends only once nothing holds it.
+fn close_stdout() -> Result<()> {
+    use std::os::fd::AsRawFd as _;
+    // What is buffered goes out first; a gone reader is no reason to stay.
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let null = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/null")
+        .context("open /dev/null")?;
+    // SAFETY: both descriptors are open; dup2 replaces descriptor 1 atomically.
+    if unsafe { libc::dup2(null.as_raw_fd(), 1) } < 0 {
+        return Err(std::io::Error::last_os_error()).context("close the agent's input");
+    }
+    Ok(())
 }
 
 /// Answer an inbox hook. Whatever fails, it exits 0 with the answer the
@@ -745,6 +771,7 @@ pub fn run() -> Result<()> {
         name,
         run,
         interval,
+        agent,
     } = &command
     {
         // Like a wait it lasts a context: every read opens the pile afresh.
@@ -760,6 +787,26 @@ pub fn run() -> Result<()> {
             &mut std::io::stdout().lock(),
         )?;
         eprintln!("zooid feed {name}: ended ({end:?})");
+        if let (FeedEnd::ContextOver, Some(agent)) = (end, *agent) {
+            // The agent sees its input end only once nothing holds the pipe:
+            // this process stays to watch it, so its stdout goes elsewhere.
+            close_stdout()?;
+            let grace = INPUT_CLOSED_GRACE;
+            match spawn.outlive_input(&AgentWatch {
+                name: name.clone(),
+                run,
+                agent,
+                grace,
+                poll: Duration::from_secs(1),
+            })? {
+                AgentEnd::Exited => {}
+                AgentEnd::Stopped => eprintln!(
+                    "zooid feed {name}: its agent (pid {agent}) was still there {} seconds after \
+                     its input closed; recorded that on run {run:x} and asked for its unit to stop",
+                    grace.as_secs()
+                ),
+            }
+        }
         return Ok(());
     }
     if let Command::Wait { name, poll } = &command {

@@ -340,9 +340,14 @@ pub fn context_over_reason(fill: &ContextFill) -> String {
 
 /// Whether agy's own result says the context-limit hook ended the run: its
 /// error begins with [`CONTEXT_LIMIT_MARKER`]. Only a result agy wrote counts;
-/// any other error is the provider's or the zooid's, never the limit's.
+/// any other error is the provider's or the zooid's, never the limit's. An
+/// interrupted result is the stop's, not the hook's: agy stopped after the
+/// hook ended a turn writes the hook's error again with `finished_reason`
+/// `interrupted` (run e790ebeb, 2 Dec 2026), while the hook's own end says
+/// `error` (agy 1.5.20, 29 Nov 2026).
 pub fn ended_by_limit(result: &AgyResult) -> bool {
     result.status.as_deref() == Some("ERROR")
+        && result.finished_reason.as_deref() != Some("interrupted")
         && result
             .error
             .as_deref()

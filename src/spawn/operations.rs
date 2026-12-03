@@ -1714,6 +1714,26 @@ pub enum FeedEnd {
     Rounds,
 }
 
+/// Whether process `pid` is still there. An exited process not yet reaped
+/// (a zombie) is not: `kill(pid, 0)` succeeds for it, so its state is read.
+fn process_alive(pid: u32) -> bool {
+    let Ok(raw) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 sends nothing; it only checks that the process exists.
+    if unsafe { libc::kill(raw, 0) } != 0 {
+        // EPERM: it exists, and is not ours to signal.
+        return std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    }
+    // The state follows the command name, which ends at the last ')'.
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => !stat
+            .rsplit_once(')')
+            .is_some_and(|(_, rest)| rest.trim_start().starts_with(['Z', 'X'])),
+        Err(_) => true,
+    }
+}
+
 /// How long a fed resident's agent has to exit after its feeder closed its
 /// input at the context limit, before the feeder has its unit stopped.
 /// Past the limit no tool runs (PreToolUse refuses every call) and no model
@@ -5379,9 +5399,53 @@ impl Spawn {
 
     /// Watch an agent whose input this feeder has closed at the context
     /// limit.
+    /// The agent should end once its turn under way does; if it is still
+    /// there when its grace is over, it is not ending (run e790ebeb wrote
+    /// empty error steps for 40 hours). Then the run is tagged
+    /// [`TAG_STOPPED_UNEXITED_RUN`] first, and only then is its unit's stop
+    /// asked for: however fast the stop ends the agent, settlement finds the
+    /// tag, and the end is not read as clean. A failed tag still stops the
+    /// unit, and the error says so: an agent that keeps spinning costs more
+    /// than an end described without the reason, and agy's interrupted
+    /// result is not read as the limit hook's end either way
+    /// ([`super::agy::ended_by_limit`]).
     pub fn outlive_input(&self, watch: &AgentWatch) -> Result<AgentEnd> {
-        let _ = watch;
-        Ok(AgentEnd::Exited)
+        let deadline = std::time::Instant::now() + watch.grace;
+        loop {
+            if !process_alive(watch.agent) {
+                return Ok(AgentEnd::Exited);
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            std::thread::sleep(watch.poll.min(deadline - now));
+        }
+        let recorded = self.publish(entity! { ExclusiveId::force_ref(&watch.run) @
+            metadata::tag: TAG_STOPPED_UNEXITED_RUN,
+        });
+        let unit = super::unit_for(&watch.name);
+        let stopped = self.launcher.stop(&unit);
+        match (recorded, stopped) {
+            (Ok(()), Ok(())) => Ok(AgentEnd::Stopped),
+            (Err(error), Ok(())) => Err(error.context(format!(
+                "{unit}'s stop was asked for, its agent still there {} seconds after its \
+                 input closed, but recording why failed",
+                watch.grace.as_secs()
+            ))),
+            (recorded, Err(error)) => {
+                let error = error.context(format!(
+                    "{}'s agent is still there {} seconds after its input closed, and \
+                     stopping {unit} failed",
+                    watch.name,
+                    watch.grace.as_secs()
+                ));
+                Err(match recorded {
+                    Ok(()) => error,
+                    Err(record) => error.context(format!("also: record why: {record:#}")),
+                })
+            }
+        }
     }
 
     /// When `run` started, and the conversation it continues, once its
@@ -6513,6 +6577,12 @@ pub fn describe_end(run: &RunView) -> String {
     } else {
         "ended, exit unknown".to_owned()
     };
+    if run.stopped_unexited {
+        return format!(
+            "{end}, its agent did not exit after its input closed at its context limit, so its \
+             feeder had its unit stopped (not a clean end)"
+        );
+    }
     if run
         .result
         .iter()
@@ -6575,8 +6645,11 @@ fn lifecycle_text(local: bool, report: Option<TextHandle>, clean: bool, at_limit
 ///
 /// The other clean end is a confirmed context limit ([`ended_by_its_limit`]).
 /// Agy's hook and the hosted providers can report this as an error exit.
+/// A run whose agent its feeder had stopped is never clean, whatever its
+/// exit ([`TAG_STOPPED_UNEXITED_RUN`]).
 pub fn ended_clean(run: &RunView, local: bool) -> bool {
     (run.exit_code == [0] || ended_by_its_limit(run))
+        && !run.stopped_unexited
         && run.signal.is_empty()
         && (local
             || !run
@@ -6590,6 +6663,7 @@ pub fn ended_clean(run: &RunView, local: bool) -> bool {
 /// [`reached_its_limit`].
 pub fn ended_by_its_limit(run: &RunView) -> bool {
     run.limit_ended
+        && !run.stopped_unexited
         && run.exit_code.len() == 1
         && run.signal.is_empty()
         && reached_its_limit(run).is_ok()
@@ -13764,17 +13838,30 @@ mod tests {
     /// A fake agy for a fed resident whose input has closed, as agy 1.5.x was
     /// in run e790ebeb (1 to 3 Dec 2026): it ignores the end of its input
     /// and writes empty error steps to its report until it is stopped.
-    fn spinning_agent(report: &Path) -> std::process::Child {
-        std::process::Command::new("/bin/bash")
-            .arg("-c")
-            .arg(
-                "exec 0<&-; while :; do echo '{\"event\":\"step_update\",\"step_update\":\
+    fn spinning_agent(report: &Path) -> Reaped {
+        Reaped(
+            std::process::Command::new("/bin/bash")
+                .arg("-c")
+                .arg(
+                    "exec 0<&-; while :; do echo '{\"event\":\"step_update\",\"step_update\":\
                  {\"state\":\"DONE\",\"step_type\":\"error_message\"}}' >> \"$0\"; \
                  sleep 0.01; done",
-            )
-            .arg(report)
-            .spawn()
-            .unwrap()
+                )
+                .arg(report)
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    /// A child killed and reaped when it goes out of scope, so a failed
+    /// assertion leaves no fake agent spinning.
+    struct Reaped(std::process::Child);
+
+    impl Drop for Reaped {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
 
     /// What agy 1.5.x writes when it is stopped (SIGTERM) after its context
@@ -13807,7 +13894,7 @@ mod tests {
         // Past its limit: the feeder closes the agent's input.
         let (end, _) = feed_once(&f.spawn, "spin-test", first.run, 5);
         assert_eq!(end, FeedEnd::ContextOver);
-        let mut agent = spinning_agent(&first.report);
+        let agent = spinning_agent(&first.report);
         // The stop is requested only once the run says why: a stop that
         // settles at once still finds the tag.
         let (spawn, run) = (f.spawn.clone(), first.run);
@@ -13822,15 +13909,14 @@ mod tests {
             .outlive_input(&watch(
                 "spin-test",
                 first.run,
-                agent.id(),
+                agent.0.id(),
                 Duration::from_millis(300),
             ))
             .unwrap();
         assert_eq!(ended, AgentEnd::Stopped);
         assert_eq!(*f.launcher.stopped.lock().unwrap(), ["spawn-spin-test"]);
         // systemd's stop: agy writes the hook's stale error as interrupted and exits 1.
-        agent.kill().unwrap();
-        agent.wait().unwrap();
+        drop(agent);
         let mut report = std::fs::OpenOptions::new()
             .append(true)
             .open(&first.report)
@@ -13851,7 +13937,12 @@ mod tests {
         assert!(!ended_clean(&run, false), "{}", describe_end(&run));
         let end = describe_end(&run);
         assert!(end.contains("did not exit after its input closed"), "{end}");
-        assert!(!end.contains("clean end"), "{end}");
+        // Not run e790ebeb's mislabel: "ended by its context-limit hook at
+        // its limit (a clean end)".
+        assert!(
+            !end.contains("(a clean end)") && !end.contains("context-limit hook"),
+            "{end}"
+        );
         // No next context starts, and the spawner is told why.
         assert!(f.launcher.waiters.lock().unwrap().is_empty());
         let told = f.told("spin-test");
@@ -13868,22 +13959,24 @@ mod tests {
     fn a_fed_agent_that_exits_after_its_input_closed_is_left_alone() {
         let f = fixture();
         let first = agy_at_limit_without_result(&f, "exits-test");
-        let mut agent = std::process::Command::new("/bin/bash")
-            .args(["-c", "sleep 0.1"])
-            .spawn()
-            .unwrap();
+        let agent = Reaped(
+            std::process::Command::new("/bin/bash")
+                .args(["-c", "sleep 0.1"])
+                .spawn()
+                .unwrap(),
+        );
         // Exited and not reaped (a zombie) counts as exited.
         let ended = f
             .spawn
             .outlive_input(&watch(
                 "exits-test",
                 first.run,
-                agent.id(),
+                agent.0.id(),
                 Duration::from_secs(30),
             ))
             .unwrap();
         assert_eq!(ended, AgentEnd::Exited);
-        agent.wait().unwrap();
+        drop(agent);
         assert!(f.launcher.stopped.lock().unwrap().is_empty());
         let view = f.spawn.show("exits-test").unwrap();
         assert!(!view.runs.iter().any(|run| run.stopped_unexited));
