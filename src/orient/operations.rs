@@ -1761,7 +1761,7 @@ fn topic_in(
     storage: &Storage,
     about: &str,
     chars: usize,
-    _control: &triblespace::core::repo::async_store::AcquiringReadControl,
+    control: &triblespace::core::repo::async_store::AcquiringReadControl,
 ) -> WakeTint {
     let mut tint = WakeTint {
         about: about.to_owned(),
@@ -1772,8 +1772,17 @@ fn topic_in(
     }
     #[cfg(feature = "wemm")]
     {
+        // The same short borrows as the wake itself: opening the WeMM
+        // indexes never holds the shared owner, and the control is observed.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::wemm::score_wake(storage, about, &mut tint)
+            storage.scope(|storage| {
+                let (mut store, signer, runtime) = crate::storage::BorrowedStore::open(
+                    storage.clone(),
+                    control.clone(),
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                )?;
+                crate::wemm::score_wake(storage, &mut store, &signer, &runtime, about, &mut tint)
+            })
         }));
         match result {
             Ok(Ok(())) => (),
@@ -1785,7 +1794,7 @@ fn topic_in(
     }
     #[cfg(not(feature = "wemm"))]
     {
-        let _ = storage;
+        let _ = (storage, control);
         tint.diagnostics
             .push("WeMM unavailable: this build has no WeMM support".into());
     }

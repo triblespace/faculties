@@ -496,9 +496,21 @@ mod tests {
 
     /// The pre-borrow path: the whole wake inside one Storage borrow.
     fn whole_borrow_wake(storage: &Storage, options: &WakePairsOptions) -> (Vec<String>, String) {
+        let tint = options.about.as_ref().map(|about| {
+            let mut tint = Orient::with_storage(storage.clone()).topic(about, options.chars);
+            tint.keep_standing_beliefs = options.keep_standing_beliefs;
+            tint
+        });
         let (result, output) = capture_wake(|out| {
             storage.with_store(|store, signer, runtime| {
-                runtime.block_on(cmd_wake_pairs(storage, store, signer, options, None, out))
+                runtime.block_on(cmd_wake_pairs(
+                    storage,
+                    store,
+                    signer,
+                    options,
+                    tint.as_ref(),
+                    out,
+                ))
             })
         });
         (result.unwrap(), output)
@@ -538,13 +550,27 @@ mod tests {
 
     #[test]
     fn controlled_wake_cancelled_in_held_memory_maintenance_is_typed_and_retry_matches() {
+        cancel_in_held_memory_maintenance(WakePairsOptions {
+            chars: 2048,
+            ..Default::default()
+        });
+    }
+
+    /// A directed wake takes the Goals overview path and a cue; the same holds.
+    #[test]
+    fn directed_controlled_wake_cancelled_in_held_memory_maintenance_is_typed() {
+        cancel_in_held_memory_maintenance(WakePairsOptions {
+            chars: 2048,
+            about: Some("an evening".into()),
+            keep_standing_beliefs: true,
+            ..Default::default()
+        });
+    }
+
+    fn cancel_in_held_memory_maintenance(options: WakePairsOptions) {
         let fixture = Fixture::new();
         commit_memory(&fixture.storage, "An evening already remembered.");
         let orient = Orient::with_storage(fixture.storage.clone());
-        let options = WakePairsOptions {
-            chars: 2048,
-            ..Default::default()
-        };
         let whole = whole_borrow_wake(&fixture.storage, &options);
         assert!(
             whole.1.contains("An evening already remembered."),

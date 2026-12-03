@@ -1292,8 +1292,14 @@ impl Session {
 /// Resolve both sources under the reader's own authority, then ask the
 /// resident maintainer for the cue's embedding ([`resident::WAKE_WAIT`]) and
 /// score on the CPU. No model is bound and no document is embedded here.
+/// Registration and reads go through `store`: over a borrowed store each
+/// operation borrows the shared owner only for itself and observes the call's
+/// control, and opening the selected indexes happens outside any borrow.
 pub(crate) fn score_wake(
     routing: &crate::storage::Storage,
+    store: &mut impl crate::storage::FacultyAccess,
+    signer: &SigningKey,
+    runtime: &Arc<tokio::runtime::Runtime>,
     cue: &str,
     tint: &mut crate::orient::WakeTint,
 ) -> Result<()> {
@@ -1310,8 +1316,16 @@ pub(crate) fn score_wake(
     let identity = identity_in(models)?;
     let memory_attrs = crate::memory::operations::content_attributes();
     let knowledge_attrs = [wiki::attrs::content.id()];
-    let loaded = routing.with_store(|store, signer, runtime| {
-        let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
+    let control = store.read_control();
+    let reader_of = |snapshot| {
+        let reader = AcquiringReader::new(snapshot, runtime.clone());
+        match control.clone() {
+            Some(control) => reader.with_control(control),
+            None => reader,
+        }
+    };
+    let loaded = (|| -> Result<_> {
+        let reader = reader_of(store.snapshot()?);
         if routing.collection_routes().is_some() {
             crate::collection_names::open_workspace_read_in(
                 &reader,
@@ -1355,7 +1369,7 @@ pub(crate) fn score_wake(
                 let mapping = Index::new(attrs.iter().copied(), identity, DEFAULT_WINDOW_CAP)?;
                 let policy = source.policy(&store.snapshot()?)?;
                 let target = store.derive_with(source, mapping.clone(), policy)?;
-                let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
+                let reader = reader_of(store.snapshot()?);
                 let view = reader
                     .collection_acquiring(target)?
                     .view::<NvFp4CosineIndex<Embedding>>()?;
@@ -1375,7 +1389,7 @@ pub(crate) fn score_wake(
             }
         }
         Ok(inputs)
-    })?;
+    })()?;
     if loaded.is_empty() {
         return Ok(());
     }
