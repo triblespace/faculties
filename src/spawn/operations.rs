@@ -9890,12 +9890,23 @@ mod tests {
             );
             assert_eq!(text.matches(curated).count(), 1);
             // Whatever a brief reads, its journal is the same, byte for byte,
-            // and within the whole budget; the readings have their own.
-            let flexible = text.split_once("\nGoals:").unwrap().0;
-            let (journal, readings) = flexible
+            // and within the whole budget; the standing beliefs and the
+            // readings come after it, the readings in their own allowance.
+            let journal_of = |text: &'_ str| -> String {
+                let flexible = text.split_once("\nGoals:").unwrap().0;
+                flexible
+                    .split_once("\nBeliefs (cover):")
+                    .map_or(flexible, |(journal, _)| journal)
+                    .to_owned()
+            };
+            let journal = journal_of(&text);
+            let (_, readings) = text
+                .split_once("\nGoals:")
+                .unwrap()
+                .0
                 .split_once(crate::knowledge::recall::HEADING)
                 .unwrap();
-            assert_eq!(journal, before.split_once("\nGoals:").unwrap().0);
+            assert_eq!(journal, journal_of(&before));
             assert!(journal.contains("Journal day"));
             assert!(journal.chars().count() <= budget);
             let allowance = crate::knowledge::recall::readings_allowance(budget);
@@ -9968,8 +9979,11 @@ mod tests {
         }
         let personal = LibraryRenderer.wake(&f.storage, None, 0, None).unwrap();
         assert!(personal.contains(curated) && personal.contains("Beliefs (cover):"));
+        // With no budget a tinted wake is the standing beliefs and goals: the
+        // standing cover is outside the budget, as in a personal wake.
         let zero = wake("warp", 0);
-        assert!(!zero.contains(curated) && zero.contains("Goals:"));
+        assert_eq!(zero.matches(curated).count(), 1);
+        assert!(zero.contains("Beliefs (cover):") && zero.contains("Goals:"));
         assert!(!zero.contains(crate::knowledge::recall::HEADING) && !zero.contains("Journal day"));
         // A reading too long for the allowance is named, never clipped.
         let long = knowledge
@@ -10014,7 +10028,7 @@ mod tests {
                 .to_owned()
         };
         // Drive's own call for a local zooid's wake (drive src/context.rs
-        // read_cover): pairs, the brief's cue, standing beliefs kept. A
+        // read_cover): pairs, the brief's cue and --keep-standing-beliefs. A
         // standing belief is `knowledge show <revision>`; a reading is
         // `knowledge show --exact <revision>`.
         let local_pairs = |cue: &str| -> Vec<(String, String)> {

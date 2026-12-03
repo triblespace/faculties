@@ -76,11 +76,9 @@ pub struct WakeTint {
     pub memory_contents: Option<std::sync::Arc<triblespace_search::nvfp4::ReconstructedCosines>>,
     pub knowledge_contents: Option<std::sync::Arc<Vec<(crate::schemas::wiki::TextHandle, f32)>>>,
     pub diagnostics: Vec<String>,
-    /// Keep the workspace's full standing beliefs beside the topical readings,
-    /// which then skip pages already standing. Spawn sets it for every launch,
-    /// task or resident, hosted or local (Drive passes `--keep-standing-beliefs`
-    /// whenever it has a cue): a task tints the cover, it doesn't remove its
-    /// shared context. Off, a topic replaces the standing beliefs.
+    /// No longer selects anything: every wake renders the standing beliefs,
+    /// and a topic's readings skip what already stands. Kept for callers
+    /// that still set it.
     pub keep_standing_beliefs: bool,
 }
 impl WakeTint {
@@ -103,9 +101,12 @@ pub struct WakePairsOptions {
     pub doing_limit: usize,
     pub todo_limit: usize,
     /// A task cue ranks alternative journal tellings and current Knowledge pages.
-    /// The two domains share one WeMM query when its index is available.
+    /// The two domains share one WeMM query when its index is available. The
+    /// standing beliefs render either way; the pages are readings beside them.
     pub about: Option<String>,
-    /// Include all standing beliefs alongside the topic's supplemental readings.
+    /// No longer selects anything: every wake renders the standing beliefs,
+    /// and a topic's readings skip what already stands. Kept for callers
+    /// that still set it.
     pub keep_standing_beliefs: bool,
     /// The successor's authenticated Relations persona. No attention is recorded.
     pub preferred_author: Option<Id>,
@@ -6981,7 +6982,6 @@ async fn wake_selection(
         Overview(GoalsSources),
         Attention(OrientSources),
     }
-    let keep_standing_beliefs = tint.is_some_and(|tint| tint.keep_standing_beliefs);
     let goals_source = if cover_opts.about.is_some() && persona.is_none() {
         GoalSources::Overview(GoalsSources::prepare(routing, storage, signer).await?)
     } else {
@@ -7192,16 +7192,15 @@ async fn wake_selection(
             let Some((knowledge_facts, knowledge_order)) = &knowledge_view else {
                 return Ok((None, Default::default()));
             };
-            let beliefs = if cover_opts.about.is_none() || keep_standing_beliefs {
-                Some(knowledge_model::cover_fragments(
-                    reader,
-                    knowledge_facts,
-                    knowledge_order,
-                    unreadable,
-                )?)
-            } else {
-                None
-            };
+            // The standing cover, tinted or not: a task colours the cover,
+            // it doesn't remove its shared context (JP, 3 Dec 2026). A
+            // topic's readings come beside it and skip what already stands.
+            let beliefs = Some(knowledge_model::cover_fragments(
+                reader,
+                knowledge_facts,
+                knowledge_order,
+                unreadable,
+            )?);
             let pages = if cover_opts.about.is_some() || cover_opts.preferred_author.is_some() {
                 knowledge_model::recall::TopicReadings::select(
                     reader,

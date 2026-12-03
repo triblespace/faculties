@@ -2269,3 +2269,81 @@ fn wake_about_chooses_among_equal_span_recollections_by_bm25() {
         );
     }
 }
+
+/// A tinted wake keeps the standing cover and adds the topic's readings beside
+/// it (JP, 3 Dec 2026: a task colours the cover, it doesn't remove its shared
+/// context). The standing belief is one the cue would not pick; it stands
+/// once, as `knowledge show <id>`, and the topical reading comes once, as
+/// `knowledge show --exact <id>`. `--keep-standing-beliefs`, which deployed
+/// Drive still passes, is accepted and changes nothing.
+#[test]
+fn a_tinted_wake_keeps_the_standing_beliefs_beside_its_readings() {
+    use std::collections::BTreeSet;
+    let f = Fixture::new();
+    f.wake_self();
+    let signer = faculties::storage::load_signer(&f.pile, Some(&f.key)).unwrap();
+    let (author_fragment, author) = faculties::knowledge::author_record(&signer.verifying_key());
+    let (pruning, _) = faculties::knowledge::revision_record(faculties::knowledge::RevisionDraft {
+        title: "Pruning".to_owned(),
+        content: "= Pruning\n\nPrune an orchard after the leaves fall.\n".to_owned(),
+        tags: BTreeSet::new(),
+        predecessors: BTreeSet::new(),
+        author,
+        authored_at: wake_at(500),
+    })
+    .unwrap();
+    f.publish(
+        faculties::schemas::wiki::DEFAULT_SCOPE_ID,
+        author_fragment + pruning,
+    );
+    f.maintain();
+    let standing = "The first standing belief";
+    let reading = "Prune an orchard";
+
+    let tinted = wake_pairs(&f, &["--about", "prune orchard"]);
+    assert!(
+        tinted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tinted.stderr)
+    );
+    let pairs = parse_pairs(&tinted.stdout);
+    let carrying = |body: &str| -> Vec<&str> {
+        pairs
+            .iter()
+            .filter(|(_, output)| output.contains(body))
+            .map(|(command, _)| command.as_str())
+            .collect()
+    };
+    let standing_commands = carrying(standing);
+    assert_eq!(standing_commands.len(), 1, "{pairs:?}");
+    assert!(
+        standing_commands[0].starts_with("knowledge show ")
+            && !standing_commands[0].starts_with("knowledge show --exact "),
+        "{pairs:?}"
+    );
+    let reading_commands = carrying(reading);
+    assert_eq!(reading_commands.len(), 1, "{pairs:?}");
+    assert!(
+        reading_commands[0].starts_with("knowledge show --exact "),
+        "{pairs:?}"
+    );
+    let kept = wake_pairs(&f, &["--about", "prune orchard", "--keep-standing-beliefs"]);
+    assert!(kept.status.success());
+    assert_eq!(kept.stdout, tinted.stdout);
+
+    let report = f
+        .faculty(env!("CARGO_BIN_EXE_orient"))
+        .args(["wake", "--about", "prune orchard"])
+        .output()
+        .unwrap();
+    assert!(
+        report.status.success(),
+        "{}",
+        String::from_utf8_lossy(&report.stderr)
+    );
+    let report = String::from_utf8(report.stdout).unwrap();
+    let (_, beliefs) = report.split_once("Beliefs (cover):").expect(&report);
+    assert!(beliefs.contains(standing), "{report}");
+    assert_eq!(report.matches(standing).count(), 1, "{report}");
+    assert_eq!(report.matches(reading).count(), 1, "{report}");
+}

@@ -123,10 +123,10 @@ enum Command {
     /// wakes a model from commands rather than a pasted document: first one
     /// recall per cover entry, `memory <from>..<to>` when memory's range lookup
     /// selects exactly that memory and `memory <id>` otherwise (always for a
-    /// point). In a personal wake the Knowledge pairs read the cover-tagged
-    /// beliefs with `knowledge show <id>` (or `--exact` for a fork). With
-    /// `--about` the Knowledge pairs read the selected topic revisions with
-    /// `knowledge show --exact <id>`. Both forms end with one `orient goals
+    /// point). The Knowledge pairs read the cover-tagged beliefs with
+    /// `knowledge show <id>` (or `--exact` for a fork); with `--about` the
+    /// selected topic revisions not already among them follow, with `knowledge
+    /// show --exact <id>`. Both forms end with one `orient goals
     /// --doing-limit N --todo-limit M`. Each `output` is exactly what its
     /// command prints to stdout when run against the same pile; for an image
     /// memory it is the placeholder line of the cover text, without the image.
@@ -135,7 +135,7 @@ enum Command {
     /// presentation. Memory diagnostics go to stderr.
     Wake {
         /// Character budget for the journal and, with --about, selected Knowledge
-        /// readings. Untinted standing beliefs, goals and diagnostics render
+        /// readings. Standing beliefs, goals and diagnostics render
         /// separately. A smaller budget gives a coarser recollection.
         #[arg(long, default_value_t = super::WAKE_CHARS)]
         chars: usize,
@@ -160,12 +160,14 @@ enum Command {
         /// Select Knowledge readings for a task, beside the memory budget and at most
         /// 40,000 characters or half of it. The cover
         /// tag is a ranking prior. An empty topic selects general readings.
-        /// Without this argument all cover-tagged personal beliefs render.
+        /// The cover-tagged beliefs render with or without this argument, and
+        /// readings skip what already stands.
         /// Prefer matching recollections when memories cover the same span.
         /// Shares a semantic query across the available WeMM indexes, with lexical fallback.
         #[arg(long)]
         about: Option<String>,
-        /// Keep the complete standing beliefs alongside supplemental readings.
+        /// Accepted for callers that still pass it (Drive): a tinted wake keeps
+        /// the standing beliefs anyway.
         #[arg(long, requires = "pairs")]
         keep_standing_beliefs: bool,
         /// Prefer this exact writing persona in a successor wake. Used only
