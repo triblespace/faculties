@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- `Orient::wake_pairs_controlled(options, out, AcquiringReadControl)` (goal
+  c61ba0a9): the native wake pairs under the caller's cancellation and
+  deadline. The wake and a directed wake's WeMM scoring borrow the shared
+  store for each operation only, so other callers proceed between them; a
+  cancelled or expired wake returns `AcquiringReadInterrupted` itself and
+  writes nothing. `Orient::wake_pairs` takes the same path with a control
+  that never fires. The text `orient wake` still runs in one borrow.
+
 - `storage::stored_facts` reads a source through its stored Rank9 index and
   nothing else (goal 150068d4). The index is found among what the store lists
   as attached to the source (`attached_to`, then `Collection::open`), so the
