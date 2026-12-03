@@ -39,16 +39,39 @@
 //! selection names it. Every query a host asks stays in it (a grow-only
 //! store), one small fact and one 16 KiB embedding per distinct text or
 //! content.
+//!
+//! It is the ground truth, and like every faculty source it is read through
+//! its stored Rank9 index ([`stored_facts`]), never unioned: the maintainer
+//! looks for queries every [`SERVE_POLL`] the pile grows, so a read that
+//! decoded the whole history would be paid about four times a second. Each
+//! writer -- an asker committing its query, the maintainer its answer --
+//! calls [`ensure_downstream`] right after, so what it wrote is readable
+//! through the index at once; carrying the collection (its merges) is the
+//! maintenance daemon's, as for any source.
+//!
+//! The two readers differ in what they may decide from a read that does not
+//! reach every commit yet. An answer found is an answer, so the asker reads
+//! what is here and treats anything else, an index not stored yet included,
+//! as not answered yet: it polls on within its wait. The maintainer decides
+//! that a query has *no* answer, and absence in an incomplete read is no
+//! evidence, so [`serve`] answers only over a complete read and otherwise
+//! waits for the next round. A commit left unattached because its writer
+//! stopped between commit and upkeep is attached by the next write's
+//! [`ensure_downstream`], which takes the whole frontier: the asker still
+//! waiting re-asks once and so heals it. Nothing is answered twice, and
+//! nothing waits past its asker's bound.
 
 use super::{Session, WemmIdentity};
-use crate::storage::{AcquiringReader, FacultyStore, Storage};
+use crate::storage::{
+    acquire_attached_facts_read, ensure_downstream, stored_facts, AcquiringReader, FactArchive,
+    FacultyStore, NoStoredFactIndex, Storage,
+};
 use anybytes::View;
 use anyhow::{Context, Result};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
-use triblespace::core::collection::CollectionSnapshotExt;
 use triblespace::core::collection::{Collection, CollectionStoreExt};
 use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
 use triblespace::core::trible::Fragment;
@@ -104,6 +127,31 @@ fn open(store: &mut FacultyStore, authority: VerifyingKey) -> Result<Collection<
         .context("open the WeMM query collection")
 }
 
+/// Commit `fragment` into the query collection and attach it to the
+/// collection's stored indexes, so it is readable through them at once
+/// ([`ensure_downstream`]). An attachment that fails is this write's
+/// failure: the commit stands, and a reader would otherwise wait on it
+/// without a word.
+fn commit_upkept(
+    store: &mut FacultyStore,
+    signer: &SigningKey,
+    runtime: &Arc<tokio::runtime::Runtime>,
+    collection: Collection<SimpleArchive>,
+    fragment: Fragment,
+) -> Result<()> {
+    store.commit(collection, signer, fragment)?;
+    let report = runtime
+        .block_on(ensure_downstream(store, collection, signer))
+        .context("attach the WeMM query collection's indexes")?;
+    if let Some((attached, why)) = report.failed_attached.first() {
+        anyhow::bail!(
+            "the WeMM query collection's index {} could not attach the commit: {why}",
+            hex::encode(attached.handle.raw)
+        );
+    }
+    Ok(())
+}
+
 /// The query entity for `asks` under `identity`: intrinsic, so it is the
 /// same entity whoever asks.
 fn query_core(identity: &WemmIdentity, asks: Asks) -> Fragment {
@@ -129,7 +177,7 @@ enum Answer {
     Refusal(TextHandle),
 }
 
-fn answer_in(facts: &TribleSet, query: Id) -> Option<Answer> {
+fn answer_in(facts: &FactArchive, query: Id) -> Option<Answer> {
     if let Some(handle) = find!(
         handle: EmbeddingHandle,
         pattern!(facts, [{ _?answer @ schema::answers: query, schema::embedding: ?handle }])
@@ -160,9 +208,12 @@ fn lookup(
     query: Id,
 ) -> Result<Lookup> {
     let snapshot = AcquiringReader::new(store.snapshot()?, runtime.clone());
-    let facts = snapshot
-        .collection_acquiring(collection)?
-        .view::<TribleSet>()?;
+    let facts = match stored_facts(&snapshot, collection) {
+        // What the stored cover does not reach yet is not answered yet.
+        Ok(attached) => acquire_attached_facts_read(&attached)?.into_parts().0,
+        Err(error) if error.is::<NoStoredFactIndex>() => return Ok(Lookup::Pending),
+        Err(error) => return Err(error),
+    };
     Ok(match answer_in(&facts, query) {
         None => Lookup::Pending,
         Some(Answer::Embedding(handle)) => {
@@ -214,15 +265,31 @@ pub(crate) fn ask_without_text(storage: &Storage, identity: WemmIdentity, text: 
     );
     let query = core.root().expect("a query core has one root");
     storage
-        .with_store(|store, signer, _| {
+        .with_store(|store, signer, runtime| {
             let collection = open(store, signer.verifying_key())?;
-            store
-                .commit(collection, signer, core)
-                .context("ask a query without its text")?;
-            Ok(())
+            commit_upkept(store, signer, runtime, collection, core)
+                .context("ask a query without its text")
         })
         .unwrap();
     query
+}
+
+/// Test-only: commit an answer to `query` the way [`serve`] does, but stop
+/// before its upkeep, as a maintainer killed between the two leaves it.
+#[cfg(test)]
+pub(crate) fn answer_without_upkeep(storage: &Storage, query: Id, vector: Vec<f32>) {
+    storage
+        .with_store(|store, signer, _| {
+            let collection = open(store, signer.verifying_key())?;
+            let mut fragment = Fragment::empty();
+            let handle = fragment.put::<Embedding, _>(vector);
+            fragment += entity! { schema::answers: query, schema::embedding: handle };
+            store
+                .commit(collection, signer, fragment)
+                .context("answer without upkeep")?;
+            Ok(())
+        })
+        .unwrap();
 }
 
 /// Test-only: whether this process tried to read `query`'s text and could
@@ -287,8 +354,7 @@ fn embedding(
                         fragment.put::<UTF8String, _>(text.to_owned());
                     }
                     fragment += core.clone();
-                    store
-                        .commit(collection, signer, fragment)
+                    commit_upkept(store, signer, runtime, collection, fragment)
                         .context("ask the WeMM maintainer to embed a query")?;
                 }
                 Ok(found)
@@ -317,7 +383,7 @@ struct Pending {
     asks: Asks,
 }
 
-fn pending(facts: &TribleSet) -> Vec<Pending> {
+fn pending(facts: &FactArchive) -> Vec<Pending> {
     let identity = |collection, root, profile| WemmIdentity {
         model_collection: collection,
         model_root: root,
@@ -392,6 +458,10 @@ static UNREAD: std::sync::Mutex<std::collections::BTreeSet<Id>> =
 /// is skipped this round and stays pending (its input is missing, not
 /// refused, so nothing is committed for it); it is named once on stderr and
 /// answered when its bytes arrive. It never fails the other queries.
+///
+/// Reads through the collection's stored index, and only a complete read
+/// decides that a query has no answer: when the stored cover does not reach
+/// every commit yet, this round answers nothing (see the module notes).
 pub fn serve(
     store: &mut FacultyStore,
     signer: &SigningKey,
@@ -401,9 +471,18 @@ pub fn serve(
 ) -> Result<usize> {
     let collection = open(store, signer.verifying_key())?;
     let snapshot = AcquiringReader::new(store.snapshot()?, runtime.clone());
-    let facts = snapshot
-        .collection_acquiring(collection)?
-        .view::<TribleSet>()?;
+    let attached = match stored_facts(&snapshot, collection) {
+        Ok(attached) => attached,
+        // No ask has written through the index yet, so none is pending.
+        Err(error) if error.is::<NoStoredFactIndex>() => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let (facts, unread) = acquire_attached_facts_read(&attached)?.into_parts();
+    if !unread.is_empty() {
+        // An answer may be in what this read does not reach: decide nothing
+        // until it does (its writer's upkeep, or the next write's).
+        return Ok(0);
+    }
     let work = pending(&facts);
     let mut answered = 0;
     for Pending {
@@ -465,8 +544,7 @@ pub fn serve(
             }
         };
         fragment += answer;
-        store
-            .commit(collection, signer, fragment)
+        commit_upkept(store, signer, runtime, collection, fragment)
             .context("answer a WeMM query")?;
         answered += 1;
     }

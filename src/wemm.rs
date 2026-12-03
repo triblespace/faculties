@@ -3497,6 +3497,108 @@ mod tests {
         fixture.storage.close().unwrap();
     }
 
+    /// The query collection's stored Rank9 index, as `serve` and `lookup`
+    /// read it: the answers' handles found through the index alone.
+    fn answers_through_index(fixture: &Fixture) -> usize {
+        fixture
+            .storage
+            .with_store(|store, signer, runtime| {
+                let collection = store.collection(
+                    resident::COLLECTION_NAME,
+                    crate::collection_names::private_policy(signer.verifying_key()),
+                )?;
+                let reader =
+                    crate::storage::AcquiringReader::new(store.snapshot()?, runtime.clone());
+                let facts = crate::storage::acquire_attached_facts(&crate::storage::stored_facts(
+                    &reader, collection,
+                )?)?;
+                Ok(find!(
+                    query: Id,
+                    pattern!(&facts, [{ _?answer @ crate::schemas::wemm_query::answers: ?query }])
+                )
+                .count())
+            })
+            .unwrap()
+    }
+
+    /// Asking and answering keep the query collection's Rank9 index current
+    /// (each writer's `ensure_downstream`), so an answer is found through
+    /// the index, before and after the maintainer's carry; and a serve or
+    /// a cached lookup with nothing new to do writes nothing.
+    #[test]
+    fn the_query_exchange_is_read_through_its_stored_index() {
+        let fixture = fixture();
+        let ask = || {
+            resident::with_wait(Duration::ZERO, || {
+                resident::text_embedding(
+                    &fixture.storage,
+                    fixture.identity,
+                    "through the index",
+                    resident::SIMILAR_WAIT,
+                )
+            })
+        };
+        assert!(ask().is_err(), "nothing answers yet");
+        assert_eq!(serve_once(&fixture.storage), 1);
+        assert_eq!(answers_through_index(&fixture), 1);
+
+        let before = fixture.pile_len();
+        assert_eq!(serve_once(&fixture.storage), 0);
+        assert_eq!(ask().unwrap(), unit("through the index".len()));
+        assert_eq!(
+            fixture.pile_len(),
+            before,
+            "a serve with nothing pending and a cached lookup write nothing"
+        );
+
+        fixture
+            .storage
+            .with_store(|store, signer, runtime| {
+                let collection = store.collection(
+                    resident::COLLECTION_NAME,
+                    crate::collection_names::private_policy(signer.verifying_key()),
+                )?;
+                runtime.block_on(crate::storage::maintain_downstream(
+                    store, collection, signer,
+                ))?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(answers_through_index(&fixture), 1, "after the carry");
+        assert_eq!(ask().unwrap(), unit("through the index".len()));
+        fixture.storage.close().unwrap();
+    }
+
+    /// An answer committed but not yet attached (its writer stopped between
+    /// the commit and its upkeep) is not answered again: `serve` decides
+    /// only over a complete read. The next ask's upkeep attaches it, and
+    /// the asker finds it.
+    #[test]
+    fn an_answer_not_yet_attached_is_not_answered_twice() {
+        let fixture = fixture();
+        let text = "answered before its upkeep";
+        let query = resident::ask_without_text(&fixture.storage, fixture.identity, text);
+        resident::answer_without_upkeep(&fixture.storage, query, unit(text.len()));
+        assert_eq!(
+            serve_once(&fixture.storage),
+            0,
+            "decided over an incomplete read"
+        );
+        let found = resident::with_wait(Duration::from_secs(5), || {
+            resident::text_embedding(
+                &fixture.storage,
+                fixture.identity,
+                text,
+                resident::SIMILAR_WAIT,
+            )
+        })
+        .unwrap();
+        assert_eq!(found, unit(text.len()));
+        assert_eq!(serve_once(&fixture.storage), 0);
+        assert_eq!(answers_through_index(&fixture), 1);
+        fixture.storage.close().unwrap();
+    }
+
     const CHILD_ENV: &str = "FACULTIES_RESIDENT_CHILD";
 
     /// Stop `pid` as the maintainer's yield unit does (`wemm-yield.sh`): a
