@@ -45,14 +45,29 @@ All notable changes to this project will be documented in this file.
   one-commit lag before and after a restart, and read the new commit once
   `maintain_downstream` has run.
 
+- A fed agy context that its feeder had stopped after closing its input at
+  the context limit now counts as ended at its limit when settlement
+  recorded its context past the limit (`stopped_at_its_limit`), so its next
+  context starts by itself (goal 74a01013). In runs 8118a74c and e90ba275
+  (3 Dec 2026) the transcripts show the limit hook denying a tool call and
+  ending the turn; agy then did not exit because a background task of its
+  was still running, and in e90ba275 the task's completion set off a loop of
+  terminated invocations. The five-minute bound stays, a stopped run below
+  its limit is still not clean, and agy's interrupted result is still never
+  read as the hook's end. Settlement records what the run's own transcript
+  shows: `TAG_HOOK_ENDED_TURN_RUN` (the hook's terminate step) and
+  `TAG_TASK_UNFINISHED_RUN` (a background task that had not reported back),
+  and `zooid show` says so. The guard against contexts that keep ending
+  within minutes no longer counts a stopped context's grace.
+
 - A fed resident's feeder now bounds its agent's end (goal 74a01013). After
   it closes the agent's input at the context limit, `zooid feed --agent PID`
   (the unit script passes `$$`, which the exec makes the agent's pid) waits
   `INPUT_CLOSED_GRACE` (five minutes) for the agent to exit. If it is still
   there, the feeder tags the run `TAG_STOPPED_UNEXITED_RUN` and only then asks
   for the unit's ordinary stop (`Launcher::stop`, `systemctl --user stop
-  --no-block`). Such an end is never clean: `zooid show` says the agent did
-  not exit after its input closed, and no next context starts by itself.
+  --no-block`). Such an end was never clean (superseded above): `zooid show`
+  says the agent did not exit after its input closed.
   agy's result after a stop (`finished_reason` `interrupted`, carrying the
   limit hook's stale error) is no longer read as the hook's end. Run e790ebeb
   (1 Dec 07:03Z to 2 Dec 23:53Z, 2026) wrote empty error steps for 40 hours instead of exiting,
