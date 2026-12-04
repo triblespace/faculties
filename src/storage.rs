@@ -977,6 +977,11 @@ fn lazy_store(
             daemon,
             provider_publication_budget: Some(0),
             bind: None,
+            // No relay and no handle directory: the storage peer reaches its
+            // daemon on direct paths only, as it did before relays had to be
+            // named. Whether it should home on a relay is still open.
+            relays: vec![],
+            handle_directory: None,
         },
     ))
 }
