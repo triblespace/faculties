@@ -283,3 +283,75 @@ fn failed_receipt_does_not_encrypt_and_publish_a_second_version() {
     assert_eq!(rows.len(), 1);
     assert_eq!(&*operations.get(rows[0].id).unwrap(), b"a");
 }
+
+fn text(parts: &[Part]) -> String {
+    parts
+        .iter()
+        .filter_map(|part| match part {
+            Part::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn mcp_declares_lists_shows_and_declines_requests_without_a_value_path() {
+    let (_directory, pile, key) = fixture();
+    let adapter = secrets::mcp::Secrets::new(pile.clone(), Some(key.clone()));
+    let requester = "11111111111111111111111111111111";
+    let recipient = "22222222222222222222222222222222";
+    let declared = text(&call(
+        &adapter,
+        "secrets_request_declare",
+        json!({"label":"Synthetic token", "reason":"A synthetic fixture asks.",
+            "requester":requester, "recipient":recipient,
+            "fields":[{"name":"API token","kind":"custom-secret"},
+                {"name":"Account","kind":"username","required":false}]}),
+    ));
+    let request = declared
+        .split_whitespace()
+        .nth(1)
+        .expect("request id")
+        .to_owned();
+    let pending = text(&call(
+        &adapter,
+        "secrets_requests_pending",
+        json!({"recipient":recipient}),
+    ));
+    assert!(
+        pending.contains(&request) && pending.contains("open"),
+        "{pending}"
+    );
+    assert!(
+        pending.contains("0. API token  custom-secret  required"),
+        "{pending}"
+    );
+    assert!(
+        pending.contains("1. Account  username  optional"),
+        "{pending}"
+    );
+    // Nothing accepts a value: there is no MCP save.
+    assert!(adapter
+        .tools()
+        .iter()
+        .filter(|tool| tool.name.starts_with("secrets_request"))
+        .all(|tool| !tool.input_schema.contains("\"value")));
+    call(
+        &adapter,
+        "secrets_request_decline",
+        json!({"request":request, "by":recipient}),
+    );
+    let shown = text(&call(
+        &adapter,
+        "secrets_request_show",
+        json!({"request":request}),
+    ));
+    assert!(shown.contains("declined"), "{shown}");
+    let pending = text(&call(
+        &adapter,
+        "secrets_requests_pending",
+        json!({"recipient":recipient}),
+    ));
+    assert!(pending.contains("(no open requests)"), "{pending}");
+}

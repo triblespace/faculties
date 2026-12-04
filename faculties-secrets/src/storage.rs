@@ -581,6 +581,148 @@ where
     })
 }
 
+/// Publish one request into this collection. Returns its id.
+pub fn declare_request<S>(
+    store: &mut S,
+    signing_key: &SigningKey,
+    collection: SecretsCollection,
+    input: super::request::RequestInput<'_>,
+) -> Result<triblespace::core::id::Id>
+where
+    S: Store + CollectionStoreExt,
+{
+    let (id, fragment) = super::request::declare(collection.handle(), input)?;
+    store
+        .commit(collection.source, signing_key, fragment)
+        .map_err(|error| anyhow!("publish secret request: {error}"))?;
+    Ok(id)
+}
+
+/// The outcome of saving a request. `reused` means an earlier save already
+/// fulfilled it and nothing was written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fulfilment {
+    pub items: Vec<triblespace::core::id::Id>,
+    pub reused: bool,
+    pub delivered: usize,
+}
+
+/// Save one request: one structured item in the colony vault, and in the
+/// same commit the fact that it fulfils the request. Idempotent per request:
+/// when this view already shows a fulfilment, nothing is written and the
+/// existing item ids are returned. Refuses a lagging view, a declined
+/// request, another destination, unknown or repeated field values, and a
+/// missing required value, a request naming another workspace than
+/// `workspace` (the selected one), and fields other than `expected_fields` (the
+/// field ids the form showed, in order). No value is echoed in any error.
+#[allow(clippy::too_many_arguments)]
+pub fn fulfil_request_in_colony<S, R>(
+    store: &mut S,
+    signing_key: &SigningKey,
+    collection: SecretsCollection,
+    mut observe: impl FnMut(&mut S) -> Result<SecretsSnapshot<R>>,
+    request: triblespace::core::id::Id,
+    workspace: Option<triblespace::core::id::Id>,
+    expected_fields: &[triblespace::core::id::Id],
+    values: &[super::request::ProvidedValue<'_>],
+    added: &[super::request::AddedField<'_>],
+    by: Option<triblespace::core::id::Id>,
+    created_at: IntervalValue,
+    now: Epoch,
+) -> Result<Fulfilment>
+where
+    S: Store + CollectionStoreExt,
+    R: BlobStoreGet + CapabilityProofRead,
+{
+    let view = observe(store)?;
+    if !view.lag().is_current() {
+        bail!(
+            "the Secrets view lags its source ({}); retry once it is current",
+            view.lag()
+        );
+    }
+    let facts = view
+        .facts()
+        .ok_or_else(|| anyhow!("request {request:X} is not in this collection's view"))?;
+    let existing = super::request::fulfilments(facts, request);
+    if !existing.is_empty() {
+        return Ok(Fulfilment {
+            items: existing,
+            reused: true,
+            delivered: 0,
+        });
+    }
+    let mut names = Vec::new();
+    let (label, laid) = super::request::layout(
+        facts,
+        view.store_snapshot(),
+        collection.handle(),
+        request,
+        workspace,
+        expected_fields,
+        values,
+        added,
+        &mut names,
+    )?;
+    drop(view);
+    let added = seal_into_colony(store, signing_key, collection, observe, now, |delivery| {
+        let mut sealed =
+            super::item::prepare_laid_out(signing_key, &label, &laid, created_at, delivery)?;
+        sealed.fragment += super::request::fulfils_fragment(sealed.secret, request, by);
+        Ok(sealed)
+    })?;
+    Ok(Fulfilment {
+        items: vec![added.secret],
+        reused: false,
+        delivered: added.delivered,
+    })
+}
+
+/// Durably decline one request. Refuses a fulfilled one; declining twice
+/// writes the same intrinsic facts again.
+pub fn decline_request<S, R>(
+    store: &mut S,
+    signing_key: &SigningKey,
+    collection: SecretsCollection,
+    mut observe: impl FnMut(&mut S) -> Result<SecretsSnapshot<R>>,
+    request: triblespace::core::id::Id,
+    by: Option<triblespace::core::id::Id>,
+) -> Result<()>
+where
+    S: Store + CollectionStoreExt,
+    R: BlobStoreGet + CapabilityProofRead,
+{
+    let view = observe(store)?;
+    let facts = view
+        .facts()
+        .ok_or_else(|| anyhow!("request {request:X} is not in this collection's view"))?;
+    let rows: Vec<_> = super::request::requests(facts, None)
+        .into_iter()
+        .filter(|row| row.id == request)
+        .collect();
+    if rows.is_empty() {
+        bail!("request {request:X} is not in this collection's view");
+    }
+    if rows
+        .iter()
+        .any(|row| row.destination != collection.handle())
+    {
+        bail!("request {request:X} names another destination than this collection");
+    }
+    if !super::request::fulfilments(facts, request).is_empty() {
+        bail!("request {request:X} is already fulfilled");
+    }
+    drop(view);
+    store
+        .commit(
+            collection.source,
+            signing_key,
+            super::request::decline_fragment(request, by),
+        )
+        .map_err(|error| anyhow!("publish request decline: {error}"))?;
+    Ok(())
+}
+
 /// One existing version bound to the colony vault by adoption.
 #[derive(Clone, Debug)]
 pub struct Adoption {

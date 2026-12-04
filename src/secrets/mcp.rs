@@ -73,6 +73,10 @@ const TOOLS: &[Tool] = &[
     Tool {name:"secrets_get", description:"Explicitly decrypt one exact immutable version and return its original plaintext bytes as an embedded binary resource. This reveals the selected secret to the caller; it is not a metadata query or image/audio perception. A user-protected version requires one local Erlkonig unlock; never supply a password in arguments, and do not automatically retry a denied or expired request.", input_schema:r#"{"type":"object","properties":{"secret":{"type":"string","description":"Exact nonzero 32-digit version ID"}},"required":["secret"],"additionalProperties":false}"#},
     Tool {name:"secrets_list", description:"List immutable secret version IDs and names in the configured collection. Does not decrypt secret values.", input_schema:EMPTY},
     Tool {name:"secrets_grant", description:"Grant future DEK delivery for one exact secret or resource. Does not grant collection READ/WRITE or reveal plaintext. Optional delivery deadlines do not expire already-delivered envelopes; delegate permits onward grants.", input_schema:r#"{"type":"object","properties":{"secret":{"type":"string"},"resource":{"type":"string"},"recipient":{"type":"string"},"not_before":{"type":"string","format":"date-time"},"expires_at":{"type":"string","format":"date-time"},"delegate":{"type":"boolean","default":false}},"required":["recipient"],"oneOf":[{"required":["secret"]},{"required":["resource"]}],"additionalProperties":false}"#},
+    Tool {name:"secrets_request_declare", description:"Ask a person to fill in one structured item: publish a request with a public label (the item's label), a one-line reason, the requesting and asked Relations persons (labels or ids) and the fields in form order, each a public name, a kind (username, password, url, notes, custom-text, custom-secret) and whether it is required. The request lives in the selected workspace's Secrets collection and carries no value. Returns the request id. Saving happens in the person's Erlkönig app, never through tool arguments.", input_schema:r#"{"type":"object","properties":{"label":{"type":"string","minLength":1},"reason":{"type":"string","minLength":1},"requester":{"type":"string","minLength":1},"recipient":{"type":"string","minLength":1},"fields":{"type":"array","minItems":1,"items":{"type":"object","properties":{"name":{"type":"string","minLength":1},"kind":{"type":"string","enum":["username","password","url","notes","custom-text","custom-secret"]},"required":{"type":"boolean","default":true}},"required":["name","kind"],"additionalProperties":false}}},"required":["label","reason","requester","recipient","fields"],"additionalProperties":false}"#},
+    Tool {name:"secrets_requests_pending", description:"List open requests for one Relations person (label or id) in the selected workspace's Secrets collection: neither saved nor declined. Shows public metadata and field names only.", input_schema:r#"{"type":"object","properties":{"recipient":{"type":"string","minLength":1}},"required":["recipient"],"additionalProperties":false}"#},
+    Tool {name:"secrets_request_show", description:"Show one request: its public metadata, fields in order, and whether it was saved (with the fulfilling item version ids, which secrets_item_open reads) or declined. Never a value.", input_schema:r#"{"type":"object","properties":{"request":{"type":"string"}},"required":["request"],"additionalProperties":false}"#},
+    Tool {name:"secrets_request_decline", description:"Durably decline one open request on behalf of the asked person, optionally naming who decided (a Relations label or id). Refuses a request already saved. Closing a form without deciding writes nothing.", input_schema:r#"{"type":"object","properties":{"request":{"type":"string"},"by":{"type":"string"}},"required":["request"],"additionalProperties":false}"#},
     Tool {name:"secrets_maintain", description:"Deliver existing encrypted DEKs to authorized resource-specific recipients. Optional secret/resource selections limit the pass; otherwise visits all bound resources the holder can open. No grants, body rewrites, or plaintext output.", input_schema:r#"{"type":"object","properties":{"secrets":{"type":"array","items":{"type":"string"},"default":[]},"resources":{"type":"array","items":{"type":"string"},"default":[]}},"additionalProperties":false}"#},
 ];
 #[derive(Deserialize)]
@@ -137,6 +141,42 @@ fn ciphertext_handle(raw: &str) -> Result<[u8; 32]> {
         .map_err(|_| invalid_arguments("ciphertext handle must be 64 hexadecimal digits"))?
         .try_into()
         .map_err(|_| invalid_arguments("ciphertext handle must be 64 hexadecimal digits"))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestDeclare {
+    label: String,
+    reason: String,
+    requester: String,
+    recipient: String,
+    fields: Vec<RequestDeclareField>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestDeclareField {
+    name: String,
+    kind: String,
+    #[serde(default = "default_true")]
+    required: bool,
+}
+fn default_true() -> bool {
+    true
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestsPending {
+    recipient: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestShow {
+    request: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestDecline {
+    request: String,
+    by: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -384,6 +424,59 @@ impl Faculty for Secrets {
                     out.line(format!("AUTH blake3:{}", hex::encode(id.raw)))?;
                 }
                 Ok(())
+            }
+            "secrets_request_declare" => {
+                let args: RequestDeclare = decode_arguments(arguments)?;
+                let fields = args
+                    .fields
+                    .iter()
+                    .map(|field| {
+                        Ok(faculties_secrets::request::RequestedField {
+                            name: &field.name,
+                            kind: faculties_secrets::request::FieldKind::parse(&field.kind)
+                                .ok_or_else(|| invalid_arguments("unknown field kind"))?,
+                            required: field.required,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let requester = self.operations.resolve_person(&args.requester)?;
+                let recipient = self.operations.resolve_person(&args.recipient)?;
+                let id = self.operations.request_declare(
+                    &args.label,
+                    &args.reason,
+                    requester,
+                    recipient,
+                    &fields,
+                )?;
+                out.line(format!("request {id:x}  {}", args.label))
+            }
+            "secrets_requests_pending" => {
+                let args: RequestsPending = decode_arguments(arguments)?;
+                let recipient = self.operations.resolve_person(&args.recipient)?;
+                let forms = self.operations.requests_pending(recipient)?;
+                if forms.is_empty() {
+                    out.line("(no open requests)")?;
+                }
+                for form in &forms {
+                    super::operations::write_request_form(form, out)?;
+                }
+                Ok(())
+            }
+            "secrets_request_show" => {
+                let args: RequestShow = decode_arguments(arguments)?;
+                let form = self.operations.request_form(item_id(&args.request)?)?;
+                super::operations::write_request_form(&form, out)
+            }
+            "secrets_request_decline" => {
+                let args: RequestDecline = decode_arguments(arguments)?;
+                let request = item_id(&args.request)?;
+                let by = args
+                    .by
+                    .as_deref()
+                    .map(|by| self.operations.resolve_person(by))
+                    .transpose()?;
+                self.operations.request_decline(request, by)?;
+                out.line(format!("declined {request:x}"))
             }
             _ => bail!("Secrets MCP has no tool {name:?}"),
         }

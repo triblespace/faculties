@@ -68,6 +68,13 @@ enum Command {
         #[arg(long)]
         attachment: Vec<PathBuf>,
     },
+    /// Ask a person to fill in one structured item, and follow what came of
+    /// it. Requests carry names and roles, never a value; saving happens in
+    /// the person's Erlkönig app.
+    Request {
+        #[command(subcommand)]
+        command: RequestCommand,
+    },
     /// List structured versions using public labels only.
     Items {
         /// List only ordinary versions this key cannot open as items, with
@@ -194,6 +201,62 @@ enum VaultCommand {
         #[arg(long)]
         commit: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum RequestCommand {
+    /// Publish a request into the selected workspace's Secrets collection.
+    Declare {
+        /// Public label; it becomes the saved item's label.
+        #[arg(long)]
+        label: String,
+        /// One line: why you ask.
+        #[arg(long)]
+        reason: String,
+        /// Relations person who asks (label or id).
+        #[arg(long, env = "PERSONA")]
+        requester: String,
+        /// Relations person who is asked (label or id).
+        #[arg(long)]
+        recipient: String,
+        /// NAME=KIND, or NAME=KIND? for an optional field, in form order.
+        /// KIND: username, password, url, notes, custom-text, custom-secret.
+        #[arg(long = "field", required = true, value_parser = parse_requested_field)]
+        fields: Vec<(String, faculties_secrets::request::FieldKind, bool)>,
+    },
+    /// Open requests for one person in the selected collection.
+    Pending {
+        #[arg(long)]
+        recipient: String,
+    },
+    /// One request's fields and what became of it.
+    Show {
+        #[arg(value_parser = parse_id)]
+        request: Id,
+    },
+    /// Durably decline one open request.
+    Decline {
+        #[arg(value_parser = parse_id)]
+        request: Id,
+        /// Relations person who decided (label or id).
+        #[arg(long)]
+        by: Option<String>,
+    },
+}
+
+fn parse_requested_field(
+    raw: &str,
+) -> std::result::Result<(String, faculties_secrets::request::FieldKind, bool), String> {
+    let (name, kind) = raw
+        .rsplit_once('=')
+        .ok_or_else(|| format!("'{raw}' is not NAME=KIND"))?;
+    let (kind, required) = match kind.strip_suffix('?') {
+        Some(kind) => (kind, false),
+        None => (kind, true),
+    };
+    let kind = faculties_secrets::request::FieldKind::parse(kind)
+        .ok_or_else(|| format!("unknown field kind '{kind}'"))?;
+    Ok((name.to_owned(), kind, required))
 }
 
 fn parse_id(raw: &str) -> std::result::Result<Id, String> {
@@ -541,6 +604,53 @@ pub fn run() -> Result<()> {
                 )?;
                 out.line(format!("item {secret:x}  {label}"))
             }
+            Command::Request { command } => match command {
+                RequestCommand::Declare {
+                    label,
+                    reason,
+                    requester,
+                    recipient,
+                    fields,
+                } => {
+                    let fields = fields
+                        .iter()
+                        .map(
+                            |(name, kind, required)| faculties_secrets::request::RequestedField {
+                                name,
+                                kind: *kind,
+                                required: *required,
+                            },
+                        )
+                        .collect::<Vec<_>>();
+                    let requester = operations.resolve_person(&requester)?;
+                    let recipient = operations.resolve_person(&recipient)?;
+                    let id = operations
+                        .request_declare(&label, &reason, requester, recipient, &fields)?;
+                    out.line(format!("request {id:x}  {label}"))
+                }
+                RequestCommand::Pending { recipient } => {
+                    let recipient = operations.resolve_person(&recipient)?;
+                    let forms = operations.requests_pending(recipient)?;
+                    if forms.is_empty() {
+                        out.line("(no open requests)")?;
+                    }
+                    for form in &forms {
+                        super::operations::write_request_form(form, out)?;
+                    }
+                    Ok(())
+                }
+                RequestCommand::Show { request } => {
+                    super::operations::write_request_form(&operations.request_form(request)?, out)
+                }
+                RequestCommand::Decline { request, by } => {
+                    let by = by
+                        .as_deref()
+                        .map(|by| operations.resolve_person(by))
+                        .transpose()?;
+                    operations.request_decline(request, by)?;
+                    out.line(format!("declined {request:x}"))
+                }
+            },
             Command::Items { unopenable: true } => {
                 let rows = operations.unopenable_items()?;
                 for row in &rows {
