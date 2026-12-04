@@ -223,7 +223,7 @@ impl Orient {
                 &self.storage,
                 pile,
                 signer,
-                self.storage.path(),
+                &habits::ConditionPlace::of(&self.storage),
                 persona,
                 options.message_limit,
                 options.doing_limit,
@@ -471,7 +471,7 @@ impl Orient {
                 &self.storage,
                 pile,
                 signer,
-                self.storage.path(),
+                &habits::ConditionPlace::of(&self.storage),
                 Some(persona),
                 options,
                 self.health_max_age,
@@ -540,10 +540,11 @@ impl Orient {
                     }
                     Ok::<(), anyhow::Error>(())
                 };
+                let place = habits::ConditionPlace::of(&self.storage);
                 let result = tokio::select! {
                     result = stop => result.map(|()| OwnerExit::Stopped),
                     result = cmd_observe(
-                        &self.storage, pile, signer, self.storage.path(), Some(persona), options,
+                        &self.storage, pile, signer, &place, Some(persona), options,
                         self.health_max_age, self.service_events_collection, true, deadline, out,
                         claim,
                     ) => result.map(|()| OwnerExit::Deadline),
@@ -3744,11 +3745,11 @@ fn prepare_habits(
 /// append, and an acquisition retry cannot repeat a condition script.
 fn observe_habits(
     (rows, mut observation): (Vec<habits::HabitRow>, HabitObservation),
-    pile: &Path,
+    place: &habits::ConditionPlace,
     now_secs: i64,
 ) -> Result<HabitObservation> {
     for row in rows {
-        let state = habits::evaluate(&row, now_secs, pile);
+        let state = habits::evaluate(&row, now_secs, place);
         match &state {
             habits::State::Due => {
                 let since = row
@@ -4550,7 +4551,7 @@ async fn cmd_show(
     routing: &Storage,
     pile: &mut impl FacultyAccess,
     signer: &SigningKey,
-    pile_path: &Path,
+    place: &habits::ConditionPlace,
     persona: Option<&str>,
     message_limit: usize,
     doing_limit: usize,
@@ -4641,7 +4642,7 @@ async fn cmd_show(
             .await?;
         let habits = match habits {
             Some(habits) => {
-                render_native_habits(&observe_habits(habits, pile_path, epoch_seconds(instant))?)
+                render_native_habits(&observe_habits(habits, place, epoch_seconds(instant))?)
             }
             None => render_passive_habits(
                 &observation.snapshot,
@@ -5647,7 +5648,7 @@ async fn load_wait_frame(
     snapshot: FacultySnapshot,
     pending: &mut Option<PendingWaitFrame>,
     selection: &mut Option<WaitSelection>,
-    pile_path: &Path,
+    place: &habits::ConditionPlace,
     persona_input: &str,
     evaluated_at: Epoch,
 ) -> Result<WaitFrameLoad> {
@@ -5683,7 +5684,7 @@ async fn load_wait_frame(
     let mut fresh = PendingWaitFrame::awaiting_view(snapshot, PendingWaitReason::Payload);
     fresh.observation = Some(observation);
     let slot = pending.insert(fresh);
-    match resume_wait_payloads(pile, slot, pile_path, persona_input, evaluated_at).await? {
+    match resume_wait_payloads(pile, slot, place, persona_input, evaluated_at).await? {
         Some(frame) => {
             pending.take();
             Ok(WaitFrameLoad::Ready(frame))
@@ -5699,7 +5700,7 @@ async fn load_wait_frame(
 async fn resume_wait_payloads<S>(
     pile: &mut S,
     pending: &mut PendingWaitFrame,
-    pile_path: &Path,
+    place: &habits::ConditionPlace,
     persona_input: &str,
     instant: Epoch,
 ) -> Result<Option<WaitFrame>>
@@ -5762,7 +5763,7 @@ where
         // Retain acquired bytes for later timer-driven Habit evaluation. The
         // selected target views and polling watermark remain untouched.
         observation.snapshot = reader;
-        pending.habits = Some(observe_habits(habits, pile_path, epoch_seconds(instant))?);
+        pending.habits = Some(observe_habits(habits, place, epoch_seconds(instant))?);
     }
     // News readiness depends on the directed-news bodies. A missing body
     // keeps the frame pending without discarding the habit observation.
@@ -5800,7 +5801,7 @@ where
 
 fn observe_habits_in_observation(
     observation: &OrientObservation,
-    pile_path: &Path,
+    place: &habits::ConditionPlace,
     now_secs: i64,
     persona: Id,
 ) -> Result<HabitObservation> {
@@ -5810,7 +5811,7 @@ fn observe_habits_in_observation(
     };
     observe_habits(
         prepare_habits(&observation.snapshot, facts.view(), Some(persona))?,
-        pile_path,
+        place,
         now_secs,
     )
 }
@@ -5823,7 +5824,7 @@ fn sweep_wait_habits(
     current: &OrientObservation,
     persona: Id,
     pending: &mut Option<PendingWaitFrame>,
-    pile_path: &Path,
+    place: &habits::ConditionPlace,
     now_secs: i64,
 ) -> Result<HabitObservation> {
     if let Some(pending) = pending.as_mut() {
@@ -5832,12 +5833,12 @@ fn sweep_wait_habits(
             pending.habits.as_ref(),
             pending.observation.as_ref(),
         ) {
-            let habits = observe_habits_in_observation(observation, pile_path, now_secs, persona)?;
+            let habits = observe_habits_in_observation(observation, place, now_secs, persona)?;
             pending.habits = Some(habits.clone());
             return Ok(habits);
         }
     }
-    observe_habits_in_observation(current, pile_path, now_secs, persona)
+    observe_habits_in_observation(current, place, now_secs, persona)
 }
 
 /// Selected payload acquisition yields at a local health
@@ -5849,7 +5850,7 @@ async fn load_wait_frame_before_health_deadline(
     mut snapshot: FacultySnapshot,
     pending: &mut Option<PendingWaitFrame>,
     selection: &mut Option<WaitSelection>,
-    pile_path: &Path,
+    place: &habits::ConditionPlace,
     persona_input: &str,
     next_health_change: Option<Epoch>,
     mut evaluated_at: Epoch,
@@ -5873,7 +5874,7 @@ async fn load_wait_frame_before_health_deadline(
                     return Ok(None);
                 }
                 frame = resume_wait_payloads(
-                    pile, cached, pile_path, persona_input, evaluated_at,
+                    pile, cached, place, persona_input, evaluated_at,
                 ) => frame?,
             };
             return Ok(Some(match ready {
@@ -5915,7 +5916,7 @@ async fn load_wait_frame_before_health_deadline(
             boundary?;
             Ok(None)
         }
-        frame = load_wait_frame(pile, sources, snapshot, pending, selection, pile_path, persona_input, evaluated_at) => frame.map(Some),
+        frame = load_wait_frame(pile, sources, snapshot, pending, selection, place, persona_input, evaluated_at) => frame.map(Some),
     }
 }
 
@@ -5933,7 +5934,7 @@ async fn prepare_wait_frame_before_health_deadline(
     pending: &mut Option<PendingWaitFrame>,
     selection: &mut Option<WaitSelection>,
     current: Option<&OrientObservation>,
-    pile_path: &Path,
+    place: &habits::ConditionPlace,
     persona_input: &str,
     next_health_change: Option<Epoch>,
     timeout_at: Option<tokio::time::Instant>,
@@ -5983,7 +5984,7 @@ async fn prepare_wait_frame_before_health_deadline(
     tokio::select! {
         _ = wait_timeout_deadline(timeout_at) => Ok(None),
         frame = load_wait_frame_before_health_deadline(
-            pile, sources, snapshot, pending, selection, pile_path, persona_input,
+            pile, sources, snapshot, pending, selection, place, persona_input,
             next_health_change, evaluated_at,
         ) => frame,
     }
@@ -6032,7 +6033,7 @@ async fn cmd_wait(
     routing: &Storage,
     pile: &mut impl FacultyAccess,
     signer: &SigningKey,
-    pile_path: &Path,
+    place: &habits::ConditionPlace,
     persona: Option<&str>,
     options: &WaitOptions,
     health_max_age: Duration,
@@ -6043,7 +6044,7 @@ async fn cmd_wait(
         routing,
         pile,
         signer,
-        pile_path,
+        place,
         persona,
         options,
         health_max_age,
@@ -6063,7 +6064,7 @@ async fn cmd_observe(
     routing: &Storage,
     pile: &mut impl FacultyAccess,
     signer: &SigningKey,
-    pile_path: &Path,
+    place: &habits::ConditionPlace,
     persona: Option<&str>,
     options: &WaitOptions,
     health_max_age: Duration,
@@ -6077,7 +6078,7 @@ async fn cmd_observe(
         routing,
         pile,
         signer,
-        pile_path,
+        place,
         persona,
         options,
         health_max_age,
@@ -6100,7 +6101,7 @@ async fn observe_wait(
     routing: &Storage,
     pile: &mut impl FacultyAccess,
     signer: &SigningKey,
-    pile_path: &Path,
+    place: &habits::ConditionPlace,
     persona: Option<&str>,
     options: &WaitOptions,
     health_max_age: Duration,
@@ -6250,7 +6251,7 @@ async fn observe_wait(
                 &mut pending_frame,
                 &mut selection,
                 None,
-                pile_path,
+                place,
                 persona_input,
                 boundary,
                 timeout_at,
@@ -6352,7 +6353,7 @@ async fn observe_wait(
                             if cooldown_elapsed || periodic_condition_check {
                                 let current_habits = observe_habits_in_observation(
                                     observation,
-                                    pile_path,
+                                    place,
                                     now_secs,
                                     persona,
                                 )?;
@@ -6612,7 +6613,7 @@ async fn observe_wait(
                     &mut pending_frame,
                     &mut selection,
                     Some(&current),
-                    pile_path,
+                    place,
                     persona_input,
                     boundary,
                     timeout_at,
@@ -6738,7 +6739,7 @@ async fn observe_wait(
                 &current,
                 persona_id,
                 &mut pending_frame,
-                pile_path,
+                place,
                 now_secs,
             )?;
             let (habit_report, due_events) = render_habit_transitions(
@@ -9809,7 +9810,7 @@ mod tests {
                     &test_storage(),
                     &mut pile,
                     &fixture.signer,
-                    &fixture.path,
+                    &habits::ConditionPlace::ambient(&fixture.path),
                     Some("waiting-reader"),
                     &options,
                     Duration::from_secs(180),
@@ -10265,7 +10266,7 @@ mod tests {
                 watermark.clone(),
                 &mut pending,
                 &mut None,
-                &fixture.path,
+                &habits::ConditionPlace::ambient(&fixture.path),
                 &fmt_id(persona),
                 None,
                 earlier,
@@ -10281,7 +10282,7 @@ mod tests {
             assert!(frame.habits.due.contains_key(&habit_id));
             let old_evaluation = observe_habits_in_observation(
                 &frame.observation,
-                &fixture.path,
+                &habits::ConditionPlace::ambient(&fixture.path),
                 epoch_seconds(earlier),
                 persona,
             )
@@ -10335,7 +10336,7 @@ mod tests {
                     sampled,
                     &mut pending,
                     &mut None,
-                    &fixture.path,
+                    &habits::ConditionPlace::ambient(&fixture.path),
                     "waiting-reader",
                     None,
                     Epoch::from_tai_seconds(42.0),
@@ -10379,7 +10380,7 @@ mod tests {
                 sampled,
                 &mut pending,
                 &mut None,
-                &fixture.path,
+                &habits::ConditionPlace::ambient(&fixture.path),
                 "waiting-reader",
                 None,
                 Epoch::from_tai_seconds(42.0),
@@ -10533,7 +10534,12 @@ mod tests {
             (Some(id(18)), BTreeSet::from([ids[0]])),
         ] {
             let prepared = prepare_habits(&snapshot, &facts, observer).unwrap();
-            let observed = observe_habits(prepared, &fixture.path, 100).unwrap();
+            let observed = observe_habits(
+                prepared,
+                &habits::ConditionPlace::ambient(&fixture.path),
+                100,
+            )
+            .unwrap();
             assert_eq!(
                 observed.due.keys().copied().collect::<BTreeSet<_>>(),
                 expected
@@ -10581,7 +10587,12 @@ mod tests {
             [revised_id]
         );
         assert_eq!(prepared.0[0].completed_at, [1_000]);
-        let observed = observe_habits(prepared, &fixture.path, 1_600).unwrap();
+        let observed = observe_habits(
+            prepared,
+            &habits::ConditionPlace::ambient(&fixture.path),
+            1_600,
+        )
+        .unwrap();
         assert!(observed.due.is_empty());
         assert_eq!(observed.next_cooldown_at, Some(4_600));
         pile.close().unwrap();
@@ -10660,7 +10671,12 @@ mod tests {
         ));
         let prepared = prepare_habits(&snapshot, &facts, None).unwrap();
         assert_eq!(prepared.0, listed);
-        let observed = observe_habits(prepared, &fixture.path, 100).unwrap();
+        let observed = observe_habits(
+            prepared,
+            &habits::ConditionPlace::ambient(&fixture.path),
+            100,
+        )
+        .unwrap();
         assert!(observed.due.is_empty());
         assert!(observed.attention.is_empty());
         pile.close().unwrap();
@@ -10690,7 +10706,12 @@ mod tests {
             .unwrap();
         let snapshot = pile.snapshot().unwrap();
         let prepared = prepare_habits(&snapshot, &facts, None).unwrap();
-        let observed = observe_habits(prepared, &fixture.path, 100).unwrap();
+        let observed = observe_habits(
+            prepared,
+            &habits::ConditionPlace::ambient(&fixture.path),
+            100,
+        )
+        .unwrap();
         assert!(observed.due.is_empty());
         let diagnostic = observed.attention.get(&habit).unwrap();
         assert!(diagnostic.contains("condition command exited 2: status unavailable"));
@@ -10718,8 +10739,12 @@ mod tests {
             completed_at: Vec::new(),
         };
         let before = HabitObservation::default();
-        let pending =
-            observe_habits((vec![row.clone()], before.clone()), &fixture.path, 100).unwrap();
+        let pending = observe_habits(
+            (vec![row.clone()], before.clone()),
+            &habits::ConditionPlace::ambient(&fixture.path),
+            100,
+        )
+        .unwrap();
         assert!(pending.due.is_empty() && pending.attention.is_empty());
         assert!(render_native_habits(&pending).contains("refresh pending"));
         let presented = archive(&TribleSet::new());
@@ -10747,7 +10772,7 @@ mod tests {
                 vec![row.clone(), due_row.clone(), error_row.clone()],
                 before.clone(),
             ),
-            &fixture.path,
+            &habits::ConditionPlace::ambient(&fixture.path),
             100,
         )
         .unwrap();
@@ -10765,15 +10790,29 @@ mod tests {
         let mut false_row = row.clone();
         false_row.condition =
             "when-result-v1 printf '%s' '{\"version\":1,\"result\":\"false\"}'".into();
-        let waiting =
-            observe_habits((vec![false_row], before.clone()), &fixture.path, 100).unwrap();
+        let waiting = observe_habits(
+            (vec![false_row], before.clone()),
+            &habits::ConditionPlace::ambient(&fixture.path),
+            100,
+        )
+        .unwrap();
         assert!(waiting.deferred.is_empty());
         assert!(render_habit_transitions(&pending, &waiting, &presented, anyone()).is_none());
-        let failed = observe_habits((vec![error_row], before.clone()), &fixture.path, 100).unwrap();
+        let failed = observe_habits(
+            (vec![error_row], before.clone()),
+            &habits::ConditionPlace::ambient(&fixture.path),
+            100,
+        )
+        .unwrap();
         let (_, receipts) =
             render_habit_transitions(&pending, &failed, &presented, anyone()).unwrap();
         assert!(receipts.is_empty());
-        let due = observe_habits((vec![due_row], before), &fixture.path, 100).unwrap();
+        let due = observe_habits(
+            (vec![due_row], before),
+            &habits::ConditionPlace::ambient(&fixture.path),
+            100,
+        )
+        .unwrap();
         let (_, receipts) = render_habit_transitions(&pending, &due, &presented, anyone()).unwrap();
         assert_eq!(receipts, vec![(row.id, 0)]);
         let already_presented = presented_habit_due(receipts);
@@ -10820,7 +10859,12 @@ mod tests {
         ));
         let prepared = prepare_habits(&snapshot, &facts, None).unwrap();
         assert_eq!(prepared.0, listed);
-        let observed = observe_habits(prepared, &fixture.path, 100).unwrap();
+        let observed = observe_habits(
+            prepared,
+            &habits::ConditionPlace::ambient(&fixture.path),
+            100,
+        )
+        .unwrap();
         assert!(observed.due.is_empty());
         pile.close().unwrap();
     }
@@ -10902,12 +10946,19 @@ mod tests {
         let listed = habits::rows(&snapshot, &facts).unwrap();
         let announced = listed
             .iter()
-            .find(|row| habits::evaluate(row, 100, &fixture.path).is_due())
+            .find(|row| {
+                habits::evaluate(row, 100, &habits::ConditionPlace::ambient(&fixture.path)).is_due()
+            })
             .unwrap();
         assert_eq!(announced.nudge, early);
         let prepared = prepare_habits(&snapshot, &facts, None).unwrap();
         assert_eq!(prepared.0, listed);
-        let observed = observe_habits(prepared, &fixture.path, 100).unwrap();
+        let observed = observe_habits(
+            prepared,
+            &habits::ConditionPlace::ambient(&fixture.path),
+            100,
+        )
+        .unwrap();
         assert_eq!(observed.due[&habit].nudge, announced.nudge);
         pile.close().unwrap();
     }
@@ -10943,7 +10994,12 @@ mod tests {
         let prepared = prepare_habits(&snapshot, &facts, None).unwrap();
         assert_eq!(prepared.0.len(), 1);
         assert!(prepared.0[0].completed_at.is_empty());
-        let observed = observe_habits(prepared, &fixture.path, 3_000).unwrap();
+        let observed = observe_habits(
+            prepared,
+            &habits::ConditionPlace::ambient(&fixture.path),
+            3_000,
+        )
+        .unwrap();
         assert!(observed.due.contains_key(&habit));
         pile.close().unwrap();
     }
@@ -11003,7 +11059,7 @@ mod tests {
                 watermark,
                 &mut None,
                 &mut None,
-                &fixture.path,
+                &habits::ConditionPlace::ambient(&fixture.path),
                 "gpt",
                 Epoch::from_tai_seconds(100.0),
             )
@@ -11015,12 +11071,22 @@ mod tests {
             assert!(frame.habits.due.is_empty());
             let marker = fixture.dir.join("other-invocations");
             assert!(!marker.exists());
-            let later = observe_habits_in_observation(&frame.observation, &fixture.path, 3700, gpt)
-                .unwrap();
+            let later = observe_habits_in_observation(
+                &frame.observation,
+                &habits::ConditionPlace::ambient(&fixture.path),
+                3700,
+                gpt,
+            )
+            .unwrap();
             assert_eq!(later.due.keys().copied().collect::<Vec<_>>(), vec![global]);
             assert!(!marker.exists(), "the timer must retain persona selection");
-            let cc_observation =
-                observe_habits_in_observation(&frame.observation, &fixture.path, 3700, cc).unwrap();
+            let cc_observation = observe_habits_in_observation(
+                &frame.observation,
+                &habits::ConditionPlace::ambient(&fixture.path),
+                3700,
+                cc,
+            )
+            .unwrap();
             assert!(cc_observation.due.contains_key(&cc_habit));
             assert_eq!(fs::read(marker).unwrap(), b"x");
             pile.close().unwrap();
@@ -11055,7 +11121,7 @@ mod tests {
                     &test_storage(),
                     pile,
                     &fixture.signer,
-                    &fixture.path,
+                    &habits::ConditionPlace::ambient(&fixture.path),
                     Some(persona),
                     &options,
                     Duration::from_secs(180),
@@ -11272,7 +11338,7 @@ mod tests {
                         &test_storage(),
                         &mut pile,
                         &fixture.signer,
-                        &fixture.path,
+                        &habits::ConditionPlace::ambient(&fixture.path),
                         Some("exit-reader"),
                         &options,
                         Duration::from_secs(180),
@@ -11435,7 +11501,7 @@ mod tests {
                     &test_storage(),
                     &mut pile,
                     &fixture.signer,
-                    &fixture.path,
+                    &habits::ConditionPlace::ambient(&fixture.path),
                     Some("stream-reader"),
                     &options,
                     Duration::from_secs(180),
@@ -12050,7 +12116,7 @@ mod tests {
                 snapshot,
                 &mut None,
                 &mut None,
-                &fixture.path,
+                &habits::ConditionPlace::ambient(&fixture.path),
                 "ready-first",
                 Epoch::from_tai_seconds(100.0),
             )
@@ -12120,7 +12186,7 @@ mod tests {
                 assert!(resume_wait_payloads(
                     &mut supply,
                     &mut frame,
-                    &fixture.path,
+                    &habits::ConditionPlace::ambient(&fixture.path),
                     "ready-first",
                     Epoch::from_tai_seconds(120.0),
                 )
@@ -12150,7 +12216,7 @@ mod tests {
                 &current.observation,
                 current.persona,
                 &mut pending,
-                &fixture.path,
+                &habits::ConditionPlace::ambient(&fixture.path),
                 200,
             )
             .unwrap();
@@ -12176,7 +12242,7 @@ mod tests {
                 let ready = resume_wait_payloads(
                     &mut supply,
                     pending.as_mut().unwrap(),
-                    &fixture.path,
+                    &habits::ConditionPlace::ambient(&fixture.path),
                     "ready-first",
                     Epoch::from_tai_seconds(300.0),
                 )
@@ -12842,7 +12908,7 @@ mod tests {
             watermark.clone(),
             &mut None,
             &mut None,
-            &fixture.path,
+            &habits::ConditionPlace::ambient(&fixture.path),
             "test-persona",
             Epoch::from_tai_seconds(42.0),
         )
@@ -12890,7 +12956,7 @@ mod tests {
             sampled,
             &mut None,
             &mut None,
-            &fixture.path,
+            &habits::ConditionPlace::ambient(&fixture.path),
             "test-persona",
             Epoch::from_tai_seconds(42.0),
         )
@@ -13103,7 +13169,7 @@ mod tests {
             assert!(resume_wait_payloads(
                 &mut supply,
                 &mut pending,
-                &fixture.path,
+                &habits::ConditionPlace::ambient(&fixture.path),
                 "lazy-reader",
                 instant,
             )
@@ -13124,7 +13190,7 @@ mod tests {
             let frame = resume_wait_payloads(
                 &mut supply,
                 &mut pending,
-                &fixture.path,
+                &habits::ConditionPlace::ambient(&fixture.path),
                 "lazy-reader",
                 instant,
             )
@@ -13195,7 +13261,7 @@ mod tests {
             watermark.clone(),
             &mut None,
             &mut None,
-            &fixture.path,
+            &habits::ConditionPlace::ambient(&fixture.path),
             "not-yet-resident",
             Epoch::from_tai_seconds(42.0),
         )

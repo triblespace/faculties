@@ -251,11 +251,12 @@ impl Habits {
             ))
         })?;
         let observed_seconds = (clock::tai_nanoseconds_now()? / 1_000_000_000) as i64;
+        let place = habits::ConditionPlace::of(&self.storage);
         let entries = rows
             .into_iter()
             .map(|row| {
-                let state = evaluate_conditions
-                    .then(|| habits::evaluate(&row, observed_seconds, self.storage.path()));
+                let state =
+                    evaluate_conditions.then(|| habits::evaluate(&row, observed_seconds, &place));
                 EvaluatedHabit { row, state }
             })
             .collect();
