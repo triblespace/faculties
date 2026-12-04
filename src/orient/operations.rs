@@ -5939,9 +5939,14 @@ fn sweep_wait_habits<'a>(
             pending.habits.as_ref(),
             pending.observation.as_ref(),
         ) {
-            let habits = observe_habits_in_observation(observation, place, now_secs, selected_persona)?;
+            let habits =
+                observe_habits_in_observation(observation, place, now_secs, selected_persona)?;
             pending.habits = Some(habits.clone());
-            return Ok((habits, selected_persona, observation.facts.presentations.view()));
+            return Ok((
+                habits,
+                selected_persona,
+                observation.facts.presentations.view(),
+            ));
         }
     }
     let habits = observe_habits_in_observation(current, place, now_secs, persona)?;
@@ -12265,8 +12270,14 @@ mod tests {
                 .unwrap();
             // The older ready view predates the confirmed occurrence. Only the
             // newer pending frame can see its receipt.
-            commit_habit_receipts(&mut pile, &fixture.signer, sources.presentations.source,
-                persona, &[(probe_id, 0)]).unwrap();
+            commit_habit_receipts(
+                &mut pile,
+                &fixture.signer,
+                sources.presentations.source,
+                persona,
+                &[(probe_id, 0)],
+            )
+            .unwrap();
             maintain_sources(&mut pile, &fixture.signer, &sources)
                 .await
                 .unwrap();
@@ -12316,13 +12327,20 @@ mod tests {
             // occurrence first due at 1220 must remain in the text and claim.
             for prior_persona in [persona, sender] {
                 let (swept, recipient, receipts) = sweep_wait_habits(
-                    &current.observation, prior_persona, &mut pending,
-                    &habits::ConditionPlace::ambient(&fixture.path), 1221,
-                ).unwrap();
-                let (rendered, due) = render_habit_transitions(
-                    &current.habits, &swept, receipts, recipient
-                ).unwrap();
-                assert_eq!(due, vec![(cooling_id, 1220)], "only the newly due occurrence");
+                    &current.observation,
+                    prior_persona,
+                    &mut pending,
+                    &habits::ConditionPlace::ambient(&fixture.path),
+                    1221,
+                )
+                .unwrap();
+                let (rendered, due) =
+                    render_habit_transitions(&current.habits, &swept, receipts, recipient).unwrap();
+                assert_eq!(
+                    due,
+                    vec![(cooling_id, 1220)],
+                    "only the newly due occurrence"
+                );
                 assert_eq!(recipient, persona);
                 assert!(rendered.text.contains("new-context"));
                 assert!(!rendered.text.contains("ready-first-probe"));
