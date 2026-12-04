@@ -603,3 +603,240 @@ fn a_runless_binding_confirms_only_its_own_delivery() {
     assert_eq!(owner.thread.join().unwrap().unwrap(), OwnerExit::Stopped);
     assert_eq!(f.receipts(), vec![Some(f.ada)]);
 }
+
+/// `orient wait --stream` exactly as main d378cfc4 runs it (cli.rs there):
+/// the held-ledger check, then the continuous observation, and no owner
+/// lock. Each streamed report is sent to the returned receiver.
+fn old_lockless_stream(
+    f: &Fixture,
+    run_for: Duration,
+) -> (
+    std::thread::JoinHandle<anyhow::Result<()>>,
+    mpsc::Receiver<String>,
+) {
+    let (lines, streamed) = mpsc::channel();
+    let (pile, key, owners, persona) = (
+        f.pile.clone(),
+        f.key.clone(),
+        f.path("owners"),
+        format!("{:x}", f.ada),
+    );
+    let thread = std::thread::spawn(move || {
+        let orient = super::Orient::new(pile, Some(key));
+        super::delivery::refuse_if_held_in(&orient, &persona, &owners)?;
+        let mut emit = |part| {
+            if let crate::out::Part::Text { text } = part {
+                let _ = lines.send(text);
+            }
+            Ok(())
+        };
+        orient.daemon(
+            &persona,
+            &super::WaitOptions {
+                timeout: Some(run_for),
+                poll_interval: Duration::from_millis(10),
+                form: super::NewsForm::Stream,
+                evaluate_habits: true,
+            },
+            &mut crate::out::Out::new(&mut emit),
+        )
+    });
+    (thread, streamed)
+}
+
+/// Handoff from the old watcher to the updated one. The old `wait --stream`
+/// takes no lock, so nothing can see it: an updated stream (and so any
+/// lock-taking owner) started while it runs is admitted beside it. The only safe order is
+/// procedural: stop the old one, then start the new. Started that way, the
+/// updated stream holds the lock and a claimed owner gets OwnerBusy.
+#[test]
+fn an_old_lockless_stream_is_invisible_so_the_handoff_stops_it_first() {
+    let f = Fixture::new();
+    let owners = vec![("TRIBLESPACE_ORIENT_OWNER_DIR", f.path("owners"))];
+    let (old, streamed) = old_lockless_stream(&f, Duration::from_secs(6));
+    let line = streamed
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the old stream delivers");
+    assert!(line.contains(BODY), "{line}");
+
+    // Beside the old one: admitted, because there is no lock to see.
+    let updated = run_cli(
+        &cli_argv(&f, f.ada, &["wait", "--stream", "for", "1s"]),
+        &owners,
+    );
+    assert_eq!(
+        updated.status.code(),
+        Some(0),
+        "the updated stream cannot exclude the old one: {}",
+        String::from_utf8_lossy(&updated.stderr)
+    );
+    old.join().unwrap().unwrap();
+
+    // The safe order: the old one has stopped; the updated one starts.
+    let argv = cli_argv(&f, f.ada, &["wait", "--stream", "for", "6s"]);
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "orient::claimed_tests::cli_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(
+            "FACULTIES_TEST_CLI_ARGV",
+            serde_json::to_string(&argv).unwrap(),
+        )
+        .env("TRIBLESPACE_ORIENT_OWNER_DIR", f.path("owners"))
+        .env_remove("PILE")
+        .env_remove("PERSONA")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let watcher = command.spawn().unwrap();
+    // It holds the lock once its pid is written into the lock file.
+    let lock = super::delivery::OwnerLock::path(&f.path("owners"), &f.pile, f.ada).unwrap();
+    let pid = watcher.id().to_string();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while std::fs::read_to_string(&lock).unwrap_or_default().trim() != pid {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the updated stream took the lock"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let owner = start(&f, &binding(f.ada), false);
+    let error = owner.thread.join().unwrap().unwrap_err();
+    assert!(error.is::<super::delivery::OwnerBusy>(), "{error:#}");
+    let output = watcher.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A delivery offered and left unresolved by the old binaries stays held
+/// for the updated ones. The file is written exactly as main d378cfc4 writes
+/// it (run as hex, no later keys). The updated claimed owner and stream
+/// refuse on it, its binding settles it exactly once through its recorded
+/// route, and delivery then resumes.
+#[test]
+fn an_offer_left_by_the_old_binaries_is_held_and_settles_once() {
+    let f = Fixture::new();
+    let a = binding(f.ada);
+    let owner = start(&f, &a, false);
+    let (offer, accept) = owner.offers.recv_timeout(Duration::from_secs(20)).unwrap();
+    drop(accept);
+    assert!(owner.thread.join().unwrap().is_err());
+    let entry = ledger(&f, f.ada).get(offer.delivery).unwrap().unwrap();
+    let old = serde_json::json!({
+        "delivery": format!("{:x}", entry.delivery),
+        "state": "offered",
+        "binding": {
+            "id": format!("{:x}", a.id),
+            "workspace": format!("{:x}", a.workspace),
+            "persona": format!("{:x}", a.persona),
+            "run": format!("{:x}", a.run.unwrap()),
+            "conversation": a.conversation,
+        },
+        "observer": format!("{:x}", entry.claim.observer),
+        "collection": ::hex::encode(entry.claim.collection.raw),
+        "events": entry.claim.events.iter().map(|e| format!("{e:x}")).collect::<Vec<_>>(),
+        "report": entry.report,
+        "claimed_at": entry.claimed_at,
+    });
+    std::fs::write(
+        ledger(&f, f.ada)
+            .dir()
+            .join(format!("{:x}.json", offer.delivery)),
+        serde_json::to_vec(&old).unwrap(),
+    )
+    .unwrap();
+
+    let restarted = start(&f, &a, false);
+    let held = restarted.thread.join().unwrap().unwrap_err();
+    assert!(held.is::<HeldDeliveries>(), "{held:#}");
+    let owners = vec![("TRIBLESPACE_ORIENT_OWNER_DIR", f.path("owners"))];
+    let held_id = format!("{:x}", offer.delivery);
+    for args in [&["wait", "--stream", "for", "5s"][..], &["poll"][..]] {
+        let output = run_cli(&cli_argv(&f, f.ada, args), &owners);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(stderr.contains(&held_id), "{args:?}: {stderr}");
+    }
+    assert!(f.receipts().is_empty(), "nothing presented while held");
+
+    assert_eq!(settle(&f, &a, offer.delivery).unwrap(), Settlement::Settled);
+    assert_eq!(f.receipts(), vec![Some(f.ada)]);
+    assert_eq!(
+        settle(&f, &a, offer.delivery).unwrap(),
+        Settlement::AlreadySettled
+    );
+    assert_eq!(f.receipts(), vec![Some(f.ada)], "settled once");
+    let output = run_cli(
+        &cli_argv(&f, f.ada, &["wait", "--stream", "for", "1s"]),
+        &owners,
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// One pile under two spellings is one owner domain: the watcher's symlink
+/// and the app's real path name the same lock file and the same ledger,
+/// because both hash the canonical path (`std::fs::canonicalize`, the
+/// realpath; not device and inode). An owner on the real path refuses a
+/// stream on the link, its held offer refuses the link too, and the link's
+/// ledger settles it.
+#[test]
+fn a_symlinked_pile_and_its_real_path_share_one_lock_and_one_ledger() {
+    let f = Fixture::new();
+    let owners = f.path("owners");
+    let link = f.path("linked.pile");
+    std::os::unix::fs::symlink(&f.pile, &link).unwrap();
+    assert_eq!(
+        super::delivery::OwnerLock::path(&owners, &link, f.ada).unwrap(),
+        super::delivery::OwnerLock::path(&owners, &f.pile, f.ada).unwrap()
+    );
+    assert_eq!(
+        DeliveryLedger::path(&owners, &link, f.ada).unwrap(),
+        DeliveryLedger::path(&owners, &f.pile, f.ada).unwrap()
+    );
+    let mut on_link = cli_argv(&f, f.ada, &["wait", "--stream", "for", "5s"]);
+    on_link[2] = link.display().to_string();
+    let env = vec![("TRIBLESPACE_ORIENT_OWNER_DIR", owners.clone())];
+
+    let a = binding(f.ada);
+    let owner = start(&f, &a, false);
+    let (offer, accept) = owner.offers.recv_timeout(Duration::from_secs(20)).unwrap();
+    let output = run_cli(&on_link, &env);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("another Orient owner already delivers"),
+        "{stderr}"
+    );
+
+    drop(accept);
+    assert!(owner.thread.join().unwrap().is_err());
+    let output = run_cli(&on_link, &env);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(&format!("{:x}", offer.delivery)),
+        "held through the link: {stderr}"
+    );
+
+    let orient = f.orient();
+    let through_link = DeliveryLedger::open(&owners, &link, f.ada).unwrap();
+    assert_eq!(
+        through_link
+            .settle(&a, offer.delivery, |claim| orient.present(claim))
+            .unwrap(),
+        Settlement::Settled
+    );
+    assert_eq!(f.receipts(), vec![Some(f.ada)]);
+}
