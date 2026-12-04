@@ -4320,9 +4320,10 @@ mod tests {
             .unwrap();
         let first_id = first.root().unwrap();
         f.publish(first);
-        // The fixture's reader maximum age is 60 s.
+        // The fixture's reader maximum age is 60 s; staleness is news from
+        // two of them.
         let (text, events) =
-            health_news(&mut f, reader, at(100.0)).expect("becoming stale is news");
+            health_news(&mut f, reader, at(130.0)).expect("becoming stale is news");
         assert!(text.contains("current health unknown"), "{text}");
         assert_eq!(events, vec![first_id]);
         present_health(&mut f, reader, events);
@@ -4359,7 +4360,7 @@ mod tests {
                 .record(at(0.0), [store_condition(State::Current, false)])
                 .unwrap(),
         );
-        let (_, events) = health_news(&mut f, reader, at(100.0)).expect("stale is news");
+        let (_, events) = health_news(&mut f, reader, at(130.0)).expect("stale is news");
         present_health(&mut f, reader, events);
 
         let fresh = recorder
@@ -4512,10 +4513,10 @@ mod tests {
         // A reader that was never told of anything is not told "fresh".
         assert_eq!(health_news(&mut f, first, at(10.0)), None);
 
-        let (_, events) = health_news(&mut f, first, at(100.0)).expect("stale is news");
+        let (_, events) = health_news(&mut f, first, at(130.0)).expect("stale is news");
         present_health(&mut f, first, events);
-        assert_eq!(health_news(&mut f, first, at(110.0)), None);
-        let (_, events) = health_news(&mut f, second, at(110.0))
+        assert_eq!(health_news(&mut f, first, at(140.0)), None);
+        let (_, events) = health_news(&mut f, second, at(140.0))
             .expect("another recipient's receipt does not tell this one");
         present_health(&mut f, second, events);
 
@@ -4595,7 +4596,18 @@ mod tests {
         );
 
         // Same stored records and resident targets: time is the only difference.
+        // Too old from one maximum age, news from two.
         let expired = f.sources.at(f.store.snapshot().unwrap(), at(60.0)).unwrap();
+        assert!(expired.snapshot.changes_since(&fresh.snapshot).is_empty());
+        let late = expired.report();
+        assert!(late.attention.is_empty());
+        assert!(late.text.contains("unknown (report too old)"));
+        assert!(late.text.contains("last sample only"));
+        assert_eq!(late.next_change, Some(at(120.0)));
+        let expired = f
+            .sources
+            .at(f.store.snapshot().unwrap(), at(120.0))
+            .unwrap();
         assert!(expired.snapshot.changes_since(&fresh.snapshot).is_empty());
         let after = expired.report();
         assert_eq!(after.attention.ids().collect::<Vec<_>>(), vec![report_id]);
@@ -4604,7 +4616,7 @@ mod tests {
         assert_eq!(after.next_change, None);
         let persona = *fucid();
         save_test_presentations(&mut f.store, &f.signer, [report_id]).unwrap();
-        let next = f.observe_at(at(100.0));
+        let next = f.observe_at(at(150.0));
         assert!(matches!(next.news(persona, &next.report()), News::Quiet));
         assert!(next.snapshot.wants().unwrap().next().is_none());
     }
@@ -4628,8 +4640,10 @@ mod tests {
         for (instant, stale, next) in [
             (59.0, false, Some(60.0)),
             (59.5, false, Some(60.0)),
-            (60.0, true, None),
-            (61.0, true, None),
+            (60.0, false, Some(120.0)),
+            (61.0, false, Some(120.0)),
+            (120.0, true, None),
+            (121.0, true, None),
             (-1.0, false, Some(0.0)),
             (0.0, false, Some(60.0)),
         ] {
@@ -5243,7 +5257,7 @@ mod tests {
             clock::point(at(1_000_000.0)).unwrap(),
         ] };
         f.publish(report);
-        let short = f.observe_at(at(90.0));
+        let short = f.observe_at(at(130.0));
         assert_eq!(short.report().attention.ids().collect::<Vec<_>>(), vec![id]);
 
         f.sources.max_age = Duration::from_secs(120);
@@ -5252,7 +5266,10 @@ mod tests {
             .at(short.snapshot.clone(), short.evaluated_at)
             .unwrap();
         assert!(long.report().attention.is_empty());
-        assert_eq!(long.report().next_change, Some(at(120.0)));
+        assert_eq!(long.report().next_change, Some(at(240.0)));
+        let fresh = f.sources.at(short.snapshot.clone(), at(100.0)).unwrap();
+        assert!(fresh.report().attention.is_empty());
+        assert_eq!(fresh.report().next_change, Some(at(120.0)));
         assert!(long.snapshot.changes_since(&short.snapshot).is_empty());
         assert_eq!(long.report().text.matches("- observer").count(), 1);
     }
