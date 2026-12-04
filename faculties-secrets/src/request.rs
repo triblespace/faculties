@@ -105,15 +105,10 @@ pub struct RequestInput<'a> {
 /// Facts declaring one request, and its intrinsic id. The creation time is in
 /// the identity, so asking again is a new request.
 pub fn declare(destination: CollectionHandle, input: RequestInput<'_>) -> Result<(Id, Fragment)> {
-    validate_name("request label", input.label)?;
-    validate_line("request reason", input.reason)?;
+    validate_shape(input.label, input.reason, input.fields)?;
     point_value("request creation time", input.created_at)?;
-    if input.fields.is_empty() {
-        bail!("a request asks for at least one field");
-    }
     let mut fields = Fragment::empty();
     for (ordinal, field) in input.fields.iter().enumerate() {
-        validate_name("requested field name", field.name)?;
         fields += entity! {
             metadata::name: field.name.to_owned(),
             field_role: field.kind.role(),
@@ -137,6 +132,20 @@ pub fn declare(destination: CollectionHandle, input: RequestInput<'_>) -> Result
         .root()
         .ok_or_else(|| anyhow!("request has no root entity"))?;
     Ok((id, request))
+}
+
+/// The checks `declare` makes on what a caller typed, without any storage:
+/// a label, a one-line reason, at least one field and every field named.
+pub fn validate_shape(label: &str, reason: &str, fields: &[RequestedField<'_>]) -> Result<()> {
+    validate_name("request label", label)?;
+    validate_line("request reason", reason)?;
+    if fields.is_empty() {
+        bail!("a request asks for at least one field");
+    }
+    for field in fields {
+        validate_name("requested field name", field.name)?;
+    }
+    Ok(())
 }
 
 fn validate_line(field: &str, value: &str) -> Result<()> {

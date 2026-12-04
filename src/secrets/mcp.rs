@@ -439,6 +439,8 @@ impl Faculty for Secrets {
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
+                faculties_secrets::request::validate_shape(&args.label, &args.reason, &fields)
+                    .map_err(|error| invalid_arguments(format!("{error:#}")))?;
                 let requester = self.operations.resolve_person(&args.requester)?;
                 let recipient = self.operations.resolve_person(&args.recipient)?;
                 let id = self.operations.request_declare(

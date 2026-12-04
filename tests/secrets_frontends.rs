@@ -107,7 +107,7 @@ fn malformed_requests_do_not_open_or_initialize_storage() {
     let directory = tempfile::tempdir().unwrap();
     let pile = directory.path().join("absent.pile");
     let adapter = secrets::mcp::Secrets::new(pile.clone(), None);
-    assert_eq!(adapter.tools().len(), 11);
+    assert_eq!(adapter.tools().len(), 15);
     for (name, input) in [
         ("secrets_add", r#"{"name":"x"}"#),
         (
@@ -150,6 +150,25 @@ fn malformed_requests_do_not_open_or_initialize_storage() {
         ),
         ("secrets_maintain", r#"{"secrets":["not-an-id"]}"#),
         ("secrets_maintain", r#"{"resources":["not-a-handle"]}"#),
+        (
+            "secrets_request_declare",
+            r#"{"label":"x","reason":"y","requester":"a","recipient":"b","fields":[]}"#,
+        ),
+        (
+            "secrets_request_declare",
+            r#"{"label":"x","reason":"two\nlines","requester":"a","recipient":"b","fields":[{"name":"n","kind":"password"}]}"#,
+        ),
+        (
+            "secrets_request_declare",
+            r#"{"label":"x","reason":"y","requester":"a","recipient":"b","fields":[{"name":"n","kind":"totp"}]}"#,
+        ),
+        (
+            "secrets_request_declare",
+            r#"{"label":"x","reason":"y","requester":"a","recipient":"b","fields":[{"name":"n","kind":"password","value":"v"}]}"#,
+        ),
+        ("secrets_requests_pending", r#"{}"#),
+        ("secrets_request_show", r#"{"request":"not-a-request"}"#),
+        ("secrets_request_decline", r#"{"request":"not-a-request"}"#),
     ] {
         let error = adapter
             .call(
