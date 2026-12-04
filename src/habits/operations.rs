@@ -221,11 +221,13 @@ impl Habits {
             })
         })
     }
-    /// Inspect one exact definition or unambiguous label; history stays readable.
+    /// Inspect one definition by id or label. A label names its live revision;
+    /// superseded history stays readable by id, or by a label nothing live carries.
     pub fn show(&self, selector: &str) -> Result<HabitObservation> {
         with_habits(&self.storage, false, |session| {
             let definitions = habits::definitions(&session.reader, &session.facts)?;
-            let id = select_habit(&definitions, selector)?.id;
+            let superseded = habits::superseded_definition_ids(&session.facts);
+            let id = select_habit(&definitions, &superseded, selector, true)?.id;
             let mut readings = definitions.into_iter().filter(|habit| habit.id == id);
             let definition = readings.next().expect("the selected id has a reading");
             Ok(HabitObservation {
@@ -270,7 +272,7 @@ impl Habits {
         with_habits(&self.storage, false, |session| {
             let definitions = habits::definitions(&session.reader, &session.facts)?;
             let superseded = habits::superseded_definition_ids(&session.facts);
-            let habit = select_live_habit(&definitions, &superseded, selector)?.clone();
+            let habit = select_habit(&definitions, &superseded, selector, false)?.clone();
             let (fragment, event) = habits::completion_fragment(habit.id, clock::point_now()?)?;
             session.commit(fragment)?;
             Ok(HabitOccurrence {
@@ -289,7 +291,7 @@ impl Habits {
         with_habits(&self.storage, false, |session| {
             let definitions = habits::definitions(&session.reader, &session.facts)?;
             let superseded = habits::superseded_definition_ids(&session.facts);
-            let habit = select_live_habit(&definitions, &superseded, selector)?.clone();
+            let habit = select_habit(&definitions, &superseded, selector, false)?.clone();
             let activation = habits::activation(&session.facts, habit.id);
             let event = if activation.declared() == Some(state) {
                 None
@@ -509,24 +511,37 @@ fn first_reading<'a>(definitions: &'a [Habit], id: Id) -> Result<&'a Habit> {
         .ok_or_else(|| anyhow!("no Habit definition {id:x}"))
 }
 
-/// Resolve a command-line selector to exactly one live definition.
+/// Resolve a command-line selector to one definition.
 ///
 /// A label is a display name, not a key — several definitions may carry it, and
-/// none of them owns it. So a selector is a label *or* an intrinsic id prefix,
-/// and an ambiguous label is reported with its candidates rather than resolved
-/// by picking one. Picking one is the distributed bug: which definition a name
-/// resolves to would then depend on which facts this window happens to have
-/// observed, and two windows would disagree while each was locally correct.
-fn select_live_habit<'a>(
+/// none of them owns it. So a selector is a label *or* an intrinsic id prefix.
+/// A revision that another definition supersedes no longer answers to its
+/// label: the label names the live revisions that carry it, the same liveness
+/// `habit list` shows. Supersession is the only ordering; when several live
+/// revisions carry one label (two writers, a fork), it is reported with those
+/// candidates rather than resolved by picking one. Picking one is the
+/// distributed bug: which definition a name resolves to would then depend on
+/// which facts this window happens to have observed.
+///
+/// With `history`, a label no live revision carries still reaches the
+/// superseded revisions that carried it (a renamed habit's old name), and an
+/// id may name a superseded revision; without it, both are refused, because a
+/// mutation must never target history.
+fn select_habit<'a>(
     definitions: &'a [Habit],
     superseded: &BTreeSet<Id>,
     selector: &str,
+    history: bool,
 ) -> Result<&'a Habit> {
     let selector = selector.trim();
-    let live: Vec<_> = definitions
+    let labelled: Vec<_> = definitions
         .iter()
-        .filter(|habit| !superseded.contains(&habit.id))
         .filter(|habit| habit.label.eq_ignore_ascii_case(selector))
+        .collect();
+    let live: Vec<_> = labelled
+        .iter()
+        .copied()
+        .filter(|habit| !superseded.contains(&habit.id))
         .collect();
     // Several readings of one id are one definition, not an ambiguity.
     match distinct_ids(&live).as_slice() {
@@ -538,36 +553,24 @@ fn select_live_habit<'a>(
             id_list(&live)
         ),
     }
+    if history {
+        match distinct_ids(&labelled).as_slice() {
+            [_] => return Ok(labelled[0]),
+            [] => {}
+            many => bail!(
+                "label {selector:?} names {} superseded Habit revisions and no live one; address one by id: {}",
+                many.len(),
+                id_list(&labelled)
+            ),
+        }
+    }
 
     let ids: BTreeSet<_> = definitions.iter().map(|habit| habit.id).collect();
     let id = crate::resolve_id_prefix(selector, ids)
         .map_err(|error| anyhow!("no Habit labelled {selector:?}, and {error}"))?;
-    if superseded.contains(&id) {
+    if !history && superseded.contains(&id) {
         bail!("Habit {id:x} is superseded history and cannot be mutated");
     }
-    first_reading(definitions, id)
-}
-
-/// Resolve any definition, including superseded history, for inspection.
-fn select_habit<'a>(definitions: &'a [Habit], selector: &str) -> Result<&'a Habit> {
-    let selector = selector.trim();
-    let labelled: Vec<_> = definitions
-        .iter()
-        .filter(|habit| habit.label.eq_ignore_ascii_case(selector))
-        .collect();
-    match distinct_ids(&labelled).as_slice() {
-        [_] => return Ok(labelled[0]),
-        [] => {}
-        many => bail!(
-            "label {selector:?} names {} Habit revisions; address one by id: {}",
-            many.len(),
-            id_list(&labelled)
-        ),
-    }
-
-    let ids: BTreeSet<_> = definitions.iter().map(|habit| habit.id).collect();
-    let id = crate::resolve_id_prefix(selector, ids)
-        .map_err(|error| anyhow!("no Habit labelled {selector:?}, and {error}"))?;
     first_reading(definitions, id)
 }
 
@@ -626,25 +629,121 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            select_live_habit(&definitions, &superseded, "sweep")
+            select_habit(&definitions, &superseded, "sweep", false)
                 .unwrap()
                 .id,
             successor_id
         );
-        let error =
-            select_live_habit(&definitions, &superseded, &format!("{original_id:x}")).unwrap_err();
+        let error = select_habit(
+            &definitions,
+            &superseded,
+            &format!("{original_id:x}"),
+            false,
+        )
+        .unwrap_err();
         assert!(
             error.to_string().contains("superseded history"),
             "{error:#}"
         );
         assert_eq!(
-            select_habit(&definitions, &format!("{original_id:x}"))
+            select_habit(&definitions, &superseded, &format!("{original_id:x}"), true)
                 .unwrap()
                 .id,
             original_id
         );
-        let error = select_habit(&definitions, "sweep").unwrap_err();
-        assert!(error.to_string().contains("2 Habit revisions"), "{error:#}");
+        // Inspection by label reaches the live revision too; history stays
+        // reachable by id (above).
+        assert_eq!(
+            select_habit(&definitions, &superseded, "sweep", true)
+                .unwrap()
+                .id,
+            successor_id
+        );
+    }
+
+    /// A scratch pile with its own key, and a writer that publishes one
+    /// definition and returns its id.
+    fn scratch() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let directory = tempfile::tempdir().unwrap();
+        let pile = directory.path().join("habit.pile");
+        let key = directory.path().join("habit.key");
+        std::fs::File::create(&pile).unwrap();
+        initialize_signer(&pile, Some(&key)).unwrap();
+        (directory, pile, key)
+    }
+
+    fn define(pile: &PathBuf, key: &PathBuf, label: &str, when: &str, supersedes: &[Id]) -> Id {
+        let (fragment, id) =
+            habits::habit_fragment(label, when, "nudge", None, supersedes, &[]).unwrap();
+        habits::publish(pile, Some(key), fragment).unwrap();
+        id
+    }
+
+    #[test]
+    fn a_label_resolves_to_its_live_revision_for_show_and_done() {
+        let (_directory, pile, key) = scratch();
+        let old = define(&pile, &key, "mindfulness", "every 1h", &[]);
+        let live = define(&pile, &key, "mindfulness", "every 2h", &[old]);
+        let habits = Habits::new(pile.clone(), Some(key.clone()));
+
+        let shown = habits.show("mindfulness").unwrap();
+        assert_eq!(shown.definition.id, live);
+        assert!(!shown.superseded);
+        assert_eq!(habits.done("mindfulness").unwrap().habit, live);
+        // An exact id still reaches the superseded revision for inspection.
+        let history = habits.show(&format!("{old:x}")).unwrap();
+        assert_eq!(history.definition.id, old);
+        assert!(history.superseded);
+    }
+
+    #[test]
+    fn a_chain_of_revisions_resolves_to_its_last() {
+        let (_directory, pile, key) = scratch();
+        let a = define(&pile, &key, "quota-pace", "every 1h", &[]);
+        let b = define(&pile, &key, "quota-pace", "every 2h", &[a]);
+        let c = define(&pile, &key, "quota-pace", "every 3h", &[b]);
+        let habits = Habits::new(pile.clone(), Some(key.clone()));
+
+        assert_eq!(habits.show("quota-pace").unwrap().definition.id, c);
+        assert_eq!(habits.done("quota-pace").unwrap().habit, c);
+    }
+
+    #[test]
+    fn two_live_revisions_of_one_label_stay_ambiguous_naming_only_the_live() {
+        let (_directory, pile, key) = scratch();
+        let root = define(&pile, &key, "sweep", "every 1h", &[]);
+        // Two writers each revised the same root: a fork, both live.
+        let left = define(&pile, &key, "sweep", "every 2h", &[root]);
+        let right = define(&pile, &key, "sweep", "every 3h", &[root]);
+        let habits = Habits::new(pile.clone(), Some(key.clone()));
+
+        for error in [
+            habits.show("sweep").unwrap_err(),
+            habits.done("sweep").unwrap_err(),
+        ] {
+            let message = error.to_string();
+            assert!(message.contains("names 2 live Habits"), "{error:#}");
+            assert!(message.contains(&format!("{left:x}")), "{error:#}");
+            assert!(message.contains(&format!("{right:x}")), "{error:#}");
+            assert!(!message.contains(&format!("{root:x}")), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn a_renamed_habit_keeps_its_old_label_as_history_only() {
+        let (_directory, pile, key) = scratch();
+        let old = define(&pile, &key, "old-name", "every 1h", &[]);
+        let renamed = define(&pile, &key, "new-name", "every 1h", &[old]);
+        let habits = Habits::new(pile.clone(), Some(key.clone()));
+
+        // No live revision carries the old label: show reads the history it
+        // names, marked superseded; done has nothing live to complete.
+        let shown = habits.show("old-name").unwrap();
+        assert_eq!(shown.definition.id, old);
+        assert!(shown.superseded);
+        let error = habits.done("old-name").unwrap_err();
+        assert!(error.to_string().contains("no Habit labelled"), "{error:#}");
+        assert_eq!(habits.done("new-name").unwrap().habit, renamed);
     }
 
     #[test]
