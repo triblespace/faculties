@@ -64,6 +64,17 @@ pub trait Faculty {
         tool.input_schema
     }
     fn call(&self, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()>;
+    /// Optional pre-admission input for a serialized HTTP owner. Only the
+    /// bounded regular-file read runs off-owner. Its continuation stays on
+    /// the owner and can be dropped before admission without a write.
+    fn prepare_host_input(&self, _name: &str, _arguments: Bytes) -> Result<Option<HostInput<'_>>> {
+        Ok(None)
+    }
+}
+
+pub struct HostInput<'a> {
+    pub path: String,
+    pub finish: Box<dyn FnOnce(Bytes, &mut Out<'_>) -> Result<()> + 'a>,
 }
 
 impl<T: Faculty + ?Sized> Faculty for Arc<T> {
@@ -75,6 +86,9 @@ impl<T: Faculty + ?Sized> Faculty for Arc<T> {
     }
     fn call(&self, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()> {
         (**self).call(name, arguments, out)
+    }
+    fn prepare_host_input(&self, name: &str, arguments: Bytes) -> Result<Option<HostInput<'_>>> {
+        (**self).prepare_host_input(name, arguments)
     }
 }
 
@@ -143,9 +157,14 @@ struct Call {
 
 impl Call {
     fn run(self, faculty: &dyn Faculty, cancelled: &AtomicBool) -> Result<String> {
-        match invoke(faculty, &self.name, self.arguments, self.budget, cancelled) {
-            Ok(result) => result_response(self.limits, &self.id, &result),
-            Err(error) => error_response(self.limits, &self.id, error.code, &error.message),
+        let result = invoke_native(faculty, &self.name, self.arguments, self.budget, cancelled);
+        Self::reply(self.limits, &self.id, self.budget, result)
+    }
+
+    fn reply(limits: Limits, id: &str, budget: usize, result: Result<NativeResult>) -> Result<String> {
+        match encode_native(result, budget) {
+            Ok(result) => result_response(limits, id, &result),
+            Err(error) => error_response(limits, id, error.code, &error.message),
         }
     }
 }
@@ -536,6 +555,14 @@ pub fn invoke_native(
     budget: usize,
     cancelled: &AtomicBool,
 ) -> Result<NativeResult> {
+    collect_native(budget, cancelled, |out| faculty.call(name, arguments, out))
+}
+
+fn collect_native(
+    budget: usize,
+    cancelled: &AtomicBool,
+    handler: impl FnOnce(&mut Out<'_>) -> Result<()>,
+) -> Result<NativeResult> {
     if budget < ERROR_RESERVE + 64 {
         bail!("native faculty output budget cannot hold its error reserve");
     }
@@ -575,7 +602,7 @@ pub fn invoke_native(
             if cancelled.load(Ordering::Relaxed) {
                 bail!("MCP request was cancelled before invocation");
             }
-            faculty.call(name, arguments, &mut Out::new(&mut emit))
+            handler(&mut Out::new(&mut emit))
         }))
         .unwrap_or_else(|_| Err(anyhow!(
             "faculty handler panicked; output or side effects may already exist; the operation was not retried"
@@ -602,14 +629,11 @@ pub fn invoke_native(
 }
 
 /// Run one validated tool call, bounding its encoded content to `budget`.
-fn invoke(
-    faculty: &dyn Faculty,
-    name: &str,
-    arguments: Bytes,
+fn encode_native(
+    result: Result<NativeResult>,
     budget: usize,
-    cancelled: &AtomicBool,
 ) -> std::result::Result<String, RpcError> {
-    let result = invoke_native(faculty, name, arguments, budget, cancelled)
+    let result = result
         .map_err(|error| RpcError::params(&brief(&error)))?;
     let content = result
         .parts

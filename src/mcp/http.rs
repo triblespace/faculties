@@ -49,6 +49,8 @@ use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use zeroize::Zeroizing;
 
 use super::{decoded, envelope, Faculty, Limits, Server, PROTOCOL_VERSION};
+mod host_input;
+use host_input::{Dispatch, Inbox, Inputs};
 
 const SESSION_HEADER: &str = "mcp-session-id";
 const VERSION_HEADER: &str = "mcp-protocol-version";
@@ -357,13 +359,18 @@ impl Endpoint {
         // begins, so the graceful drain is not held open by an idle client.
         let stopping = self.config.delivery.clone();
         let joining = self.config.delivery.clone();
+        let (tx, mut rx) = mpsc::channel(self.config.max_requests);
+        let inbox = tx.downgrade();
+        let shutdown_inbox = inbox.clone();
         let shutdown = async move {
             shutdown.await;
             if let Some(delivery) = stopping {
                 delivery.shutdown();
             }
+            if let Some(tx) = shutdown_inbox.upgrade() {
+                let _ = tx.send(Inbox::Stopping).await;
+            }
         };
-        let (tx, mut rx) = mpsc::channel(self.config.max_requests);
         let access = match self.config.access {
             Access::Bearer(token) => RequestAccess::Bearer(token),
             Access::AppLoopback => {
@@ -412,11 +419,9 @@ impl Endpoint {
                         .context("serve MCP HTTP")
                 })
             });
-            while let Some(work) = rx.blocking_recv() {
-                // A closed reply receiver is not cancellation. Never skip or
-                // repeat an admitted write because the HTTP client went away.
-                let response = worker.dispatch(work.command, work.session, work.negotiated);
-                let _ = work.reply.send((response, work.admission));
+            let mut inputs = Inputs::new(inbox);
+            while let Some(event) = rx.blocking_recv() {
+                inputs.handle(&mut worker, event);
             }
             let served = io
                 .join()
@@ -478,7 +483,7 @@ struct HttpState {
     body_timeout: Duration,
     response_bytes: usize,
     admission: Arc<Semaphore>,
-    tx: mpsc::Sender<Work>,
+    tx: mpsc::Sender<Inbox>,
     delivery: Option<super::delivery::Delivery>,
 }
 
@@ -661,13 +666,13 @@ async fn handle_request(state: Arc<HttpState>, request: Request) -> Response {
     let (reply, response) = oneshot::channel();
     if state
         .tx
-        .try_send(Work {
+        .try_send(Inbox::Request(Work {
             command,
             session,
             reply,
             admission,
             negotiated,
-        })
+        }))
         .is_err()
     {
         return error(
@@ -778,13 +783,8 @@ struct Worker<'a> {
     delivery: Option<super::delivery::Delivery>,
 }
 
-impl Worker<'_> {
-    fn dispatch(
-        &mut self,
-        command: Command,
-        session_id: Option<String>,
-        negotiated: Option<super::delivery::Binding>,
-    ) -> Response {
+impl<'a> Worker<'a> {
+    fn expire(&mut self) {
         let now = Instant::now();
         let delivery = self.delivery.clone();
         self.sessions.retain(|id, session| {
@@ -797,15 +797,24 @@ impl Worker<'_> {
             }
             keep
         });
+    }
+
+    fn dispatch(
+        &mut self,
+        command: Command,
+        session_id: Option<String>,
+        negotiated: Option<super::delivery::Binding>,
+        pending: Option<(&str, &str)>,
+    ) -> Dispatch<'a> {
         if let Some(id) = &session_id {
             if !self.sessions.contains_key(id) {
-                return error(
+                return Dispatch::Reply(error(
                     StatusCode::NOT_FOUND,
                     "MCP session is unknown or expired; initialize a new session",
-                );
+                ));
             }
         }
-        match command {
+        let response = match command {
             Command::Get => method_not_allowed(),
             Command::Delete => match session_id {
                 Some(id) => {
@@ -820,10 +829,18 @@ impl Worker<'_> {
             Command::Post(bytes) => {
                 if let Some(id) = session_id {
                     let session = self.sessions.get_mut(&id).expect("validated above");
-                    let response = session.rpc.dispatch(bytes);
+                    let response = session.rpc.route(bytes);
                     session.touched = Instant::now();
                     match response {
-                        Ok(response) => rpc_response(response),
+                        Ok(super::Routed::Reply(response)) => rpc_response(response),
+                        Ok(super::Routed::Cancel(request)) => return Dispatch::Cancel(id, request),
+                        Ok(super::Routed::Call(call)) => {
+                            if pending == Some((id.as_str(), call.id.as_str())) {
+                                return Dispatch::Reply(error(StatusCode::CONFLICT, "request ID already waiting for input"));
+                            }
+                            let faculty = session.rpc.tools[call.tool].faculty;
+                            return host_input::route(id, call, faculty);
+                        }
                         Err(_) => {
                             self.sessions.remove(&id);
                             error(
@@ -836,7 +853,8 @@ impl Worker<'_> {
                     self.initialize(bytes, negotiated)
                 }
             }
-        }
+        };
+        Dispatch::Reply(response)
     }
 
     fn initialize(

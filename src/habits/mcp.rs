@@ -35,6 +35,33 @@ struct Add {
     #[serde(default)]
     personas: Vec<String>,
 }
+impl Add {
+    fn publish(&self, operations: &Operations, script: Option<&[u8]>, out: &mut Out<'_>) -> Result<()> {
+        render::added(&operations.add(&self.label, &self.when, &self.nudge, script,
+            &self.supersedes, &self.personas)?, out)
+    }
+}
+
+/// A decoded path-form add. The only capability needed to obtain its bytes
+/// is the host path. Publication still needs the caller's routed operations.
+pub struct ScriptPath(Add);
+
+impl ScriptPath {
+    pub fn from_arguments(arguments: Bytes) -> Result<Option<Self>> {
+        let args: Add = decode_arguments(arguments)?;
+        let Some(path) = args.script_path.as_deref() else { return Ok(None) };
+        crate::mcp::input::exactly_one([("script", args.script.as_deref()),
+            ("script_file_id", args.script_file_id.as_deref()), ("script_path", Some(path))])?;
+        crate::mcp::input::absolute(path)?;
+        Ok(Some(Self(args)))
+    }
+
+    pub fn path(&self) -> &str { self.0.script_path.as_deref().expect("decoded path form") }
+
+    pub fn publish(self, operations: &Operations, bytes: Bytes, out: &mut Out<'_>) -> Result<()> {
+        self.0.publish(operations, Some(&bytes), out)
+    }
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct List {
@@ -90,17 +117,7 @@ impl Faculty for Habits {
                         },
                     ),
                 };
-                render::added(
-                    &self.operations.add(
-                        &args.label,
-                        &args.when,
-                        &args.nudge,
-                        script.as_deref(),
-                        &args.supersedes,
-                        &args.personas,
-                    )?,
-                    out,
-                )
+                args.publish(&self.operations, script.as_deref(), out)
             }
             "habit_list" | "habit_due" => {
                 let due = name == "habit_due";
