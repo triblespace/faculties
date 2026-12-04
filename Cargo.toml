@@ -273,6 +273,13 @@ netwatch = { git = "https://github.com/erlkonig-ai/net-tools.git", rev = "10ab7b
 # no RTP padding), loss concealment is one tick at any rate and channel count,
 # and receive builds without the gateway feature.
 songbird = { path = "../songbird" }
+# LANE-LOCAL (goal a5fcb3bb): the local iroh endpoint-identity fork, as the
+# sibling triblespace-rs patches it. Not pushed; these paths exist only in this lane.
+iroh = { path = "../iroh/iroh" }
+iroh-base = { path = "../iroh/iroh-base" }
+iroh-relay = { path = "../iroh/iroh-relay" }
+iroh-dns = { path = "../iroh/iroh-dns" }
+iroh-mdns-address-lookup = { path = "../iroh/iroh-mdns-address-lookup" }
 
 # Debug info was 94.7% of a debug binary here: the `trible` test binary
 # measured 1.97 GB, of which only 110 MB was code. Cargo never collects old
