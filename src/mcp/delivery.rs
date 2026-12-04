@@ -272,8 +272,69 @@ impl Delivery {
     /// host knows the moment, and an idle stream already re-resolves before
     /// its next offer and at every confirmation.
     pub fn revalidate(&self, timeout: std::time::Duration) -> Result<Vec<Id>> {
-        let _ = timeout;
-        Ok(Vec::new())
+        let deadline = std::time::Instant::now() + timeout;
+        let live: Vec<(Id, String, Binding, Zeroizing<String>)> = self
+            .hub()
+            .streams
+            .iter()
+            .map(|(id, stream)| {
+                (
+                    *id,
+                    stream.session.clone(),
+                    stream.binding.clone(),
+                    stream.credential.clone(),
+                )
+            })
+            .collect();
+        // Ask the authority outside the hub lock: it may take its own.
+        let stale: Vec<(Id, String)> = live
+            .into_iter()
+            .filter(|(_, _, binding, credential)| {
+                !matches!(self.inner.authority.resolve(credential), Ok(now) if now == *binding)
+            })
+            .map(|(id, session, _, _)| (id, session))
+            .collect();
+        let mut ended = Vec::new();
+        {
+            let mut hub = self.hub();
+            for (id, session) in stale {
+                // Only the stream that was checked: a newer one for the same
+                // binding was opened with a credential that resolved then.
+                if hub
+                    .streams
+                    .get(&id)
+                    .is_some_and(|stream| stream.session == session)
+                {
+                    if let Some(stream) = hub.streams.remove(&id) {
+                        stream.cancel.cancel();
+                    }
+                    // Its waiting owner stops; the offer stays offered.
+                    hub.waiters.retain(|_, (owner, _)| *owner != id);
+                    ended.push(id);
+                }
+            }
+        }
+        ended.sort();
+        // Their owners release the lock as they end.
+        loop {
+            let running: Vec<String> = self
+                .hub()
+                .owners
+                .iter()
+                .filter(|(binding, owner)| ended.contains(binding) && !owner.is_finished())
+                .map(|(binding, _)| format!("{binding:x}"))
+                .collect();
+            if running.is_empty() {
+                return Ok(ended);
+            }
+            if std::time::Instant::now() >= deadline {
+                bail!(
+                    "revoked delivery owners did not stop within {timeout:?} (bindings {}); their owner locks may still be held",
+                    running.join(", ")
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     /// Live and held streams on this endpoint.
