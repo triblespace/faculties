@@ -317,6 +317,7 @@ fn daemon_keeps_observing_after_delivery_and_records_only_accepted_reports() {
                 poll_interval: Duration::from_millis(10),
                 form: NewsForm::Report,
                 evaluate_habits: true,
+                habit_root: None,
             },
             &mut Out::new(&mut |part| {
                 let Part::Text { text } = &part else {
@@ -399,6 +400,7 @@ fn daemon_retains_due_habit_baseline_across_other_news_and_own_receipts() {
                 poll_interval: Duration::from_millis(10),
                 form: NewsForm::Report,
                 evaluate_habits: true,
+                habit_root: None,
             },
             &mut Out::new(&mut |part| {
                 if parts.is_empty() {
@@ -740,6 +742,7 @@ fn authorized_reporting_frontends_maintain_lagging_targets_without_a_daemon() {
                             poll_interval: Duration::from_millis(2),
                             form: NewsForm::Report,
                             evaluate_habits: true,
+                            habit_root: None,
                         },
                         &mut Out::new(&mut |part| {
                             parts.push(part);
@@ -1243,6 +1246,7 @@ fn a_one_shot_wait_reports_once_and_missing_persona_poll_remains_quiet() {
                 poll_interval: Duration::from_millis(1),
                 form: NewsForm::Report,
                 evaluate_habits: true,
+                habit_root: None,
             },
             &mut Out::new(&mut |p| {
                 parts.push(p);
@@ -1409,6 +1413,7 @@ fn health_is_visible_before_unavailable_message_bodies_and_wait_records_only_wha
                 poll_interval: Duration::from_millis(1),
                 form: NewsForm::Report,
                 evaluate_habits: true,
+                habit_root: None,
             },
             &mut Out::new(&mut |part| {
                 parts.push(part);
@@ -1522,6 +1527,7 @@ fn wait_uses_the_same_reader_max_age_as_poll_and_show() {
         poll_interval: Duration::from_millis(1),
         form: NewsForm::Report,
         evaluate_habits: true,
+        habit_root: None,
     };
     let mut parts = Vec::new();
     f.orient()
@@ -1572,6 +1578,7 @@ fn quiet_health_does_not_wake_wait_and_show_acceptance_owns_its_alert_receipt() 
                 poll_interval: Duration::from_millis(1),
                 form: NewsForm::Report,
                 evaluate_habits: true,
+                habit_root: None,
             },
             &mut Out::new(&mut |part| {
                 parts.push(part);

@@ -137,6 +137,11 @@ pub struct WaitOptions {
     /// do; a passive notification owner (`false`) runs no command selected by
     /// pile data, and presents no habit news.
     pub evaluate_habits: bool,
+    /// With `evaluate_habits`, evaluate only the Habit collection with
+    /// exactly this handle (its root). When the Habit source this wait opens
+    /// is any other collection, no habit is evaluated or presented. `None`
+    /// evaluates whichever Habit source is routed, as the CLI always has.
+    pub habit_root: Option<CollectionHandle>,
 }
 impl Default for WaitOptions {
     fn default() -> Self {
@@ -145,6 +150,37 @@ impl Default for WaitOptions {
             poll_interval: Duration::from_secs(1),
             form: NewsForm::Report,
             evaluate_habits: true,
+            habit_root: None,
+        }
+    }
+}
+
+/// Which Habit source an observation opens.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum HabitSelection {
+    None,
+    /// Whichever is routed.
+    Routed,
+    /// Only the collection with exactly this handle.
+    Root(CollectionHandle),
+}
+
+impl From<bool> for HabitSelection {
+    fn from(evaluate: bool) -> Self {
+        if evaluate {
+            Self::Routed
+        } else {
+            Self::None
+        }
+    }
+}
+
+impl WaitOptions {
+    fn habit_selection(&self) -> HabitSelection {
+        match (self.evaluate_habits, self.habit_root) {
+            (false, _) => HabitSelection::None,
+            (true, None) => HabitSelection::Routed,
+            (true, Some(root)) => HabitSelection::Root(root),
         }
     }
 }
@@ -423,7 +459,8 @@ impl Orient {
                     receipts.source,
                     claim.observer,
                     claim.events.iter().copied(),
-                )
+                )?;
+                commit_habit_receipts(pile, signer, receipts.source, claim.observer, &claim.habits)
             })
         })
     }
@@ -1311,7 +1348,7 @@ impl OrientSources {
         routing: &Storage,
         pile: &mut impl FacultyAccess,
         signer: &SigningKey,
-        include_habits: bool,
+        habits: impl Into<HabitSelection>,
     ) -> Result<Self> {
         let messages =
             OrientSource::open(routing, pile, signer, MESSAGE_SCOPE_ID, "Message").await?;
@@ -1322,10 +1359,27 @@ impl OrientSources {
         let goals = OrientSource::open(routing, pile, signer, GOALS_SCOPE_ID, "Goals").await?;
         let relations =
             OrientSource::open(routing, pile, signer, RELATIONS_SCOPE_ID, "Relations").await?;
-        let habits = if include_habits {
-            Some(OrientSource::open(routing, pile, signer, HABIT_SCOPE_ID, "Habit").await?)
-        } else {
-            None
+        let habits = match habits.into() {
+            HabitSelection::None => None,
+            HabitSelection::Routed => {
+                Some(OrientSource::open(routing, pile, signer, HABIT_SCOPE_ID, "Habit").await?)
+            }
+            HabitSelection::Root(root) => {
+                let habits =
+                    OrientSource::open(routing, pile, signer, HABIT_SCOPE_ID, "Habit").await?;
+                if habits.source.handle() == root {
+                    Some(habits)
+                } else {
+                    // Opening reads; nothing has run. A root the host did
+                    // not trust is never evaluated.
+                    eprintln!(
+                        "ALERT orient: the routed Habit source {} is not the trusted habit root {}; no habit is evaluated",
+                        hex::encode(habits.source.handle().raw),
+                        hex::encode(root.raw)
+                    );
+                    None
+                }
+            }
         };
         let presentations = ReceiptSource::open(routing, pile, signer).await?;
         #[cfg(test)]
@@ -5021,6 +5075,10 @@ pub struct PresentationClaim {
     pub observer: Id,
     pub collection: CollectionHandle,
     pub events: Vec<Id>,
+    /// Due occurrences of intentions this report presents: each habit with
+    /// the TAI second its due began. They have no event id; their receipts
+    /// join on the pair ([`orient_model::habit_receipt_fragment`]).
+    pub habits: Vec<(Id, i64)>,
 }
 
 enum News {
@@ -5230,6 +5288,33 @@ fn commit_habit_receipts(
     Ok(())
 }
 
+/// A habit report delivered with directed news, or alone: its text in the
+/// frame's form, the persona it was prepared for and the due occurrences it
+/// presents. Its receipts are recorded exactly where the news receipts are:
+/// after the sink accepts the report, or by the host on its confirmation.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct HabitPrefix<'a> {
+    text: &'a str,
+    recipient: Option<Id>,
+    due: &'a [(Id, i64)],
+}
+
+impl<'a> HabitPrefix<'a> {
+    pub(super) const NONE: HabitPrefix<'static> = HabitPrefix {
+        text: "",
+        recipient: None,
+        due: &[],
+    };
+
+    fn of(report: &'a Rendered, form: NewsForm, recipient: Id, due: &'a [(Id, i64)]) -> Self {
+        Self {
+            text: report.form(form),
+            recipient: Some(recipient),
+            due,
+        }
+    }
+}
+
 async fn apply_prepared_news<S: FacultyAccess>(
     pile: &mut S,
     signer: &SigningKey,
@@ -5247,7 +5332,11 @@ async fn apply_prepared_news<S: FacultyAccess>(
         collection,
         peek,
         prepared,
-        prefix,
+        HabitPrefix {
+            text: prefix,
+            recipient: None,
+            due: &[],
+        },
         form,
         output,
         on_delivery,
@@ -5258,10 +5347,13 @@ async fn apply_prepared_news<S: FacultyAccess>(
 }
 
 /// [`apply_prepared_news`], handing `on_claim` the exact receipts it will
-/// record after acceptance, before any byte of the report reaches `output`.
-/// With `host_records`, the caller records them itself ([`Orient::present`])
-/// once it has established acceptance, so none are committed here: a host
-/// whose acceptance is a later confirmation, not the sink's return.
+/// record after acceptance, before any byte of the report reaches `output`:
+/// the news events and the due occurrences of `habits`, which comes first in
+/// the report or is the whole of it. With `host_records`, the caller records
+/// them itself ([`Orient::present`]) once it has established acceptance, so
+/// none are committed here: a host whose acceptance is a later confirmation,
+/// not the sink's return. Every report a host records is claimed, a
+/// habit-only one too.
 #[allow(clippy::too_many_arguments)]
 async fn apply_prepared_news_claimed<S: FacultyAccess>(
     pile: &mut S,
@@ -5269,73 +5361,87 @@ async fn apply_prepared_news_claimed<S: FacultyAccess>(
     collection: Collection<SimpleArchive>,
     peek: bool,
     prepared: &News,
-    prefix: &str,
+    habits: HabitPrefix<'_>,
     form: NewsForm,
     output: &mut Out<'_>,
     on_delivery: &mut dyn FnMut(&mut S, &SigningKey, super::delivery::DeliveryNotice),
     mut on_claim: Option<&mut dyn FnMut(&PresentationClaim) -> Result<()>>,
     host_records: bool,
 ) -> Result<()> {
-    if host_records && !prefix.is_empty() {
-        // A habit report has no event ids a claim could carry; a claimed
-        // owner is passive, so this is a caller error, not news to drop.
-        bail!("a host-recorded Orient delivery carries no habit report");
-    }
-    match prepared {
+    let (recipient, events, text, description) = match prepared {
         News::Report {
             recipient,
             text,
             stream,
             events,
         } => {
+            if habits.recipient.is_some_and(|habits| habits != *recipient) {
+                bail!("a habit report prepared for another persona than its news");
+            }
             let text = match form {
                 NewsForm::Report => text,
                 NewsForm::Stream => stream,
             };
-            // Do not deliver consuming news that this principal cannot record.
-            // Target production authority is independent and may be remote.
-            let receipt_collection = if !peek && !events.is_empty() {
-                Some(presentation_collection_for_write(pile, signer, collection)?)
-            } else {
-                None
-            };
-            if host_records && receipt_collection.is_none() {
-                bail!("a host-recorded Orient delivery must consume (no peek)");
-            }
-            if let (Some(collection), Some(on_claim)) = (receipt_collection, on_claim.as_mut()) {
-                on_claim(&PresentationClaim {
-                    observer: *recipient,
-                    collection: collection.handle(),
-                    events: events.clone(),
-                })?;
-            }
-            let mut complete = String::with_capacity(prefix.len() + text.len());
-            complete.push_str(prefix);
-            complete.push_str(text);
-            write_complete_report(output, &complete, "Orient news report", &mut |notice| {
-                on_delivery(pile, signer, notice)
-            })
-            .await?;
-            if let Some(collection) = receipt_collection.filter(|_| !host_records) {
-                // Observation bytes stay frozen; Presented time is after the
-                // accepted output. A failed receipt commit never replays here.
-                let fragment = orient_model::receipt_fragment(
-                    *recipient,
-                    events.iter().copied(),
-                    clock::point_now()?,
-                );
-                pile.commit(collection, signer, fragment)
-                    .map_err(|error| anyhow!("commit Orient presentation facts: {error}"))?;
-            }
+            (
+                Some(*recipient),
+                events.as_slice(),
+                text.as_str(),
+                "Orient news report",
+            )
         }
-        News::Quiet => {
-            if !prefix.is_empty() {
-                write_complete_report(output, prefix, "Orient habit report", &mut |notice| {
-                    on_delivery(pile, signer, notice)
-                })
-                .await?;
-            }
+        News::Quiet if habits.text.is_empty() => return Ok(()),
+        News::Quiet => (habits.recipient, &[][..], "", "Orient habit report"),
+    };
+    // Do not deliver consuming news that this principal cannot record.
+    // Target production authority is independent and may be remote.
+    let receipt_collection =
+        if !peek && (host_records || !events.is_empty() || !habits.due.is_empty()) {
+            Some(presentation_collection_for_write(pile, signer, collection)?)
+        } else {
+            None
+        };
+    let recipient = match (recipient, receipt_collection) {
+        (Some(recipient), _) => Some(recipient),
+        (None, None) => None,
+        (None, Some(_)) => bail!("an Orient habit report to record names no recipient"),
+    };
+    if host_records && receipt_collection.is_none() {
+        bail!("a host-recorded Orient delivery must consume (no peek)");
+    }
+    if let (Some(collection), Some(recipient), Some(on_claim)) =
+        (receipt_collection, recipient, on_claim.as_mut())
+    {
+        on_claim(&PresentationClaim {
+            observer: recipient,
+            collection: collection.handle(),
+            events: events.to_vec(),
+            habits: habits.due.to_vec(),
+        })?;
+    }
+    let mut complete = String::with_capacity(habits.text.len() + text.len());
+    complete.push_str(habits.text);
+    complete.push_str(text);
+    write_complete_report(output, &complete, description, &mut |notice| {
+        on_delivery(pile, signer, notice)
+    })
+    .await?;
+    if let (Some(collection), Some(recipient)) =
+        (receipt_collection.filter(|_| !host_records), recipient)
+    {
+        // Observation bytes stay frozen; Presented time is after the
+        // accepted output. A failed receipt commit never replays here.
+        if !events.is_empty() {
+            let fragment = orient_model::receipt_fragment(
+                recipient,
+                events.iter().copied(),
+                clock::point_now()?,
+            );
+            pile.commit(collection, signer, fragment)
+                .map_err(|error| anyhow!("commit Orient presentation facts: {error}"))?;
         }
+        // A habit report is not news and never acknowledges a message body
+        // the reader did not see: its own receipts are a separate fragment.
+        commit_habit_receipts(pile, signer, collection, recipient, habits.due)?;
     }
     Ok(())
 }
@@ -5441,7 +5547,7 @@ async fn cmd_poll_claimed(
             sources.presentations.source,
             peek,
             &news,
-            "",
+            HabitPrefix::NONE,
             NewsForm::Report,
             output,
             &mut |_, _, _| {},
@@ -6177,7 +6283,7 @@ async fn observe_wait(
                     had_ready_frame: false,
                 }),
                 boundary = health::deadline(next_health_change) => { boundary?; }
-                sources = OrientSources::open(routing, pile, signer, options.evaluate_habits) => break sources?,
+                sources = OrientSources::open(routing, pile, signer, options.habit_selection()) => break sources?,
             }
         };
         // Keep the prefix which selected these target views as the polling
@@ -6318,21 +6424,20 @@ async fn observe_wait(
                             pending_habits_seen = Some(habits.clone());
                             last_pending_sweep = Instant::now();
                             if !due_report.is_empty() {
-                                let mut observe = health::path_observer(health.news_path_target());
-                                write_complete_report(
-                                    output,
-                                    due_report.form(form),
-                                    "Orient habit report",
-                                    &mut |notice| observe(&mut *pile, signer, notice),
-                                )
-                                .await?;
-                                commit_habit_receipts(
+                                apply_prepared_news_claimed(
                                     pile,
                                     signer,
                                     sources.presentations.source,
-                                    persona,
-                                    &due_events,
-                                )?;
+                                    false,
+                                    &News::Quiet,
+                                    HabitPrefix::of(&due_report, form, persona, &due_events),
+                                    form,
+                                    output,
+                                    &mut health::path_observer(health.news_path_target()),
+                                    reborrow_claim(&mut claim),
+                                    host_records,
+                                )
+                                .await?;
                                 if !continuous {
                                     return Ok(WaitOutcome {
                                         news_printed: true,
@@ -6394,21 +6499,20 @@ async fn observe_wait(
                 last_pending_sweep = Instant::now();
                 if !habit_report.is_empty() {
                     // A habit-only report acknowledges no news.
-                    let mut observe = health::path_observer(health.news_path_target());
-                    write_complete_report(
-                        output,
-                        habit_report.form(form),
-                        "Orient habit report",
-                        &mut |notice| observe(&mut *pile, signer, notice),
-                    )
-                    .await?;
-                    commit_habit_receipts(
+                    apply_prepared_news_claimed(
                         pile,
                         signer,
                         sources.presentations.source,
-                        recipient,
-                        &swept_events,
-                    )?;
+                        false,
+                        &News::Quiet,
+                        HabitPrefix::of(&habit_report, form, recipient, &swept_events),
+                        form,
+                        output,
+                        &mut health::path_observer(health.news_path_target()),
+                        reborrow_claim(&mut claim),
+                        host_records,
+                    )
+                    .await?;
                     if !continuous {
                         return Ok(WaitOutcome {
                             news_printed: true,
@@ -6486,7 +6590,7 @@ async fn observe_wait(
             sources.presentations.source,
             false,
             &news,
-            arm_report.form(form),
+            HabitPrefix::of(&arm_report, form, persona_id, &arm_due_events),
             form,
             output,
             &mut health::path_observer(health.news_path_target()),
@@ -6494,13 +6598,6 @@ async fn observe_wait(
             host_records,
         )
         .await?;
-        commit_habit_receipts(
-            pile,
-            signer,
-            sources.presentations.source,
-            persona_id,
-            &arm_due_events,
-        )?;
         if (initial_report || arm_fired) && !continuous {
             return Ok(WaitOutcome {
                 news_printed: true,
@@ -6658,7 +6755,12 @@ async fn observe_wait(
                             sources.presentations.source,
                             false,
                             &candidate.news,
-                            habit_report.form(form),
+                            HabitPrefix::of(
+                                &habit_report,
+                                form,
+                                candidate.persona,
+                                &due_events,
+                            ),
                             form,
                             output,
                             &mut health::path_observer(health.news_path_target()),
@@ -6666,13 +6768,6 @@ async fn observe_wait(
                             host_records,
                         )
                         .await?;
-                        commit_habit_receipts(
-                            pile,
-                            signer,
-                            sources.presentations.source,
-                            candidate.persona,
-                            &due_events,
-                        )?;
                         if (habit_fired || ordinary_fired) && !continuous {
                             return Ok(WaitOutcome {
                                 news_printed: true,
@@ -6750,21 +6845,20 @@ async fn observe_wait(
             .unwrap_or_default();
             let habit_fired = !habit_report.is_empty();
             if habit_fired {
-                let mut observe = health::path_observer(health.news_path_target());
-                write_complete_report(
-                    output,
-                    habit_report.form(form),
-                    "Orient habit report",
-                    &mut |notice| observe(&mut *pile, signer, notice),
-                )
-                .await?;
-                commit_habit_receipts(
+                apply_prepared_news_claimed(
                     pile,
                     signer,
                     sources.presentations.source,
-                    persona_id,
-                    &due_events,
-                )?;
+                    false,
+                    &News::Quiet,
+                    HabitPrefix::of(&habit_report, form, persona_id, &due_events),
+                    form,
+                    output,
+                    &mut health::path_observer(health.news_path_target()),
+                    reborrow_claim(&mut claim),
+                    host_records,
+                )
+                .await?;
             }
             habit_seen = current_habits;
             last_habit_sweep = Instant::now();
@@ -9792,6 +9886,7 @@ mod tests {
             poll_interval: Duration::from_secs(1),
             form: NewsForm::Report,
             evaluate_habits: true,
+            habit_root: None,
         };
         let mut text = String::new();
         let mut emit = |part| {
@@ -11039,6 +11134,7 @@ mod tests {
             poll_interval: poll,
             form: NewsForm::Report,
             evaluate_habits: true,
+            habit_root: None,
         };
         let mut text = String::new();
         let mut emit = |part| {
@@ -11264,6 +11360,7 @@ mod tests {
                 poll_interval: Duration::from_millis(20),
                 form: NewsForm::Report,
                 evaluate_habits: true,
+                habit_root: None,
             };
             let result = runtime().unwrap().block_on(async {
                 tokio::time::timeout(
@@ -11427,6 +11524,7 @@ mod tests {
             poll_interval: Duration::from_millis(20),
             form: NewsForm::Stream,
             evaluate_habits: true,
+            habit_root: None,
         };
         runtime().unwrap().block_on(async {
             tokio::time::timeout(

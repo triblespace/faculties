@@ -64,6 +64,27 @@ pub enum DeliveryRefused {
 pub trait DeliveryAuthority: Send + Sync + 'static {
     fn resolve(&self, credential: &str) -> std::result::Result<Binding, DeliveryRefused>;
     fn open(&self, binding: &Binding) -> Result<crate::orient::Orient>;
+    /// The node-held scope a resolved binding acts in: its owner directory
+    /// (owner lock and delivery ledger) and its trusted habit root. Keyed
+    /// off the binding the credential resolved to; a client never names
+    /// it. `None`, the default, is the endpoint's own ([`Delivery::new`],
+    /// [`Delivery::with_options`]), so an authority without per-binding
+    /// scopes behaves as before.
+    fn scope(&self, binding: &Binding) -> Option<DeliveryScope> {
+        let _ = binding;
+        None
+    }
+}
+
+/// Where one binding's delivery acts: see [`DeliveryAuthority::scope`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeliveryScope {
+    /// The Orient owner directory: the owner lock and the delivery ledger
+    /// for (pile, persona) live here, shared with any CLI owner that names
+    /// the same directory.
+    pub owner_dir: PathBuf,
+    /// [`DeliveryOptions::habit_root`] for this binding.
+    pub habit_root: Option<triblespace::core::collection::records::CollectionHandle>,
 }
 
 /// One endpoint's delivery state: the authority, where ledgers live, which
@@ -78,7 +99,22 @@ struct Inner {
     authority: Arc<dyn DeliveryAuthority>,
     ledger_dir: PathBuf,
     poll_interval: std::time::Duration,
+    habit_root: Option<triblespace::core::collection::records::CollectionHandle>,
     state: Mutex<Hub>,
+}
+
+/// A host's choices for its delivery endpoint. The default is the passive
+/// owner.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DeliveryOptions {
+    /// Offer due habits through each bound stream's claim, evaluating only
+    /// the Habit collection with exactly this handle (the host policy's
+    /// trusted habit root, verified by the host for the binding's workspace
+    /// and recipient). `None`, the default, keeps every owner passive. A host
+    /// decision, never a client's: evaluating a habit runs its condition
+    /// (`sh -c`, even for `every` and `daily at`) in the host process. When
+    /// the binding's workspace routes Habit elsewhere, no habit is evaluated.
+    pub habit_root: Option<triblespace::core::collection::records::CollectionHandle>,
 }
 
 #[derive(Default)]
@@ -102,6 +138,10 @@ struct LiveStream {
     session: String,
     cancel: crate::orient::delivery::OwnerCancel,
     held: bool,
+    /// What the stream was opened with, kept to ask the authority again.
+    binding: Binding,
+    credential: Zeroizing<String>,
+    scope: DeliveryScope,
 }
 
 /// One live or held stream, or an owner that panicked, for the host's
@@ -131,14 +171,34 @@ pub struct HeldDelivery {
 
 impl Delivery {
     pub fn new(authority: Arc<dyn DeliveryAuthority>, ledger_dir: PathBuf) -> Self {
+        Self::with_options(authority, ledger_dir, DeliveryOptions::default())
+    }
+
+    pub fn with_options(
+        authority: Arc<dyn DeliveryAuthority>,
+        ledger_dir: PathBuf,
+        options: DeliveryOptions,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 authority,
                 ledger_dir,
                 poll_interval: std::time::Duration::from_millis(250),
+                habit_root: options.habit_root,
                 state: Mutex::new(Hub::default()),
             }),
         }
+    }
+
+    /// The scope `binding` acts in: the authority's, else the endpoint's.
+    fn scope(&self, binding: &Binding) -> DeliveryScope {
+        self.inner
+            .authority
+            .scope(binding)
+            .unwrap_or_else(|| DeliveryScope {
+                owner_dir: self.inner.ledger_dir.clone(),
+                habit_root: self.inner.habit_root,
+            })
     }
 
     fn hub(&self) -> std::sync::MutexGuard<'_, Hub> {
@@ -231,6 +291,89 @@ impl Delivery {
         self.hub().panicked.push((binding, message));
     }
 
+    /// End every live or held stream whose credential no longer resolves to
+    /// exactly the binding it was opened with, without stopping the
+    /// endpoint or any other stream, and wait at most `timeout` for their
+    /// owners to stop. When this returns `Ok`, their owner locks are
+    /// released, so a newcomer for the persona binds cleanly. Offers they
+    /// made stay in the ledger exactly as they are: offered, uncertain,
+    /// held. Returns the ended bindings.
+    ///
+    /// The host calls this after it changes what a credential resolves to
+    /// (a pause, a successor, a rotation). Faculties does not poll: the
+    /// authority's answer changes only when the host changes it, so the
+    /// host knows the moment, and an idle stream already re-resolves before
+    /// its next offer and at every confirmation.
+    pub fn revalidate(&self, timeout: std::time::Duration) -> Result<Vec<Id>> {
+        let deadline = std::time::Instant::now() + timeout;
+        let live: Vec<(Id, String, Binding, Zeroizing<String>, DeliveryScope)> = self
+            .hub()
+            .streams
+            .iter()
+            .map(|(id, stream)| {
+                (
+                    *id,
+                    stream.session.clone(),
+                    stream.binding.clone(),
+                    stream.credential.clone(),
+                    stream.scope.clone(),
+                )
+            })
+            .collect();
+        // Ask the authority outside the hub lock: it may take its own. A
+        // binding whose node-held scope changed is ended as well: its owner
+        // holds the old directory's lock and evaluates under the old root.
+        let stale: Vec<(Id, String)> = live
+            .into_iter()
+            .filter(|(_, _, binding, credential, scope)| {
+                !matches!(self.inner.authority.resolve(credential),
+                    Ok(now) if now == *binding && self.scope(&now) == *scope)
+            })
+            .map(|(id, session, _, _, _)| (id, session))
+            .collect();
+        let mut ended = Vec::new();
+        {
+            let mut hub = self.hub();
+            for (id, session) in stale {
+                // Only the stream that was checked: a newer one for the same
+                // binding was opened with a credential that resolved then.
+                if hub
+                    .streams
+                    .get(&id)
+                    .is_some_and(|stream| stream.session == session)
+                {
+                    if let Some(stream) = hub.streams.remove(&id) {
+                        stream.cancel.cancel();
+                    }
+                    // Its waiting owner stops; the offer stays offered.
+                    hub.waiters.retain(|_, (owner, _)| *owner != id);
+                    ended.push(id);
+                }
+            }
+        }
+        ended.sort();
+        // Their owners release the lock as they end.
+        loop {
+            let running: Vec<String> = self
+                .hub()
+                .owners
+                .iter()
+                .filter(|(binding, owner)| ended.contains(binding) && !owner.is_finished())
+                .map(|(binding, _)| format!("{binding:x}"))
+                .collect();
+            if running.is_empty() {
+                return Ok(ended);
+            }
+            if std::time::Instant::now() >= deadline {
+                bail!(
+                    "revoked delivery owners did not stop within {timeout:?} (bindings {}); their owner locks may still be held",
+                    running.join(", ")
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     /// Live and held streams on this endpoint.
     pub fn health(&self) -> Vec<StreamHealth> {
         let hub = self.hub();
@@ -257,12 +400,29 @@ impl Delivery {
     /// Every unresolved offer in this persona's ledger on `pile`, by binding
     /// and age. Non-empty means delivery to this persona is stopped here: an
     /// operator alert, never a quiet status.
+    /// Offers in the endpoint's own owner directory; a binding with its
+    /// own scope is listed by [`Self::held_for`].
     pub fn held(&self, pile: &std::path::Path, persona: Id) -> Result<Vec<HeldDelivery>> {
-        let dir = DeliveryLedger::path(&self.inner.ledger_dir, pile, persona)?;
+        self.held_in(&self.inner.ledger_dir, pile, persona)
+    }
+
+    /// Every unresolved offer for `binding`'s persona on `pile`, in the
+    /// owner directory that binding's scope names.
+    pub fn held_for(&self, binding: &Binding, pile: &std::path::Path) -> Result<Vec<HeldDelivery>> {
+        self.held_in(&self.scope(binding).owner_dir, pile, binding.persona)
+    }
+
+    fn held_in(
+        &self,
+        owner_dir: &std::path::Path,
+        pile: &std::path::Path,
+        persona: Id,
+    ) -> Result<Vec<HeldDelivery>> {
+        let dir = DeliveryLedger::path(owner_dir, pile, persona)?;
         if !dir.exists() {
             return Ok(Vec::new());
         }
-        let ledger = DeliveryLedger::open(&self.inner.ledger_dir, pile, persona)?;
+        let ledger = DeliveryLedger::open(owner_dir, pile, persona)?;
         let now = crate::clock::now()?.to_tai_seconds().floor() as i64;
         let hub = self.hub();
         Ok(ledger
@@ -378,6 +538,7 @@ impl Delivery {
             None => return plain(StatusCode::FORBIDDEN, "Delivery credential required"),
         };
         let cancel = crate::orient::delivery::OwnerCancel::new();
+        let scope = self.scope(&binding);
         {
             let mut hub = self.hub();
             if hub.closing {
@@ -395,6 +556,9 @@ impl Delivery {
                     session: session.clone(),
                     cancel: cancel.clone(),
                     held: false,
+                    binding: binding.clone(),
+                    credential: credential.clone(),
+                    scope,
                 },
             );
         }
@@ -473,7 +637,8 @@ impl Delivery {
     ) -> Result<()> {
         let orient = self.inner.authority.open(binding)?;
         let pile = orient.pile_path().to_owned();
-        let ledger = DeliveryLedger::open(&self.inner.ledger_dir, &pile, binding.persona)?;
+        let scope = self.scope(binding);
+        let ledger = DeliveryLedger::open(&scope.owner_dir, &pile, binding.persona)?;
         let unresolved = ledger.unresolved()?;
         if !unresolved.is_empty() {
             let own: Vec<serde_json::Value> = unresolved
@@ -523,9 +688,10 @@ impl Delivery {
             &crate::orient::delivery::OwnerOptions {
                 poll_interval: self.inner.poll_interval,
                 run_for: None,
-                evaluate_habits: false,
+                evaluate_habits: scope.habit_root.is_some(),
+                habit_root: scope.habit_root,
             },
-            &self.inner.ledger_dir,
+            &scope.owner_dir,
             crate::orient::delivery::OwnerStop::Cancel(cancel),
         )
         .map(drop)
@@ -560,8 +726,11 @@ impl Delivery {
         };
         let outcome = (|| -> Result<Settlement> {
             let orient = self.inner.authority.open(&binding)?;
-            let ledger =
-                DeliveryLedger::open(&self.inner.ledger_dir, orient.pile_path(), binding.persona)?;
+            let ledger = DeliveryLedger::open(
+                &self.scope(&binding).owner_dir,
+                orient.pile_path(),
+                binding.persona,
+            )?;
             ledger.settle(&binding, delivery, |claim| orient.present(claim))
         })();
         match outcome {

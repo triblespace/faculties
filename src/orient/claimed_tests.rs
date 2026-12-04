@@ -49,7 +49,7 @@ fn binding(persona: Id) -> Binding {
         id: *ufoid(),
         workspace: *ufoid(),
         persona,
-        run: *ufoid(),
+        run: Some(*ufoid()),
         conversation: "scratch-conversation".to_owned(),
     }
 }
@@ -62,6 +62,39 @@ struct Owner {
 }
 
 fn start(f: &Fixture, binding: &Binding, refuse: bool) -> Owner {
+    start_with(f, binding, refuse, false)
+}
+
+/// With `evaluate_habits`, the owner trusts the fixture's own Habit
+/// collection as its habit root.
+fn start_with(f: &Fixture, binding: &Binding, refuse: bool, evaluate_habits: bool) -> Owner {
+    let root = evaluate_habits.then(|| habit_root(f));
+    start_rooted(f, binding, refuse, evaluate_habits, root)
+}
+
+/// The handle of the scratch pile's Habit collection: the root a host
+/// would trust for it.
+fn habit_root(f: &Fixture) -> triblespace::core::collection::records::CollectionHandle {
+    use crate::{collection_names, schemas, storage};
+    let signer = storage::load_signer(&f.pile, Some(&f.key)).unwrap();
+    let mut store = storage::open_pile_strict_as(&f.pile, signer.verifying_key()).unwrap();
+    let habits = collection_names::open_configured(
+        &mut store,
+        schemas::habit::DEFAULT_SCOPE_ID,
+        signer.verifying_key(),
+    )
+    .unwrap();
+    store.close().unwrap();
+    habits.handle()
+}
+
+fn start_rooted(
+    f: &Fixture,
+    binding: &Binding,
+    refuse: bool,
+    evaluate_habits: bool,
+    habit_root: Option<triblespace::core::collection::records::CollectionHandle>,
+) -> Owner {
     let (offers, received) = mpsc::channel();
     let cancel = OwnerCancel::new();
     let admitted = Arc::new(Mutex::new(0));
@@ -90,7 +123,8 @@ fn start(f: &Fixture, binding: &Binding, refuse: bool) -> Owner {
             &OwnerOptions {
                 poll_interval: Duration::from_millis(10),
                 run_for: Some(Duration::from_secs(30)),
-                evaluate_habits: false,
+                evaluate_habits,
+                habit_root,
             },
             &owners,
             OwnerStop::Cancel(stop),
@@ -167,11 +201,11 @@ fn an_abandoned_offer_is_held_against_every_owner_until_its_binding_settles() {
     assert!(f.receipts().is_empty());
     assert_eq!(ledger(&f, f.ada).unresolved().unwrap().len(), 1);
 
-    // A successor binding of the same persona: refused, and it may not see
-    // or confirm the predecessor's delivery.
+    // A successor binding of the same persona, a window without a run:
+    // refused, and it may not see or confirm the predecessor's delivery.
     let successor = Binding {
         id: *ufoid(),
-        run: *ufoid(),
+        run: None,
         ..a.clone()
     };
     let held = start(&f, &successor, false)
@@ -262,7 +296,7 @@ fn an_operator_release_returns_the_events_and_ends_the_old_delivery() {
 }
 
 #[test]
-fn a_refused_admission_claims_nothing_and_a_passive_owner_is_required() {
+fn a_refused_admission_claims_nothing() {
     let f = Fixture::new();
     let a = binding(f.ada);
     let owner = start(&f, &a, true);
@@ -273,30 +307,6 @@ fn a_refused_admission_claims_nothing_and_a_passive_owner_is_required() {
         "nothing offered"
     );
     assert!(f.poll(f.ada, true).contains(BODY), "still pending");
-
-    let orient = f.orient();
-    let ledger = ledger(&f, f.ada);
-    let (offers, _) = mpsc::channel();
-    let error = run_claimed_owner(
-        &orient,
-        &a,
-        &ledger,
-        &mut Recording {
-            ledger: ledger.dir().to_owned(),
-            offers,
-            admitted: Arc::default(),
-            refuse: false,
-        },
-        &OwnerOptions {
-            poll_interval: Duration::from_millis(10),
-            run_for: None,
-            evaluate_habits: true,
-        },
-        &f.path("owners"),
-        OwnerStop::Signals,
-    )
-    .unwrap_err();
-    assert!(format!("{error:#}").contains("passive"), "{error:#}");
 }
 
 #[test]
@@ -458,4 +468,687 @@ fn the_consuming_cli_paths_refuse_loudly_while_a_delivery_is_held() {
     }
     assert!(seen.contains(BODY), "{seen}");
     assert_eq!(f.receipts(), vec![Some(f.bea)], "ada still unpresented");
+}
+
+fn cli_argv(f: &Fixture, persona: Id, args: &[&str]) -> Vec<String> {
+    let mut argv: Vec<String> = vec![
+        "orient".into(),
+        "--pile".into(),
+        f.pile.display().to_string(),
+        "--key".into(),
+        f.key.display().to_string(),
+        "--persona".into(),
+        format!("{persona:x}"),
+    ];
+    argv.extend(args.iter().map(|arg| arg.to_string()));
+    argv
+}
+
+/// The legacy watcher runs `orient wait --stream`: a continuous consumer is
+/// an owner. Running first, it holds the persona's owner lock for the whole
+/// stream, so a claimed owner started beside it is refused with OwnerBusy
+/// before it offers anything.
+#[test]
+fn a_stream_watcher_first_refuses_a_claimed_owner() {
+    use std::io::BufRead;
+    let f = Fixture::new();
+    let argv = cli_argv(&f, f.ada, &["wait", "--stream", "for", "6s"]);
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "orient::claimed_tests::cli_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(
+            "FACULTIES_TEST_CLI_ARGV",
+            serde_json::to_string(&argv).unwrap(),
+        )
+        .env("TRIBLESPACE_ORIENT_OWNER_DIR", f.path("owners"))
+        .env_remove("PILE")
+        .env_remove("PERSONA")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut watcher = command.spawn().unwrap();
+    let (lines, streamed) = mpsc::channel();
+    let stdout = watcher.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            if lines.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    // Its first streamed line proves it observes, so it holds the lock.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let line = streamed
+            .recv_timeout(remaining)
+            .expect("the watcher streamed ada's message");
+        if line.contains(BODY) {
+            break;
+        }
+    }
+    let owner = start(&f, &binding(f.ada), false);
+    let error = owner.thread.join().unwrap().unwrap_err();
+    assert!(
+        error.is::<super::delivery::OwnerBusy>(),
+        "the stream holds the owner lock: {error:#}"
+    );
+    assert_eq!(*owner.admitted.lock().unwrap(), 0, "nothing was admitted");
+    assert!(owner.offers.try_recv().is_err(), "nothing was offered");
+    let output = watcher.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The other way round: while a claimed owner runs, `orient wait --stream`
+/// for the same persona and pile is refused with OwnerBusy before it streams
+/// anything; once that owner has ended and its offer settled, the stream
+/// runs.
+#[test]
+fn a_claimed_owner_first_refuses_a_stream_watcher() {
+    let f = Fixture::new();
+    let a = binding(f.ada);
+    let owner = start(&f, &a, false);
+    let (offer, accept) = owner.offers.recv_timeout(Duration::from_secs(20)).unwrap();
+    let owners = vec![("TRIBLESPACE_ORIENT_OWNER_DIR", f.path("owners"))];
+    let stream = cli_argv(&f, f.ada, &["wait", "--stream", "for", "5s"]);
+    let output = run_cli(&stream, &owners);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("another Orient owner already delivers"),
+        "OwnerBusy, not a later refusal: {stderr}"
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(BODY));
+
+    assert_eq!(settle(&f, &a, offer.delivery).unwrap(), Settlement::Settled);
+    accept.send(()).unwrap();
+    owner.cancel.cancel();
+    owner.thread.join().unwrap().unwrap();
+    let after = cli_argv(&f, f.ada, &["wait", "--stream", "for", "1s"]);
+    let output = run_cli(&after, &owners);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A window's binding has no run. Its offer is its own: the same
+/// conversation with a run can neither confirm nor release it, and its own
+/// confirmation presents it.
+#[test]
+fn a_runless_binding_confirms_only_its_own_delivery() {
+    let f = Fixture::new();
+    let window = Binding {
+        run: None,
+        ..binding(f.ada)
+    };
+    let spawned = Binding {
+        run: Some(*ufoid()),
+        ..window.clone()
+    };
+    let owner = start(&f, &window, false);
+    let (offer, accept) = owner.offers.recv_timeout(Duration::from_secs(20)).unwrap();
+    let entry = ledger(&f, f.ada).get(offer.delivery).unwrap().unwrap();
+    assert_eq!(entry.binding.run, None, "stored without a run");
+    let foreign = settle(&f, &spawned, offer.delivery).unwrap_err();
+    assert!(foreign.is::<UnknownDelivery>(), "{foreign:#}");
+    assert!(f.receipts().is_empty(), "nothing presented by a stranger");
+    assert_eq!(
+        settle(&f, &window, offer.delivery).unwrap(),
+        Settlement::Settled
+    );
+    accept.send(()).unwrap();
+    owner.cancel.cancel();
+    assert_eq!(owner.thread.join().unwrap().unwrap(), OwnerExit::Stopped);
+    assert_eq!(f.receipts(), vec![Some(f.ada)]);
+}
+
+/// An `every 2s` intention addressed to ada, completed just now, so it falls
+/// due on the owner's clock about two seconds after arm. Returns its id.
+fn commit_cooling_habit(f: &Fixture, persona: Id) -> Id {
+    use crate::{collection_names, schemas, storage};
+    let signer = storage::load_signer(&f.pile, Some(&f.key)).unwrap();
+    let mut store = storage::open_pile_strict_as(&f.pile, signer.verifying_key()).unwrap();
+    let habits = collection_names::open_configured(
+        &mut store,
+        schemas::habit::DEFAULT_SCOPE_ID,
+        signer.verifying_key(),
+    )
+    .unwrap();
+    let (mut fragment, habit) = crate::habits::habit_fragment(
+        "scratch-stretch",
+        "every 2s",
+        "stand up and stretch",
+        None,
+        &[],
+        &[persona],
+    )
+    .unwrap();
+    let (done, _) =
+        crate::habits::completion_fragment(habit, crate::clock::point_now().unwrap()).unwrap();
+    fragment += done;
+    store.commit(habits, &signer, fragment).unwrap();
+    store.close().unwrap();
+    habit
+}
+
+/// Every habit receipt in the private collection naming this intention.
+fn habit_receipts(f: &Fixture, habit: Id) -> usize {
+    use crate::{collection_names, schemas, storage};
+    let signer = storage::load_signer(&f.pile, Some(&f.key)).unwrap();
+    let mut store = storage::open_pile_strict_as(&f.pile, signer.verifying_key()).unwrap();
+    let collection = store
+        .collection(
+            schemas::orient::RECEIPT_COLLECTION_NAME,
+            collection_names::private_policy(signer.verifying_key()),
+        )
+        .unwrap();
+    let snapshot = store.snapshot().unwrap();
+    let (facts, _) = storage::read_fact_collection(collection, &snapshot).unwrap();
+    let count = triblespace::macros::find!(
+        receipt: Id,
+        triblespace::macros::pattern!(&facts, [{ ?receipt @ crate::schemas::orient::presentation::habit: &habit }])
+    )
+    .count();
+    drop(facts);
+    drop(snapshot);
+    store.close().unwrap();
+    count
+}
+
+/// A bound conversation with a due intention and no other news gets exactly
+/// one delivery carrying it, on the owner's own clock, presented only by its
+/// confirmation, and not a second time while the same occurrence stays due.
+#[test]
+fn a_due_habit_reaches_a_claimed_owner_once_through_its_confirmation() {
+    let f = Fixture::new();
+    // The group message is already presented: the habit is the only news.
+    f.commit_receipts(super::owner_tests::main_receipt(f.event));
+    let habit = commit_cooling_habit(&f, f.ada);
+    let a = binding(f.ada);
+    let owner = start_with(&f, &a, false, true);
+    let (offer, accept) = owner
+        .offers
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the due habit is delivered within its cadence");
+    assert!(
+        offer.report.contains("stand up and stretch"),
+        "{}",
+        offer.report
+    );
+    assert!(
+        offer.events.is_empty(),
+        "a habit occurrence has no event id"
+    );
+    let entry = ledger(&f, f.ada).get(offer.delivery).unwrap().unwrap();
+    assert_eq!(entry.state, DeliveryState::Offered);
+    // The durable offer names the occurrence it will receipt.
+    let file = ledger(&f, f.ada)
+        .dir()
+        .join(format!("{:x}.json", offer.delivery));
+    let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    let named = stored["habits"]
+        .as_array()
+        .expect("the offer names its habits");
+    assert_eq!(named.len(), 1, "{stored}");
+    assert_eq!(
+        named[0]["habit"].as_str(),
+        Some(format!("{habit:x}").as_str())
+    );
+    assert_eq!(
+        habit_receipts(&f, habit),
+        0,
+        "nothing Presented before confirmation"
+    );
+
+    assert_eq!(settle(&f, &a, offer.delivery).unwrap(), Settlement::Settled);
+    accept.send(()).unwrap();
+    assert_eq!(
+        habit_receipts(&f, habit),
+        1,
+        "presented by the confirmation"
+    );
+    // The same occurrence stays due (nobody marked it done) but is not news
+    // again: past a full cadence and the 60 s sweep's share, nothing more.
+    assert!(owner.offers.recv_timeout(Duration::from_secs(5)).is_err());
+    owner.cancel.cancel();
+    assert_eq!(owner.thread.join().unwrap().unwrap(), OwnerExit::Stopped);
+    assert!(f.receipts().len() == 1, "the message receipt is untouched");
+}
+
+/// The (habit, due_at) occurrences a stored offer will receipt.
+fn offered_habits(f: &Fixture, delivery: Id) -> Vec<(Id, i64)> {
+    ledger(f, f.ada)
+        .get(delivery)
+        .unwrap()
+        .unwrap()
+        .claim
+        .habits
+}
+
+/// Two occurrences of one intention are two deliveries and two receipts: the
+/// second falls due after the first was confirmed and the habit done again,
+/// and it is offered and settled as its own (habit, due_at) pair.
+#[test]
+fn two_occurrences_of_one_habit_settle_as_two() {
+    let f = Fixture::new();
+    f.commit_receipts(super::owner_tests::main_receipt(f.event));
+    let habit = commit_cooling_habit(&f, f.ada);
+    let a = binding(f.ada);
+    let owner = start_with(&f, &a, false, true);
+    let (first, accept) = owner.offers.recv_timeout(Duration::from_secs(20)).unwrap();
+    let first_due = offered_habits(&f, first.delivery);
+    assert_eq!(first_due.len(), 1);
+    assert_eq!(first_due[0].0, habit);
+    assert_eq!(settle(&f, &a, first.delivery).unwrap(), Settlement::Settled);
+    accept.send(()).unwrap();
+    assert_eq!(habit_receipts(&f, habit), 1);
+
+    // Done again: the next occurrence is due two seconds later.
+    {
+        use crate::{collection_names, schemas, storage};
+        let signer = storage::load_signer(&f.pile, Some(&f.key)).unwrap();
+        let mut store = storage::open_pile_strict_as(&f.pile, signer.verifying_key()).unwrap();
+        let habits = collection_names::open_configured(
+            &mut store,
+            schemas::habit::DEFAULT_SCOPE_ID,
+            signer.verifying_key(),
+        )
+        .unwrap();
+        let (done, _) =
+            crate::habits::completion_fragment(habit, crate::clock::point_now().unwrap()).unwrap();
+        store.commit(habits, &signer, done).unwrap();
+        store.close().unwrap();
+    }
+    let (second, accept) = owner
+        .offers
+        .recv_timeout(Duration::from_secs(70))
+        .expect("the next occurrence is delivered");
+    let second_due = offered_habits(&f, second.delivery);
+    assert_eq!(second_due.len(), 1);
+    assert_eq!(second_due[0].0, habit);
+    assert!(
+        second_due[0].1 > first_due[0].1,
+        "a later occurrence: {first_due:?} then {second_due:?}"
+    );
+    assert_eq!(habit_receipts(&f, habit), 1, "not before its confirmation");
+    assert_eq!(
+        settle(&f, &a, second.delivery).unwrap(),
+        Settlement::Settled
+    );
+    accept.send(()).unwrap();
+    assert_eq!(
+        habit_receipts(&f, habit),
+        2,
+        "two occurrences, two receipts"
+    );
+    owner.cancel.cancel();
+    assert_eq!(owner.thread.join().unwrap().unwrap(), OwnerExit::Stopped);
+}
+
+/// The owner ends with a habit offer unconfirmed. Restarted, it is held by
+/// that offer and records nothing; the confirmation then settles the
+/// occurrence exactly once, a retried confirmation finds it settled, and the
+/// next owner does not offer that occurrence again.
+#[test]
+fn a_habit_confirmation_and_its_retry_after_a_restart_settle_once() {
+    let f = Fixture::new();
+    f.commit_receipts(super::owner_tests::main_receipt(f.event));
+    let habit = commit_cooling_habit(&f, f.ada);
+    let a = binding(f.ada);
+    let owner = start_with(&f, &a, false, true);
+    let (offer, accept) = owner.offers.recv_timeout(Duration::from_secs(20)).unwrap();
+    drop(accept);
+    assert!(owner.thread.join().unwrap().is_err(), "the stream ended");
+
+    let restarted = start_with(&f, &a, false, true);
+    let held = restarted.thread.join().unwrap().unwrap_err();
+    assert!(held.is::<HeldDeliveries>(), "{held:#}");
+    assert_eq!(habit_receipts(&f, habit), 0, "nothing before confirmation");
+
+    assert_eq!(settle(&f, &a, offer.delivery).unwrap(), Settlement::Settled);
+    assert_eq!(habit_receipts(&f, habit), 1);
+    assert_eq!(
+        settle(&f, &a, offer.delivery).unwrap(),
+        Settlement::AlreadySettled
+    );
+    assert_eq!(habit_receipts(&f, habit), 1, "the retry records nothing");
+
+    let next = start_with(&f, &a, false, true);
+    assert!(
+        next.offers.recv_timeout(Duration::from_secs(5)).is_err(),
+        "the settled occurrence is not offered again"
+    );
+    next.cancel.cancel();
+    assert_eq!(next.thread.join().unwrap().unwrap(), OwnerExit::Stopped);
+    assert_eq!(habit_receipts(&f, habit), 1);
+}
+
+/// Nothing is recorded before the confirmation: an offer released instead
+/// leaves the occurrence unpresented, and the next owner offers the same
+/// (habit, due_at) pair again.
+#[test]
+fn a_released_habit_offer_records_nothing_and_is_offered_again() {
+    let f = Fixture::new();
+    f.commit_receipts(super::owner_tests::main_receipt(f.event));
+    let habit = commit_cooling_habit(&f, f.ada);
+    let a = binding(f.ada);
+    let owner = start_with(&f, &a, false, true);
+    let (offer, accept) = owner.offers.recv_timeout(Duration::from_secs(20)).unwrap();
+    let due = offered_habits(&f, offer.delivery);
+    drop(accept);
+    assert!(owner.thread.join().unwrap().is_err());
+    ledger(&f, f.ada).release(&a, offer.delivery).unwrap();
+    assert_eq!(habit_receipts(&f, habit), 0, "a release records nothing");
+
+    let again = start_with(&f, &a, false, true);
+    let (retry, accept) = again.offers.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_ne!(retry.delivery, offer.delivery, "a new delivery");
+    assert_eq!(
+        offered_habits(&f, retry.delivery),
+        due,
+        "the same occurrence"
+    );
+    assert_eq!(settle(&f, &a, retry.delivery).unwrap(), Settlement::Settled);
+    accept.send(()).unwrap();
+    assert_eq!(habit_receipts(&f, habit), 1);
+    again.cancel.cancel();
+    assert_eq!(again.thread.join().unwrap().unwrap(), OwnerExit::Stopped);
+}
+
+/// `orient wait --stream` exactly as main d378cfc4 runs it (cli.rs there):
+/// the held-ledger check, then the continuous observation, and no owner
+/// lock. Each streamed report is sent to the returned receiver.
+fn old_lockless_stream(
+    f: &Fixture,
+    run_for: Duration,
+) -> (
+    std::thread::JoinHandle<anyhow::Result<()>>,
+    mpsc::Receiver<String>,
+) {
+    let (lines, streamed) = mpsc::channel();
+    let (pile, key, owners, persona) = (
+        f.pile.clone(),
+        f.key.clone(),
+        f.path("owners"),
+        format!("{:x}", f.ada),
+    );
+    let thread = std::thread::spawn(move || {
+        let orient = super::Orient::new(pile, Some(key));
+        super::delivery::refuse_if_held_in(&orient, &persona, &owners)?;
+        let mut emit = |part| {
+            if let crate::out::Part::Text { text } = part {
+                let _ = lines.send(text);
+            }
+            Ok(())
+        };
+        orient.daemon(
+            &persona,
+            &super::WaitOptions {
+                timeout: Some(run_for),
+                poll_interval: Duration::from_millis(10),
+                form: super::NewsForm::Stream,
+                evaluate_habits: true,
+                habit_root: None,
+            },
+            &mut crate::out::Out::new(&mut emit),
+        )
+    });
+    (thread, streamed)
+}
+
+/// Handoff from the old watcher to the updated one. The old `wait --stream`
+/// takes no lock, so nothing can see it: an updated stream (and so any
+/// lock-taking owner) started while it runs is admitted beside it. The only safe order is
+/// procedural: stop the old one, then start the new. Started that way, the
+/// updated stream holds the lock and a claimed owner gets OwnerBusy.
+#[test]
+fn an_old_lockless_stream_is_invisible_so_the_handoff_stops_it_first() {
+    let f = Fixture::new();
+    let owners = vec![("TRIBLESPACE_ORIENT_OWNER_DIR", f.path("owners"))];
+    let (old, streamed) = old_lockless_stream(&f, Duration::from_secs(6));
+    let line = streamed
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the old stream delivers");
+    assert!(line.contains(BODY), "{line}");
+
+    // Beside the old one: admitted, because there is no lock to see.
+    let updated = run_cli(
+        &cli_argv(&f, f.ada, &["wait", "--stream", "for", "1s"]),
+        &owners,
+    );
+    assert_eq!(
+        updated.status.code(),
+        Some(0),
+        "the updated stream cannot exclude the old one: {}",
+        String::from_utf8_lossy(&updated.stderr)
+    );
+    old.join().unwrap().unwrap();
+
+    // The safe order: the old one has stopped; the updated one starts.
+    let argv = cli_argv(&f, f.ada, &["wait", "--stream", "for", "6s"]);
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "orient::claimed_tests::cli_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(
+            "FACULTIES_TEST_CLI_ARGV",
+            serde_json::to_string(&argv).unwrap(),
+        )
+        .env("TRIBLESPACE_ORIENT_OWNER_DIR", f.path("owners"))
+        .env_remove("PILE")
+        .env_remove("PERSONA")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let watcher = command.spawn().unwrap();
+    // It holds the lock once its pid is written into the lock file.
+    let lock = super::delivery::OwnerLock::path(&f.path("owners"), &f.pile, f.ada).unwrap();
+    let pid = watcher.id().to_string();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while std::fs::read_to_string(&lock).unwrap_or_default().trim() != pid {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the updated stream took the lock"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let owner = start(&f, &binding(f.ada), false);
+    let error = owner.thread.join().unwrap().unwrap_err();
+    assert!(error.is::<super::delivery::OwnerBusy>(), "{error:#}");
+    let output = watcher.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A delivery offered and left unresolved by the old binaries stays held
+/// for the updated ones. The file is written exactly as main d378cfc4 writes
+/// it (run as hex, no later keys). The updated claimed owner and stream
+/// refuse on it, its binding settles it exactly once through its recorded
+/// route, and delivery then resumes.
+#[test]
+fn an_offer_left_by_the_old_binaries_is_held_and_settles_once() {
+    let f = Fixture::new();
+    let a = binding(f.ada);
+    let owner = start(&f, &a, false);
+    let (offer, accept) = owner.offers.recv_timeout(Duration::from_secs(20)).unwrap();
+    drop(accept);
+    assert!(owner.thread.join().unwrap().is_err());
+    let entry = ledger(&f, f.ada).get(offer.delivery).unwrap().unwrap();
+    let old = serde_json::json!({
+        "delivery": format!("{:x}", entry.delivery),
+        "state": "offered",
+        "binding": {
+            "id": format!("{:x}", a.id),
+            "workspace": format!("{:x}", a.workspace),
+            "persona": format!("{:x}", a.persona),
+            "run": format!("{:x}", a.run.unwrap()),
+            "conversation": a.conversation,
+        },
+        "observer": format!("{:x}", entry.claim.observer),
+        "collection": ::hex::encode(entry.claim.collection.raw),
+        "events": entry.claim.events.iter().map(|e| format!("{e:x}")).collect::<Vec<_>>(),
+        "report": entry.report,
+        "claimed_at": entry.claimed_at,
+    });
+    std::fs::write(
+        ledger(&f, f.ada)
+            .dir()
+            .join(format!("{:x}.json", offer.delivery)),
+        serde_json::to_vec(&old).unwrap(),
+    )
+    .unwrap();
+
+    let restarted = start(&f, &a, false);
+    let held = restarted.thread.join().unwrap().unwrap_err();
+    assert!(held.is::<HeldDeliveries>(), "{held:#}");
+    let owners = vec![("TRIBLESPACE_ORIENT_OWNER_DIR", f.path("owners"))];
+    let held_id = format!("{:x}", offer.delivery);
+    for args in [&["wait", "--stream", "for", "5s"][..], &["poll"][..]] {
+        let output = run_cli(&cli_argv(&f, f.ada, args), &owners);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(stderr.contains(&held_id), "{args:?}: {stderr}");
+    }
+    assert!(f.receipts().is_empty(), "nothing presented while held");
+
+    assert_eq!(settle(&f, &a, offer.delivery).unwrap(), Settlement::Settled);
+    assert_eq!(f.receipts(), vec![Some(f.ada)]);
+    assert_eq!(
+        settle(&f, &a, offer.delivery).unwrap(),
+        Settlement::AlreadySettled
+    );
+    assert_eq!(f.receipts(), vec![Some(f.ada)], "settled once");
+    let output = run_cli(
+        &cli_argv(&f, f.ada, &["wait", "--stream", "for", "1s"]),
+        &owners,
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// One pile under two spellings is one owner domain: the watcher's symlink
+/// and the app's real path name the same lock file and the same ledger,
+/// because both hash the canonical path (`std::fs::canonicalize`, the
+/// realpath; not device and inode). An owner on the real path refuses a
+/// stream on the link, its held offer refuses the link too, and the link's
+/// ledger settles it.
+#[test]
+fn a_symlinked_pile_and_its_real_path_share_one_lock_and_one_ledger() {
+    let f = Fixture::new();
+    let owners = f.path("owners");
+    let link = f.path("linked.pile");
+    std::os::unix::fs::symlink(&f.pile, &link).unwrap();
+    assert_eq!(
+        super::delivery::OwnerLock::path(&owners, &link, f.ada).unwrap(),
+        super::delivery::OwnerLock::path(&owners, &f.pile, f.ada).unwrap()
+    );
+    assert_eq!(
+        DeliveryLedger::path(&owners, &link, f.ada).unwrap(),
+        DeliveryLedger::path(&owners, &f.pile, f.ada).unwrap()
+    );
+    let mut on_link = cli_argv(&f, f.ada, &["wait", "--stream", "for", "5s"]);
+    on_link[2] = link.display().to_string();
+    let env = vec![("TRIBLESPACE_ORIENT_OWNER_DIR", owners.clone())];
+
+    let a = binding(f.ada);
+    let owner = start(&f, &a, false);
+    let (offer, accept) = owner.offers.recv_timeout(Duration::from_secs(20)).unwrap();
+    let output = run_cli(&on_link, &env);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("another Orient owner already delivers"),
+        "{stderr}"
+    );
+
+    drop(accept);
+    assert!(owner.thread.join().unwrap().is_err());
+    let output = run_cli(&on_link, &env);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(&format!("{:x}", offer.delivery)),
+        "held through the link: {stderr}"
+    );
+
+    let orient = f.orient();
+    let through_link = DeliveryLedger::open(&owners, &link, f.ada).unwrap();
+    assert_eq!(
+        through_link
+            .settle(&a, offer.delivery, |claim| orient.present(claim))
+            .unwrap(),
+        Settlement::Settled
+    );
+    assert_eq!(f.receipts(), vec![Some(f.ada)]);
+}
+
+/// A host's habit opt-in names the one Habit collection it trusts. With
+/// that root a due habit is delivered (the tests above); a due habit in any
+/// other collection never becomes news through the owner, and without a
+/// root the owner is passive and delivers no habit at all. Evaluating
+/// without a root is refused before anything is observed.
+#[test]
+fn a_claimed_owner_evaluates_habits_only_from_its_trusted_root() {
+    let f = Fixture::new();
+    f.commit_receipts(super::owner_tests::main_receipt(f.event));
+    let _habit = commit_cooling_habit(&f, f.ada);
+    let a = binding(f.ada);
+    let elsewhere = triblespace::core::collection::records::CollectionHandle::new([0x76; 32]);
+    assert_ne!(elsewhere, habit_root(&f));
+    for (evaluate, root, case) in [
+        (true, Some(elsewhere), "another root"),
+        (false, None, "passive"),
+    ] {
+        let owner = start_rooted(&f, &a, false, evaluate, root);
+        assert!(
+            owner.offers.recv_timeout(Duration::from_secs(5)).is_err(),
+            "{case}: the due habit is never news"
+        );
+        owner.cancel.cancel();
+        assert_eq!(owner.thread.join().unwrap().unwrap(), OwnerExit::Stopped);
+    }
+    let unrooted = start_rooted(&f, &a, false, true, None);
+    let error = unrooted.thread.join().unwrap().unwrap_err();
+    assert!(
+        format!("{error:#}").contains("trusted habit root"),
+        "{error:#}"
+    );
+    assert!(f.receipts().len() == 1, "nothing presented");
+
+    // The same pile, its own root trusted: the habit is delivered.
+    let owner = start_with(&f, &a, false, true);
+    let (offer, accept) = owner
+        .offers
+        .recv_timeout(Duration::from_secs(20))
+        .expect("delivered from the trusted root");
+    assert!(
+        offer.report.contains("stand up and stretch"),
+        "{}",
+        offer.report
+    );
+    drop(accept);
+    let _ = owner.thread.join();
 }

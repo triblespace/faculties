@@ -217,6 +217,12 @@ enum Command {
         /// stdout closes (that batch is then not recorded as presented).
         #[arg(long)]
         stream: bool,
+        /// Directory of the per-persona owner lock and delivery ledger
+        /// (default $XDG_STATE_HOME/orient, else ~/.local/state/orient). A
+        /// `--stream` is an owner: it takes the same lock as `daemon` and a
+        /// bound delivery, and is refused while another owner holds it.
+        #[arg(long, env = "TRIBLESPACE_ORIENT_OWNER_DIR", value_name = "DIR")]
+        owner_dir: Option<PathBuf>,
     },
     /// Keep the pile open and deliver each news report to one executable's stdin.
     /// Callback success records presentation, not completion of the reported work.
@@ -598,11 +604,16 @@ pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
             target,
             poll_ms,
             stream: false,
+            owner_dir,
         } => {
             let persona = cli.persona.as_deref().ok_or_else(|| {
                 anyhow!("wait requires a persona (pass --persona <label-or-hex> or set $PERSONA)")
             })?;
-            super::delivery::refuse_if_held_here(&orient, persona)?;
+            let owner_dir = match owner_dir {
+                Some(dir) => dir,
+                None => super::delivery::default_owner_dir()?,
+            };
+            super::delivery::refuse_if_held_in(&orient, persona, &owner_dir)?;
             orient.wait(
                 persona,
                 &WaitOptions {
@@ -610,6 +621,7 @@ pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
                     poll_interval: Duration::from_millis(poll_ms.max(1)),
                     form: NewsForm::Report,
                     evaluate_habits: true,
+                    habit_root: None,
                 },
                 out,
             )
@@ -618,6 +630,7 @@ pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
             target,
             poll_ms,
             stream: true,
+            owner_dir,
         } => {
             let persona = cli.persona.as_deref().ok_or_else(|| {
                 anyhow!("wait requires a persona (pass --persona <label-or-hex> or set $PERSONA)")
@@ -626,16 +639,23 @@ pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
             // to stdout instead of a callback: the same state machine that
             // repeated one-shot waits run, without re-opening the pile.
             // A maintenance note is not news: the frontend delivers it as a
-            // note, never as a line of the stream.
-            super::delivery::refuse_if_held_here(&orient, persona)?;
-            orient.daemon(
+            // note, never as a line of the stream. A stream is an owner: it
+            // holds the persona's owner lock for as long as it runs.
+            let owner_dir = match owner_dir {
+                Some(dir) => dir,
+                None => super::delivery::default_owner_dir()?,
+            };
+            super::delivery::run_stream_owner(
+                &orient,
                 persona,
                 &WaitOptions {
                     timeout: parse_wait_target(target.as_ref())?,
                     poll_interval: Duration::from_millis(poll_ms.max(1)),
                     form: NewsForm::Stream,
                     evaluate_habits: true,
+                    habit_root: None,
                 },
+                &owner_dir,
                 out,
             )
         }
@@ -668,6 +688,7 @@ pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
                     poll_interval: Duration::from_millis(poll_ms.max(1)),
                     run_for,
                     evaluate_habits: true,
+                    habit_root: None,
                 },
                 &owner_dir,
                 super::delivery::OwnerStop::Signals,

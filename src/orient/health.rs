@@ -323,7 +323,7 @@ impl HealthSources {
             self.presentations.source,
             peek,
             &news,
-            "",
+            HabitPrefix::NONE,
             form,
             output,
             &mut path_observer(self.news_path_target()),
