@@ -793,3 +793,118 @@ fn a_panicked_owner_stays_observable_after_it_is_reaped() {
     );
     drop(bea);
 }
+
+/// Open a bound stream for `credential`, take its first report and confirm
+/// it: the stream is then idle, holding its owner lock.
+fn idle_stream(n: &Node, credential: &str) -> (String, Sse) {
+    let (session, echoed) = initialize(n.addr, Some(credential));
+    assert!(echoed);
+    let mut sse = open(n.addr, credential, &session, &[]);
+    assert_eq!(sse.status, 200);
+    let (_, news) = sse.next(Duration::from_secs(20)).expect("first report");
+    let delivery = news["params"]["delivery"].as_str().unwrap().to_owned();
+    let (_, settled) = confirm(n.addr, credential, &session, &delivery);
+    assert_eq!(settled["result"]["settled"], true, "{settled}");
+    (session, sse)
+}
+
+/// An idle stream whose credential was revoked keeps its owner lock until
+/// its next offer, so a newcomer for the persona would collide with it. The
+/// host's revalidation ends exactly that stream within its bound, and the
+/// newcomer (the successor window of the same persona) then binds and
+/// receives news.
+#[test]
+fn a_revoked_credential_ends_its_idle_stream_and_a_newcomer_binds() {
+    let n = node();
+    let (_, mut old) = idle_stream(&n, CRED_A);
+    n.authority.revoked.lock().unwrap().insert(CRED_A);
+    let started = Instant::now();
+    let ended = n.delivery.revalidate(Duration::from_secs(10)).unwrap();
+    assert_eq!(ended, vec![n.a.id], "exactly the revoked binding");
+    assert!(
+        old.closed(Duration::from_secs(5)),
+        "the stale stream ended within the bound ({:?})",
+        started.elapsed()
+    );
+    assert!(n.delivery.health().is_empty(), "nothing left registered");
+
+    let (session, _) = initialize(n.addr, Some(CRED_B));
+    let mut newcomer = open(n.addr, CRED_B, &session, &[]);
+    assert_eq!(newcomer.status, 200);
+    commit_message(&n.f, n.f.ada, 10);
+    let (_, news) = newcomer
+        .next(Duration::from_secs(20))
+        .expect("the newcomer owns the persona now");
+    assert_eq!(news["method"], "notifications/erlkonig/news", "{news}");
+}
+
+/// Revalidation never ends a stream whose credential still resolves to its
+/// binding: with nothing revoked it ends nothing, and revoking one binding
+/// leaves another persona's stream open and delivering.
+#[test]
+fn a_still_valid_credential_is_never_cancelled() {
+    let n = node();
+    let (_, mut ada) = idle_stream(&n, CRED_A);
+    let (_, mut bea) = idle_stream(&n, CRED_BEA);
+    assert_eq!(
+        n.delivery.revalidate(Duration::from_secs(10)).unwrap(),
+        Vec::<Id>::new()
+    );
+    assert!(
+        !ada.closed(Duration::from_millis(500)),
+        "ada's stream stays"
+    );
+    n.authority.revoked.lock().unwrap().insert(CRED_A);
+    assert_eq!(
+        n.delivery.revalidate(Duration::from_secs(10)).unwrap(),
+        vec![n.a.id]
+    );
+    assert!(ada.closed(Duration::from_secs(5)));
+    assert!(
+        !bea.closed(Duration::from_millis(500)),
+        "bea's stream stays"
+    );
+    commit_message(&n.f, n.f.bea, 10);
+    let (_, news) = bea.next(Duration::from_secs(20)).expect("bea still served");
+    assert_eq!(news["method"], "notifications/erlkonig/news", "{news}");
+}
+
+/// A stream ended by revalidation with an offer still unconfirmed leaves
+/// that offer exactly as it was: the same ledger bytes, held, not in flight,
+/// and a newcomer for the persona opens held behind it.
+#[test]
+fn a_held_offer_survives_the_cancellation_unchanged() {
+    let n = node();
+    let (session, _) = initialize(n.addr, Some(CRED_A));
+    let mut old = open(n.addr, CRED_A, &session, &[]);
+    let (_, news) = old.next(Duration::from_secs(20)).unwrap();
+    let delivery = news["params"]["delivery"].as_str().unwrap().to_owned();
+    let file = crate::orient::ledger::DeliveryLedger::path(&n.f.path("owners"), &n.f.pile, n.f.ada)
+        .unwrap()
+        .join(format!("{delivery}.json"));
+    let before = std::fs::read(&file).unwrap();
+
+    n.authority.revoked.lock().unwrap().insert(CRED_A);
+    assert_eq!(
+        n.delivery.revalidate(Duration::from_secs(10)).unwrap(),
+        vec![n.a.id]
+    );
+    assert!(old.closed(Duration::from_secs(5)));
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        before,
+        "the offer is untouched"
+    );
+    let held = n.delivery.held(&n.f.pile, n.f.ada).unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!((held[0].binding, held[0].in_flight), (n.a.id, false));
+    assert!(n.f.receipts().is_empty(), "nothing presented");
+
+    let (successor, _) = initialize(n.addr, Some(CRED_B));
+    let mut sse = open(n.addr, CRED_B, &successor, &[]);
+    let (_, notice) = sse.next(Duration::from_secs(20)).unwrap();
+    assert_eq!(
+        notice["params"],
+        serde_json::json!({"deliveries": [], "blocked": true})
+    );
+}

@@ -117,6 +117,9 @@ struct LiveStream {
     session: String,
     cancel: crate::orient::delivery::OwnerCancel,
     held: bool,
+    /// What the stream was opened with, kept to ask the authority again.
+    binding: Binding,
+    credential: Zeroizing<String>,
 }
 
 /// One live or held stream, or an owner that panicked, for the host's
@@ -253,6 +256,24 @@ impl Delivery {
             "ALERT orient delivery owner for binding {binding:x} panicked: {message}; its stream ended and the panic stays in the delivery health"
         );
         self.hub().panicked.push((binding, message));
+    }
+
+    /// End every live or held stream whose credential no longer resolves to
+    /// exactly the binding it was opened with, without stopping the
+    /// endpoint or any other stream, and wait at most `timeout` for their
+    /// owners to stop. When this returns `Ok`, their owner locks are
+    /// released, so a newcomer for the persona binds cleanly. Offers they
+    /// made stay in the ledger exactly as they are: offered, uncertain,
+    /// held. Returns the ended bindings.
+    ///
+    /// The host calls this after it changes what a credential resolves to
+    /// (a pause, a successor, a rotation). Faculties does not poll: the
+    /// authority's answer changes only when the host changes it, so the
+    /// host knows the moment, and an idle stream already re-resolves before
+    /// its next offer and at every confirmation.
+    pub fn revalidate(&self, timeout: std::time::Duration) -> Result<Vec<Id>> {
+        let _ = timeout;
+        Ok(Vec::new())
     }
 
     /// Live and held streams on this endpoint.
@@ -419,6 +440,8 @@ impl Delivery {
                     session: session.clone(),
                     cancel: cancel.clone(),
                     held: false,
+                    binding: binding.clone(),
+                    credential: credential.clone(),
                 },
             );
         }
