@@ -330,9 +330,10 @@ fn definition_history_label_ambiguity_and_state_noops_survive_both_frontends() {
         .event
         .is_none());
     assert!(call(&mcp, "habit_done", json!({"habit":"repeat"})).contains("done repeat"));
-    // Historical lookup keeps every definition: a unique active label is not
-    // a unique historical label. State-changing calls above target active heads.
-    assert!(operations.show("repeat").is_err());
+    // Historical lookup keeps every definition (each stays showable by id), but
+    // a label names its live revision: once `joined` supersedes both heads,
+    // `show` by label resolves to it, as the state-changing calls above do.
+    assert_eq!(operations.show("repeat").unwrap().definition.id, joined.id);
     assert_eq!(
         operations
             .show(&format!("{:x}", joined.id))
