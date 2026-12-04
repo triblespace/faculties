@@ -111,3 +111,56 @@ do not start both routes. Adapter source and offline fixtures are
 `orient_deliver.py`, `orient_deliver_test.py` and `orient_deliver_mutation_test.py`.
 Ordinary manual `wake`, `show`, `poll` and one-shot `wait` remain available,
 but must not be added as competing automatic notification paths.
+
+## Node-owned Codex delivery
+
+A trusted Erlkönig node owning the native claim invokes this short-lived local
+adapter. The launcher binds the stable node binding ID to the actual hosted
+conversation or Spawn run. The adapter verifies the current private policy,
+grant and legacy native route while holding the grant, route and thread locks.
+An ordinary hosted conversation has `run: null`. A replaced or removed grant
+cannot send to its successor. Grant issuers use an exclusive flock on
+`DIR/delivery-grant.lock` for replacement and revocation. Keep that lock file
+in place when replacing grant contents. Existing pause files apply.
+
+    python3 -IB /absolute/hooks/codex/node_delivery.py deliver --data-dir DIR
+    python3 -IB /absolute/hooks/codex/node_delivery.py lookup --data-dir DIR
+
+Use Python 3.10 or later. Each invocation reads one JSON object on stdin.
+`delivery`, `binding`, `persona` and `workspace` are lowercase 32-digit
+hex IDs. `run` is an ID or null. `conversation` is the canonical native
+thread UUID. `deliver` requires the full UTF-8 `report`; omit it on `lookup`.
+Both return one JSON object with the original delivery and binding IDs.
+Accept exactly the matching response. Only status `accepted` with its nonempty
+`turn` confirms presentation. A zero exit means a structured reply was produced.
+
+After a fresh node claim, call `deliver`. On recovery of a previously claimed
+ID, call `lookup` first. Missing evidence yields `held`. `not_submitted` proves
+the request never reached native submission and permits retry of the same
+report and address if the source still has the exact bytes. `held` keeps an
+uncertain attempt for reconciliation. `refused`, malformed output, abnormal
+exit and timeout grant no permission to replay. Positive evidence outlives
+later native turns and is retained even after successful node confirmation.
+
+In the private node data directory, `codex-profile.json` supplies host paths
+for the two qualified native entry points. Use a user-owned 0600 regular file
+and 0700 node and dispatch directories. Supply `host` (`mac` or `stars`),
+`direct_binding` (installed wrapper script), `adapter` (its pinned legacy
+transport module), `binding` (legacy route), `socket`, `codex_home`,
+`state_dir` (existing native dispatch directory) and `pause_marker` (nonempty
+array). Stars also requires its exact `mute` marker. All paths are absolute.
+Use the same paths as the owning direct-binding installation. A muted Stars
+notice produces no native acceptance. The node policy's separate `adapter`
+field names the executing `node_delivery.py`. Omit `trusted_habit_root` for
+passive operation. When present it must be exactly 64 lowercase hexadecimal
+digits and is covered by the grant's SHA-256 over the full policy file.
+The node owns habit selection.
+
+The portable provider pins both installed wrapper byte digests. The wrapper
+loads only its pinned transport bytes. A new host release requires independent
+qualification. To exercise process restarts, persisted ACKs, crash windows,
+grant fencing and a local fake Unix-socket peer for either exact installation,
+run the following from this directory. The test substitutes scratch data and
+socket paths before any delivery.
+
+    python3 -B node_delivery_test.py HOST /path/to/direct_binding.py /path/to/orient_deliver.py
