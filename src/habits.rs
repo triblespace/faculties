@@ -24,7 +24,7 @@ pub use operations::{
 };
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(test)]
 use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
 #[cfg(test)]
@@ -1459,11 +1459,121 @@ pub fn resolve_command(
     Ok(format!("{}{suffix}", shell_word(&path)))
 }
 
-/// Run from the pile's directory with its resolved path as child `PILE`.
+/// Where a condition runs: the pile, and the collections its child process
+/// names.
+///
+/// A condition is a shell command, and the faculty CLIs or scripts it runs
+/// find their collections in the environment. So the child is scoped the way
+/// the evaluating storage is, never by whatever collection variables this
+/// process happened to inherit:
+///
+/// - a selected workspace: `FACULTIES_WORKSPACE` is its exact revision (what
+///   `--workspace` takes, so a faculty CLI in the child opens the workspace's
+///   own routes, whatever their descriptor names) and `TRIBLESPACE_KEY` the
+///   signer it was resolved under, since a revision means something only for
+///   that signer; and every route of the workspace is also set as its
+///   `TRIBLESPACE_COLLECTION_*` value, for scripts that read the routes
+///   themselves;
+/// - explicit routes without a workspace (a routed MCP launcher): those routes
+///   as `TRIBLESPACE_COLLECTION_*` values, and no workspace selector;
+/// - neither (legacy routing, where this process itself read the collection
+///   variables): the inherited environment, unchanged.
+///
+/// With a selection, every inherited `TRIBLESPACE_COLLECTION_*` variable and
+/// any inherited `FACULTIES_WORKSPACE` are removed first, so a role the
+/// selection does not route is unset in the child rather than ambient. A
+/// route whose scope has no faculty collection name has no variable to carry
+/// it; a faculty CLI still reaches it through `FACULTIES_WORKSPACE`. Only the
+/// child's environment changes, never this process's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConditionPlace {
+    pile: PathBuf,
+    selection: Option<ChildSelection>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChildSelection {
+    /// The exact workspace revision and the signer key file it was resolved
+    /// under, when a workspace is selected.
+    workspace: Option<(Id, PathBuf)>,
+    /// `TRIBLESPACE_COLLECTION_*` name and descriptor hex, per routed scope.
+    routes: Vec<(String, String)>,
+}
+
+impl ConditionPlace {
+    /// Legacy routing: the child inherits this process's environment.
+    pub fn ambient(pile: impl Into<PathBuf>) -> Self {
+        Self {
+            pile: pile.into(),
+            selection: None,
+        }
+    }
+
+    /// The place the selection of `storage` names.
+    pub fn of(storage: &crate::storage::Storage) -> Self {
+        let pile = storage.path().to_owned();
+        let routes = |routes: &crate::storage::CollectionRoutes| {
+            routes
+                .iter()
+                .filter(|(scope, _)| crate::collection_names::name_for(**scope).is_some())
+                .map(|(scope, handle)| {
+                    (
+                        crate::collection_names::override_env_name(*scope),
+                        hex::encode(handle.raw),
+                    )
+                })
+                .collect()
+        };
+        let selection = match (storage.selected_workspace(), storage.collection_routes()) {
+            (Some(workspace), _) => {
+                let key = crate::storage::signer_path(&pile, storage.key_path());
+                let key = std::path::absolute(&key).unwrap_or(key);
+                Some(ChildSelection {
+                    workspace: Some((workspace.id, key)),
+                    routes: routes(&workspace.routes),
+                })
+            }
+            (None, Some(explicit)) => Some(ChildSelection {
+                workspace: None,
+                routes: routes(explicit),
+            }),
+            (None, None) => None,
+        };
+        Self { pile, selection }
+    }
+
+    pub fn pile(&self) -> &Path {
+        &self.pile
+    }
+
+    fn scope(&self, command: &mut std::process::Command) {
+        let Some(selection) = &self.selection else {
+            return;
+        };
+        for (name, _) in std::env::vars_os() {
+            if name.to_str().is_some_and(|name| {
+                name.starts_with(crate::collection_names::COLLECTION_OVERRIDE_PREFIX)
+            }) {
+                command.env_remove(name);
+            }
+        }
+        command.env_remove("FACULTIES_WORKSPACE");
+        if let Some((revision, key)) = &selection.workspace {
+            command.env("FACULTIES_WORKSPACE", format!("{revision:X}"));
+            command.env("TRIBLESPACE_KEY", key);
+        }
+        for (name, value) in &selection.routes {
+            command.env(name, value);
+        }
+    }
+}
+
+/// Run from the pile's directory with its resolved path as child `PILE`,
+/// scoped to the place's selection ([`ConditionPlace`]).
 /// Exit 0 means true, 1 means false; every other status is an evaluation error.
 /// Resolve before changing directory so a relative CLI override stays meaningful.
-pub fn condition_holds(command: &str, pile: &Path) -> std::result::Result<bool, String> {
-    match condition_outcome(command, pile, ConditionProtocol::ExitStatus)? {
+pub fn condition_holds(command: &str, place: &ConditionPlace) -> std::result::Result<bool, String> {
+    match condition_outcome(command, place, ConditionProtocol::ExitStatus)? {
         ConditionOutcome::True => Ok(true),
         ConditionOutcome::False => Ok(false),
         ConditionOutcome::Deferred(_) => unreachable!("legacy predicates never decode Deferred"),
@@ -1472,17 +1582,20 @@ pub fn condition_holds(command: &str, pile: &Path) -> std::result::Result<bool, 
 
 fn condition_outcome(
     command: &str,
-    pile: &Path,
+    place: &ConditionPlace,
     protocol: ConditionProtocol,
 ) -> std::result::Result<ConditionOutcome, String> {
-    let pile = std::path::absolute(pile)
-        .map_err(|error| format!("resolve predicate pile {}: {error}", pile.display()))?;
+    let pile = std::path::absolute(place.pile())
+        .map_err(|error| format!("resolve predicate pile {}: {error}", place.pile().display()))?;
     // Capture output; errors retain a bounded diagnostic for Habit and Orient.
-    let output = std::process::Command::new("sh")
+    let mut child = std::process::Command::new("sh");
+    child
         .arg("-c")
         .arg(command)
         .current_dir(evaluation_dir(&pile))
-        .env("PILE", &pile)
+        .env("PILE", &pile);
+    place.scope(&mut child);
+    let output = child
         .output()
         .map_err(|error| format!("running {command:?}: {error}"))?;
     match output.status.code() {
@@ -1519,7 +1632,7 @@ fn condition_outcome(
 }
 
 /// Evaluate one standing intention against a wall-clock second.
-pub fn evaluate(row: &HabitRow, now_secs: i64, pile: &Path) -> State {
+pub fn evaluate(row: &HabitRow, now_secs: i64, place: &ConditionPlace) -> State {
     match &row.activation {
         Activation::Paused(_) => return State::Paused,
         Activation::Forked(heads) => {
@@ -1543,7 +1656,7 @@ pub fn evaluate(row: &HabitRow, now_secs: i64, pile: &Path) -> State {
         Ok(command) => command,
         Err(error) => return State::Failed(error),
     };
-    match condition_outcome(&command, pile, condition.protocol) {
+    match condition_outcome(&command, place, condition.protocol) {
         Ok(ConditionOutcome::True) => State::Due,
         Ok(ConditionOutcome::False) => State::Waiting,
         Ok(ConditionOutcome::Deferred(pending)) => State::Deferred(pending),
@@ -1726,7 +1839,7 @@ mod tests {
             evaluate(
                 &row("every 1h", &[], active.clone()),
                 10_000,
-                Path::new("./self.pile")
+                &ConditionPlace::ambient("./self.pile")
             ),
             State::Due
         );
@@ -1734,7 +1847,7 @@ mod tests {
             evaluate(
                 &row("when exit 1", &[], active),
                 10_000,
-                Path::new("./self.pile")
+                &ConditionPlace::ambient("./self.pile")
             ),
             State::Waiting
         );
@@ -1745,11 +1858,14 @@ mod tests {
         let row = row("every 1h", &[1_000, 9_000], Activation::Active(Vec::new()));
         for _ in 0..3 {
             assert_eq!(
-                evaluate(&row, 10_000, Path::new("./self.pile")),
+                evaluate(&row, 10_000, &ConditionPlace::ambient("./self.pile")),
                 State::Cooling
             );
         }
-        assert_eq!(evaluate(&row, 12_600, Path::new("./self.pile")), State::Due);
+        assert_eq!(
+            evaluate(&row, 12_600, &ConditionPlace::ambient("./self.pile")),
+            State::Due
+        );
         assert_eq!(row.next_cooldown_at().unwrap(), Some(12_600));
     }
 
@@ -1779,7 +1895,7 @@ mod tests {
                 evaluate(
                     &current,
                     current.last_done().unwrap(),
-                    fixture._directory.path()
+                    &ConditionPlace::ambient(fixture._directory.path())
                 ),
                 State::Cooling
             );
@@ -2088,7 +2204,11 @@ mod tests {
         assert_eq!(rows[0].last_done(), Some(tai(2_000.0)));
         assert_eq!(rows[0].next_cooldown_at().unwrap(), Some(tai(5_600.0)));
         assert_eq!(
-            evaluate(&rows[0], tai(3_000.0), Path::new("./self.pile")),
+            evaluate(
+                &rows[0],
+                tai(3_000.0),
+                &ConditionPlace::ambient("./self.pile")
+            ),
             State::Cooling
         );
     }
@@ -2167,7 +2287,11 @@ mod tests {
         assert_eq!(before[0].id, b_id);
         assert!(before[0].completed_at.is_empty());
         assert_eq!(
-            evaluate(&before[0], tai(4_000.0), Path::new("./self.pile")),
+            evaluate(
+                &before[0],
+                tai(4_000.0),
+                &ConditionPlace::ambient("./self.pile")
+            ),
             State::Due
         );
 
@@ -2175,7 +2299,11 @@ mod tests {
         assert_eq!(after[0].id, b_id);
         assert_eq!(after[0].completed_at, [tai(3_500.0)]);
         assert_eq!(
-            evaluate(&after[0], tai(4_000.0), Path::new("./self.pile")),
+            evaluate(
+                &after[0],
+                tai(4_000.0),
+                &ConditionPlace::ambient("./self.pile")
+            ),
             State::Cooling
         );
     }
@@ -2352,7 +2480,10 @@ mod tests {
         let due = script("#!/bin/sh\nexit 0\n");
         let mut row = row("when @script --due", &[], Activation::Active(Vec::new()));
         row.script = Some(due.clone());
-        assert_eq!(evaluate(&row, 10_000, Path::new("./self.pile")), State::Due);
+        assert_eq!(
+            evaluate(&row, 10_000, &ConditionPlace::ambient("./self.pile")),
+            State::Due
+        );
 
         let path = materialize_script(&due).unwrap();
         assert_eq!(path.parent().unwrap(), shared_cache());
@@ -2362,7 +2493,7 @@ mod tests {
         let mut waiting = row.clone();
         waiting.script = Some(script("#!/bin/sh\nexit 1\n"));
         assert_eq!(
-            evaluate(&waiting, 10_000, Path::new("./self.pile")),
+            evaluate(&waiting, 10_000, &ConditionPlace::ambient("./self.pile")),
             State::Waiting
         );
     }
@@ -2436,7 +2567,7 @@ mod tests {
         let path = awkward.join("body");
         std::fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
         let command = format!("test -f {} && exit 0", shell_word(&path));
-        assert!(condition_holds(&command, Path::new("./self.pile")).unwrap());
+        assert!(condition_holds(&command, &ConditionPlace::ambient("./self.pile")).unwrap());
     }
 
     #[test]
@@ -2452,7 +2583,7 @@ mod tests {
 
     #[test]
     fn predicate_exit_status_preserves_true_false_and_errors() {
-        let pile = Path::new("./self.pile");
+        let pile = &ConditionPlace::ambient("./self.pile");
         for code in [2, 3, 124, 126, 127] {
             let error =
                 condition_holds(&format!("echo unavailable >&2; exit {code}"), pile).unwrap_err();
@@ -2556,7 +2687,7 @@ mod tests {
 
     #[test]
     fn typed_predicates_preserve_nonzero_errors_and_legacy_stdout() {
-        let pile = Path::new("./self.pile");
+        let pile = &ConditionPlace::ambient("./self.pile");
         let payload = r#"{"version":1,"result":"deferred","reason":"pending","attempt":"a","started_at":0,"expires_at":4102444800}"#;
         let command = format!("printf '%s' '{payload}'");
         assert!(
@@ -2602,36 +2733,36 @@ mod tests {
         pending.script = Some(script(&format!("#!/bin/sh\nprintf '%s' '{payload}'\n")));
         // Deliberately unrelated TAI evaluation time: protocol fields are UNIX.
         assert!(matches!(
-            evaluate(&pending, i64::MAX, Path::new("./self.pile")),
+            evaluate(&pending, i64::MAX, &ConditionPlace::ambient("./self.pile")),
             State::Deferred(_)
         ));
         pending.script = Some(script("#!/bin/sh\nexit 2\n"));
         pending.activation = Activation::Paused(Vec::new());
         assert_eq!(
-            evaluate(&pending, 100, Path::new("./self.pile")),
+            evaluate(&pending, 100, &ConditionPlace::ambient("./self.pile")),
             State::Paused
         );
         pending.activation = Activation::Active(Vec::new());
         pending.completed_at = vec![99];
         assert_eq!(
-            evaluate(&pending, 100, Path::new("./self.pile")),
+            evaluate(&pending, 100, &ConditionPlace::ambient("./self.pile")),
             State::Cooling
         );
         pending.completed_at.clear();
         assert!(matches!(
-            evaluate(&pending, 100, Path::new("./self.pile")),
+            evaluate(&pending, 100, &ConditionPlace::ambient("./self.pile")),
             State::Failed(_)
         ));
         pending.script = Some(script("#!/bin/sh\nprintf '%s' '{\"version\":1,\"result\":\"deferred\",\"reason\":\"pending\",\"attempt\":\"a\",\"started_at\":0,\"expires_at\":1}'\n"));
         assert!(
-            matches!(evaluate(&pending, 0, Path::new("./self.pile")), State::Failed(error) if error.contains("expired"))
+            matches!(evaluate(&pending, 0, &ConditionPlace::ambient("./self.pile")), State::Failed(error) if error.contains("expired"))
         );
     }
 
     #[test]
     fn relative_pile_is_absolute_in_predicate_and_defines_its_directory() {
-        let pile = Path::new("./self.pile");
-        let resolved = std::path::absolute(pile).unwrap();
+        let pile = &ConditionPlace::ambient("./self.pile");
+        let resolved = std::path::absolute(pile.pile()).unwrap();
         let command = format!(
             "test \"$PILE\" = {} && test \"$PWD\" = {}",
             shell_word(&resolved),
@@ -2708,7 +2839,7 @@ mod tests {
         );
         let read = rows(&reader, &facts).unwrap();
         assert!(matches!(
-            evaluate(&read[0], 10_000, Path::new("./self.pile")),
+            evaluate(&read[0], 10_000, &ConditionPlace::ambient("./self.pile")),
             State::Failed(ref error) if error.contains("carries no script")
         ));
     }
