@@ -1,7 +1,7 @@
 //! Wire v1 over a real loopback endpoint, on scratch piles and scratch
 //! signers only, with an injected test authority. Raw sockets: nothing here
 //! trusts a client library to frame or retry.
-use super::delivery::{Binding, Delivery, DeliveryAuthority, DeliveryRefused};
+use super::delivery::{Binding, Delivery, DeliveryAuthority, DeliveryRefused, DeliveryScope};
 use super::http::{Config, Endpoint};
 use crate::orient::owner_tests::{Fixture, BODY};
 use std::collections::{HashMap, HashSet};
@@ -23,6 +23,9 @@ struct TestAuthority {
     gate: (Mutex<(usize, bool)>, std::sync::Condvar),
     /// Bindings whose `open` panics: an owner that dies by unwinding.
     panics: Mutex<HashSet<Id>>,
+    /// Node-held per-binding scopes; a binding without one uses the
+    /// endpoint's.
+    scopes: Mutex<HashMap<Id, DeliveryScope>>,
 }
 
 impl TestAuthority {
@@ -64,6 +67,9 @@ impl DeliveryAuthority for TestAuthority {
             self.pile.clone(),
             Some(self.key.clone()),
         ))
+    }
+    fn scope(&self, binding: &Binding) -> Option<DeliveryScope> {
+        self.scopes.lock().unwrap().get(&binding.id).cloned()
     }
 }
 
@@ -114,6 +120,7 @@ fn node_with(limit: Option<usize>) -> Node {
         stuck: Mutex::default(),
         gate: Default::default(),
         panics: Mutex::default(),
+        scopes: Mutex::default(),
     });
     let delivery = Delivery::new(authority.clone(), f.path("owners"));
     let mut config =
@@ -906,5 +913,144 @@ fn a_held_offer_survives_the_cancellation_unchanged() {
     assert_eq!(
         notice["params"],
         serde_json::json!({"deliveries": [], "blocked": true})
+    );
+}
+
+/// The scratch pile's Habit collection: the root a node would trust.
+fn habit_collection(f: &Fixture) -> triblespace::core::collection::records::CollectionHandle {
+    let signer = crate::storage::load_signer(&f.pile, Some(&f.key)).unwrap();
+    let mut store = crate::storage::open_pile_strict_as(&f.pile, signer.verifying_key()).unwrap();
+    let habits = crate::collection_names::open_configured(
+        &mut store,
+        crate::schemas::habit::DEFAULT_SCOPE_ID,
+        signer.verifying_key(),
+    )
+    .unwrap();
+    store.close().unwrap();
+    habits.handle()
+}
+
+/// An `every 2s` intention addressed to ada and bea, done just now: due
+/// about two seconds later.
+fn commit_shared_habit(f: &Fixture) -> triblespace::core::collection::records::CollectionHandle {
+    let signer = crate::storage::load_signer(&f.pile, Some(&f.key)).unwrap();
+    let mut store = crate::storage::open_pile_strict_as(&f.pile, signer.verifying_key()).unwrap();
+    let habits = crate::collection_names::open_configured(
+        &mut store,
+        crate::schemas::habit::DEFAULT_SCOPE_ID,
+        signer.verifying_key(),
+    )
+    .unwrap();
+    let (mut fragment, habit) = crate::habits::habit_fragment(
+        "scratch-stretch",
+        "every 2s",
+        "stand up and stretch",
+        None,
+        &[],
+        &[f.ada, f.bea],
+    )
+    .unwrap();
+    let (done, _) =
+        crate::habits::completion_fragment(habit, crate::clock::point_now().unwrap()).unwrap();
+    fragment += done;
+    store.commit(habits, &signer, fragment).unwrap();
+    store.close().unwrap();
+    habits.handle()
+}
+
+/// Two bindings on one endpoint, each in the scope the node holds for it:
+/// ada's with a trusted habit root and its own owner directory, bea's
+/// passive in another. Each gets exactly its own habit behaviour, owner
+/// lock and ledger, and neither touches the endpoint's own directory. A
+/// changed scope ends the stream on revalidation, as a changed binding does.
+#[test]
+fn each_binding_acts_in_its_own_node_held_scope() {
+    let n = node();
+    let root = habit_collection(&n.f);
+    let bea_binding = n.authority.bindings[CRED_BEA].clone();
+    let (ada_dir, bea_dir) = (n.f.path("ada-owner"), n.f.path("bea-owner"));
+    n.authority.scopes.lock().unwrap().extend([
+        (
+            n.a.id,
+            DeliveryScope {
+                owner_dir: ada_dir.clone(),
+                habit_root: Some(root),
+            },
+        ),
+        (
+            bea_binding.id,
+            DeliveryScope {
+                owner_dir: bea_dir.clone(),
+                habit_root: None,
+            },
+        ),
+    ]);
+    let (_, mut ada) = idle_stream(&n, CRED_A);
+    let (_, mut bea) = idle_stream(&n, CRED_BEA);
+    // Due only now that both streams are idle, so it is a report of its own.
+    assert_eq!(commit_shared_habit(&n.f), root, "one Habit collection");
+    let (_, habit) = ada
+        .next(Duration::from_secs(20))
+        .expect("ada's trusted root delivers the due habit");
+    assert!(
+        habit["params"]["report"]
+            .as_str()
+            .unwrap()
+            .contains("stand up and stretch"),
+        "{habit}"
+    );
+    assert_eq!(habit["params"]["events"], serde_json::json!([]));
+    assert!(
+        bea.next(Duration::from_secs(5)).is_none(),
+        "bea's binding is passive: the same due habit is never news"
+    );
+
+    use crate::orient::delivery::{OwnerBusy, OwnerLock};
+    use crate::orient::ledger::DeliveryLedger;
+    for (dir, persona) in [(&ada_dir, n.f.ada), (&bea_dir, n.f.bea)] {
+        let busy = OwnerLock::acquire(dir, &n.f.pile, persona).unwrap_err();
+        assert!(busy.is::<OwnerBusy>(), "the scoped lock is held: {busy:#}");
+        assert!(
+            !DeliveryLedger::open(dir, &n.f.pile, persona)
+                .unwrap()
+                .entries()
+                .unwrap()
+                .is_empty(),
+            "its offers are in its own ledger"
+        );
+    }
+    let endpoint = n.f.path("owners");
+    for persona in [n.f.ada, n.f.bea] {
+        assert!(
+            !DeliveryLedger::path(&endpoint, &n.f.pile, persona)
+                .unwrap()
+                .exists(),
+            "nothing in the endpoint's own directory"
+        );
+        drop(OwnerLock::acquire(&endpoint, &n.f.pile, persona).unwrap());
+    }
+    assert_eq!(
+        n.delivery.held_for(&n.a, &n.f.pile).unwrap().len(),
+        1,
+        "ada's habit offer is unconfirmed, in her scope"
+    );
+    assert!(n.delivery.held(&n.f.pile, n.f.ada).unwrap().is_empty());
+
+    // The node withdraws bea's scope: her stream ends on revalidation.
+    n.authority.scopes.lock().unwrap().insert(
+        bea_binding.id,
+        DeliveryScope {
+            owner_dir: bea_dir.clone(),
+            habit_root: Some(root),
+        },
+    );
+    assert_eq!(
+        n.delivery.revalidate(Duration::from_secs(10)).unwrap(),
+        vec![bea_binding.id]
+    );
+    assert!(bea.closed(Duration::from_secs(5)));
+    assert!(
+        !ada.closed(Duration::from_millis(300)),
+        "ada's scope is unchanged"
     );
 }
