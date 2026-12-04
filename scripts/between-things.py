@@ -74,8 +74,17 @@ def envelope(outcome):
 
 
 def real_clock():
-    with open('/proc/sys/kernel/random/boot_id') as stream:
-        boot = stream.read().strip()
+    if sys.platform == 'darwin':
+        output = subprocess.check_output(
+            ['/usr/sbin/sysctl', '-n', 'kern.bootsessionuuid'],
+            stderr=subprocess.PIPE, text=True, timeout=2)
+        boot_id = uuid.UUID(output.strip())
+        if not boot_id.int:
+            raise ValueError('empty Darwin boot session UUID')
+        boot = str(boot_id)
+    else:
+        with open('/proc/sys/kernel/random/boot_id') as stream:
+            boot = stream.read().strip()
     return time.time(), time.monotonic(), boot
 
 

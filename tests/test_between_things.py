@@ -90,6 +90,7 @@ class PredicateTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("between_things_fixture", SCRIPT)
         self.module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.module)  # Import is inert, never __main__.
+        self.read_clock = self.module.real_clock
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
         for name, value in (("time", 1000.0), ("monotonic", 100.0)):
@@ -203,6 +204,26 @@ class PredicateTests(unittest.TestCase):
         self.module.NativeIO.assert_not_called()
         self.module.real_clock.assert_not_called()
         return code, out.getvalue(), err.getvalue()
+
+    def test_darwin_reads_the_current_boot_session(self):
+        boot = "01234567-89AB-4CDE-8012-3456789ABCDE"
+        with patch.object(self.module.sys, "platform", "darwin"), patch.object(
+                subprocess, "check_output", return_value=boot + "\n") as sysctl:
+            self.assertEqual(self.read_clock(), (1000.0, 100.0, boot.lower()))
+        self.assertEqual(sysctl.call_args.args[0], ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"])
+
+    def test_darwin_boot_lookup_failure_prevents_refresh(self):
+        with patch.object(self.module.sys, "platform", "darwin"), patch.object(
+                subprocess, "check_output") as sysctl:
+            for value in ("", "malformed", "0" * 32, subprocess.CalledProcessError(1, "sysctl")):
+                with self.subTest(value=value):
+                    sysctl.side_effect = [value]
+                    store = FakeIO()
+                    producer = self.module.Producer(store, self.context(), 600, clock=self.read_clock)
+                    code, out, error = self.module.envelope(producer.poll())
+                    self.assertEqual((code, out, store.spawns), (2, "", 0))
+                    self.assertIn("cannot start refresh", error)
+                    self.assertIsNone(store.state["attempt"])
 
     def test_true_is_preserved_in_cache(self):
         self.assertEqual(self.invoke()[0], 0)
