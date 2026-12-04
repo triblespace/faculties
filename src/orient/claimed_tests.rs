@@ -460,6 +460,119 @@ fn the_consuming_cli_paths_refuse_loudly_while_a_delivery_is_held() {
     assert_eq!(f.receipts(), vec![Some(f.bea)], "ada still unpresented");
 }
 
+fn cli_argv(f: &Fixture, persona: Id, args: &[&str]) -> Vec<String> {
+    let mut argv: Vec<String> = vec![
+        "orient".into(),
+        "--pile".into(),
+        f.pile.display().to_string(),
+        "--key".into(),
+        f.key.display().to_string(),
+        "--persona".into(),
+        format!("{persona:x}"),
+    ];
+    argv.extend(args.iter().map(|arg| arg.to_string()));
+    argv
+}
+
+/// The legacy watcher runs `orient wait --stream`: a continuous consumer is
+/// an owner. Running first, it holds the persona's owner lock for the whole
+/// stream, so a claimed owner started beside it is refused with OwnerBusy
+/// before it offers anything.
+#[test]
+fn a_stream_watcher_first_refuses_a_claimed_owner() {
+    use std::io::BufRead;
+    let f = Fixture::new();
+    let argv = cli_argv(&f, f.ada, &["wait", "--stream", "for", "6s"]);
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "orient::claimed_tests::cli_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(
+            "FACULTIES_TEST_CLI_ARGV",
+            serde_json::to_string(&argv).unwrap(),
+        )
+        .env("TRIBLESPACE_ORIENT_OWNER_DIR", f.path("owners"))
+        .env_remove("PILE")
+        .env_remove("PERSONA")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut watcher = command.spawn().unwrap();
+    let (lines, streamed) = mpsc::channel();
+    let stdout = watcher.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            if lines.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    // Its first streamed line proves it observes, so it holds the lock.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let line = streamed
+            .recv_timeout(remaining)
+            .expect("the watcher streamed ada's message");
+        if line.contains(BODY) {
+            break;
+        }
+    }
+    let owner = start(&f, &binding(f.ada), false);
+    let error = owner.thread.join().unwrap().unwrap_err();
+    assert!(
+        error.is::<super::delivery::OwnerBusy>(),
+        "the stream holds the owner lock: {error:#}"
+    );
+    assert_eq!(*owner.admitted.lock().unwrap(), 0, "nothing was admitted");
+    assert!(owner.offers.try_recv().is_err(), "nothing was offered");
+    let output = watcher.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The other way round: while a claimed owner runs, `orient wait --stream`
+/// for the same persona and pile is refused with OwnerBusy before it streams
+/// anything; once that owner has ended and its offer settled, the stream
+/// runs.
+#[test]
+fn a_claimed_owner_first_refuses_a_stream_watcher() {
+    let f = Fixture::new();
+    let a = binding(f.ada);
+    let owner = start(&f, &a, false);
+    let (offer, accept) = owner.offers.recv_timeout(Duration::from_secs(20)).unwrap();
+    let owners = vec![("TRIBLESPACE_ORIENT_OWNER_DIR", f.path("owners"))];
+    let stream = cli_argv(&f, f.ada, &["wait", "--stream", "for", "5s"]);
+    let output = run_cli(&stream, &owners);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("another Orient owner already delivers"),
+        "OwnerBusy, not a later refusal: {stderr}"
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(BODY));
+
+    assert_eq!(settle(&f, &a, offer.delivery).unwrap(), Settlement::Settled);
+    accept.send(()).unwrap();
+    owner.cancel.cancel();
+    owner.thread.join().unwrap().unwrap();
+    let after = cli_argv(&f, f.ada, &["wait", "--stream", "for", "1s"]);
+    let output = run_cli(&after, &owners);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// A window's binding has no run. Its offer is its own: the same
 /// conversation with a run can neither confirm nor release it, and its own
 /// confirmation presents it.

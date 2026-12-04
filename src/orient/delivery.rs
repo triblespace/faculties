@@ -559,6 +559,15 @@ pub fn refuse_if_held_here(orient: &super::Orient, persona: &str) -> Result<()> 
             Some(dir) => std::path::PathBuf::from(dir),
             None => default_owner_dir()?,
         };
+    refuse_if_held_in(orient, persona, &owner_dir)
+}
+
+/// [`refuse_if_held_here`] against an explicit owner directory.
+pub fn refuse_if_held_in(
+    orient: &super::Orient,
+    persona: &str,
+    owner_dir: &std::path::Path,
+) -> Result<()> {
     let any_ledger = match std::fs::read_dir(&owner_dir) {
         Ok(items) => items
             .filter_map(|item| item.ok())
@@ -570,7 +579,30 @@ pub fn refuse_if_held_here(orient: &super::Orient, persona: &str) -> Result<()> 
         return Ok(());
     }
     let persona = orient.resolve_persona(persona)?;
-    super::ledger::DeliveryLedger::refuse_if_held(&owner_dir, orient.pile_path(), persona)
+    super::ledger::DeliveryLedger::refuse_if_held(owner_dir, orient.pile_path(), persona)
+}
+
+/// `orient wait --stream`: a continuous consumer of one persona's news is an
+/// owner like any other. It takes the same [`OwnerLock`] the callback and
+/// claimed owners take, before it observes anything, and holds it for the
+/// whole stream; it is refused with [`OwnerBusy`] while another owner of
+/// (pile, persona) runs on this host, and while a claimed delivery for them
+/// is unresolved in this host's ledger ([`HeldDeliveries`]). One-shot `wait`
+/// and consuming `poll` stay lockless; a bound launcher must not run them for
+/// its persona.
+///
+/// [`HeldDeliveries`]: super::ledger::HeldDeliveries
+pub fn run_stream_owner(
+    orient: &super::Orient,
+    persona: &str,
+    options: &super::WaitOptions,
+    owner_dir: &std::path::Path,
+    out: &mut crate::out::Out<'_>,
+) -> Result<()> {
+    let persona_id = orient.resolve_persona(persona)?;
+    let _lock = OwnerLock::acquire(owner_dir, orient.pile_path(), persona_id)?;
+    super::ledger::DeliveryLedger::refuse_if_held(owner_dir, orient.pile_path(), persona_id)?;
+    orient.daemon(persona, options, out)
 }
 
 /// One complete report offered to a bound conversation: its minted delivery
