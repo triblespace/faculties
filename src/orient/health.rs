@@ -504,6 +504,21 @@ const NEWS_PATH_OVERDUE: Id = id_hex!("BF769540B346A0B226F41700C40ECCE5");
 ///
 /// Minted with `trible genid` on 2026-11-30.
 const HEALTH_FRESH_AGAIN: Id = id_hex!("B42E56D8B487423A77E2AB5685D2474D");
+/// Reader policy: an observer's report reads as too old once it is older than
+/// the reader's maximum age, but its staleness wakes someone only once it is
+/// older than this many maximum ages.
+///
+/// A report is a sample, and a sample can be late without anything being
+/// wrong: on 4 Dec 2026 the Mac's observer (one report a minute, against a
+/// 180 s maximum age) woke a window about fifteen times in two and a half
+/// hours with a stale line, each followed minutes later by "fresh again", and
+/// none led to an action. A real outage still arrives, one maximum age later.
+/// The recovery needs no rule of its own: "fresh again" is news only to a
+/// reader whose receipts say it was told the observer was stale
+/// ([`HealthReport::for_recipient`]), so a lateness that recovers inside this
+/// window is no news either way. Nothing is kept between renders; the
+/// dashboard says "unknown (report too old)" from one maximum age, as before.
+const STALE_NEWS_AFTER_MAX_AGES: u32 = 2;
 /// The exit reason is one line of an error chain, not a log.
 const NEWS_PATH_REASON_CHARS: usize = 400;
 
@@ -1975,6 +1990,10 @@ fn render_health(
         let age = format_age(now_key, created.1.to_tai_duration().total_nanoseconds());
         let stale_at =
             created.1 + hifitime::Duration::from_total_nanoseconds(max_age.as_nanos() as i128);
+        let stale_news_at = created.1
+            + hifitime::Duration::from_total_nanoseconds(
+                max_age.saturating_mul(STALE_NEWS_AFTER_MAX_AGES).as_nanos() as i128,
+            );
         let fresh = created.1 <= now && now < stale_at;
         let timing = if now < created.1 {
             "unknown (sample is in the future)"
@@ -1992,6 +2011,9 @@ fn render_health(
             });
         } else if now < created.1 {
             next_change = Some(next_change.map_or(created.1, |seen| seen.min(created.1)));
+        } else if now < stale_news_at {
+            // Too old to call current, not yet late enough to wake anyone.
+            next_change = Some(next_change.map_or(stale_news_at, |seen| seen.min(stale_news_at)));
         } else {
             attention.insert(AttentionEvent::Health {
                 event: report,
