@@ -37,7 +37,11 @@ pub struct Binding {
     pub id: Id,
     pub workspace: Id,
     pub persona: Id,
-    pub run: Id,
+    /// The Spawn run this conversation belongs to. `None` for a conversation
+    /// with no run, such as a hosted window: an exact part of the binding,
+    /// never a wildcard, so a binding without a run matches only bindings
+    /// without one. Nothing else (a launcher or grant instance id) stands in.
+    pub run: Option<Id>,
     pub conversation: String,
 }
 
@@ -332,7 +336,8 @@ fn encode(entry: &DeliveryEntry) -> serde_json::Value {
             "id": hex(entry.binding.id),
             "workspace": hex(entry.binding.workspace),
             "persona": hex(entry.binding.persona),
-            "run": hex(entry.binding.run),
+            // Absent is an explicit null, never an omitted key.
+            "run": entry.binding.run.map(hex),
             "conversation": entry.binding.conversation,
         },
         "observer": hex(entry.claim.observer),
@@ -376,7 +381,14 @@ fn decode(value: &serde_json::Value) -> Result<DeliveryEntry> {
             id: id(binding, "id")?,
             workspace: id(binding, "workspace")?,
             persona: id(binding, "persona")?,
-            run: id(binding, "run")?,
+            run: match binding.get("run") {
+                Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(run)) => {
+                    Some(Id::from_hex(run).context("run is not an id")?)
+                }
+                Some(_) => bail!("run is neither an id nor null"),
+                None => bail!("missing run"),
+            },
             conversation: text(binding, "conversation")?,
         },
         claim: PresentationClaim {
@@ -402,7 +414,7 @@ mod tests {
             id,
             workspace: *ufoid(),
             persona,
-            run: *ufoid(),
+            run: Some(*ufoid()),
             conversation: "conversation-a".to_owned(),
         }
     }
@@ -455,7 +467,7 @@ mod tests {
         let a = binding(*ufoid(), persona);
         let successor = Binding {
             id: *ufoid(),
-            run: *ufoid(),
+            run: Some(*ufoid()),
             ..a.clone()
         };
         let offered = entry(&a);
@@ -523,5 +535,100 @@ mod tests {
             .settle(&a, offered.delivery, |_| panic!("released records nothing"))
             .unwrap_err();
         assert!(error.is::<ReleasedDelivery>(), "{error:#}");
+    }
+
+    /// A window's binding has no run: it is written as `"run": null`, reads
+    /// back as `None`, and is a different binding from the same conversation
+    /// with a run, either way round.
+    #[test]
+    fn a_runless_binding_is_exact_and_never_matches_a_run_bound_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let persona = *ufoid();
+        let ledger = ledger(dir.path(), persona);
+        let windowed = Binding {
+            run: None,
+            ..binding(*ufoid(), persona)
+        };
+        let spawned = Binding {
+            run: Some(*ufoid()),
+            ..windowed.clone()
+        };
+        let window_offer = entry(&windowed);
+        let spawn_offer = entry(&spawned);
+        ledger.offer(&window_offer).unwrap();
+        ledger.offer(&spawn_offer).unwrap();
+        let stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(ledger.file(window_offer.delivery)).unwrap())
+                .unwrap();
+        assert!(stored["binding"]["run"].is_null(), "{stored}");
+        assert_eq!(
+            ledger.get(window_offer.delivery).unwrap(),
+            Some(window_offer.clone())
+        );
+        assert_eq!(
+            ledger.get(spawn_offer.delivery).unwrap(),
+            Some(spawn_offer.clone())
+        );
+
+        for (offer, stranger) in [(&window_offer, &spawned), (&spawn_offer, &windowed)] {
+            let error = ledger
+                .settle(stranger, offer.delivery, |_| panic!("not its delivery"))
+                .unwrap_err();
+            assert!(error.is::<UnknownDelivery>(), "{error:#}");
+            assert!(ledger
+                .release(stranger, offer.delivery)
+                .unwrap_err()
+                .is::<UnknownDelivery>());
+        }
+        for (offer, own) in [(&window_offer, &windowed), (&spawn_offer, &spawned)] {
+            assert_eq!(
+                ledger.settle(own, offer.delivery, |_| Ok(())).unwrap(),
+                Settlement::Settled
+            );
+        }
+    }
+
+    /// A ledger file written before runs could be absent, with the run as
+    /// hex, still reads; one with no "run" key at all is refused.
+    #[test]
+    fn an_existing_ledger_file_with_a_run_still_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let persona = *ufoid();
+        let ledger = ledger(dir.path(), persona);
+        let a = binding(*ufoid(), persona);
+        let offered = entry(&a);
+        let run = a.run.unwrap();
+        let old = serde_json::json!({
+            "delivery": hex(offered.delivery),
+            "state": "offered",
+            "binding": {
+                "id": hex(a.id),
+                "workspace": hex(a.workspace),
+                "persona": hex(a.persona),
+                "run": format!("{run:x}"),
+                "conversation": a.conversation,
+            },
+            "observer": hex(offered.claim.observer),
+            "collection": ::hex::encode(offered.claim.collection.raw),
+            "events": offered.claim.events.iter().copied().map(hex).collect::<Vec<_>>(),
+            "report": offered.report,
+            "claimed_at": offered.claimed_at,
+        });
+        std::fs::write(
+            ledger.file(offered.delivery),
+            serde_json::to_vec(&old).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ledger.get(offered.delivery).unwrap(), Some(offered.clone()));
+
+        let mut missing = old.clone();
+        missing["binding"].as_object_mut().unwrap().remove("run");
+        std::fs::write(
+            ledger.file(offered.delivery),
+            serde_json::to_vec(&missing).unwrap(),
+        )
+        .unwrap();
+        let error = ledger.get(offered.delivery).unwrap_err();
+        assert!(format!("{error:#}").contains("missing run"), "{error:#}");
     }
 }

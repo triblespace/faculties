@@ -49,7 +49,7 @@ fn binding(persona: Id) -> Binding {
         id: *ufoid(),
         workspace: *ufoid(),
         persona,
-        run: *ufoid(),
+        run: Some(*ufoid()),
         conversation: "scratch-conversation".to_owned(),
     }
 }
@@ -167,11 +167,11 @@ fn an_abandoned_offer_is_held_against_every_owner_until_its_binding_settles() {
     assert!(f.receipts().is_empty());
     assert_eq!(ledger(&f, f.ada).unresolved().unwrap().len(), 1);
 
-    // A successor binding of the same persona: refused, and it may not see
-    // or confirm the predecessor's delivery.
+    // A successor binding of the same persona, a window without a run:
+    // refused, and it may not see or confirm the predecessor's delivery.
     let successor = Binding {
         id: *ufoid(),
-        run: *ufoid(),
+        run: None,
         ..a.clone()
     };
     let held = start(&f, &successor, false)
@@ -458,4 +458,35 @@ fn the_consuming_cli_paths_refuse_loudly_while_a_delivery_is_held() {
     }
     assert!(seen.contains(BODY), "{seen}");
     assert_eq!(f.receipts(), vec![Some(f.bea)], "ada still unpresented");
+}
+
+/// A window's binding has no run. Its offer is its own: the same
+/// conversation with a run can neither confirm nor release it, and its own
+/// confirmation presents it.
+#[test]
+fn a_runless_binding_confirms_only_its_own_delivery() {
+    let f = Fixture::new();
+    let window = Binding {
+        run: None,
+        ..binding(f.ada)
+    };
+    let spawned = Binding {
+        run: Some(*ufoid()),
+        ..window.clone()
+    };
+    let owner = start(&f, &window, false);
+    let (offer, accept) = owner.offers.recv_timeout(Duration::from_secs(20)).unwrap();
+    let entry = ledger(&f, f.ada).get(offer.delivery).unwrap().unwrap();
+    assert_eq!(entry.binding.run, None, "stored without a run");
+    let foreign = settle(&f, &spawned, offer.delivery).unwrap_err();
+    assert!(foreign.is::<UnknownDelivery>(), "{foreign:#}");
+    assert!(f.receipts().is_empty(), "nothing presented by a stranger");
+    assert_eq!(
+        settle(&f, &window, offer.delivery).unwrap(),
+        Settlement::Settled
+    );
+    accept.send(()).unwrap();
+    owner.cancel.cancel();
+    assert_eq!(owner.thread.join().unwrap().unwrap(), OwnerExit::Stopped);
+    assert_eq!(f.receipts(), vec![Some(f.ada)]);
 }

@@ -102,9 +102,10 @@ fn node_with(limit: Option<usize>) -> Node {
         run,
         conversation: "scratch-conversation".to_owned(),
     };
-    let a = binding(f.ada, *ufoid());
-    let b = binding(f.ada, *ufoid());
-    let bea = binding(f.bea, *ufoid());
+    let a = binding(f.ada, Some(*ufoid()));
+    // The successor is a window: no run, an exact binding of its own.
+    let b = binding(f.ada, None);
+    let bea = binding(f.bea, Some(*ufoid()));
     let authority = Arc::new(TestAuthority {
         pile: f.pile.clone(),
         key: f.key.clone(),
@@ -572,7 +573,7 @@ fn claim_crash_child() {
         id: id("binding"),
         workspace: id("workspace"),
         persona: id("persona"),
-        run: id("run"),
+        run: spec["run"].as_str().map(|run| Id::from_hex(run).unwrap()),
         conversation: spec["conversation"].as_str().unwrap().to_owned(),
     };
     struct Crash;
@@ -617,7 +618,7 @@ fn a_process_lost_after_its_durable_claim_is_held_and_never_presented() {
         "binding": format!("{:x}", n.a.id),
         "workspace": format!("{:x}", n.a.workspace),
         "persona": format!("{:x}", n.a.persona),
-        "run": format!("{:x}", n.a.run),
+        "run": n.a.run.map(|run| format!("{run:x}")),
         "conversation": n.a.conversation,
         "pile": n.f.pile,
         "key": n.f.key,
