@@ -5926,25 +5926,26 @@ fn observe_habits_in_observation(
 /// evaluation it replaces. A newer pending frame may already have readable
 /// habits even while its news body is missing; never copy an evaluation of
 /// `current` into that frame. Pure payload retries do not call this function.
-fn sweep_wait_habits(
-    current: &OrientObservation,
+fn sweep_wait_habits<'a>(
+    current: &'a OrientObservation,
     persona: Id,
-    pending: &mut Option<PendingWaitFrame>,
+    pending: &'a mut Option<PendingWaitFrame>,
     place: &habits::ConditionPlace,
     now_secs: i64,
-) -> Result<HabitObservation> {
+) -> Result<(HabitObservation, Id, &'a FactArchive)> {
     if let Some(pending) = pending.as_mut() {
-        if let (Some(persona), Some(_), Some(observation)) = (
+        if let (Some(selected_persona), Some(_), Some(observation)) = (
             pending.persona,
             pending.habits.as_ref(),
             pending.observation.as_ref(),
         ) {
-            let habits = observe_habits_in_observation(observation, place, now_secs, persona)?;
+            let habits = observe_habits_in_observation(observation, place, now_secs, selected_persona)?;
             pending.habits = Some(habits.clone());
-            return Ok(habits);
+            return Ok((habits, selected_persona, observation.facts.presentations.view()));
         }
     }
-    observe_habits_in_observation(current, place, now_secs, persona)
+    let habits = observe_habits_in_observation(current, place, now_secs, persona)?;
+    Ok((habits, persona, current.facts.presentations.view()))
 }
 
 /// Selected payload acquisition yields at a local health
@@ -6830,7 +6831,7 @@ async fn observe_wait(
             // Habit readiness is independent of a selected news body's
             // availability. Sweep the ready pending Habit context when there
             // is one, otherwise retain the last fully readable context.
-            let current_habits = sweep_wait_habits(
+            let (current_habits, sweep_recipient, sweep_receipts) = sweep_wait_habits(
                 &current,
                 persona_id,
                 &mut pending_frame,
@@ -6840,8 +6841,8 @@ async fn observe_wait(
             let (habit_report, due_events) = render_habit_transitions(
                 &habit_seen,
                 &current_habits,
-                current.facts.presentations.view(),
-                persona_id,
+                sweep_receipts,
+                sweep_recipient,
             )
             .unwrap_or_default();
             let habit_fired = !habit_report.is_empty();
@@ -6852,7 +6853,7 @@ async fn observe_wait(
                     sources.presentations.source,
                     false,
                     &News::Quiet,
-                    HabitPrefix::of(&habit_report, form, persona_id, &due_events),
+                    HabitPrefix::of(&habit_report, form, sweep_recipient, &due_events),
                     form,
                     output,
                     &mut health::path_observer(health.news_path_target()),
@@ -12262,6 +12263,10 @@ mod tests {
             .unwrap();
             pile.commit(habit_source, &fixture.signer, cooling + done)
                 .unwrap();
+            // The older ready view predates the confirmed occurrence. Only the
+            // newer pending frame can see its receipt.
+            commit_habit_receipts(&mut pile, &fixture.signer, sources.presentations.source,
+                persona, &[(probe_id, 0)]).unwrap();
             maintain_sources(&mut pile, &fixture.signer, &sources)
                 .await
                 .unwrap();
@@ -12307,10 +12312,25 @@ mod tests {
                 .clone();
             let mut pending = Some(frame);
 
+            // The still-due shared habit is already presented. A different
+            // occurrence first due at 1220 must remain in the text and claim.
+            for prior_persona in [persona, sender] {
+                let (swept, recipient, receipts) = sweep_wait_habits(
+                    &current.observation, prior_persona, &mut pending,
+                    &habits::ConditionPlace::ambient(&fixture.path), 1221,
+                ).unwrap();
+                let (rendered, due) = render_habit_transitions(
+                    &current.habits, &swept, receipts, recipient
+                ).unwrap();
+                assert_eq!(due, vec![(cooling_id, 1220)], "only the newly due occurrence");
+                assert_eq!(recipient, persona);
+                assert!(rendered.text.contains("new-context"));
+                assert!(!rendered.text.contains("ready-first-probe"));
+            }
             // The established wait's timer path observes Waiting and retains
             // that result in the *same newer* context before the body arrives.
             fs::remove_file(marker).unwrap();
-            let seen = sweep_wait_habits(
+            let (seen, _, _) = sweep_wait_habits(
                 &current.observation,
                 current.persona,
                 &mut pending,
@@ -12326,7 +12346,7 @@ mod tests {
                 anyone()
             )
             .is_none());
-            assert_eq!(fs::read(&evaluations).unwrap(), b"xxx");
+            assert_eq!(fs::read(&evaluations).unwrap(), b"xxxxx");
             assert!(stored_presentations(&mut pile, &fixture.signer, persona).is_empty());
 
             pile.put::<blobencodings::UTF8String, _>(body_text.to_owned())
@@ -12364,7 +12384,7 @@ mod tests {
             );
             assert_eq!(
                 fs::read(evaluations).unwrap(),
-                b"xxx",
+                b"xxxxx",
                 "a body retry runs no scripts"
             );
             assert!(!wait_storage_changed(&ready.watermark, &selected));
