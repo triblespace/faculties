@@ -260,6 +260,47 @@ fn selected_signer_is_pinned_before_ordinary_storage_opens() {
     assert!(error.to_string().contains("workspace signer changed"));
 }
 
+#[test]
+fn scoped_workspace_uses_the_open_owner_and_rechecks_the_exact_revision() {
+    let fixture = Fixture::new();
+    let root = fixture.root("data");
+    let revision = genid();
+    let anchor = genid().id;
+    fixture.publish(binding(&revision, anchor, root));
+    let selection = WorkspaceArgs {
+        workspace: Some(revision.id),
+    };
+    let path = fixture.storage.path();
+    let parked = path.with_extension("parked");
+    let key = fixture.storage.key_path().map(Path::to_owned);
+
+    selection
+        .scoped(path.to_owned(), key.clone(), |storage| {
+            std::fs::rename(path, &parked).unwrap();
+            let result = storage.with_store(|_, _, _| {
+                assert_eq!(
+                    storage.collection_handle(crate::schemas::wiki::DEFAULT_SCOPE_ID)?,
+                    Some(root)
+                );
+                Ok(())
+            });
+            std::fs::rename(&parked, path).unwrap();
+            result
+        })
+        .unwrap();
+
+    fixture.publish(entity! {
+        metadata::tag: attrs::WORKSPACE, config::anchor: anchor,
+        attrs::enrolled: false, metadata::supersedes: revision.id,
+    });
+    let error = selection
+        .scoped(path.to_owned(), key, |_| -> Result<()> {
+            panic!("a withdrawn workspace must never run the operation");
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("unavailable"), "{error:#}");
+}
+
 // Each environment-sensitive case runs in a child test process: no unsafe
 // process-global environment mutation and no inherited live pile/key access.
 #[test]
