@@ -621,6 +621,7 @@ pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
                     poll_interval: Duration::from_millis(poll_ms.max(1)),
                     form: NewsForm::Report,
                     evaluate_habits: true,
+                    habit_root: None,
                 },
                 out,
             )
@@ -652,6 +653,7 @@ pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
                     poll_interval: Duration::from_millis(poll_ms.max(1)),
                     form: NewsForm::Stream,
                     evaluate_habits: true,
+                    habit_root: None,
                 },
                 &owner_dir,
                 out,
@@ -686,6 +688,7 @@ pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
                     poll_interval: Duration::from_millis(poll_ms.max(1)),
                     run_for,
                     evaluate_habits: true,
+                    habit_root: None,
                 },
                 &owner_dir,
                 super::delivery::OwnerStop::Signals,

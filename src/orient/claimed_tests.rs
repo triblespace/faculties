@@ -65,7 +65,36 @@ fn start(f: &Fixture, binding: &Binding, refuse: bool) -> Owner {
     start_with(f, binding, refuse, false)
 }
 
+/// With `evaluate_habits`, the owner trusts the fixture's own Habit
+/// collection as its habit root.
 fn start_with(f: &Fixture, binding: &Binding, refuse: bool, evaluate_habits: bool) -> Owner {
+    let root = evaluate_habits.then(|| habit_root(f));
+    start_rooted(f, binding, refuse, evaluate_habits, root)
+}
+
+/// The handle of the scratch pile's Habit collection: the root a host
+/// would trust for it.
+fn habit_root(f: &Fixture) -> triblespace::core::collection::records::CollectionHandle {
+    use crate::{collection_names, schemas, storage};
+    let signer = storage::load_signer(&f.pile, Some(&f.key)).unwrap();
+    let mut store = storage::open_pile_strict_as(&f.pile, signer.verifying_key()).unwrap();
+    let habits = collection_names::open_configured(
+        &mut store,
+        schemas::habit::DEFAULT_SCOPE_ID,
+        signer.verifying_key(),
+    )
+    .unwrap();
+    store.close().unwrap();
+    habits.handle()
+}
+
+fn start_rooted(
+    f: &Fixture,
+    binding: &Binding,
+    refuse: bool,
+    evaluate_habits: bool,
+    habit_root: Option<triblespace::core::collection::records::CollectionHandle>,
+) -> Owner {
     let (offers, received) = mpsc::channel();
     let cancel = OwnerCancel::new();
     let admitted = Arc::new(Mutex::new(0));
@@ -95,6 +124,7 @@ fn start_with(f: &Fixture, binding: &Binding, refuse: bool, evaluate_habits: boo
                 poll_interval: Duration::from_millis(10),
                 run_for: Some(Duration::from_secs(30)),
                 evaluate_habits,
+                habit_root,
             },
             &owners,
             OwnerStop::Cancel(stop),
@@ -266,7 +296,7 @@ fn an_operator_release_returns_the_events_and_ends_the_old_delivery() {
 }
 
 #[test]
-fn a_refused_admission_claims_nothing_and_a_passive_owner_is_required() {
+fn a_refused_admission_claims_nothing() {
     let f = Fixture::new();
     let a = binding(f.ada);
     let owner = start(&f, &a, true);
@@ -277,30 +307,6 @@ fn a_refused_admission_claims_nothing_and_a_passive_owner_is_required() {
         "nothing offered"
     );
     assert!(f.poll(f.ada, true).contains(BODY), "still pending");
-
-    let orient = f.orient();
-    let ledger = ledger(&f, f.ada);
-    let (offers, _) = mpsc::channel();
-    let error = run_claimed_owner(
-        &orient,
-        &a,
-        &ledger,
-        &mut Recording {
-            ledger: ledger.dir().to_owned(),
-            offers,
-            admitted: Arc::default(),
-            refuse: false,
-        },
-        &OwnerOptions {
-            poll_interval: Duration::from_millis(10),
-            run_for: None,
-            evaluate_habits: true,
-        },
-        &f.path("owners"),
-        OwnerStop::Signals,
-    )
-    .unwrap_err();
-    assert!(format!("{error:#}").contains("passive"), "{error:#}");
 }
 
 #[test]
@@ -721,6 +727,146 @@ fn a_due_habit_reaches_a_claimed_owner_once_through_its_confirmation() {
     assert!(f.receipts().len() == 1, "the message receipt is untouched");
 }
 
+/// The (habit, due_at) occurrences a stored offer will receipt.
+fn offered_habits(f: &Fixture, delivery: Id) -> Vec<(Id, i64)> {
+    ledger(f, f.ada)
+        .get(delivery)
+        .unwrap()
+        .unwrap()
+        .claim
+        .habits
+}
+
+/// Two occurrences of one intention are two deliveries and two receipts: the
+/// second falls due after the first was confirmed and the habit done again,
+/// and it is offered and settled as its own (habit, due_at) pair.
+#[test]
+fn two_occurrences_of_one_habit_settle_as_two() {
+    let f = Fixture::new();
+    f.commit_receipts(super::owner_tests::main_receipt(f.event));
+    let habit = commit_cooling_habit(&f, f.ada);
+    let a = binding(f.ada);
+    let owner = start_with(&f, &a, false, true);
+    let (first, accept) = owner.offers.recv_timeout(Duration::from_secs(20)).unwrap();
+    let first_due = offered_habits(&f, first.delivery);
+    assert_eq!(first_due.len(), 1);
+    assert_eq!(first_due[0].0, habit);
+    assert_eq!(settle(&f, &a, first.delivery).unwrap(), Settlement::Settled);
+    accept.send(()).unwrap();
+    assert_eq!(habit_receipts(&f, habit), 1);
+
+    // Done again: the next occurrence is due two seconds later.
+    {
+        use crate::{collection_names, schemas, storage};
+        let signer = storage::load_signer(&f.pile, Some(&f.key)).unwrap();
+        let mut store = storage::open_pile_strict_as(&f.pile, signer.verifying_key()).unwrap();
+        let habits = collection_names::open_configured(
+            &mut store,
+            schemas::habit::DEFAULT_SCOPE_ID,
+            signer.verifying_key(),
+        )
+        .unwrap();
+        let (done, _) =
+            crate::habits::completion_fragment(habit, crate::clock::point_now().unwrap()).unwrap();
+        store.commit(habits, &signer, done).unwrap();
+        store.close().unwrap();
+    }
+    let (second, accept) = owner
+        .offers
+        .recv_timeout(Duration::from_secs(70))
+        .expect("the next occurrence is delivered");
+    let second_due = offered_habits(&f, second.delivery);
+    assert_eq!(second_due.len(), 1);
+    assert_eq!(second_due[0].0, habit);
+    assert!(
+        second_due[0].1 > first_due[0].1,
+        "a later occurrence: {first_due:?} then {second_due:?}"
+    );
+    assert_eq!(habit_receipts(&f, habit), 1, "not before its confirmation");
+    assert_eq!(
+        settle(&f, &a, second.delivery).unwrap(),
+        Settlement::Settled
+    );
+    accept.send(()).unwrap();
+    assert_eq!(
+        habit_receipts(&f, habit),
+        2,
+        "two occurrences, two receipts"
+    );
+    owner.cancel.cancel();
+    assert_eq!(owner.thread.join().unwrap().unwrap(), OwnerExit::Stopped);
+}
+
+/// The owner ends with a habit offer unconfirmed. Restarted, it is held by
+/// that offer and records nothing; the confirmation then settles the
+/// occurrence exactly once, a retried confirmation finds it settled, and the
+/// next owner does not offer that occurrence again.
+#[test]
+fn a_habit_confirmation_and_its_retry_after_a_restart_settle_once() {
+    let f = Fixture::new();
+    f.commit_receipts(super::owner_tests::main_receipt(f.event));
+    let habit = commit_cooling_habit(&f, f.ada);
+    let a = binding(f.ada);
+    let owner = start_with(&f, &a, false, true);
+    let (offer, accept) = owner.offers.recv_timeout(Duration::from_secs(20)).unwrap();
+    drop(accept);
+    assert!(owner.thread.join().unwrap().is_err(), "the stream ended");
+
+    let restarted = start_with(&f, &a, false, true);
+    let held = restarted.thread.join().unwrap().unwrap_err();
+    assert!(held.is::<HeldDeliveries>(), "{held:#}");
+    assert_eq!(habit_receipts(&f, habit), 0, "nothing before confirmation");
+
+    assert_eq!(settle(&f, &a, offer.delivery).unwrap(), Settlement::Settled);
+    assert_eq!(habit_receipts(&f, habit), 1);
+    assert_eq!(
+        settle(&f, &a, offer.delivery).unwrap(),
+        Settlement::AlreadySettled
+    );
+    assert_eq!(habit_receipts(&f, habit), 1, "the retry records nothing");
+
+    let next = start_with(&f, &a, false, true);
+    assert!(
+        next.offers.recv_timeout(Duration::from_secs(5)).is_err(),
+        "the settled occurrence is not offered again"
+    );
+    next.cancel.cancel();
+    assert_eq!(next.thread.join().unwrap().unwrap(), OwnerExit::Stopped);
+    assert_eq!(habit_receipts(&f, habit), 1);
+}
+
+/// Nothing is recorded before the confirmation: an offer released instead
+/// leaves the occurrence unpresented, and the next owner offers the same
+/// (habit, due_at) pair again.
+#[test]
+fn a_released_habit_offer_records_nothing_and_is_offered_again() {
+    let f = Fixture::new();
+    f.commit_receipts(super::owner_tests::main_receipt(f.event));
+    let habit = commit_cooling_habit(&f, f.ada);
+    let a = binding(f.ada);
+    let owner = start_with(&f, &a, false, true);
+    let (offer, accept) = owner.offers.recv_timeout(Duration::from_secs(20)).unwrap();
+    let due = offered_habits(&f, offer.delivery);
+    drop(accept);
+    assert!(owner.thread.join().unwrap().is_err());
+    ledger(&f, f.ada).release(&a, offer.delivery).unwrap();
+    assert_eq!(habit_receipts(&f, habit), 0, "a release records nothing");
+
+    let again = start_with(&f, &a, false, true);
+    let (retry, accept) = again.offers.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_ne!(retry.delivery, offer.delivery, "a new delivery");
+    assert_eq!(
+        offered_habits(&f, retry.delivery),
+        due,
+        "the same occurrence"
+    );
+    assert_eq!(settle(&f, &a, retry.delivery).unwrap(), Settlement::Settled);
+    accept.send(()).unwrap();
+    assert_eq!(habit_receipts(&f, habit), 1);
+    again.cancel.cancel();
+    assert_eq!(again.thread.join().unwrap().unwrap(), OwnerExit::Stopped);
+}
+
 /// `orient wait --stream` exactly as main d378cfc4 runs it (cli.rs there):
 /// the held-ledger check, then the continuous observation, and no owner
 /// lock. Each streamed report is sent to the returned receiver.
@@ -754,6 +900,7 @@ fn old_lockless_stream(
                 poll_interval: Duration::from_millis(10),
                 form: super::NewsForm::Stream,
                 evaluate_habits: true,
+                habit_root: None,
             },
             &mut crate::out::Out::new(&mut emit),
         )
@@ -956,4 +1103,52 @@ fn a_symlinked_pile_and_its_real_path_share_one_lock_and_one_ledger() {
         Settlement::Settled
     );
     assert_eq!(f.receipts(), vec![Some(f.ada)]);
+}
+
+/// A host's habit opt-in names the one Habit collection it trusts. With
+/// that root a due habit is delivered (the tests above); a due habit in any
+/// other collection never becomes news through the owner, and without a
+/// root the owner is passive and delivers no habit at all. Evaluating
+/// without a root is refused before anything is observed.
+#[test]
+fn a_claimed_owner_evaluates_habits_only_from_its_trusted_root() {
+    let f = Fixture::new();
+    f.commit_receipts(super::owner_tests::main_receipt(f.event));
+    let _habit = commit_cooling_habit(&f, f.ada);
+    let a = binding(f.ada);
+    let elsewhere = triblespace::core::collection::records::CollectionHandle::new([0x76; 32]);
+    assert_ne!(elsewhere, habit_root(&f));
+    for (evaluate, root, case) in [
+        (true, Some(elsewhere), "another root"),
+        (false, None, "passive"),
+    ] {
+        let owner = start_rooted(&f, &a, false, evaluate, root);
+        assert!(
+            owner.offers.recv_timeout(Duration::from_secs(5)).is_err(),
+            "{case}: the due habit is never news"
+        );
+        owner.cancel.cancel();
+        assert_eq!(owner.thread.join().unwrap().unwrap(), OwnerExit::Stopped);
+    }
+    let unrooted = start_rooted(&f, &a, false, true, None);
+    let error = unrooted.thread.join().unwrap().unwrap_err();
+    assert!(
+        format!("{error:#}").contains("trusted habit root"),
+        "{error:#}"
+    );
+    assert!(f.receipts().len() == 1, "nothing presented");
+
+    // The same pile, its own root trusted: the habit is delivered.
+    let owner = start_with(&f, &a, false, true);
+    let (offer, accept) = owner
+        .offers
+        .recv_timeout(Duration::from_secs(20))
+        .expect("delivered from the trusted root");
+    assert!(
+        offer.report.contains("stand up and stretch"),
+        "{}",
+        offer.report
+    );
+    drop(accept);
+    let _ = owner.thread.join();
 }

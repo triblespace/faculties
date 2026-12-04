@@ -281,6 +281,10 @@ pub struct OwnerOptions {
     /// does. A passive owner passes `false`: no command selected by pile data
     /// runs, and no habit news is presented.
     pub evaluate_habits: bool,
+    /// With `evaluate_habits`, evaluate only the Habit collection with
+    /// exactly this handle ([`super::WaitOptions::habit_root`]). A claimed
+    /// owner evaluates habits only with a root its host trusts.
+    pub habit_root: Option<triblespace::core::collection::records::CollectionHandle>,
 }
 
 /// How an owner run is stopped. Either way a stop never falls between a
@@ -538,6 +542,7 @@ pub fn run_callback_owner(
             poll_interval: options.poll_interval.max(Duration::from_millis(1)),
             form: super::NewsForm::Report,
             evaluate_habits: options.evaluate_habits,
+            habit_root: options.habit_root,
         },
         deadline,
         &stop,
@@ -606,7 +611,8 @@ pub fn run_stream_owner(
 }
 
 /// One complete report offered to a bound conversation: its minted delivery
-/// id, the exact text and the exact selected events.
+/// id, the exact text and the exact selected events (none for a habit-only
+/// report: a due habit has no event id, and none is minted for it).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClaimedReport {
     pub delivery: triblespace::prelude::Id,
@@ -630,9 +636,13 @@ pub trait ClaimedTransport {
 /// owner lock, observation and selection. Each complete report is offered in
 /// `ledger` before any byte reaches `transport`, and the owner waits until a
 /// confirmation settles it ([`super::ledger::DeliveryLedger::settle`], which
-/// records the receipts) before it selects again. Passive only: a habit
-/// report carries no events a claim could name, so `evaluate_habits` must be
-/// false. Refuses with [`super::ledger::HeldDeliveries`] while anything is
+/// records the receipts) before it selects again. With `evaluate_habits`
+/// and a `habit_root` (a host opt-in: evaluation runs each habit's shell
+/// condition in this process, so only from the one Habit collection the host
+/// trusts) due habits are offered through the same claim: their exact
+/// (habit, due_at) occurrences ride in the ledger entry, never on the wire,
+/// and only the settlement records them. A habit-only report names no
+/// events. Refuses with [`super::ledger::HeldDeliveries`] while anything is
 /// offered and unresolved for this persona here.
 pub fn run_claimed_owner(
     orient: &super::Orient,
@@ -645,8 +655,10 @@ pub fn run_claimed_owner(
 ) -> Result<OwnerExit> {
     use super::ledger::{DeliveryEntry, DeliveryLedger, DeliveryState};
     use std::cell::RefCell;
-    if options.evaluate_habits {
-        anyhow::bail!("a claimed Orient owner is passive: evaluate_habits must be false");
+    if options.evaluate_habits && options.habit_root.is_none() {
+        anyhow::bail!(
+            "a claimed Orient owner evaluates habits only from a trusted habit root (habit_root)"
+        );
     }
     let deadline = options
         .run_for
@@ -718,7 +730,8 @@ pub fn run_claimed_owner(
             timeout: options.run_for,
             poll_interval: options.poll_interval.max(Duration::from_millis(1)),
             form: super::NewsForm::Report,
-            evaluate_habits: false,
+            evaluate_habits: options.evaluate_habits,
+            habit_root: options.habit_root,
         },
         deadline,
         &stop,

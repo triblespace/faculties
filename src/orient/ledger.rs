@@ -343,6 +343,14 @@ fn encode(entry: &DeliveryEntry) -> serde_json::Value {
         "observer": hex(entry.claim.observer),
         "collection": ::hex::encode(entry.claim.collection.raw),
         "events": entry.claim.events.iter().copied().map(hex).collect::<Vec<_>>(),
+        // Each due occurrence the report presents: the exact pair its
+        // receipt joins on. Never on the wire, only in this private record.
+        "habits": entry
+            .claim
+            .habits
+            .iter()
+            .map(|(habit, due_at)| serde_json::json!({ "habit": hex(*habit), "due_at": due_at }))
+            .collect::<Vec<_>>(),
         "report": entry.report,
         "claimed_at": entry.claimed_at,
     })
@@ -375,6 +383,25 @@ fn decode(value: &serde_json::Value) -> Result<DeliveryEntry> {
                 .context("event is not an id")
         })
         .collect::<Result<Vec<_>>>()?;
+    // A file written before habits reached the claim has no key: it
+    // presents no habit.
+    let habits = match value.get("habits") {
+        None => Vec::new(),
+        Some(habits) => habits
+            .as_array()
+            .context("habits is not a list")?
+            .iter()
+            .map(|occurrence| {
+                Ok((
+                    id(occurrence, "habit")?,
+                    occurrence
+                        .get("due_at")
+                        .and_then(|at| at.as_i64())
+                        .context("missing due_at")?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?,
+    };
     Ok(DeliveryEntry {
         delivery: id(value, "delivery")?,
         binding: Binding {
@@ -395,6 +422,7 @@ fn decode(value: &serde_json::Value) -> Result<DeliveryEntry> {
             observer: id(value, "observer")?,
             collection: triblespace::core::collection::records::CollectionHandle::new(collection),
             events,
+            habits,
         },
         report: text(value, "report")?,
         claimed_at: value
@@ -427,6 +455,7 @@ mod tests {
                 observer: binding.persona,
                 collection: triblespace::core::collection::records::CollectionHandle::new([3; 32]),
                 events: vec![*ufoid(), *ufoid()],
+                habits: Vec::new(),
             },
             report: "News: two\nlines π\n".to_owned(),
             claimed_at: 42,
@@ -586,6 +615,33 @@ mod tests {
                 Settlement::Settled
             );
         }
+    }
+
+    /// A habit-only offer keeps each due occurrence's exact (habit, due_at)
+    /// pair, two occurrences of one habit as two, and reads them back; the
+    /// old files with no "habits" key (the next test) present none.
+    #[test]
+    fn a_habit_only_offer_keeps_each_occurrence_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let persona = *ufoid();
+        let ledger = ledger(dir.path(), persona);
+        let a = binding(*ufoid(), persona);
+        let habit = *ufoid();
+        let mut offered = entry(&a);
+        offered.claim.events.clear();
+        offered.claim.habits = vec![(habit, 1_000), (habit, 1_002)];
+        ledger.offer(&offered).unwrap();
+        let stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(ledger.file(offered.delivery)).unwrap()).unwrap();
+        assert_eq!(stored["events"], serde_json::json!([]));
+        assert_eq!(
+            stored["habits"],
+            serde_json::json!([
+                { "habit": hex(habit), "due_at": 1_000 },
+                { "habit": hex(habit), "due_at": 1_002 },
+            ])
+        );
+        assert_eq!(ledger.get(offered.delivery).unwrap(), Some(offered));
     }
 
     /// A ledger file written before runs could be absent, with the run as

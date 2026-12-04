@@ -78,7 +78,22 @@ struct Inner {
     authority: Arc<dyn DeliveryAuthority>,
     ledger_dir: PathBuf,
     poll_interval: std::time::Duration,
+    habit_root: Option<triblespace::core::collection::records::CollectionHandle>,
     state: Mutex<Hub>,
+}
+
+/// A host's choices for its delivery endpoint. The default is the passive
+/// owner.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DeliveryOptions {
+    /// Offer due habits through each bound stream's claim, evaluating only
+    /// the Habit collection with exactly this handle (the host policy's
+    /// trusted habit root, verified by the host for the binding's workspace
+    /// and recipient). `None`, the default, keeps every owner passive. A host
+    /// decision, never a client's: evaluating a habit runs its condition
+    /// (`sh -c`, even for `every` and `daily at`) in the host process. When
+    /// the binding's workspace routes Habit elsewhere, no habit is evaluated.
+    pub habit_root: Option<triblespace::core::collection::records::CollectionHandle>,
 }
 
 #[derive(Default)]
@@ -131,11 +146,20 @@ pub struct HeldDelivery {
 
 impl Delivery {
     pub fn new(authority: Arc<dyn DeliveryAuthority>, ledger_dir: PathBuf) -> Self {
+        Self::with_options(authority, ledger_dir, DeliveryOptions::default())
+    }
+
+    pub fn with_options(
+        authority: Arc<dyn DeliveryAuthority>,
+        ledger_dir: PathBuf,
+        options: DeliveryOptions,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 authority,
                 ledger_dir,
                 poll_interval: std::time::Duration::from_millis(250),
+                habit_root: options.habit_root,
                 state: Mutex::new(Hub::default()),
             }),
         }
@@ -523,7 +547,8 @@ impl Delivery {
             &crate::orient::delivery::OwnerOptions {
                 poll_interval: self.inner.poll_interval,
                 run_for: None,
-                evaluate_habits: false,
+                evaluate_habits: self.inner.habit_root.is_some(),
+                habit_root: self.inner.habit_root,
             },
             &self.inner.ledger_dir,
             crate::orient::delivery::OwnerStop::Cancel(cancel),

@@ -604,6 +604,7 @@ fn claim_crash_child() {
             poll_interval: Duration::from_millis(10),
             run_for: Some(Duration::from_secs(30)),
             evaluate_habits: false,
+            habit_root: None,
         },
         &path("owners"),
         crate::orient::delivery::OwnerStop::Signals,

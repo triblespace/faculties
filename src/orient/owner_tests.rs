@@ -285,6 +285,7 @@ pub(crate) fn library_owner(
             poll_interval: Duration::from_millis(10),
             run_for,
             evaluate_habits,
+            habit_root: None,
         },
         &fixture.path("owners"),
         stop,
