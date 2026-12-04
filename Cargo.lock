@@ -12335,6 +12335,7 @@ dependencies = [
  "anybytes",
  "arbitrary",
  "arrayvec",
+ "aws-lc-rs",
  "base64 0.22.1",
  "blake3",
  "bytemuck",
