@@ -92,8 +92,12 @@ def current(directory, addr, c, wrapper, adapter):
     policy_bytes = private_bytes(directory / "delivery-policy.json")
     policy = parse(policy_bytes)
     grant = read(directory / "delivery-grant.json")
-    require(set(policy) == {"provider", "expected_signer", "workspace", "persona",
-                           "receipt_root", "owner_dir", "pause_files", "adapter"})
+    required = {"provider", "expected_signer", "workspace", "persona",
+                "receipt_root", "owner_dir", "pause_files", "adapter"}
+    require(set(policy) in (required, required | {"trusted_habit_root"}))
+    if "trusted_habit_root" in policy:
+        root = policy["trusted_habit_root"]
+        require(isinstance(root, str) and re.fullmatch("[0-9a-f]{64}", root))
     require(set(grant) == {"policy_sha256", "binding", "workspace", "persona", "run",
                            "conversation", "credential_digest"})
     require(policy["provider"] == "codex-app-server" and

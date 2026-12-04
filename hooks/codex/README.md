@@ -151,7 +151,10 @@ transport module), `binding` (legacy route), `socket`, `codex_home`,
 array). Stars also requires its exact `mute` marker. All paths are absolute.
 Use the same paths as the owning direct-binding installation. A muted Stars
 notice produces no native acceptance. The node policy's separate `adapter`
-field names the executing `node_delivery.py`.
+field names the executing `node_delivery.py`. Omit `trusted_habit_root` for
+passive operation. When present it must be exactly 64 lowercase hexadecimal
+digits and is covered by the grant's SHA-256 over the full policy file.
+The node owns habit selection.
 
 The portable provider pins both installed wrapper byte digests. The wrapper
 loads only its pinned transport bytes. A new host release requires independent

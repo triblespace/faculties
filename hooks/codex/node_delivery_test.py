@@ -198,6 +198,27 @@ class ProviderTest(unittest.TestCase):
         self.assertEqual(self.invoke()["status"], "refused")
         self.assertFalse(self.entry.exists())
 
+    def test_optional_trusted_habit_root_is_bound_to_exact_policy(self):
+        with self.peer():
+            ack = self.invoke()
+        self.assertEqual(ack["status"], "accepted")
+        policy = self.root / "delivery-policy.json"
+        grant = self.root / "delivery-grant.json"
+        write(policy, {**self.p, "trusted_habit_root": "ab" * 32})
+        self.assertEqual(self.invoke("lookup")["status"], "refused")
+        write(grant, {**self.grant, "policy_sha256": hashlib.sha256(policy.read_bytes()).hexdigest()})
+        self.assertEqual(self.invoke("lookup"), ack)
+        for value in (None, 42, False, "", "ab" * 31, "ab" * 33, "AB" * 32, "zz" * 32):
+            with self.subTest(value=value):
+                write(policy, {**self.p, "trusted_habit_root": value})
+                write(grant, {**self.grant, "policy_sha256": hashlib.sha256(policy.read_bytes()).hexdigest()})
+                self.assertEqual(self.invoke("lookup")["status"], "refused")
+        for changed in ({**self.p, "trusted_habit_roots": []},
+                        {k: v for k, v in self.p.items() if k != "receipt_root"}):
+            write(policy, changed)
+            write(grant, {**self.grant, "policy_sha256": hashlib.sha256(policy.read_bytes()).hexdigest()})
+            self.assertEqual(self.invoke("lookup")["status"], "refused")
+
     def test_corrupt_state_and_unresolved_legacy_block_before_socket(self):
         write(self.entry, None)
         self.assertEqual(self.invoke()["status"], "refused")
