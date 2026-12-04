@@ -62,6 +62,10 @@ struct Owner {
 }
 
 fn start(f: &Fixture, binding: &Binding, refuse: bool) -> Owner {
+    start_with(f, binding, refuse, false)
+}
+
+fn start_with(f: &Fixture, binding: &Binding, refuse: bool, evaluate_habits: bool) -> Owner {
     let (offers, received) = mpsc::channel();
     let cancel = OwnerCancel::new();
     let admitted = Arc::new(Mutex::new(0));
@@ -90,7 +94,7 @@ fn start(f: &Fixture, binding: &Binding, refuse: bool) -> Owner {
             &OwnerOptions {
                 poll_interval: Duration::from_millis(10),
                 run_for: Some(Duration::from_secs(30)),
-                evaluate_habits: false,
+                evaluate_habits,
             },
             &owners,
             OwnerStop::Cancel(stop),
@@ -602,6 +606,119 @@ fn a_runless_binding_confirms_only_its_own_delivery() {
     owner.cancel.cancel();
     assert_eq!(owner.thread.join().unwrap().unwrap(), OwnerExit::Stopped);
     assert_eq!(f.receipts(), vec![Some(f.ada)]);
+}
+
+/// An `every 2s` intention addressed to ada, completed just now, so it falls
+/// due on the owner's clock about two seconds after arm. Returns its id.
+fn commit_cooling_habit(f: &Fixture, persona: Id) -> Id {
+    use crate::{collection_names, schemas, storage};
+    let signer = storage::load_signer(&f.pile, Some(&f.key)).unwrap();
+    let mut store = storage::open_pile_strict_as(&f.pile, signer.verifying_key()).unwrap();
+    let habits = collection_names::open_configured(
+        &mut store,
+        schemas::habit::DEFAULT_SCOPE_ID,
+        signer.verifying_key(),
+    )
+    .unwrap();
+    let (mut fragment, habit) = crate::habits::habit_fragment(
+        "scratch-stretch",
+        "every 2s",
+        "stand up and stretch",
+        None,
+        &[],
+        &[persona],
+    )
+    .unwrap();
+    let (done, _) =
+        crate::habits::completion_fragment(habit, crate::clock::point_now().unwrap()).unwrap();
+    fragment += done;
+    store.commit(habits, &signer, fragment).unwrap();
+    store.close().unwrap();
+    habit
+}
+
+/// Every habit receipt in the private collection naming this intention.
+fn habit_receipts(f: &Fixture, habit: Id) -> usize {
+    use crate::{collection_names, schemas, storage};
+    let signer = storage::load_signer(&f.pile, Some(&f.key)).unwrap();
+    let mut store = storage::open_pile_strict_as(&f.pile, signer.verifying_key()).unwrap();
+    let collection = store
+        .collection(
+            schemas::orient::RECEIPT_COLLECTION_NAME,
+            collection_names::private_policy(signer.verifying_key()),
+        )
+        .unwrap();
+    let snapshot = store.snapshot().unwrap();
+    let (facts, _) = storage::read_fact_collection(collection, &snapshot).unwrap();
+    let count = triblespace::macros::find!(
+        receipt: Id,
+        triblespace::macros::pattern!(&facts, [{ ?receipt @ crate::schemas::orient::presentation::habit: &habit }])
+    )
+    .count();
+    drop(facts);
+    drop(snapshot);
+    store.close().unwrap();
+    count
+}
+
+/// A bound conversation with a due intention and no other news gets exactly
+/// one delivery carrying it, on the owner's own clock, presented only by its
+/// confirmation, and not a second time while the same occurrence stays due.
+#[test]
+fn a_due_habit_reaches_a_claimed_owner_once_through_its_confirmation() {
+    let f = Fixture::new();
+    // The group message is already presented: the habit is the only news.
+    f.commit_receipts(super::owner_tests::main_receipt(f.event));
+    let habit = commit_cooling_habit(&f, f.ada);
+    let a = binding(f.ada);
+    let owner = start_with(&f, &a, false, true);
+    let (offer, accept) = owner
+        .offers
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the due habit is delivered within its cadence");
+    assert!(
+        offer.report.contains("stand up and stretch"),
+        "{}",
+        offer.report
+    );
+    assert!(
+        offer.events.is_empty(),
+        "a habit occurrence has no event id"
+    );
+    let entry = ledger(&f, f.ada).get(offer.delivery).unwrap().unwrap();
+    assert_eq!(entry.state, DeliveryState::Offered);
+    // The durable offer names the occurrence it will receipt.
+    let file = ledger(&f, f.ada)
+        .dir()
+        .join(format!("{:x}.json", offer.delivery));
+    let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    let named = stored["habits"]
+        .as_array()
+        .expect("the offer names its habits");
+    assert_eq!(named.len(), 1, "{stored}");
+    assert_eq!(
+        named[0]["habit"].as_str(),
+        Some(format!("{habit:x}").as_str())
+    );
+    assert_eq!(
+        habit_receipts(&f, habit),
+        0,
+        "nothing Presented before confirmation"
+    );
+
+    assert_eq!(settle(&f, &a, offer.delivery).unwrap(), Settlement::Settled);
+    accept.send(()).unwrap();
+    assert_eq!(
+        habit_receipts(&f, habit),
+        1,
+        "presented by the confirmation"
+    );
+    // The same occurrence stays due (nobody marked it done) but is not news
+    // again: past a full cadence and the 60 s sweep's share, nothing more.
+    assert!(owner.offers.recv_timeout(Duration::from_secs(5)).is_err());
+    owner.cancel.cancel();
+    assert_eq!(owner.thread.join().unwrap().unwrap(), OwnerExit::Stopped);
+    assert!(f.receipts().len() == 1, "the message receipt is untouched");
 }
 
 /// `orient wait --stream` exactly as main d378cfc4 runs it (cli.rs there):
