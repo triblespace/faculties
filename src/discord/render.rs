@@ -394,6 +394,13 @@ pub fn exclusive_voice(
             period.period, period.lines
         );
         let line = match (&period.applied, period.end > now) {
+            (None, true) if !period.behind.is_empty() => format!(
+                "requested: channel {} for {whom} until {}, pending behind the period of {} \
+                 that holds the channel now {tail}",
+                period.channel_id,
+                time(period.end),
+                period.behind.join(", "),
+            ),
             (None, true) => format!(
                 "requested: channel {} for {whom} until {}, pending: no discord live has applied \
                  it yet, so voice there is still shared {tail}",

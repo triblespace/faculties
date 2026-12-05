@@ -257,15 +257,16 @@ impl Faculty for Discord {
                     &args.persona,
                     end,
                 )?;
+                let mut notes = Vec::new();
                 if let Some(wait) = args.wait_secs.filter(|wait| *wait > 0) {
-                    period = self.operations.wait_exclusive_applied(
+                    (period, notes) = self.operations.wait_exclusive_applied(
                         period.period,
                         std::time::Duration::from_secs(wait.min(300)),
                     )?;
                 }
                 render::exclusive_voice(
                     &[period],
-                    &[],
+                    &notes,
                     defaulted.then_some(super::cli::DEFAULT_EXCLUSIVE),
                     out,
                 )

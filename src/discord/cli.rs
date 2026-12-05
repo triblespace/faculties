@@ -493,10 +493,16 @@ pub fn execute(mut cli: Cli, out: &mut Out<'_>) -> Result<()> {
                 .transpose()
                 .context("invalid --wait duration")?;
             let mut period = operations.request_exclusive_voice(&channel_id, &persona, end)?;
+            let mut notes = Vec::new();
             if let Some(wait) = wait {
-                period = operations.wait_exclusive_applied(period.period, wait)?;
+                (period, notes) = operations.wait_exclusive_applied(period.period, wait)?;
             }
-            render::exclusive_voice(&[period], &[], defaulted.then_some(DEFAULT_EXCLUSIVE), out)
+            render::exclusive_voice(
+                &[period],
+                &notes,
+                defaulted.then_some(DEFAULT_EXCLUSIVE),
+                out,
+            )
         }
         CommandMode::Exclusive {
             command:

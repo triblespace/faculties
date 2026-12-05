@@ -801,25 +801,16 @@ impl Discord {
             utterance.started(),
         )?;
         let exclusive = self.line_audience(&channel, Some(anchor), utterance.started())?;
-        let mut fragment = match &exclusive {
-            None => discord_model::utterance_fragment(
-                &channel,
-                &utterance.user.to_string(),
-                utterance.started(),
-                &utterance.transcript,
-                (!utterance.wav.is_empty()).then(|| utterance.wav.clone()),
-                utterance.attachment,
-            )?,
-            Some(exclusive) => discord_model::exclusive_utterance_fragment(
-                &channel,
-                &utterance.user.to_string(),
-                utterance.started(),
-                &utterance.transcript,
-                (!utterance.wav.is_empty()).then(|| utterance.wav.clone()),
-                utterance.attachment,
-                exclusive,
-            )?,
-        };
+        let mut fragment = discord_model::utterance_line_fragment(
+            &channel,
+            &utterance.user.to_string(),
+            utterance.started(),
+            &utterance.transcript,
+            (!utterance.wav.is_empty()).then(|| utterance.wav.clone()),
+            utterance.attachment,
+            exclusive.as_ref(),
+            Some(self.storage().publisher()?),
+        )?;
         fragment += discord_model::intake_fragment(&channel, floor)?;
         self.storage().publish(
             fragment,
@@ -880,19 +871,15 @@ impl Discord {
         let user = sentence.user.to_string();
         let anchor = discord_model::utterance_id(&channel, &user, start)?;
         let exclusive = self.line_audience(&channel, Some(anchor), start)?;
-        let mut fragment = match &exclusive {
-            None => {
-                discord_model::sentence_fragment(&channel, &user, start, heard, &sentence.text)?
-            }
-            Some(exclusive) => discord_model::exclusive_sentence_fragment(
-                &channel,
-                &user,
-                start,
-                heard,
-                &sentence.text,
-                exclusive,
-            )?,
-        };
+        let mut fragment = discord_model::sentence_line_fragment(
+            &channel,
+            &user,
+            start,
+            heard,
+            &sentence.text,
+            exclusive.as_ref(),
+            Some(self.storage().publisher()?),
+        )?;
         fragment += discord_model::intake_fragment(&channel, floor)?;
         self.storage().publish(
             fragment,
@@ -917,23 +904,15 @@ impl Discord {
         let channel = change.channel.to_string();
         let exclusive = self.line_audience(&channel, None, change.seen())?;
         let user = change.user.to_string();
-        let mut fragment = match &exclusive {
-            None => discord_model::presence_fragment(
-                &channel,
-                &user,
-                change.name.as_deref(),
-                change.presence,
-                change.seen(),
-            )?,
-            Some(exclusive) => discord_model::exclusive_presence_fragment(
-                &channel,
-                &user,
-                change.name.as_deref(),
-                change.presence,
-                change.seen(),
-                exclusive,
-            )?,
-        };
+        let mut fragment = discord_model::presence_line_fragment(
+            &channel,
+            &user,
+            change.name.as_deref(),
+            change.presence,
+            change.seen(),
+            exclusive.as_ref(),
+            Some(self.storage().publisher()?),
+        )?;
         fragment += discord_model::intake_fragment(&channel, floor)?;
         self.storage().publish(
             fragment,
@@ -980,6 +959,7 @@ impl Discord {
     /// cannot be read whole. The period applied, if any.
     pub fn apply_exclusive_voice(&self, channel: &str, publisher: &str) -> Result<Option<Id>> {
         discord_model::validate_snowflake(publisher).context("the publisher's bot user id")?;
+        let writer = self.storage().publisher()?;
         self.storage().with_session(|session| {
             let now = crate::clock::now()?;
             let key = now.to_tai_duration().total_nanoseconds();
@@ -988,7 +968,8 @@ impl Discord {
             else {
                 return Ok(None);
             };
-            let (fragment, _) = discord_model::exclusive_applied_fragment(period, publisher, now)?;
+            let (fragment, _) =
+                discord_model::exclusive_applied_fragment(period, publisher, writer, now)?;
             session.commit(
                 fragment,
                 format!("discord: applied exclusive voice period {period:X} in channel {channel}"),
@@ -1249,6 +1230,7 @@ impl Discord {
                 end,
                 ended_by: Vec::new(),
                 applied: None,
+                behind: Vec::new(),
                 lines: 0,
             })
         })
@@ -1311,6 +1293,7 @@ impl Discord {
                     end: now,
                     ended_by: vec![end_record],
                     applied: applied_by(&session.facts, &session.reader, &period),
+                    behind: Vec::new(),
                     lines: 0,
                 })
                 .collect())
@@ -1324,18 +1307,23 @@ impl Discord {
     /// Wait up to `timeout` for a `discord live` to apply the exclusive
     /// period `period`, reading its status twice a second; the period as it
     /// stands when it is applied, has ended, or the time is up (still
-    /// pending: `applied` is None). Speak only once it is applied.
-    pub fn wait_exclusive_applied(&self, period: Id, timeout: Duration) -> Result<ExclusiveVoice> {
+    /// pending: `applied` is None), with the last read's notes on what it
+    /// could not load. Speak only once it is applied.
+    pub fn wait_exclusive_applied(
+        &self,
+        period: Id,
+        timeout: Duration,
+    ) -> Result<(ExclusiveVoice, Vec<String>)> {
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            let (periods, _) = self.exclusive_voice_periods()?;
+            let (periods, notes) = self.exclusive_voice_periods()?;
             let current = periods
                 .into_iter()
                 .find(|candidate| candidate.period == period)
                 .ok_or_else(|| anyhow!("exclusive voice period {period:X} is not readable"))?;
             let ended = current.end <= crate::clock::now()?;
             if current.applied.is_some() || ended || std::time::Instant::now() >= deadline {
-                return Ok(current);
+                return Ok((current, notes));
             }
             std::thread::sleep(Duration::from_millis(500));
         }
@@ -1354,7 +1342,23 @@ impl Discord {
                 &unread_relations,
             ));
             let mut exclusive = Vec::new();
-            for period in discord_model::exclusive_periods(&session.facts) {
+            let all = discord_model::exclusive_periods(&session.facts);
+            let now = crate::clock::tai_nanoseconds_now()?;
+            for period in all.clone() {
+                let behind: Vec<String> = if period.applied_at.is_none() {
+                    all.iter()
+                        .filter(|other| {
+                            other.id != period.id
+                                && other.channel_id == period.channel_id
+                                && other.applied_at.is_some()
+                                && other.end > now
+                        })
+                        .flat_map(|other| other.recipients.iter())
+                        .map(|id| person_label(&reader, &relations, *id))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let id = period.id;
                 let lines = [
                     discord::kind_exclusive_message,
@@ -1386,6 +1390,7 @@ impl Discord {
                     start: epoch_of(period.start),
                     end: epoch_of(period.end),
                     applied: applied_by(&session.facts, &session.reader, &period),
+                    behind,
                     ended_by: period.ended_by.into_iter().collect(),
                     lines,
                 });
@@ -1440,6 +1445,9 @@ pub struct ExclusiveVoice {
     /// When a `discord live` first applied it and the bot user ids of the
     /// publishers that did; None while it is only requested (pending).
     pub applied: Option<(Epoch, Vec<String>)>,
+    /// While it is pending: who holds the channel's applied period that
+    /// stands now, if one does (it waits behind it).
+    pub behind: Vec<String>,
     /// Lines `discord live` published in it, as far as this read sees.
     pub lines: usize,
 }
@@ -1751,6 +1759,16 @@ impl DiscordStorage<'_> {
     #[cfg(test)]
     fn view(&self) -> Result<CollectionView> {
         self.with_session(|session| Ok(session.view()))
+    }
+
+    /// This writer's [`discord::publisher`] id, from the signing key it
+    /// writes with ([`discord_model::publisher_id`]).
+    fn publisher(&self) -> Result<Id> {
+        self.storage.with_store(|_, signer, _| {
+            Ok(discord_model::publisher_id(
+                signer.verifying_key().as_bytes(),
+            ))
+        })
     }
 
     /// Append `fragment` without reading the collection: what intake hears
@@ -5983,7 +6001,8 @@ mod tests {
     }
 
     /// A request by `requester` in `channel` from `from` to `to` minutes,
-    /// applied by [`PUBLISHER`] at `applied` minutes when given.
+    /// applied by [`PUBLISHER`], writing with `discord`'s key, at `applied`
+    /// minutes when given.
     fn requested(
         discord: &Discord,
         now: Epoch,
@@ -6004,9 +6023,13 @@ mod tests {
             .publish(request, "request".to_owned())
             .unwrap();
         if let Some(at) = applied {
-            let (fragment, _) =
-                discord_model::exclusive_applied_fragment(period, PUBLISHER, minutes_from(now, at))
-                    .unwrap();
+            let (fragment, _) = discord_model::exclusive_applied_fragment(
+                period,
+                PUBLISHER,
+                discord.storage().publisher().unwrap(),
+                minutes_from(now, at),
+            )
+            .unwrap();
             discord
                 .storage()
                 .publish(fragment, "applied".to_owned())
@@ -6022,10 +6045,11 @@ mod tests {
 
     /// `discord live` publishes what it hears, half-hears and sees in a voice
     /// channel during an applied exclusive period as notifying the requester
-    /// only: a line that began in the period stays exclusive although it is
-    /// published after the end (a late line keeps its recipients); one that
-    /// began after the end (taken as no earlier than when the end was
-    /// written) is shared again, as is everything in another channel. An
+    /// only, each line stamped with this publisher's id. A line that began in
+    /// the period but is published after the end spans a change of holder
+    /// (held, then shared): it is withheld, an exclusive line naming nobody.
+    /// One that began after the end (taken as no earlier than when the end
+    /// was written) is shared again, as is everything in another channel. An
     /// exclusive line carries no `archive::kind_message` or
     /// `kind_heard_sentence`, so an older reader never takes it for an
     /// ordinary one.
@@ -6092,8 +6116,30 @@ mod tests {
         let exclusive = lines_tagged(&discord, discord::kind_exclusive_message);
         let plain = lines_tagged(&discord, archive::kind_message);
         let only = BTreeSet::from([kit]);
-        assert_eq!(exclusive.get("began in the period"), Some(&only));
+        assert_eq!(
+            exclusive.get("began in the period"),
+            Some(&BTreeSet::new()),
+            "published after the end: withheld, never shared"
+        );
         assert_eq!(exclusive.get(""), Some(&only), "the join in the period");
+        let view = discord.storage().view().unwrap();
+        let publisher = discord.storage().publisher().unwrap();
+        for tag in [
+            discord::kind_exclusive_message,
+            discord::kind_exclusive_sentence,
+        ] {
+            for line in find!(
+                line: Id,
+                pattern!(&view.facts, [{ ?line @ metadata::tag: &tag }])
+            ) {
+                let stamped: Vec<Id> = find!(
+                    p: Id,
+                    pattern!(&view.facts, [{ line @ discord::publisher: ?p }])
+                )
+                .collect();
+                assert_eq!(stamped, vec![publisher], "each line names its publisher");
+            }
+        }
         assert_eq!(
             lines_tagged(&discord, discord::kind_exclusive_sentence).get("half in the period"),
             Some(&only)
@@ -6115,8 +6161,8 @@ mod tests {
         }
         assert_eq!(
             discord.exclusive_voice_periods().unwrap().0[0].lines,
-            3,
-            "an utterance, a join and a sentence were published in the period"
+            2,
+            "a join and a sentence were published for the period"
         );
     }
 
@@ -6314,42 +6360,80 @@ mod tests {
         assert!(lines_tagged(&discord, discord::kind_heard_sentence).is_empty());
     }
 
-    /// A hands over to B: A's sentence is stamped for A; A's period ends;
-    /// B's is applied before A's final is published. The final began in A's
-    /// period, so it is A's alone: B never gets A's text.
+    /// A hands over to B while somebody speaks on: the utterance's sentence,
+    /// heard while A held the channel, is A's; A's period ends and B's is
+    /// applied before the final is published. The final spans both holders
+    /// and nobody held the whole of it, so it is withheld (never A's, whose
+    /// period it outlived, nor B's, who never held its beginning): B gets
+    /// nothing of A's text, and A nothing said in B's time. What begins
+    /// after B's period is applied is B's.
     #[test]
-    fn a_final_published_after_a_handover_stays_with_the_first_holder() {
+    fn an_utterance_continuing_across_a_handover_is_withheld() {
         let directory = tempfile::tempdir().unwrap();
         let discord = scratch_discord(&directory);
         let voice = 100000000000000808u64;
+        let speaker = 100000000000000811;
         let (a, b) = (Id::new([7; 16]).unwrap(), Id::new([8; 16]).unwrap());
         let now = crate::clock::now().unwrap();
         let at = |m| minutes_from(now, m);
         let first = requested(&discord, now, voice, a, (-60, 60), Some(-60));
         discord
-            .observe_sentence(
-                &half(voice, 100000000000000811, at(-30), at(-25), "a's half"),
-                1 << 60,
-            )
+            .observe_sentence(&half(voice, speaker, at(-2), at(-1), "a's half"), 1 << 60)
             .unwrap();
-        let (end, _) = discord_model::exclusive_end_fragment([first], at(-20), at(-20)).unwrap();
+        let (end, _) = discord_model::exclusive_end_fragment([first], at(0), at(0)).unwrap();
         discord.storage().publish(end, "end".to_owned()).unwrap();
-        requested(&discord, now, voice, b, (-15, 60), Some(-15));
+        requested(&discord, now, voice, b, (0, 60), Some(0));
         discord
-            .observe_utterance(
-                &spoken(voice, 100000000000000811, at(-30), "a's whole"),
-                1 << 60,
-            )
+            .observe_utterance(&spoken(voice, speaker, at(-2), "a's half, and on"), 1 << 60)
             .unwrap();
-        let only_a = BTreeSet::from([a]);
+        let later = crate::clock::now().unwrap() + hifitime::Duration::from_seconds(1.0);
+        discord
+            .observe_utterance(&spoken(voice, speaker, later, "b's"), 1 << 60)
+            .unwrap();
         assert_eq!(
             lines_tagged(&discord, discord::kind_exclusive_sentence).get("a's half"),
-            Some(&only_a)
+            Some(&BTreeSet::from([a]))
         );
+        let finals = lines_tagged(&discord, discord::kind_exclusive_message);
         assert_eq!(
-            lines_tagged(&discord, discord::kind_exclusive_message).get("a's whole"),
-            Some(&only_a)
+            finals.get("a's half, and on"),
+            Some(&BTreeSet::new()),
+            "withheld: it crossed the handover"
         );
+        assert_eq!(finals.get("b's"), Some(&BTreeSet::from([b])));
+        assert!(lines_tagged(&discord, archive::kind_message).is_empty());
+    }
+
+    /// A's period ends while somebody speaks on: the final spans held and
+    /// shared time, so it is withheld rather than shared (its sentence was
+    /// A's alone) or given to A (it outlived her period).
+    #[test]
+    fn an_utterance_continuing_past_the_end_is_withheld_not_shared() {
+        let directory = tempfile::tempdir().unwrap();
+        let discord = scratch_discord(&directory);
+        let voice = 100000000000000812u64;
+        let speaker = 100000000000000811;
+        let a = Id::new([7; 16]).unwrap();
+        let now = crate::clock::now().unwrap();
+        let at = |m| minutes_from(now, m);
+        let period = requested(&discord, now, voice, a, (-60, 60), Some(-60));
+        discord
+            .observe_sentence(&half(voice, speaker, at(-2), at(-1), "held"), 1 << 60)
+            .unwrap();
+        let (end, _) = discord_model::exclusive_end_fragment([period], at(0), at(0)).unwrap();
+        discord.storage().publish(end, "end".to_owned()).unwrap();
+        discord
+            .observe_utterance(
+                &spoken(voice, speaker, at(-2), "held, then shared"),
+                1 << 60,
+            )
+            .unwrap();
+        assert_eq!(
+            lines_tagged(&discord, discord::kind_exclusive_message).get("held, then shared"),
+            Some(&BTreeSet::new())
+        );
+        assert!(lines_tagged(&discord, archive::kind_message).is_empty());
+        assert!(lines_tagged(&discord, discord::kind_heard_sentence).is_empty());
     }
 
     /// Once an utterance has an exclusive observation, the publisher never
@@ -6477,12 +6561,12 @@ mod tests {
             requested.applied, None,
             "pending until a publisher applies it"
         );
-        let waited = discord
+        let (waited, _) = discord
             .wait_exclusive_applied(requested.period, Duration::from_millis(10))
             .unwrap();
         assert_eq!(waited.applied, None, "nobody applied it in time");
         discord.apply_exclusive_voice(channel, PUBLISHER).unwrap();
-        let waited = discord
+        let (waited, _) = discord
             .wait_exclusive_applied(requested.period, Duration::from_secs(5))
             .unwrap();
         assert!(waited.applied.is_some());

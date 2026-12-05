@@ -499,12 +499,16 @@ output says when the default was used). One period stands in a channel at a
 time: a channel with a request still standing refuses another.
 
 A request is **requested** (pending) until the `discord live` that joins the
-channel applies it: the first time it reads the request it writes an applied
-record naming the period, its bot user and when. Only then is the period
+channel applies it: once its hearing is ready (the transcriber loaded), the
+first time it reads the request it writes an applied record naming the
+period, its bot user, its publisher id and when. Only then is the period
 **active**: `status` says so, by which publisher and since when, and
-`--wait`/`wait_secs` waits for it. Speak once it is active. Until then voice
-there is still shared, and others are told only that it was requested. After
-its end (or `end`) it is **ended**.
+`--wait`/`wait_secs` waits for it (and still shows any unread notes). Speak
+once it is active. Until then voice there is still shared, and others are
+told only that it was requested; a request waiting behind another holder's
+applied period is told as pending behind it, never as shared. After its end
+(or `end`) it is **ended**. Status and notices are the reader's snapshot: an
+Orient that has not yet read a later request or record says what it has.
 
 While a period is active, `discord live` publishes each utterance, each
 sentence finished while the speaker goes on, and each join or leave in that
@@ -517,15 +521,20 @@ notifies only P from A until T") and one once it ends (which says the channel
 said. The channel id is the name the notices give: the discord collection
 records no channel names.
 
-Which lines are whose:
+Which lines are whose. A line's audience is whoever held the channel over its
+whole span, from when it began to when it was published:
 
-- A line that began while an applied period stood is that period's
-  recipients', even when it is published after the period ended: a late line
-  keeps its recipients, and a later holder never gets it.
-- A line that began before the period was applied but is published after
-  (somebody was mid-sentence when it was applied) is **withheld**: published
-  as an exclusive line that names nobody, so no Orient notifies anyone of it.
-  It is never shared and never given to the newcomer.
+- A line that began and was published while one applied period stood is that
+  period's recipients'. A late reader still gets only them.
+- A line whose span crosses a change of holder (it began before a period was
+  applied, or was published after the period ended, or both, A's end and B's
+  start included) is **withheld**: published as an exclusive line that names
+  nobody, so no Orient notifies anyone of it. It is never shared, never given
+  to the newcomer, and never given to the earlier holder for what was said in
+  the newcomer's time. Capture records no trustworthy end of an utterance, so
+  publication bounds the span: a final published after its holder's period
+  ended is withheld even if the words were spoken before (its sentences,
+  published in time, stay the holder's).
 - An utterance keeps the audience of its first exclusive observation: its
   later sentences and its final are narrowed to it, and are never published
   as ordinary messages, a restart included. Orient takes the intersection
@@ -539,6 +548,26 @@ Which lines are whose:
 Per-line recipients protect a line's late delivery only once capture had the
 period: what `discord live` published before it applied a request (or before
 the request reached its host) was published shared, and stays so.
+
+One `discord live` per guild is the supported deployment (one service on one
+host joins the voice channel); a second publisher is unsupported. Each line
+and each applied record names its publisher: an id derived from the signing
+key of the pile it writes with, so publishers on other hosts or keys differ.
+Orient holds the deployment to that in data, never widening: an exclusive line
+is presented only when the one publisher that applied each period it names
+published it (a line from any other publisher, or in a period two publishers
+applied, notifies nobody; one whose period this reader cannot see applied yet
+waits until it can), and an ordinary voice line (utterance, sentence, join or
+leave) that began in a channel while an applied period stood there is
+presented to nobody, since that period's publisher publishes only exclusive
+lines there. What the data cannot show: two processes on the same host with
+the same key are one publisher to a reader, and a reader that already
+presented an ordinary line before it saw the period cannot take that back.
+What keeps that from happening is the single service unit (systemd runs one
+instance; a restart stops the old process before the new one joins), not
+anything a reader checks. Lines are matched across processes by when the
+utterance began as capture stamped it, so an independent capture of the same
+speech is a different line.
 
 What it does not change: Discord membership, `discord read` and the pile are
 the same for every reader, and the requester's own context goes into the

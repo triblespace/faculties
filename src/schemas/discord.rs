@@ -200,6 +200,17 @@ pub mod discord {
         /// Minted with `trible genid` on 2026-12-05:
         /// `14A0AFF59DC2A5D34FA815F450FE7A55`.
         "14A0AFF59DC2A5D34FA815F450FE7A55" as pub ended_at: NsTAIInterval;
+        /// The `discord live` that published a voice line, or applied an
+        /// exclusive voice period ([`kind_exclusive_voice_applied`]): an id
+        /// derived from the pile signing key it writes with, so the one
+        /// publisher a deployment runs per guild keeps it across restarts
+        /// and any other writer has another. A reader presents an exclusive
+        /// line only when its publisher is the one that applied each of its
+        /// periods.
+        ///
+        /// Minted with `trible genid` on 2026-12-05:
+        /// `6BB13C6D2A67FF13AFD9193FA1B59428`.
+        "6BB13C6D2A67FF13AFD9193FA1B59428" as pub publisher: GenId;
     }
 
     /// Root id for describing the Discord protocol in metadata.
@@ -414,9 +425,9 @@ pub mod discord {
     #[allow(non_upper_case_globals)]
     pub const kind_exclusive_voice_end: Id = id_hex!("1076B8962B73439176303DB93027DB73");
     /// Tag for a publisher's acknowledgement of an exclusive voice period:
-    /// the `discord live` whose bot is [`user`] applied the
+    /// the `discord live` [`publisher`] (whose bot is [`user`]) applied the
     /// [`exclusive_period`] at `metadata::created_at`, the first time it read
-    /// the request. A request is pending until a period has one; only from
+    /// the request once its hearing was ready. A request is pending until a period has one; only from
     /// then on does a publisher publish lines for its recipients, and only
     /// one applied period stands in a channel at a time (a later request
     /// stays pending until it ends).

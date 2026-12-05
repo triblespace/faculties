@@ -168,13 +168,14 @@ pub fn utterance_fragment(
     wav: Option<Vec<u8>>,
     attachment: Option<Id>,
 ) -> Result<Fragment> {
-    utterance_fragment_for(
+    utterance_line_fragment(
         channel_external_id,
         user_external_id,
         start,
         transcript,
         wav,
         attachment,
+        None,
         None,
     )
 }
@@ -193,7 +194,7 @@ pub fn exclusive_utterance_fragment(
     attachment: Option<Id>,
     exclusive: &ExclusiveRecipients,
 ) -> Result<Fragment> {
-    utterance_fragment_for(
+    utterance_line_fragment(
         channel_external_id,
         user_external_id,
         start,
@@ -201,10 +202,14 @@ pub fn exclusive_utterance_fragment(
         wav,
         attachment,
         Some(exclusive),
+        None,
     )
 }
 
-fn utterance_fragment_for(
+/// A utterance line as `discord live` publishes it: shared (`exclusive`
+/// None) or exclusive, with the [`discord::publisher`] that published it
+/// when given.
+pub fn utterance_line_fragment(
     channel_external_id: &str,
     user_external_id: &str,
     start: Inline<NsTAIInterval>,
@@ -212,6 +217,7 @@ fn utterance_fragment_for(
     wav: Option<Vec<u8>>,
     attachment: Option<Id>,
     exclusive: Option<&ExclusiveRecipients>,
+    publisher: Option<Id>,
 ) -> Result<Fragment> {
     let (mut fragment, channel, user, utterance) =
         utterance_anchor(channel_external_id, user_external_id, start)?;
@@ -232,6 +238,7 @@ fn utterance_fragment_for(
         archive::attachment?: attachment,
         discord::exclusive_period*: periods,
         discord::addressee*: recipients,
+        discord::publisher?: publisher,
     };
     Ok(fragment)
 }
@@ -275,12 +282,13 @@ pub fn sentence_fragment(
     heard: Inline<NsTAIInterval>,
     sentence: &str,
 ) -> Result<Fragment> {
-    sentence_fragment_for(
+    sentence_line_fragment(
         channel_external_id,
         user_external_id,
         start,
         heard,
         sentence,
+        None,
         None,
     )
 }
@@ -296,23 +304,28 @@ pub fn exclusive_sentence_fragment(
     sentence: &str,
     exclusive: &ExclusiveRecipients,
 ) -> Result<Fragment> {
-    sentence_fragment_for(
+    sentence_line_fragment(
         channel_external_id,
         user_external_id,
         start,
         heard,
         sentence,
         Some(exclusive),
+        None,
     )
 }
 
-fn sentence_fragment_for(
+/// A sentence line as `discord live` publishes it: shared (`exclusive`
+/// None) or exclusive, with the [`discord::publisher`] that published it
+/// when given.
+pub fn sentence_line_fragment(
     channel_external_id: &str,
     user_external_id: &str,
     start: Inline<NsTAIInterval>,
     heard: Inline<NsTAIInterval>,
     sentence: &str,
     exclusive: Option<&ExclusiveRecipients>,
+    publisher: Option<Id>,
 ) -> Result<Fragment> {
     let (mut fragment, channel, user, utterance) =
         utterance_anchor(channel_external_id, user_external_id, start)?;
@@ -330,6 +343,7 @@ fn sentence_fragment_for(
         metadata::created_at: heard,
         discord::exclusive_period*: periods,
         discord::addressee*: recipients,
+        discord::publisher?: publisher,
     };
     Ok(fragment)
 }
@@ -403,12 +417,13 @@ pub fn presence_fragment(
     presence: Presence,
     seen: Inline<NsTAIInterval>,
 ) -> Result<Fragment> {
-    presence_fragment_for(
+    presence_line_fragment(
         channel_external_id,
         user_external_id,
         name,
         presence,
         seen,
+        None,
         None,
     )
 }
@@ -425,23 +440,28 @@ pub fn exclusive_presence_fragment(
     seen: Inline<NsTAIInterval>,
     exclusive: &ExclusiveRecipients,
 ) -> Result<Fragment> {
-    presence_fragment_for(
+    presence_line_fragment(
         channel_external_id,
         user_external_id,
         name,
         presence,
         seen,
         Some(exclusive),
+        None,
     )
 }
 
-fn presence_fragment_for(
+/// A presence line as `discord live` publishes it: shared (`exclusive`
+/// None) or exclusive, with the [`discord::publisher`] that published it
+/// when given.
+pub fn presence_line_fragment(
     channel_external_id: &str,
     user_external_id: &str,
     name: Option<&str>,
     presence: Presence,
     seen: Inline<NsTAIInterval>,
     exclusive: Option<&ExclusiveRecipients>,
+    publisher: Option<Id>,
 ) -> Result<Fragment> {
     let mut fragment = channel_fragment(channel_external_id)?;
     let channel = fragment.root().expect("intrinsic channel has one root");
@@ -479,6 +499,7 @@ fn presence_fragment_for(
         metadata::created_at: seen,
         discord::exclusive_period*: periods,
         discord::addressee*: recipients,
+        discord::publisher?: publisher,
     };
     fragment += entity! { _ @
         metadata::tag: discord::kind_system_notice,
@@ -644,7 +665,22 @@ pub fn exclusive_end_fragment(
     Ok((end_record.into(), id))
 }
 
-/// That `discord live` (the bot user `publisher_user_external_id`) applied
+/// The [`discord::publisher`] id of a `discord live` that writes with the
+/// pile signing key whose public half is `verifying_key`: stable across its
+/// restarts, different for any other writer.
+pub fn publisher_id(verifying_key: &[u8]) -> Id {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"faculties discord publisher ");
+    hasher.update(verifying_key);
+    let digest = hasher.finalize();
+    let mut raw = [0u8; 16];
+    raw.copy_from_slice(&digest.as_bytes()[..16]);
+    raw[0] |= 1;
+    Id::new(raw).expect("a nonzero id")
+}
+
+/// That `discord live` (the bot user `publisher_user_external_id`, the
+/// [`discord::publisher`] `publisher`) applied
 /// the exclusive voice period `period` at `at`
 /// ([`discord::kind_exclusive_voice_applied`]): from then on it publishes
 /// lines in the period's channel for the period's recipients. With the
@@ -652,6 +688,7 @@ pub fn exclusive_end_fragment(
 pub fn exclusive_applied_fragment(
     period: Id,
     publisher_user_external_id: &str,
+    publisher: Id,
     at: Epoch,
 ) -> Result<(Fragment, Id)> {
     let mut fragment = user_fragment(publisher_user_external_id)?;
@@ -660,6 +697,7 @@ pub fn exclusive_applied_fragment(
         metadata::tag: discord::kind_exclusive_voice_applied,
         discord::exclusive_period: period,
         discord::user: user,
+        discord::publisher: publisher,
         metadata::created_at: crate::clock::point(at)?,
     };
     let id = applied
@@ -689,6 +727,10 @@ pub struct ExclusivePeriod {
     pub applied_at: Option<i128>,
     /// The publishers (bot user anchors) that applied it.
     pub applied_by: BTreeSet<Id>,
+    /// The [`discord::publisher`] ids that applied it: one, in the
+    /// deployment this supports. Lines in it are presented only when their
+    /// publisher is that one.
+    pub applied_publishers: BTreeSet<Id>,
 }
 
 impl ExclusivePeriod {
@@ -762,6 +804,18 @@ pub fn exclusive_periods<P: TriblePattern>(facts: &P) -> Vec<ExclusivePeriod> {
         entry.0 = entry.0.min(at);
         entry.1.insert(user);
     }
+    let mut publishers: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
+    for (period, publisher) in find!(
+        (period: Id, publisher: Id),
+        pattern!(facts, [{
+            _?record @
+            metadata::tag: discord::kind_exclusive_voice_applied,
+            discord::exclusive_period: ?period,
+            discord::publisher: ?publisher,
+        }])
+    ) {
+        publishers.entry(period).or_default().insert(publisher);
+    }
     let mut current = Vec::new();
     for (id, mut spans) in periods {
         // One channel and one span: anything else is not honoured.
@@ -793,6 +847,11 @@ pub fn exclusive_periods<P: TriblePattern>(facts: &P) -> Vec<ExclusivePeriod> {
             Some((at, by)) if at.max(*start) <= end => (Some(at.max(*start)), by),
             _ => (None, BTreeSet::new()),
         };
+        let applied_publishers = if applied_at.is_some() {
+            publishers.remove(&id).unwrap_or_default()
+        } else {
+            BTreeSet::new()
+        };
         current.push(ExclusivePeriod {
             id,
             channel_id: *channel_id,
@@ -802,6 +861,7 @@ pub fn exclusive_periods<P: TriblePattern>(facts: &P) -> Vec<ExclusivePeriod> {
             ended_by,
             applied_at,
             applied_by,
+            applied_publishers,
         });
     }
     current
@@ -882,17 +942,19 @@ pub fn utterance_audience<P: TriblePattern>(facts: &P, anchor: Id) -> Option<Exc
 ///
 /// - Read incomplete: withheld (an empty audience: an exclusive line that
 ///   notifies nobody), since the part not read could hold a period.
-/// - Began in an applied period: that period's recipients, even when it is
-///   published after the period ended. A later holder never gets it.
-/// - Began in no applied period but one stood before it was published (it
-///   began before the period was applied): withheld, never given to the
-///   newcomer and never shared.
-/// - Otherwise: shared (None).
+/// - No applied period stood at any moment from `from` to `to`: shared
+///   (None).
+/// - One applied period held the whole span: its recipients.
+/// - Otherwise the span crossed a change of holder (one to another, held to
+///   shared, shared to held: it began before the period was applied, or is
+///   published after it ended): the intersection of who held for the whole
+///   span, which is nobody, so it is withheld. No capture end is trusted,
+///   so a final published after its period ended is withheld too.
 ///
 /// An utterance that already has exclusive observations keeps their
-/// audience: the result is narrowed to it and is never shared, so neither a
-/// later sentence nor the final, nor a restart, publishes an ordinary copy
-/// of what was restricted.
+/// audience: the result is narrowed to it (an empty fresh audience stays
+/// empty) and is never shared, so neither a later sentence nor the final,
+/// nor a restart, publishes an ordinary copy of what was restricted.
 pub fn line_audience<P: TriblePattern>(
     facts: &P,
     channel_external_id: &str,
@@ -907,21 +969,29 @@ pub fn line_audience<P: TriblePattern>(
             .into_iter()
             .filter(|period| period.channel_id == channel)
             .collect();
-        let began_in: Vec<&ExclusivePeriod> = periods
+        // Every applied period that stood at any moment of the line's span,
+        // from when it began to now.
+        let touching: Vec<&ExclusivePeriod> = periods
             .iter()
-            .filter(|period| period.covers(from))
+            .filter(|period| period.touches(from, to))
             .collect();
-        match began_in.as_slice() {
-            [period] => Some(ExclusiveRecipients {
+        // red stub: the period that covered the start wins, as before.
+        let first = touching.iter().find(|period| period.covers(from)).copied();
+        let touching = match first {
+            Some(period) => vec![period],
+            None => touching,
+        };
+        match touching.as_slice() {
+            [] => None,
+            // One period held the whole span: its recipients.
+            [period] if period.covers(from) => Some(ExclusiveRecipients {
                 periods: BTreeSet::from([period.id]),
                 recipients: period.recipients.clone(),
             }),
-            // Two applied at once (two publishers raced): nobody's.
-            [_, _, ..] => Some(ExclusiveRecipients::default()),
-            [] if periods.iter().any(|period| period.touches(from, to)) => {
-                Some(ExclusiveRecipients::default())
-            }
-            [] => None,
+            // The span crosses a change of holder (one to another, held to
+            // shared or shared to held), or two publishers raced: the
+            // intersection of who held for the whole span, which is nobody.
+            _ => Some(ExclusiveRecipients::default()),
         }
     } else {
         Some(ExclusiveRecipients::default())

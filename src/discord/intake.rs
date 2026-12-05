@@ -131,6 +131,10 @@ pub struct Intake {
     /// periods it applies; and when it last looked.
     exclusive_channel: Option<NonZeroU64>,
     exclusive_checked: Option<Instant>,
+    /// Whether hearing is ready in the voice channel ([`Work::Capturing`]):
+    /// no period is applied before, so `active` never stands for a channel
+    /// whose voice this process cannot yet publish.
+    capturing: bool,
     /// Where voice messages go to be heard, with hearing on, and whose:
     /// only these authors' voice messages are heard.
     #[cfg(feature = "discord-hearing")]
@@ -167,6 +171,9 @@ pub enum Work {
     /// Nothing arrived for a while: look for exclusive voice periods to
     /// apply.
     ExclusiveTick,
+    /// Hearing is ready in the voice channel (its transcriber loaded):
+    /// from now on exclusive voice periods there may be applied.
+    Capturing,
 }
 
 /// What one piece of work came to.
@@ -225,6 +232,7 @@ impl Intake {
             publisher: None,
             exclusive_channel: None,
             exclusive_checked: None,
+            capturing: false,
             #[cfg(feature = "discord-hearing")]
             voice_messages: None,
         }
@@ -234,7 +242,8 @@ impl Intake {
     /// process publishes: before each piece of work and at least every
     /// [`EXCLUSIVE_POLL`] when idle, it applies the next period requested
     /// there ([`Discord::apply_exclusive_voice`]), the first time it reads
-    /// it, so a requester sees it active before speaking.
+    /// it once hearing is ready ([`Work::Capturing`]), so a requester sees it
+    /// active before speaking and never while nothing here can publish it.
     pub fn apply_exclusive_voice_in(&mut self, channel: NonZeroU64) {
         self.exclusive_channel = Some(channel);
     }
@@ -247,13 +256,17 @@ impl Intake {
 
     /// Apply the next exclusive voice period of the channel, if it is due
     /// (`always` for a line about to be published, which must see every
-    /// period applied first) and the bot's user id is known. A failure is
-    /// logged: the line is then classified by what was applied before.
+    /// period applied first), hearing is ready and the bot's user id is
+    /// known. A failure is logged: the line is then classified by what was
+    /// applied before.
     fn apply_exclusive(&mut self, always: bool) {
         let (Some(channel), Some(publisher)) = (self.exclusive_channel, self.publisher.clone())
         else {
             return;
         };
+        if !self.capturing {
+            return;
+        }
         let now = Instant::now();
         if !always
             && self
@@ -315,6 +328,11 @@ impl Intake {
         self.apply_exclusive(line);
         match work {
             Work::ExclusiveTick => Ok(Done::Recorded),
+            Work::Capturing => {
+                self.capturing = true;
+                self.apply_exclusive(true);
+                Ok(Done::Recorded)
+            }
             Work::Message(message) => self.message(message, true),
             Work::Update(message) => self.message(message, false),
             Work::Account(user) => {
@@ -936,6 +954,7 @@ pub fn start(mut intake: Intake) -> Worker {
                     Work::Backfill => "the backfill".to_owned(),
                     Work::NoMessages => "the end of message intake".to_owned(),
                     Work::ExclusiveTick => "the exclusive voice periods".to_owned(),
+                    Work::Capturing => "hearing ready".to_owned(),
                     // Never what was said: only who, where, when and how much.
                     Work::Utterance(utterance) => format!(
                         "the utterance of user {} in voice channel {} at {} ms ({} characters, \
