@@ -313,6 +313,11 @@ impl Spawn {
         Ok(Finished { settled, next })
     }
 
+    /// Record that node-owned run `run` of `name` outlived its closed input.
+    pub fn outlived_input(&self, name: &str, run: Id) -> Result<()> {
+        bail!("not yet: {name} run {run:x} outlived its input")
+    }
+
     /// This host's node-owned runs with no recorded end: what a node
     /// starting up finishes, as lost, before it launches anything.
     pub fn unfinished(&self) -> Result<Vec<UnfinishedRun>> {

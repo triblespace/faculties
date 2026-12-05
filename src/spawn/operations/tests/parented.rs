@@ -335,3 +335,58 @@ fn a_parent_stops_its_claimed_feeder_and_the_run_is_fenced() {
     assert_eq!(handoff.custody().unwrap(), None);
     assert!(handoff.open(launched.run, 0).is_err());
 }
+
+/// A context over whose agent does not exit once its input closed (a
+/// background task keeps it): its parent records that before it ends the
+/// child, as the feeder does before it has a unit stopped, and the context
+/// still goes on. Without the record the signal is no clean end.
+#[test]
+fn a_child_that_outlived_its_input_at_its_limit_still_goes_on() {
+    let f = fixture();
+    let (agy, _) = fake_agy(&f, "outlived");
+    let node = node(&f, &agy);
+    let at_limit = |name: &str| {
+        let launched = committed(&node, &LaunchRequest::Run(agy_request(&f, name)));
+        let _ = std::fs::remove_file(&launched.report);
+        let path = agy_transcript(
+            &agy_home_of(&f, name),
+            "c-1",
+            &[
+                agy_line(0, 0),
+                agy_line(1, 50_000),
+                agy_line(2, 400_000),
+                agy_line(3, SUMMARY),
+            ],
+            "",
+        );
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() + Duration::from_secs(1))
+            .unwrap();
+        launched.run
+    };
+    let terminated = ChildExit::Exited {
+        code: None,
+        signal: Some(15),
+    };
+    let bare = at_limit("unrecorded-test");
+    let finished = node
+        .finish("unrecorded-test", bare, terminated.clone())
+        .unwrap();
+    assert!(finished.next.is_none(), "a signal alone is no clean end");
+    let run = at_limit("outlived-test");
+    node.outlived_input("outlived-test", run).unwrap();
+    assert!(run_of(&node, "outlived-test", run).stopped_unexited);
+    assert!(
+        f.launcher.stopped.lock().unwrap().is_empty(),
+        "no unit stop"
+    );
+    let finished = node.finish("outlived-test", run, terminated).unwrap();
+    assert!(
+        matches!(finished.next, Some(LaunchRequest::Next { after, .. }) if after == run),
+        "{:?}",
+        finished.next
+    );
+    // Only a node-owned run of this host's.
+    let unit = f.spawn.run(&agy_request(&f, "unit-outlived-test")).unwrap();
+    assert!(node.outlived_input("unit-outlived-test", unit.run).is_err());
+}
