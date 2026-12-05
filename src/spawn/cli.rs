@@ -477,8 +477,8 @@ fn run_inbox(
     run: String,
     hook: String,
 ) -> Result<()> {
-    if let Some(agy) = super::agy::AgyHook::parse(&hook) {
-        return run_agy_hook(workspace, pile, key, name, run, agy);
+    if let Some((agy, from)) = super::agy::AgyHook::parse(&hook) {
+        return run_agy_hook(workspace, pile, key, name, run, agy, from);
     }
     let hook = InboxHook::parse(&hook)?;
     let mut input = String::new();
@@ -529,10 +529,11 @@ fn run_inbox(
     Ok(())
 }
 
-/// One of an agy zooid's hooks: the context limit from its transcript, and its
-/// inbox through the same answers a claude zooid's hooks give. Input that
-/// cannot be read allows everything and says why in the log: a hook that
-/// refused on its own failure would stop a healthy zooid.
+/// One of an agy zooid's hooks: whether its context is over, from its
+/// transcript from byte `from` on (the context's own part), and its inbox
+/// through the same answers a claude zooid's hooks give. Input that cannot be
+/// read allows everything and says why in the log: a hook that refused on its
+/// own failure would stop a healthy zooid.
 fn run_agy_hook(
     workspace: &crate::cli_workspace::WorkspaceArgs,
     pile: PathBuf,
@@ -540,6 +541,7 @@ fn run_agy_hook(
     name: String,
     run: String,
     hook: super::agy::AgyHook,
+    from: u64,
 ) -> Result<()> {
     use super::agy::AgyHook;
     let mut text = String::new();
@@ -558,12 +560,13 @@ fn run_agy_hook(
     let fill = match super::agy::read_context_fill(
         &config.agy_home(&name),
         input.conversation.as_deref(),
-        config.agy_window,
-        &config.wake_dir(&name),
+        from,
     ) {
         Ok(fill) => fill,
         Err(error) => {
-            eprintln!("zooid inbox: the context limit is not enforced for this call: {error:#}");
+            eprintln!(
+                "zooid inbox: the transcript was not read, so this call is not refused: {error:#}"
+            );
             None
         }
     };

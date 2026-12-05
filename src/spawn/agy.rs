@@ -10,72 +10,58 @@
 //! conversations of an interactive agy there) is never read or written by a zooid.
 //!
 //! agy compacts a conversation at a token threshold that cannot be
-//! switched off; spawn sets it to the whole window ([`COMPACT_AT`]) and aims
-//! to end the zooid's context before it is reached ([`context_fill`]), after which the
-//! next run of the same zooid wakes fresh into the cover. The limit is a
-//! bound from the largest step and output seen, not a guarantee: one larger
-//! step can still pass the window. The hooks that enforce it ran against
-//! agy 1.5.20 on sky on 30 Nov 2026 (conversations 27bef7d6 and 955b78c1,
-//! ended at 401,859 and 413,311 tokens): PreToolUse denied the tools of the
-//! very call whose occupancy it read, and PreInvocation ended the run before
-//! another model call.
+//! switched off; spawn sets it to the whole window ([`COMPACT_AT`]), and a
+//! context ends where agy shows that its window is used up: at its first
+//! compaction, or when agy reports the context full or its compaction
+//! failed ([`context_fill`]). Then the next run of the same zooid wakes
+//! fresh into the cover. Nothing forecasts that end: until 5 Dec 2026 a
+//! limit from the largest step and output seen (388,170 of 512,000 tokens)
+//! ended contexts early, and JP found that both too much and unneeded
+//! (#general, 5 Dec 2026, 04:17 UTC).
 //!
-//! A context agy summarised anyway is over too ([`ContextFill::compacted`]):
-//! any summary ends a context, as the limit does (JP, 30 Nov 2026). agy
-//! documents no hook event for compaction, so it is seen afterwards, from
-//! the provider's own usage: the first model call that runs on the summary
-//! reads less context than the call before it. That call has already run
-//! when it is seen; its tools are refused and the run ends before another
-//! model call, so exactly one call runs on the summary.
+//! agy 1.5.24 gives hooks.json no compaction event: `agy plugin validate`
+//! names its events as SessionStart, PreInvocation, PostInvocation, Stop,
+//! PreToolUse and PostToolUse, and ignores PreCompact, OnCompaction,
+//! Compaction and PostCompact (probed on sky, 5 Dec 2026). So a compaction
+//! is seen in the transcript, by the hooks that run after it. agy writes it
+//! as its own record, `"type":"CHECKPOINT"`, whose content begins "# Resuming
+//! from a compaction", before the first model call that runs on the summary,
+//! and keeps every record before it. Observed once on sky: conversation
+//! da37f211 (26 Nov 2026, 12:13:14 UTC, agy's own `~/.gemini`), step 156 on
+//! line 157 of its transcript, between call 149, which read 500,424 tokens,
+//! and call 157, which read 22,233. A call that reads less than the call
+//! before it is read as a compaction too, in case the record changes; that
+//! fall was the only one in 12,954 calls of 326 transcripts on sky.
+//!
+//! Whether the record is on disk before the PreInvocation hook of the first
+//! call on the summary runs is not known (no live run was watched). If it
+//! is, that hook ends the run and no call runs on the summary. If not, that
+//! call runs, PreToolUse refuses its tools, and PreInvocation ends the run
+//! before another model call: one call runs on the summary, as with the
+//! fall alone.
+//!
+//! A full context or a failed compaction was never observed. It is read
+//! from errors whose text agy's binary holds ([`reports_context_full`]),
+//! in error records and in agy's own result, never in a tool's output.
+//!
+//! Only the context's own part of its transcript is judged: a conversation
+//! continued from an earlier context is read from the byte it held at
+//! launch ([`read_context_fill`]), so nothing from before decides this one.
+//! Whether a conversation may be continued at all reads it whole.
 
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
 
 /// `AGY_CLI_AUTO_COMPACT_OVERRIDE` for every agy zooid: compact only when
-/// the model's whole window is full, which a zooid's context never reaches.
+/// the model's whole window is full. The first compaction ends the context.
 pub const COMPACT_AT: &str = "100%";
 
-/// The window a zooid's context is measured against, in tokens, when nothing
+/// The window an agy zooid's cover is sized for, in tokens, when nothing
 /// else names one: Gemini 4 Neon's, as Google states it (512K; the smaller
-/// reading, 512,000, so a context ends early rather than late).
-/// `SPAWN_AGY_WINDOW` overrides it.
+/// reading, 512,000). `SPAWN_AGY_WINDOW` overrides it. A context ends where
+/// agy shows its window used up, not at a share of this.
 pub const DEFAULT_WINDOW: u64 = 512_000;
-
-/// The largest output of one model call in every agy transcript on sky
-/// from 27 Nov 2026, when news turns were bounded, to 30 Nov 2026: 37,214
-/// tokens (conversation bde70843, step 85), of 6,398
-/// calls; one in a thousand was over 18,878. agy counts thinking apart and
-/// writes no per-call count of it.
-pub const LARGEST_OUTPUT_SEEN: u64 = 37_214;
-
-/// LAST_OUTPUT: the room kept for the output of the next call, the last a
-/// context makes once it is over. Nothing else is spent after the limit:
-/// the tools that call asked for are refused and the run ends before another
-/// model call (no closing reply is asked for, so the old 32,000-token report
-/// reserve protected nothing). But that call was allowed with its
-/// predecessor under the limit, and its own output is generated inside the
-/// window (agy caps its compaction threshold at the window less the model's
-/// maximum output). A step's growth, input to input, already holds the
-/// previous call's output; this is only the one output no later input
-/// shows. [`LARGEST_OUTPUT_SEEN`], until a conversation has shown a larger
-/// output.
-pub const LAST_OUTPUT_FLOOR: u64 = LARGEST_OUTPUT_SEEN;
-
-/// The largest step between two model calls in the same transcripts that
-/// was not only reads of a wake: 86,616 tokens, seven tool calls at once
-/// (conversation 79c25254, step 31, 30 Nov 2026), of 5,453 such
-/// steps by 52 zooids. Half were under 2,821, 99 in a hundred under
-/// 35,844, 999 in a thousand under 56,542. Before news turns were bounded
-/// ([`super::wake_files::EVENT_BYTES`]) one news turn grew a context by
-/// 53,791 (26 Nov), which no longer happens.
-pub const LARGEST_STEP_SEEN: u64 = 86_616;
-
-/// The step growth assumed until a conversation has shown a larger one:
-/// [`LARGEST_STEP_SEEN`], the largest measured, with no margin added; a
-/// conversation that shows a larger step widens the margin to it. It was
-/// 80,686, half again a pre-bound news turn, under the largest step since.
-pub const GROWTH_FLOOR: u64 = LARGEST_STEP_SEEN;
 
 /// The home directory's entry an agy zooid gets its own copy of.
 pub const GEMINI_DIR: &str = ".gemini";
@@ -166,142 +152,116 @@ pub fn plain_id(id: &str) -> bool {
 pub struct Call {
     pub step: u64,
     pub occupancy: u64,
-    pub output: u64,
-    /// Every tool call it asked for reads a part of the context's wake: the
-    /// growth to the next call is the wake, read once, not a step the rest
-    /// of the context repeats.
-    pub wake_read: bool,
 }
 
 /// The model calls of an agy `transcript_full.jsonl`, in step order: every
 /// `PLANNER_RESPONSE` that carries `input_tokens`. Lines that are not JSON
 /// (a record still being written) are skipped.
 pub fn calls<L: AsRef<str>>(lines: impl IntoIterator<Item = L>) -> Vec<Call> {
-    calls_reading(lines, None)
-}
-
-/// [`calls`], with each call that only reads the context's wake parts in
-/// `wake` ([`super::wake_files`]) marked as such: a call with tool calls,
-/// every one agy's `read_file` of a file directly in `wake` named as a part
-/// ([`super::wake_files::is_part_name`]). The launch leaves nothing else
-/// there; any other read counts. The mark is from the calls asked for, not
-/// from what the growth after them was: the whole growth to the next call is
-/// taken as the wake's (the occupancy itself is still counted in full).
-pub fn calls_reading<L: AsRef<str>>(
-    lines: impl IntoIterator<Item = L>,
-    wake: Option<&Path>,
-) -> Vec<Call> {
-    let reads_wake = |value: &serde_json::Value| {
-        let Some(dir) = wake else { return false };
-        let Some(tools) = value["tool_calls"].as_array() else {
-            return false;
-        };
-        !tools.is_empty()
-            && tools.iter().all(|tool| {
-                tool["name"] == "read_file"
-                    && tool["args"]["Path"].as_str().is_some_and(|path| {
-                        let path = Path::new(path);
-                        path.parent() == Some(dir)
-                            && path
-                                .file_name()
-                                .and_then(|name| name.to_str())
-                                .is_some_and(super::wake_files::is_part_name)
-                    })
-            })
-    };
     let mut calls: Vec<Call> = lines
         .into_iter()
         .filter_map(|line| {
             let value: serde_json::Value = serde_json::from_str(line.as_ref()).ok()?;
-            if value["type"] != "PLANNER_RESPONSE" {
-                return None;
-            }
-            let input = value["input_tokens"].as_u64()?;
-            let step = match &value["step_index"] {
-                serde_json::Value::String(text) => text.trim().parse().ok()?,
-                other => other.as_u64()?,
-            };
-            Some(Call {
-                step,
-                occupancy: input + value["cache_read_tokens"].as_u64().unwrap_or(0),
-                output: value["output_tokens"].as_u64().unwrap_or(0),
-                wake_read: reads_wake(&value),
-            })
+            planner_call(&value)
         })
         .collect();
     calls.sort_by_key(|call| call.step);
     calls
 }
 
-/// Where a zooid's context stands, from its transcript.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ContextFill {
-    /// The context of the latest call, in tokens.
-    pub occupancy: u64,
-    /// The largest growth between two calls of this conversation, or
-    /// [`GROWTH_FLOOR`] while it has shown none as large. The growth after
-    /// a call that only read the wake is not counted.
-    pub growth: u64,
-    pub window: u64,
-    /// The largest output of one call of this conversation, or
-    /// [`LAST_OUTPUT_FLOOR`] while it has shown none as large: the room the
-    /// next call needs for its own output.
-    pub last_output: u64,
-    /// The latest occupancy at which one more step and the next call's
-    /// output still fit: `window - growth - last_output`.
-    pub limit: u64,
-    /// agy summarised the conversation: some model call read less context
-    /// than the call before it. Seen one call late, on the first call that
-    /// runs on the summary, never before it.
-    ///
-    /// Observed: across 6,317 planner calls of every agy transcript on sky
-    /// (30 Nov 2026) occupancy never fell from one call
-    /// to the next, and agy's compaction writes a summary of the
-    /// conversation as new input. Inferred, not observed: that a compaction
-    /// shows as such a fall (no real one has been seen on sky), and that the
-    /// transcript keeps everything before the summary, so the archive still
-    /// holds the whole conversation. What a compaction's own record looks
-    /// like in the transcript is unknown, so it is not read.
-    pub compacted: bool,
-    /// The context is over: no more tool calls, and no more model calls.
-    /// Past its limit, or [`Self::compacted`].
-    pub over: bool,
+fn planner_call(value: &serde_json::Value) -> Option<Call> {
+    if value["type"] != "PLANNER_RESPONSE" {
+        return None;
+    }
+    let input = value["input_tokens"].as_u64()?;
+    let step = match &value["step_index"] {
+        serde_json::Value::String(text) => text.trim().parse().ok()?,
+        other => other.as_u64()?,
+    };
+    Some(Call {
+        step,
+        occupancy: input + value["cache_read_tokens"].as_u64().unwrap_or(0),
+    })
 }
 
-/// Whether one more step fits. A step may add as much as the largest step
-/// seen so far (never less than [`GROWTH_FLOOR`]), and the call after it
-/// may write as much as the largest output seen so far (never less than
-/// [`LAST_OUTPUT_FLOOR`]). Measured only from the provider's own per-call usage:
-/// nothing estimates characters. A context the provider summarised is over
-/// whatever its occupancy ([`ContextFill::compacted`]).
-pub fn context_fill(calls: &[Call], window: u64) -> ContextFill {
-    let occupancy = calls.last().map_or(0, |call| call.occupancy);
-    let compacted = calls
+/// The texts of agy's errors that say a context does not fit its window, or
+/// that compacting it failed, as agy 1.5.24's binary holds them (sky, 5 Dec
+/// 2026): a step that "could not fit in the available context limit", "agent
+/// max token limit error: truncation without checkpoint", and the model
+/// API's "the input token count (N) exceeds the maximum number of tokens
+/// allowed (M)". None has been seen in a transcript or a result. Matched
+/// without regard to case.
+pub const CONTEXT_FULL_TEXTS: [&str; 3] = [
+    "could not fit in the available context limit",
+    "agent max token limit error",
+    "exceeds the maximum number of tokens allowed",
+];
+
+/// Whether an error agy wrote says the context does not fit its window, or
+/// its compaction failed ([`CONTEXT_FULL_TEXTS`]). Any other error (a
+/// transport error, a capacity error, a failed tool) says nothing of the
+/// context.
+pub fn reports_context_full(error: &str) -> bool {
+    let error = error.to_lowercase();
+    CONTEXT_FULL_TEXTS.iter().any(|text| error.contains(text))
+}
+
+/// Where a zooid's context stands, from its part of the transcript.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextFill {
+    /// The context of the latest call, in tokens; 0 before the first.
+    pub occupancy: u64,
+    /// agy summarised the conversation: it wrote a `CHECKPOINT` record, or a
+    /// model call read less context than the call before it. Seen once the
+    /// record is written, or on the first call that runs on the summary;
+    /// never before the summary exists.
+    pub compacted: bool,
+    /// agy reported the context full, or its compaction failed: an
+    /// `ERROR_MESSAGE` record whose error [`reports_context_full`]. A tool's
+    /// error or output is not read for it.
+    pub context_full: bool,
+}
+
+impl ContextFill {
+    /// The context is over: no more tool calls, and no more model calls.
+    pub fn over(&self) -> bool {
+        self.compacted || self.context_full
+    }
+}
+
+/// [`ContextFill`] from the lines of a context's part of an agy
+/// `transcript_full.jsonl`. Lines that are not JSON are skipped. `None` when
+/// they hold no model call and no end: nothing to judge yet. Measured only
+/// from what agy wrote: nothing estimates characters, and nothing forecasts
+/// the next step.
+pub fn context_fill<L: AsRef<str>>(lines: impl IntoIterator<Item = L>) -> Option<ContextFill> {
+    let mut calls = Vec::new();
+    let mut checkpoint = false;
+    let mut context_full = false;
+    for line in lines {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line.as_ref()) else {
+            continue;
+        };
+        match value["type"].as_str() {
+            Some("CHECKPOINT") => checkpoint = true,
+            Some("ERROR_MESSAGE")
+                if value["source"] != "MODEL"
+                    && value["error"].as_str().is_some_and(reports_context_full) =>
+            {
+                context_full = true
+            }
+            _ => calls.extend(planner_call(&value)),
+        }
+    }
+    calls.sort_by_key(|call| call.step);
+    let fell = calls
         .windows(2)
         .any(|pair| pair[1].occupancy < pair[0].occupancy);
-    let growth = calls
-        .windows(2)
-        .filter(|pair| !pair[0].wake_read)
-        .map(|pair| pair[1].occupancy.saturating_sub(pair[0].occupancy))
-        .max()
-        .unwrap_or(0)
-        .max(GROWTH_FLOOR);
-    let last_output = calls
-        .iter()
-        .map(|call| call.output)
-        .max()
-        .unwrap_or(0)
-        .max(LAST_OUTPUT_FLOOR);
-    let limit = window.saturating_sub(growth).saturating_sub(last_output);
-    ContextFill {
-        occupancy,
-        growth,
-        last_output,
-        window,
-        limit,
-        compacted,
-        over: occupancy > limit || compacted,
-    }
+    (!calls.is_empty() || checkpoint || context_full).then(|| ContextFill {
+        occupancy: calls.last().map_or(0, |call| call.occupancy),
+        compacted: checkpoint || fell,
+        context_full,
+    })
 }
 
 /// What an agy transcript shows about how its turns ended
@@ -362,54 +322,66 @@ pub fn turn_evidence<L: AsRef<str>>(lines: impl IntoIterator<Item = L>) -> TurnE
     evidence
 }
 
-/// How every message that ends a context at its limit begins. The
-/// PreInvocation hook ends the turn with it ([`hook_answer`]), agy writes
-/// it as its result's error and exits 3 (agy 1.5.20, probed on sky 29 Nov
-/// 2026), and settlement reads that error as the enforcer's own record that
-/// it ended the context ([`ended_by_limit`]). Change it in one place only.
+/// How every message that ends a context begins. The PreInvocation hook
+/// ends the turn with it ([`hook_answer`]), agy writes it as its result's
+/// error and exits 3 (agy 1.5.20, probed on sky 29 Nov 2026), and settlement
+/// reads that error as the enforcer's own record that it ended the context
+/// ([`ended_by_limit`]). The text is kept from when a forecast limit ended
+/// contexts, so the records of those runs read alike. Change it in one
+/// place only.
 pub const CONTEXT_LIMIT_MARKER: &str = "zooid context limit:";
 
 /// What the zooid is told when its context is over, as the reason a tool call
 /// is refused. Running out of context is not a goodbye: nothing is asked of
-/// it, and its next context reads what this one did from the archive. A
-/// summarised context is told so: the call it is told in already ran on the
-/// summary. Both begin with [`CONTEXT_LIMIT_MARKER`]: the hook ended the
-/// context either way, and settlement tells the two apart from the
-/// transcript, not from this text.
+/// it, and its next context reads what this one did from the archive. Each
+/// reason begins with [`CONTEXT_LIMIT_MARKER`]: the hook ended the context
+/// either way, and settlement tells why from the transcript, not from this
+/// text.
 pub fn context_over_reason(fill: &ContextFill) -> String {
-    if fill.compacted {
-        return format!(
-            "{CONTEXT_LIMIT_MARKER} the provider summarised this conversation (your context now \
-             holds {} of {} tokens, less than the call before it read): this context ends here, \
-             because a context is never summarised. No more tool calls will run, and nothing more \
-             is asked of you. Your next context starts fresh, with this conversation in the \
-             Archive to read as much of as it needs.",
-            fill.occupancy, fill.window
-        );
-    }
+    let why = if fill.compacted {
+        format!(
+            "agy summarised this conversation (its latest call read {} tokens): this context \
+             ends here, because a context is never summarised.",
+            fill.occupancy
+        )
+    } else {
+        format!(
+            "agy found this context full, or could not summarise it (it held {} tokens at its \
+             latest call): this context ends here.",
+            fill.occupancy
+        )
+    };
     format!(
-        "{CONTEXT_LIMIT_MARKER} your context holds {} of {} tokens, and one more step could add {}: \
-         this context ends here, before the window fills (it is never summarised). No more tool \
-         calls will run, and nothing more is asked of you. Your next context starts fresh, with \
-         this conversation in the Archive to read as much of as it needs.",
-        fill.occupancy, fill.window, fill.growth
+        "{CONTEXT_LIMIT_MARKER} {why} No more tool calls will run, and nothing more is asked of \
+         you. Your next context starts fresh, with this conversation in the Archive to read as \
+         much of as it needs."
     )
 }
 
-/// Whether agy's own result says the context-limit hook ended the run: its
-/// error begins with [`CONTEXT_LIMIT_MARKER`]. Only a result agy wrote counts;
-/// any other error is the provider's or the zooid's, never the limit's. An
-/// interrupted result is the stop's, not the hook's: agy stopped after the
-/// hook ended a turn writes the hook's error again with `finished_reason`
-/// `interrupted` (run e790ebeb, 2 Dec 2026), while the hook's own end says
-/// `error` (agy 1.5.20, 29 Nov 2026).
+/// Whether agy's own result says its context ended: its error begins with
+/// [`CONTEXT_LIMIT_MARKER`] (the hook ended it), or agy reports the context
+/// full or its compaction failed ([`reports_context_full`]). Only a result
+/// agy wrote counts; any other error is the provider's or the zooid's. An
+/// interrupted result is the stop's, not the context's: agy stopped after
+/// the hook ended a turn writes the hook's error again with
+/// `finished_reason` `interrupted` (run e790ebeb, 2 Dec 2026), while the
+/// hook's own end says `error` (agy 1.5.20, 29 Nov 2026).
 pub fn ended_by_limit(result: &AgyResult) -> bool {
     result.status.as_deref() == Some("ERROR")
         && result.finished_reason.as_deref() != Some("interrupted")
+        && result.error.as_deref().is_some_and(|error| {
+            error.starts_with(CONTEXT_LIMIT_MARKER) || reports_context_full(error)
+        })
+}
+
+/// Whether agy's own result reports the context full or its compaction
+/// failed: an [`ended_by_limit`] end that is agy's, not the hook's.
+pub fn result_context_full(result: &AgyResult) -> bool {
+    ended_by_limit(result)
         && result
             .error
             .as_deref()
-            .is_some_and(|error| error.starts_with(CONTEXT_LIMIT_MARKER))
+            .is_some_and(|error| !error.starts_with(CONTEXT_LIMIT_MARKER))
 }
 
 /// The zooid's own MCP server, as agy's `mcp_config.json`: its unit script
@@ -619,9 +591,17 @@ pub const HOOK_TIMEOUT_SECS: u64 = 120;
 /// events): its unit script run as `inbox agy-tool` before every tool call,
 /// `inbox agy-invocation` before every model call and `inbox agy-stop` when
 /// it would end, unless it is `fed`. PreToolUse takes a matcher and nests
-/// its handlers; the other events list their handlers directly.
-pub fn hooks_config(script: &Path, fed: bool) -> String {
+/// its handlers; the other events list their handlers directly. `from` is
+/// the byte the context's part of a continued conversation starts at (0 for
+/// a fresh one), written into each hook's name as `agy-tool@<from>`, so the
+/// hooks judge only this context ([`AgyHook::parse`]).
+pub fn hooks_config(script: &Path, fed: bool, from: u64) -> String {
     let command = |hook: &str| {
+        let hook = if from == 0 {
+            hook.to_owned()
+        } else {
+            format!("{hook}@{from}")
+        };
         format!(
             "/bin/bash {} inbox {hook}",
             super::shell_word(&script.display().to_string())
@@ -671,13 +651,22 @@ pub enum AgyHook {
 }
 
 impl AgyHook {
-    pub fn parse(text: &str) -> Option<Self> {
-        match text {
-            "agy-tool" => Some(Self::Tool),
-            "agy-invocation" => Some(Self::Invocation),
-            "agy-stop" => Some(Self::Stop),
-            _ => None,
-        }
+    /// The hook a name stands for, and the byte its context's part of the
+    /// transcript starts at ([`hooks_config`]): `agy-tool`, or
+    /// `agy-tool@<from>`. A name with no `@` is a fresh context's, as every
+    /// hook name was before the offset was written.
+    pub fn parse(text: &str) -> Option<(Self, u64)> {
+        let (name, from) = match text.split_once('@') {
+            Some((name, from)) => (name, from.parse().ok()?),
+            None => (text, 0),
+        };
+        let hook = match name {
+            "agy-tool" => Self::Tool,
+            "agy-invocation" => Self::Invocation,
+            "agy-stop" => Self::Stop,
+            _ => return None,
+        };
+        Some((hook, from))
     }
 }
 
@@ -705,14 +694,14 @@ pub fn hook_input(text: &str) -> Result<HookInput> {
     })
 }
 
-/// How full the conversation's context is, read from its transcript in the zooid's home;
-/// `wake` is the directory of the context's wake parts. `Ok(None)` when no
-/// model call has been recorded yet.
+/// Where the conversation's context stands, read from its transcript in the
+/// zooid's home, from byte `from` on: the context's own part of a continued
+/// conversation (0 for a fresh one, or to judge the whole conversation).
+/// `Ok(None)` when that part holds no model call and no end yet.
 pub fn read_context_fill(
     home: &Path,
     conversation: Option<&str>,
-    window: u64,
-    wake: &Path,
+    from: u64,
 ) -> Result<Option<ContextFill>> {
     let conversation = match conversation {
         Some(id) => id.to_owned(),
@@ -727,15 +716,23 @@ pub fn read_context_fill(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
     };
-    let calls = calls_reading(text.lines(), Some(wake));
-    Ok((!calls.is_empty()).then(|| context_fill(&calls, window)))
+    Ok(context_fill(own_part(&text, from).lines()))
+}
+
+/// The part of a transcript's text from byte `from` on; none when the text
+/// is shorter, or `from` is not a character boundary.
+pub fn own_part(text: &str, from: u64) -> &str {
+    usize::try_from(from)
+        .ok()
+        .and_then(|from| text.get(from..))
+        .unwrap_or("")
 }
 
 /// A hook's answer: the JSON agy reads from stdout, if any.
 ///
-/// `fill` is how full the conversation's context is (none before the first call, or when
-/// it could not be read: then no limit is enforced and the caller logs
-/// why). `inbox` answers the claude-shaped inbox hook it stands for:
+/// `fill` is where the conversation's context stands (none before its first
+/// call, or when it could not be read: then nothing is ended and the caller
+/// logs why). `inbox` answers the claude-shaped inbox hook it stands for:
 /// PreInvocation is the post hook (new messages as context), Stop the stop
 /// hook (a block becomes a continue).
 pub fn hook_answer(
@@ -743,7 +740,7 @@ pub fn hook_answer(
     fill: Option<&ContextFill>,
     inbox: impl FnOnce() -> Option<serde_json::Value>,
 ) -> Option<serde_json::Value> {
-    let over = fill.filter(|fill| fill.over);
+    let over = fill.filter(|fill| fill.over());
     match hook {
         AgyHook::Tool => over.map(
             |fill| serde_json::json!({ "decision": "deny", "reason": context_over_reason(fill) }),
@@ -751,8 +748,8 @@ pub fn hook_answer(
         AgyHook::Invocation => {
             if let Some(fill) = over {
                 // The context ends before the next model call: no closing
-                // reply is asked for, so none is spent, and the context is
-                // never read to its end and compacted. The message is the
+                // reply is asked for, so none is spent, and no model call
+                // runs on a summary after this one. The message is the
                 // record settlement reads ([`ended_by_limit`]).
                 return Some(serde_json::json!({
                     "injectSteps": [{ "errorMessage": { "userMessage": context_over_reason(fill) } }],
@@ -825,7 +822,70 @@ mod tests {
         )
     }
 
-    /// The twelve calls of that first hour (input, cache read, output).
+    /// The calls of conversation de757c9f (sky, 25 and 26 Nov 2026), the
+    /// fullest agy context on sky with no compaction: (step, occupancy).
+    /// Its first twelve are its first hour; it passed 388,170 tokens (the
+    /// old limit) at step 106 and ended at 505,786 of 512,000, never
+    /// summarised.
+    const DE757C9F: [(u64, u64); 46] = [
+        (1, 11992),
+        (5, 13641),
+        (7, 13960),
+        (10, 27005),
+        (16, 80759),
+        (26, 190561),
+        (37, 293824),
+        (45, 309745),
+        (51, 324453),
+        (56, 343310),
+        (59, 345239),
+        (63, 347270),
+        (66, 353990),
+        (70, 358285),
+        (74, 363388),
+        (78, 368298),
+        (80, 369140),
+        (83, 371792),
+        (87, 374787),
+        (89, 376407),
+        (91, 377026),
+        (95, 381044),
+        (97, 381700),
+        (99, 382091),
+        (103, 385143),
+        (106, 388858),
+        (109, 395525),
+        (113, 425153),
+        (117, 437977),
+        (121, 443015),
+        (126, 451452),
+        (130, 460687),
+        (134, 468986),
+        (138, 476718),
+        (141, 479173),
+        (144, 482380),
+        (148, 485118),
+        (151, 487195),
+        (154, 490106),
+        (157, 494160),
+        (159, 495197),
+        (163, 499981),
+        (166, 502283),
+        (169, 504128),
+        (171, 505075),
+        (174, 505786),
+    ];
+
+    /// The planner records of [`DE757C9F`], 1,000 tokens of each uncached.
+    fn de757c9f() -> Vec<String> {
+        DE757C9F
+            .iter()
+            .map(|&(step, occupancy)| planner(step, 1_000, occupancy - 1_000, 500))
+            .collect()
+    }
+
+    /// The first hour of that conversation as written (input, cache read,
+    /// output).
     const FIRST_HOUR: [(u64, u64, u64, u64); 12] = [
         (1, 11992, 0, 613),
         (5, 3706, 9935, 166),
@@ -861,399 +921,365 @@ mod tests {
             Call {
                 step: 1,
                 occupancy: 11992,
-                output: 613,
-                wake_read: false,
             }
         );
         assert_eq!(calls[11].occupancy, 347_270);
+        let read: Vec<(u64, u64)> = calls.iter().map(|c| (c.step, c.occupancy)).collect();
+        assert_eq!(read, DE757C9F[..12]);
         // Uncached input is smaller than the cache read on most calls, so
         // input_tokens cannot already include the cache reads.
         assert!(FIRST_HOUR.iter().filter(|(_, i, c, _)| i < c).count() >= 7);
-    }
-
-    #[test]
-    fn the_first_hour_leaves_room_and_its_largest_step_sets_the_margin() {
-        let calls = calls(first_hour());
-        let fill = context_fill(&calls, DEFAULT_WINDOW);
-        assert_eq!(fill.growth, 109_802);
-        assert_eq!(fill.last_output, LAST_OUTPUT_FLOOR);
-        assert_eq!(fill.limit, DEFAULT_WINDOW - 109_802 - LAST_OUTPUT_FLOOR);
-        assert_eq!(fill.limit, 364_984);
+        // The same lines, unordered, read as the same context.
+        let fill = context_fill(&lines).unwrap();
         assert_eq!(fill.occupancy, 347_270);
-        assert!(!fill.over);
-        // One more step as large as its largest, and the context is over.
-        let mut more = calls.clone();
-        more.push(Call {
-            step: 70,
-            occupancy: 347_270 + 109_802,
-            output: 0,
-            wake_read: false,
-        });
-        let over = super::context_fill(&more, DEFAULT_WINDOW);
-        assert!(over.over);
-        assert!(over.occupancy + over.growth + over.last_output > DEFAULT_WINDOW);
+        assert!(!fill.over(), "{fill:?}");
+        assert_eq!(context_fill(["not json"]), None);
     }
 
+    /// Fixture (a): a context that grows past the old limit (388,170 at a
+    /// 512,000 window) without being summarised is never over, call by
+    /// call, up to 505,786 tokens; no hook refuses a tool or ends the run.
     #[test]
-    fn a_step_larger_than_any_before_widens_the_margin() {
-        let calls = [
-            Call {
-                step: 1,
-                occupancy: 10_000,
-                output: 0,
-                wake_read: false,
-            },
-            Call {
-                step: 2,
-                occupancy: 210_000,
-                output: 0,
-                wake_read: false,
-            },
-        ];
-        let fill = context_fill(&calls, DEFAULT_WINDOW);
-        assert_eq!(fill.growth, 200_000);
-        assert_eq!(fill.limit, DEFAULT_WINDOW - 200_000 - LAST_OUTPUT_FLOOR);
-        // The boundary itself, for a conversation that has shown no step:
-        // at the limit one more step still fits.
-        assert_eq!(GROWTH_FLOOR, 86_616);
-        let limit = DEFAULT_WINDOW - GROWTH_FLOOR - LAST_OUTPUT_FLOOR;
-        assert_eq!(limit, 388_170);
-        let at = [Call {
-            step: 1,
-            occupancy: limit,
-            output: 0,
-            wake_read: false,
-        }];
-        assert!(!super::context_fill(&at, DEFAULT_WINDOW).over);
-        let past = [Call {
-            step: 1,
-            occupancy: limit + 1,
-            output: 0,
-            wake_read: false,
-        }];
-        assert!(super::context_fill(&past, DEFAULT_WINDOW).over);
+    fn growth_past_the_old_limit_never_ends_a_context() {
+        let lines = de757c9f();
+        let never = || -> Option<serde_json::Value> { None };
+        for seen in 1..=lines.len() {
+            let fill = context_fill(&lines[..seen]).unwrap();
+            assert!(!fill.over(), "step {}: {fill:?}", DE757C9F[seen - 1].0);
+            assert_eq!(hook_answer(AgyHook::Tool, Some(&fill), never), None);
+            assert_eq!(hook_answer(AgyHook::Invocation, Some(&fill), never), None);
+        }
+        let last = context_fill(&lines).unwrap();
+        assert_eq!(last.occupancy, 505_786);
+        assert!(last.occupancy > 388_170);
+        // A call that reads exactly as much as the one before is no fall.
+        let held = [planner(1, 10_000, 0, 5), planner(2, 10_000, 0, 5)];
+        assert!(!context_fill(&held).unwrap().over());
     }
 
-    /// A planner record with its tool calls, each a (name, Path) pair, in
-    /// the shape of an agy resident's transcript (conversation 69131eef, 26 Nov 2026).
-    fn planner_with(step: u64, occupancy: u64, tools: &[(&str, &str)]) -> String {
-        let tools: Vec<_> = tools
-            .iter()
-            .map(|(name, path)| serde_json::json!({"name": name, "args": {"Path": path}}))
-            .collect();
-        serde_json::json!({
-            "step_index": step, "type": "PLANNER_RESPONSE", "input_tokens": 1000,
-            "cache_read_tokens": occupancy - 1000, "output_tokens": 5, "tool_calls": tools,
-        })
-        .to_string()
+    /// The records around the one compaction seen on sky: conversation
+    /// da37f211 (26 Nov 2026), transcript lines 150, 157 and 158 (steps 149,
+    /// 156 and 157), trimmed to their keys. Call 149 read 500,424 tokens;
+    /// agy wrote the CHECKPOINT at 12:13:14Z; call 157, the first on the
+    /// summary, read 22,233.
+    const BEFORE_CHECKPOINT: &str = r#"{"step_index":149,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-26T12:12:52Z","model":"gemini-4-neon-high","input_tokens":6524,"cache_read_tokens":493900,"output_tokens":1314,"tool_calls":[]}"#;
+    const CHECKPOINT: &str = r##"{"step_index":156,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","created_at":"2026-11-26T12:13:14Z","input_tokens":12639,"cache_read_tokens":500425,"output_tokens":4660,"content":"# Resuming from a compaction\n\nYou are continuing work on the task described above."}"##;
+    const ON_SUMMARY: &str = r#"{"step_index":157,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-26T12:14:03Z","model":"gemini-4-neon-high","input_tokens":22233,"cache_read_tokens":0,"output_tokens":742,"tool_calls":[]}"#;
+
+    /// The hooks' answers once a context is over: every tool refused, the
+    /// run ended before the next model call with the marker settlement
+    /// reads, no unread news read and no Stop continued. Returns the reason.
+    fn ends_once(fill: &ContextFill) -> String {
+        assert!(fill.over(), "{fill:?}");
+        let never = || -> Option<serde_json::Value> { panic!("inbox read") };
+        let denied = hook_answer(AgyHook::Tool, Some(fill), never).unwrap();
+        assert_eq!(denied["decision"], "deny");
+        let reason = denied["reason"].as_str().unwrap().to_owned();
+        assert!(reason.starts_with(CONTEXT_LIMIT_MARKER), "{reason}");
+        // Running out of context is not a goodbye: nothing asks for a
+        // report or a closing reply.
+        assert!(!reason.to_lowercase().contains("report"), "{reason}");
+        assert!(!reason.contains("closing reply"), "{reason}");
+        let stopped = hook_answer(AgyHook::Invocation, Some(fill), never).unwrap();
+        assert_eq!(stopped["terminationBehavior"], "terminate", "{stopped}");
+        let steps = stopped["injectSteps"].as_array().unwrap();
+        assert_eq!(steps.len(), 1, "{stopped}");
+        assert_eq!(steps[0]["errorMessage"]["userMessage"], reason.as_str());
+        // agy writes it as its result's error, and settlement reads it as
+        // the hook's end: the next context starts, once.
+        let result = AgyResult {
+            status: Some("ERROR".to_owned()),
+            error: Some(reason.clone()),
+            ..AgyResult::default()
+        };
+        assert!(ended_by_limit(&result));
+        assert!(!result_context_full(&result));
+        // A context that is over ends even with messages unread.
+        let unread = || Some(serde_json::json!({"decision": "block", "reason": "unread"}));
+        assert_eq!(hook_answer(AgyHook::Stop, Some(fill), unread), None);
+        // The run's end is the marker agy writes into the transcript: read
+        // once, as the end of this context's turn.
+        let end = serde_json::json!({"step_index": 999, "source": "SYSTEM_SDK",
+            "type": "ERROR_MESSAGE", "status": "DONE", "error": reason})
+        .to_string();
+        assert!(turn_evidence([end]).hook_ended_turn);
+        reason
     }
 
+    /// Fixture (b): the CHECKPOINT ends the context. Whether agy writes it
+    /// before PreInvocation of call 157 is not known, so both are covered:
+    /// with only the checkpoint on disk, the run ends before any call on the
+    /// summary; with call 157 written too, its tools are refused and the run
+    /// ends before call 158.
     #[test]
-    fn a_step_that_only_reads_the_wake_is_not_the_contexts_margin() {
-        let wake = Path::new("/s/n.wake");
-        let read = |part: u64| ("read_file", format!("/s/n.wake/part-{part:02}-of-20.md"));
-        let all: Vec<(&str, String)> = (1..=20).map(read).collect();
-        let all: Vec<(&str, &str)> = all.iter().map(|(n, p)| (*n, p.as_str())).collect();
-        let lines = [
-            planner_with(1, 20_000, &all),
-            planner_with(2, 320_000, &[("read_file", "/s/n.wake/part-01-of-20.md")]),
-            planner_with(3, 330_000, &[]),
-        ];
-        let calls = calls_reading(&lines, Some(wake));
-        assert_eq!(
-            calls.iter().map(|call| call.wake_read).collect::<Vec<_>>(),
-            [true, true, false]
+    fn a_compaction_ends_the_context_once() {
+        let before = context_fill([BEFORE_CHECKPOINT]).unwrap();
+        assert_eq!(before.occupancy, 500_424);
+        assert!(!before.over(), "{before:?}");
+        let never = || -> Option<serde_json::Value> { None };
+        assert_eq!(hook_answer(AgyHook::Tool, Some(&before), never), None);
+        assert_eq!(hook_answer(AgyHook::Invocation, Some(&before), never), None);
+
+        let checkpoint = context_fill([BEFORE_CHECKPOINT, CHECKPOINT]).unwrap();
+        assert!(
+            checkpoint.compacted && !checkpoint.context_full,
+            "{checkpoint:?}"
         );
-        let fill = context_fill(&calls, DEFAULT_WINDOW);
-        assert_eq!(fill.growth, GROWTH_FLOOR);
-        assert!(!fill.over, "{fill:?}");
-        // Without the wake named, the same step is the margin and the context
-        // is over as it wakes.
-        assert!(super::context_fill(&super::calls(&lines), DEFAULT_WINDOW).over);
-        // A step that reads anything else besides counts whole; so does a
-        // read that leaves the directory, or one by another tool.
-        for other in [
-            ("read_file", "/work/CLAUDE.md"),
-            ("read_file", "/s/n.wake/../n.prompt"),
-            ("run_command", "/s/n.wake/part-01-of-20.md"),
-            // Inside the directory but not one of its parts.
-            ("read_file", "/s/n.wake/notes.txt"),
-            ("read_file", "/s/n.wake/sub/part-01-of-20.md"),
-            ("read_file", "/s/n.wake/part-21-of-20.md"),
-            ("read_file", "/s/n.wake"),
-        ] {
-            let mut mixed = all.clone();
-            mixed.push(other);
-            let lines = [
-                planner_with(1, 20_000, &mixed),
-                planner_with(2, 320_000, &[]),
-            ];
-            let calls = calls_reading(&lines, Some(wake));
-            assert!(!calls[0].wake_read, "{other:?}");
-            assert_eq!(super::context_fill(&calls, DEFAULT_WINDOW).growth, 300_000);
-        }
-        // A call with no tool calls read nothing.
-        assert!(!calls_reading(&[planner_with(1, 2_000, &[])], Some(wake))[0].wake_read);
+        assert_eq!(checkpoint.occupancy, 500_424);
+        let reason = ends_once(&checkpoint);
+        assert!(reason.contains("summarised"), "{reason}");
+
+        let on_summary = context_fill([BEFORE_CHECKPOINT, CHECKPOINT, ON_SUMMARY]).unwrap();
+        assert_eq!(on_summary.occupancy, 22_233);
+        let reason = ends_once(&on_summary);
+        assert!(reason.contains("22233"), "{reason}");
+
+        // The fall alone (a summary agy wrote no CHECKPOINT for) ends it the
+        // same way, once the call on the summary is written.
+        let fell = context_fill([BEFORE_CHECKPOINT, ON_SUMMARY]).unwrap();
+        assert!(fell.compacted, "{fell:?}");
+        ends_once(&fell);
+        // Read whole, the real conversation is over from its checkpoint on.
+        let mut whole = de757c9f();
+        whole.extend([BEFORE_CHECKPOINT, CHECKPOINT, ON_SUMMARY].map(str::to_owned));
+        assert!(context_fill(&whole).unwrap().compacted);
     }
 
-    /// One call, as the guard reads it.
-    fn call(step: u64, occupancy: u64, output: u64) -> Call {
-        Call {
-            step,
-            occupancy,
-            output,
-            wake_read: false,
-        }
-    }
-
+    /// Fixture (c): a context agy reports full, or could not compact, ends
+    /// once, as read from its error records or its result. None of these
+    /// texts has been seen on sky; they are agy 1.5.24's own.
     #[test]
-    fn the_limit_keeps_room_for_the_largest_step_and_the_last_calls_output() {
-        // Measured on sky, 27 to 30 Nov 2026 (every agy transcript after
-        // news turns were bounded): the largest step that read no wake was
-        // 86,616 tokens, and the largest output of one call 37,214. Nothing
-        // else is spent after the limit: the hook refuses the last call's
-        // tools and ends the run before another model call.
-        let fill = context_fill(&[call(1, 10_000, 500)], DEFAULT_WINDOW);
-        assert_eq!(fill.growth, 86_616);
-        assert_eq!(fill.limit, DEFAULT_WINDOW - 86_616 - 37_214);
-        assert_eq!(fill.limit, 388_170);
-        // At the limit, the largest step and then the largest output still
-        // fit the window; one token past it, the context is over.
-        let at = context_fill(&[call(1, fill.limit, 500)], DEFAULT_WINDOW);
-        assert!(!at.over);
-        assert!(at.occupancy + 86_616 + 37_214 <= DEFAULT_WINDOW);
-        let past = context_fill(&[call(1, fill.limit + 1, 500)], DEFAULT_WINDOW);
-        assert!(past.over);
-        // The hook ends the run exactly there: at the limit the next model
-        // call happens, one token past it the run ends before that call.
-        assert_eq!(hook_answer(AgyHook::Invocation, Some(&at), || None), None);
-        let stopped = hook_answer(AgyHook::Invocation, Some(&past), || None).unwrap();
-        assert_eq!(stopped["terminationBehavior"], "terminate");
+    fn a_full_context_or_a_failed_compaction_ends_the_context_once() {
+        let error = |source: &str, error: &str| {
+            serde_json::json!({"step_index": 160, "source": source, "type": "ERROR_MESSAGE",
+                "status": "DONE", "error": error})
+            .to_string()
+        };
+        for text in [
+            "the most recent step (12) could not fit in the available context limit",
+            "agent max token limit error: truncation without checkpoint",
+            "API error (attempt 1): INVALID_ARGUMENT: The input token count (530000) exceeds the maximum number of tokens allowed (512000).",
+        ] {
+            assert!(reports_context_full(text), "{text}");
+            for source in ["SYSTEM", "SYSTEM_SDK"] {
+                let fill = context_fill([BEFORE_CHECKPOINT.to_owned(), error(source, text)]).unwrap();
+                assert!(fill.context_full && !fill.compacted, "{fill:?}");
+                let reason = ends_once(&fill);
+                assert!(reason.contains("full"), "{reason}");
+            }
+            // Its result, when agy ends the turn itself.
+            let result = AgyResult {
+                status: Some("ERROR".to_owned()),
+                error: Some(text.to_owned()),
+                ..AgyResult::default()
+            };
+            assert!(ended_by_limit(&result) && result_context_full(&result));
+            // An interrupt is not agy's own end.
+            let interrupted = AgyResult {
+                finished_reason: Some("interrupted".to_owned()),
+                ..result.clone()
+            };
+            assert!(!ended_by_limit(&interrupted));
+            // The same words from the model, or in a tool's error or output,
+            // are no report.
+            for record in [
+                error("MODEL", text),
+                serde_json::json!({"step_index": 161, "source": "MODEL", "type": "GENERIC",
+                    "status": "ERROR", "error": text, "content": text})
+                .to_string(),
+            ] {
+                let fill = context_fill([BEFORE_CHECKPOINT.to_owned(), record]).unwrap();
+                assert!(!fill.over(), "{fill:?}");
+            }
+        }
+        // A report with no call before it still ends the context.
+        let alone = context_fill([error("SYSTEM", "agent max token limit error")]).unwrap();
+        assert_eq!(alone.occupancy, 0);
+        ends_once(&alone);
     }
 
-    /// Calls replayed from agy transcripts on sky (step, occupancy, output),
-    /// 29 and 30 Nov 2026: the last calls of the two contexts that ended at
-    /// their limit on the current hooks (27bef7d6, 955b78c1), the largest
-    /// step that read no wake (79c25254, step 23 to 31), and the largest
-    /// output of one call (bde70843, step 85, read back whole in step 87's
-    /// input).
-    const REPLAYED: [&[(u64, u64, u64)]; 4] = [
+    /// Fixture (d): ordinary failures end nothing: the capacity error agy
+    /// retries (146 on sky), a tool's error (de757c9f step 170), a timeout,
+    /// and results that failed for other reasons.
+    #[test]
+    fn ordinary_api_transport_and_tool_errors_do_not_end_a_context() {
+        let capacity = r#"{"step_index":13,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","error":"API error (attempt 1): transport error (Unavailable, HTTP 503): No capacity available for model gemini-4-neon-high on the server: UNAVAILABLE (code 503): No capacity available for model gemini-4-neon-high on the server","created_at":"2026-12-03T16:51:34Z"}"#;
+        let tool = r#"{"step_index":170,"source":"MODEL","type":"GENERIC","status":"ERROR","error":"attach maintained Memory collection: cannot read 1 selected foundation(s) of collection 121346486dee","created_at":"2026-11-26T05:42:45Z","content":"x"}"#;
+        let timeout = r#"{"step_index":171,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","error":"API error (attempt 3): transport error (DeadlineExceeded): request timed out"}"#;
+        let mut lines = de757c9f();
+        lines.extend([capacity, tool, timeout].map(str::to_owned));
+        let fill = context_fill(&lines).unwrap();
+        assert!(!fill.over(), "{fill:?}");
+        let never = || -> Option<serde_json::Value> { None };
+        assert_eq!(hook_answer(AgyHook::Tool, Some(&fill), never), None);
+        assert_eq!(hook_answer(AgyHook::Invocation, Some(&fill), never), None);
+        for (error, finished) in [
+            ("authentication failed or timed out", "error"),
+            ("API error (attempt 5): transport error (Unavailable, HTTP 503): No capacity available", "error"),
+            ("timed out", "print_timeout"),
+        ] {
+            let result = AgyResult {
+                status: Some("ERROR".to_owned()),
+                error: Some(error.to_owned()),
+                finished_reason: Some(finished.to_owned()),
+                ..AgyResult::default()
+            };
+            assert!(!ended_by_limit(&result), "{error}");
+            assert!(!result_context_full(&result), "{error}");
+        }
+        // An unreadable transcript is no end either (`None`: nothing is
+        // refused).
+        assert_eq!(hook_answer(AgyHook::Tool, None, never), None);
+    }
+
+    /// Fixture (e): the high-occupancy calls replayed from agy transcripts
+    /// on sky (step, occupancy), 29 and 30 Nov 2026: the last calls of the
+    /// two contexts the old limit ended (27bef7d6, 955b78c1), and the
+    /// largest step and largest output seen (79c25254, bde70843). None was
+    /// summarised, so no prefix of any is over. (Every one of the 326 agy
+    /// transcripts on sky, 12,954 calls, replays the same way but for
+    /// da37f211's compaction: [`every_transcript_replays_without_an_early_end`].)
+    const REPLAYED: [&[(u64, u64)]; 4] = [
         &[
-            (91, 352_014, 1_624),
-            (94, 375_101, 539),
-            (98, 380_519, 2_676),
-            (100, 386_171, 611),
-            (102, 387_137, 281),
-            (104, 388_690, 1_797),
-            (106, 391_994, 1_881),
-            (110, 401_859, 148),
+            (91, 352_014),
+            (94, 375_101),
+            (98, 380_519),
+            (100, 386_171),
+            (102, 387_137),
+            (104, 388_690),
+            (106, 391_994),
+            (110, 401_859),
         ],
         &[
-            (67, 365_174, 724),
-            (72, 366_901, 678),
-            (76, 378_853, 1_170),
-            (79, 388_890, 3_182),
-            (81, 394_003, 265),
-            (83, 395_507, 334),
-            (86, 398_029, 5_299),
-            (91, 413_311, 3_099),
+            (67, 365_174),
+            (72, 366_901),
+            (76, 378_853),
+            (79, 388_890),
+            (81, 394_003),
+            (83, 395_507),
+            (86, 398_029),
+            (91, 413_311),
         ],
-        &[(23, 230_364, 325), (31, 316_980, 253), (35, 342_271, 659)],
+        &[(23, 230_364), (31, 316_980), (35, 342_271)],
         &[
-            (79, 283_504, 5_550),
-            (81, 289_193, 910),
-            (85, 290_512, 37_214),
-            (87, 327_809, 3_131),
-            (90, 331_219, 437),
+            (79, 283_504),
+            (81, 289_193),
+            (85, 290_512),
+            (87, 327_809),
+            (90, 331_219),
         ],
     ];
 
     #[test]
-    fn the_forecast_covers_every_replayed_step_and_the_output_after_it() {
+    fn replayed_high_occupancy_contexts_do_not_end_early() {
         for calls in REPLAYED {
-            let calls: Vec<Call> = calls
+            let lines: Vec<String> = calls
                 .iter()
-                .map(|&(step, occupancy, output)| call(step, occupancy, output))
+                .map(|&(step, occupancy)| planner(step, 2_000, occupancy - 2_000, 500))
                 .collect();
-            for seen in 1..calls.len() {
-                let fill = context_fill(&calls[..seen], DEFAULT_WINDOW);
-                let next = calls[seen];
-                // What the step and the next call actually used, against
-                // what the guard kept for them.
-                let observed = next.occupancy - fill.occupancy + next.output;
-                assert!(
-                    observed <= fill.growth + fill.last_output,
-                    "step {}: {observed} > {} + {}",
-                    next.step,
-                    fill.growth,
-                    fill.last_output
-                );
-                // A call the guard allows ends inside the window.
-                if !fill.over {
-                    assert!(next.occupancy + next.output <= DEFAULT_WINDOW);
-                }
+            for seen in 1..=lines.len() {
+                let fill = context_fill(&lines[..seen]).unwrap();
+                assert!(!fill.over(), "{fill:?}");
+                assert_eq!(hook_answer(AgyHook::Invocation, Some(&fill), || None), None);
             }
         }
-        // The ends replayed. The old limit (399,314) ended these contexts at
-        // 401,859 and 413,311; the new one (388,170) ends each at its first
-        // call past it, step 104 and step 79, a few calls earlier.
-        // Its tools are refused and the run ends before another model call.
-        for (calls, ends_at) in REPLAYED[..2].iter().zip([104, 79]) {
-            let calls: Vec<Call> = calls.iter().map(|&(s, o, out)| call(s, o, out)).collect();
-            let end = (1..=calls.len())
-                .find(|&seen| context_fill(&calls[..seen], DEFAULT_WINDOW).over)
-                .unwrap();
-            assert_eq!(calls[end - 1].step, ends_at);
-            let fill = context_fill(&calls[..end], DEFAULT_WINDOW);
-            assert_eq!(fill.limit, 388_170, "{fill:?}");
-            let stopped = hook_answer(AgyHook::Invocation, Some(&fill), || None).unwrap();
-            assert_eq!(stopped["terminationBehavior"], "terminate");
+    }
+
+    /// Every agy transcript copied into `AGY_REPLAY_DIR` (`*.jsonl`), read
+    /// call by call as the hooks read it: only a conversation with a
+    /// CHECKPOINT or a fall is ever over, and from that record on. Run by
+    /// hand on read-only copies of sky's transcripts (5 Dec 2026: 326
+    /// transcripts, one over, da37f211 at step 156).
+    #[test]
+    #[ignore = "reads AGY_REPLAY_DIR, copies of real transcripts"]
+    fn every_transcript_replays_without_an_early_end() {
+        let dir = std::env::var("AGY_REPLAY_DIR").expect("AGY_REPLAY_DIR");
+        let mut read = 0;
+        let mut over = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+            let lines: Vec<&str> = text.lines().collect();
+            read += 1;
+            // The first line at which the context reads as over. Over only
+            // grows with the prefix (a CHECKPOINT or a report stays, and a
+            // fall stays a fall whatever call lands between its two), so a
+            // binary search finds it: the whole transcript first.
+            let is_over =
+                |seen: usize| context_fill(&lines[..seen]).is_some_and(|fill| fill.over());
+            let first = is_over(lines.len()).then(|| {
+                let (mut low, mut high) = (0, lines.len());
+                while high - low > 1 {
+                    let mid = (low + high) / 2;
+                    if is_over(mid) {
+                        high = mid;
+                    } else {
+                        low = mid;
+                    }
+                }
+                high
+            });
+            if let Some(seen) = first {
+                let value: serde_json::Value = serde_json::from_str(lines[seen - 1]).unwrap();
+                let record = value["type"].as_str().unwrap_or("").to_owned();
+                // It is over at a CHECKPOINT, a fall, or a full context.
+                assert!(
+                    record == "CHECKPOINT"
+                        || record == "PLANNER_RESPONSE"
+                        || record == "ERROR_MESSAGE",
+                    "{}: {record}",
+                    path.display()
+                );
+                over.push(format!("{} at line {seen} ({record})", path.display()));
+            }
         }
+        eprintln!("replayed {read} transcripts; over: {over:#?}");
+        assert!(read > 0);
     }
 
+    /// CC's loop case: a resumed conversation that holds a CHECKPOINT or an
+    /// occupancy fall from before the resume does not read as over to the
+    /// new context, which judges only its own part (from the byte it
+    /// started at). Read whole, it is over, so the resume decision starts
+    /// fresh instead of continuing it.
     #[test]
-    fn a_larger_output_than_any_before_widens_the_room_kept_for_it() {
-        let calls = [call(1, 10_000, 60_000), call(2, 80_000, 100)];
-        let fill = context_fill(&calls, DEFAULT_WINDOW);
-        assert_eq!(fill.growth, 86_616);
-        assert_eq!(fill.limit, DEFAULT_WINDOW - 86_616 - 60_000);
-    }
-
-    fn over_fill() -> ContextFill {
-        context_fill(
-            &[Call {
-                step: 1,
-                occupancy: 400_000,
-                output: 0,
-                wake_read: false,
-            }],
-            DEFAULT_WINDOW,
-        )
-    }
-
-    #[test]
-    fn hooks_refuse_tools_and_say_so_once_the_context_is_over() {
-        let ok = context_fill(
-            &[Call {
-                step: 1,
-                occupancy: 10_000,
-                output: 0,
-                wake_read: false,
-            }],
-            DEFAULT_WINDOW,
-        );
-        let never = || -> Option<serde_json::Value> { panic!("inbox read") };
-        assert_eq!(hook_answer(AgyHook::Tool, Some(&ok), never), None);
-        assert_eq!(hook_answer(AgyHook::Tool, None, never), None);
-        let over = over_fill();
-        let denied = hook_answer(AgyHook::Tool, Some(&over), never).unwrap();
-        assert_eq!(denied["decision"], "deny");
-        assert!(denied["reason"]
-            .as_str()
-            .unwrap()
-            .contains("400000 of 512000"));
-        // Running out of context is not a goodbye: nothing asks for a
-        // report or a closing reply, and the context ends before the next
-        // model call, with the fixed marker settlement reads.
-        let reason = denied["reason"].as_str().unwrap();
-        assert!(!reason.to_lowercase().contains("report"), "{reason}");
-        assert!(!reason.contains("closing reply"), "{reason}");
-        let full = context_fill(
-            &[Call {
-                step: 1,
-                occupancy: 490_000,
-                output: 0,
-                wake_read: false,
-            }],
-            DEFAULT_WINDOW,
-        );
-        for fill in [&over, &full] {
-            let stopped = hook_answer(AgyHook::Invocation, Some(fill), || None).unwrap();
-            assert_eq!(stopped["terminationBehavior"], "terminate", "{stopped}");
-            let steps = stopped["injectSteps"].as_array().unwrap();
-            assert_eq!(steps.len(), 1, "{stopped}");
-            let said = steps[0]["errorMessage"]["userMessage"].as_str().unwrap();
-            assert!(said.starts_with("zooid context limit:"), "{said}");
-            assert!(!said.to_lowercase().contains("report"), "{said}");
-            // Unread news is not read for a context that ends here.
-            let never = || -> Option<serde_json::Value> { panic!("inbox read") };
+    fn a_compaction_before_the_resume_does_not_end_the_resumed_context() {
+        for earlier in [
+            vec![BEFORE_CHECKPOINT, CHECKPOINT, ON_SUMMARY],
+            vec![BEFORE_CHECKPOINT, ON_SUMMARY],
+        ] {
+            let mut text = earlier.join("\n");
+            text.push('\n');
+            let from = text.len() as u64;
+            // The resumed context's own calls, growing from the summary.
+            for (step, occupancy) in [(200, 30_000), (204, 41_000)] {
+                text.push_str(&planner(step, 1_000, occupancy - 1_000, 500));
+                text.push('\n');
+            }
+            assert!(context_fill(text.lines()).unwrap().over());
+            let own = context_fill(own_part(&text, from).lines()).unwrap();
+            assert!(!own.over(), "{own:?}");
+            assert_eq!(own.occupancy, 41_000);
+            let never = || -> Option<serde_json::Value> { None };
+            assert_eq!(hook_answer(AgyHook::Tool, Some(&own), never), None);
+            assert_eq!(hook_answer(AgyHook::Invocation, Some(&own), never), None);
+            // A compaction inside its own part still ends it.
+            let mut later = text.clone();
+            later.push_str(CHECKPOINT);
+            assert!(context_fill(own_part(&later, from).lines()).unwrap().over());
+            // A context that has written nothing yet is not over.
             assert_eq!(
-                hook_answer(AgyHook::Invocation, Some(fill), never),
-                Some(stopped)
+                context_fill(own_part(&text, text.len() as u64).lines()),
+                None
             );
         }
-        // A context that is over ends even with messages unread.
-        let unread = || Some(serde_json::json!({"decision": "block", "reason": "unread"}));
-        assert_eq!(hook_answer(AgyHook::Stop, Some(&over), unread), None);
-    }
-
-    /// A synthetic conversation that agy compacted between steps 40 and 44:
-    /// the call after the summary reads less context than the call before
-    /// it. No real agy compaction has been observed on sky, so the
-    /// checkpoint's own record is left out; only the planner calls' usage is
-    /// read, as the guard reads it.
-    fn compacted_hour() -> Vec<String> {
-        vec![
-            planner(1, 12_000, 0, 600),
-            planner(10, 4_000, 120_000, 900),
-            planner(40, 3_000, 197_000, 1_200),
-            // The first call that runs on the summary.
-            planner(44, 30_000, 20_000, 700),
-        ]
-    }
-
-    #[test]
-    fn a_context_the_provider_summarised_is_over_below_its_limit() {
-        let fill = context_fill(&calls(compacted_hour()), DEFAULT_WINDOW);
-        assert_eq!(fill.occupancy, 50_000);
-        assert!(fill.occupancy < fill.limit, "{fill:?}");
-        assert!(fill.over, "a summarised context is over: {fill:?}");
-        // Only the first call on the summary is seen; its tools are refused
-        // and the run ends before the next model call.
-        let never = || -> Option<serde_json::Value> { panic!("inbox read") };
-        let denied = hook_answer(AgyHook::Tool, Some(&fill), never).unwrap();
-        assert_eq!(denied["decision"], "deny");
-        let reason = denied["reason"].as_str().unwrap();
-        assert!(reason.starts_with(CONTEXT_LIMIT_MARKER), "{reason}");
-        assert!(reason.contains("summarised"), "{reason}");
-        assert!(!reason.to_lowercase().contains("report"), "{reason}");
-        let stopped = hook_answer(AgyHook::Invocation, Some(&fill), never).unwrap();
-        assert_eq!(stopped["terminationBehavior"], "terminate");
-        let said = stopped["injectSteps"][0]["errorMessage"]["userMessage"]
-            .as_str()
-            .unwrap();
-        assert_eq!(said, reason);
-        // agy writes it as its result's error, and settlement reads it as
-        // the enforcer's end.
-        assert!(ended_by_limit(&AgyResult {
-            status: Some("ERROR".to_owned()),
-            error: Some(said.to_owned()),
-            ..AgyResult::default()
-        }));
-        let unread = || Some(serde_json::json!({"decision": "block", "reason": "unread"}));
-        assert_eq!(hook_answer(AgyHook::Stop, Some(&fill), unread), None);
-        // Before the summary the same conversation had room.
-        let before = context_fill(&calls(&compacted_hour()[..3]), DEFAULT_WINDOW);
-        assert!(!before.over, "{before:?}");
-        assert_eq!(hook_answer(AgyHook::Tool, Some(&before), never), None);
-    }
-
-    #[test]
-    fn a_context_that_only_grows_or_holds_is_not_summarised() {
-        // A call that reads exactly as much as the one before is no drop.
-        let held = [call(1, 10_000, 5), call(2, 10_000, 5), call(3, 12_000, 5)];
-        assert!(!context_fill(&held, DEFAULT_WINDOW).over);
-        // No prefix of the replayed sky conversations reads as summarised:
-        // each is over only where it passed its limit.
-        for calls in REPLAYED {
-            let calls: Vec<Call> = calls.iter().map(|&(s, o, out)| call(s, o, out)).collect();
-            for seen in 1..=calls.len() {
-                let fill = context_fill(&calls[..seen], DEFAULT_WINDOW);
-                assert_eq!(fill.over, fill.occupancy > fill.limit, "{fill:?}");
-            }
-        }
-        let hour = context_fill(&calls(first_hour()), DEFAULT_WINDOW);
-        assert!(!hour.over, "{hour:?}");
+        // An offset past the text, or inside a character, reads nothing.
+        assert_eq!(own_part("ab", 3), "");
+        assert_eq!(own_part("é", 1), "");
+        assert_eq!(own_part("ab", 1), "b");
     }
 
     #[test]
@@ -1340,7 +1366,7 @@ mod tests {
     #[test]
     fn hooks_config_names_each_event_in_agys_shape() {
         let config: serde_json::Value =
-            serde_json::from_str(&hooks_config(Path::new("/s/n.sh"), false)).unwrap();
+            serde_json::from_str(&hooks_config(Path::new("/s/n.sh"), false, 0)).unwrap();
         let tool = &config["zooid-context"]["PreToolUse"][0];
         assert_eq!(tool["matcher"], "*");
         assert_eq!(
@@ -1355,6 +1381,27 @@ mod tests {
             config["zooid-inbox"]["Stop"][0]["command"],
             "/bin/bash /s/n.sh inbox agy-stop"
         );
+        assert_eq!(AgyHook::parse("agy-tool"), Some((AgyHook::Tool, 0)));
+        assert_eq!(AgyHook::parse("agy-stop"), Some((AgyHook::Stop, 0)));
+        // A continued conversation's hooks carry the byte its context began at.
+        let resumed: serde_json::Value =
+            serde_json::from_str(&hooks_config(Path::new("/s/n.sh"), true, 4096)).unwrap();
+        assert_eq!(
+            resumed["zooid-context"]["PreToolUse"][0]["hooks"][0]["command"],
+            "/bin/bash /s/n.sh inbox agy-tool@4096"
+        );
+        assert_eq!(
+            resumed["zooid-inbox"]["PreInvocation"][0]["command"],
+            "/bin/bash /s/n.sh inbox agy-invocation@4096"
+        );
+        assert!(resumed["zooid-inbox"].get("Stop").is_none());
+        assert_eq!(
+            AgyHook::parse("agy-invocation@4096"),
+            Some((AgyHook::Invocation, 4096))
+        );
+        for bad in ["agy-tool@", "agy-tool@x", "agy-other", "agy-tool@-1"] {
+            assert_eq!(AgyHook::parse(bad), None, "{bad}");
+        }
         let mcp: serde_json::Value =
             serde_json::from_str(&mcp_config(Path::new("/s/n.sh"))).unwrap();
         assert_eq!(mcp["mcpServers"]["faculties"]["args"][1], "mcp");
@@ -1429,25 +1476,21 @@ mod tests {
     fn context_fill_is_read_from_the_conversation_in_the_zooids_home() {
         let dir = tempfile::TempDir::new().unwrap();
         let home = dir.path();
-        assert_eq!(
-            read_context_fill(home, None, DEFAULT_WINDOW, Path::new("/s/n.wake")).unwrap(),
-            None
-        );
+        assert_eq!(read_context_fill(home, None, 0).unwrap(), None);
         let path = transcript(home, "c-1").unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, first_hour().join("\n")).unwrap();
-        let fill = read_context_fill(home, None, DEFAULT_WINDOW, Path::new("/s/n.wake"))
-            .unwrap()
-            .unwrap();
-        assert_eq!(fill.occupancy, 347_270);
-        assert_eq!(
-            read_context_fill(home, Some("c-1"), DEFAULT_WINDOW, Path::new("/s/n.wake")).unwrap(),
-            Some(fill)
-        );
-        assert_eq!(
-            read_context_fill(home, Some("c-2"), DEFAULT_WINDOW, Path::new("/s/n.wake")).unwrap(),
-            None
-        );
+        let mut text = [BEFORE_CHECKPOINT, CHECKPOINT, ON_SUMMARY].join("\n");
+        text.push('\n');
+        let from = text.len() as u64;
+        text.push_str(&first_hour().join("\n"));
+        std::fs::write(&path, &text).unwrap();
+        let fill = read_context_fill(home, None, 0).unwrap().unwrap();
+        assert!(fill.compacted, "{fill:?}");
+        assert_eq!(read_context_fill(home, Some("c-1"), 0).unwrap(), Some(fill));
+        let own = read_context_fill(home, Some("c-1"), from).unwrap().unwrap();
+        assert_eq!(own.occupancy, 347_270);
+        assert!(!own.over(), "{own:?}");
+        assert_eq!(read_context_fill(home, Some("c-2"), 0).unwrap(), None);
         assert!(transcript(home, "../c").is_err());
     }
 }

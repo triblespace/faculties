@@ -27,6 +27,25 @@ All notable changes to this project will be documented in this file.
   a requested, an applied and an ended line, never content. An end record
   ends a period no earlier than it was written.
 
+- An agy context ends at its first compaction, or when agy reports it full,
+  and no longer at a forecast (goal 41a05e36; JP, 5 Dec 2026). The predictive
+  limit is gone: `LARGEST_STEP_SEEN` (86,616), `LAST_OUTPUT_FLOOR` (37,214),
+  the growth and output bookkeeping and the wake-read exemption, which ended
+  a 512,000-token context at 388,170. agy still compacts only at 100% of the
+  window (`COMPACT_AT`). The hooks, the feeder and settlement read the
+  context's own part of the transcript (from the byte a continued
+  conversation launched at; the hooks get it in their name,
+  `agy-tool@<from>`), and the context is over at agy's `CHECKPOINT` record,
+  at a model call that read less than the one before it (the fallback), or
+  at an agy error saying the context is full or its compaction failed. Once
+  it is over, the call's tools are refused and PreInvocation ends the run
+  before another model call; a capacity, transport or tool error ends
+  nothing. Settlement tags such runs `TAG_COMPACTED_RUN` or the new
+  `TAG_CONTEXT_FULL_RUN` (`FD408C05B074EFE92967DC564EB5AFA7`) and no longer
+  writes `life_occupancy`/`life_limit`; older runs that carry them still read
+  as ended. A conversation with any such record, or a summary anywhere in
+  its transcript, is never continued.
+
 - Posture's reads are stored-only (goal 66b1b2d0). A read goes through each
   scope's stored Rank9 index and registers, attaches, ensures and maintains
   nothing; the writers already attach and seed through `ensure_downstream`,

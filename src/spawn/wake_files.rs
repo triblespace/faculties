@@ -191,10 +191,8 @@ pub fn write(dir: &Path, parts: &[Part<'_>]) -> Result<()> {
     Ok(())
 }
 
-/// How a context is told to read its wake from `parts`. `margin_free` says
-/// that a step reading only parts is left out of the context's step margin
-/// (agy's context limit does so); a provider whose limit does not must not say it.
-pub fn reading(parts: &[Part<'_>], margin_free: bool) -> String {
+/// How a context is told to read its wake from `parts`.
+pub fn reading(parts: &[Part<'_>]) -> String {
     let bytes: usize = parts.iter().map(|part| part.text.len()).sum();
     let count = parts.len();
     let mut text = format!(
@@ -221,12 +219,6 @@ pub fn reading(parts: &[Part<'_>], margin_free: bool) -> String {
          offsets; you may read several in one step. {last} is the last: the wake ends where it \
          ends. Joined, the parts are the whole wake; nothing of it was left out.",
     ));
-    if margin_free {
-        text.push_str(
-            " A step that only reads these parts with your file-reading tool is not counted in \
-             the margin your context keeps for its steps; read them another way and it is.",
-        );
-    }
     text.push('\n');
     text
 }
@@ -391,13 +383,13 @@ mod tests {
     fn the_reading_names_every_part_in_order_and_the_last() {
         let wake = "w\n".repeat(PART_LINES * 3);
         let parts = files(Path::new("/s/n.wake"), &wake);
-        let text = reading(&parts, true);
+        let text = reading(&parts);
         let at = |needle: &str| text.find(needle).unwrap();
         assert!(at("/s/n.wake/part-1-of-3.md") < at("/s/n.wake/part-2-of-3.md"));
         assert!(text.contains("part-3-of-3.md is the last"), "{text}");
         assert!(text.contains(&format!("{} bytes", wake.len())));
-        assert!(text.contains("not counted in the margin"));
-        assert!(!reading(&parts, false).contains("margin"));
+        // No margin is kept for steps any more (5 Dec 2026), so none is named.
+        assert!(!text.contains("margin"), "{text}");
         let first = first_input("You are n.", "The brief.", &text);
         assert!(first.find("# Who you are") < first.find("# Brief"));
         assert!(first.find("# Brief") < first.find("# Wake"));
