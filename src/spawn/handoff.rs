@@ -904,13 +904,12 @@ mod tests {
     fn deliver_prepares_one_offer_and_hands_it_off_once() {
         let c = case(0);
         let run = c.offer.run;
-        // No run in custody: nothing is prepared.
-        assert_eq!(c.handoff.deliver(c.offer.clone()).unwrap(), Answer::Held);
-        assert_eq!(c.handoff.offer().unwrap(), None);
+        // Its run not in custody (another's is): prepared all the same, and
+        // handed off by nobody until its own run takes custody.
         c.handoff.open(*ufoid(), 0).unwrap();
-        assert_eq!(c.handoff.deliver(c.offer.clone()).unwrap(), Answer::Held);
-        c.handoff.open(run, 0).unwrap();
         assert_eq!(c.handoff.deliver(c.offer.clone()).unwrap(), Answer::Pending);
+        assert_eq!(hand(&c, run, Path::Hook), None);
+        c.handoff.open(run, 0).unwrap();
         assert_eq!(c.handoff.deliver(c.offer.clone()).unwrap(), Answer::Pending);
         let other = Offer {
             delivery: *ufoid(),
@@ -1087,6 +1086,43 @@ mod tests {
         };
         c.handoff.open(next.run, 0).unwrap();
         assert_eq!(c.handoff.deliver(next).unwrap(), Answer::Pending);
+    }
+
+    /// Graceful rollover: the node may still deliver to a binding whose
+    /// context is over. Its offer is prepared, handed off by nobody (its run
+    /// is out of custody), and withdrawn by the successor's predecessor
+    /// lookup, never left held. An offer delivered before its run took
+    /// custody is judged from where that custody says its part starts.
+    #[test]
+    fn an_offer_out_of_custody_is_prepared_and_never_handed_off() {
+        let c = case(0);
+        let run = c.offer.run;
+        c.handoff.open(run, 0).unwrap();
+        c.handoff.close(run).unwrap();
+        assert_eq!(c.handoff.deliver(c.offer.clone()).unwrap(), Answer::Pending);
+        assert_eq!(hand(&c, run, Path::Hook), None);
+        assert_eq!(
+            c.handoff
+                .lookup(c.offer.binding, c.offer.delivery, false, no_transcript)
+                .unwrap(),
+            Answer::Pending
+        );
+        assert_eq!(
+            c.handoff
+                .lookup(c.offer.binding, c.offer.delivery, true, no_transcript)
+                .unwrap(),
+            Answer::NotSubmitted
+        );
+
+        let early = case(0);
+        let run = early.offer.run;
+        assert_eq!(
+            early.handoff.deliver(early.offer.clone()).unwrap(),
+            Answer::Pending
+        );
+        early.handoff.open(run, 4096).unwrap();
+        assert_eq!(early.handoff.offer().unwrap().unwrap().from, 4096);
+        assert!(hand(&early, run, Path::Hook).is_some());
     }
 
     /// The hook decides that the context is over before it hands anything
