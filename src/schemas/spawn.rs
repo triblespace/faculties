@@ -170,6 +170,16 @@ pub const TAG_HOOK_ENDED_TURN_RUN: Id = id_hex!("2FED7A9BA185ED5208C6DE7FE8BCA98
 /// `F752048ADB05F5064CEF345198C74347`.
 pub const TAG_TASK_UNFINISHED_RUN: Id = id_hex!("F752048ADB05F5064CEF345198C74347");
 
+/// Tag on a run whose process a node parents (contract v0, goal fd6af1f2):
+/// the node holds its input, reaps it and finishes it by its run id. Written
+/// with the run's record, before any process exists, together with the
+/// node's host ([`attrs::host`] on the run). An unfinished run with this tag
+/// blocks every other launch of its zooid until the node finishes it.
+///
+/// Minted with `trible genid` on 2026-12-05:
+/// `7F6AC47E1F9B066AC6E0DD294C44A773`.
+pub const TAG_PARENT_OWNED_RUN: Id = id_hex!("7F6AC47E1F9B066AC6E0DD294C44A773");
+
 /// Tag of a declaration that is a despawn: the zooid at rest by its own
 /// word, or its spawner's, saying its purpose is fulfilled. An annotation
 /// beside the place at rest, outside the declaration's identity core; the

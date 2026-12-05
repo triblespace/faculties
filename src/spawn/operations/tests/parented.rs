@@ -1,0 +1,287 @@
+//! Contract v0 (goal fd6af1f2): a scratch parent in each test stands in for
+//! the node. It commits the run before any process exists, spawns the child
+//! from the spec, drives the claimed feeder on the input it holds, reaps it,
+//! and finishes it by its run.
+
+use super::super::super::handoff::{Answer, Handoff, Offer, OfferState};
+use super::super::parent::{ChildExit, Commit, LaunchRequest};
+use super::*;
+
+/// An agy that records the input it was given until its input ends.
+fn fake_agy(f: &Fixture, tag: &str) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let got = f.directory.path().join(format!("{tag}.got"));
+    let agy = f.directory.path().join("bin").join(format!("{tag}-agy"));
+    std::fs::write(&agy, format!("#!/bin/sh\ncat > '{}'\n", got.display())).unwrap();
+    std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (agy, got)
+}
+
+/// The fixture's configuration as a node's: it parents what it launches.
+fn node(f: &Fixture, agy: &Path) -> Spawn {
+    let agy = agy.to_path_buf();
+    f.relaunch(|launch| {
+        launch.parent_owned = true;
+        launch.agy = agy;
+    })
+}
+
+fn agy_request(f: &Fixture, name: &str) -> RunRequest {
+    let mut request = named(f, &format!("Resident {name}, parented."), name, true);
+    request.provider = Provider::Agy;
+    request
+}
+
+fn committed(node: &Spawn, request: &LaunchRequest) -> Launched {
+    match node.commit(request).unwrap() {
+        Commit::Committed(launched) => *launched,
+        other => panic!("not committed: {other:?}"),
+    }
+}
+
+fn run_of(spawn: &Spawn, name: &str, run: Id) -> RunView {
+    spawn
+        .show(name)
+        .unwrap()
+        .runs
+        .into_iter()
+        .find(|context| context.id == run)
+        .unwrap()
+}
+
+fn unfinished(node: &Spawn) -> Vec<Id> {
+    node.unfinished()
+        .unwrap()
+        .into_iter()
+        .map(|unfinished| unfinished.run)
+        .collect()
+}
+
+fn offer_of(run: Id) -> Offer {
+    Offer {
+        delivery: byte_id(31),
+        binding: byte_id(32),
+        run,
+        conversation: "c-parent".to_owned(),
+        from: 0,
+        report: "News: JP on Discord.\n".to_owned(),
+        state: OfferState::Prepared,
+    }
+}
+
+#[test]
+fn a_node_commits_before_its_child_drives_its_input_and_finishes_it_by_run() {
+    let f = fixture();
+    let (agy, got) = fake_agy(&f, "parent");
+    let node = node(&f, &agy);
+    let request = LaunchRequest::Run(agy_request(&f, "parent-test"));
+    let launched = committed(&node, &request);
+    let run = launched.run;
+    // Committed: recorded as this node's, and no process exists.
+    assert!(f.launcher.started.lock().unwrap().is_empty());
+    let context = run_of(&node, "parent-test", run);
+    assert!(context.parent_owned);
+    assert_eq!(context.parent_host, [node.local_host().unwrap()]);
+    assert!(context.finished.is_empty());
+    assert_eq!(unfinished(&node), [run]);
+    let child = launched
+        .child
+        .clone()
+        .expect("a node-owned launch returns its child");
+    assert_eq!((child.name.as_str(), child.run), ("parent-test", run));
+    assert!(child.fed);
+    // The script runs the agent on the input the node holds: no feeder of
+    // its own.
+    let script = std::fs::read_to_string(&child.args[0]).unwrap();
+    assert!(!script.contains(" feed "), "{script}");
+    // Unfinished, it blocks every other launch of its zooid.
+    assert!(node.commit(&request).is_err());
+    // The scratch parent: spawn, drive the claimed feeder, close, reap.
+    let mut process = child.command().unwrap().spawn().unwrap();
+    let mut input = process.stdin.take().expect("the node holds the input");
+    let mut feed = child.feed_request(Duration::from_millis(1));
+    feed.rounds = Some(1);
+    assert_eq!(node.feed(&feed, &mut input).unwrap(), FeedEnd::Rounds);
+    let handoff = Handoff::new(&f.spawn.launch.state_dir, "parent-test");
+    assert_eq!(handoff.custody().unwrap(), Some(run));
+    drop(input);
+    let status = process.wait().unwrap();
+    assert!(status.success(), "{status}");
+    let prompt = std::fs::read_to_string(f.spawn.launch.file("parent-test", "prompt")).unwrap();
+    assert_eq!(fed_texts(&std::fs::read(&got).unwrap()), [prompt]);
+    let finished = node
+        .finish("parent-test", run, ChildExit::from_status(status))
+        .unwrap();
+    assert!(!finished.settled.already_ended);
+    assert!(finished.next.is_none(), "not at its limit");
+    let context = run_of(&node, "parent-test", run);
+    assert!(!context.finished.is_empty());
+    assert_eq!(context.exit_code, [0]);
+    assert!(unfinished(&node).is_empty());
+    // Fenced: the run's producers never take custody again.
+    assert_eq!(handoff.custody().unwrap(), None);
+    assert!(handoff.open(run, 0).is_err());
+    assert_eq!(handoff.custody().unwrap(), None);
+    // Finished by its run, again: nothing recorded twice.
+    let again = node
+        .finish("parent-test", run, ChildExit::from_status(status))
+        .unwrap();
+    assert!(again.settled.already_ended);
+    assert!(f.launcher.started.lock().unwrap().is_empty());
+    assert!(f.launcher.waiters.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_run_whose_parent_was_lost_before_or_after_exec_ends_unknown_and_withdraws_nothing() {
+    let f = fixture();
+    let (agy, got) = fake_agy(&f, "lost");
+    let first = node(&f, &agy);
+    // Lost before the exec: committed, never started.
+    let before = committed(&first, &LaunchRequest::Run(agy_request(&f, "before-test"))).run;
+    // Lost after the exec: started, its input driven, its offer prepared.
+    let after = committed(&first, &LaunchRequest::Run(agy_request(&f, "after-test")));
+    let child = after.child.clone().unwrap();
+    let mut process = child.command().unwrap().spawn().unwrap();
+    let mut input = process.stdin.take().unwrap();
+    let mut feed = child.feed_request(Duration::from_millis(1));
+    feed.rounds = Some(1);
+    first.feed(&feed, &mut input).unwrap();
+    let handoff = Handoff::new(&f.spawn.launch.state_dir, "after-test");
+    let offer = offer_of(after.run);
+    assert_eq!(handoff.deliver(offer.clone()).unwrap(), Answer::Pending);
+    // The first parent is gone: its end of the input closes with it, and no
+    // one reaps its child.
+    drop(input);
+    drop(first);
+    // The next node finds both by their runs.
+    let second = node(&f, &agy);
+    let mut found = unfinished(&second);
+    found.sort();
+    let mut expected = vec![before, after.run];
+    expected.sort();
+    assert_eq!(found, expected);
+    for (name, run) in [("before-test", before), ("after-test", after.run)] {
+        let finished = second.finish(name, run, ChildExit::Lost).unwrap();
+        assert!(finished.next.is_none(), "{name}: no successor");
+        let context = run_of(&second, name, run);
+        assert!(!context.finished.is_empty(), "{name}");
+        assert!(context.exit_code.is_empty(), "{name}: the exit is unknown");
+        assert!(context.signal.is_empty(), "{name}: the exit is unknown");
+    }
+    assert!(unfinished(&second).is_empty());
+    // Fenced: the old run's hook hands nothing off, and nothing was
+    // withdrawn until the node asks about its predecessor's offer.
+    assert_eq!(handoff.custody().unwrap(), None);
+    assert_eq!(handoff.injection(after.run).unwrap(), None);
+    assert!(handoff.open(after.run, 0).is_err());
+    assert_eq!(
+        handoff.offer().unwrap().unwrap().state,
+        OfferState::Prepared
+    );
+    assert_eq!(
+        handoff
+            .lookup(offer.binding, offer.delivery, true, |_| Ok(String::new()))
+            .unwrap(),
+        Answer::NotSubmitted
+    );
+    assert!(f.launcher.started.lock().unwrap().is_empty());
+    assert!(f.launcher.waiters.lock().unwrap().is_empty());
+    // The scratch test reaps what its lost parent left.
+    process.wait().unwrap();
+    assert_eq!(fed_texts(&std::fs::read(&got).unwrap()).len(), 1);
+}
+
+#[test]
+fn a_child_its_parent_could_not_start_ends_with_no_successor() {
+    let f = fixture();
+    let (agy, _) = fake_agy(&f, "unstarted");
+    let node = node(&f, &agy);
+    let run = committed(
+        &node,
+        &LaunchRequest::Run(agy_request(&f, "unstarted-test")),
+    )
+    .run;
+    let finished = node
+        .finish(
+            "unstarted-test",
+            run,
+            ChildExit::NotStarted {
+                error: "fork refused".to_owned(),
+            },
+        )
+        .unwrap();
+    assert!(finished.next.is_none());
+    let context = run_of(&node, "unstarted-test", run);
+    assert!(!context.finished.is_empty());
+    assert!(context.exit_code.is_empty());
+    assert!(unfinished(&node).is_empty());
+    assert!(f.launcher.waiters.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_context_at_its_limit_comes_back_as_the_same_parents_next_launch() {
+    let f = fixture();
+    let (agy, _) = fake_agy(&f, "limit");
+    let node = node(&f, &agy);
+    let first = committed(&node, &LaunchRequest::Run(agy_request(&f, "limit-test")));
+    let _ = std::fs::remove_file(&first.report);
+    let path = agy_transcript(
+        &agy_home_of(&f, "limit-test"),
+        "c-1",
+        &[
+            agy_line(0, 0),
+            agy_line(1, 50_000),
+            agy_line(2, 400_000),
+            agy_line(3, SUMMARY),
+        ],
+        "",
+    );
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(std::time::SystemTime::now() + Duration::from_secs(1))
+        .unwrap();
+    let finished = node
+        .finish(
+            "limit-test",
+            first.run,
+            ChildExit::Exited {
+                code: Some(0),
+                signal: None,
+            },
+        )
+        .unwrap();
+    // No waiter: the same parent prepares and starts it.
+    assert!(f.launcher.waiters.lock().unwrap().is_empty());
+    let told = f.told("limit-test");
+    assert!(!told.contains("starts by itself"), "{told}");
+    let Some(next @ LaunchRequest::Next { .. }) = finished.next else {
+        panic!("no successor: {:?}", finished.next);
+    };
+    let second = committed(&node, &next);
+    assert!(f.launcher.started.lock().unwrap().is_empty());
+    assert!(second.child.is_some());
+    let context = run_of(&node, "limit-test", second.run);
+    assert_eq!(context.previous_context, [first.run]);
+    assert!(context.parent_owned);
+    assert_eq!(unfinished(&node), [second.run]);
+}
+
+#[test]
+fn a_node_commits_only_with_a_parent_owned_configuration() {
+    let f = fixture();
+    let request = LaunchRequest::Run(agy_request(&f, "unowned-test"));
+    assert!(f.spawn.commit(&request).is_err());
+    assert!(f.spawn.show("unowned-test").is_err(), "nothing was written");
+}
+
+#[test]
+fn a_run_a_unit_parents_is_not_a_nodes_to_finish() {
+    let f = fixture();
+    let (agy, _) = fake_agy(&f, "unit");
+    let node = node(&f, &agy);
+    let launched = f.spawn.run(&agy_request(&f, "unit-test")).unwrap();
+    assert!(node
+        .finish("unit-test", launched.run, ChildExit::Lost)
+        .is_err());
+    assert!(run_of(&node, "unit-test", launched.run).finished.is_empty());
+    assert!(node.unfinished().unwrap().is_empty());
+}

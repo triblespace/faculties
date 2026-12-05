@@ -42,8 +42,8 @@ use crate::schemas::imagine::imagine as imagine_attrs;
 use crate::schemas::spawn::{
     spawn as attrs, DEFAULT_SCOPE_ID, KIND_OUTCOME, KIND_REQUEST, KIND_RUN, KIND_SPAWN,
     OUTCOME_ACCEPTED, OUTCOME_REFUSED, OUTCOME_RUNNING, OUTCOME_TERMINAL, TAG_COMPACTED_RUN,
-    TAG_CONTEXT_FULL_RUN, TAG_HOOK_ENDED_TURN_RUN, TAG_LIMIT_ENDED_RUN, TAG_RESIDENT_RUN,
-    TAG_STOPPED_UNEXITED_RUN, TAG_TASK_UNFINISHED_RUN,
+    TAG_CONTEXT_FULL_RUN, TAG_HOOK_ENDED_TURN_RUN, TAG_LIMIT_ENDED_RUN, TAG_PARENT_OWNED_RUN,
+    TAG_RESIDENT_RUN, TAG_STOPPED_UNEXITED_RUN, TAG_TASK_UNFINISHED_RUN,
 };
 use crate::storage::{AcquiringReader, FactArchive, FacultySnapshot, Storage};
 
@@ -361,6 +361,11 @@ pub struct LaunchConfig {
     /// there. A next context is started on the PATH without it first
     /// ([`Self::next_context_path`]).
     pub own_build: Option<String>,
+    /// A node parents what this configuration launches (contract v0,
+    /// [`parent`]): a launch records its run as the node's and starts
+    /// nothing, returning the process for the node to start
+    /// ([`Launched::child`]). Off for every launch through a launcher.
+    pub parent_owned: bool,
     pub memory_max: String,
     /// The command settlement runs, found on `path` inside the unit.
     pub spawn: String,
@@ -498,6 +503,7 @@ impl LaunchConfig {
             colony_env: Some(home.join(".config/triblespace/faculty-collections.env")),
             path,
             own_build: None,
+            parent_owned: false,
             memory_max: "24G".to_owned(),
             spawn: "zooid".to_owned(),
             faculties: PathBuf::from("faculties"),
@@ -1110,6 +1116,9 @@ pub struct Launched {
     pub occurrence: Option<Id>,
     /// What went wrong after the unit had started. The zooid runs anyway.
     pub warnings: Vec<String>,
+    /// The process a node starts for a run it parents
+    /// ([`LaunchConfig::parent_owned`]); `None` once a launcher started it.
+    pub child: Option<parent::ChildSpec>,
 }
 
 /// Whether an agy launch continues its zooid's conversation, and why.
@@ -1405,6 +1414,11 @@ pub struct RunView {
     /// feeder had its unit stopped ([`TAG_STOPPED_UNEXITED_RUN`]): a clean
     /// end only past its recorded limit ([`stopped_at_its_limit`]).
     pub stopped_unexited: bool,
+    /// A node parents the run's process ([`TAG_PARENT_OWNED_RUN`]): it
+    /// holds its input and finishes it by its run id.
+    pub parent_owned: bool,
+    /// The host whose node parents the run (only for one it parents).
+    pub parent_host: Vec<super::HostKey>,
     /// Its transcript shows its context-limit hook ending a turn
     /// ([`TAG_HOOK_ENDED_TURN_RUN`]).
     pub hook_ended_turn: bool,
@@ -3525,6 +3539,7 @@ impl Spawn {
                     .then(|| text(&launch.real_home))
                     .as_deref(),
                 feed: fed,
+                parent_input: launch.parent_owned,
                 prompt_arg: (provider == Provider::Agy && !fed).then_some("--print="),
             });
             std::fs::create_dir_all(&launch.state_dir)
@@ -3715,6 +3730,7 @@ impl Spawn {
                 realises,
                 occurrence: zooid.occurrence,
                 warnings,
+                child: None,
             })
         })();
         if launched.is_err() && !started && revived {
@@ -6570,6 +6586,12 @@ fn run_view<R: BlobStoreGet + ?Sized>(
             facts,
             [{ run @ metadata::tag: TAG_STOPPED_UNEXITED_RUN }]
         )),
+        parent_owned: exists!(pattern!(facts, [{ run @ metadata::tag: TAG_PARENT_OWNED_RUN }])),
+        parent_host: find!(
+            host: super::HostKey,
+            pattern!(facts, [{ run @ attrs::host: ?host }])
+        )
+        .collect(),
         hook_ended_turn: exists!(pattern!(
             facts,
             [{ run @ metadata::tag: TAG_HOOK_ENDED_TURN_RUN }]
@@ -7496,10 +7518,13 @@ fn show_run(out: &mut String, name: &str, run: &RunView, whole: bool) {
     }
 }
 
+pub mod parent;
+
 #[cfg(test)]
 mod tests {
     mod hosted_rollover;
     mod occurrences;
+    mod parented;
     mod signer_admission;
     mod spawn_declares;
 
@@ -7667,6 +7692,7 @@ mod tests {
             colony_env: Some(env),
             path: format!("/usr/bin:/bin:{}", directory.path().join("bin").display()),
             own_build: None,
+            parent_owned: false,
             memory_max: "24G".to_owned(),
             spawn: "zooid".to_owned(),
             faculties: PathBuf::from("faculties"),

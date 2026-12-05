@@ -38,6 +38,9 @@ pub use declaration::{
     Declaring, DespawnRequest, Despawning, LaunchWish, OccurrenceWish, Place, PlaceWish, Placed,
     Placement, RealiseRequest, Realised, Refusal, SpawnRequest, Spawned, Standing, Submitted,
 };
+pub use operations::parent::{
+    ChildExit, ChildSpec, Commit, Finished, LaunchRequest, UnfinishedRun,
+};
 pub use operations::{
     choose_provider, context_span, inbox_failure, next_context_due, AgentEnd, AgentWatch,
     CoverWish, FeedEnd, FeedRequest, GoalRequest, InboxAnswer, InboxHook, InboxRequest,
@@ -1074,6 +1077,11 @@ pub struct ScriptFacts<'a> {
     /// (the prompt, then news between turns) through a pipe instead of from
     /// the prompt file. The feeder runs with the real home.
     pub feed: bool,
+    /// The node that parents the run holds the agent's input
+    /// ([`operations::LaunchConfig::parent_owned`]): a fed agent reads the
+    /// script's own stdin, which the node drives, instead of a feeder the
+    /// script starts.
+    pub parent_input: bool,
     /// Pass the prompt file's contents as one command-line argument prefixed
     /// by this string (for agy's `--print=`), instead of redirecting it on
     /// stdin. Stdin is bound to `/dev/null`.
@@ -1779,6 +1787,7 @@ mod tests {
             faculties: "/b/faculties",
             home: None,
             feed: false,
+            parent_input: false,
             prompt_arg: None,
         });
         assert!(script.contains("set -a; . /c/colony.env || exit 78; set +a\n"));
@@ -1866,6 +1875,7 @@ mod tests {
             faculties: "/b/faculties",
             home: None,
             feed: false,
+            parent_input: false,
             prompt_arg: None,
         });
         let script = dir.path().join("n.sh");
@@ -1921,6 +1931,7 @@ mod tests {
             faculties: "/b/faculties",
             home: None,
             feed: false,
+            parent_input: false,
             prompt_arg: None,
         });
         assert!(script.contains("exec codex exec - < /s/n.prompt\n"));
