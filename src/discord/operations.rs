@@ -949,8 +949,16 @@ impl Discord {
         channel: &str,
         from: Inline<NsTAIInterval>,
     ) -> Result<Option<discord_model::ExclusiveRecipients>> {
-        let _ = (channel, from);
-        Ok(None)
+        let now = crate::clock::tai_nanoseconds_now()?;
+        let from = discord_model::interval_key(from);
+        self.storage().with_session_read(|session| {
+            Ok(discord_model::exclusive_recipients(
+                &session.facts,
+                channel,
+                from,
+                now,
+            ))
+        })
     }
     /// Record the Discord user a bot token of this pile authenticates as, so
     /// readers can tell the pile's own messages from everyone else's.

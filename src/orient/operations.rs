@@ -2808,6 +2808,90 @@ fn native_discord_messages(query: &OrientQuery<'_>, addressees: &HashSet<Id>) ->
     )
     .filter(|anchor| !presence.contains(anchor))
     .collect();
+    // A line published in an exclusive voice period
+    // ([`discord::kind_exclusive_message`]) notifies the recipients bound onto
+    // it and nobody else, whatever the request says or whether it is here at
+    // all: the recipients were fixed when `discord live` published it. An
+    // anchor with any exclusive observation is exclusive as a whole, so a
+    // later shared observation of it (a restart publishing it again) never
+    // widens it; the reader must be a recipient of every exclusive
+    // observation.
+    let mut exclusive: BTreeMap<Id, bool> = BTreeMap::new();
+    for (observation, anchor) in find!(
+        (observation: Id, anchor: Id),
+        pattern!(query.discord, [{
+            ?observation @
+            metadata::tag: discord::kind_exclusive_message,
+            discord::message: ?anchor,
+        }])
+    ) {
+        let for_reader = exclusive_for_reader(query, observation, addressees);
+        let entry = exclusive.entry(anchor).or_insert(true);
+        *entry = *entry && for_reader;
+    }
+    let exclusive_sentence = |sentence: Id| exclusive_for_reader(query, sentence, addressees);
+    let stored = |utterance: Id| {
+        exists!(pattern!(query.discord, [{
+            _?observation @
+            metadata::tag: archive::kind_message,
+            discord::message: utterance,
+        }])) || exclusive.contains_key(&utterance)
+    };
+    let heard_line = |channel: Id, created: IntervalValue| {
+        find!(
+            heard: IntervalValue,
+            pattern!(query.discord, [{
+                _?intake @
+                metadata::tag: discord::kind_intake,
+                discord::channel: channel,
+                discord::heard_from: ?heard,
+            }])
+        )
+        .any(|heard| {
+            matches!(
+                (interval_key(created), interval_key(heard)),
+                (Some(created), Some(heard)) if created >= heard
+            )
+        })
+    };
+    let exclusive_messages: Vec<Id> = find!(
+        (anchor: Id, channel: Id, author: Id, created: IntervalValue),
+        pattern!(query.discord, [{
+            _?observation @
+            metadata::tag: discord::kind_exclusive_message,
+            discord::message: ?anchor,
+            discord::channel: ?channel,
+            archive::author: ?author,
+            metadata::created_at: ?created,
+        }])
+    )
+    .filter(|&(anchor, channel, author, created)| {
+        exclusive.get(&anchor) == Some(&true)
+            && !own.contains(&author)
+            && !notices.contains(&anchor)
+            && heard_line(channel, created)
+    })
+    .map(|(anchor, ..)| anchor)
+    .collect();
+    let exclusive_sentences: Vec<Id> = find!(
+        (sentence: Id, utterance: Id, channel: Id, author: Id, created: IntervalValue),
+        pattern!(query.discord, [{
+            ?sentence @
+            metadata::tag: discord::kind_exclusive_sentence,
+            discord::message: ?utterance,
+            discord::channel: ?channel,
+            archive::author: ?author,
+            metadata::created_at: ?created,
+        }])
+    )
+    .filter(|&(sentence, utterance, channel, author, created)| {
+        exclusive_sentence(sentence)
+            && !own.contains(&author)
+            && !stored(utterance)
+            && heard_line(channel, created)
+    })
+    .map(|(sentence, ..)| sentence)
+    .collect();
     find!(
         (anchor: Id, channel: Id, author: Id, created: IntervalValue, heard: IntervalValue),
         pattern!(query.discord, [
@@ -2834,6 +2918,7 @@ fn native_discord_messages(query: &OrientQuery<'_>, addressees: &HashSet<Id>) ->
         )
             && !own.contains(author)
             && !notices.contains(anchor)
+            && !exclusive.contains_key(anchor)
             && for_reader(*channel)
     })
     .map(|(anchor, ..)| anchor)
@@ -2864,14 +2949,12 @@ fn native_discord_messages(query: &OrientQuery<'_>, addressees: &HashSet<Id>) ->
             )
                 && !own.contains(&author)
                 && for_reader(channel)
-                && !exists!(pattern!(query.discord, [{
-                    _?observation @
-                    metadata::tag: archive::kind_message,
-                    discord::message: utterance,
-                }]))
+                && !stored(utterance)
         })
         .map(|(sentence, ..)| sentence),
     )
+    .chain(exclusive_messages)
+    .chain(exclusive_sentences)
     .collect()
 }
 
@@ -4521,6 +4604,9 @@ fn load_attention_view(query: &OrientQuery<'_>, persona_id: Id) -> Result<Attent
     addressees.extend(persona_groups(query.relations, persona_id)?);
     for message in native_discord_messages(query, &addressees) {
         view.insert(AttentionEvent::Discord(message));
+    }
+    for notice in discord_exclusive_notices(query, &addressees, now_key()?)? {
+        view.insert(notice);
     }
 
     // A goal is assigned to a persona by carrying one of its own labels as a
