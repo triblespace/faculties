@@ -89,6 +89,12 @@ fn a_node_commits_before_its_child_drives_its_input_and_finishes_it_by_run() {
         .clone()
         .expect("a node-owned launch returns its child");
     assert_eq!((child.name.as_str(), child.run), ("parent-test", run));
+    // Its unit is the node's scope, wherever the run names one: a wait
+    // reads the scope, never a service that does not exist.
+    let scope = format!("{}.scope", crate::spawn::unit_for("parent-test"));
+    assert_eq!(child.unit, scope);
+    assert_eq!(launched.unit, scope);
+    assert_eq!(context.unit, [scope.clone()]);
     assert!(child.fed);
     // The script runs the agent on the input the node holds: no feeder of
     // its own.

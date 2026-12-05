@@ -54,6 +54,9 @@ pub enum Commit {
 pub struct ChildSpec {
     pub name: String,
     pub run: Id,
+    /// The systemd scope the node runs the child in (`<unit>.scope`), as
+    /// the run and [`Launched::unit`] record it.
+    pub unit: String,
     pub program: PathBuf,
     pub args: Vec<String>,
     pub workdir: PathBuf,

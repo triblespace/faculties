@@ -3625,6 +3625,7 @@ impl Spawn {
                 Some(parent::ChildSpec {
                     name: name.clone(),
                     run,
+                    unit: unit.clone(),
                     program: PathBuf::from("/bin/bash"),
                     args: vec![text(&script_path)],
                     workdir: workdir.clone(),
