@@ -7,19 +7,25 @@ All notable changes to this project will be documented in this file.
 - Exclusive voice notifications (goal a5a1a746). Voice in a Discord channel
   stays shared by default; a persona can ask for a temporary exclusive period
   for itself: `discord exclusive request <channel> [--persona P] [--for
-  DURATION]` (default 2h, said in the output), `end`, `status`, and MCP
-  `discord_exclusive_request`, `discord_exclusive_end`,
-  `discord_exclusive_status`. `discord live` binds the recipients onto each
-  utterance, sentence and join/leave it publishes while a period it can read
-  covers it, as the new `discord::kind_exclusive_message` /
+  DURATION] [--wait DURATION]` (default 2h, said in the output), `end`,
+  `status`, and MCP `discord_exclusive_request` (with `wait_secs`),
+  `discord_exclusive_end`, `discord_exclusive_status`. A request is pending
+  until the `discord live` joined to the channel applies it
+  (`discord::kind_exclusive_voice_applied`, naming the period, its bot user
+  and when); status shows requested / active (by which publisher, since when)
+  / ended, and one period stands in a channel at a time. While one is active
+  `discord live` binds the recipients onto each utterance, sentence and
+  join/leave that began in it, as `discord::kind_exclusive_message` /
   `kind_exclusive_sentence` (with `discord::exclusive_period` and
   `discord::addressee`), never `archive::kind_message`, so readers built
-  before them don't present them. Orient presents an exclusive line to its
-  recipients only, never widens an anchor with an exclusive observation, and
-  gives everybody else one line when a period starts and one when it ends.
-  `discord read` reads exclusive lines like any others. An end record ends a
-  period no earlier than it was written. Limits: a period is in force only
-  once the publisher has read it, and the requester needs upgraded readers.
+  before them don't present them. A line that began before its period was
+  applied, or published from an incomplete read, is withheld (an exclusive
+  line naming nobody); an utterance keeps the audience of its first exclusive
+  observation and is never published as an ordinary message after it. Orient
+  presents an exclusive line only to a reader named on every exclusive
+  observation of its utterance, sentences included, and gives everybody else
+  a requested, an applied and an ended line, never content. An end record
+  ends a period no earlier than it was written.
 
 - Posture's reads are stored-only (goal 66b1b2d0). A read goes through each
   scope's stored Rank9 index and registers, attaches, ensures and maintains

@@ -644,6 +644,31 @@ pub fn exclusive_end_fragment(
     Ok((end_record.into(), id))
 }
 
+/// That `discord live` (the bot user `publisher_user_external_id`) applied
+/// the exclusive voice period `period` at `at`
+/// ([`discord::kind_exclusive_voice_applied`]): from then on it publishes
+/// lines in the period's channel for the period's recipients. With the
+/// user's anchor, so the fragment stands on its own; and the record's id.
+pub fn exclusive_applied_fragment(
+    period: Id,
+    publisher_user_external_id: &str,
+    at: Epoch,
+) -> Result<(Fragment, Id)> {
+    let mut fragment = user_fragment(publisher_user_external_id)?;
+    let user = fragment.root().expect("intrinsic user anchor has one root");
+    let applied = entity! { _ @
+        metadata::tag: discord::kind_exclusive_voice_applied,
+        discord::exclusive_period: period,
+        discord::user: user,
+        metadata::created_at: crate::clock::point(at)?,
+    };
+    let id = applied
+        .root()
+        .expect("intrinsic exclusive voice applied record has one root");
+    fragment += applied;
+    Ok((fragment, id))
+}
+
 /// One exclusive voice notification period as a reader sees it now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExclusivePeriod {
@@ -659,19 +684,30 @@ pub struct ExclusivePeriod {
     pub end: i128,
     /// The end records that brought the end forward, when any did.
     pub ended_by: BTreeSet<Id>,
+    /// When a `discord live` first applied it, if one has: until then it is
+    /// only requested (pending), and nothing is published for it.
+    pub applied_at: Option<i128>,
+    /// The publishers (bot user anchors) that applied it.
+    pub applied_by: BTreeSet<Id>,
 }
 
 impl ExclusivePeriod {
-    /// Whether the period is active at any moment from `from` to `to`.
-    pub fn overlaps(&self, from: i128, to: i128) -> bool {
-        from <= self.end && self.start <= to
+    /// Whether it was applied and stood at `at`: a line that began then
+    /// began in it.
+    pub fn covers(&self, at: i128) -> bool {
+        self.applied_at.is_some_and(|applied| applied <= at) && at <= self.end
+    }
+
+    /// Whether it was applied and stood at any moment from `from` to `to`.
+    pub fn touches(&self, from: i128, to: i128) -> bool {
+        self.applied_at.is_some_and(|applied| applied <= to) && from <= self.end
     }
 }
 
 /// Every exclusive voice period of the collection, with its end as end
-/// records leave it. A request written without an end, or with several
-/// channels, is not one this reader can honour and is left out: it makes
-/// nothing exclusive.
+/// records leave it and when it was first applied. A request written without
+/// an end, or with several channels, is not one this reader can honour and
+/// is left out: it makes nothing exclusive.
 pub fn exclusive_periods<P: TriblePattern>(facts: &P) -> Vec<ExclusivePeriod> {
     let mut periods: BTreeMap<Id, Vec<(TextHandle, i128, i128)>> = BTreeMap::new();
     for (period, channel_id, during) in find!(
@@ -710,6 +746,22 @@ pub fn exclusive_periods<P: TriblePattern>(facts: &P) -> Vec<ExclusivePeriod> {
             .or_default()
             .push((end_record, interval_key(at).max(interval_key(written))));
     }
+    let mut applied: BTreeMap<Id, (i128, BTreeSet<Id>)> = BTreeMap::new();
+    for (period, user, at) in find!(
+        (period: Id, user: Id, at: Inline<NsTAIInterval>),
+        pattern!(facts, [{
+            _?record @
+            metadata::tag: discord::kind_exclusive_voice_applied,
+            discord::exclusive_period: ?period,
+            discord::user: ?user,
+            metadata::created_at: ?at,
+        }])
+    ) {
+        let at = interval_key(at);
+        let entry = applied.entry(period).or_insert((at, BTreeSet::new()));
+        entry.0 = entry.0.min(at);
+        entry.1.insert(user);
+    }
     let mut current = Vec::new();
     for (id, mut spans) in periods {
         // One channel and one span: anything else is not honoured.
@@ -735,6 +787,12 @@ pub fn exclusive_periods<P: TriblePattern>(facts: &P) -> Vec<ExclusivePeriod> {
                 ended_by.insert(*end_record);
             }
         }
+        let (applied_at, applied_by) = match applied.remove(&id) {
+            // Applied no earlier than requested; one applied after its end
+            // applied nothing.
+            Some((at, by)) if at.max(*start) <= end => (Some(at.max(*start)), by),
+            _ => (None, BTreeSet::new()),
+        };
         current.push(ExclusivePeriod {
             id,
             channel_id: *channel_id,
@@ -742,35 +800,127 @@ pub fn exclusive_periods<P: TriblePattern>(facts: &P) -> Vec<ExclusivePeriod> {
             start: *start,
             end,
             ended_by,
+            applied_at,
+            applied_by,
         });
     }
     current
 }
 
-/// Whom a line `discord live` publishes in the channel `channel_external_id`
-/// notifies, when an exclusive period covers it: every period of the channel
-/// active at any moment from `from` (when the utterance began, or the change
-/// was seen) to `to` (now, as it is published), and all their recipients.
-/// None when no period covers it: the line is shared, published as an
-/// ordinary message. An utterance that began before a period and is
-/// published while it is active is exclusive; one that began while a period
-/// was active is exclusive even when it is published after the period
-/// ended.
-pub fn exclusive_recipients<P: TriblePattern>(
+/// The period `discord live` should apply next in the channel
+/// `channel_external_id` at `now`: a channel has one holder at a time, so
+/// none while an applied period stands there; otherwise the earliest
+/// requested one not yet applied and not yet ended.
+pub fn exclusive_period_to_apply<P: TriblePattern>(
     facts: &P,
     channel_external_id: &str,
+    now: i128,
+) -> Option<Id> {
+    // Red: any period not yet applied, whoever holds the channel.
+    let channel: TextHandle = channel_external_id.to_owned().to_blob().get_handle();
+    exclusive_periods(facts)
+        .into_iter()
+        .filter(|period| {
+            period.channel_id == channel && period.end > now && period.applied_at.is_none()
+        })
+        .min_by_key(|period| (period.start, period.id))
+        .map(|period| period.id)
+}
+
+/// The audience an utterance (by its anchor) was given by the exclusive
+/// observations already published for it, messages and sentences alike:
+/// their periods, and only the recipients every one of them names. None
+/// when none of its observations is exclusive.
+pub fn utterance_audience<P: TriblePattern>(facts: &P, anchor: Id) -> Option<ExclusiveRecipients> {
+    let mut audience: Option<ExclusiveRecipients> = None;
+    for tag in [
+        discord::kind_exclusive_message,
+        discord::kind_exclusive_sentence,
+    ] {
+        for observation in find!(
+            observation: Id,
+            pattern!(facts, [{
+                ?observation @ metadata::tag: &tag, discord::message: anchor,
+            }])
+        ) {
+            let periods: BTreeSet<Id> = find!(
+                period: Id,
+                pattern!(facts, [{ observation @ discord::exclusive_period: ?period }])
+            )
+            .collect();
+            let recipients: BTreeSet<Id> = find!(
+                recipient: Id,
+                pattern!(facts, [{ observation @ discord::addressee: ?recipient }])
+            )
+            .collect();
+            audience = Some(match audience {
+                None => ExclusiveRecipients {
+                    periods,
+                    recipients,
+                },
+                Some(earlier) => ExclusiveRecipients {
+                    periods: earlier.periods.union(&periods).copied().collect(),
+                    recipients: earlier
+                        .recipients
+                        .intersection(&recipients)
+                        .copied()
+                        .collect(),
+                },
+            });
+        }
+    }
+    audience
+}
+
+/// Whom a line `discord live` publishes in the channel `channel_external_id`
+/// notifies. `from` is when the utterance began (or the change was seen),
+/// `to` is now, `anchor` the utterance's anchor (none for a join or leave),
+/// and `complete` whether the publisher's read of the collection was whole.
+///
+/// - Read incomplete: withheld (an empty audience: an exclusive line that
+///   notifies nobody), since the part not read could hold a period.
+/// - Began in an applied period: that period's recipients, even when it is
+///   published after the period ended. A later holder never gets it.
+/// - Began in no applied period but one stood before it was published (it
+///   began before the period was applied): withheld, never given to the
+///   newcomer and never shared.
+/// - Otherwise: shared (None).
+///
+/// An utterance that already has exclusive observations keeps their
+/// audience: the result is narrowed to it and is never shared, so neither a
+/// later sentence nor the final, nor a restart, publishes an ordinary copy
+/// of what was restricted.
+pub fn line_audience<P: TriblePattern>(
+    facts: &P,
+    channel_external_id: &str,
+    anchor: Option<Id>,
     from: i128,
     to: i128,
+    complete: bool,
 ) -> Option<ExclusiveRecipients> {
+    // Red: the previous rule, every period overlapping the line, applied
+    // or not, whatever was read and whatever the utterance had before.
+    let _ = (anchor, complete);
     let channel: TextHandle = channel_external_id.to_owned().to_blob().get_handle();
     let mut audience = ExclusiveRecipients::default();
     for period in exclusive_periods(facts) {
-        if period.channel_id == channel && period.overlaps(from, to) {
+        if period.channel_id == channel && from <= period.end && period.start <= to {
             audience.periods.insert(period.id);
             audience.recipients.extend(period.recipients);
         }
     }
     (!audience.periods.is_empty()).then_some(audience)
+}
+
+/// The anchor of the utterance user `user_external_id` began at `start` in
+/// the channel `channel_external_id`: the one its sentences and its final
+/// message share.
+pub fn utterance_id(
+    channel_external_id: &str,
+    user_external_id: &str,
+    start: Inline<NsTAIInterval>,
+) -> Result<Id> {
+    Ok(utterance_anchor(channel_external_id, user_external_id, start)?.3)
 }
 
 /// Discord's epoch, in milliseconds since the Unix epoch.

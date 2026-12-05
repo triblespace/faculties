@@ -486,47 +486,73 @@ voice notifications for itself, so a conversation it is having stays in its
 own window instead of landing in every other window's context:
 
 ```sh
-discord exclusive request 200000000000000201 --persona kit --for 90m
+discord exclusive request 200000000000000201 --persona kit --for 90m --wait 30s
 discord exclusive status
 discord exclusive end 200000000000000201 --persona kit
 ```
 
-(`--persona` defaults to `PERSONA`. MCP: `discord_exclusive_request`,
-`discord_exclusive_status`, `discord_exclusive_end`, each with an explicit
-`persona`.) A request names the voice channel, the requester (a Relations
-person: the zooid itself) and a required end (default 2h; the output says
-when the default was used). While the period is active, `discord live`
-publishes each utterance, each sentence finished while the speaker goes on,
-and each join or leave in that channel with the period and its recipient
-bound onto the line, as an exclusive message or exclusive sentence rather
-than an ordinary one. Orient notifies the requester of it and nobody else;
-everybody else gets one line when the period is requested ("[voice] channel
-X notifies only P until T") and one once it ends ("[voice] channel X is
-shared again: ..."), never what was said. A line is exclusive when any moment
-from when it began to when it is published falls inside a period `discord
-live` can read. A line keeps the recipients it was published with: what was
-said in a period stays exclusive after the period ends, and a late or
-republished copy of it is never widened. `end` (written with its end at now)
-ends the asker's own active periods for what is published after `discord
-live` has read it, and an end written before the end record itself is taken
-as the record's own time. What is said after the end is shared again.
-`status` shows each period active or ended and counts the lines published in
-it. The channel id is the name the notices give: the discord collection
+(`--persona` defaults to `PERSONA`. MCP: `discord_exclusive_request` with
+`wait_secs`, `discord_exclusive_status`, `discord_exclusive_end`, each with an
+explicit `persona`.) A request names the voice channel, the requester (a
+Relations person: the zooid itself) and a required end (default 2h; the
+output says when the default was used). One period stands in a channel at a
+time: a channel with a request still standing refuses another.
+
+A request is **requested** (pending) until the `discord live` that joins the
+channel applies it: the first time it reads the request it writes an applied
+record naming the period, its bot user and when. Only then is the period
+**active**: `status` says so, by which publisher and since when, and
+`--wait`/`wait_secs` waits for it. Speak once it is active. Until then voice
+there is still shared, and others are told only that it was requested. After
+its end (or `end`) it is **ended**.
+
+While a period is active, `discord live` publishes each utterance, each
+sentence finished while the speaker goes on, and each join or leave in that
+channel with the period and its recipient bound onto the line, as an
+exclusive message or exclusive sentence rather than an ordinary one. Orient
+notifies the requester of it and nobody else; everybody else gets one line
+when the period is requested, one when it is applied ("[voice] channel X
+notifies only P from A until T") and one once it ends (which says the channel
+"is shared again" only when no other period stands there), never what was
+said. The channel id is the name the notices give: the discord collection
 records no channel names.
+
+Which lines are whose:
+
+- A line that began while an applied period stood is that period's
+  recipients', even when it is published after the period ended: a late line
+  keeps its recipients, and a later holder never gets it.
+- A line that began before the period was applied but is published after
+  (somebody was mid-sentence when it was applied) is **withheld**: published
+  as an exclusive line that names nobody, so no Orient notifies anyone of it.
+  It is never shared and never given to the newcomer.
+- An utterance keeps the audience of its first exclusive observation: its
+  later sentences and its final are narrowed to it, and are never published
+  as ordinary messages, a restart included. Orient takes the intersection
+  over every exclusive observation of an utterance, sentences included.
+- When the publisher cannot read the whole discord collection (a foundation
+  it could not load could hold a period), it withholds every voice line
+  rather than share it. While that lasts, voice notifies nobody; `discord
+  read` still has every line.
+- What is said after a period ends, and was not begun in it, is shared.
+
+Per-line recipients protect a line's late delivery only once capture had the
+period: what `discord live` published before it applied a request (or before
+the request reached its host) was published shared, and stays so.
 
 What it does not change: Discord membership, `discord read` and the pile are
 the same for every reader, and the requester's own context goes into the
 Archive and journal like any other. It routes notifications, nothing else; a
 text channel, and text written in the voice channel's chat, stay shared.
-Its limits: a period starts once the `discord live` that publishes the
-channel has read the request (one made on another host is not in force until
-it has synced there, and lines published before that are shared); the line
-count in `status` is the evidence that it reached the publisher. The
-publisher must run a build that knows exclusive periods. Readers built before
-them never present an exclusive line at all (it carries no ordinary message
-or sentence tag), so the requester's Orient, MCP, spawn feeder and app must
-also be upgraded for it to receive its own lines. An Alarm acknowledgement
-spoken during an exclusive period does not acknowledge the alarm.
+Further limits: the publisher must run a build that knows exclusive periods
+(an older one never applies a request, so it stays pending). Readers built
+before them never present an exclusive line at all (it carries no ordinary
+message or sentence tag), so the requester's Orient, MCP, spawn feeder and
+app must also be upgraded for it to receive its own lines. An utterance whose
+write fails is kept in the state directory without its audience; nothing
+replays it today, and any replay must publish it with the audience it would
+have had, never as shared. An Alarm acknowledgement spoken during an
+exclusive period does not acknowledge the alarm.
 
 The same flags work on `voice say`, `shout`, and `stream`. For a framed stream
 they apply to every sentence in that invocation. `voice_synthesize` MCP accepts

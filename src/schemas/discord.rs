@@ -387,9 +387,10 @@ pub mod discord {
     /// [`channel`] is normally shared, notifying every reader, and this asks
     /// that for [`exclusive_during`] (from the request,
     /// `metadata::created_at`, to a required end) it notify only the
-    /// requester, its one [`addressee`]. While a period stands, `discord
-    /// live` publishes what is said, finished or seen in the channel with its
-    /// recipients bound onto it, as a [`kind_exclusive_message`] or
+    /// requester, its one [`addressee`]. It is pending until a `discord live`
+    /// applies it ([`kind_exclusive_voice_applied`]); from then until its
+    /// end, that publisher publishes what is said, finished or seen in the
+    /// channel with its recipients bound onto it, as a [`kind_exclusive_message`] or
     /// [`kind_exclusive_sentence`] naming the [`exclusive_period`] and its
     /// recipients: orient then notifies them only. A line keeps the
     /// recipients it was published with; a period that has ended changes
@@ -412,6 +413,18 @@ pub mod discord {
     /// `1076B8962B73439176303DB93027DB73`.
     #[allow(non_upper_case_globals)]
     pub const kind_exclusive_voice_end: Id = id_hex!("1076B8962B73439176303DB93027DB73");
+    /// Tag for a publisher's acknowledgement of an exclusive voice period:
+    /// the `discord live` whose bot is [`user`] applied the
+    /// [`exclusive_period`] at `metadata::created_at`, the first time it read
+    /// the request. A request is pending until a period has one; only from
+    /// then on does a publisher publish lines for its recipients, and only
+    /// one applied period stands in a channel at a time (a later request
+    /// stays pending until it ends).
+    ///
+    /// Minted with `trible genid` on 2026-12-05:
+    /// `1EEF80E10193DE5ECE17EB28393909D9`.
+    #[allow(non_upper_case_globals)]
+    pub const kind_exclusive_voice_applied: Id = id_hex!("1EEF80E10193DE5ECE17EB28393909D9");
     /// Tag for a message observation published in an exclusive voice
     /// notification period: the same facts as an `archive::kind_message`
     /// observation (an utterance, or a presence notice), plus the
@@ -419,7 +432,10 @@ pub mod discord {
     /// deliberately does not carry `archive::kind_message`, so a reader built
     /// before exclusive periods never takes it for an ordinary message and
     /// never presents it; a reader that knows them presents it to its
-    /// addressees only, and to nobody when it names none.
+    /// addressees only, and to nobody when it names none. A publisher that
+    /// cannot determine a line's audience (its read was incomplete, or the
+    /// utterance began before the period was applied) publishes it that
+    /// way, naming nobody: withheld, never shared.
     ///
     /// Minted with `trible genid` on 2026-12-05:
     /// `538EECC27851E0931D600D098727D17B`.

@@ -310,7 +310,10 @@ enum ExclusiveCommand {
     /// only: Discord membership, discord read and the pile are the same for
     /// every reader. Active once discord live has read the request (`discord
     /// exclusive status` counts the lines published in it). Recorded in the
-    /// discord collection, with no call to Discord.
+    /// discord collection, with no call to Discord. The request is pending
+    /// until discord live applies it (`status` says which publisher, since
+    /// when); one period stands in a channel at a time, so a channel already
+    /// requested refuses another.
     Request {
         /// Voice channel id (global Discord snowflake).
         channel_id: String,
@@ -320,6 +323,10 @@ enum ExclusiveCommand {
         /// How long the period lasts, e.g. 90m or 3h (default 2h).
         #[arg(long = "for", value_name = "DURATION")]
         duration: Option<String>,
+        /// Wait up to this long (e.g. 30s) for discord live to apply it, and
+        /// say whether it did: speak only once it is active.
+        #[arg(long, value_name = "DURATION")]
+        wait: Option<String>,
     },
     /// End your active exclusive periods in a channel now. What was published
     /// in them keeps its recipients; what is said once discord live has read
@@ -476,10 +483,19 @@ pub fn execute(mut cli: Cli, out: &mut Out<'_>) -> Result<()> {
                     channel_id,
                     persona,
                     duration,
+                    wait,
                 },
         } => {
             let (end, defaulted) = exclusive_until(duration.as_deref())?;
-            let period = operations.request_exclusive_voice(&channel_id, &persona, end)?;
+            let wait = wait
+                .as_deref()
+                .map(humantime::parse_duration)
+                .transpose()
+                .context("invalid --wait duration")?;
+            let mut period = operations.request_exclusive_voice(&channel_id, &persona, end)?;
+            if let Some(wait) = wait {
+                period = operations.wait_exclusive_applied(period.period, wait)?;
+            }
             render::exclusive_voice(&[period], &[], defaulted.then_some(DEFAULT_EXCLUSIVE), out)
         }
         CommandMode::Exclusive {
@@ -632,7 +648,7 @@ fn run_live(cli: &Cli, args: LiveArgs) -> Result<()> {
         (false, _) => None,
         (true, None) => off("it needs a pile (--pile or PILE)".to_owned())?,
         (true, Some(discord)) => {
-            let intake = Intake::new(
+            let mut intake = Intake::new(
                 discord,
                 Box::new(Rest::new(token.clone())),
                 intake_channels,
@@ -640,6 +656,11 @@ fn run_live(cli: &Cli, args: LiveArgs) -> Result<()> {
                 state.intake(),
                 intake::floor_at(std::time::SystemTime::now()),
             );
+            // The voice channel this process joins is the one it publishes,
+            // so it applies that channel's exclusive voice periods.
+            if let Some((_, channel)) = voice {
+                intake.apply_exclusive_voice_in(channel);
+            }
             match intake.preflight() {
                 Ok(()) => Some(intake),
                 Err(error) => off(format!(

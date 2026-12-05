@@ -348,10 +348,12 @@ pub fn addressed(channels: &[AddressedChannel], notes: &[String], out: &mut Out<
 }
 
 /// Exclusive voice notification periods
-/// ([`crate::discord::operations::ExclusiveVoice`]): whom each notifies in
-/// which channel, whether it is active or ended, and how many lines `discord
-/// live` published in it. `defaulted` says the end was the default, not one
-/// asked for.
+/// ([`crate::discord::operations::ExclusiveVoice`]): for each, whom it is
+/// for in which channel and its state: requested (pending: no `discord live`
+/// has applied it, so voice there is still shared), active (applied, by
+/// which publisher, since when) or ended; and how many lines `discord live`
+/// published in it. `defaulted` says the end was the default, not one asked
+/// for. Nothing is called active before a publisher applied it.
 pub fn exclusive_voice(
     periods: &[crate::discord::operations::ExclusiveVoice],
     notes: &[String],
@@ -366,6 +368,7 @@ pub fn exclusive_voice(
         return out.line("(no exclusive voice period: voice notifies everyone)");
     }
     let now = crate::clock::now()?;
+    let time = |at: hifitime::Epoch| at.to_gregorian_str(TimeScale::UTC);
     for period in periods {
         let whom = period
             .recipients
@@ -373,11 +376,6 @@ pub fn exclusive_voice(
             .map(|(id, label)| format!("{label} [{id:X}]"))
             .collect::<Vec<_>>()
             .join(", ");
-        let (state, until) = if period.end > now {
-            ("active", "until")
-        } else {
-            ("ended", "ended")
-        };
         let ended = if period.ended_by.is_empty() {
             String::new()
         } else {
@@ -391,14 +389,42 @@ pub fn exclusive_voice(
                     .join(", ")
             )
         };
-        out.line(format!(
-            "{state}: channel {} notifies only {whom} from {} {until} {} (period {:X}{ended}; {} line(s) published in it)",
-            period.channel_id,
-            period.start.to_gregorian_str(TimeScale::UTC),
-            period.end.to_gregorian_str(TimeScale::UTC),
-            period.period,
-            period.lines,
-        ))?;
+        let tail = format!(
+            "(period {:X}{ended}; {} line(s) published in it)",
+            period.period, period.lines
+        );
+        let line = match (&period.applied, period.end > now) {
+            // Red: a request reads active as soon as it is written.
+            (None, true) => format!(
+                "active: channel {} notifies only {whom} until {} {tail}",
+                period.channel_id,
+                time(period.end),
+            ),
+            (Some((at, by)), true) => format!(
+                "active: channel {} notifies only {whom} since {} until {} (applied by discord \
+                 user {}) {tail}",
+                period.channel_id,
+                time(*at),
+                time(period.end),
+                by.join(", "),
+            ),
+            (Some((at, by)), false) => format!(
+                "ended: channel {} notified only {whom} from {} until {} (applied by discord \
+                 user {}) {tail}",
+                period.channel_id,
+                time(*at),
+                time(period.end),
+                by.join(", "),
+            ),
+            (None, false) => format!(
+                "ended: channel {} for {whom}, requested {} and ended {} without being applied \
+                 {tail}",
+                period.channel_id,
+                time(period.start),
+                time(period.end),
+            ),
+        };
+        out.line(line)?;
     }
     if let Some(default) = defaulted {
         out.line(format!(
@@ -406,9 +432,9 @@ pub fn exclusive_voice(
         ))?;
     }
     out.line(
-        "an exclusive period narrows whom orient notifies of what discord live publishes \
-         while it is active, and is active once discord live has read it; a line keeps the \
-         recipients it was published with; discord read and the pile are the same for \
-         every reader",
+        "an exclusive period routes nothing until discord live has applied it; from then it \
+         narrows whom orient notifies of what discord live publishes in the channel, a line \
+         keeps the recipients it was published with, and discord read and the pile are the \
+         same for every reader",
     )
 }

@@ -340,6 +340,7 @@ mod tests {
                 )
             }
             intake::Work::NoMessages => "no messages".to_owned(),
+            intake::Work::ExclusiveTick => "exclusive tick".to_owned(),
         }
     }
 
