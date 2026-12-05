@@ -1781,6 +1781,125 @@ pub enum FeedEnd {
 /// on its next read; once it returned `Ok`, never again.
 pub type ConversationObserver<'a> = dyn FnMut(Id, &str) -> Result<()> + 'a;
 
+/// How far a claimed feeder got reading its run's report for agy's `init`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum InitRead {
+    /// No complete line names the conversation yet.
+    Waiting,
+    Named(String),
+    /// It never will be read from this report, and why.
+    Never(String),
+}
+
+/// How much of its report a feeder reads looking for agy's `init`, which
+/// is the first event agy writes.
+const INIT_READ_LIMIT: usize = 1 << 20;
+
+/// A claimed feeder's reader of its own run's report (`<name>.report`, the
+/// agent's stdout) for agy's `init` event ([`super::agy::stream_start`]).
+///
+/// The bytes are this run's. The report is read only while the run holds
+/// custody of the offer sidecar, with the sidecar locked
+/// ([`super::handoff::Handoff::while_in_custody`]). The zooid's contexts share
+/// the path, but a launch removes and rewrites it only when no parented run
+/// of the zooid lacks its end (the launch refuses otherwise). A parent
+/// finishes a run ([`Spawn::finish`]) by fencing its custody before it
+/// records its end, and a fenced run takes no custody again. So while a run
+/// holds custody, no other run's script has written its report. The reader
+/// also keeps the one file it opened, and reads nothing more once the path
+/// names another. Only complete lines are read: a line still being written
+/// is read whole on a later read.
+struct InitReader {
+    path: PathBuf,
+    /// The file opened, and its device and inode.
+    file: Option<(std::fs::File, (u64, u64))>,
+    buffer: Vec<u8>,
+    /// How much of `buffer` is complete lines already read.
+    scanned: usize,
+    verdict: Option<InitRead>,
+}
+
+impl InitReader {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            file: None,
+            buffer: Vec::new(),
+            scanned: 0,
+            verdict: None,
+        }
+    }
+
+    fn advance(&mut self) -> InitRead {
+        if let Some(verdict) = &self.verdict {
+            return verdict.clone();
+        }
+        let read = self.read();
+        if read != InitRead::Waiting {
+            self.verdict = Some(read.clone());
+        }
+        read
+    }
+
+    fn read(&mut self) -> InitRead {
+        use std::io::Read as _;
+        use std::os::unix::fs::MetadataExt as _;
+        let identity = |metadata: &std::fs::Metadata| (metadata.dev(), metadata.ino());
+        let path = self.path.display();
+        if self.file.is_none() {
+            let file = match std::fs::File::open(&self.path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return InitRead::Waiting
+                }
+                Err(error) => return InitRead::Never(format!("open {path}: {error}")),
+            };
+            let opened = match file.metadata() {
+                Ok(metadata) => identity(&metadata),
+                Err(error) => return InitRead::Never(format!("stat {path}: {error}")),
+            };
+            self.file = Some((file, opened));
+        }
+        let Some((file, opened)) = self.file.as_mut() else {
+            return InitRead::Waiting;
+        };
+        match std::fs::metadata(&self.path) {
+            Ok(metadata) if identity(&metadata) == *opened => {}
+            Ok(_) => {
+                return InitRead::Never(format!(
+                    "{path} names another file than the one this run's feeder opened"
+                ))
+            }
+            Err(error) => {
+                return InitRead::Never(format!("{path} went away while it was read: {error}"))
+            }
+        }
+        if let Err(error) = file.read_to_end(&mut self.buffer) {
+            return InitRead::Never(format!("read {path}: {error}"));
+        }
+        while let Some(end) = self.buffer[self.scanned..].iter().position(|&byte| byte == b'\n') {
+            let line = &self.buffer[self.scanned..self.scanned + end];
+            self.scanned += end + 1;
+            match super::agy::stream_start(line) {
+                super::agy::StreamStart::Init(conversation) => return InitRead::Named(conversation),
+                super::agy::StreamStart::Unnamed => {
+                    return InitRead::Never("agy's init event names no usable conversation".into())
+                }
+                super::agy::StreamStart::Result => {
+                    return InitRead::Never("a turn ended before agy named its conversation".into())
+                }
+                super::agy::StreamStart::Other => {}
+            }
+        }
+        if self.buffer.len() > INIT_READ_LIMIT {
+            return InitRead::Never(format!(
+                "no init event in the first {INIT_READ_LIMIT} bytes of {path}"
+            ));
+        }
+        InitRead::Waiting
+    }
+}
+
 /// Whether process `pid` is still there. An exited process not yet reaped
 /// (a zombie) is not: `kill(pid, 0)` succeeds for it, so its state is read.
 fn process_alive(pid: u32) -> bool {
@@ -5494,7 +5613,7 @@ impl Spawn {
                 storage: storage.clone(),
                 ..self.clone()
             };
-            held.feed_held(request, out, None)
+            held.feed_held(request, out, None, None)
         })
     }
 
@@ -5514,7 +5633,7 @@ impl Spawn {
                 storage: storage.clone(),
                 ..self.clone()
             };
-            held.feed_held(request, out, Some(stop))
+            held.feed_held(request, out, Some(stop), None)
         })
     }
 
@@ -5529,8 +5648,13 @@ impl Spawn {
         stop: &std::sync::atomic::AtomicBool,
         observe: &mut ConversationObserver<'_>,
     ) -> Result<FeedEnd> {
-        let _ = observe;
-        self.feed_until(request, out, stop)
+        self.storage.scope(|storage| {
+            let held = Spawn {
+                storage: storage.clone(),
+                ..self.clone()
+            };
+            held.feed_held(request, out, Some(stop), Some(observe))
+        })
     }
 
     fn feed_held(
@@ -5538,6 +5662,7 @@ impl Spawn {
         request: &FeedRequest,
         out: &mut dyn std::io::Write,
         stop: Option<&std::sync::atomic::AtomicBool>,
+        mut observe: Option<&mut ConversationObserver<'_>>,
     ) -> Result<FeedEnd> {
         let stopping = || stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::SeqCst));
         let prompt_path = self.launch.file(&request.name, "prompt");
@@ -5551,6 +5676,9 @@ impl Spawn {
             .claimed
             .then(|| super::handoff::Handoff::new(&self.launch.state_dir, &request.name));
         let mut in_custody = false;
+        // Only a claimed feeder with an observer reads its run's report.
+        let mut init = (handoff.is_some() && observe.is_some())
+            .then(|| InitReader::new(self.launch.file(&request.name, "report")));
         let mut started = None;
         let mut round = 0u64;
         loop {
@@ -5581,6 +5709,15 @@ impl Spawn {
                              {error:#}",
                             request.name
                         ),
+                    }
+                }
+                if let (Some(handoff), true, Some(reader), Some(observe)) =
+                    (&handoff, in_custody, init.as_mut(), observe.as_deref_mut())
+                {
+                    if !stopping()
+                        && self.observe_init(request, handoff, reader, continued.as_deref(), observe)
+                    {
+                        init = None;
                     }
                 }
                 // Custody ends with the context, its despawn or its agent:
@@ -5680,6 +5817,52 @@ impl Spawn {
                     break;
                 }
                 std::thread::sleep((deadline - now).min(Duration::from_millis(100)));
+            }
+        }
+    }
+
+    /// Read the run's report for agy's `init` while the run holds custody,
+    /// and tell `observe` the conversation it names. A run that continues a
+    /// conversation is told only that one. True once nothing more is to be
+    /// done: the node was told and bound it, or it is never to be told.
+    fn observe_init(
+        &self,
+        request: &FeedRequest,
+        handoff: &super::handoff::Handoff,
+        reader: &mut InitReader,
+        continued: Option<&str>,
+        observe: &mut ConversationObserver<'_>,
+    ) -> bool {
+        let (name, run) = (&request.name, request.run);
+        let conversation = match handoff.while_in_custody(run, || reader.advance()) {
+            Ok(Some(InitRead::Named(conversation))) => conversation,
+            Ok(Some(InitRead::Waiting) | None) => return false,
+            Ok(Some(InitRead::Never(why))) => {
+                eprintln!("zooid feed {name}: run {run:x} is left unbound: {why}");
+                return true;
+            }
+            Err(error) => {
+                eprintln!("zooid feed {name}: reading the run's init failed: {error:#}");
+                return false;
+            }
+        };
+        if let Some(expected) = continued {
+            if conversation != expected {
+                eprintln!(
+                    "zooid feed {name}: run {run:x} continues conversation {expected}, but its \
+                     agy named {conversation}; it is left unbound"
+                );
+                return true;
+            }
+        }
+        match observe(run, &conversation) {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!(
+                    "zooid feed {name}: the node did not bind run {run:x} to {conversation}: \
+                     {error:#}; it is told again on the next read"
+                );
+                false
             }
         }
     }

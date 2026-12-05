@@ -137,6 +137,36 @@ fn one_result(value: serde_json::Value) -> Option<AgyResult> {
     })
 }
 
+/// What one complete line of a fed agy's stream-json output says about the
+/// conversation it runs in. agy names it in an `init` event
+/// (`{"event":"init","conversation_id":..}`), the first it writes, before
+/// any turn; a `result` event ends a turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StreamStart {
+    /// The `init` event, with a plain conversation id ([`plain_id`]).
+    Init(String),
+    /// An `init` event without a plain conversation id.
+    Unnamed,
+    /// A turn's `result` event.
+    Result,
+    /// Any other line.
+    Other,
+}
+
+pub(crate) fn stream_start(line: &[u8]) -> StreamStart {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
+        return StreamStart::Other;
+    };
+    match value.get("event").and_then(|event| event.as_str()) {
+        Some("init") => match value.get("conversation_id").and_then(|id| id.as_str()) {
+            Some(id) if plain_id(id) => StreamStart::Init(id.to_owned()),
+            _ => StreamStart::Unnamed,
+        },
+        Some("result") => StreamStart::Result,
+        _ => StreamStart::Other,
+    }
+}
+
 /// A conversation id spawn may use as a path component and an argument.
 pub fn plain_id(id: &str) -> bool {
     !id.is_empty()

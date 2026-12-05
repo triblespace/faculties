@@ -580,6 +580,17 @@ impl Handoff {
         })
     }
 
+    /// `read`, run while `run` holds custody and the sidecar is locked: no
+    /// other run takes custody meanwhile, and `run`'s is not fenced. `None`
+    /// when `run` does not hold it.
+    pub(crate) fn while_in_custody<T>(&self, run: Id, read: impl FnOnce() -> T) -> Result<Option<T>> {
+        self.locked(|sidecar| match sidecar {
+            Read::Found(sidecar) if sidecar.live == Some(run) => Ok((Some(read()), false)),
+            Read::Found(_) => Ok((None, false)),
+            Read::Untrusted => bail!("the offer sidecar cannot be read"),
+        })
+    }
+
     /// The run in custody, if any; `Err` when the sidecar cannot be read.
     pub fn custody(&self) -> Result<Option<Id>> {
         self.locked(|read| match read {
