@@ -14151,6 +14151,18 @@ mod tests {
         ));
     }
 
+    /// Whether an agy home's hooks give Stop exactly one handler, and it
+    /// is `inbox agy-idle` (which never continues a turn); `None` without one.
+    fn idle_only_stop(hooks: &serde_json::Value) -> Option<bool> {
+        let stop = hooks["zooid-inbox"].get("Stop")?.as_array()?;
+        Some(
+            stop.len() == 1
+                && stop[0]["command"]
+                    .as_str()
+                    .is_some_and(|command| command.ends_with(" inbox agy-idle")),
+        )
+    }
+
     #[test]
     fn a_fed_resident_reads_its_feeder_and_writes_events() {
         let f = fixture();
@@ -14186,13 +14198,14 @@ mod tests {
             "{line}"
         );
         // News reaches a fed resident between its turns, so a turn's end
-        // forces no continuation: it has no Stop hook. Its context hooks stay.
+        // forces no continuation: its only Stop hook is `agy-idle`, which
+        // stamps idleness and answers nothing. Its context hooks stay.
         let hooks: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(agy_home_of(&f, "fed-test").join(".gemini/config/hooks.json"))
                 .unwrap(),
         )
         .unwrap();
-        assert!(hooks["zooid-inbox"].get("Stop").is_none(), "{hooks:#}");
+        assert_eq!(idle_only_stop(&hooks), Some(true), "{hooks:#}");
         assert!(
             hooks["zooid-inbox"].get("PreInvocation").is_some(),
             "{hooks:#}"
@@ -14212,7 +14225,7 @@ mod tests {
         )
         .unwrap();
         // No kinds of zooid: one spawned without the old flag is fed alike.
-        assert!(hooks["zooid-inbox"].get("Stop").is_none(), "{hooks:#}");
+        assert_eq!(idle_only_stop(&hooks), Some(true), "{hooks:#}");
         let plain = f.script(1);
         assert!(plain.contains(" feed "), "{plain}");
         assert!(
