@@ -701,6 +701,7 @@ pub fn run_claimed_owner(
                 report: report.report.clone(),
                 claimed_at: crate::clock::now()?.to_tai_seconds().floor() as i64,
                 state: DeliveryState::Offered,
+                withdrawal: None,
             })?;
             let settled = transport.send(report)?;
             Err(PreparedAcceptance::new(

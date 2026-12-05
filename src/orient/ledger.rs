@@ -16,6 +16,11 @@
 //!   claim's receipts were recorded first.
 //! - `released`: an operator reconciled it as not presented; its events may
 //!   be selected again.
+//! - `withdrawn`: the trusted transport proved it was never handed to the
+//!   recipient (a durable record that it was only prepared, fenced against
+//!   every producer before it was read), and the owner withdrew it under its
+//!   owner lock, keeping that evidence. Its events may be selected again. Not
+//!   a release: no operator decided it, and no operator release rewrites it.
 //!
 //! While any delivery for (pile, persona) is `offered`, no owner on this host
 //! delivers for that persona ([`HeldDeliveries`]): the selector knows only
@@ -50,6 +55,7 @@ pub enum DeliveryState {
     Offered,
     Settled,
     Released,
+    Withdrawn,
 }
 
 impl DeliveryState {
@@ -58,6 +64,7 @@ impl DeliveryState {
             Self::Offered => "offered",
             Self::Settled => "settled",
             Self::Released => "released",
+            Self::Withdrawn => "withdrawn",
         }
     }
     fn parse(label: &str) -> Result<Self> {
@@ -65,6 +72,7 @@ impl DeliveryState {
             "offered" => Self::Offered,
             "settled" => Self::Settled,
             "released" => Self::Released,
+            "withdrawn" => Self::Withdrawn,
             other => bail!("unknown Orient delivery state {other:?}"),
         })
     }
@@ -81,6 +89,9 @@ pub struct DeliveryEntry {
     /// TAI seconds when it was written as offered.
     pub claimed_at: i64,
     pub state: DeliveryState,
+    /// The transport's evidence that it was never handed off, once
+    /// [`DeliveryLedger::withdraw`] withdrew it; `None` before.
+    pub withdrawal: Option<String>,
 }
 
 /// How a confirmation ended.
@@ -110,6 +121,17 @@ impl fmt::Display for ReleasedDelivery {
     }
 }
 impl std::error::Error for ReleasedDelivery {}
+
+/// Its transport proved it was never handed off and it was withdrawn; it can
+/// no longer be confirmed.
+#[derive(Debug)]
+pub struct WithdrawnDelivery;
+impl fmt::Display for WithdrawnDelivery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("this Orient delivery was withdrawn as never handed off")
+    }
+}
+impl std::error::Error for WithdrawnDelivery {}
 
 /// Offered deliveries on this host hold the persona: no owner here delivers
 /// for it until they are settled or released.
@@ -292,6 +314,7 @@ impl DeliveryLedger {
         match entry.state {
             DeliveryState::Settled => return Ok(Settlement::AlreadySettled),
             DeliveryState::Released => return Err(ReleasedDelivery.into()),
+            DeliveryState::Withdrawn => return Err(WithdrawnDelivery.into()),
             DeliveryState::Offered => {}
         }
         record(&entry.claim)?;
@@ -309,8 +332,42 @@ impl DeliveryLedger {
         match entry.state {
             DeliveryState::Released => Ok(()),
             DeliveryState::Settled => bail!("a settled Orient delivery cannot be released"),
+            DeliveryState::Withdrawn => bail!("a withdrawn Orient delivery stays withdrawn"),
             DeliveryState::Offered => {
                 entry.state = DeliveryState::Released;
+                self.write(&entry)
+            }
+        }
+    }
+
+    /// The owner's withdrawal of `delivery`: its trusted transport proved it
+    /// was never handed to the recipient, and `evidence` says how (kept on the
+    /// entry). Its events may be selected again. Only the holder of this
+    /// ledger's own owner lock withdraws, through the entry's own binding;
+    /// a repeat is a no-op, and a settled or released delivery refuses.
+    /// Never an operator release, and not reachable by a bridge.
+    pub fn withdraw(
+        &self,
+        owner: &OwnerLock,
+        binding: &Binding,
+        delivery: Id,
+        evidence: &str,
+    ) -> Result<()> {
+        if owner.file().with_extension("deliveries") != self.dir {
+            bail!("only this ledger's owner withdraws its deliveries");
+        }
+        if evidence.trim().is_empty() {
+            bail!("a withdrawal names the transport's evidence");
+        }
+        let _lock = self.lock()?;
+        let mut entry = self.owned(binding, delivery)?;
+        match entry.state {
+            DeliveryState::Withdrawn => Ok(()),
+            DeliveryState::Settled => bail!("a settled Orient delivery cannot be withdrawn"),
+            DeliveryState::Released => bail!("a released Orient delivery cannot be withdrawn"),
+            DeliveryState::Offered => {
+                entry.state = DeliveryState::Withdrawn;
+                entry.withdrawal = Some(evidence.to_owned());
                 self.write(&entry)
             }
         }
@@ -329,7 +386,7 @@ fn hex(id: Id) -> String {
 }
 
 fn encode(entry: &DeliveryEntry) -> serde_json::Value {
-    serde_json::json!({
+    let mut value = serde_json::json!({
         "delivery": hex(entry.delivery),
         "state": entry.state.label(),
         "binding": {
@@ -353,7 +410,12 @@ fn encode(entry: &DeliveryEntry) -> serde_json::Value {
             .collect::<Vec<_>>(),
         "report": entry.report,
         "claimed_at": entry.claimed_at,
-    })
+    });
+    // Absent until withdrawn, so every other file is written as before.
+    if let Some(evidence) = &entry.withdrawal {
+        value["withdrawal"] = serde_json::Value::String(evidence.clone());
+    }
+    value
 }
 
 fn decode(value: &serde_json::Value) -> Result<DeliveryEntry> {
@@ -430,6 +492,11 @@ fn decode(value: &serde_json::Value) -> Result<DeliveryEntry> {
             .and_then(|at| at.as_i64())
             .context("missing claimed_at")?,
         state: DeliveryState::parse(&text(value, "state")?)?,
+        withdrawal: match value.get("withdrawal") {
+            None => None,
+            Some(serde_json::Value::String(evidence)) => Some(evidence.clone()),
+            Some(_) => bail!("withdrawal is not text"),
+        },
     })
 }
 
