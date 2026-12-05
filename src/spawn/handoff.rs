@@ -419,7 +419,8 @@ impl Handoff {
 
     /// `run` takes custody: its producers may hand off from now on, and no
     /// other run's may. Its starting producer calls this once.
-    pub fn open(&self, run: Id) -> Result<()> {
+    pub fn open(&self, run: Id, from: u64) -> Result<()> {
+        let _ = from;
         self.locked(|read| {
             let Read::Found(sidecar) = read else {
                 bail!("the offer sidecar cannot be read; nothing takes custody");
@@ -554,6 +555,45 @@ fn standing(offer: &Offer) -> Answer {
         OfferState::Withdrawn => Answer::Held,
         OfferState::Prepared | OfferState::Handing(_) => Answer::Pending,
     }
+}
+
+/// The private file in a node delivery profile's directory naming the
+/// recipient this adapter serves, written by the trusted bind.
+pub const RECIPIENT_FILE: &str = "spawn-recipient.json";
+
+/// Whom a node delivery profile delivers to: the zooid, the Spawn state
+/// directory its sidecar lives in, and the agy home its transcripts are in.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Recipient {
+    pub zooid: String,
+    pub state_dir: PathBuf,
+    pub agy_home: PathBuf,
+}
+
+impl Recipient {
+    /// [`RECIPIENT_FILE`] in `data_dir`: both private to this user (the
+    /// directory and the file give nothing to group or others), the file a
+    /// regular file, every path absolute, the zooid a plain name.
+    pub fn load(data_dir: &FsPath) -> Result<Self> {
+        let _ = data_dir;
+        bail!("not yet")
+    }
+}
+
+/// The node's two calls.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Call {
+    Deliver,
+    Lookup,
+}
+
+/// The adapter's whole answer to one call of the node: `request` is the
+/// node's JSON, the answer `{delivery, binding, status, turn}`. A request
+/// that is not exactly the wire's shape is an error (the node then keeps
+/// the claim held), never an answer.
+pub fn answer(recipient: &Recipient, call: Call, request: &[u8]) -> Result<serde_json::Value> {
+    let _ = (recipient, call, request);
+    bail!("not yet")
 }
 
 #[cfg(test)]
@@ -722,6 +762,12 @@ mod tests {
     fn deliver_prepares_one_offer_and_hands_it_off_once() {
         let c = case(0);
         let run = c.offer.run;
+        // No run in custody: nothing is prepared.
+        assert_eq!(c.handoff.deliver(c.offer.clone()).unwrap(), Answer::Held);
+        assert_eq!(c.handoff.offer().unwrap(), None);
+        c.handoff.open(*ufoid(), 0).unwrap();
+        assert_eq!(c.handoff.deliver(c.offer.clone()).unwrap(), Answer::Held);
+        c.handoff.open(run, 0).unwrap();
         assert_eq!(c.handoff.deliver(c.offer.clone()).unwrap(), Answer::Pending);
         assert_eq!(c.handoff.deliver(c.offer.clone()).unwrap(), Answer::Pending);
         let other = Offer {
@@ -729,9 +775,6 @@ mod tests {
             ..c.offer.clone()
         };
         assert_eq!(c.handoff.deliver(other).unwrap(), Answer::Held);
-        // No run in custody: nothing is handed off.
-        assert_eq!(hand(&c, run, Path::Hook), None);
-        c.handoff.open(run).unwrap();
         // Stdin only while that run is idle.
         assert_eq!(hand(&c, run, Path::Stdin), None);
         c.handoff.stopped(run, false).unwrap();
@@ -763,7 +806,7 @@ mod tests {
     fn the_hook_ends_idleness_and_a_failed_write_stays_handing() {
         let c = case(0);
         let run = c.offer.run;
-        c.handoff.open(run).unwrap();
+        c.handoff.open(run, c.offer.from).unwrap();
         c.handoff.stopped(run, true).unwrap();
         // A model call about to run: the feeder may not write any more.
         assert_eq!(hand(&c, run, Path::Hook), None);
@@ -784,8 +827,8 @@ mod tests {
         let earlier = lines(&[model(0)]);
         let c = case(earlier.len() as u64);
         let run = c.offer.run;
+        c.handoff.open(run, c.offer.from).unwrap();
         c.handoff.deliver(c.offer.clone()).unwrap();
-        c.handoff.open(run).unwrap();
         let text = hand(&c, run, Path::Hook).unwrap();
         let recorded = |whole: String| {
             move |offer: &Offer| {
@@ -836,20 +879,15 @@ mod tests {
     fn a_record_before_the_runs_part_is_not_its_presentation() {
         let c = case(0);
         let run = c.offer.run;
-        c.handoff.deliver(c.offer.clone()).unwrap();
-        c.handoff.open(run).unwrap();
-        let text = hand(&c, run, Path::Hook).unwrap();
+        let text = presented_text(c.offer.delivery, &c.offer.report);
         let whole = lines(&[hook_step(1, &text), model(2), model(3)]);
         let from = lines(&[hook_step(1, &text), model(2)]).len() as u64;
-        let mut stored = c.handoff.offer().unwrap().unwrap();
-        stored.from = from;
-        c.handoff
-            .write(&Sidecar {
-                live: Some(run),
-                idle: None,
-                offer: Some(stored),
-            })
-            .unwrap();
+        // The run's part starts where its custody says, whatever the node
+        // names: the adapter never opens the pile.
+        c.handoff.open(run, from).unwrap();
+        c.handoff.deliver(c.offer.clone()).unwrap();
+        assert_eq!(c.handoff.offer().unwrap().unwrap().from, from);
+        assert_eq!(hand(&c, run, Path::Hook), Some(text));
         assert_eq!(
             c.handoff
                 .lookup(c.offer.binding, c.offer.delivery, false, |_| Ok(whole))
@@ -862,8 +900,8 @@ mod tests {
     fn a_predecessor_lookup_withdraws_only_a_fenced_prepared_offer() {
         let c = case(0);
         let run = c.offer.run;
+        c.handoff.open(run, c.offer.from).unwrap();
         c.handoff.deliver(c.offer.clone()).unwrap();
-        c.handoff.open(run).unwrap();
         // Still in custody: its producers may yet hand it off.
         assert_eq!(
             c.handoff
@@ -890,7 +928,7 @@ mod tests {
             OfferState::Withdrawn
         );
         // Withdrawn stays withdrawn: reopened, nothing hands it off.
-        c.handoff.open(run).unwrap();
+        c.handoff.open(run, c.offer.from).unwrap();
         assert_eq!(hand(&c, run, Path::Hook), None);
         assert_eq!(
             c.handoff
@@ -905,6 +943,7 @@ mod tests {
             run: *ufoid(),
             ..c.offer.clone()
         };
+        c.handoff.open(next.run, 0).unwrap();
         assert_eq!(c.handoff.deliver(next).unwrap(), Answer::Pending);
     }
 
@@ -915,11 +954,11 @@ mod tests {
         use super::super::agy::{hook_answer, AgyHook, ContextFill};
         let c = case(0);
         let run = c.offer.run;
-        c.handoff.deliver(c.offer.clone()).unwrap();
         // Not in custody: the hook leaves it to the old route.
         assert_eq!(c.handoff.custody().unwrap(), None);
-        c.handoff.open(run).unwrap();
+        c.handoff.open(run, 0).unwrap();
         assert_eq!(c.handoff.custody().unwrap(), Some(run));
+        c.handoff.deliver(c.offer.clone()).unwrap();
         let over = ContextFill {
             occupancy: 500_000,
             compacted: true,
@@ -968,8 +1007,8 @@ mod tests {
                 .unwrap(),
             Answer::Held
         );
+        c.handoff.open(run, c.offer.from).unwrap();
         c.handoff.deliver(c.offer.clone()).unwrap();
-        c.handoff.open(run).unwrap();
         hand(&c, run, Path::Hook).unwrap();
         c.handoff.close(run).unwrap();
         // Handed off, and the record cannot be read or shows nothing.
@@ -996,8 +1035,138 @@ mod tests {
             Answer::Held
         );
         assert_eq!(c.handoff.deliver(c.offer.clone()).unwrap(), Answer::Held);
-        assert!(c.handoff.open(run).is_err());
+        assert!(c.handoff.open(run, 0).is_err());
         assert_eq!(hand(&c, run, Path::Hook), None);
         assert_eq!(std::fs::read(&c.handoff.file).unwrap(), b"{\"offer\":");
+    }
+
+    fn recipient(dir: &FsPath) -> (Recipient, PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let data = dir.join("profile");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = data.join(RECIPIENT_FILE);
+        std::fs::write(
+            &file,
+            serde_json::json!({
+                "zooid": "zooid",
+                "state_dir": dir,
+                "agy_home": dir.join("home"),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        (Recipient::load(&data).unwrap(), data)
+    }
+
+    fn request(offer: &Offer, report: Option<&str>, predecessor: Option<bool>) -> Vec<u8> {
+        let mut value = serde_json::json!({
+            "delivery": hex(offer.delivery),
+            "binding": hex(offer.binding),
+            "workspace": hex(*ufoid()),
+            "persona": hex(*ufoid()),
+            "run": hex(offer.run),
+            "conversation": offer.conversation,
+        });
+        if let Some(report) = report {
+            value["report"] = serde_json::json!(report);
+        }
+        if let Some(predecessor) = predecessor {
+            value["predecessor"] = serde_json::json!(predecessor);
+        }
+        serde_json::to_vec(&value).unwrap()
+    }
+
+    /// The node's wire, end to end through the profile's recipient file:
+    /// deliver answers pending, a live lookup pending until agy's own record
+    /// shows it presented, then accepted with that turn; a predecessor
+    /// lookup of a closed run's prepared offer answers not_submitted.
+    #[test]
+    fn the_adapter_answers_the_nodes_wire() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let c = case(0);
+        let dir = c.handoff.lock.parent().unwrap().to_owned();
+        let (recipient, data) = recipient(&dir);
+        assert_eq!(recipient.zooid, "zooid");
+        let answer_of = |call, bytes: Vec<u8>| answer(&recipient, call, &bytes).unwrap();
+        let wire = |offer: &Offer, status: &str, turn: Option<&str>| {
+            serde_json::json!({
+                "delivery": hex(offer.delivery),
+                "binding": hex(offer.binding),
+                "status": status,
+                "turn": turn,
+            })
+        };
+        let run = c.offer.run;
+        c.handoff.open(run, 0).unwrap();
+        assert_eq!(
+            answer_of(
+                Call::Deliver,
+                request(&c.offer, Some(&c.offer.report), None)
+            ),
+            wire(&c.offer, "pending", None)
+        );
+        assert_eq!(
+            answer_of(Call::Lookup, request(&c.offer, None, None)),
+            wire(&c.offer, "pending", None)
+        );
+        let text = hand(&c, run, Path::Hook).unwrap();
+        let logs = dir.join("home/.gemini/antigravity-cli/brain/4a9cc36d/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(
+            logs.join("transcript_full.jsonl"),
+            lines(&[model(0), hook_step(1, &text), model(2)]),
+        )
+        .unwrap();
+        assert_eq!(
+            answer_of(Call::Lookup, request(&c.offer, None, Some(false))),
+            wire(&c.offer, "accepted", Some("4a9cc36d:1"))
+        );
+
+        // A second run's prepared offer, its custody closed: not_submitted.
+        let next = Offer {
+            delivery: *ufoid(),
+            binding: *ufoid(),
+            run: *ufoid(),
+            ..c.offer.clone()
+        };
+        c.handoff.open(next.run, 0).unwrap();
+        answer_of(Call::Deliver, request(&next, Some("News: two.\n"), None));
+        c.handoff.close(next.run).unwrap();
+        assert_eq!(
+            answer_of(Call::Lookup, request(&next, None, Some(true))),
+            wire(&next, "not_submitted", None)
+        );
+
+        // Not the wire's shape: an error, never an answer.
+        for bad in [
+            request(&next, None, None)[..10].to_vec(),
+            request(&next, Some("x"), Some(true)),
+            br#"{"delivery":"x"}"#.to_vec(),
+        ] {
+            assert!(answer(&recipient, Call::Lookup, &bad).is_err());
+        }
+        assert!(answer(&recipient, Call::Deliver, &request(&next, None, None)).is_err());
+        let mut extra: serde_json::Value =
+            serde_json::from_slice(&request(&next, None, None)).unwrap();
+        extra["other"] = serde_json::json!(1);
+        assert!(answer(
+            &recipient,
+            Call::Lookup,
+            &serde_json::to_vec(&extra).unwrap()
+        )
+        .is_err());
+
+        // A profile that is not private is refused.
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(Recipient::load(&data).is_err());
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(
+            data.join(RECIPIENT_FILE),
+            std::fs::Permissions::from_mode(0o640),
+        )
+        .unwrap();
+        assert!(Recipient::load(&data).is_err());
     }
 }
