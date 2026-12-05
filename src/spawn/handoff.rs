@@ -358,7 +358,9 @@ impl Handoff {
         Ok(())
     }
 
-    /// The node's `deliver`: write `offer` as prepared and answer pending.
+    /// The node's `deliver`: write `offer` as prepared and answer pending,
+    /// whether or not its run is in custody (nobody hands off an offer of a
+    /// run out of custody).
     /// The same delivery for the same binding again answers as it stands;
     /// another while one is unresolved, or a sidecar that cannot be read,
     /// answers held and writes nothing.
@@ -380,13 +382,17 @@ impl Handoff {
                     return Ok((Answer::Held, false));
                 }
             }
-            // Only an offer its run's producer can still hand off: one for
-            // a run not in custody could never be presented.
-            if sidecar.live != Some(offer.run) {
-                return Ok((Answer::Held, false));
-            }
+            // Prepared whether or not its run is in custody: a run out of
+            // custody hands nothing off, so a closed run's offer stays
+            // prepared until its successor's predecessor lookup withdraws
+            // it; a run yet to take custody gets its offset then.
+            let from = if sidecar.live == Some(offer.run) {
+                sidecar.from
+            } else {
+                0
+            };
             sidecar.offer = Some(Offer {
-                from: sidecar.from,
+                from,
                 state: OfferState::Prepared,
                 ..offer
             });
@@ -449,6 +455,11 @@ impl Handoff {
             };
             sidecar.live = Some(run);
             sidecar.from = from;
+            if let Some(offer) = sidecar.offer.as_mut() {
+                if offer.run == run && offer.state == OfferState::Prepared {
+                    offer.from = from;
+                }
+            }
             Ok(((), true))
         })
     }
