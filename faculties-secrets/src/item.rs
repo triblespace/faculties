@@ -82,37 +82,81 @@ pub(crate) fn prepare_using(
     created_at: IntervalValue,
     finish: impl FnOnce(ItemKey, Bundle<Encrypted<SimpleArchive>>) -> Result<SealedVersion>,
 ) -> Result<SealedVersion> {
+    let fields: Vec<_> = input.fields.iter().map(|field| (field, None)).collect();
+    prepare_fields(public_label, &fields, input.attachments, created_at, finish)
+}
+
+/// One field with its private presentation: a stable position and whether
+/// the value should be shown concealed. Both live inside the encrypted item,
+/// beside the value; neither is a public fact.
+pub struct LaidOutField<'a> {
+    pub field: FieldInput<'a>,
+    pub ordinal: u64,
+    pub concealed: bool,
+}
+
+/// [`prepare`] for fields that carry their order and concealment, such as
+/// the item that fulfils a request. Readers that do not know the two private
+/// attributes still read the same field relation.
+pub fn prepare_laid_out(
+    signer: &SigningKey,
+    public_label: &str,
+    fields: &[LaidOutField<'_>],
+    created_at: IntervalValue,
+    delivery: crate::record::Delivery,
+) -> Result<SealedVersion> {
+    let fields: Vec<_> = fields
+        .iter()
+        .map(|laid| (&laid.field, Some((laid.ordinal, laid.concealed))))
+        .collect();
+    prepare_fields(public_label, &fields, &[], created_at, |key, bundle| {
+        super::resource::seal_item_bundle(signer, public_label, key, bundle, created_at, delivery)
+    })
+}
+
+fn prepare_fields(
+    public_label: &str,
+    input_fields: &[(&FieldInput<'_>, Option<(u64, bool)>)],
+    input_attachments: &[AttachmentInput<'_>],
+    created_at: IntervalValue,
+    finish: impl FnOnce(ItemKey, Bundle<Encrypted<SimpleArchive>>) -> Result<SealedVersion>,
+) -> Result<SealedVersion> {
     validate_name("public item label", public_label)?;
     point_value("item creation time", created_at)?;
     let key = ItemKey::generate(genid().id);
     let mut sealer = ItemSealer::new(&key);
     let mut fields = Fragment::empty();
-    for field in input.fields {
+    for (field, layout) in input_fields {
         let label = field
             .label
             .map(|label| {
                 sealer.seal_blob::<blobencodings::UTF8String>(label.to_owned().to_blob(), &[])
             })
             .transpose()?;
+        let ordinal = layout.map(|(ordinal, _)| ordinal);
+        let concealed = layout.map(|(_, concealed)| concealed);
         // The value participates in the field identity: construct one complete
         // entity rather than treating role/label as a uniqueness constraint.
         let facts = match field.value {
             FieldValue::Text(text) => {
                 let value = sealer
                     .seal_blob::<blobencodings::UTF8String>(text.to_owned().to_blob(), &[])?;
-                entity! { field_role: field.role, private_name?: label, field_text: value }
+                entity! { field_role: field.role, private_name?: label, field_text: value,
+                field_ordinal?: ordinal, field_concealed?: concealed }
             }
             FieldValue::Integer(value) => {
-                entity! { field_role: field.role, private_name?: label, field_integer: value }
+                entity! { field_role: field.role, private_name?: label, field_integer: value,
+                field_ordinal?: ordinal, field_concealed?: concealed }
             }
             FieldValue::Flag(value) => {
-                entity! { field_role: field.role, private_name?: label, field_flag: value }
+                entity! { field_role: field.role, private_name?: label, field_flag: value,
+                field_ordinal?: ordinal, field_concealed?: concealed }
             }
         };
         fields += facts;
     }
     let mut attachments = Fragment::empty();
-    for attachment in input.attachments {
+    for attachment in input_attachments {
         let name = sealer.seal_blob::<blobencodings::UTF8String>(
             attachment.filename.to_owned().to_blob(),
             &[],

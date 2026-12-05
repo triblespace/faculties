@@ -1035,6 +1035,40 @@ pub(crate) fn write_find(report: &FindReport, out: &mut crate::out::Out<'_>) -> 
 }
 
 /// One native representation shared by the explicit CLI/MCP disclosure paths.
+/// One request as text: public metadata, then one line per field.
+pub(crate) fn write_request_form(form: &RequestForm, out: &mut crate::out::Out<'_>) -> Result<()> {
+    let state = if form.declined {
+        "declined".to_owned()
+    } else if form.fulfilled_by.is_empty() {
+        "open".to_owned()
+    } else {
+        let items: Vec<_> = form
+            .fulfilled_by
+            .iter()
+            .map(|id| format!("{id:x}"))
+            .collect();
+        format!("saved as {}", items.join(","))
+    };
+    out.line(format!(
+        "request {:x}  {}  {state}  requester {:x} recipient {:x}",
+        form.id, form.label, form.requester, form.recipient
+    ))?;
+    out.line(format!("  reason: {}", form.reason))?;
+    for field in &form.fields {
+        let kind = field.kind.map_or("unknown", |kind| kind.name());
+        let required = if field.required {
+            "required"
+        } else {
+            "optional"
+        };
+        out.line(format!(
+            "  {}. {}  {kind}  {required}  field {:x}",
+            field.ordinal, field.name, field.id
+        ))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn totp_json(code: &secrets::totp::Code) -> Result<String> {
     Ok(serde_json::to_string(&serde_json::json!({
         "code": code.code.as_str(),
@@ -1052,6 +1086,291 @@ pub(crate) fn totp_json(code: &secrets::totp::Code) -> Result<String> {
 #[derive(Clone, Copy)]
 struct SecretsStorage<'a> {
     storage: &'a crate::storage::Storage,
+}
+
+/// One request as a form shows it: public metadata with its text resolved,
+/// the fields in order, and what has become of it. Never a value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestForm {
+    pub id: Id,
+    pub label: String,
+    pub reason: String,
+    pub requester: Id,
+    pub recipient: Id,
+    pub created_at: secrets::IntervalValue,
+    pub destination: triblespace::core::collection::CollectionHandle,
+    pub workspace: Option<Id>,
+    pub fields: Vec<RequestFormField>,
+    /// Item versions saved for it; empty while it is open.
+    pub fulfilled_by: Vec<Id>,
+    pub declined: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestFormField {
+    /// What a saved value is keyed by.
+    pub id: Id,
+    pub name: String,
+    /// `None` for a role this build does not know: it cannot be filled in.
+    pub kind: Option<secrets::request::FieldKind>,
+    pub role: Id,
+    pub ordinal: u64,
+    pub required: bool,
+    pub concealed: bool,
+}
+
+fn request_form<
+    R: triblespace::core::repo::BlobStoreGet,
+    P: triblespace::core::query::TriblePattern,
+>(
+    reader: &R,
+    facts: &P,
+    row: secrets::request::RequestRow,
+) -> Result<RequestForm> {
+    use secrets::request;
+    let workspace = find!(workspace: Id, pattern!(facts, [
+        { row.id @ secrets::schema::request_workspace: ?workspace }
+    ]))
+    .next();
+    let fields = request::fields(facts, row.id)
+        .into_iter()
+        .map(|field| {
+            Ok(RequestFormField {
+                id: field.id,
+                name: secrets::read_text(reader, field.name)?,
+                kind: field.kind(),
+                role: field.role,
+                ordinal: field.ordinal,
+                required: field.required,
+                concealed: field.concealed,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(RequestForm {
+        id: row.id,
+        label: secrets::read_text(reader, row.label)?,
+        reason: secrets::read_text(reader, row.reason)?,
+        requester: row.requester,
+        recipient: row.recipient,
+        created_at: row.created_at,
+        destination: row.destination,
+        workspace,
+        fields,
+        fulfilled_by: request::fulfilments(facts, row.id),
+        declined: request::declined(facts, row.id),
+    })
+}
+
+impl Secrets {
+    /// A Relations person: a 32-hex id as itself, otherwise a label resolved
+    /// through Relations in this storage's selection.
+    pub fn resolve_person(&self, selector: &str) -> Result<Id> {
+        if let Some(id) = Id::from_hex(selector.trim()) {
+            return Ok(id);
+        }
+        crate::orient::Orient::with_storage(self.storage.clone()).resolve_persona(selector)
+    }
+
+    /// Publish one request into this selection's Secrets collection. It
+    /// carries names, roles and the reason; never a value.
+    pub fn request_declare(
+        &self,
+        label: &str,
+        reason: &str,
+        requester: Id,
+        recipient: Id,
+        fields: &[secrets::request::RequestedField<'_>],
+    ) -> Result<Id> {
+        let workspace = self
+            .storage
+            .selected_workspace()
+            .map(|workspace| workspace.id);
+        self.storage().with_store(|pile, signer, runtime| {
+            let collection = self.storage.open_secrets_collection(
+                pile,
+                signer.verifying_key(),
+                runtime,
+                true,
+            )?;
+            let id = secret_storage::declare_request(
+                pile,
+                signer,
+                collection,
+                secrets::request::RequestInput {
+                    label,
+                    reason,
+                    requester,
+                    recipient,
+                    workspace,
+                    fields,
+                    created_at: clock::point_now()?,
+                },
+            )?;
+            drop(
+                runtime
+                    .block_on(crate::storage::ensure_downstream(
+                        pile,
+                        collection.source(),
+                        signer,
+                    ))
+                    .with_context(|| {
+                        format!("Request {id:x} was committed, but ensuring its views failed")
+                    })?,
+            );
+            Ok(id)
+        })
+    }
+
+    fn with_request_view<T>(
+        &self,
+        operation: impl FnOnce(
+            &AcquiringReader<FacultySnapshot>,
+            &secrets::SecretsFacts,
+            triblespace::core::collection::CollectionHandle,
+        ) -> Result<T>,
+        empty: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        self.storage().with_store(|pile, signer, runtime| {
+            let collection = self.storage.open_secrets_collection(
+                pile,
+                signer.verifying_key(),
+                runtime,
+                false,
+            )?;
+            let snapshot = acquiring_snapshot(pile, collection, signer, runtime, false)?;
+            match snapshot.facts() {
+                Some(facts) => operation(snapshot.store_snapshot(), facts, collection.handle()),
+                None => empty(),
+            }
+        })
+    }
+
+    /// Open requests for this recipient whose destination is this selection's
+    /// Secrets collection: neither fulfilled nor declined.
+    pub fn requests_pending(&self, recipient: Id) -> Result<Vec<RequestForm>> {
+        self.with_request_view(
+            |reader, facts, collection| {
+                secrets::request::pending(facts, collection, recipient)
+                    .into_iter()
+                    .map(|row| request_form(reader, facts, row))
+                    .collect()
+            },
+            || Ok(Vec::new()),
+        )
+    }
+
+    /// One request's form and status, read from this selection's collection.
+    /// Refuses a request whose destination is another collection.
+    pub fn request_form(&self, request: Id) -> Result<RequestForm> {
+        self.with_request_view(
+            |reader, facts, collection| {
+                let rows: Vec<_> = secrets::request::requests(facts, None)
+                    .into_iter()
+                    .filter(|row| row.id == request)
+                    .collect();
+                let Some(row) = rows.first().copied() else {
+                    anyhow::bail!("request {request:x} is not in this collection's view");
+                };
+                if rows.iter().any(|row| row.destination != collection) {
+                    anyhow::bail!(
+                        "request {request:x} names another destination than this collection"
+                    );
+                }
+                request_form(reader, facts, row)
+            },
+            || anyhow::bail!("request {request:x} is not in this collection's view"),
+        )
+    }
+
+    /// Save one request as one structured item in the colony vault, with the
+    /// fact that it fulfils the request in the same commit. Idempotent: when
+    /// it is already fulfilled, nothing is written and the item ids return.
+    pub fn request_fulfil(
+        &self,
+        request: Id,
+        expected_fields: &[Id],
+        values: &[secrets::request::ProvidedValue<'_>],
+        added: &[secrets::request::AddedField<'_>],
+        by: Option<Id>,
+    ) -> Result<secret_storage::Fulfilment> {
+        let workspace = self
+            .storage
+            .selected_workspace()
+            .map(|workspace| workspace.id);
+        self.storage().with_store(|pile, signer, runtime| {
+            let collection = self.storage.open_secrets_collection(
+                pile,
+                signer.verifying_key(),
+                runtime,
+                true,
+            )?;
+            let fulfilment = secret_storage::fulfil_request_in_colony(
+                pile,
+                signer,
+                collection,
+                |pile| acquiring_snapshot(pile, collection, signer, runtime, false),
+                request,
+                workspace,
+                expected_fields,
+                values,
+                added,
+                by,
+                clock::point_now()?,
+                clock::now()?,
+            )?;
+            if !fulfilment.reused {
+                drop(
+                    runtime
+                        .block_on(crate::storage::ensure_downstream(
+                            pile,
+                            collection.source(),
+                            signer,
+                        ))
+                        .with_context(|| {
+                            format!(
+                                "Request {request:x} was fulfilled by item {:x}, but ensuring its views failed",
+                                fulfilment.items[0]
+                            )
+                        })?,
+                );
+            }
+            Ok(fulfilment)
+        })
+    }
+
+    /// Durably decline one open request. Dismissing a form writes nothing.
+    pub fn request_decline(&self, request: Id, by: Option<Id>) -> Result<()> {
+        self.storage().with_store(|pile, signer, runtime| {
+            let collection = self.storage.open_secrets_collection(
+                pile,
+                signer.verifying_key(),
+                runtime,
+                true,
+            )?;
+            secret_storage::decline_request(
+                pile,
+                signer,
+                collection,
+                |pile| acquiring_snapshot(pile, collection, signer, runtime, false),
+                request,
+                by,
+            )?;
+            drop(
+                runtime
+                    .block_on(crate::storage::ensure_downstream(
+                        pile,
+                        collection.source(),
+                        signer,
+                    ))
+                    .with_context(|| {
+                        format!(
+                            "Decline of {request:x} was committed, but ensuring its views failed"
+                        )
+                    })?,
+            );
+            Ok(())
+        })
+    }
 }
 
 impl SecretsStorage<'_> {
@@ -1987,5 +2306,95 @@ mod tests {
         );
         drop(snapshot);
         pile.close().unwrap();
+    }
+
+    #[test]
+    fn a_request_is_declared_listed_saved_once_and_shown_through_the_faculty() {
+        use secrets::request::{AddedField, FieldKind, ProvidedValue, RequestedField};
+        let directory = tempfile::TempDir::new().unwrap();
+        let path = directory.path().join("requests.pile");
+        std::fs::File::create(&path).unwrap();
+        let signer = crate::storage::initialize_signer(&path, None).unwrap();
+        let secrets = Secrets::new(path.clone(), None);
+        let requester = Id::from_hex("11111111111111111111111111111111").unwrap();
+        let recipient = Id::from_hex("22222222222222222222222222222222").unwrap();
+        let request = secrets
+            .request_declare(
+                "Synthetic token",
+                "A synthetic fixture asks.",
+                requester,
+                recipient,
+                &[
+                    RequestedField {
+                        name: "API token",
+                        kind: FieldKind::CustomSecret,
+                        required: true,
+                    },
+                    RequestedField {
+                        name: "Account",
+                        kind: FieldKind::Username,
+                        required: false,
+                    },
+                ],
+            )
+            .unwrap();
+        let pending = secrets.requests_pending(recipient).unwrap();
+        assert_eq!(pending.len(), 1);
+        let form = &pending[0];
+        assert_eq!(form.id, request);
+        assert_eq!(form.label, "Synthetic token");
+        assert_eq!(
+            form.fields
+                .iter()
+                .map(|field| (field.name.as_str(), field.kind, field.required))
+                .collect::<Vec<_>>(),
+            vec![
+                ("API token", Some(FieldKind::CustomSecret), true),
+                ("Account", Some(FieldKind::Username), false),
+            ]
+        );
+        assert!(secrets.requests_pending(requester).unwrap().is_empty());
+
+        let shown_fields: Vec<Id> = form.fields.iter().map(|field| field.id).collect();
+        let values = [ProvidedValue {
+            field: form.fields[0].id,
+            value: "SYNTHETIC-PRIVATE-faculty-token",
+        }];
+        let stale = secrets
+            .request_fulfil(request, &shown_fields[..1], &values, &[], Some(recipient))
+            .unwrap_err();
+        assert!(format!("{stale:#}").contains("no longer has the fields"));
+        let added = [AddedField {
+            name: "Region",
+            kind: FieldKind::CustomText,
+            value: "SYNTHETIC-PRIVATE-region",
+        }];
+        let saved = secrets
+            .request_fulfil(request, &shown_fields, &values, &added, Some(recipient))
+            .unwrap();
+        assert!(!saved.reused);
+        let again = secrets
+            .request_fulfil(request, &shown_fields, &values, &added, Some(recipient))
+            .unwrap();
+        assert!(again.reused);
+        assert_eq!(again.items, saved.items);
+        assert!(secrets.requests_pending(recipient).unwrap().is_empty());
+        let shown = secrets.request_form(request).unwrap();
+        assert_eq!(shown.fulfilled_by, saved.items);
+        assert!(!shown.declined);
+        assert!(secrets.request_decline(request, None).is_err());
+        let items: Vec<_> = secrets
+            .list_items()
+            .unwrap()
+            .into_iter()
+            .map(|item| (item.id, item.name))
+            .collect();
+        assert_eq!(
+            items,
+            vec![(saved.items[0], Some("Synthetic token".to_owned()))]
+        );
+        let bodies = secrets.open_item(saved.items[0]).unwrap();
+        assert_eq!(bodies.len(), 1);
+        drop(signer);
     }
 }

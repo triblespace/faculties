@@ -9,6 +9,7 @@ use triblespace::prelude::Id;
 
 use super::{render, AddOptions, Goals, ListOptions, NoteOptions};
 use crate::out::Out;
+use crate::storage::Storage;
 
 #[derive(Parser)]
 #[command(
@@ -186,8 +187,27 @@ pub fn execute(cli: Cli, output: &mut Out<'_>) -> Result<()> {
     let Some(command) = cli.command else {
         return output.line(Cli::command().render_help().to_string());
     };
-    let goals = Goals::with_storage(cli.workspace.storage(cli.pile, cli.key)?);
     let persona = cli.persona.as_deref();
+    if matches!(command, Command::HasActivity { .. }) {
+        return cli.workspace.scoped(cli.pile, cli.key, |storage| {
+            execute_command(command, storage, persona, output)
+        });
+    }
+    execute_command(
+        command,
+        cli.workspace.storage(cli.pile, cli.key)?,
+        persona,
+        output,
+    )
+}
+
+fn execute_command(
+    command: Command,
+    storage: Storage,
+    persona: Option<&str>,
+    output: &mut Out<'_>,
+) -> Result<()> {
+    let goals = Goals::with_storage(storage);
     match command {
         Command::Add {
             title,

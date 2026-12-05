@@ -71,7 +71,42 @@ pub const ROLE_URL: Id = id_hex!("6A5BF630C2CE6387652C0D120B56C415");
 pub const ROLE_NOTES: Id = id_hex!("4D5B2D703075E182BCA7B175EAB7F314");
 pub const ROLE_CUSTOM: Id = id_hex!("79E38C701F519597B83ADB569A69B5C8");
 
+// Secret requests: minted with installed `trible genid` on 2026-12-04.
+/// A public request that a person fill in a structured item. Names, roles and
+/// the reason are public; no value ever appears in a request.
+pub const KIND_REQUEST: Id = id_hex!("8D2DB1F05B6D03A4AED7261BC39192BD");
+/// A person's durable decision not to fulfil one request.
+pub const KIND_REQUEST_DECLINE: Id = id_hex!("083908600EA117C32EEB0D4A9B028836");
+
 attributes! {
+
+    // Secret requests: anchors minted with installed `trible genid`, 2026-12-04.
+    /// One line of public prose: why the requester asks.
+    "DCD6541ED3D691FEDE184B3CABA75176" as pub request_reason:
+        inlineencodings::Handle<blobencodings::UTF8String>;
+    /// The Relations person who asks.
+    "627ACEBDCDF59B028A5549B1615D5163" as pub request_requester: inlineencodings::GenId;
+    /// The Relations person who is asked to fill the request in.
+    "63DBDFF74F3170627F254D34CA560823" as pub request_recipient: inlineencodings::GenId;
+    /// The exact Secrets collection the fulfilling item is written into.
+    "846D8B655C3C7644DD2A513C07ACFB09" as pub request_destination:
+        inlineencodings::Handle<blobencodings::SimpleArchive>;
+    /// The exact workspace revision the request was declared under, if any.
+    "8CB6623D4A252B86A1C4A03581705D36" as pub request_workspace: inlineencodings::GenId;
+    /// Repeated public field nodes of a request: name, role, order, flags.
+    "8B2352F0CFC580B733737D9665504FED" as pub request_field: inlineencodings::GenId;
+    /// Position of a field: public on a request field, private on an item field.
+    "03CEF0AD0C515A7FA13CF5DE518BC7A7" as pub field_ordinal: inlineencodings::U256BE;
+    /// A requested field the person must fill in before saving.
+    "343D6B604205251C35819A45ECFC609A" as pub field_required: inlineencodings::Boolean;
+    /// Show the value concealed: public on a request field, private on an item field.
+    "8B5D6D85259DDA9D0688224BEF7B21D5" as pub field_concealed: inlineencodings::Boolean;
+    /// On an item version: this version was saved to fulfil that request.
+    "9C1A75A6A60E9FF30A346A74E4072288" as pub fulfils_request: inlineencodings::GenId;
+    /// On a decline: the request it declines.
+    "0467B1893F77563E549FFE3440509715" as pub declines_request: inlineencodings::GenId;
+    /// The Relations person who saved or declined, a cooperative claim.
+    "08FE804BE2A4547A378AC35BFC84C162" as pub decided_by: inlineencodings::GenId;
     /// Password/device envelopes; never a node-recipient DEK wrap. Minted 2026-10-23.
     "7BD1A72C9E4200DD281ED868B222106E" as pub protected_envelope:
         inlineencodings::Handle<blobencodings::RawBytes>;

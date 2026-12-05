@@ -913,6 +913,34 @@ No structured MCP value-entry schema, app popup, adoption or deployment is
 included. The standalone API, format and minted marker provenance are in
 [`faculties-secrets/README.md`](faculties-secrets/README.md).
 
+### Secret requests
+
+A zooid can ask a person to fill in one structured item instead of passing a
+value through chat. `secrets request declare --label L --reason R --recipient
+P --field "API token=custom-secret" --field "Account=username?"` (MCP
+`secrets_request_declare`) publishes a request into the selected workspace's
+Secrets collection: the label, a one-line reason, the requester and recipient
+(Relations persons) and the fields in form order, each a public name, a kind
+(`username`, `password`, `url`, `notes`, `custom-text`, `custom-secret`) and
+whether it is required. A request never carries a value.
+
+The person's Erlkönig app reads `Secrets::request_form` and saves through
+`Secrets::request_fulfil`: one ordinary colony-vault item whose public label is
+the request's, with the requested fields in order and any custom fields the
+person added, plus a public fact that this version fulfils the request, in the
+same commit. Each item field privately keeps its position and whether it is
+shown concealed. Saving again returns the existing item and writes nothing.
+The app passes the field ids it showed, in order; save compares them with
+the request's current fields in the same pass that writes, so a form gone
+stale is refused rather than saved. A request declared under a workspace is
+saved only while that workspace is selected. Save also refuses a lagging view, a
+declined request, a request naming another collection, an unknown or repeated
+field and a missing required value, and no error repeats a value. There is no MCP or CLI save. Declining
+(`secrets request decline`, MCP `secrets_request_decline`) is durable; closing
+the form writes nothing and the request stays open. `secrets request pending`
+and `show` (MCP `secrets_requests_pending`, `secrets_request_show`) list open
+requests and show what became of one, including the fulfilling item ids.
+
 ### Native 1Password import
 
 The CLI import below is **ordinary node/agent-readable encryption**, not
