@@ -436,6 +436,9 @@ pub struct Reported {
     /// ([`agy::ended_by_limit`]). Not an annotation: settlement decides
     /// with it whether the context ended at its limit.
     pub limit_marker: bool,
+    /// agy's own result reported the context full, or its compaction failed
+    /// ([`agy::result_context_full`]).
+    pub context_full: bool,
 }
 
 /// The end of a run, annotating the run itself. `report` is a hosted run's
@@ -478,6 +481,7 @@ pub fn settlement_fragment(
     let annotated = Reported {
         usage: None,
         limit_marker: false,
+        context_full: false,
         ..reported.clone()
     };
     if annotated != Reported::default() {

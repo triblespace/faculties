@@ -98,27 +98,42 @@ pub const OUTCOME_TERMINAL: Id = id_hex!("A23987DE98AE18530D7CC04A2E78B432");
 /// `19F3B0C6CB649C6EBB17C9D3517700C3`.
 pub const TAG_RESIDENT_RUN: Id = id_hex!("19F3B0C6CB649C6EBB17C9D3517700C3");
 
-/// Tag of a resident run that its own context-limit hook ended: agy's result
-/// carried the hook's fixed marker, the run exited (no signal), and its
-/// transcript measured past its context limit. Written only by settlement,
-/// and read only by `ended_clean`, which counts such a run as a clean end
-/// at its limit whatever its exit number.
+/// Tag of a resident run whose context ended by itself: agy's result carried
+/// the context hook's fixed marker or agy's own report that the context was
+/// full, the run exited (no signal), and its own part of the transcript
+/// showed the context over (summarised or full; before 5 Dec 2026, past the
+/// forecast limit). Written only by settlement, and read only by
+/// `ended_clean`, which counts such a run as a clean end of its context
+/// whatever its exit number.
 ///
 /// Minted with `trible genid` on 2026-11-29:
 /// `E94708BFD665E0BE05542D0F93727815`.
 pub const TAG_LIMIT_ENDED_RUN: Id = id_hex!("E94708BFD665E0BE05542D0F93727815");
 
 /// Tag of an agy run whose provider summarised its conversation: settlement
-/// found a model call in its transcript that read less context than the call
-/// before it (`agy::ContextFill::compacted`). A summary ends a context, as
-/// the limit does (JP, 30 Nov 2026), so `reached_its_limit` counts it, past
-/// the limit or not: the next context starts by itself. It records what the
+/// found agy's CHECKPOINT record in the run's own part of its transcript, or
+/// a model call that read less context than the call before it
+/// (`agy::ContextFill::compacted`). A summary ends a context (JP, 30 Nov and
+/// 5 Dec 2026), so `reached_its_limit` counts it: the next context starts by
+/// itself. It records what the
 /// transcript showed, not why the run ended: read it with the run's exit and
 /// [`TAG_LIMIT_ENDED_RUN`]. Written only by settlement.
 ///
 /// Minted with `trible genid` on 2026-11-30:
 /// `BB2B440593ED250B24048DB483CA1F39`.
 pub const TAG_COMPACTED_RUN: Id = id_hex!("BB2B440593ED250B24048DB483CA1F39");
+
+/// Tag of an agy run whose context agy reported full, or could not compact:
+/// settlement found agy's own error saying so in the run's own part of its
+/// transcript (an `ERROR_MESSAGE` not from the model) or in its result
+/// (`agy::reports_context_full`). Like [`TAG_COMPACTED_RUN`], it ends the
+/// context, and `reached_its_limit` counts it. No such error had been seen
+/// on sky when it was minted; the texts are agy 1.5.24's own. Written only
+/// by settlement.
+///
+/// Minted with `trible genid` on 2026-12-05:
+/// `FD408C05B074EFE92967DC564EB5AFA7`.
+pub const TAG_CONTEXT_FULL_RUN: Id = id_hex!("FD408C05B074EFE92967DC564EB5AFA7");
 
 /// Tag of a fed run whose agent did not exit after its feeder closed its
 /// input at the context limit, so the feeder asked for its unit to be
@@ -454,12 +469,16 @@ pub mod spawn {
         /// never a plan. It says nothing of why the run ended (the limit, a
         /// stop, a crash): read it with the run's exit. Absent when the
         /// context was within the limit. Minted with
-        /// `trible genid` on 2026-11-26.
+        /// `trible genid` on 2026-11-26. No longer written since 5 Dec 2026,
+        /// when the forecast limit was removed (a context ends at its
+        /// compaction, [`TAG_COMPACTED_RUN`], or when full,
+        /// [`TAG_CONTEXT_FULL_RUN`]); still read on older runs.
         "1574FD9F4C9161477B59D8D0E43DB02B" as life_occupancy: inlineencodings::U256BE;
         /// The context limit that occupancy was past, in tokens: the window
         /// less the largest step and the room kept for the next call's
         /// output (a report reserve before 30 Nov 2026), as settlement
-        /// computed it. Minted with `trible genid` on 2026-11-26.
+        /// computed it. Minted with `trible genid` on 2026-11-26. No longer
+        /// written since 5 Dec 2026, as [`life_occupancy`].
         "01C54945F4EF9CDC1AAA1173A8D86E9B" as life_limit: inlineencodings::U256BE;
         /// The resident run whose end started this one by itself: it ended
         /// cleanly at its recorded context limit, not at rest, and this run is
