@@ -180,8 +180,21 @@ fn step_index(step: &serde_json::Value) -> Option<u64> {
 /// model's call (`MODEL` `PLANNER_RESPONSE` with its input tokens). An
 /// ingress followed by anything else, or by nothing yet, proves nothing.
 pub fn presented_step(transcript: &str, text: &str) -> Option<u64> {
-    let _ = (transcript, text);
-    None
+    let mut steps: Vec<(u64, serde_json::Value)> = transcript
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|step| Some((step_index(&step)?, step)))
+        .collect();
+    steps.sort_by_key(|(index, _)| *index);
+    steps.windows(2).find_map(|pair| {
+        let ((index, step), (next_index, next)) = (&pair[0], &pair[1]);
+        (*next_index == index + 1
+            && ingress_of(step, text)
+            && next["source"] == "MODEL"
+            && next["type"] == "PLANNER_RESPONSE"
+            && next["input_tokens"].as_u64().is_some())
+        .then_some(*index)
+    })
 }
 
 /// One zooid's sidecar.
@@ -337,8 +350,27 @@ impl Handoff {
     /// another while one is unresolved, or a sidecar that cannot be read,
     /// answers held and writes nothing.
     pub fn deliver(&self, offer: Offer) -> Result<Answer> {
-        let _ = offer;
-        Ok(Answer::Held)
+        self.locked(|read| {
+            let Read::Found(sidecar) = read else {
+                return Ok((Answer::Held, false));
+            };
+            if let Some(existing) = &sidecar.offer {
+                if existing.delivery == offer.delivery && existing.binding == offer.binding {
+                    return Ok((standing(existing), false));
+                }
+                if matches!(
+                    existing.state,
+                    OfferState::Prepared | OfferState::Handing(_)
+                ) {
+                    return Ok((Answer::Held, false));
+                }
+            }
+            sidecar.offer = Some(Offer {
+                state: OfferState::Prepared,
+                ..offer
+            });
+            Ok((Answer::Pending, true))
+        })
     }
 
     /// A producer of `run` hands the prepared offer to the provider by
@@ -354,30 +386,76 @@ impl Handoff {
         path: Path,
         write: impl FnOnce(&str) -> Result<()>,
     ) -> Result<bool> {
-        let _ = (run, path, write);
-        Ok(false)
+        self.locked(|read| {
+            let Read::Found(sidecar) = read else {
+                return Ok((None, false));
+            };
+            let mut changed = false;
+            if path == Path::Hook && sidecar.idle != Some((run, false)) {
+                sidecar.idle = Some((run, false));
+                changed = true;
+            }
+            let idle = sidecar.idle == Some((run, true));
+            let live = sidecar.live;
+            let Some(offer) = sidecar.offer.as_mut() else {
+                return Ok((None, changed));
+            };
+            if live != Some(run)
+                || offer.run != run
+                || offer.state != OfferState::Prepared
+                || (path == Path::Stdin && !idle)
+            {
+                return Ok((None, changed));
+            }
+            offer.state = OfferState::Handing(path);
+            let text = presented_text(offer.delivery, &offer.report);
+            Ok((Some(text), true))
+        })
+        .and_then(|text: Option<String>| match text {
+            Some(text) => write(&text).map(|()| true),
+            None => Ok(false),
+        })
     }
 
     /// `run` takes custody: its producers may hand off from now on, and no
     /// other run's may. Its starting producer calls this once.
     pub fn open(&self, run: Id) -> Result<()> {
-        let _ = run;
-        Ok(())
+        self.locked(|read| {
+            let Read::Found(sidecar) = read else {
+                bail!("the offer sidecar cannot be read; nothing takes custody");
+            };
+            sidecar.live = Some(run);
+            Ok(((), true))
+        })
     }
 
     /// `run`'s custody ends (fenced by its parent, or finished): none of its
     /// producers hands anything off afterwards, even an offer of its own run
     /// still prepared. Another run's custody is left alone.
     pub fn close(&self, run: Id) -> Result<()> {
-        let _ = run;
-        Ok(())
+        self.locked(|read| {
+            let Read::Found(sidecar) = read else {
+                return Ok(((), false));
+            };
+            if sidecar.live != Some(run) {
+                return Ok(((), false));
+            }
+            sidecar.live = None;
+            Ok(((), true))
+        })
     }
 
     /// The Stop hook of `run`: agy's loop ended; `fully_idle` when every
     /// background task is done too. Only then may the feeder write.
     pub fn stopped(&self, run: Id, fully_idle: bool) -> Result<()> {
-        let _ = (run, fully_idle);
-        Ok(())
+        self.locked(|read| {
+            let Read::Found(sidecar) = read else {
+                return Ok(((), false));
+            };
+            let changed = sidecar.idle != Some((run, fully_idle));
+            sidecar.idle = Some((run, fully_idle));
+            Ok(((), changed))
+        })
     }
 
     /// The node's `lookup` of `delivery` for `binding`. `transcript` reads
@@ -391,8 +469,49 @@ impl Handoff {
         predecessor: bool,
         transcript: impl FnOnce(&Offer) -> Result<String>,
     ) -> Result<Answer> {
-        let _ = (binding, delivery, predecessor, transcript);
-        Ok(Answer::Held)
+        self.locked(|read| {
+            let Read::Found(sidecar) = read else {
+                return Ok((Answer::Held, false));
+            };
+            let live = sidecar.live;
+            let Some(offer) = sidecar.offer.as_mut() else {
+                return Ok((Answer::Held, false));
+            };
+            if offer.delivery != delivery || offer.binding != binding {
+                return Ok((Answer::Held, false));
+            }
+            match &offer.state {
+                OfferState::Accepted(turn) => {
+                    return Ok((Answer::Accepted { turn: turn.clone() }, false))
+                }
+                OfferState::Withdrawn => return Ok((Answer::NotSubmitted, false)),
+                OfferState::Prepared | OfferState::Handing(_) => {}
+            }
+            if matches!(offer.state, OfferState::Handing(_)) {
+                let text = presented_text(offer.delivery, &offer.report);
+                if let Ok(whole) = transcript(offer) {
+                    let part = usize::try_from(offer.from)
+                        .ok()
+                        .and_then(|from| whole.get(from..))
+                        .unwrap_or("");
+                    if let Some(step) = presented_step(part, &text) {
+                        let turn = format!("{}:{step}", offer.conversation);
+                        offer.state = OfferState::Accepted(turn.clone());
+                        return Ok((Answer::Accepted { turn }, true));
+                    }
+                }
+            }
+            Ok(match (&offer.state, predecessor) {
+                // Only once its run's custody is fenced: until then a
+                // producer of that run may still hand it off.
+                (OfferState::Prepared, true) if live != Some(offer.run) => {
+                    offer.state = OfferState::Withdrawn;
+                    (Answer::NotSubmitted, true)
+                }
+                (_, true) => (Answer::Held, false),
+                (_, false) => (Answer::Pending, false),
+            })
+        })
     }
 
     /// The offer as it stands, for inspection; `Err` when the sidecar
