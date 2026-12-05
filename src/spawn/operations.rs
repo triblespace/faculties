@@ -3066,6 +3066,14 @@ impl Spawn {
             spawn_fragment += super::name_fragment(spawn, &name, naming.origin);
         }
         let unit = super::unit_for(&name);
+        // What the run records as its unit: the node's scope for a run a
+        // node parents, which `zooid wait` reads. The bare unit stays what
+        // a launcher starts and a launch's vacancy check reads.
+        let recorded_unit = if self.launch.parent_owned {
+            format!("{unit}.scope")
+        } else {
+            unit.clone()
+        };
         let launch = &self.launch;
         let files = [
             ("prompt", launch.file(&name, "prompt")),
@@ -3429,7 +3437,7 @@ impl Spawn {
                 started_at: crate::clock::point_now()?,
                 persona,
                 spawner,
-                unit: unit.clone(),
+                unit: recorded_unit.clone(),
                 workdir: workdir_text.clone(),
                 effort: effort.to_owned(),
                 prompt: agent_input.clone(),
@@ -3625,7 +3633,7 @@ impl Spawn {
                 Some(parent::ChildSpec {
                     name: name.clone(),
                     run,
-                    unit: unit.clone(),
+                    unit: recorded_unit.clone(),
                     program: PathBuf::from("/bin/bash"),
                     args: vec![text(&script_path)],
                     workdir: workdir.clone(),
@@ -3764,7 +3772,7 @@ impl Spawn {
                 run,
                 persona,
                 brief: brief_handle,
-                unit: unit.clone(),
+                unit: recorded_unit.clone(),
                 report: report_path.clone(),
                 log: log_path.clone(),
                 prompt_chars: agent_input.chars().count(),
