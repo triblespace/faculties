@@ -285,3 +285,47 @@ fn a_run_a_unit_parents_is_not_a_nodes_to_finish() {
     assert!(run_of(&node, "unit-test", launched.run).finished.is_empty());
     assert!(node.unfinished().unwrap().is_empty());
 }
+
+/// The parent ends the claimed feeder itself (its child ended, or it is
+/// going): an idle agent with nothing offered never fails a write, so the
+/// feeder would otherwise go on reading forever.
+#[test]
+fn a_parent_stops_its_claimed_feeder_and_the_run_is_fenced() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let f = fixture();
+    let (agy, _) = fake_agy(&f, "stop");
+    let node = node(&f, &agy);
+    let launched = committed(&node, &LaunchRequest::Run(agy_request(&f, "stop-test")));
+    let child = launched.child.clone().unwrap();
+    let mut feed = child.feed_request(Duration::from_millis(50));
+    feed.rounds = Some(100);
+    let stop = Arc::new(AtomicBool::new(false));
+    let handoff = Handoff::new(&f.spawn.launch.state_dir, "stop-test");
+    let asker = {
+        let stop = stop.clone();
+        let handoff = Handoff::new(&f.spawn.launch.state_dir, "stop-test");
+        let run = launched.run;
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while handoff.custody().unwrap() != Some(run) {
+                assert!(std::time::Instant::now() < deadline, "no custody");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            stop.store(true, Ordering::SeqCst);
+            std::time::Instant::now()
+        })
+    };
+    let mut out = Vec::new();
+    let end = node.feed_until(&feed, &mut out, &stop).unwrap();
+    let ended = std::time::Instant::now();
+    let asked = asker.join().unwrap();
+    assert_eq!(end, FeedEnd::Stopped);
+    assert!(
+        ended.duration_since(asked) < Duration::from_secs(2),
+        "{:?}",
+        ended.duration_since(asked)
+    );
+    assert_eq!(fed_texts(&out).len(), 1, "the prompt only");
+    assert_eq!(handoff.custody().unwrap(), None);
+    assert!(handoff.open(launched.run, 0).is_err());
+}

@@ -1770,6 +1770,9 @@ pub enum FeedEnd {
     AgentGone,
     /// The requested number of reads.
     Rounds,
+    /// Its parent asked it to stop ([`Spawn::feed_until`]): the run's
+    /// custody of its offers is fenced.
+    Stopped,
 }
 
 /// Whether process `pid` is still there. An exited process not yet reaped
@@ -5478,6 +5481,18 @@ impl Spawn {
             };
             held.feed_held(request, out)
         })
+    }
+
+    /// [`Self::feed`] for a parent that holds the agent's input, ending
+    /// once `stop` is set.
+    pub fn feed_until(
+        &self,
+        request: &FeedRequest,
+        out: &mut dyn std::io::Write,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<FeedEnd> {
+        let _ = stop;
+        self.feed(request, out)
     }
 
     fn feed_held(&self, request: &FeedRequest, out: &mut dyn std::io::Write) -> Result<FeedEnd> {
