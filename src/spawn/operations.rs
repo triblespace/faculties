@@ -5409,6 +5409,10 @@ impl Spawn {
             return Ok(FeedEnd::AgentGone);
         }
         let home = self.launch.agy_home(&request.name);
+        let handoff = request
+            .claimed
+            .then(|| super::handoff::Handoff::new(&self.launch.state_dir, &request.name));
+        let mut in_custody = false;
         let mut started = None;
         let mut round = 0u64;
         loop {
@@ -5423,7 +5427,30 @@ impl Spawn {
             }
             if let Some((started, continued, from)) = &started {
                 let started = *started;
+                if let (Some(handoff), false) = (&handoff, in_custody) {
+                    match handoff.open(request.run, *from) {
+                        Ok(()) => in_custody = true,
+                        Err(error) => eprintln!(
+                            "zooid feed {}: taking the run's custody of its offers failed: \
+                             {error:#}",
+                            request.name
+                        ),
+                    }
+                }
+                // Custody ends with the context, its despawn or its agent:
+                // nothing of this run is handed off afterwards.
+                let end_custody = || {
+                    if let Some(handoff) = &handoff {
+                        if let Err(error) = handoff.close(request.run) {
+                            eprintln!(
+                                "zooid feed {}: ending the run's custody failed: {error:#}",
+                                request.name
+                            );
+                        }
+                    }
+                };
                 if self.context_over(&home, continued.as_deref(), started, *from) {
+                    end_custody();
                     // Running out of context is no goodbye: the input
                     // closes and nothing is asked for. A turn under way is
                     // ended by the hooks; a context summarised or reported
@@ -5436,36 +5463,64 @@ impl Spawn {
                 // its spawner's, is fed nothing more: its input closes, its
                 // turn ends, and no next context starts.
                 match self.despawned_since(&request.name, started) {
-                    Ok(Some(_)) => return Ok(FeedEnd::Despawned),
+                    Ok(Some(_)) => {
+                        end_custody();
+                        return Ok(FeedEnd::Despawned);
+                    }
                     Ok(None) => {}
                     Err(error) => eprintln!(
                         "zooid feed {}: reading whether it despawned failed: {error:#}",
                         request.name
                     ),
                 }
-                match self.news.news(&self.storage, &request.name) {
-                    Ok(items) => {
-                        let new = self.undelivered(&request.name, request.run, started, items)?;
-                        if !new.is_empty() {
-                            let (text, held) = feed_text(&request.name, &new);
-                            let new = &new[..held];
-                            if !send(out, &text) {
-                                eprintln!(
-                                    "zooid feed {}: an event was not written whole; its {} \
-                                     item(s) stay undelivered",
-                                    request.name,
-                                    ids_text(new)
-                                );
-                                return Ok(FeedEnd::AgentGone);
+                if let Some(handoff) = &handoff {
+                    // The node delivers: an offer goes in only between turns.
+                    let mut gone = false;
+                    if let Err(error) =
+                        handoff.hand_off(request.run, super::handoff::Path::Stdin, |text| {
+                            if send(out, text) {
+                                Ok(())
+                            } else {
+                                gone = true;
+                                bail!("the agent's input closed")
                             }
-                            let ids: Vec<Id> = new.iter().map(|item| item.id).collect();
-                            self.delivered(&request.name, request.run, &ids)?;
-                        }
+                        })
+                    {
+                        eprintln!(
+                            "zooid feed {}: handing an offer to the agent failed: {error:#}",
+                            request.name
+                        );
                     }
-                    Err(error) => eprintln!(
-                        "zooid feed {}: reading news failed: {error:#}",
-                        request.name
-                    ),
+                    if gone {
+                        end_custody();
+                        return Ok(FeedEnd::AgentGone);
+                    }
+                } else {
+                    match self.news.news(&self.storage, &request.name) {
+                        Ok(items) => {
+                            let new =
+                                self.undelivered(&request.name, request.run, started, items)?;
+                            if !new.is_empty() {
+                                let (text, held) = feed_text(&request.name, &new);
+                                let new = &new[..held];
+                                if !send(out, &text) {
+                                    eprintln!(
+                                        "zooid feed {}: an event was not written whole; its {} \
+                                     item(s) stay undelivered",
+                                        request.name,
+                                        ids_text(new)
+                                    );
+                                    return Ok(FeedEnd::AgentGone);
+                                }
+                                let ids: Vec<Id> = new.iter().map(|item| item.id).collect();
+                                self.delivered(&request.name, request.run, &ids)?;
+                            }
+                        }
+                        Err(error) => eprintln!(
+                            "zooid feed {}: reading news failed: {error:#}",
+                            request.name
+                        ),
+                    }
                 }
             }
             round += 1;
