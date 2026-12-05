@@ -1775,6 +1775,12 @@ pub enum FeedEnd {
     Stopped,
 }
 
+/// What a node is told by its claimed feeder ([`Spawn::feed_until_observed`]):
+/// the run, and the conversation that run's own agy named in its `init`
+/// event. `Err` when the node could not bind it: the feeder tells it again
+/// on its next read; once it returned `Ok`, never again.
+pub type ConversationObserver<'a> = dyn FnMut(Id, &str) -> Result<()> + 'a;
+
 /// Whether process `pid` is still there. An exited process not yet reaped
 /// (a zombie) is not: `kill(pid, 0)` succeeds for it, so its state is read.
 fn process_alive(pid: u32) -> bool {
@@ -5510,6 +5516,21 @@ impl Spawn {
             };
             held.feed_held(request, out, Some(stop))
         })
+    }
+
+    /// [`Self::feed_until`] that also tells `observe` the conversation the
+    /// run's own agy names in its `init` event, the first event a fed agy
+    /// writes, before any turn's result. Only a claimed feeder tells, only
+    /// while its run holds custody, and never once it is stopped.
+    pub fn feed_until_observed(
+        &self,
+        request: &FeedRequest,
+        out: &mut dyn std::io::Write,
+        stop: &std::sync::atomic::AtomicBool,
+        observe: &mut ConversationObserver<'_>,
+    ) -> Result<FeedEnd> {
+        let _ = observe;
+        self.feed_until(request, out, stop)
     }
 
     fn feed_held(
@@ -14436,6 +14457,336 @@ mod tests {
         let (end, _) = claimed(3);
         assert_eq!(end, FeedEnd::ContextOver);
         assert_eq!(handoff.custody().unwrap(), None);
+    }
+
+    /// One line of a fed agy's stream-json output.
+    fn agy_init_event(conversation: &str) -> String {
+        let event = serde_json::json!({
+            "event": "init",
+            "conversation_id": conversation,
+            "init": { "model": "fixture" },
+        });
+        format!("{event}\n")
+    }
+
+    fn agy_result_event(conversation: &str) -> String {
+        let event = serde_json::json!({
+            "event": "result",
+            "result": { "status": "SUCCESS", "conversation_id": conversation, "response": "done" },
+        });
+        format!("{event}\n")
+    }
+
+    fn append_text(path: &Path, text: &str) {
+        use std::io::Write as _;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+    }
+
+    /// A fed agy run of `name`, launched and not yet fed.
+    fn observed_run(f: &Fixture, name: &str) -> Launched {
+        let mut request = named(f, &format!("Fed agy {name}, observed."), name, true);
+        request.provider = Provider::Agy;
+        f.spawn.run(&request).unwrap()
+    }
+
+    /// A claimed feeder of `run` with an observer that records each call,
+    /// the first `failing` of which fail.
+    fn observed_feed(
+        spawn: &Spawn,
+        name: &str,
+        run: Id,
+        rounds: u64,
+        stopped: bool,
+        failing: usize,
+    ) -> (FeedEnd, Vec<(Id, String)>) {
+        let mut seen = Vec::new();
+        let mut failing = failing;
+        let stop = std::sync::atomic::AtomicBool::new(stopped);
+        let end = spawn
+            .feed_until_observed(
+                &FeedRequest {
+                    name: name.to_owned(),
+                    run,
+                    interval: Duration::from_millis(1),
+                    rounds: Some(rounds),
+                    claimed: true,
+                },
+                &mut Vec::new(),
+                &stop,
+                &mut |run, conversation: &str| {
+                    seen.push((run, conversation.to_owned()));
+                    if failing > 0 {
+                        failing -= 1;
+                        bail!("the node could not bind it yet");
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        (end, seen)
+    }
+
+    /// A claimed feeder with an observer on its own thread, as a node runs
+    /// it, until it is stopped.
+    struct Feeding {
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        seen: Arc<Mutex<Vec<(Id, String)>>>,
+        thread: std::thread::JoinHandle<FeedEnd>,
+    }
+
+    impl Feeding {
+        fn start(spawn: &Spawn, name: &str, run: Id) -> Self {
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let (spawn, name) = (spawn.clone(), name.to_owned());
+            let (stopping, told) = (stop.clone(), seen.clone());
+            let thread = std::thread::spawn(move || {
+                spawn
+                    .feed_until_observed(
+                        &FeedRequest {
+                            name,
+                            run,
+                            interval: Duration::from_millis(5),
+                            rounds: None,
+                            claimed: true,
+                        },
+                        &mut Vec::new(),
+                        &stopping,
+                        &mut |run, conversation: &str| {
+                            told.lock().unwrap().push((run, conversation.to_owned()));
+                            Ok(())
+                        },
+                    )
+                    .unwrap()
+            });
+            Self { stop, seen, thread }
+        }
+
+        fn seen(&self) -> Vec<(Id, String)> {
+            self.seen.lock().unwrap().clone()
+        }
+
+        fn end(self) -> (FeedEnd, Vec<(Id, String)>) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let end = self.thread.join().unwrap();
+            let seen = self.seen.lock().unwrap().clone();
+            (end, seen)
+        }
+    }
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Some sixty of a feeder's reads.
+    fn some_reads() {
+        std::thread::sleep(Duration::from_millis(300));
+    }
+
+    /// The node is told the run's conversation once, from the run's own
+    /// agy, as soon as agy names it: before any turn's result, so the node
+    /// can bind it and deliver during the first turn. A line still being
+    /// written is read once it is whole; agy naming it again, or a result,
+    /// tells nothing more.
+    #[test]
+    fn a_claimed_feeder_tells_the_node_its_runs_conversation_before_any_result() {
+        use super::super::handoff::Handoff;
+        let f = fixture();
+        let launched = observed_run(&f, "observed-test");
+        let run = launched.run;
+        let handoff = Handoff::new(&f.spawn.launch.state_dir, "observed-test");
+        let feeding = Feeding::start(&f.spawn, "observed-test", run);
+        wait_until("the run takes custody", || {
+            handoff.custody().unwrap() == Some(run)
+        });
+        let init = agy_init_event("c-first");
+        let (head, tail) = init.split_at(25);
+        append_text(&launched.report, head);
+        some_reads();
+        assert_eq!(feeding.seen(), [], "half a line names nothing");
+        append_text(&launched.report, tail);
+        wait_until("the node is told", || !feeding.seen().is_empty());
+        assert_eq!(feeding.seen(), [(run, "c-first".to_owned())]);
+        let report = std::fs::read_to_string(&launched.report).unwrap();
+        assert!(!report.contains("\"result\""), "no turn ended: {report}");
+        append_text(&launched.report, &agy_init_event("c-first"));
+        append_text(&launched.report, &agy_result_event("c-first"));
+        some_reads();
+        let (end, seen) = feeding.end();
+        assert_eq!(end, FeedEnd::Stopped);
+        assert_eq!(seen, [(run, "c-first".to_owned())], "once");
+        assert_eq!(handoff.custody().unwrap(), None);
+    }
+
+    /// A feeder whose run was finished (its custody fenced) and replaced
+    /// tells nothing, whatever it reads afterwards: neither its own run's
+    /// init completed late in the file it had open, nor the successor's
+    /// init now at the report's path.
+    #[test]
+    fn an_old_feeder_waking_after_its_runs_replacement_tells_nothing() {
+        use super::super::handoff::Handoff;
+        let f = fixture();
+        let launched = observed_run(&f, "replaced-test");
+        let run = launched.run;
+        let handoff = Handoff::new(&f.spawn.launch.state_dir, "replaced-test");
+        let feeding = Feeding::start(&f.spawn, "replaced-test", run);
+        wait_until("the run takes custody", || {
+            handoff.custody().unwrap() == Some(run)
+        });
+        let init = agy_init_event("c-old");
+        let (head, tail) = init.split_at(25);
+        append_text(&launched.report, head);
+        some_reads();
+        let mut old = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&launched.report)
+            .unwrap();
+        // Its parent finishes it, and the successor launches: the launch
+        // removes the report, its agy writes a new one, and its feeder takes
+        // custody.
+        handoff.close(run).unwrap();
+        std::fs::remove_file(&launched.report).unwrap();
+        append_text(&launched.report, &agy_init_event("c-successor"));
+        let successor = byte_id(99);
+        handoff.open(successor, 0).unwrap();
+        {
+            use std::io::Write as _;
+            old.write_all(tail.as_bytes()).unwrap();
+        }
+        some_reads();
+        let (end, seen) = feeding.end();
+        assert_eq!(end, FeedEnd::Stopped);
+        assert_eq!(seen, [], "nothing of a fenced run");
+        assert_eq!(handoff.custody().unwrap(), Some(successor));
+    }
+
+    /// The reader keeps the report it opened: once the path names another
+    /// file, it reads nothing more, even while its run holds custody.
+    #[test]
+    fn a_report_replaced_under_its_reader_tells_nothing() {
+        use super::super::handoff::Handoff;
+        let f = fixture();
+        let launched = observed_run(&f, "swapped-test");
+        let run = launched.run;
+        let handoff = Handoff::new(&f.spawn.launch.state_dir, "swapped-test");
+        let feeding = Feeding::start(&f.spawn, "swapped-test", run);
+        wait_until("the run takes custody", || {
+            handoff.custody().unwrap() == Some(run)
+        });
+        append_text(&launched.report, "{\"event\":\"ini");
+        some_reads();
+        std::fs::remove_file(&launched.report).unwrap();
+        append_text(&launched.report, &agy_init_event("c-swapped"));
+        some_reads();
+        let (end, seen) = feeding.end();
+        assert_eq!(end, FeedEnd::Stopped);
+        assert_eq!(seen, []);
+    }
+
+    /// Nothing is told for a run whose custody was fenced before its feeder
+    /// read, for a feeder already stopped, or when a turn ended before agy
+    /// named the conversation.
+    #[test]
+    fn a_fenced_stopped_or_unnamed_run_tells_nothing() {
+        use super::super::handoff::Handoff;
+        let f = fixture();
+        let fenced = observed_run(&f, "fenced-test");
+        append_text(&fenced.report, &agy_init_event("c-fenced"));
+        Handoff::new(&f.spawn.launch.state_dir, "fenced-test")
+            .close(fenced.run)
+            .unwrap();
+        let (end, seen) = observed_feed(&f.spawn, "fenced-test", fenced.run, 3, false, 0);
+        assert_eq!(end, FeedEnd::Rounds);
+        assert_eq!(seen, [], "a fenced run takes no custody and tells nothing");
+
+        let stopped = observed_run(&f, "stopped-test");
+        append_text(&stopped.report, &agy_init_event("c-stopped"));
+        let (end, seen) = observed_feed(&f.spawn, "stopped-test", stopped.run, 3, true, 0);
+        assert_eq!(end, FeedEnd::Stopped);
+        assert_eq!(seen, []);
+
+        let unnamed = observed_run(&f, "unnamed-test");
+        append_text(&unnamed.report, &agy_result_event("c-late"));
+        append_text(&unnamed.report, &agy_init_event("c-late"));
+        let (end, seen) = observed_feed(&f.spawn, "unnamed-test", unnamed.run, 3, false, 0);
+        assert_eq!(end, FeedEnd::Rounds);
+        assert_eq!(seen, [], "no init before the first result: left unbound");
+    }
+
+    /// A run that continues a conversation is bound only to that one: an
+    /// init naming another tells nothing.
+    #[test]
+    fn a_resumed_run_tells_only_the_conversation_it_continues() {
+        let f = fixture();
+        let launched = observed_run(&f, "resumed-test");
+        let run = launched.run;
+        let mut fragment = Fragment::empty();
+        let locator = fragment.put::<blobencodings::UTF8String, _>("session/c-expected".to_owned());
+        fragment += entity! { ExclusiveId::force_ref(&run) @
+            crate::schemas::blockdag::source_projection::source_locator: locator,
+        };
+        f.spawn.publish(fragment).unwrap();
+        append_text(&launched.report, &agy_init_event("c-other"));
+        let (_, seen) = observed_feed(&f.spawn, "resumed-test", run, 3, false, 0);
+        assert_eq!(seen, [], "another conversation's id binds nothing");
+        std::fs::remove_file(&launched.report).unwrap();
+        append_text(&launched.report, &agy_init_event("c-expected"));
+        let (_, seen) = observed_feed(&f.spawn, "resumed-test", run, 3, false, 0);
+        assert_eq!(seen, [(run, "c-expected".to_owned())]);
+    }
+
+    /// A bind that failed is told again on the next read, and once it
+    /// held, never again.
+    #[test]
+    fn a_failed_bind_is_told_again_until_it_holds() {
+        let f = fixture();
+        let launched = observed_run(&f, "retried-test");
+        append_text(&launched.report, &agy_init_event("c-retried"));
+        let (_, seen) = observed_feed(&f.spawn, "retried-test", launched.run, 6, false, 2);
+        assert_eq!(seen, vec![(launched.run, "c-retried".to_owned()); 3]);
+    }
+
+    /// A feeder without an observer (`zooid feed` under a unit, and
+    /// [`Spawn::feed_until`]) feeds as it did, whatever its report says.
+    #[test]
+    fn a_feeder_without_an_observer_feeds_as_before() {
+        use super::super::handoff::Handoff;
+        let f = fixture();
+        let launched = observed_run(&f, "unobserved-test");
+        append_text(&launched.report, &agy_init_event("c-unobserved"));
+        let request = FeedRequest {
+            name: "unobserved-test".to_owned(),
+            run: launched.run,
+            interval: Duration::from_millis(1),
+            rounds: Some(2),
+            claimed: true,
+        };
+        let mut out = Vec::new();
+        assert_eq!(f.spawn.feed(&request, &mut out).unwrap(), FeedEnd::Rounds);
+        assert_eq!(fed_texts(&out).len(), 1, "the prompt only");
+        let mut out = Vec::new();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(
+            f.spawn.feed_until(&request, &mut out, &stop).unwrap(),
+            FeedEnd::Rounds
+        );
+        assert_eq!(fed_texts(&out).len(), 1, "the prompt only");
+        assert_eq!(
+            Handoff::new(&f.spawn.launch.state_dir, "unobserved-test")
+                .custody()
+                .unwrap(),
+            Some(launched.run)
+        );
     }
 
     /// A news source that records whether each read was given a store
