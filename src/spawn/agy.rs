@@ -590,7 +590,7 @@ pub const HOOK_TIMEOUT_SECS: u64 = 120;
 /// The zooid's hooks, as agy's `hooks.json` (hook names mapping to their
 /// events): its unit script run as `inbox agy-tool` before every tool call,
 /// `inbox agy-invocation` before every model call and `inbox agy-stop` when
-/// it would end, unless it is `fed`. PreToolUse takes a matcher and nests
+/// it would end, or `inbox agy-idle` when it is `fed`. PreToolUse takes a matcher and nests
 /// its handlers; the other events list their handlers directly. `from` is
 /// the byte the context's part of a continued conversation starts at (0 for
 /// a fresh one), written into each hook's name as `agy-tool@<from>`, so the
@@ -627,11 +627,9 @@ pub fn hooks_config(script: &Path, fed: bool, from: u64) -> String {
         // A fed resident's turn ending is not its context ending: the feeder
         // brings news between turns, so a Stop that continued while any
         // message is unread would only spend the context's room on every
-        // turn's end.
-        config["zooid-inbox"]
-            .as_object_mut()
-            .expect("an object")
-            .remove("Stop");
+        // turn's end. Its Stop only stamps that the loop ended, and whether
+        // every background task is done: the feeder writes only then.
+        config["zooid-inbox"]["Stop"] = serde_json::json!([handler("agy-idle")]);
     }
     format!("{config:#}\n")
 }
@@ -668,6 +666,7 @@ impl AgyHook {
             "agy-tool" => Self::Tool,
             "agy-invocation" => Self::Invocation,
             "agy-stop" => Self::Stop,
+            "agy-idle" => Self::Idle,
             _ => return None,
         };
         Some((hook, from))
@@ -697,7 +696,10 @@ pub fn hook_input(text: &str) -> Result<HookInput> {
             .as_bool()
             .or_else(|| value["continuation_active"].as_bool())
             .unwrap_or(false),
-        fully_idle: false,
+        fully_idle: value["fullyIdle"]
+            .as_bool()
+            .or_else(|| value["fully_idle"].as_bool())
+            .unwrap_or(false),
     })
 }
 

@@ -516,7 +516,10 @@ impl Handoff {
 
     /// The run in custody, if any; `Err` when the sidecar cannot be read.
     pub fn custody(&self) -> Result<Option<Id>> {
-        Ok(None)
+        self.locked(|read| match read {
+            Read::Found(sidecar) => Ok((sidecar.live, false)),
+            Read::Untrusted => bail!("the offer sidecar cannot be read"),
+        })
     }
 
     /// The PreInvocation hook's injection for `run` in custody, in the
@@ -525,8 +528,13 @@ impl Handoff {
     /// when nothing is handed off. Called only for a model call that
     /// proceeds, never for one the hook ends.
     pub fn injection(&self, run: Id) -> Result<Option<serde_json::Value>> {
-        let _ = run;
-        Ok(None)
+        let mut text = None;
+        self.hand_off(run, Path::Hook, |presented| {
+            text = Some(presented.to_owned());
+            Ok(())
+        })?;
+        Ok(text
+            .map(|text| serde_json::json!({ "hookSpecificOutput": { "additionalContext": text } })))
     }
 
     /// The offer as it stands, for inspection; `Err` when the sidecar

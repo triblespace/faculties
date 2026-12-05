@@ -557,6 +557,21 @@ fn run_agy_hook(
         }
     };
     let config = LaunchConfig::from_home_env()?;
+    // A run in the node's custody takes its news from the offer sidecar
+    // only ([`super::handoff`]); every other run keeps the inbox below.
+    let handoff = super::handoff::Handoff::new(&config.state_dir, &name);
+    let own_run = Id::from_hex(run.trim());
+    if hook == AgyHook::Idle {
+        match own_run {
+            Some(own) => {
+                if let Err(error) = handoff.stopped(own, input.fully_idle) {
+                    eprintln!("zooid inbox: stamping the end of agy's loop failed: {error:#}");
+                }
+            }
+            None => eprintln!("zooid inbox: invalid run id {run}; nothing stamped"),
+        }
+        return Ok(());
+    }
     let fill = match super::agy::read_context_fill(
         &config.agy_home(&name),
         input.conversation.as_deref(),
@@ -570,6 +585,27 @@ fn run_agy_hook(
             None
         }
     };
+    if let (AgyHook::Invocation, Some(own)) = (hook, own_run) {
+        let custody = handoff.custody();
+        if !matches!(&custody, Ok(live) if *live != Some(own)) {
+            // In custody, or custody unknown: never the old inbox, which
+            // would show what the node delivers. Unknown injects nothing.
+            if let Err(error) = &custody {
+                eprintln!("zooid inbox: the offer sidecar cannot be read, so nothing is injected: {error:#}");
+            }
+            let inject = || match &custody {
+                Ok(_) => handoff.injection(own).unwrap_or_else(|error| {
+                    eprintln!("zooid inbox: handing off the offer failed: {error:#}");
+                    None
+                }),
+                Err(_) => None,
+            };
+            if let Some(output) = super::agy::hook_answer(hook, fill.as_ref(), inject) {
+                println!("{output}");
+            }
+            return Ok(());
+        }
+    }
     let inbox = || {
         let inbox_hook = match hook {
             AgyHook::Stop if input.continuation_active => return None,
