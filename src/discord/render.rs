@@ -394,9 +394,9 @@ pub fn exclusive_voice(
             period.period, period.lines
         );
         let line = match (&period.applied, period.end > now) {
-            // Red: a request reads active as soon as it is written.
             (None, true) => format!(
-                "active: channel {} notifies only {whom} until {} {tail}",
+                "requested: channel {} for {whom} until {}, pending: no discord live has applied \
+                 it yet, so voice there is still shared {tail}",
                 period.channel_id,
                 time(period.end),
             ),

@@ -2820,8 +2820,10 @@ fn native_discord_messages(query: &OrientQuery<'_>, addressees: &HashSet<Id>) ->
     // every exclusive observation of it, its finished sentences and its
     // final alike, so no observation hands a reader text another withheld.
     let mut exclusive: BTreeMap<Id, bool> = BTreeMap::new();
-    // Red: the final's observations only, not its sentences.
-    for tag in [discord::kind_exclusive_message] {
+    for tag in [
+        discord::kind_exclusive_message,
+        discord::kind_exclusive_sentence,
+    ] {
         for (observation, anchor) in find!(
             (observation: Id, anchor: Id),
             pattern!(query.discord, [{
@@ -2906,6 +2908,7 @@ fn native_discord_messages(query: &OrientQuery<'_>, addressees: &HashSet<Id>) ->
     )
     .filter(|&(sentence, utterance, channel, author, created)| {
         exclusive_sentence(sentence)
+            && exclusive.get(&utterance) == Some(&true)
             && !own.contains(&author)
             && !stored_final(utterance)
             && heard_line(channel, created)
@@ -3029,10 +3032,13 @@ fn discord_exclusive_notices(
         let end = exclusive_time_text(period.end);
         let ended = now >= period.end;
         match period.applied_at {
-            // Red: a request reads as in force as soon as it is written.
             None if !ended => events.push(AttentionEvent::DiscordExclusive {
                 event: period.id,
-                detail: format!("[voice] channel {channel} notifies only {whom} until {end}"),
+                detail: format!(
+                    "[voice] channel {channel}: exclusive notifications requested for {whom} \
+                     until {end}, pending (not applied by discord live yet; voice there is \
+                     still shared)"
+                ),
             }),
             None => {}
             Some(applied) => events.push(AttentionEvent::DiscordExclusive {
@@ -3052,10 +3058,8 @@ fn discord_exclusive_notices(
                     "[voice] channel {channel}: the exclusive request for {whom} ended {end} \
                      without being applied"
                 ),
-                // Red: shared again whatever else stands.
                 (Some(_), true) => format!(
-                    "[voice] channel {channel} is shared again: exclusive notifications for \
-                     {whom} ended {end}"
+                    "[voice] channel {channel}: exclusive notifications for {whom} ended {end}"
                 ),
                 (Some(_), false) => format!(
                     "[voice] channel {channel} is shared again: exclusive notifications for \

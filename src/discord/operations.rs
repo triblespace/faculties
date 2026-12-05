@@ -1205,7 +1205,34 @@ impl Discord {
                 end > now,
                 "an exclusive period must end after now (it would end at {end})"
             );
-            // Red: no one-holder check.
+            // One holder at a time: a channel with a period still standing
+            // (pending or applied) takes no other request.
+            let key = now.to_tai_duration().total_nanoseconds();
+            let handle: discord_model::TextHandle = channel_id.to_owned().to_blob().get_handle();
+            if let Some(standing) = discord_model::exclusive_periods(&session.facts)
+                .into_iter()
+                .filter(|period| period.channel_id == handle && period.end > key)
+                .min_by_key(|period| (period.start, period.id))
+            {
+                let state = if standing.applied_at.is_some() { "applied" } else { "pending" };
+                let until = epoch_of(standing.end);
+                if standing.recipients.contains(&requester) {
+                    bail!(
+                        "{label} already has an exclusive voice period in channel {channel_id} \
+                         ({state}, until {until}); end it first"
+                    );
+                }
+                let whom = standing
+                    .recipients
+                    .iter()
+                    .map(|id| person_label(&reader, &relations, *id))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                bail!(
+                    "channel {channel_id} already has an exclusive voice period for {whom} \
+                     ({state}, until {until}): one holder at a time, so ask again once it ends"
+                );
+            }
             let (fragment, period) =
                 discord_model::exclusive_request_fragment(channel_id, requester, now, end)?;
             session.commit(

@@ -816,13 +816,16 @@ pub fn exclusive_period_to_apply<P: TriblePattern>(
     channel_external_id: &str,
     now: i128,
 ) -> Option<Id> {
-    // Red: any period not yet applied, whoever holds the channel.
     let channel: TextHandle = channel_external_id.to_owned().to_blob().get_handle();
-    exclusive_periods(facts)
+    let periods: Vec<ExclusivePeriod> = exclusive_periods(facts)
         .into_iter()
-        .filter(|period| {
-            period.channel_id == channel && period.end > now && period.applied_at.is_none()
-        })
+        .filter(|period| period.channel_id == channel && period.end > now)
+        .collect();
+    if periods.iter().any(|period| period.applied_at.is_some()) {
+        return None;
+    }
+    periods
+        .iter()
         .min_by_key(|period| (period.start, period.id))
         .map(|period| period.id)
 }
@@ -898,18 +901,44 @@ pub fn line_audience<P: TriblePattern>(
     to: i128,
     complete: bool,
 ) -> Option<ExclusiveRecipients> {
-    // Red: the previous rule, every period overlapping the line, applied
-    // or not, whatever was read and whatever the utterance had before.
-    let _ = (anchor, complete);
-    let channel: TextHandle = channel_external_id.to_owned().to_blob().get_handle();
-    let mut audience = ExclusiveRecipients::default();
-    for period in exclusive_periods(facts) {
-        if period.channel_id == channel && from <= period.end && period.start <= to {
-            audience.periods.insert(period.id);
-            audience.recipients.extend(period.recipients);
+    let fresh = if complete {
+        let channel: TextHandle = channel_external_id.to_owned().to_blob().get_handle();
+        let periods: Vec<ExclusivePeriod> = exclusive_periods(facts)
+            .into_iter()
+            .filter(|period| period.channel_id == channel)
+            .collect();
+        let began_in: Vec<&ExclusivePeriod> = periods
+            .iter()
+            .filter(|period| period.covers(from))
+            .collect();
+        match began_in.as_slice() {
+            [period] => Some(ExclusiveRecipients {
+                periods: BTreeSet::from([period.id]),
+                recipients: period.recipients.clone(),
+            }),
+            // Two applied at once (two publishers raced): nobody's.
+            [_, _, ..] => Some(ExclusiveRecipients::default()),
+            [] if periods.iter().any(|period| period.touches(from, to)) => {
+                Some(ExclusiveRecipients::default())
+            }
+            [] => None,
         }
+    } else {
+        Some(ExclusiveRecipients::default())
+    };
+    let frozen = anchor.and_then(|anchor| utterance_audience(facts, anchor));
+    match (frozen, fresh) {
+        (None, fresh) => fresh,
+        (Some(frozen), None) => Some(frozen),
+        (Some(frozen), Some(fresh)) => Some(ExclusiveRecipients {
+            periods: frozen.periods.union(&fresh.periods).copied().collect(),
+            recipients: frozen
+                .recipients
+                .intersection(&fresh.recipients)
+                .copied()
+                .collect(),
+        }),
     }
-    (!audience.periods.is_empty()).then_some(audience)
 }
 
 /// The anchor of the utterance user `user_external_id` began at `start` in
