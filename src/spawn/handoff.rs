@@ -514,6 +514,21 @@ impl Handoff {
         })
     }
 
+    /// The run in custody, if any; `Err` when the sidecar cannot be read.
+    pub fn custody(&self) -> Result<Option<Id>> {
+        Ok(None)
+    }
+
+    /// The PreInvocation hook's injection for `run` in custody, in the
+    /// shape [`super::agy::hook_answer`] reads from an inbox: the prepared
+    /// offer handed off by [`Path::Hook`] as additional context. `None`
+    /// when nothing is handed off. Called only for a model call that
+    /// proceeds, never for one the hook ends.
+    pub fn injection(&self, run: Id) -> Result<Option<serde_json::Value>> {
+        let _ = run;
+        Ok(None)
+    }
+
     /// The offer as it stands, for inspection; `Err` when the sidecar
     /// cannot be trusted.
     pub fn offer(&self) -> Result<Option<Offer>> {
@@ -883,6 +898,55 @@ mod tests {
             ..c.offer.clone()
         };
         assert_eq!(c.handoff.deliver(next).unwrap(), Answer::Pending);
+    }
+
+    /// The hook decides that the context is over before it hands anything
+    /// off: a call it ends gets no news, and the offer stays prepared.
+    #[test]
+    fn the_hook_injects_only_into_a_call_that_proceeds() {
+        use super::super::agy::{hook_answer, AgyHook, ContextFill};
+        let c = case(0);
+        let run = c.offer.run;
+        c.handoff.deliver(c.offer.clone()).unwrap();
+        // Not in custody: the hook leaves it to the old route.
+        assert_eq!(c.handoff.custody().unwrap(), None);
+        c.handoff.open(run).unwrap();
+        assert_eq!(c.handoff.custody().unwrap(), Some(run));
+        let over = ContextFill {
+            occupancy: 500_000,
+            compacted: true,
+            context_full: false,
+        };
+        let ended = hook_answer(AgyHook::Invocation, Some(&over), || {
+            c.handoff.injection(run).unwrap()
+        })
+        .unwrap();
+        assert_eq!(ended["terminationBehavior"], "terminate");
+        assert_eq!(
+            c.handoff.offer().unwrap().unwrap().state,
+            OfferState::Prepared
+        );
+        let proceeding = hook_answer(AgyHook::Invocation, None, || {
+            c.handoff.injection(run).unwrap()
+        })
+        .unwrap();
+        assert_eq!(
+            proceeding["injectSteps"][0]["systemMessage"]["systemMessage"],
+            presented_text(c.offer.delivery, &c.offer.report)
+        );
+        assert!(proceeding.get("terminationBehavior").is_none());
+        assert_eq!(
+            c.handoff.offer().unwrap().unwrap().state,
+            OfferState::Handing(Path::Hook)
+        );
+        // Once: the next call gets nothing.
+        assert_eq!(
+            hook_answer(AgyHook::Invocation, None, || c
+                .handoff
+                .injection(run)
+                .unwrap()),
+            None
+        );
     }
 
     #[test]

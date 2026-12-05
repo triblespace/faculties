@@ -648,6 +648,10 @@ pub enum AgyHook {
     /// Stop: continues once while messages are unread, as a claude zooid's
     /// Stop hook blocks; never once the context is over.
     Stop,
+    /// A fed resident's Stop: stamps that agy's loop ended, and whether
+    /// every background task is done ([`super::handoff::Handoff::stopped`]);
+    /// answers nothing.
+    Idle,
 }
 
 impl AgyHook {
@@ -676,6 +680,8 @@ impl AgyHook {
 pub struct HookInput {
     pub conversation: Option<String>,
     pub continuation_active: bool,
+    /// Stop's `fullyIdle`: every background task is done too.
+    pub fully_idle: bool,
 }
 
 pub fn hook_input(text: &str) -> Result<HookInput> {
@@ -691,6 +697,7 @@ pub fn hook_input(text: &str) -> Result<HookInput> {
             .as_bool()
             .or_else(|| value["continuation_active"].as_bool())
             .unwrap_or(false),
+        fully_idle: false,
     })
 }
 
@@ -775,6 +782,7 @@ pub fn hook_answer(
                 serde_json::json!({ "decision": "continue", "reason": answer["reason"].clone() })
             })
         }
+        AgyHook::Idle => None,
     }
 }
 
@@ -1394,7 +1402,13 @@ mod tests {
             resumed["zooid-inbox"]["PreInvocation"][0]["command"],
             "/bin/bash /s/n.sh inbox agy-invocation@4096"
         );
-        assert!(resumed["zooid-inbox"].get("Stop").is_none());
+        // A fed resident's Stop only stamps that its loop ended: news comes
+        // from the node, and its feeder writes only while it is idle.
+        assert_eq!(
+            resumed["zooid-inbox"]["Stop"][0]["command"],
+            "/bin/bash /s/n.sh inbox agy-idle@4096"
+        );
+        assert_eq!(AgyHook::parse("agy-idle@4096"), Some((AgyHook::Idle, 4096)));
         assert_eq!(
             AgyHook::parse("agy-invocation@4096"),
             Some((AgyHook::Invocation, 4096))
@@ -1409,7 +1423,8 @@ mod tests {
             hook_input(r#"{"conversationId":"c-1","continuation_active":true}"#).unwrap(),
             HookInput {
                 conversation: Some("c-1".to_owned()),
-                continuation_active: true
+                continuation_active: true,
+                fully_idle: false,
             }
         );
         // agy's hook payloads are protojson, camelCase (docs/hooks.md).
@@ -1417,8 +1432,17 @@ mod tests {
             hook_input(r#"{"conversationId":"c-1","continuationActive":true}"#).unwrap(),
             HookInput {
                 conversation: Some("c-1".to_owned()),
-                continuation_active: true
+                continuation_active: true,
+                fully_idle: false,
             }
+        );
+        // Stop says whether every background task is done too.
+        assert!(
+            hook_input(
+                r#"{"conversationId":"c-1","terminationReason":"NO_TOOL_CALL","fullyIdle":true}"#
+            )
+            .unwrap()
+            .fully_idle
         );
         assert!(
             !hook_input(r#"{"conversationId":"c-1","continuationActive":false}"#)
