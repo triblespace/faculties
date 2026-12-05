@@ -85,7 +85,9 @@ def real_clock():
     else:
         with open('/proc/sys/kernel/random/boot_id') as stream:
             boot = stream.read().strip()
-    return time.time(), time.monotonic(), boot
+    # The parent and its exec'd refresher compare these timestamps. Apple's
+    # system Python 3.9 gives time.monotonic() a process-local origin.
+    return time.time(), time.clock_gettime(time.CLOCK_MONOTONIC), boot
 
 
 def finite(value):
@@ -477,7 +479,7 @@ def observed_call(label, argv, timeout, **kwargs):
 
 def diagnostic(error):
     ended = time.time()
-    elapsed = time.monotonic() - refresh_clock
+    elapsed = time.clock_gettime(time.CLOCK_MONOTONIC) - refresh_clock
     current = "none" if call is None else call["label"]
     duration = 0 if call is None else (
         call["elapsed"] if call["elapsed"] is not None else time.monotonic() - call["start"])
