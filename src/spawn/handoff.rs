@@ -215,7 +215,15 @@ struct Sidecar {
     /// The run the idle flag is for, and whether it is idle.
     idle: Option<(Id, bool)>,
     offer: Option<Offer>,
+    /// The runs whose custody was fenced ([`Handoff::close`]), newest last:
+    /// none of them takes custody again ([`Handoff::open`]). At most
+    /// [`FENCED_KEPT`].
+    fenced: Vec<Id>,
 }
+
+/// How many fenced runs the sidecar keeps. A zooid's contexts follow one
+/// another, so only its latest runs can still have a producer running.
+pub const FENCED_KEPT: usize = 64;
 
 /// What reading the sidecar found: a record, none, or one that cannot be
 /// trusted (unreadable, malformed), which answers `held`.
@@ -253,6 +261,7 @@ fn encode(sidecar: &Sidecar) -> serde_json::Value {
         "from": sidecar.from,
         "idle": sidecar.idle.map(|(run, idle)| serde_json::json!({ "run": hex(run), "idle": idle })),
         "offer": offer,
+        "fenced": sidecar.fenced.iter().copied().map(hex).collect::<Vec<_>>(),
     })
 }
 
@@ -288,11 +297,21 @@ fn decode(value: &serde_json::Value) -> Option<Sidecar> {
         Some(_) => value["from"].as_u64()?,
         None => 0,
     };
+    // A sidecar written before runs were fenced has none.
+    let fenced = match &value["fenced"] {
+        serde_json::Value::Null => Vec::new(),
+        fenced => fenced
+            .as_array()?
+            .iter()
+            .map(|run| Id::from_hex(run.as_str()?))
+            .collect::<Option<Vec<_>>>()?,
+    };
     Some(Sidecar {
         live,
         from,
         idle,
         offer,
+        fenced,
     })
 }
 
@@ -453,6 +472,9 @@ impl Handoff {
             let Read::Found(sidecar) = read else {
                 bail!("the offer sidecar cannot be read; nothing takes custody");
             };
+            if sidecar.fenced.contains(&run) {
+                bail!("run {run:x}'s custody was fenced; it takes none again");
+            }
             sidecar.live = Some(run);
             sidecar.from = from;
             if let Some(offer) = sidecar.offer.as_mut() {
@@ -466,18 +488,26 @@ impl Handoff {
 
     /// `run`'s custody ends (fenced by its parent, or finished): none of its
     /// producers hands anything off afterwards, even an offer of its own run
-    /// still prepared. Another run's custody is left alone.
+    /// still prepared, and none takes custody again, whether or not it
+    /// ever held it. Another run's custody is left alone.
     pub fn close(&self, run: Id) -> Result<()> {
         self.locked(|read| {
             let Read::Found(sidecar) = read else {
                 return Ok(((), false));
             };
-            if sidecar.live != Some(run) {
-                return Ok(((), false));
+            let mut changed = false;
+            if !sidecar.fenced.contains(&run) {
+                sidecar.fenced.push(run);
+                let excess = sidecar.fenced.len().saturating_sub(FENCED_KEPT);
+                sidecar.fenced.drain(..excess);
+                changed = true;
             }
-            sidecar.live = None;
-            sidecar.from = 0;
-            Ok(((), true))
+            if sidecar.live == Some(run) {
+                sidecar.live = None;
+                sidecar.from = 0;
+                changed = true;
+            }
+            Ok(((), changed))
         })
     }
 
@@ -1079,8 +1109,10 @@ mod tests {
             c.handoff.offer().unwrap().unwrap().state,
             OfferState::Withdrawn
         );
-        // Withdrawn stays withdrawn: reopened, nothing hands it off.
-        c.handoff.open(run, c.offer.from).unwrap();
+        // Fenced for good: the run takes no custody again, and nothing
+        // hands the withdrawn offer off.
+        assert!(c.handoff.open(run, c.offer.from).is_err());
+        assert_eq!(c.handoff.custody().unwrap(), None);
         assert_eq!(hand(&c, run, Path::Hook), None);
         assert_eq!(
             c.handoff

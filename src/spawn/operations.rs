@@ -3213,6 +3213,16 @@ impl Spawn {
                 return Err(anyhow!(super::declaration::Refused(refusal)));
             }
         }
+        // A run a node parents runs until that node finishes it, and no
+        // unit says so: while one has no end, nothing else of its zooid
+        // starts, whichever configuration launches.
+        if let Some(open) = self.unfinished_parented(Some(spawn))?.first() {
+            bail!(
+                "{name} is running: its run {:x} is parented by a node and has no recorded end. \
+                 Its next context starts once that node has finished it.",
+                open.run
+            );
+        }
         // Whether this launch made the persona live: only then does a launch
         // that never started retire it again. A launch adopts a live one: no
         // kind of zooid is special (JP, 29 Nov), so every persona outlives
@@ -3600,22 +3610,52 @@ impl Spawn {
                 }
                 _ => {}
             }
-            self.launcher.start(&UnitSpec {
-                unit: unit.clone(),
-                workdir: workdir.clone(),
-                script: script_path.clone(),
-                log: log_path.clone(),
-                memory_max: match (provider, &launch.local_memory_max) {
-                    (Provider::Local, Some(limit)) => limit.clone(),
-                    _ => launch.memory_max.clone(),
-                },
-                runtime_max: (provider == Provider::Local)
-                    .then_some(launch.local_max_runtime)
-                    .flatten(),
-                interrupt: provider == Provider::Local,
-            })?;
-            started = true;
+            // A node-owned run is committed before any process exists: the
+            // node starts the child once its record is published.
+            let child = if launch.parent_owned {
+                if provider == Provider::Local {
+                    bail!(
+                        "a node does not parent a local run yet: its unit's cgroup delegation \
+                         and runtime limit have no node-owned counterpart. Nothing was started"
+                    );
+                }
+                Some(parent::ChildSpec {
+                    name: name.clone(),
+                    run,
+                    program: PathBuf::from("/bin/bash"),
+                    args: vec![text(&script_path)],
+                    workdir: workdir.clone(),
+                    log: log_path.clone(),
+                    fed,
+                    grace: INPUT_CLOSED_GRACE,
+                    memory_max: launch.memory_max.clone(),
+                })
+            } else {
+                self.launcher.start(&UnitSpec {
+                    unit: unit.clone(),
+                    workdir: workdir.clone(),
+                    script: script_path.clone(),
+                    log: log_path.clone(),
+                    memory_max: match (provider, &launch.local_memory_max) {
+                        (Provider::Local, Some(limit)) => limit.clone(),
+                        _ => launch.memory_max.clone(),
+                    },
+                    runtime_max: (provider == Provider::Local)
+                        .then_some(launch.local_max_runtime)
+                        .flatten(),
+                    interrupt: provider == Provider::Local,
+                })?;
+                started = true;
+                None
+            };
             let mut record = spawn_fragment;
+            if child.is_some() {
+                let host = self.local_host()?;
+                record += entity! { ExclusiveId::force_ref(&run) @
+                    metadata::tag: TAG_PARENT_OWNED_RUN,
+                    attrs::host: host,
+                };
+            }
             record += run_fragment;
             // The brief this run started from: its zooid's brief may change
             // later, and this run keeps the one it was given.
@@ -3664,9 +3704,18 @@ impl Spawn {
             if let Some(occurrence) = zooid.occurrence {
                 record += super::occurrence::started_fragment(run, occurrence);
             }
-            self.publish(record).with_context(|| {
-                format!("{unit} is running, but its spawn record was not published")
-            })?;
+            match &child {
+                Some(_) => {
+                    self.publish(record).context(
+                        "the node-owned run's record was not published; nothing was started",
+                    )?;
+                    // Committed: from here the run is the node's to finish.
+                    started = true;
+                }
+                None => self.publish(record).with_context(|| {
+                    format!("{unit} is running, but its spawn record was not published")
+                })?,
+            }
             let mut warnings = Vec::new();
             let mut goal_note = None;
             if let Some((goal, revision)) = &brief.goal {
@@ -3730,7 +3779,7 @@ impl Spawn {
                 realises,
                 occurrence: zooid.occurrence,
                 warnings,
-                child: None,
+                child,
             })
         })();
         if launched.is_err() && !started && revived {
@@ -4408,17 +4457,21 @@ impl Spawn {
     /// that it follows, or why not. A resident whose context ended before its
     /// limit, failed or was told to rest is reported, never restarted.
     fn start_next_context(&self, name: &str, run: Id) -> String {
-        let due = (|| -> Result<std::result::Result<WaiterSpec, String>> {
+        let due = (|| -> Result<std::result::Result<Option<WaiterSpec>, String>> {
             let host = self.local_host()?;
             let view = self.show(name)?;
             Ok(next_context_due(&view, run, host).and_then(|context| {
+                if context.parent_owned {
+                    // Its node prepares and starts it ([`parent`]).
+                    return Ok(None);
+                }
                 match context.workdir.as_slice() {
-                    [workdir] => Ok(WaiterSpec {
+                    [workdir] => Ok(Some(WaiterSpec {
                         unit: super::next_context_unit_for(name),
                         workdir: PathBuf::from(workdir),
                         script: self.launch.file(name, "sh"),
                         log: self.launch.file(name, "log"),
-                    }),
+                    })),
                     _ => Err(format!(
                         "run {run:x} records {} working directories",
                         context.workdir.len()
@@ -4427,7 +4480,10 @@ impl Spawn {
             }))
         })();
         match due {
-            Ok(Ok(waiter)) => match self.launcher.start_waiter(&waiter) {
+            Ok(Ok(None)) => {
+                " Its next context is due; the node that parented this one starts it.".to_owned()
+            }
+            Ok(Ok(Some(waiter))) => match self.launcher.start_waiter(&waiter) {
                 Ok(()) => format!(
                     " Its next context starts by itself once this unit is gone (unit {}).",
                     waiter.unit
@@ -4462,7 +4518,14 @@ impl Spawn {
         let attempt = (|| -> Result<NextContext> {
             let unit = super::unit_for(name);
             let deadline = std::time::Instant::now() + wait;
-            loop {
+            // A node's run has no unit: its end is recorded once its parent
+            // reaped it ([`Self::finish`]), and the end is what is waited for.
+            let parented = self
+                .show(name)?
+                .runs
+                .iter()
+                .any(|context| context.id == after && context.parent_owned);
+            while !parented {
                 let state = self.launcher.state(&unit);
                 if matches!(&state, Ok(state) if !is_running(state)) {
                     break;

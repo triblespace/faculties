@@ -1196,7 +1196,17 @@ pub fn unit_script(facts: &ScriptFacts<'_>) -> String {
         .map(|word| q(word))
         .collect::<Vec<_>>()
         .join(" ");
-    if facts.feed {
+    if facts.feed && facts.parent_input {
+        // The node that parents the run holds the agent's input and drives
+        // the claimed feeder on it (contract v0): the agent reads this
+        // script's own stdin, which the exec hands it unchanged.
+        let report = if facts.stdout_is_report {
+            format!(" > {}", q(facts.report))
+        } else {
+            String::new()
+        };
+        script.push_str(&format!("exec {agent}{report}\n"));
+    } else if facts.feed {
         // The agent is the unit's process (exec), its input the feeder's
         // (a process substitution, which the shell does not wait for): the
         // unit ends when the agent does, however quiet the news, and the
