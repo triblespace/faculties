@@ -243,6 +243,13 @@ enum CommandMode {
         #[command(subcommand)]
         command: ChannelsCommand,
     },
+    /// Exclusive voice notifications: voice in a channel notifies every
+    /// reader by default; a persona can ask that for a while it notify only
+    /// the persona itself.
+    Exclusive {
+        #[command(subcommand)]
+        command: ExclusiveCommand,
+    },
 }
 
 #[derive(Subcommand)]
@@ -289,6 +296,48 @@ enum ChannelsCommand {
     /// Print every addressed channel and who it is addressed to.
     Addressed,
 }
+
+#[derive(Subcommand)]
+enum ExclusiveCommand {
+    /// Ask for exclusive voice notifications in a voice channel for
+    /// yourself (the persona): voice there notifies every reader by default;
+    /// for the period asked for, what discord live hears, half-hears or sees
+    /// there notifies you only, and orient notifies nobody else of it (others
+    /// get one line that the channel is exclusive to you, and one when it is
+    /// shared again, never what was said). A line keeps the recipients it was
+    /// published with, so what was said in the period stays yours after it
+    /// ends; what is said after it is shared again. Notification routing
+    /// only: Discord membership, discord read and the pile are the same for
+    /// every reader. Active once discord live has read the request (`discord
+    /// exclusive status` counts the lines published in it). Recorded in the
+    /// discord collection, with no call to Discord.
+    Request {
+        /// Voice channel id (global Discord snowflake).
+        channel_id: String,
+        /// Who asks, for itself: a Relations label, alias or id.
+        #[arg(long, env = "PERSONA")]
+        persona: String,
+        /// How long the period lasts, e.g. 90m or 3h (default 2h).
+        #[arg(long = "for", value_name = "DURATION")]
+        duration: Option<String>,
+    },
+    /// End your active exclusive periods in a channel now. What was published
+    /// in them keeps its recipients; what is said once discord live has read
+    /// the end is shared again.
+    End {
+        /// Voice channel id (global Discord snowflake).
+        channel_id: String,
+        /// Whose periods to end: a Relations label, alias or id.
+        #[arg(long, env = "PERSONA")]
+        persona: String,
+    },
+    /// Print every exclusive voice period, active or ended: whom it notifies,
+    /// from when until when, and how many lines were published in it.
+    Status,
+}
+
+/// How long an exclusive voice period lasts when no --for is given.
+pub const DEFAULT_EXCLUSIVE: &str = "2h";
 
 pub fn execute(mut cli: Cli, out: &mut Out<'_>) -> Result<()> {
     let Some(command) = cli.command.take() else {
@@ -420,6 +469,39 @@ pub fn execute(mut cli: Cli, out: &mut Out<'_>) -> Result<()> {
         } => {
             let (channels, notes) = operations.channel_addressing()?;
             render::addressed(&channels, &notes, out)
+        }
+        CommandMode::Exclusive {
+            command:
+                ExclusiveCommand::Request {
+                    channel_id,
+                    persona,
+                    duration,
+                },
+        } => {
+            let (end, defaulted) = exclusive_until(duration.as_deref())?;
+            let period = operations.request_exclusive_voice(&channel_id, &persona, end)?;
+            render::exclusive_voice(&[period], &[], defaulted.then_some(DEFAULT_EXCLUSIVE), out)
+        }
+        CommandMode::Exclusive {
+            command:
+                ExclusiveCommand::End {
+                    channel_id,
+                    persona,
+                },
+        } => {
+            let ended = operations.end_exclusive_voice(&channel_id, &persona)?;
+            if ended.is_empty() {
+                return out.line(format!(
+                    "{persona} has no active exclusive voice period in channel {channel_id}"
+                ));
+            }
+            render::exclusive_voice(&ended, &[], None, out)
+        }
+        CommandMode::Exclusive {
+            command: ExclusiveCommand::Status,
+        } => {
+            let (periods, notes) = operations.exclusive_voice_periods()?;
+            render::exclusive_voice(&periods, &notes, None, out)
         }
     }
 }
@@ -1267,6 +1349,23 @@ mod tests {
             cli.command,
             Some(Command::Collection(CommandMode::Channels { .. }))
         ));
+        let cli = Cli::try_parse_from([
+            "discord",
+            "exclusive",
+            "request",
+            "100000000000000230",
+            "--persona",
+            "kit",
+            "--for",
+            "90m",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Collection(CommandMode::Exclusive {
+                command: ExclusiveCommand::Request { ref persona, duration: Some(ref d), .. },
+            })) if persona == "kit" && d == "90m"
+        ));
         // The shared flags go before or after the subcommand.
         for args in [
             [
@@ -1387,4 +1486,19 @@ mod tests {
                 .any(|argument| argument.get_id() == forbidden));
         }
     }
+}
+
+/// When an exclusive period asked for now with `duration` ends, and whether
+/// that was the default ([`DEFAULT_EXCLUSIVE`]).
+pub fn exclusive_until(duration: Option<&str>) -> Result<(hifitime::Epoch, bool)> {
+    let defaulted = duration.is_none();
+    let raw = duration.unwrap_or(DEFAULT_EXCLUSIVE);
+    let length = humantime::parse_duration(raw)
+        .map_err(|error| anyhow::anyhow!("invalid duration {raw:?}: {error}"))?;
+    anyhow::ensure!(
+        !length.is_zero(),
+        "an exclusive period must last longer than nothing"
+    );
+    let end = crate::clock::now()? + hifitime::Duration::from(length);
+    Ok((end, defaulted))
 }

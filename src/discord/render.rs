@@ -346,3 +346,69 @@ pub fn addressed(channels: &[AddressedChannel], notes: &[String], out: &mut Out<
     }
     Ok(())
 }
+
+/// Exclusive voice notification periods
+/// ([`crate::discord::operations::ExclusiveVoice`]): whom each notifies in
+/// which channel, whether it is active or ended, and how many lines `discord
+/// live` published in it. `defaulted` says the end was the default, not one
+/// asked for.
+pub fn exclusive_voice(
+    periods: &[crate::discord::operations::ExclusiveVoice],
+    notes: &[String],
+    defaulted: Option<&str>,
+    out: &mut Out<'_>,
+) -> Result<()> {
+    use hifitime::TimeScale;
+    for note in notes {
+        out.note(note.clone())?;
+    }
+    if periods.is_empty() {
+        return out.line("(no exclusive voice period: voice notifies everyone)");
+    }
+    let now = crate::clock::now()?;
+    for period in periods {
+        let whom = period
+            .recipients
+            .iter()
+            .map(|(id, label)| format!("{label} [{id:X}]"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let (state, until) = if period.end > now {
+            ("active", "until")
+        } else {
+            ("ended", "ended")
+        };
+        let ended = if period.ended_by.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ", ended by {}",
+                period
+                    .ended_by
+                    .iter()
+                    .map(|id| format!("{id:X}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        out.line(format!(
+            "{state}: channel {} notifies only {whom} from {} {until} {} (period {:X}{ended}; {} line(s) published in it)",
+            period.channel_id,
+            period.start.to_gregorian_str(TimeScale::UTC),
+            period.end.to_gregorian_str(TimeScale::UTC),
+            period.period,
+            period.lines,
+        ))?;
+    }
+    if let Some(default) = defaulted {
+        out.line(format!(
+            "no --for given: the period ends after the default {default}"
+        ))?;
+    }
+    out.line(
+        "an exclusive period narrows whom orient notifies of what discord live publishes \
+         while it is active, and is active once discord live has read it; a line keeps the \
+         recipients it was published with; discord read and the pile are the same for \
+         every reader",
+    )
+}

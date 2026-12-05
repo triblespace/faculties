@@ -480,6 +480,54 @@ process began and never settled (a crash between playing and recording), is
 failed with that reason instead of played. There is no spool directory; an old
 `say/`, `said/` or `failed/` in the state directory is neither read nor removed.
 
+Voice in a Discord channel is shared: what `discord live` hears there
+notifies every reader's Orient. A zooid can ask, for a while, for exclusive
+voice notifications for itself, so a conversation it is having stays in its
+own window instead of landing in every other window's context:
+
+```sh
+discord exclusive request 200000000000000201 --persona kit --for 90m
+discord exclusive status
+discord exclusive end 200000000000000201 --persona kit
+```
+
+(`--persona` defaults to `PERSONA`. MCP: `discord_exclusive_request`,
+`discord_exclusive_status`, `discord_exclusive_end`, each with an explicit
+`persona`.) A request names the voice channel, the requester (a Relations
+person: the zooid itself) and a required end (default 2h; the output says
+when the default was used). While the period is active, `discord live`
+publishes each utterance, each sentence finished while the speaker goes on,
+and each join or leave in that channel with the period and its recipient
+bound onto the line, as an exclusive message or exclusive sentence rather
+than an ordinary one. Orient notifies the requester of it and nobody else;
+everybody else gets one line when the period is requested ("[voice] channel
+X notifies only P until T") and one once it ends ("[voice] channel X is
+shared again: ..."), never what was said. A line is exclusive when any moment
+from when it began to when it is published falls inside a period `discord
+live` can read. A line keeps the recipients it was published with: what was
+said in a period stays exclusive after the period ends, and a late or
+republished copy of it is never widened. `end` (written with its end at now)
+ends the asker's own active periods for what is published after `discord
+live` has read it, and an end written before the end record itself is taken
+as the record's own time. What is said after the end is shared again.
+`status` shows each period active or ended and counts the lines published in
+it. The channel id is the name the notices give: the discord collection
+records no channel names.
+
+What it does not change: Discord membership, `discord read` and the pile are
+the same for every reader, and the requester's own context goes into the
+Archive and journal like any other. It routes notifications, nothing else; a
+text channel, and text written in the voice channel's chat, stay shared.
+Its limits: a period starts once the `discord live` that publishes the
+channel has read the request (one made on another host is not in force until
+it has synced there, and lines published before that are shared); the line
+count in `status` is the evidence that it reached the publisher. The
+publisher must run a build that knows exclusive periods. Readers built before
+them never present an exclusive line at all (it carries no ordinary message
+or sentence tag), so the requester's Orient, MCP, spawn feeder and app must
+also be upgraded for it to receive its own lines. An Alarm acknowledgement
+spoken during an exclusive period does not acknowledge the alarm.
+
 The same flags work on `voice say`, `shout`, and `stream`. For a framed stream
 they apply to every sentence in that invocation. `voice_synthesize` MCP accepts
 literal `direction`, `clear_direction`, and `cfg_scale` fields alongside literal
