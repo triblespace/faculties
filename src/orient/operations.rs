@@ -2835,9 +2835,6 @@ fn native_discord_messages(query: &OrientQuery<'_>, addressees: &HashSet<Id>) ->
         let Some(created) = interval_key(created) else {
             return false;
         };
-        if created != i128::MIN {
-            return false; // red stub: ordinary lines in a period stay shared
-        }
         find!(
             handle: discord_model::TextHandle,
             pattern!(query.discord, [{ channel @ discord::channel_id: ?handle }])
@@ -3044,9 +3041,8 @@ fn exclusive_for_reader(
     )
     .collect();
     let [publisher] = publishers.as_slice() else {
-        return named; // red stub: no publisher check
+        return false;
     };
-    return named; // red stub: no period check
     let mut named_periods = find!(
         period: Id,
         pattern!(query.discord, [{ line @ discord::exclusive_period: ?period }])
@@ -3108,7 +3104,7 @@ fn discord_exclusive_notices(
                     other.id != period.id
                         && other.channel_id == period.channel_id
                         && other.covers(now)
-                }) && false; // red stub: pending is always told as shared
+                });
                 let detail = if held {
                     format!(
                         "[voice] channel {channel}: exclusive notifications requested for {whom} \

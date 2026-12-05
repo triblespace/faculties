@@ -941,7 +941,7 @@ pub fn utterance_audience<P: TriblePattern>(facts: &P, anchor: Id) -> Option<Exc
 /// and `complete` whether the publisher's read of the collection was whole.
 ///
 /// - Read incomplete: withheld (an empty audience: an exclusive line that
-///   notifies nobody), since the part not read could hold a period.
+///   notifies nobody), since the part not read could contain a period.
 /// - No applied period stood at any moment from `from` to `to`: shared
 ///   (None).
 /// - One applied period held the whole span: its recipients.
@@ -975,16 +975,10 @@ pub fn line_audience<P: TriblePattern>(
             .iter()
             .filter(|period| period.touches(from, to))
             .collect();
-        // red stub: the period that covered the start wins, as before.
-        let first = touching.iter().find(|period| period.covers(from)).copied();
-        let touching = match first {
-            Some(period) => vec![period],
-            None => touching,
-        };
         match touching.as_slice() {
             [] => None,
             // One period held the whole span: its recipients.
-            [period] if period.covers(from) => Some(ExclusiveRecipients {
+            [period] if period.covers(from) && period.covers(to) => Some(ExclusiveRecipients {
                 periods: BTreeSet::from([period.id]),
                 recipients: period.recipients.clone(),
             }),

@@ -540,7 +540,7 @@ whole span, from when it began to when it was published:
   as ordinary messages, a restart included. Orient takes the intersection
   over every exclusive observation of an utterance, sentences included.
 - When the publisher cannot read the whole discord collection (a foundation
-  it could not load could hold a period), it withholds every voice line
+  it could not load could contain a period), it withholds every voice line
   rather than share it. While that lasts, voice notifies nobody; `discord
   read` still has every line.
 - What is said after a period ends, and was not begun in it, is shared.
