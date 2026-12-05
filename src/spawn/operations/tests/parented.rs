@@ -390,3 +390,42 @@ fn a_child_that_outlived_its_input_at_its_limit_still_goes_on() {
     let unit = f.spawn.run(&agy_request(&f, "unit-outlived-test")).unwrap();
     assert!(node.outlived_input("unit-outlived-test", unit.run).is_err());
 }
+
+/// A node that recorded its child outliving its input and was then lost
+/// before it reaped it: recovery finishes the run as lost, and no
+/// successor is due, by the shared predicate too.
+#[test]
+fn an_outlived_run_whose_parent_was_lost_is_not_due_a_successor() {
+    let f = fixture();
+    let (agy, _) = fake_agy(&f, "outlost");
+    let node = node(&f, &agy);
+    let launched = committed(&node, &LaunchRequest::Run(agy_request(&f, "outlost-test")));
+    let run = launched.run;
+    let _ = std::fs::remove_file(&launched.report);
+    let path = agy_transcript(
+        &agy_home_of(&f, "outlost-test"),
+        "c-1",
+        &[
+            agy_line(0, 0),
+            agy_line(1, 50_000),
+            agy_line(2, 400_000),
+            agy_line(3, SUMMARY),
+        ],
+        "",
+    );
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(std::time::SystemTime::now() + Duration::from_secs(1))
+        .unwrap();
+    node.outlived_input("outlost-test", run).unwrap();
+    let finished = node.finish("outlost-test", run, ChildExit::Lost).unwrap();
+    assert!(finished.next.is_none());
+    let view = node.show("outlost-test").unwrap();
+    assert!(next_context_due(&view, run, node.local_host().unwrap()).is_err());
+    assert!(node
+        .commit(&LaunchRequest::Next {
+            name: "outlost-test".to_owned(),
+            after: run,
+        })
+        .is_err());
+    assert_eq!(view.runs.len(), 1, "nothing started");
+}
