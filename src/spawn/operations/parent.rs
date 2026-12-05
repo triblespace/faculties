@@ -313,9 +313,28 @@ impl Spawn {
         Ok(Finished { settled, next })
     }
 
-    /// Record that node-owned run `run` of `name` outlived its closed input.
+    /// Record that node-owned run `run` of `name` outlived its closed
+    /// input ([`TAG_STOPPED_UNEXITED_RUN`]): its claimed feeder ended with
+    /// the context over, its input closed, and the child was still there
+    /// when its grace ([`ChildSpec::grace`]) ran out. Called before the
+    /// node ends the child, as [`Spawn::outlive_input`] tags before it has a
+    /// unit stopped: however fast the child then ends, its finish finds the
+    /// tag. Nothing is stopped here.
     pub fn outlived_input(&self, name: &str, run: Id) -> Result<()> {
-        bail!("not yet: {name} run {run:x} outlived its input")
+        let host = self.local_host()?;
+        let view = self.show(name)?;
+        let context = view
+            .runs
+            .iter()
+            .find(|context| context.id == run)
+            .ok_or_else(|| anyhow!("run {run:x} is not one of {name}'s"))?;
+        ensure!(
+            context.parent_owned && context.parent_host == [host],
+            "run {run:x} of {name} is not parented by this host's node"
+        );
+        self.publish(entity! { ExclusiveId::force_ref(&run) @
+            metadata::tag: TAG_STOPPED_UNEXITED_RUN,
+        })
     }
 
     /// This host's node-owned runs with no recorded end: what a node
