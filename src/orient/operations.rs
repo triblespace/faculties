@@ -2808,6 +2808,155 @@ fn native_discord_messages(query: &OrientQuery<'_>, addressees: &HashSet<Id>) ->
     )
     .filter(|anchor| !presence.contains(anchor))
     .collect();
+    // A line published in an exclusive voice period
+    // ([`discord::kind_exclusive_message`]) notifies the recipients bound onto
+    // it and nobody else, whatever the request says or whether it is here at
+    // all: the recipients were fixed when `discord live` published it. An
+    // anchor with any exclusive observation is exclusive as a whole, so a
+    // later shared observation of it (a restart publishing it again) never
+    // widens it; the reader must be a recipient of every exclusive
+    // observation.
+    // Sentences count too: an utterance's audience is the intersection over
+    // every exclusive observation of it, its finished sentences and its
+    // final alike, so no observation hands a reader text another withheld.
+    // The periods as this reader sees them: an exclusive line is presented
+    // only when the publisher that applied each of its periods published it
+    // (one `discord live` per guild is the supported deployment).
+    let periods: BTreeMap<Id, discord_model::ExclusivePeriod> =
+        discord_model::exclusive_periods(query.discord)
+            .into_iter()
+            .map(|period| (period.id, period))
+            .collect();
+    // An ordinary voice line any part of whose known span (from its
+    // utterance's start to when it was seen or heard) fell in an applied
+    // period of its channel was not published by that period's publisher,
+    // which publishes only exclusive lines there and withholds any line
+    // crossing the period's edges (a stale, second or pre-upgrade writer
+    // did): it is nobody's, never widened.
+    let in_period = |channel: Id, from: i128, to: i128| {
+        find!(
+            handle: discord_model::TextHandle,
+            pattern!(query.discord, [{ channel @ discord::channel_id: ?handle }])
+        )
+        .any(|handle| {
+            periods
+                .values()
+                .any(|period| period.channel_id == handle && period.touches(from, to))
+        })
+    };
+    // When an utterance began, as its anchor says: the start of the span of
+    // each of its sentences.
+    let began = |utterance: Id| {
+        find!(
+            start: IntervalValue,
+            pattern!(query.discord, [{ utterance @ metadata::created_at: ?start }])
+        )
+        .filter_map(interval_key)
+        .min()
+    };
+    let voice_anchor = |anchor: Id| {
+        presence.contains(&anchor)
+            || exists!(pattern!(query.discord, [{
+                anchor @ metadata::tag: discord::kind_utterance,
+            }]))
+    };
+    let mut exclusive: BTreeMap<Id, bool> = BTreeMap::new();
+    for tag in [
+        discord::kind_exclusive_message,
+        discord::kind_exclusive_sentence,
+    ] {
+        for (observation, anchor) in find!(
+            (observation: Id, anchor: Id),
+            pattern!(query.discord, [{
+                ?observation @
+                metadata::tag: &tag,
+                discord::message: ?anchor,
+            }])
+        ) {
+            let for_reader = exclusive_for_reader(query, observation, addressees, &periods);
+            let entry = exclusive.entry(anchor).or_insert(true);
+            *entry = *entry && for_reader;
+        }
+    }
+    let exclusive_sentence =
+        |sentence: Id| exclusive_for_reader(query, sentence, addressees, &periods);
+    // A shared sentence gives way to its utterance's final, and to any
+    // exclusive observation of the utterance (which never widens).
+    let stored = |utterance: Id| {
+        exists!(pattern!(query.discord, [{
+            _?observation @
+            metadata::tag: archive::kind_message,
+            discord::message: utterance,
+        }])) || exclusive.contains_key(&utterance)
+    };
+    // An exclusive sentence gives way to its utterance's final, either kind.
+    let stored_final = |utterance: Id| {
+        [archive::kind_message, discord::kind_exclusive_message]
+            .into_iter()
+            .any(|tag| {
+                exists!(pattern!(query.discord, [{
+                    _?observation @
+                    metadata::tag: &tag,
+                    discord::message: utterance,
+                }]))
+            })
+    };
+    let heard_line = |channel: Id, created: IntervalValue| {
+        find!(
+            heard: IntervalValue,
+            pattern!(query.discord, [{
+                _?intake @
+                metadata::tag: discord::kind_intake,
+                discord::channel: channel,
+                discord::heard_from: ?heard,
+            }])
+        )
+        .any(|heard| {
+            matches!(
+                (interval_key(created), interval_key(heard)),
+                (Some(created), Some(heard)) if created >= heard
+            )
+        })
+    };
+    let exclusive_messages: Vec<Id> = find!(
+        (anchor: Id, channel: Id, author: Id, created: IntervalValue),
+        pattern!(query.discord, [{
+            _?observation @
+            metadata::tag: discord::kind_exclusive_message,
+            discord::message: ?anchor,
+            discord::channel: ?channel,
+            archive::author: ?author,
+            metadata::created_at: ?created,
+        }])
+    )
+    .filter(|&(anchor, channel, author, created)| {
+        exclusive.get(&anchor) == Some(&true)
+            && !own.contains(&author)
+            && !notices.contains(&anchor)
+            && heard_line(channel, created)
+    })
+    .map(|(anchor, ..)| anchor)
+    .collect();
+    let exclusive_sentences: Vec<Id> = find!(
+        (sentence: Id, utterance: Id, channel: Id, author: Id, created: IntervalValue),
+        pattern!(query.discord, [{
+            ?sentence @
+            metadata::tag: discord::kind_exclusive_sentence,
+            discord::message: ?utterance,
+            discord::channel: ?channel,
+            archive::author: ?author,
+            metadata::created_at: ?created,
+        }])
+    )
+    .filter(|&(sentence, utterance, channel, author, created)| {
+        exclusive_sentence(sentence)
+            && exclusive.get(&utterance) == Some(&true)
+            && !own.contains(&author)
+            && !stored_final(utterance)
+            && heard_line(channel, created)
+    })
+    .map(|(sentence, ..)| sentence)
+    .collect();
     find!(
         (anchor: Id, channel: Id, author: Id, created: IntervalValue, heard: IntervalValue),
         pattern!(query.discord, [
@@ -2834,6 +2983,9 @@ fn native_discord_messages(query: &OrientQuery<'_>, addressees: &HashSet<Id>) ->
         )
             && !own.contains(author)
             && !notices.contains(anchor)
+            && !exclusive.contains_key(anchor)
+            && !(voice_anchor(*anchor)
+                && interval_key(*created).is_some_and(|at| in_period(*channel, at, at)))
             && for_reader(*channel)
     })
     .map(|(anchor, ..)| anchor)
@@ -2864,15 +3016,176 @@ fn native_discord_messages(query: &OrientQuery<'_>, addressees: &HashSet<Id>) ->
             )
                 && !own.contains(&author)
                 && for_reader(channel)
-                && !exists!(pattern!(query.discord, [{
-                    _?observation @
-                    metadata::tag: archive::kind_message,
-                    discord::message: utterance,
-                }]))
+                && !stored(utterance)
+                && !interval_key(created).is_some_and(|heard| {
+                    in_period(channel, began(utterance).unwrap_or(heard).min(heard), heard)
+                })
         })
         .map(|(sentence, ..)| sentence),
     )
+    .chain(exclusive_messages)
+    .chain(exclusive_sentences)
     .collect()
+}
+
+/// Whether an exclusive line (a [`discord::kind_exclusive_message`]
+/// observation or a [`discord::kind_exclusive_sentence`]) is for the reader
+/// whose own identities and groups are `addressees`: it names the reader,
+/// names at least one period, and was published by the one publisher that
+/// applied each period it names, as this reader sees them. A line naming
+/// nobody (withheld), a period this reader cannot see applied yet (deferred
+/// until it can), a period applied by more than one publisher, or a line
+/// from another publisher is for nobody.
+fn exclusive_for_reader(
+    query: &OrientQuery<'_>,
+    line: Id,
+    addressees: &HashSet<Id>,
+    periods: &BTreeMap<Id, discord_model::ExclusivePeriod>,
+) -> bool {
+    let named = find!(
+        addressee: Id,
+        pattern!(query.discord, [{ line @ discord::addressee: ?addressee }])
+    )
+    .any(|addressee| addressees.contains(&addressee));
+    let publishers: Vec<Id> = find!(
+        publisher: Id,
+        pattern!(query.discord, [{ line @ discord::publisher: ?publisher }])
+    )
+    .collect();
+    let [publisher] = publishers.as_slice() else {
+        return false;
+    };
+    let mut named_periods = find!(
+        period: Id,
+        pattern!(query.discord, [{ line @ discord::exclusive_period: ?period }])
+    )
+    .peekable();
+    named
+        && named_periods.peek().is_some()
+        && named_periods.all(|period| {
+            periods.get(&period).is_some_and(|period| {
+                period.applied_publishers.len() == 1
+                    && period.applied_publishers.contains(publisher)
+            })
+        })
+}
+
+/// The exclusive voice notices for the reader whose own identities and
+/// groups are `addressees`, when a period does not notify it, never what was
+/// said: one line while a request is pending (no `discord live` has applied
+/// it, so voice there is still shared), one once it is applied (the channel
+/// notifies only its recipients), and one once it has ended, which says the
+/// channel is shared again only when no other applied period stands there.
+/// A recipient gets none.
+fn discord_exclusive_notices(
+    query: &OrientQuery<'_>,
+    addressees: &HashSet<Id>,
+    now: i128,
+) -> Result<Vec<AttentionEvent>> {
+    let periods = discord_model::exclusive_periods(query.discord);
+    let mut events = Vec::new();
+    for period in &periods {
+        if period
+            .recipients
+            .iter()
+            .any(|recipient| addressees.contains(recipient))
+        {
+            continue;
+        }
+        let channel = read_utf8(&query.payloads, period.channel_id, "Discord channel id")?;
+        let whom = period
+            .recipients
+            .iter()
+            .map(|recipient| {
+                read_native_person_label(query, *recipient).unwrap_or_else(|_| fmt_id(*recipient))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let whom = if whom.is_empty() {
+            "nobody".to_owned()
+        } else {
+            whom
+        };
+        let end = exclusive_time_text(period.end);
+        let ended = now >= period.end;
+        match period.applied_at {
+            None if !ended => {
+                // Another applied period holding the channel now: this one
+                // waits behind it, and voice there is not shared meanwhile.
+                let held = periods.iter().any(|other| {
+                    other.id != period.id
+                        && other.channel_id == period.channel_id
+                        && other.covers(now)
+                });
+                let detail = if held {
+                    format!(
+                        "[voice] channel {channel}: exclusive notifications requested for {whom} \
+                         until {end}, pending behind the period that holds the channel now"
+                    )
+                } else {
+                    format!(
+                        "[voice] channel {channel}: exclusive notifications requested for {whom} \
+                         until {end}, pending (not applied by discord live yet; voice there is \
+                         still shared)"
+                    )
+                };
+                events.push(AttentionEvent::DiscordExclusive {
+                    event: period.id,
+                    detail,
+                });
+            }
+            None => {}
+            Some(applied) => events.push(AttentionEvent::DiscordExclusive {
+                event: exclusive_event(period.id, b"applied"),
+                detail: format!(
+                    "[voice] channel {channel} notifies only {whom} from {} until {end}",
+                    exclusive_time_text(applied)
+                ),
+            }),
+        }
+        if ended {
+            let another = periods.iter().any(|other| {
+                other.id != period.id && other.channel_id == period.channel_id && other.covers(now)
+            });
+            let detail = match (period.applied_at, another) {
+                (None, _) => format!(
+                    "[voice] channel {channel}: the exclusive request for {whom} ended {end} \
+                     without being applied"
+                ),
+                (Some(_), true) => format!(
+                    "[voice] channel {channel}: exclusive notifications for {whom} ended {end}"
+                ),
+                (Some(_), false) => format!(
+                    "[voice] channel {channel} is shared again: exclusive notifications for \
+                     {whom} ended {end}"
+                ),
+            };
+            events.push(AttentionEvent::DiscordExclusive {
+                event: exclusive_event(period.id, b"ended"),
+                detail,
+            });
+        }
+    }
+    Ok(events)
+}
+
+fn exclusive_time_text(tai_nanoseconds: i128) -> String {
+    hifitime::Epoch::from_tai_duration(hifitime::Duration::from_total_nanoseconds(tai_nanoseconds))
+        .to_gregorian_str(hifitime::TimeScale::UTC)
+}
+
+/// The id a period's `stage` (applied, ended) is presented under: derived
+/// from the period, so each is news once, whatever brought it, and needs no
+/// record of its own.
+fn exclusive_event(period: Id, stage: &[u8]) -> Id {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"faculties orient: discord exclusive voice period ");
+    hasher.update(stage);
+    hasher.update(period.as_ref());
+    let digest = hasher.finalize();
+    let mut raw = [0u8; 16];
+    raw.copy_from_slice(&digest.as_bytes()[..16]);
+    Id::new(raw).unwrap_or(period)
 }
 
 /// The newest observation of one Discord message, as worth printing when it
@@ -2936,6 +3249,8 @@ fn discord_message_detail(query: &OrientQuery<'_>, anchor: Id) -> Result<Discord
     // A sentence heard while its speaker went on is its own one observation.
     let still_speaking = exists!(pattern!(query.discord, [{
         anchor @ metadata::tag: discord::kind_heard_sentence,
+    }])) || exists!(pattern!(query.discord, [{
+        anchor @ metadata::tag: discord::kind_exclusive_sentence,
     }]));
     // Newest by Discord's own version time: the edit, else the creation.
     let observations: Vec<(i128, Id)> = if still_speaking {
@@ -2946,25 +3261,30 @@ fn discord_message_detail(query: &OrientQuery<'_>, anchor: Id) -> Result<Discord
         .filter_map(|created| Some((interval_key(created)?, anchor)))
         .collect()
     } else {
-        find!(
-            (observation: Id, created: IntervalValue),
-            pattern!(query.discord, [{
-                ?observation @
-                metadata::tag: archive::kind_message,
-                discord::message: anchor,
-                metadata::created_at: ?created,
-            }])
-        )
-        .filter_map(|(observation, created)| {
-            let edited = find!(
-                edited: IntervalValue,
-                pattern!(query.discord, [{ observation @ archive::edited_at: ?edited }])
-            )
-            .filter_map(interval_key)
-            .max();
-            Some((edited.or(interval_key(created))?, observation))
-        })
-        .collect()
+        [archive::kind_message, discord::kind_exclusive_message]
+            .into_iter()
+            .flat_map(|tag| {
+                find!(
+                    (observation: Id, created: IntervalValue),
+                    pattern!(query.discord, [{
+                        ?observation @
+                        metadata::tag: &tag,
+                        discord::message: anchor,
+                        metadata::created_at: ?created,
+                    }])
+                )
+                .collect::<Vec<_>>()
+            })
+            .filter_map(|(observation, created)| {
+                let edited = find!(
+                    edited: IntervalValue,
+                    pattern!(query.discord, [{ observation @ archive::edited_at: ?edited }])
+                )
+                .filter_map(interval_key)
+                .max();
+                Some((edited.or(interval_key(created))?, observation))
+            })
+            .collect()
     };
     let latest = observations
         .iter()
@@ -3247,51 +3567,53 @@ fn discord_presence_text(
 /// When a Discord message (or a heard sentence) was created: the earliest
 /// creation its observations claim.
 fn discord_created(query: &OrientQuery<'_>, anchor: Id) -> Option<Epoch> {
-    find!(
-        created: IntervalValue,
-        pattern!(query.discord, [{
-            _?observation @
-            metadata::tag: archive::kind_message,
-            discord::message: anchor,
-            metadata::created_at: ?created,
-        }])
-    )
-    .chain(find!(
-        created: IntervalValue,
-        pattern!(query.discord, [{
-            anchor @
-            metadata::tag: discord::kind_heard_sentence,
-            metadata::created_at: ?created,
-        }])
-    ))
-    .filter_map(|created| created.try_from_inline::<(Epoch, Epoch)>().ok())
-    .map(|(from, _)| from)
-    .min()
+    discord_line_created(query, anchor)
+        .into_iter()
+        .filter_map(|created| created.try_from_inline::<(Epoch, Epoch)>().ok())
+        .map(|(from, _)| from)
+        .min()
+}
+
+/// Every creation time a Discord line's observations claim: a message's
+/// (exclusive or shared) by its anchor, a sentence's (exclusive or shared)
+/// by its own id.
+fn discord_line_created(query: &OrientQuery<'_>, anchor: Id) -> Vec<IntervalValue> {
+    let mut created = Vec::new();
+    for tag in [archive::kind_message, discord::kind_exclusive_message] {
+        created.extend(find!(
+            created: IntervalValue,
+            pattern!(query.discord, [{
+                _?observation @
+                metadata::tag: &tag,
+                discord::message: anchor,
+                metadata::created_at: ?created,
+            }])
+        ));
+    }
+    for tag in [
+        discord::kind_heard_sentence,
+        discord::kind_exclusive_sentence,
+    ] {
+        created.extend(find!(
+            created: IntervalValue,
+            pattern!(query.discord, [{
+                anchor @
+                metadata::tag: &tag,
+                metadata::created_at: ?created,
+            }])
+        ));
+    }
+    created
 }
 
 fn discord_in_order(query: &OrientQuery<'_>, anchors: impl IntoIterator<Item = Id>) -> Vec<Id> {
     let mut timed: Vec<(Option<i128>, Id)> = anchors
         .into_iter()
         .map(|anchor| {
-            let created = find!(
-                created: IntervalValue,
-                pattern!(query.discord, [{
-                    _?observation @
-                    metadata::tag: archive::kind_message,
-                    discord::message: anchor,
-                    metadata::created_at: ?created,
-                }])
-            )
-            .chain(find!(
-                created: IntervalValue,
-                pattern!(query.discord, [{
-                    anchor @
-                    metadata::tag: discord::kind_heard_sentence,
-                    metadata::created_at: ?created,
-                }])
-            ))
-            .filter_map(interval_key)
-            .min();
+            let created = discord_line_created(query, anchor)
+                .into_iter()
+                .filter_map(interval_key)
+                .min();
             (created, anchor)
         })
         .collect();
@@ -4283,6 +4605,14 @@ enum AttentionEvent {
     Teams(Id),
     /// A Discord message, by its stable anchor.
     Discord(Id),
+    /// A voice channel that notifies others only, or is shared again
+    /// ([`discord::kind_exclusive_voice_request`]): the line a non-recipient
+    /// gets instead
+    /// of what is said there.
+    DiscordExclusive {
+        event: Id,
+        detail: String,
+    },
     Goal {
         event: Id,
         goal: Id,
@@ -4325,7 +4655,8 @@ impl AttentionEvent {
             Self::GoalMention { goal } => *goal,
             Self::Health { event, .. }
             | Self::ServiceFailure { event, .. }
-            | Self::NewsPath { event, .. } => *event,
+            | Self::NewsPath { event, .. }
+            | Self::DiscordExclusive { event, .. } => *event,
         }
     }
 
@@ -4356,7 +4687,7 @@ impl AttentionEvent {
             Self::GoalMention { goal } => format!("goal [{}] mentions you", fmt_id(*goal)),
             Self::Health { detail, .. } => format!("swarm health: {detail}"),
             Self::ServiceFailure { detail, .. } => format!("native service failure: {detail}"),
-            Self::NewsPath { detail, .. } => detail.clone(),
+            Self::NewsPath { detail, .. } | Self::DiscordExclusive { detail, .. } => detail.clone(),
         }
     }
 }
@@ -4423,6 +4754,9 @@ fn load_attention_view(query: &OrientQuery<'_>, persona_id: Id) -> Result<Attent
     addressees.extend(persona_groups(query.relations, persona_id)?);
     for message in native_discord_messages(query, &addressees) {
         view.insert(AttentionEvent::Discord(message));
+    }
+    for notice in discord_exclusive_notices(query, &addressees, now_key()?)? {
+        view.insert(notice);
     }
 
     // A goal is assigned to a persona by carrying one of its own labels as a
@@ -5032,6 +5366,7 @@ fn news_line(query: &OrientQuery<'_>, event: &AttentionEvent) -> String {
             format!("goal {}{actor} mentions you", news_goal_name(query, goal))
         }
         AttentionEvent::Discord(_)
+        | AttentionEvent::DiscordExclusive { .. }
         | AttentionEvent::Mail(_)
         | AttentionEvent::Teams(_)
         | AttentionEvent::Health { .. }
@@ -15509,5 +15844,681 @@ mod tests {
         let seen = discord_addressed_news(cast, first + second + concurrent, false, &readers);
         assert_eq!(seen[0], (false, String::new()));
         assert!(seen[1].0 && seen[2].0, "{seen:?}");
+    }
+
+    /// A voice channel and a second one, and a text channel, all heard by
+    /// intake, for the exclusive voice tests: everything said there is
+    /// fictional.
+    const EXCLUSIVE_VOICE: &str = "100000000000000230";
+    const OTHER_VOICE: &str = "100000000000000240";
+    const PLAIN_TEXT: &str = "100000000000000250";
+    const SPEAKER: &str = "100000000000000410";
+
+    /// `facts` in the Discord collection beside the bot account and intake
+    /// for the three test channels; for each reader, whether a watcher
+    /// is woken and the report it prints.
+    fn discord_exclusive_news(
+        cast: WindowCast,
+        facts: Fragment,
+        readers: &[Id],
+    ) -> Vec<(bool, String)> {
+        crate::test_support::clear_ambient_environment();
+        runtime().unwrap().block_on(async {
+            let fixture = TestPile::new();
+            let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+                .await
+                .unwrap();
+            pile.commit(sources.relations.source, &fixture.signer, cast.relations)
+                .unwrap();
+            let mut all = crate::discord::bot_account_fragment("100000000000000900").unwrap();
+            for channel in [EXCLUSIVE_VOICE, OTHER_VOICE, PLAIN_TEXT] {
+                all += crate::discord::intake_fragment(channel, 100000000000000000).unwrap();
+            }
+            all += facts;
+            pile.commit(sources.discord.source, &fixture.signer, all)
+                .unwrap();
+            maintain_sources(&mut pile, &fixture.signer, &sources)
+                .await
+                .unwrap();
+            let observation = observe_current_sources(&mut pile, &sources).unwrap();
+            let mut seen = Vec::new();
+            for reader_id in readers {
+                let news = read(&mut pile, &observation.snapshot, |reader| {
+                    let query = observation.query(reader);
+                    prepare_news_once(&query, *reader_id)
+                })
+                .await
+                .unwrap();
+                seen.push(match news {
+                    News::Report { text, .. } => (true, text),
+                    News::Quiet => (false, String::new()),
+                });
+            }
+            pile.close().unwrap();
+            seen
+        })
+    }
+
+    fn minutes_from_now(minutes: i64) -> Epoch {
+        crate::clock::now().unwrap() + hifitime::Duration::from_seconds(60.0 * minutes as f64)
+    }
+
+    fn at(minutes: i64) -> IntervalValue {
+        crate::clock::point(minutes_from_now(minutes)).unwrap()
+    }
+
+    fn audience(periods: &[Id], recipients: &[Id]) -> crate::discord::ExclusiveRecipients {
+        crate::discord::ExclusiveRecipients {
+            periods: periods.iter().copied().collect(),
+            recipients: recipients.iter().copied().collect(),
+        }
+    }
+
+    /// The [`discord::publisher`] of the one `discord live` in these tests.
+    fn publisher() -> Id {
+        id(150)
+    }
+
+    /// An exclusive utterance begun at `start` as `publisher` published it.
+    fn exclusive_said_by(
+        publisher: Id,
+        channel: &str,
+        start: IntervalValue,
+        text: &str,
+        exclusive: &crate::discord::ExclusiveRecipients,
+    ) -> Fragment {
+        crate::discord::utterance_line_fragment(
+            channel,
+            SPEAKER,
+            start,
+            text,
+            None,
+            None,
+            Some(exclusive),
+            Some(publisher),
+        )
+        .unwrap()
+    }
+
+    fn exclusive_said(
+        channel: &str,
+        minutes: i64,
+        text: &str,
+        exclusive: &crate::discord::ExclusiveRecipients,
+    ) -> Fragment {
+        exclusive_said_by(publisher(), channel, at(minutes), text, exclusive)
+    }
+
+    /// An exclusive sentence as the test publisher published it.
+    fn exclusive_half(
+        start: IntervalValue,
+        heard: IntervalValue,
+        text: &str,
+        exclusive: &crate::discord::ExclusiveRecipients,
+    ) -> Fragment {
+        crate::discord::sentence_line_fragment(
+            EXCLUSIVE_VOICE,
+            SPEAKER,
+            start,
+            heard,
+            text,
+            Some(exclusive),
+            Some(publisher()),
+        )
+        .unwrap()
+    }
+
+    /// That `by` applied `period` `minutes` from now.
+    fn applied_by(by: Id, period: Id, minutes: i64) -> Fragment {
+        crate::discord::exclusive_applied_fragment(
+            period,
+            "100000000000000900",
+            by,
+            minutes_from_now(minutes),
+        )
+        .unwrap()
+        .0
+    }
+
+    /// That the test publisher applied `period` `minutes` from now.
+    fn applied(period: Id, minutes: i64) -> Fragment {
+        applied_by(publisher(), period, minutes)
+    }
+
+    fn said(channel: &str, minutes: i64, text: &str) -> Fragment {
+        crate::discord::utterance_fragment(channel, SPEAKER, at(minutes), text, None, None).unwrap()
+    }
+
+    /// A line published in an exclusive period (an utterance, a sentence
+    /// finished while its speaker went on, somebody joining) notifies its
+    /// requester only; the others get one line that the channel notifies the
+    /// requester only, and nothing of what was said there.
+    #[test]
+    fn an_exclusive_period_notifies_only_its_requester() {
+        let cast = window_cast();
+        let readers = [cast.kit, cast.nell, cast.oz];
+        let (period, period_id) = crate::discord::exclusive_request_fragment(
+            EXCLUSIVE_VOICE,
+            cast.kit,
+            minutes_from_now(-10),
+            minutes_from_now(110),
+        )
+        .unwrap();
+        let exclusive = audience(&[period_id], &[cast.kit]);
+        let mut facts = period + applied(period_id, -10);
+        facts += exclusive_said(EXCLUSIVE_VOICE, -5, "whispered fiction", &exclusive);
+        facts += exclusive_half(at(-3), at(-2), "half a fictional sentence", &exclusive);
+        facts += crate::discord::presence_line_fragment(
+            EXCLUSIVE_VOICE,
+            SPEAKER,
+            Some("Ada"),
+            crate::discord::Presence::Joined,
+            at(-4),
+            Some(&exclusive),
+            Some(publisher()),
+        )
+        .unwrap();
+        let seen = discord_exclusive_news(cast, facts, &readers);
+        assert!(seen[0].0, "the requester is notified");
+        for line in ["whispered fiction", "half a fictional sentence", "joined"] {
+            assert!(seen[0].1.contains(line), "{}", seen[0].1);
+        }
+        assert!(!seen[0].1.contains("notifies only"), "{}", seen[0].1);
+        for (woken, text) in &seen[1..] {
+            assert!(woken, "a non-recipient is told the channel is exclusive");
+            assert!(
+                text.contains(&format!(
+                    "[voice] channel {EXCLUSIVE_VOICE} notifies only kit from"
+                )),
+                "{text}"
+            );
+            for line in [
+                "whispered fiction",
+                "half a fictional sentence",
+                "joined",
+                "Ada",
+            ] {
+                assert!(!text.contains(line), "{text}");
+            }
+        }
+    }
+
+    /// An exclusive line reaching a host before its period is seen applied
+    /// there waits: nobody is notified, its requester included, until the
+    /// request and the record that its publisher applied it arrive; then it
+    /// notifies its requester alone.
+    #[test]
+    fn an_exclusive_line_waits_until_its_period_is_seen_applied() {
+        let cast = window_cast();
+        let readers = [cast.kit, cast.nell, cast.oz];
+        let (period, period_id) = crate::discord::exclusive_request_fragment(
+            EXCLUSIVE_VOICE,
+            cast.kit,
+            minutes_from_now(-10),
+            minutes_from_now(110),
+        )
+        .unwrap();
+        let start = at(-5);
+        let kit = cast.kit;
+        let line = || {
+            exclusive_said_by(
+                publisher(),
+                EXCLUSIVE_VOICE,
+                start,
+                "ahead of its request",
+                &audience(&[period_id], &[kit]),
+            )
+        };
+        for seen in discord_exclusive_news(window_cast(), line(), &readers) {
+            assert_eq!(seen, (false, String::new()));
+        }
+        let seen =
+            discord_exclusive_news(cast, line() + period + applied(period_id, -10), &readers);
+        assert!(
+            seen[0].0 && seen[0].1.contains("ahead of its request"),
+            "{}",
+            seen[0].1
+        );
+        for (_, text) in &seen[1..] {
+            assert!(!text.contains("ahead of its request"), "{text}");
+        }
+    }
+
+    /// An exclusive line naming nobody notifies nobody.
+    #[test]
+    fn an_exclusive_line_naming_nobody_notifies_nobody() {
+        let cast = window_cast();
+        let readers = [cast.kit, cast.nell, cast.oz];
+        let facts = exclusive_said(
+            EXCLUSIVE_VOICE,
+            -5,
+            "for no one",
+            &audience(&[id(141)], &[]),
+        );
+        for seen in discord_exclusive_news(cast, facts, &readers) {
+            assert_eq!(seen, (false, String::new()));
+        }
+    }
+
+    /// An utterance published again after a restart, this time as an
+    /// shared message (the period ended, or never reached the new process),
+    /// is still exclusive: an exclusive observation of a line is never
+    /// widened by another observation of it.
+    #[test]
+    fn an_exclusive_line_published_again_as_shared_stays_exclusive() {
+        let cast = window_cast();
+        let readers = [cast.kit, cast.nell, cast.oz];
+        let (period, period_id) = crate::discord::exclusive_request_fragment(
+            EXCLUSIVE_VOICE,
+            cast.kit,
+            minutes_from_now(-10),
+            minutes_from_now(110),
+        )
+        .unwrap();
+        let exclusive = audience(&[period_id], &[cast.kit]);
+        // One utterance, so one start (and one anchor) for both copies.
+        let start = at(-5);
+        let line = "said once, stored twice";
+        let facts = period
+            + applied(period_id, -10)
+            + exclusive_said_by(publisher(), EXCLUSIVE_VOICE, start, line, &exclusive)
+            + crate::discord::utterance_fragment(EXCLUSIVE_VOICE, SPEAKER, start, line, None, None)
+                .unwrap();
+        let seen = discord_exclusive_news(cast, facts, &readers);
+        assert!(
+            seen[0].0 && seen[0].1.contains("said once, stored twice"),
+            "{}",
+            seen[0].1
+        );
+        for (_, text) in &seen[1..] {
+            assert!(!text.contains("said once, stored twice"), "{text}");
+        }
+    }
+
+    /// After an exclusive period has ended, a non-recipient reading for the
+    /// first time gets the line that the channel notified the requester only
+    /// and the line that it is shared again, and what was said after the end
+    /// (shared, so it notifies everyone), never what was said in the period:
+    /// a late reader does not widen a line. An end record written with an
+    /// end in the past ends the period when the record was written.
+    #[test]
+    fn after_an_exclusive_period_ends_its_lines_keep_their_recipients() {
+        let cast = window_cast();
+        let readers = [cast.kit, cast.nell];
+        let (period, period_id) = crate::discord::exclusive_request_fragment(
+            EXCLUSIVE_VOICE,
+            cast.kit,
+            minutes_from_now(-180),
+            minutes_from_now(60),
+        )
+        .unwrap();
+        let ended = minutes_from_now(-60);
+        let (end_record, _) =
+            crate::discord::exclusive_end_fragment([period_id], ended, minutes_from_now(-240))
+                .unwrap();
+        let exclusive = audience(&[period_id], &[cast.kit]);
+        let facts = period
+            + applied(period_id, -180)
+            + end_record
+            + exclusive_said(EXCLUSIVE_VOICE, -120, "in the period", &exclusive)
+            + said(EXCLUSIVE_VOICE, -30, "after the period");
+        let seen = discord_exclusive_news(cast, facts, &readers);
+        assert!(seen[0].1.contains("in the period"), "{}", seen[0].1);
+        assert!(seen[0].1.contains("after the period"), "{}", seen[0].1);
+        assert!(!seen[0].1.contains("notifies only"), "{}", seen[0].1);
+        let nell = &seen[1].1;
+        assert!(nell.contains("after the period"), "{nell}");
+        assert!(!nell.contains("in the period"), "{nell}");
+        let ended = ended.to_gregorian_str(hifitime::TimeScale::UTC);
+        let minute = &ended[..16];
+        assert!(nell.contains("notifies only kit from"), "{nell}");
+        assert!(nell.contains(&format!("until {minute}")), "{nell}");
+        assert!(
+            nell.contains(&format!(
+                "shared again: exclusive notifications for kit ended {minute}"
+            )),
+            "{nell}"
+        );
+    }
+
+    /// Exclusive periods in two voice channels each notify their own
+    /// requester, and a text channel is untouched.
+    #[test]
+    fn exclusive_periods_on_two_channels_are_independent_and_text_is_untouched() {
+        use crate::discord::operations::observed_fragment;
+        use serde_json::json;
+        let cast = window_cast();
+        let readers = [cast.kit, cast.nell, cast.oz];
+        let (first, first_id) = crate::discord::exclusive_request_fragment(
+            EXCLUSIVE_VOICE,
+            cast.kit,
+            minutes_from_now(-10),
+            minutes_from_now(110),
+        )
+        .unwrap();
+        let (second, second_id) = crate::discord::exclusive_request_fragment(
+            OTHER_VOICE,
+            cast.nell,
+            minutes_from_now(-10),
+            minutes_from_now(110),
+        )
+        .unwrap();
+        let text = observed_fragment(
+            json!({
+                "id": "1431000000000000003", "channel_id": PLAIN_TEXT,
+                "guild_id": "100000000000000300", "type": 0, "content": "plain text for all",
+                "author": {"id": "100000000000000400", "username": "ada", "global_name": "Ada"},
+                "timestamp": "2026-10-24T08:00:00Z", "edited_timestamp": null,
+                "attachments": [],
+            }),
+            |_, _| Ok(Vec::new()),
+        )
+        .unwrap();
+        let facts = first
+            + second
+            + applied(first_id, -10)
+            + applied(second_id, -10)
+            + exclusive_said(
+                EXCLUSIVE_VOICE,
+                -5,
+                "kit's fiction",
+                &audience(&[first_id], &[cast.kit]),
+            )
+            + exclusive_said(
+                OTHER_VOICE,
+                -5,
+                "nell's fiction",
+                &audience(&[second_id], &[cast.nell]),
+            )
+            + text;
+        let seen = discord_exclusive_news(cast, facts, &readers);
+        for (_, text) in &seen {
+            assert!(text.contains("plain text for all"), "{text}");
+        }
+        assert!(seen[0].1.contains("kit's fiction") && !seen[0].1.contains("nell's fiction"));
+        assert!(
+            seen[0]
+                .1
+                .contains(&format!("channel {OTHER_VOICE} notifies only nell")),
+            "{}",
+            seen[0].1
+        );
+        assert!(seen[1].1.contains("nell's fiction") && !seen[1].1.contains("kit's fiction"));
+        assert!(
+            seen[1]
+                .1
+                .contains(&format!("channel {EXCLUSIVE_VOICE} notifies only kit")),
+            "{}",
+            seen[1].1
+        );
+        let oz = &seen[2].1;
+        assert!(!oz.contains("fiction"), "{oz}");
+        assert!(
+            oz.contains(&format!("channel {EXCLUSIVE_VOICE} notifies only kit")),
+            "{oz}"
+        );
+        assert!(
+            oz.contains(&format!("channel {OTHER_VOICE} notifies only nell")),
+            "{oz}"
+        );
+    }
+
+    /// A request no publisher has applied is pending: others are told it was
+    /// requested and that voice is still shared, nothing says it is active or
+    /// that the channel notifies only the requester, and what is said there
+    /// meanwhile (published shared) reaches everyone.
+    #[test]
+    fn a_pending_request_is_told_as_requested_never_as_active() {
+        let cast = window_cast();
+        let readers = [cast.kit, cast.nell];
+        let (period, _) = crate::discord::exclusive_request_fragment(
+            EXCLUSIVE_VOICE,
+            cast.kit,
+            minutes_from_now(-10),
+            minutes_from_now(110),
+        )
+        .unwrap();
+        let facts = period + said(EXCLUSIVE_VOICE, -5, "still shared fiction");
+        let seen = discord_exclusive_news(cast, facts, &readers);
+        let nell = &seen[1].1;
+        assert!(
+            nell.contains("exclusive notifications requested for kit"),
+            "{nell}"
+        );
+        assert!(nell.contains("pending"), "{nell}");
+        assert!(!nell.contains("notifies only"), "{nell}");
+        assert!(!nell.to_lowercase().contains("active"), "{nell}");
+        for (_, text) in &seen {
+            assert!(text.contains("still shared fiction"), "{text}");
+        }
+    }
+
+    /// An utterance's audience is the intersection over every exclusive
+    /// observation of it, sentences included: a final stamped for kit and
+    /// nell (as a publisher without the handover fix would) after a sentence
+    /// stamped for kit alone reaches kit and never nell.
+    #[test]
+    fn a_final_never_widens_the_audience_of_its_sentences() {
+        let cast = window_cast();
+        let readers = [cast.kit, cast.nell];
+        let (first, first_id) = crate::discord::exclusive_request_fragment(
+            EXCLUSIVE_VOICE,
+            cast.kit,
+            minutes_from_now(-30),
+            minutes_from_now(-3),
+        )
+        .unwrap();
+        let (second, second_id) = crate::discord::exclusive_request_fragment(
+            EXCLUSIVE_VOICE,
+            cast.nell,
+            minutes_from_now(-3),
+            minutes_from_now(60),
+        )
+        .unwrap();
+        let start = at(-5);
+        let line = "kit's handover fiction";
+        let facts = first
+            + second
+            + applied(first_id, -30)
+            + applied(second_id, -3)
+            + exclusive_half(
+                start,
+                at(-4),
+                "kit's half",
+                &audience(&[first_id], &[cast.kit]),
+            )
+            + exclusive_said_by(
+                publisher(),
+                EXCLUSIVE_VOICE,
+                start,
+                line,
+                &audience(&[first_id, second_id], &[cast.kit, cast.nell]),
+            );
+        let seen = discord_exclusive_news(cast, facts, &readers);
+        assert!(seen[0].1.contains(line), "{}", seen[0].1);
+        assert!(!seen[1].1.contains(line), "{}", seen[1].1);
+        assert!(!seen[1].1.contains("kit's half"), "{}", seen[1].1);
+    }
+
+    /// The end of kit's period while nell's applied period stands in the
+    /// same channel does not say the channel is shared again.
+    #[test]
+    fn an_end_says_shared_again_only_when_no_other_period_stands() {
+        let cast = window_cast();
+        let readers = [cast.oz];
+        let (first, first_id) = crate::discord::exclusive_request_fragment(
+            EXCLUSIVE_VOICE,
+            cast.kit,
+            minutes_from_now(-120),
+            minutes_from_now(60),
+        )
+        .unwrap();
+        let (end_record, _) = crate::discord::exclusive_end_fragment(
+            [first_id],
+            minutes_from_now(-60),
+            minutes_from_now(-60),
+        )
+        .unwrap();
+        let (second, second_id) = crate::discord::exclusive_request_fragment(
+            EXCLUSIVE_VOICE,
+            cast.nell,
+            minutes_from_now(-50),
+            minutes_from_now(60),
+        )
+        .unwrap();
+        let facts = first + applied(first_id, -120) + end_record + second + applied(second_id, -50);
+        let oz = &discord_exclusive_news(cast, facts, &readers)[0].1;
+        assert!(oz.contains("exclusive notifications for kit ended"), "{oz}");
+        assert!(!oz.contains("shared again"), "{oz}");
+        assert!(oz.contains("notifies only nell"), "{oz}");
+    }
+
+    /// One `discord live` per guild is the supported deployment, and it is
+    /// held to that in data: an exclusive line from any publisher but the
+    /// one that applied its period, or in a period two publishers applied,
+    /// is presented to nobody, its requester included (never widened).
+    #[test]
+    fn an_exclusive_line_from_another_publisher_is_presented_to_nobody() {
+        let cast = window_cast();
+        let readers = [cast.kit, cast.nell];
+        let request = |channel| {
+            crate::discord::exclusive_request_fragment(
+                channel,
+                cast.kit,
+                minutes_from_now(-10),
+                minutes_from_now(110),
+            )
+            .unwrap()
+        };
+        let (first, first_id) = request(EXCLUSIVE_VOICE);
+        let (second, second_id) = request(OTHER_VOICE);
+        let other = id(151);
+        let facts = first
+            + applied(first_id, -10)
+            + exclusive_said_by(
+                other,
+                EXCLUSIVE_VOICE,
+                at(-5),
+                "from a second publisher",
+                &audience(&[first_id], &[cast.kit]),
+            )
+            + second
+            + applied(second_id, -10)
+            + applied_by(other, second_id, -9)
+            + exclusive_said_by(
+                publisher(),
+                OTHER_VOICE,
+                at(-5),
+                "in a doubly applied period",
+                &audience(&[second_id], &[cast.kit]),
+            );
+        for (_, text) in discord_exclusive_news(cast, facts, &readers) {
+            assert!(!text.contains("from a second publisher"), "{text}");
+            assert!(!text.contains("in a doubly applied period"), "{text}");
+        }
+    }
+
+    /// The publisher of a channel with an applied period publishes only
+    /// exclusive lines there while it stands: an ordinary utterance, sentence
+    /// or presence line that began then came from another writer (a stale
+    /// or second process, or one that predates exclusive voice), and is
+    /// presented to nobody. One that began before the period was applied is
+    /// shared as ever.
+    #[test]
+    fn an_ordinary_voice_line_in_an_applied_period_is_presented_to_nobody() {
+        let cast = window_cast();
+        let readers = [cast.kit, cast.nell];
+        let (period, period_id) = crate::discord::exclusive_request_fragment(
+            EXCLUSIVE_VOICE,
+            cast.kit,
+            minutes_from_now(-30),
+            minutes_from_now(110),
+        )
+        .unwrap();
+        let facts = period
+            + applied(period_id, -10)
+            + said(EXCLUSIVE_VOICE, -20, "before it was applied")
+            + said(EXCLUSIVE_VOICE, -5, "a stale writer's whole")
+            + crate::discord::sentence_fragment(
+                EXCLUSIVE_VOICE,
+                SPEAKER,
+                at(-4),
+                at(-3),
+                "a stale writer's half",
+            )
+            .unwrap()
+            + crate::discord::presence_fragment(
+                EXCLUSIVE_VOICE,
+                SPEAKER,
+                Some("Ada"),
+                crate::discord::Presence::Joined,
+                at(-2),
+            )
+            .unwrap();
+        // In another channel, a period that ended two minutes ago: a stale
+        // writer's ordinary sentence begun in it and heard after its end is
+        // still nobody's.
+        let (ended, ended_id) = crate::discord::exclusive_request_fragment(
+            OTHER_VOICE,
+            cast.kit,
+            minutes_from_now(-30),
+            minutes_from_now(-2),
+        )
+        .unwrap();
+        let facts = facts
+            + ended
+            + applied(ended_id, -30)
+            + crate::discord::sentence_fragment(
+                OTHER_VOICE,
+                SPEAKER,
+                at(-4),
+                at(-1),
+                "begun in it, heard after",
+            )
+            .unwrap()
+            + said(OTHER_VOICE, -1, "after it ended");
+        for (_, text) in discord_exclusive_news(cast, facts, &readers) {
+            assert!(text.contains("before it was applied"), "{text}");
+            assert!(text.contains("after it ended"), "{text}");
+            for line in [
+                "a stale writer's whole",
+                "a stale writer's half",
+                "joined",
+                "begun in it, heard after",
+            ] {
+                assert!(!text.contains(line), "{text}");
+            }
+        }
+    }
+
+    /// A request pending while another applied period holds the channel is
+    /// told as pending behind it, never as voice still being shared.
+    #[test]
+    fn a_request_pending_behind_a_holder_is_not_told_as_shared() {
+        let cast = window_cast();
+        let readers = [cast.oz];
+        let (first, first_id) = crate::discord::exclusive_request_fragment(
+            EXCLUSIVE_VOICE,
+            cast.kit,
+            minutes_from_now(-20),
+            minutes_from_now(60),
+        )
+        .unwrap();
+        let (second, _) = crate::discord::exclusive_request_fragment(
+            EXCLUSIVE_VOICE,
+            cast.nell,
+            minutes_from_now(-5),
+            minutes_from_now(60),
+        )
+        .unwrap();
+        let facts = first + applied(first_id, -20) + second;
+        let oz = &discord_exclusive_news(cast, facts, &readers)[0].1;
+        assert!(oz.contains("notifies only kit"), "{oz}");
+        assert!(
+            oz.contains("requested for nell") && oz.contains("pending behind"),
+            "{oz}"
+        );
+        assert!(!oz.contains("still shared"), "{oz}");
     }
 }

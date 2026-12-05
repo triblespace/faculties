@@ -95,6 +95,7 @@ class PredicateTests(unittest.TestCase):
         self.addCleanup(self.stack.close)
         for name, value in (("time", 1000.0), ("monotonic", 100.0)):
             self.stack.enter_context(patch.object(time, name, return_value=value))
+        self.stack.enter_context(patch.object(time, "clock_gettime", side_effect=lambda _: time.monotonic()))
         # Clear collection routes/credentials rather than inheriting live HOME.
         self.stack.enter_context(patch.dict(os.environ, {
             "HOME": str(self.root), "XDG_CACHE_HOME": str(self.root / "cache"),
@@ -208,8 +209,10 @@ class PredicateTests(unittest.TestCase):
     def test_darwin_reads_the_current_boot_session(self):
         boot = "01234567-89AB-4CDE-8012-3456789ABCDE"
         with patch.object(self.module.sys, "platform", "darwin"), patch.object(
-                subprocess, "check_output", return_value=boot + "\n") as sysctl:
-            self.assertEqual(self.read_clock(), (1000.0, 100.0, boot.lower()))
+                subprocess, "check_output", return_value=boot + "\n") as sysctl, patch.object(
+                    time, "clock_gettime", return_value=80200.0) as kernel_clock:
+            self.assertEqual(self.read_clock(), (1000.0, 80200.0, boot.lower()))
+            kernel_clock.assert_called_once_with(time.CLOCK_MONOTONIC)
         self.assertEqual(sysctl.call_args.args[0], ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"])
 
     def test_darwin_boot_lookup_failure_prevents_refresh(self):

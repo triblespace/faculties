@@ -176,6 +176,41 @@ pub mod discord {
         /// Minted with `trible genid` on 2026-10-24:
         /// `4C071CB746F5D24E479CDC7783E41CDC`.
         "4C071CB746F5D24E479CDC7783E41CDC" as pub addressee: GenId;
+        /// When an exclusive voice notification period
+        /// ([`kind_exclusive_voice_request`]) stands: from the moment it was
+        /// requested to the end it was requested for. The end is required; an
+        /// end record ([`kind_exclusive_voice_end`]) can only bring it
+        /// forward, never past the end record's own writing.
+        ///
+        /// Minted with `trible genid` on 2026-12-05:
+        /// `5090DF31C0026009ACF7190692893FFB`.
+        "5090DF31C0026009ACF7190692893FFB" as pub exclusive_during: NsTAIInterval;
+        /// An exclusive voice notification period
+        /// ([`kind_exclusive_voice_request`]): the one an end record ends, or
+        /// one of those an exclusive message or sentence was published in.
+        ///
+        /// Minted with `trible genid` on 2026-12-05:
+        /// `44E5B14CE389E921A4510B12047A3EF4`.
+        "44E5B14CE389E921A4510B12047A3EF4" as pub exclusive_period: GenId;
+        /// When an end record ([`kind_exclusive_voice_end`]) says its periods
+        /// end, as a point interval. A reader takes it as no earlier than the
+        /// end record's own `metadata::created_at`, so an end can never reach
+        /// back over lines already published in the period.
+        ///
+        /// Minted with `trible genid` on 2026-12-05:
+        /// `14A0AFF59DC2A5D34FA815F450FE7A55`.
+        "14A0AFF59DC2A5D34FA815F450FE7A55" as pub ended_at: NsTAIInterval;
+        /// The `discord live` that published a voice line, or applied an
+        /// exclusive voice period ([`kind_exclusive_voice_applied`]): an id
+        /// derived from the pile signing key it writes with, so the one
+        /// publisher a deployment runs per guild keeps it across restarts
+        /// and any other writer has another. A reader presents an exclusive
+        /// line only when its publisher is the one that applied each of its
+        /// periods.
+        ///
+        /// Minted with `trible genid` on 2026-12-05:
+        /// `6BB13C6D2A67FF13AFD9193FA1B59428`.
+        "6BB13C6D2A67FF13AFD9193FA1B59428" as pub publisher: GenId;
     }
 
     /// Root id for describing the Discord protocol in metadata.
@@ -359,4 +394,72 @@ pub mod discord {
     /// `831CE57DCF294A151D5817E337C1448D`.
     #[allow(non_upper_case_globals)]
     pub const kind_channel_addressing: Id = id_hex!("831CE57DCF294A151D5817E337C1448D");
+    /// Tag for a request for exclusive voice notifications: voice in the
+    /// [`channel`] is normally shared, notifying every reader, and this asks
+    /// that for [`exclusive_during`] (from the request,
+    /// `metadata::created_at`, to a required end) it notify only the
+    /// requester, its one [`addressee`]. It is pending until a `discord live`
+    /// applies it ([`kind_exclusive_voice_applied`]); from then until its
+    /// end, that publisher publishes what is said, finished or seen in the
+    /// channel with its recipients bound onto it, as a [`kind_exclusive_message`] or
+    /// [`kind_exclusive_sentence`] naming the [`exclusive_period`] and its
+    /// recipients: orient then notifies them only. A line keeps the
+    /// recipients it was published with; a period that has ended changes
+    /// nothing already published, and what is published after it is shared
+    /// again. It routes notifications only: Discord membership, `discord
+    /// read` and the pile are the same for every reader.
+    ///
+    /// Minted with `trible genid` on 2026-12-05:
+    /// `4A5BEB63CC8581CB435476A78C78FA40`.
+    #[allow(non_upper_case_globals)]
+    pub const kind_exclusive_voice_request: Id = id_hex!("4A5BEB63CC8581CB435476A78C78FA40");
+    /// Tag for the end of exclusive voice notification periods: each
+    /// [`exclusive_period`] it names ends at its [`ended_at`], taken as no
+    /// earlier than the end record's own `metadata::created_at`. Several end
+    /// records of one period can stand; the earliest end wins. An end only
+    /// shortens a period, and only for lines published after it reaches
+    /// `discord live`.
+    ///
+    /// Minted with `trible genid` on 2026-12-05:
+    /// `1076B8962B73439176303DB93027DB73`.
+    #[allow(non_upper_case_globals)]
+    pub const kind_exclusive_voice_end: Id = id_hex!("1076B8962B73439176303DB93027DB73");
+    /// Tag for a publisher's acknowledgement of an exclusive voice period:
+    /// the `discord live` [`publisher`] (whose bot is [`user`]) applied the
+    /// [`exclusive_period`] at `metadata::created_at`, the first time it read
+    /// the request once its hearing was ready. A request is pending until a period has one; only from
+    /// then on does a publisher publish lines for its recipients, and only
+    /// one applied period stands in a channel at a time (a later request
+    /// stays pending until it ends).
+    ///
+    /// Minted with `trible genid` on 2026-12-05:
+    /// `1EEF80E10193DE5ECE17EB28393909D9`.
+    #[allow(non_upper_case_globals)]
+    pub const kind_exclusive_voice_applied: Id = id_hex!("1EEF80E10193DE5ECE17EB28393909D9");
+    /// Tag for a message observation published in an exclusive voice
+    /// notification period: the same facts as an `archive::kind_message`
+    /// observation (an utterance, or a presence notice), plus the
+    /// [`exclusive_period`]s and the [`addressee`]s it notifies. It
+    /// deliberately does not carry `archive::kind_message`, so a reader built
+    /// before exclusive periods never takes it for an ordinary message and
+    /// never presents it; a reader that knows them presents it to its
+    /// addressees only, and to nobody when it names none. A publisher that
+    /// cannot determine a line's audience (its read was incomplete, or the
+    /// utterance began before the period was applied) publishes it that
+    /// way, naming nobody: withheld, never shared.
+    ///
+    /// Minted with `trible genid` on 2026-12-05:
+    /// `538EECC27851E0931D600D098727D17B`.
+    #[allow(non_upper_case_globals)]
+    pub const kind_exclusive_message: Id = id_hex!("538EECC27851E0931D600D098727D17B");
+    /// Tag for a sentence finished while its speaker went on, published in an
+    /// exclusive voice notification period: a [`kind_heard_sentence`]
+    /// record's facts plus the [`exclusive_period`]s and the [`addressee`]s
+    /// it notifies, and not tagged [`kind_heard_sentence`], for the reason
+    /// [`kind_exclusive_message`] is not tagged `archive::kind_message`.
+    ///
+    /// Minted with `trible genid` on 2026-12-05:
+    /// `1F7E8A0EB73E1AA57A74A5270116BF1C`.
+    #[allow(non_upper_case_globals)]
+    pub const kind_exclusive_sentence: Id = id_hex!("1F7E8A0EB73E1AA57A74A5270116BF1C");
 }

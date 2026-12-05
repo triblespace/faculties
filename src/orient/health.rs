@@ -504,6 +504,21 @@ const NEWS_PATH_OVERDUE: Id = id_hex!("BF769540B346A0B226F41700C40ECCE5");
 ///
 /// Minted with `trible genid` on 2026-11-30.
 const HEALTH_FRESH_AGAIN: Id = id_hex!("B42E56D8B487423A77E2AB5685D2474D");
+/// Reader policy: an observer's report reads as too old once it is older than
+/// the reader's maximum age, but its staleness wakes someone only once it is
+/// older than this many maximum ages.
+///
+/// A report is a sample, and a sample can be late without anything being
+/// wrong: on 4 Dec 2026 the Mac's observer (one report a minute, against a
+/// 180 s maximum age) woke a window about fifteen times in two and a half
+/// hours with a stale line, each followed minutes later by "fresh again", and
+/// none led to an action. A real outage still arrives, one maximum age later.
+/// The recovery needs no rule of its own: "fresh again" is news only to a
+/// reader whose receipts say it was told the observer was stale
+/// ([`HealthReport::for_recipient`]), so a lateness that recovers inside this
+/// window is no news either way. Nothing is kept between renders; the
+/// dashboard says "unknown (report too old)" from one maximum age, as before.
+const STALE_NEWS_AFTER_MAX_AGES: u32 = 2;
 /// The exit reason is one line of an error chain, not a log.
 const NEWS_PATH_REASON_CHARS: usize = 400;
 
@@ -1975,6 +1990,10 @@ fn render_health(
         let age = format_age(now_key, created.1.to_tai_duration().total_nanoseconds());
         let stale_at =
             created.1 + hifitime::Duration::from_total_nanoseconds(max_age.as_nanos() as i128);
+        let stale_news_at = created.1
+            + hifitime::Duration::from_total_nanoseconds(
+                max_age.saturating_mul(STALE_NEWS_AFTER_MAX_AGES).as_nanos() as i128,
+            );
         let fresh = created.1 <= now && now < stale_at;
         let timing = if now < created.1 {
             "unknown (sample is in the future)"
@@ -1992,6 +2011,9 @@ fn render_health(
             });
         } else if now < created.1 {
             next_change = Some(next_change.map_or(created.1, |seen| seen.min(created.1)));
+        } else if now < stale_news_at {
+            // Too old to call current, not yet late enough to wake anyone.
+            next_change = Some(next_change.map_or(stale_news_at, |seen| seen.min(stale_news_at)));
         } else {
             attention.insert(AttentionEvent::Health {
                 event: report,
@@ -4298,9 +4320,10 @@ mod tests {
             .unwrap();
         let first_id = first.root().unwrap();
         f.publish(first);
-        // The fixture's reader maximum age is 60 s.
+        // The fixture's reader maximum age is 60 s; staleness is news from
+        // two of them.
         let (text, events) =
-            health_news(&mut f, reader, at(100.0)).expect("becoming stale is news");
+            health_news(&mut f, reader, at(130.0)).expect("becoming stale is news");
         assert!(text.contains("current health unknown"), "{text}");
         assert_eq!(events, vec![first_id]);
         present_health(&mut f, reader, events);
@@ -4337,7 +4360,7 @@ mod tests {
                 .record(at(0.0), [store_condition(State::Current, false)])
                 .unwrap(),
         );
-        let (_, events) = health_news(&mut f, reader, at(100.0)).expect("stale is news");
+        let (_, events) = health_news(&mut f, reader, at(130.0)).expect("stale is news");
         present_health(&mut f, reader, events);
 
         let fresh = recorder
@@ -4371,6 +4394,108 @@ mod tests {
         assert_eq!(health_news(&mut f, reader, at(450.0)), None, "said once");
     }
 
+    /// A report late by one to two reader maximum ages, that recovers before
+    /// the second one ends, wakes nobody: its staleness was never said, so its
+    /// recovery is not news either.
+    #[test]
+    fn a_report_late_by_less_than_two_maximum_ages_that_recovers_is_no_news() {
+        let mut f = Fixture::new();
+        let mut recorder = Recorder::new(f.signer.verifying_key());
+        let reader = *fucid();
+        f.publish(
+            recorder
+                .record(at(0.0), [store_condition(State::Current, false)])
+                .unwrap(),
+        );
+        // The fixture's reader maximum age is 60 s: the report reads as too old
+        // from 60 s, and its staleness is said from 120 s.
+        for observed in [60.0, 90.0, 119.0] {
+            assert_eq!(
+                health_news(&mut f, reader, at(observed)),
+                None,
+                "late by less than two maximum ages is no news (observed at {observed})"
+            );
+        }
+        assert_eq!(
+            f.observe_at(at(90.0)).attention().next_change,
+            Some(at(120.0)),
+            "a waiting reader wakes when the staleness becomes news"
+        );
+        f.publish(
+            recorder
+                .record(at(115.0), [store_condition(State::Current, false)])
+                .unwrap(),
+        );
+        for observed in [116.0, 150.0] {
+            assert_eq!(
+                health_news(&mut f, reader, at(observed)),
+                None,
+                "a recovery nobody was told of a staleness for is no news (observed at {observed})"
+            );
+        }
+    }
+
+    /// Stale past two reader maximum ages is said once, and the recovery that
+    /// follows it once.
+    #[test]
+    fn a_report_stale_past_two_maximum_ages_is_said_once_and_so_is_its_recovery() {
+        let mut f = Fixture::new();
+        let mut recorder = Recorder::new(f.signer.verifying_key());
+        let reader = *fucid();
+        let first = recorder
+            .record(at(0.0), [store_condition(State::Current, false)])
+            .unwrap();
+        let first_id = first.root().unwrap();
+        f.publish(first);
+        assert_eq!(health_news(&mut f, reader, at(100.0)), None);
+        let (text, events) =
+            health_news(&mut f, reader, at(120.0)).expect("stale past two maximum ages is news");
+        assert!(text.contains("current health unknown"), "{text}");
+        assert_eq!(events, vec![first_id], "{text}");
+        present_health(&mut f, reader, events);
+        for observed in [130.0, 200.0] {
+            assert_eq!(
+                health_news(&mut f, reader, at(observed)),
+                None,
+                "said once (observed at {observed})"
+            );
+        }
+
+        f.publish(
+            recorder
+                .record(at(250.0), [store_condition(State::Current, false)])
+                .unwrap(),
+        );
+        let (text, events) = health_news(&mut f, reader, at(255.0)).expect("fresh again is news");
+        assert!(text.contains("fresh again"), "{text}");
+        assert_eq!(events.len(), 1, "{text}");
+        present_health(&mut f, reader, events);
+        assert_eq!(health_news(&mut f, reader, at(260.0)), None, "said once");
+    }
+
+    /// The dashboard is not part of the grace: from one maximum age a report
+    /// reads as too old, whether or not its staleness is news yet.
+    #[test]
+    fn the_dashboard_reads_a_report_as_too_old_from_one_maximum_age() {
+        let mut f = Fixture::new();
+        let mut recorder = Recorder::new(f.signer.verifying_key());
+        f.publish(
+            recorder
+                .record(at(0.0), [store_condition(State::Current, false)])
+                .unwrap(),
+        );
+        let early = f.observe_at(at(59.0)).report();
+        assert!(early.text.contains("ago: fresh"), "{}", early.text);
+        for observed in [60.0, 90.0, 119.0, 150.0] {
+            let shown = f.observe_at(at(observed)).report();
+            assert!(
+                shown.text.contains("unknown (report too old)"),
+                "observed at {observed}: {}",
+                shown.text
+            );
+        }
+    }
+
     #[test]
     fn health_state_news_is_per_reader() {
         // Two recipients under one signer: receipts name their recipient, so
@@ -4388,10 +4513,10 @@ mod tests {
         // A reader that was never told of anything is not told "fresh".
         assert_eq!(health_news(&mut f, first, at(10.0)), None);
 
-        let (_, events) = health_news(&mut f, first, at(100.0)).expect("stale is news");
+        let (_, events) = health_news(&mut f, first, at(130.0)).expect("stale is news");
         present_health(&mut f, first, events);
-        assert_eq!(health_news(&mut f, first, at(110.0)), None);
-        let (_, events) = health_news(&mut f, second, at(110.0))
+        assert_eq!(health_news(&mut f, first, at(140.0)), None);
+        let (_, events) = health_news(&mut f, second, at(140.0))
             .expect("another recipient's receipt does not tell this one");
         present_health(&mut f, second, events);
 
@@ -4471,7 +4596,18 @@ mod tests {
         );
 
         // Same stored records and resident targets: time is the only difference.
+        // Too old from one maximum age, news from two.
         let expired = f.sources.at(f.store.snapshot().unwrap(), at(60.0)).unwrap();
+        assert!(expired.snapshot.changes_since(&fresh.snapshot).is_empty());
+        let late = expired.report();
+        assert!(late.attention.is_empty());
+        assert!(late.text.contains("unknown (report too old)"));
+        assert!(late.text.contains("last sample only"));
+        assert_eq!(late.next_change, Some(at(120.0)));
+        let expired = f
+            .sources
+            .at(f.store.snapshot().unwrap(), at(120.0))
+            .unwrap();
         assert!(expired.snapshot.changes_since(&fresh.snapshot).is_empty());
         let after = expired.report();
         assert_eq!(after.attention.ids().collect::<Vec<_>>(), vec![report_id]);
@@ -4480,7 +4616,7 @@ mod tests {
         assert_eq!(after.next_change, None);
         let persona = *fucid();
         save_test_presentations(&mut f.store, &f.signer, [report_id]).unwrap();
-        let next = f.observe_at(at(100.0));
+        let next = f.observe_at(at(150.0));
         assert!(matches!(next.news(persona, &next.report()), News::Quiet));
         assert!(next.snapshot.wants().unwrap().next().is_none());
     }
@@ -4504,8 +4640,10 @@ mod tests {
         for (instant, stale, next) in [
             (59.0, false, Some(60.0)),
             (59.5, false, Some(60.0)),
-            (60.0, true, None),
-            (61.0, true, None),
+            (60.0, false, Some(120.0)),
+            (61.0, false, Some(120.0)),
+            (120.0, true, None),
+            (121.0, true, None),
             (-1.0, false, Some(0.0)),
             (0.0, false, Some(60.0)),
         ] {
@@ -5119,7 +5257,7 @@ mod tests {
             clock::point(at(1_000_000.0)).unwrap(),
         ] };
         f.publish(report);
-        let short = f.observe_at(at(90.0));
+        let short = f.observe_at(at(130.0));
         assert_eq!(short.report().attention.ids().collect::<Vec<_>>(), vec![id]);
 
         f.sources.max_age = Duration::from_secs(120);
@@ -5128,7 +5266,10 @@ mod tests {
             .at(short.snapshot.clone(), short.evaluated_at)
             .unwrap();
         assert!(long.report().attention.is_empty());
-        assert_eq!(long.report().next_change, Some(at(120.0)));
+        assert_eq!(long.report().next_change, Some(at(240.0)));
+        let fresh = f.sources.at(short.snapshot.clone(), at(100.0)).unwrap();
+        assert!(fresh.report().attention.is_empty());
+        assert_eq!(fresh.report().next_change, Some(at(120.0)));
         assert!(long.snapshot.changes_since(&short.snapshot).is_empty());
         assert_eq!(long.report().text.matches("- observer").count(), 1);
     }

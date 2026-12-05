@@ -277,7 +277,10 @@ fn decoder_rejects_bad_ids_numeric_types_duplicates_and_host_fields_without_stor
             "discord_read",
             "discord_pull",
             "discord_send",
-            "discord_channels_list"
+            "discord_channels_list",
+            "discord_exclusive_request",
+            "discord_exclusive_end",
+            "discord_exclusive_status"
         ]
     );
     for (tool, args) in [

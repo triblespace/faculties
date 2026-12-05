@@ -4,6 +4,58 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- Exclusive voice notifications (goal a5a1a746). Voice in a Discord channel
+  stays shared by default; a persona can ask for a temporary exclusive period
+  for itself: `discord exclusive request <channel> [--persona P] [--for
+  DURATION] [--wait DURATION]` (default 2h, said in the output), `end`,
+  `status`, and MCP `discord_exclusive_request` (with `wait_secs`),
+  `discord_exclusive_end`, `discord_exclusive_status`. A request is pending
+  until the `discord live` joined to the channel applies it once its hearing
+  is ready (`discord::kind_exclusive_voice_applied`, naming the period, its
+  bot user, its `discord::publisher` and when); status shows requested
+  (pending, or pending behind the period holding the channel) / active (by
+  which publisher, since when) / ended, and one period stands in a channel at
+  a time. While one is active `discord live` binds the recipients onto each
+  utterance, sentence and join/leave, as `discord::kind_exclusive_message` /
+  `kind_exclusive_sentence` (with `discord::exclusive_period`,
+  `discord::addressee` and `discord::publisher`), never
+  `archive::kind_message`, so readers built before them don't present them.
+  A line's audience is whoever held the channel over its whole span, from
+  its start to its publication: a line crossing a change of holder (into a
+  period, out of it, or from one holder to the next), or published from an
+  incomplete read, is withheld (an exclusive line naming nobody); an
+  utterance keeps the audience of its first exclusive observation and is
+  never published as an ordinary message after it. Orient presents an
+  exclusive line only to a reader named on every exclusive observation of
+  its utterance, sentences included, and only when the one publisher that
+  applied each of its periods published it; an ordinary voice line whose
+  known span (its start; a sentence's start to when it was heard) touches an
+  applied period of its channel is presented to nobody.
+  One `discord live` per guild is the supported deployment; a second
+  publisher is unsupported. Everybody else gets a requested, an applied and
+  an ended line, never content. An end record ends a period no earlier than
+  it was written. New attribute `discord::publisher`
+  (6BB13C6D2A67FF13AFD9193FA1B59428).
+
+- An agy context ends at its first compaction, or when agy reports it full,
+  and no longer at a forecast (goal 41a05e36; JP, 5 Dec 2026). The predictive
+  limit is gone: `LARGEST_STEP_SEEN` (86,616), `LAST_OUTPUT_FLOOR` (37,214),
+  the growth and output bookkeeping and the wake-read exemption, which ended
+  a 512,000-token context at 388,170. agy still compacts only at 100% of the
+  window (`COMPACT_AT`). The hooks, the feeder and settlement read the
+  context's own part of the transcript (from the byte a continued
+  conversation launched at; the hooks get it in their name,
+  `agy-tool@<from>`), and the context is over at agy's `CHECKPOINT` record,
+  at a model call that read less than the one before it (the fallback), or
+  at an agy error saying the context is full or its compaction failed. Once
+  it is over, the call's tools are refused and PreInvocation ends the run
+  before another model call; a capacity, transport or tool error ends
+  nothing. Settlement tags such runs `TAG_COMPACTED_RUN` or the new
+  `TAG_CONTEXT_FULL_RUN` (`FD408C05B074EFE92967DC564EB5AFA7`) and no longer
+  writes `life_occupancy`/`life_limit`; older runs that carry them still read
+  as ended. A conversation with any such record, or a summary anywhere in
+  its transcript, is never continued.
+
 - Posture's reads are stored-only (goal 66b1b2d0). A read goes through each
   scope's stored Rank9 index and registers, attaches, ensures and maintains
   nothing; the writers already attach and seed through `ensure_downstream`,

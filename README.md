@@ -480,6 +480,114 @@ process began and never settled (a crash between playing and recording), is
 failed with that reason instead of played. There is no spool directory; an old
 `say/`, `said/` or `failed/` in the state directory is neither read nor removed.
 
+Voice in a Discord channel is shared: what `discord live` hears there
+notifies every reader's Orient. A zooid can ask, for a while, for exclusive
+voice notifications for itself, so a conversation it is having stays in its
+own window instead of landing in every other window's context:
+
+```sh
+discord exclusive request 200000000000000201 --persona kit --for 90m --wait 30s
+discord exclusive status
+discord exclusive end 200000000000000201 --persona kit
+```
+
+(`--persona` defaults to `PERSONA`. MCP: `discord_exclusive_request` with
+`wait_secs`, `discord_exclusive_status`, `discord_exclusive_end`, each with an
+explicit `persona`.) A request names the voice channel, the requester (a
+Relations person: the zooid itself) and a required end (default 2h; the
+output says when the default was used). One period stands in a channel at a
+time: a channel with a request still standing refuses another.
+
+A request is **requested** (pending) until the `discord live` that joins the
+channel applies it: once its hearing is ready (the transcriber loaded), the
+first time it reads the request it writes an applied record naming the
+period, its bot user, its publisher id and when. Only then is the period
+**active**: `status` says so, by which publisher and since when, and
+`--wait`/`wait_secs` waits for it (and still shows any unread notes). Speak
+once it is active. Until then voice there is still shared, and others are
+told only that it was requested; a request waiting behind another holder's
+applied period is told as pending behind it, never as shared. After its end
+(or `end`) it is **ended**. Status and notices are the reader's snapshot: an
+Orient that has not yet read a later request or record says what it has.
+
+While a period is active, `discord live` publishes each utterance, each
+sentence finished while the speaker goes on, and each join or leave in that
+channel with the period and its recipient bound onto the line, as an
+exclusive message or exclusive sentence rather than an ordinary one. Orient
+notifies the requester of it and nobody else; everybody else gets one line
+when the period is requested, one when it is applied ("[voice] channel X
+notifies only P from A until T") and one once it ends (which says the channel
+"is shared again" only when no other period stands there), never what was
+said. The channel id is the name the notices give: the discord collection
+records no channel names.
+
+Which lines are whose. A line's audience is whoever held the channel over its
+whole span, from when it began to when it was published:
+
+- A line that began and was published while one applied period stood is that
+  period's recipients'. A late reader still gets only them.
+- A line whose span crosses a change of holder (it began before a period was
+  applied, or was published after the period ended, or both, A's end and B's
+  start included) is **withheld**: published as an exclusive line that names
+  nobody, so no Orient notifies anyone of it. It is never shared, never given
+  to the newcomer, and never given to the earlier holder for what was said in
+  the newcomer's time. Capture records no trustworthy end of an utterance, so
+  publication bounds the span: a final published after its holder's period
+  ended is withheld even if the words were spoken before (its sentences,
+  published in time, stay the holder's).
+- An utterance keeps the audience of its first exclusive observation: its
+  later sentences and its final are narrowed to it, and are never published
+  as ordinary messages, a restart included. Orient takes the intersection
+  over every exclusive observation of an utterance, sentences included.
+- When the publisher cannot read the whole discord collection (a foundation
+  it could not load could contain a period), it withholds every voice line
+  rather than share it. While that lasts, voice notifies nobody; `discord
+  read` still has every line.
+- What is said after a period ends, and was not begun in it, is shared.
+
+Per-line recipients protect a line's late delivery only once capture had the
+period: what `discord live` published before it applied a request (or before
+the request reached its host) was published shared, and stays so.
+
+One `discord live` per guild is the supported deployment (one service on one
+host joins the voice channel); a second publisher is unsupported. Each line
+and each applied record names its publisher: an id derived from the signing
+key of the pile it writes with, so publishers on other hosts or keys differ.
+Orient holds the deployment to that in data, never widening: an exclusive line
+is presented only when the one publisher that applied each period it names
+published it (a line from any other publisher, or in a period two publishers
+applied, notifies nobody; one whose period this reader cannot see applied yet
+waits until it can), and an ordinary voice line (utterance, sentence, join or
+leave) whose known span touches an applied period of its channel is presented
+to nobody, since that period's publisher publishes only exclusive lines there
+and withholds lines crossing its edges. The known span is when the line began
+for an utterance or a join or leave, and from its utterance's start to when
+it was heard for a sentence; an ordinary final's publication time is not in
+the data, so a stale writer's final begun before a period and published
+during it is not caught by this check (the supported publisher withholds such
+a line itself). What the data cannot show: two processes on the same host with
+the same key are one publisher to a reader, and a reader that already
+presented an ordinary line before it saw the period cannot take that back.
+What keeps that from happening is the single service unit (systemd runs one
+instance; a restart stops the old process before the new one joins), not
+anything a reader checks. Lines are matched across processes by when the
+utterance began as capture stamped it, so an independent capture of the same
+speech is a different line.
+
+What it does not change: Discord membership, `discord read` and the pile are
+the same for every reader, and the requester's own context goes into the
+Archive and journal like any other. It routes notifications, nothing else; a
+text channel, and text written in the voice channel's chat, stay shared.
+Further limits: the publisher must run a build that knows exclusive periods
+(an older one never applies a request, so it stays pending). Readers built
+before them never present an exclusive line at all (it carries no ordinary
+message or sentence tag), so the requester's Orient, MCP, spawn feeder and
+app must also be upgraded for it to receive its own lines. An utterance whose
+write fails is kept in the state directory without its audience; nothing
+replays it today, and any replay must publish it with the audience it would
+have had, never as shared. An Alarm acknowledgement spoken during an
+exclusive period does not acknowledge the alarm.
+
 The same flags work on `voice say`, `shout`, and `stream`. For a framed stream
 they apply to every sentence in that invocation. `voice_synthesize` MCP accepts
 literal `direction`, `clear_direction`, and `cfg_scale` fields alongside literal
@@ -912,6 +1020,34 @@ offers read-only `secrets_items`, `secrets_find`, `secrets_item_open`, `secrets_
 No structured MCP value-entry schema, app popup, adoption or deployment is
 included. The standalone API, format and minted marker provenance are in
 [`faculties-secrets/README.md`](faculties-secrets/README.md).
+
+### Secret requests
+
+A zooid can ask a person to fill in one structured item instead of passing a
+value through chat. `secrets request declare --label L --reason R --recipient
+P --field "API token=custom-secret" --field "Account=username?"` (MCP
+`secrets_request_declare`) publishes a request into the selected workspace's
+Secrets collection: the label, a one-line reason, the requester and recipient
+(Relations persons) and the fields in form order, each a public name, a kind
+(`username`, `password`, `url`, `notes`, `custom-text`, `custom-secret`) and
+whether it is required. A request never carries a value.
+
+The person's Erlkönig app reads `Secrets::request_form` and saves through
+`Secrets::request_fulfil`: one ordinary colony-vault item whose public label is
+the request's, with the requested fields in order and any custom fields the
+person added, plus a public fact that this version fulfils the request, in the
+same commit. Each item field privately keeps its position and whether it is
+shown concealed. Saving again returns the existing item and writes nothing.
+The app passes the field ids it showed, in order; save compares them with
+the request's current fields in the same pass that writes, so a form gone
+stale is refused rather than saved. A request declared under a workspace is
+saved only while that workspace is selected. Save also refuses a lagging view, a
+declined request, a request naming another collection, an unknown or repeated
+field and a missing required value, and no error repeats a value. There is no MCP or CLI save. Declining
+(`secrets request decline`, MCP `secrets_request_decline`) is durable; closing
+the form writes nothing and the request stays open. `secrets request pending`
+and `show` (MCP `secrets_requests_pending`, `secrets_request_show`) list open
+requests and show what became of one, including the fulfilling item ids.
 
 ### Native 1Password import
 

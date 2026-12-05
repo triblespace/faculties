@@ -140,8 +140,14 @@ pub fn start(
     std::thread::Builder::new()
         .name("discord-hearing".to_owned())
         .spawn(move || {
+            let inbox = &intake;
             let load = move || -> Result<Box<dyn Transcribe>> {
-                Ok(Box::new(voxtral::Voxtral::load(&pile)?))
+                let ear = voxtral::Voxtral::load(&pile)?;
+                // Hearing is ready: exclusive voice periods are applied only
+                // from here on, so what is heard under one is published
+                // under it ([`Work::Capturing`]).
+                let _ = inbox.send(Work::Capturing);
+                Ok(Box::new(ear))
             };
             hear(moments, voice_messages, load, channel, &intake, &unstored);
         })

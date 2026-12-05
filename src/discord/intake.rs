@@ -124,6 +124,17 @@ pub struct Intake {
     floor: u64,
     /// The bot's own user id, while it is not yet recorded.
     account: Option<String>,
+    /// The bot's own user id once known: who applies exclusive voice
+    /// periods ([`Discord::apply_exclusive_voice`]).
+    publisher: Option<String>,
+    /// The voice channel this process publishes, whose exclusive voice
+    /// periods it applies; and when it last looked.
+    exclusive_channel: Option<NonZeroU64>,
+    exclusive_checked: Option<Instant>,
+    /// Whether hearing is ready in the voice channel ([`Work::Capturing`]):
+    /// no period is applied before, so `active` never stands for a channel
+    /// whose voice this process cannot yet publish.
+    capturing: bool,
     /// Where voice messages go to be heard, with hearing on, and whose:
     /// only these authors' voice messages are heard.
     #[cfg(feature = "discord-hearing")]
@@ -157,6 +168,12 @@ pub enum Work {
     /// messages are stored, nor channels pulled (their content would be
     /// empty); utterances still are.
     NoMessages,
+    /// Nothing arrived for a while: look for exclusive voice periods to
+    /// apply.
+    ExclusiveTick,
+    /// Hearing is ready in the voice channel (its transcriber loaded):
+    /// from now on exclusive voice periods there may be applied.
+    Capturing,
 }
 
 /// What one piece of work came to.
@@ -178,6 +195,9 @@ pub enum Done {
         unstored: usize,
     },
 }
+
+/// How often an idle intake looks for exclusive voice periods to apply.
+pub const EXCLUSIVE_POLL: Duration = Duration::from_secs(1);
 
 /// The floor from which every message sent at `time` or later is read: the
 /// first Discord message id of that millisecond, less one.
@@ -209,8 +229,65 @@ impl Intake {
             directory,
             floor,
             account: None,
+            publisher: None,
+            exclusive_channel: None,
+            exclusive_checked: None,
+            capturing: false,
             #[cfg(feature = "discord-hearing")]
             voice_messages: None,
+        }
+    }
+
+    /// Apply the exclusive voice periods of `channel`, the voice channel this
+    /// process publishes: before each piece of work and at least every
+    /// [`EXCLUSIVE_POLL`] when idle, it applies the next period requested
+    /// there ([`Discord::apply_exclusive_voice`]), the first time it reads
+    /// it once hearing is ready ([`Work::Capturing`]), so a requester sees it
+    /// active before speaking and never while nothing here can publish it.
+    pub fn apply_exclusive_voice_in(&mut self, channel: NonZeroU64) {
+        self.exclusive_channel = Some(channel);
+    }
+
+    /// How long the worker may wait for work before looking for exclusive
+    /// voice periods to apply: None when it applies none.
+    fn exclusive_tick(&self) -> Option<Duration> {
+        self.exclusive_channel.map(|_| EXCLUSIVE_POLL)
+    }
+
+    /// Apply the next exclusive voice period of the channel, if it is due
+    /// (`always` for a line about to be published, which must see every
+    /// period applied first), hearing is ready and the bot's user id is
+    /// known. A failure is logged: the line is then classified by what was
+    /// applied before.
+    fn apply_exclusive(&mut self, always: bool) {
+        let (Some(channel), Some(publisher)) = (self.exclusive_channel, self.publisher.clone())
+        else {
+            return;
+        };
+        if !self.capturing {
+            return;
+        }
+        let now = Instant::now();
+        if !always
+            && self
+                .exclusive_checked
+                .is_some_and(|checked| now.duration_since(checked) < EXCLUSIVE_POLL)
+        {
+            return;
+        }
+        self.exclusive_checked = Some(now);
+        match self
+            .discord
+            .apply_exclusive_voice(&channel.to_string(), &publisher)
+        {
+            Ok(Some(period)) => eprintln!(
+                "[discord] applied exclusive voice period {period:X} in voice channel {channel}"
+            ),
+            Ok(None) => {}
+            Err(error) => eprintln!(
+                "[discord] could not apply exclusive voice periods in voice channel {channel}: \
+                 {error:#}"
+            ),
         }
     }
 
@@ -244,11 +321,23 @@ impl Intake {
     }
 
     pub fn handle(&mut self, work: Work) -> Result<Done> {
+        let line = matches!(
+            work,
+            Work::Utterance(_) | Work::Sentence(_) | Work::Presence(_)
+        );
+        self.apply_exclusive(line);
         match work {
+            Work::ExclusiveTick => Ok(Done::Recorded),
+            Work::Capturing => {
+                self.capturing = true;
+                self.apply_exclusive(true);
+                Ok(Done::Recorded)
+            }
             Work::Message(message) => self.message(message, true),
             Work::Update(message) => self.message(message, false),
             Work::Account(user) => {
                 crate::discord::validate_snowflake(&user).context("the bot's user id")?;
+                self.publisher = Some(user.clone());
                 self.account = Some(user);
                 self.record_account()?;
                 Ok(Done::Recorded)
@@ -803,18 +892,26 @@ impl Retry {
         *self = Self::default();
     }
 
-    /// The next piece of work: what arrives, or a backfill once one is due.
+    /// The next piece of work: what arrives, a backfill once one is due, or
+    /// with `tick` an [`Work::ExclusiveTick`] after that long with nothing.
     /// None once the inbox is closed.
-    fn next(&mut self, inbox: &Receiver<Work>) -> Option<Work> {
-        let Some(due) = self.due else {
-            return inbox.recv().ok();
+    fn next(&mut self, inbox: &Receiver<Work>, tick: Option<Duration>) -> Option<Work> {
+        let now = Instant::now();
+        let wait = match (self.due, tick) {
+            (None, None) => return inbox.recv().ok(),
+            (Some(due), None) => due.saturating_duration_since(now),
+            (None, Some(tick)) => tick,
+            (Some(due), Some(tick)) => due.saturating_duration_since(now).min(tick),
         };
-        match inbox.recv_timeout(due.saturating_duration_since(Instant::now())) {
+        match inbox.recv_timeout(wait) {
             Ok(work) => Some(work),
-            Err(RecvTimeoutError::Timeout) => {
-                self.due = None;
-                Some(Work::Backfill)
-            }
+            Err(RecvTimeoutError::Timeout) => match self.due {
+                Some(due) if Instant::now() >= due => {
+                    self.due = None;
+                    Some(Work::Backfill)
+                }
+                _ => Some(Work::ExclusiveTick),
+            },
             Err(RecvTimeoutError::Disconnected) => None,
         }
     }
@@ -840,7 +937,7 @@ pub fn start(mut intake: Intake) -> Worker {
         .name("discord-intake".to_owned())
         .spawn(move || {
             let mut retry = Retry::default();
-            while let Some(work) = retry.next(&inbox) {
+            while let Some(work) = retry.next(&inbox, intake.exclusive_tick()) {
                 if passing.load(Ordering::SeqCst) && matches!(work, Work::Backfill) {
                     continue;
                 }
@@ -856,6 +953,8 @@ pub fn start(mut intake: Intake) -> Worker {
                     Work::Account(user) => format!("the bot account {user}"),
                     Work::Backfill => "the backfill".to_owned(),
                     Work::NoMessages => "the end of message intake".to_owned(),
+                    Work::ExclusiveTick => "the exclusive voice periods".to_owned(),
+                    Work::Capturing => "hearing ready".to_owned(),
                     // Never what was said: only who, where, when and how much.
                     Work::Utterance(utterance) => format!(
                         "the utterance of user {} in voice channel {} at {} ms ({} characters, \
@@ -1022,6 +1121,11 @@ fn snowflake(value: &Value) -> Option<u64> {
 /// heard from a stored attachment, that attachment's id as the `.attachment`
 /// beside it, each written aside and renamed in, so none is ever half there.
 /// A failure to keep it is logged with its size, never its words.
+///
+/// What is kept carries no audience: nothing replays it today. Any future
+/// replay must publish it with the audience its line would have had then
+/// (the exclusive voice period it began in, [`crate::discord::line_audience`]),
+/// never as shared by default.
 pub fn keep_utterance(directory: &std::path::Path, utterance: &Utterance) {
     let name = format!(
         "{}-{}-{}",
@@ -2379,12 +2483,17 @@ mod tests {
         // A due backfill arrives as work when nothing else does.
         let (sender, inbox) = std::sync::mpsc::channel();
         retry.due = Some(Instant::now());
-        assert!(matches!(retry.next(&inbox), Some(Work::Backfill)));
+        assert!(matches!(retry.next(&inbox, None), Some(Work::Backfill)));
         assert_eq!(retry.due, None);
         sender.send(Work::Account("1".to_owned())).unwrap();
-        assert!(matches!(retry.next(&inbox), Some(Work::Account(_))));
+        assert!(matches!(retry.next(&inbox, None), Some(Work::Account(_))));
+        // With exclusive voice to apply, an idle wait ends in a tick.
+        assert!(matches!(
+            retry.next(&inbox, Some(Duration::from_millis(5))),
+            Some(Work::ExclusiveTick)
+        ));
         drop(sender);
-        assert!(retry.next(&inbox).is_none());
+        assert!(retry.next(&inbox, None).is_none());
     }
 
     /// Discord that takes its time: every page request waits.

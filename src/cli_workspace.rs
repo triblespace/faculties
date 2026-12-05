@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use clap::Args;
 use ed25519_dalek::VerifyingKey;
 use triblespace::core::repo::pile::{Pile, PileFile, PileSnapshot};
-use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
+use triblespace::core::repo::{BlobStoreGet, SnapshotSource, StoreRead};
 use triblespace::prelude::*;
 
 use crate::storage::Storage;
@@ -42,10 +42,41 @@ impl WorkspaceArgs {
         // changes cannot choose another bootstrap for this invocation.
         let key = crate::storage::signer_path(&pile, key.as_deref());
         let (snapshot, signer) = snapshot(&pile, Some(&key))?;
-        let selected = resolve_in(&snapshot, signer, revision)?
-            .with_context(|| format!("workspace {revision:X} is unavailable; run `faculties workspace list` and choose a current revision"))?;
+        let selected = require_revision(&snapshot, signer, revision)?;
         Ok(Storage::new(pile, Some(key)).with_workspace(selected, signer))
     }
+
+    /// Resolve a workspace on the same store the operation will use.
+    pub(crate) fn scoped<T>(
+        &self,
+        pile: PathBuf,
+        key: Option<PathBuf>,
+        operation: impl FnOnce(Storage) -> Result<T>,
+    ) -> Result<T> {
+        let Some(revision) = self.workspace else {
+            return operation(Storage::new(pile, key));
+        };
+        let key = crate::storage::signer_path(&pile, key.as_deref());
+        Storage::new(pile, Some(key)).scope(|storage| {
+            let (selected, signer) = storage.with_store(|store, signer, _| {
+                let signer = signer.verifying_key();
+                let snapshot = store
+                    .snapshot()
+                    .context("observe workspace configuration")?;
+                Ok((require_revision(&snapshot, signer, revision)?, signer))
+            })?;
+            operation(storage.clone().with_workspace(selected, signer))
+        })
+    }
+}
+
+fn require_revision<S: StoreRead>(
+    snapshot: &S,
+    signer: VerifyingKey,
+    revision: Id,
+) -> Result<workspace::Workspace> {
+    resolve_in(snapshot, signer, revision)?
+        .with_context(|| format!("workspace {revision:X} is unavailable; run `faculties workspace list` and choose a current revision"))
 }
 
 fn snapshot(pile: &Path, key: Option<&Path>) -> Result<(PileSnapshot, VerifyingKey)> {
