@@ -460,6 +460,7 @@ mod tests {
             report: "News: two\nlines π\n".to_owned(),
             claimed_at: 42,
             state: DeliveryState::Offered,
+            withdrawal: None,
         }
     }
 
@@ -564,6 +565,89 @@ mod tests {
             .settle(&a, offered.delivery, |_| panic!("released records nothing"))
             .unwrap_err();
         assert!(error.is::<ReleasedDelivery>(), "{error:#}");
+    }
+
+    /// A withdrawal is the owner's, through the entry's own binding, with
+    /// the transport's evidence kept; it ends the hold like a release but is
+    /// never one, and nothing settles or releases it afterwards.
+    #[test]
+    fn withdrawal_needs_the_owner_and_stays_distinct_from_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let persona = *ufoid();
+        let ledger = ledger(dir.path(), persona);
+        let pile = dir.path().join("x.pile");
+        let state = dir.path().join("state");
+        let a = binding(*ufoid(), persona);
+        let successor = Binding {
+            id: *ufoid(),
+            run: Some(*ufoid()),
+            ..a.clone()
+        };
+        let offered = entry(&a);
+        ledger.offer(&offered).unwrap();
+        let settled = entry(&a);
+        ledger.offer(&settled).unwrap();
+        ledger.settle(&a, settled.delivery, |_| Ok(())).unwrap();
+
+        // Another persona's owner lock is no authority over this ledger.
+        let stranger = OwnerLock::acquire(&state, &pile, *ufoid()).unwrap();
+        assert!(ledger
+            .withdraw(&stranger, &a, offered.delivery, "prepared")
+            .is_err());
+        let owner = OwnerLock::acquire(&state, &pile, persona).unwrap();
+        assert!(ledger
+            .withdraw(&owner, &successor, offered.delivery, "prepared")
+            .unwrap_err()
+            .is::<UnknownDelivery>());
+        assert!(
+            ledger.withdraw(&owner, &a, offered.delivery, "").is_err(),
+            "a withdrawal names its evidence"
+        );
+        assert!(
+            ledger
+                .withdraw(&owner, &a, settled.delivery, "prepared")
+                .is_err(),
+            "settled stays settled"
+        );
+        assert_eq!(ledger.unresolved().unwrap(), vec![offered.clone()]);
+
+        ledger
+            .withdraw(
+                &owner,
+                &a,
+                offered.delivery,
+                "spawn prepared, never handed off",
+            )
+            .unwrap();
+        ledger
+            .withdraw(
+                &owner,
+                &a,
+                offered.delivery,
+                "spawn prepared, never handed off",
+            )
+            .unwrap();
+        assert!(ledger.unresolved().unwrap().is_empty());
+        DeliveryLedger::refuse_if_held(&state, &pile, persona).unwrap();
+        let stored = ledger.get(offered.delivery).unwrap().unwrap();
+        assert_eq!(stored.state, DeliveryState::Withdrawn);
+        assert_eq!(
+            stored.withdrawal.as_deref(),
+            Some("spawn prepared, never handed off")
+        );
+        let error = ledger
+            .settle(&a, offered.delivery, |_| {
+                panic!("withdrawn records nothing")
+            })
+            .unwrap_err();
+        assert!(error.is::<WithdrawnDelivery>(), "{error:#}");
+        assert!(
+            ledger.release(&a, offered.delivery).is_err(),
+            "an operator release does not rewrite a withdrawal"
+        );
+        let file: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(ledger.file(offered.delivery)).unwrap()).unwrap();
+        assert_eq!(file["state"], "withdrawn");
     }
 
     /// A window's binding has no run: it is written as `"run": null`, reads
