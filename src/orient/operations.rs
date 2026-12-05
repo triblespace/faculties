@@ -2827,14 +2827,13 @@ fn native_discord_messages(query: &OrientQuery<'_>, addressees: &HashSet<Id>) ->
             .into_iter()
             .map(|period| (period.id, period))
             .collect();
-    // An ordinary voice line that began while an applied period stood in its
-    // channel was not published by that period's publisher, which publishes
-    // only exclusive lines there (a stale, second or pre-upgrade writer did):
-    // it is nobody's, never widened.
-    let in_period = |channel: Id, created: IntervalValue| {
-        let Some(created) = interval_key(created) else {
-            return false;
-        };
+    // An ordinary voice line any part of whose known span (from its
+    // utterance's start to when it was seen or heard) fell in an applied
+    // period of its channel was not published by that period's publisher,
+    // which publishes only exclusive lines there and withholds any line
+    // crossing the period's edges (a stale, second or pre-upgrade writer
+    // did): it is nobody's, never widened.
+    let in_period = |channel: Id, from: i128, to: i128| {
         find!(
             handle: discord_model::TextHandle,
             pattern!(query.discord, [{ channel @ discord::channel_id: ?handle }])
@@ -2842,8 +2841,18 @@ fn native_discord_messages(query: &OrientQuery<'_>, addressees: &HashSet<Id>) ->
         .any(|handle| {
             periods
                 .values()
-                .any(|period| period.channel_id == handle && period.covers(created))
+                .any(|period| period.channel_id == handle && period.touches(from, to))
         })
+    };
+    // When an utterance began, as its anchor says: the start of the span of
+    // each of its sentences.
+    let began = |utterance: Id| {
+        find!(
+            start: IntervalValue,
+            pattern!(query.discord, [{ utterance @ metadata::created_at: ?start }])
+        )
+        .filter_map(interval_key)
+        .min()
     };
     let voice_anchor = |anchor: Id| {
         presence.contains(&anchor)
@@ -2975,7 +2984,8 @@ fn native_discord_messages(query: &OrientQuery<'_>, addressees: &HashSet<Id>) ->
             && !own.contains(author)
             && !notices.contains(anchor)
             && !exclusive.contains_key(anchor)
-            && !(voice_anchor(*anchor) && in_period(*channel, *created))
+            && !(voice_anchor(*anchor)
+                && interval_key(*created).is_some_and(|at| in_period(*channel, at, at)))
             && for_reader(*channel)
     })
     .map(|(anchor, ..)| anchor)
@@ -3007,7 +3017,9 @@ fn native_discord_messages(query: &OrientQuery<'_>, addressees: &HashSet<Id>) ->
                 && !own.contains(&author)
                 && for_reader(channel)
                 && !stored(utterance)
-                && !in_period(channel, created)
+                && !interval_key(created).is_some_and(|heard| {
+                    in_period(channel, heard, heard) && began(utterance).is_some() // red stub: heard time only
+                })
         })
         .map(|(sentence, ..)| sentence),
     )
@@ -16442,9 +16454,37 @@ mod tests {
                 at(-2),
             )
             .unwrap();
+        // In another channel, a period that ended two minutes ago: a stale
+        // writer's ordinary sentence begun in it and heard after its end is
+        // still nobody's.
+        let (ended, ended_id) = crate::discord::exclusive_request_fragment(
+            OTHER_VOICE,
+            cast.kit,
+            minutes_from_now(-30),
+            minutes_from_now(-2),
+        )
+        .unwrap();
+        let facts = facts
+            + ended
+            + applied(ended_id, -30)
+            + crate::discord::sentence_fragment(
+                OTHER_VOICE,
+                SPEAKER,
+                at(-4),
+                at(-1),
+                "begun in it, heard after",
+            )
+            .unwrap()
+            + said(OTHER_VOICE, -1, "after it ended");
         for (_, text) in discord_exclusive_news(cast, facts, &readers) {
             assert!(text.contains("before it was applied"), "{text}");
-            for line in ["a stale writer's whole", "a stale writer's half", "joined"] {
+            assert!(text.contains("after it ended"), "{text}");
+            for line in [
+                "a stale writer's whole",
+                "a stale writer's half",
+                "joined",
+                "begun in it, heard after",
+            ] {
                 assert!(!text.contains(line), "{text}");
             }
         }

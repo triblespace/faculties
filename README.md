@@ -558,9 +558,14 @@ is presented only when the one publisher that applied each period it names
 published it (a line from any other publisher, or in a period two publishers
 applied, notifies nobody; one whose period this reader cannot see applied yet
 waits until it can), and an ordinary voice line (utterance, sentence, join or
-leave) that began in a channel while an applied period stood there is
-presented to nobody, since that period's publisher publishes only exclusive
-lines there. What the data cannot show: two processes on the same host with
+leave) whose known span touches an applied period of its channel is presented
+to nobody, since that period's publisher publishes only exclusive lines there
+and withholds lines crossing its edges. The known span is when the line began
+for an utterance or a join or leave, and from its utterance's start to when
+it was heard for a sentence; an ordinary final's publication time is not in
+the data, so a stale writer's final begun before a period and published
+during it is not caught by this check (the supported publisher withholds such
+a line itself). What the data cannot show: two processes on the same host with
 the same key are one publisher to a reader, and a reader that already
 presented an ordinary line before it saw the period cannot take that back.
 What keeps that from happening is the single service unit (systemd runs one

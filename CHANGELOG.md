@@ -28,8 +28,9 @@ All notable changes to this project will be documented in this file.
   never published as an ordinary message after it. Orient presents an
   exclusive line only to a reader named on every exclusive observation of
   its utterance, sentences included, and only when the one publisher that
-  applied each of its periods published it; an ordinary voice line that
-  began while an applied period stood in its channel is presented to nobody.
+  applied each of its periods published it; an ordinary voice line whose
+  known span (its start; a sentence's start to when it was heard) touches an
+  applied period of its channel is presented to nobody.
   One `discord live` per guild is the supported deployment; a second
   publisher is unsupported. Everybody else gets a requested, an applied and
   an ended line, never content. An end record ends a period no earlier than
