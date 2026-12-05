@@ -53,7 +53,10 @@ impl DriveOutput {
             .thread_name("faculty-output")
             .build()?;
         let (endpoint, send) = runtime.block_on(async {
-            let mut builder = iroh::Endpoint::builder(iroh::endpoint::presets::N0);
+            // No address lookup: the transport's endpoint ids are key
+            // handles, which pkarr cannot name, so Drive is reached at the
+            // direct address given with its id.
+            let mut builder = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal);
             if let Some(secret) = secret {
                 builder = builder.secret_key(secret);
             }

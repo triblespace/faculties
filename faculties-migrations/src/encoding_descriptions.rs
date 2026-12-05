@@ -126,6 +126,7 @@ impl Catalog {
         catalog.add::<Handle<Encrypted<RawBytes>>>();
         catalog.add::<Handle<Encrypted<SimpleArchive>>>();
         catalog.add::<Handle<Encrypted<UTF8String>>>();
+        catalog.add::<Handle<triblespace::core::signing::SigningPublicKey>>();
         // Encodings whose types this crate cannot name without a new
         // dependency: taken from the attribute that declares them.
         catalog.add_of(&*faculties::schemas::files::file::embedding);
