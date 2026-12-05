@@ -5479,23 +5479,37 @@ impl Spawn {
                 storage: storage.clone(),
                 ..self.clone()
             };
-            held.feed_held(request, out)
+            held.feed_held(request, out, None)
         })
     }
 
-    /// [`Self::feed`] for a parent that holds the agent's input, ending
-    /// once `stop` is set.
+    /// [`Self::feed`] for a parent that holds the agent's input (contract
+    /// v0, [`parent`]): it also ends once `stop` is set, which the parent
+    /// sets when its child ended or it is going, within a tenth of a second
+    /// of any wait. A claimed feeder then fences its run's custody before
+    /// it returns, so nothing of the run is handed off afterwards.
     pub fn feed_until(
         &self,
         request: &FeedRequest,
         out: &mut dyn std::io::Write,
         stop: &std::sync::atomic::AtomicBool,
     ) -> Result<FeedEnd> {
-        let _ = stop;
-        self.feed(request, out)
+        self.storage.scope(|storage| {
+            let held = Spawn {
+                storage: storage.clone(),
+                ..self.clone()
+            };
+            held.feed_held(request, out, Some(stop))
+        })
     }
 
-    fn feed_held(&self, request: &FeedRequest, out: &mut dyn std::io::Write) -> Result<FeedEnd> {
+    fn feed_held(
+        &self,
+        request: &FeedRequest,
+        out: &mut dyn std::io::Write,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<FeedEnd> {
+        let stopping = || stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::SeqCst));
         let prompt_path = self.launch.file(&request.name, "prompt");
         let prompt = std::fs::read_to_string(&prompt_path)
             .with_context(|| format!("read {}", prompt_path.display()))?;
@@ -5510,6 +5524,14 @@ impl Spawn {
         let mut started = None;
         let mut round = 0u64;
         loop {
+            if stopping() {
+                if let Some(handoff) = &handoff {
+                    handoff.close(request.run).with_context(|| {
+                        format!("zooid feed {}: fencing the run's custody", request.name)
+                    })?;
+                }
+                return Ok(FeedEnd::Stopped);
+            }
             if started.is_none() {
                 match self.run_started(request.run) {
                     Ok(found) => started = found,
@@ -5621,7 +5643,14 @@ impl Spawn {
             if request.rounds.is_some_and(|rounds| round >= rounds) {
                 return Ok(FeedEnd::Rounds);
             }
-            std::thread::sleep(request.interval);
+            let deadline = std::time::Instant::now() + request.interval;
+            loop {
+                let now = std::time::Instant::now();
+                if now >= deadline || stopping() {
+                    break;
+                }
+                std::thread::sleep((deadline - now).min(Duration::from_millis(100)));
+            }
         }
     }
 

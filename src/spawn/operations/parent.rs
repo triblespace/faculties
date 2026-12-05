@@ -3,7 +3,7 @@
 //! launches: it commits the run before any process exists
 //! ([`Spawn::commit`]), spawns the process itself from the [`ChildSpec`] the
 //! commit returns, holds the process's input and drives the claimed feeder on
-//! it ([`ChildSpec::feed_request`], [`Spawn::feed`]), reaps it, and finishes
+//! it ([`ChildSpec::feed_request`], [`Spawn::feed_until`]), reaps it, and finishes
 //! it by its run ([`Spawn::finish`]). A successor that is due comes back from
 //! the finish as a [`LaunchRequest`] for the same parent to commit and start;
 //! nothing here starts a waiter or a unit.
