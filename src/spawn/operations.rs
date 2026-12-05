@@ -7103,6 +7103,15 @@ pub fn next_context_due(
     if !context.ended() {
         return Err(format!("run {run:x} has no recorded end"));
     }
+    // A node-owned run's end is clean only as its parent reaped it: a run
+    // finished as lost or never started has neither code nor signal, and
+    // no tag it carries makes that a clean end.
+    if context.parent_owned && context.exit_code.is_empty() && context.signal.is_empty() {
+        return Err(format!(
+            "its node never reaped it ({})",
+            describe_end(context)
+        ));
+    }
     if !ended_clean(
         context,
         context.provider.iter().any(|p| p == Provider::Local.name()),
