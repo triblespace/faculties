@@ -642,6 +642,64 @@ fn run_agy_hook(
     Ok(())
 }
 
+const DELIVERY_ADAPTER_USAGE: &str = "zooid delivery-adapter deliver|lookup --data-dir DIR \
+     (the node's call: JSON on stdin, its answer on stdout), or \
+     zooid delivery-adapter open|close --data-dir DIR --run ID [--from BYTE] (custody, for scratch)";
+
+/// `zooid delivery-adapter`: the trusted adapter a node delivery profile
+/// runs ([`super::handoff`]). Parsed apart from the rest of `zooid`, before
+/// any pile is named: it opens none, reading only the profile's private
+/// recipient file, the zooid's offer sidecar and its agy transcripts.
+fn run_delivery_adapter(arguments: &[std::ffi::OsString]) -> Result<()> {
+    use super::handoff::{answer, Call, Handoff, Recipient};
+    let mut words = arguments.iter().map(|word| {
+        word.to_str()
+            .ok_or_else(|| anyhow!("{DELIVERY_ADAPTER_USAGE}"))
+    });
+    let action = words
+        .next()
+        .ok_or_else(|| anyhow!("{DELIVERY_ADAPTER_USAGE}"))??;
+    let (mut data_dir, mut run, mut from) = (None, None, None);
+    while let Some(key) = words.next() {
+        let value = words
+            .next()
+            .ok_or_else(|| anyhow!("{DELIVERY_ADAPTER_USAGE}"))??;
+        match key? {
+            "--data-dir" if data_dir.is_none() => data_dir = Some(PathBuf::from(value)),
+            "--run" if run.is_none() => {
+                run = Some(Id::from_hex(value).ok_or_else(|| anyhow!("invalid run id {value}"))?)
+            }
+            "--from" if from.is_none() => from = Some(value.parse::<u64>()?),
+            _ => bail!("{DELIVERY_ADAPTER_USAGE}"),
+        }
+    }
+    let data_dir = data_dir.ok_or_else(|| anyhow!("{DELIVERY_ADAPTER_USAGE}"))?;
+    let recipient = Recipient::load(&data_dir)?;
+    let call = match action {
+        "deliver" => Call::Deliver,
+        "lookup" => Call::Lookup,
+        "open" | "close" => {
+            let run = run.ok_or_else(|| anyhow!("{DELIVERY_ADAPTER_USAGE}"))?;
+            let handoff = Handoff::new(&recipient.state_dir, &recipient.zooid);
+            return match action {
+                "open" => handoff.open(run, from.unwrap_or(0)),
+                _ => handoff.close(run),
+            };
+        }
+        _ => bail!("{DELIVERY_ADAPTER_USAGE}"),
+    };
+    if run.is_some() || from.is_some() {
+        bail!("{DELIVERY_ADAPTER_USAGE}");
+    }
+    let mut request = Vec::new();
+    std::io::stdin()
+        .read_to_end(&mut request)
+        .context("read the node's request")?;
+    let answer = answer(&recipient, call, &request)?;
+    println!("{answer}");
+    Ok(())
+}
+
 fn spawner_or_persona(spawner: Option<String>) -> Result<String> {
     spawner
         .or_else(|| std::env::var("PERSONA").ok())
@@ -747,6 +805,13 @@ fn read_brief(source: &str) -> Result<String> {
 }
 
 pub fn run() -> Result<()> {
+    let arguments: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if arguments
+        .get(1)
+        .is_some_and(|word| word == "delivery-adapter")
+    {
+        return run_delivery_adapter(&arguments[2..]);
+    }
     let cli = Cli::parse();
     let Some(command) = cli.command else {
         Cli::command().print_help()?;

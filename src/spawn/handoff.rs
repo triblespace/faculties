@@ -209,6 +209,9 @@ struct Sidecar {
     /// Set when its producer starts ([`Handoff::open`]), cleared when its
     /// custody is fenced or it finishes ([`Handoff::close`]).
     live: Option<Id>,
+    /// Where the run in custody's part of its conversation's transcript
+    /// starts (0 for a fresh conversation, or with no run in custody).
+    from: u64,
     /// The run the idle flag is for, and whether it is idle.
     idle: Option<(Id, bool)>,
     offer: Option<Offer>,
@@ -247,6 +250,7 @@ fn encode(sidecar: &Sidecar) -> serde_json::Value {
     });
     serde_json::json!({
         "live": sidecar.live.map(hex),
+        "from": sidecar.from,
         "idle": sidecar.idle.map(|(run, idle)| serde_json::json!({ "run": hex(run), "idle": idle })),
         "offer": offer,
     })
@@ -280,7 +284,16 @@ fn decode(value: &serde_json::Value) -> Option<Sidecar> {
             },
         }),
     };
-    Some(Sidecar { live, idle, offer })
+    let from = match live {
+        Some(_) => value["from"].as_u64()?,
+        None => 0,
+    };
+    Some(Sidecar {
+        live,
+        from,
+        idle,
+        offer,
+    })
 }
 
 impl Handoff {
@@ -356,6 +369,8 @@ impl Handoff {
             };
             if let Some(existing) = &sidecar.offer {
                 if existing.delivery == offer.delivery && existing.binding == offer.binding {
+                    // Answered as it stands, custody or not: a repeat
+                    // changes nothing.
                     return Ok((standing(existing), false));
                 }
                 if matches!(
@@ -365,7 +380,13 @@ impl Handoff {
                     return Ok((Answer::Held, false));
                 }
             }
+            // Only an offer its run's producer can still hand off: one for
+            // a run not in custody could never be presented.
+            if sidecar.live != Some(offer.run) {
+                return Ok((Answer::Held, false));
+            }
             sidecar.offer = Some(Offer {
+                from: sidecar.from,
                 state: OfferState::Prepared,
                 ..offer
             });
@@ -418,14 +439,16 @@ impl Handoff {
     }
 
     /// `run` takes custody: its producers may hand off from now on, and no
-    /// other run's may. Its starting producer calls this once.
+    /// other run's may; `from` is where its part of the conversation's
+    /// transcript starts, which every offer for it is judged from. Its
+    /// starting producer calls this once.
     pub fn open(&self, run: Id, from: u64) -> Result<()> {
-        let _ = from;
         self.locked(|read| {
             let Read::Found(sidecar) = read else {
                 bail!("the offer sidecar cannot be read; nothing takes custody");
             };
             sidecar.live = Some(run);
+            sidecar.from = from;
             Ok(((), true))
         })
     }
@@ -442,6 +465,7 @@ impl Handoff {
                 return Ok(((), false));
             }
             sidecar.live = None;
+            sidecar.from = 0;
             Ok(((), true))
         })
     }
@@ -575,8 +599,58 @@ impl Recipient {
     /// directory and the file give nothing to group or others), the file a
     /// regular file, every path absolute, the zooid a plain name.
     pub fn load(data_dir: &FsPath) -> Result<Self> {
-        let _ = data_dir;
-        bail!("not yet")
+        use std::os::unix::fs::MetadataExt as _;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        let private = |path: &FsPath, dir: bool| -> Result<()> {
+            let meta = std::fs::symlink_metadata(path)
+                .with_context(|| format!("inspect {}", path.display()))?;
+            let kind = if dir { meta.is_dir() } else { meta.is_file() };
+            if !kind || meta.uid() != me || meta.mode() & 0o077 != 0 {
+                bail!("{} is not private to this user", path.display());
+            }
+            Ok(())
+        };
+        if !data_dir.is_absolute() {
+            bail!("the delivery profile directory must be absolute");
+        }
+        private(data_dir, true)?;
+        let file = data_dir.join(RECIPIENT_FILE);
+        private(&file, false)?;
+        let bytes = std::fs::read(&file).with_context(|| format!("read {}", file.display()))?;
+        let value: serde_json::Value =
+            serde_json::from_slice(&bytes).with_context(|| format!("parse {}", file.display()))?;
+        let object = value
+            .as_object()
+            .context("the recipient is not an object")?;
+        if let Some(key) = object
+            .keys()
+            .find(|key| !matches!(key.as_str(), "zooid" | "state_dir" | "agy_home"))
+        {
+            bail!("the recipient names an unknown field {key:?}");
+        }
+        let text = |key: &str| -> Result<&str> {
+            object
+                .get(key)
+                .and_then(|value| value.as_str())
+                .with_context(|| format!("the recipient has no {key}"))
+        };
+        let zooid = text("zooid")?;
+        if !super::agy::plain_id(zooid) {
+            bail!("the recipient's zooid {zooid:?} is not a plain name");
+        }
+        let path = |key: &str| -> Result<PathBuf> {
+            let path = PathBuf::from(text(key)?);
+            if !path.is_absolute() {
+                bail!("the recipient's {key} must be absolute");
+            }
+            Ok(path)
+        };
+        Ok(Self {
+            zooid: zooid.to_owned(),
+            state_dir: path("state_dir")?,
+            agy_home: path("agy_home")?,
+        })
     }
 }
 
@@ -592,8 +666,76 @@ pub enum Call {
 /// that is not exactly the wire's shape is an error (the node then keeps
 /// the claim held), never an answer.
 pub fn answer(recipient: &Recipient, call: Call, request: &[u8]) -> Result<serde_json::Value> {
-    let _ = (recipient, call, request);
-    bail!("not yet")
+    let value: serde_json::Value =
+        serde_json::from_slice(request).context("the request is not JSON")?;
+    let object = value.as_object().context("the request is not an object")?;
+    for key in object.keys() {
+        let known = match key.as_str() {
+            "delivery" | "binding" | "workspace" | "persona" | "run" | "conversation" => true,
+            "report" => call == Call::Deliver,
+            "predecessor" => call == Call::Lookup,
+            _ => false,
+        };
+        if !known {
+            bail!("the request names {key:?}, which a {call:?} does not carry");
+        }
+    }
+    let id = |key: &str| -> Result<Id> {
+        object
+            .get(key)
+            .and_then(|value| value.as_str())
+            .and_then(Id::from_hex)
+            .with_context(|| format!("the request's {key} is not an id"))
+    };
+    let delivery = id("delivery")?;
+    let binding = id("binding")?;
+    id("workspace")?;
+    id("persona")?;
+    let run = id("run")?;
+    let conversation = object
+        .get("conversation")
+        .and_then(|value| value.as_str())
+        .filter(|conversation| super::agy::plain_id(conversation))
+        .context("the request's conversation is not a plain name")?;
+    let handoff = Handoff::new(&recipient.state_dir, &recipient.zooid);
+    let answer = match call {
+        Call::Deliver => {
+            let report = object
+                .get("report")
+                .and_then(|value| value.as_str())
+                .filter(|report| !report.is_empty())
+                .context("a delivery carries its report")?;
+            handoff.deliver(Offer {
+                delivery,
+                binding,
+                run,
+                conversation: conversation.to_owned(),
+                from: 0,
+                report: report.to_owned(),
+                state: OfferState::Prepared,
+            })?
+        }
+        Call::Lookup => {
+            let predecessor = match object.get("predecessor") {
+                None => false,
+                Some(value) => value.as_bool().context("predecessor is not a boolean")?,
+            };
+            handoff.lookup(binding, delivery, predecessor, |offer| {
+                let path = super::agy::transcript(&recipient.agy_home, &offer.conversation)?;
+                std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))
+            })?
+        }
+    };
+    let turn = match &answer {
+        Answer::Accepted { turn } => Some(turn.as_str()),
+        _ => None,
+    };
+    Ok(serde_json::json!({
+        "delivery": hex(delivery),
+        "binding": hex(binding),
+        "status": answer.status(),
+        "turn": turn,
+    }))
 }
 
 #[cfg(test)]
