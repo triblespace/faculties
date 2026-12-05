@@ -3018,7 +3018,7 @@ fn native_discord_messages(query: &OrientQuery<'_>, addressees: &HashSet<Id>) ->
                 && for_reader(channel)
                 && !stored(utterance)
                 && !interval_key(created).is_some_and(|heard| {
-                    in_period(channel, heard, heard) && began(utterance).is_some() // red stub: heard time only
+                    in_period(channel, began(utterance).unwrap_or(heard).min(heard), heard)
                 })
         })
         .map(|(sentence, ..)| sentence),
