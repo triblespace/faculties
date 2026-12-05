@@ -20,6 +20,7 @@ pub mod continuation;
 pub mod cover;
 pub mod declaration;
 pub mod drive_task;
+pub mod handoff;
 mod hosted;
 pub mod lived;
 pub mod mcp;

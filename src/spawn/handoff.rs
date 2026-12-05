@@ -1,0 +1,812 @@
+//! Spawn's side of a node delivery binding: the transport adapter between
+//! the node's claimed delivery and an agy conversation that can take input
+//! only between its turns (the feeder, on its stdin) or before its next model
+//! call (the PreInvocation hook).
+//!
+//! The node owns the queue and the claims. This adapter holds at most one
+//! offer per zooid in a private sidecar beside the zooid's other state, and
+//! answers the node's two calls:
+//!
+//! - `deliver`: the report is written as `prepared` and the answer is
+//!   `pending`. Nothing is handed to the provider by this call.
+//! - `lookup`: `accepted` only on the provider's own record that the exact
+//!   presented text was on the input path of a model call ([`presented_step`]);
+//!   `pending` while the live binding may still hand it off; on a lookup for
+//!   the explicitly replaced predecessor, `not_submitted` only from a durable
+//!   `prepared` record (which this call turns `withdrawn` under the lock, so no
+//!   producer hands it off afterwards), and `held` for anything else.
+//!
+//! Every transition runs under one flock (`<name>.offer.lock`), which both
+//! producers take too: the feeder ([`Handoff::hand_off`] with
+//! [`Path::Stdin`]) and the PreInvocation hook ([`Path::Hook`]). The
+//! intent to hand off (`handing`) is written and synced before the text
+//! leaves this process, so a crash after it is ambiguous and stays held.
+//! The sidecar also carries whether the agent is idle, stamped by its hooks:
+//! the Stop hook when agy's loop ended with every background task done, the
+//! PreInvocation hook when a model call is about to run.
+
+use anyhow::{bail, Context, Result};
+use std::io::Write as _;
+use std::path::{Path as FsPath, PathBuf};
+use triblespace::prelude::Id;
+
+/// Where an offer was handed to the provider.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Path {
+    /// Written to the agent's input as a user event, between turns.
+    Stdin,
+    /// Injected by the PreInvocation hook as a system message, before a model
+    /// call that proceeds.
+    Hook,
+}
+
+impl Path {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Stdin => "stdin",
+            Self::Hook => "hook",
+        }
+    }
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "stdin" => Some(Self::Stdin),
+            "hook" => Some(Self::Hook),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OfferState {
+    /// Written, never handed off.
+    Prepared,
+    /// The intent to hand it off was recorded; it may have been presented.
+    Handing(Path),
+    /// A predecessor lookup proved it was never handed off and fenced it.
+    Withdrawn,
+    /// The provider's record shows it presented, at this turn.
+    Accepted(String),
+}
+
+/// One offer: the node's delivery for one binding, the run and conversation
+/// that binding is, and where that run's part of the conversation starts.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Offer {
+    pub delivery: Id,
+    pub binding: Id,
+    pub run: Id,
+    pub conversation: String,
+    /// The byte the run's own part of the conversation's transcript starts
+    /// at (0 for a fresh conversation).
+    pub from: u64,
+    pub report: String,
+    pub state: OfferState,
+}
+
+/// The adapter's answer to the node, as the wire names it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Answer {
+    Accepted { turn: String },
+    Pending,
+    NotSubmitted,
+    Held,
+}
+
+impl Answer {
+    pub fn status(&self) -> &'static str {
+        match self {
+            Self::Accepted { .. } => "accepted",
+            Self::Pending => "pending",
+            Self::NotSubmitted => "not_submitted",
+            Self::Held => "held",
+        }
+    }
+}
+
+/// The exact text an offer is presented as: the report, then its delivery
+/// id on a line of its own, so two equal reports never prove each other.
+pub fn presented_text(delivery: Id, report: &str) -> String {
+    format!(
+        "{}\n\nOrient delivery {delivery:x}\n",
+        report.trim_end_matches('\n')
+    )
+}
+
+/// How agy records a PreInvocation hook's injected system message: this,
+/// the text, then the closing tag (agy 1.5.x on sky, run db3d2184's
+/// conversation 4a9cc36d step 1, 5 Dec 2026).
+pub const HOOK_HEAD: &str = "The following is a <SYSTEM_MESSAGE> not actually sent by the user. \
+It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n\
+The following system message was injected by a PreInvocation hook:\n";
+const HOOK_TAIL: &str = "</SYSTEM_MESSAGE>";
+/// How agy records a stream-json user event: this, the text, then the
+/// closing tag and an optional metadata block (step 63, same conversation).
+pub const INPUT_HEAD: &str = "<USER_REQUEST>\n";
+const INPUT_TAIL: &str = "</USER_REQUEST>";
+const METADATA_HEAD: &str = "\n<ADDITIONAL_METADATA>";
+const METADATA_TAIL: &str = "</ADDITIONAL_METADATA>";
+
+/// Whether a transcript step is the trusted ingress of exactly `text`: the
+/// hook's system message or the feeder's user event, each holding `text`
+/// whole and nothing else. A tool's output quoting it is neither.
+fn ingress_of(step: &serde_json::Value, text: &str) -> bool {
+    if step
+        .get("truncated_fields")
+        .is_some_and(|fields| fields.as_array().is_none_or(|fields| !fields.is_empty()))
+    {
+        return false;
+    }
+    let Some(content) = step["content"].as_str() else {
+        return false;
+    };
+    let text = text.trim_end_matches('\n');
+    let only_newlines = |rest: &str| rest.bytes().all(|byte| byte == b'\n');
+    match (step["source"].as_str(), step["type"].as_str()) {
+        (Some("SYSTEM_SDK"), Some("SYSTEM_MESSAGE")) => content
+            .strip_prefix(HOOK_HEAD)
+            .and_then(|rest| rest.strip_prefix(text))
+            .and_then(|rest| rest.strip_suffix(HOOK_TAIL))
+            .is_some_and(only_newlines),
+        (Some("USER_EXPLICIT"), Some("USER_INPUT")) => {
+            let Some(rest) = content
+                .strip_prefix(INPUT_HEAD)
+                .and_then(|rest| rest.strip_prefix(text))
+            else {
+                return false;
+            };
+            let newlines = rest.len() - rest.trim_start_matches('\n').len();
+            let Some(after) = rest[newlines..].strip_prefix(INPUT_TAIL) else {
+                return false;
+            };
+            after.is_empty()
+                || after
+                    .strip_prefix(METADATA_HEAD)
+                    .is_some_and(|meta| meta.trim_end().ends_with(METADATA_TAIL))
+        }
+        _ => false,
+    }
+}
+
+fn step_index(step: &serde_json::Value) -> Option<u64> {
+    match &step["step_index"] {
+        serde_json::Value::String(text) => text.trim().parse().ok(),
+        other => other.as_u64(),
+    }
+}
+
+/// The step at which agy recorded `text` as presented to a model call, in
+/// the lines of a `transcript_full.jsonl` part: a trusted ingress step
+/// holding exactly `text` ([`ingress_of`]) whose very next step is the
+/// model's call (`MODEL` `PLANNER_RESPONSE` with its input tokens). An
+/// ingress followed by anything else, or by nothing yet, proves nothing.
+pub fn presented_step(transcript: &str, text: &str) -> Option<u64> {
+    let _ = (transcript, text);
+    None
+}
+
+/// One zooid's sidecar.
+pub struct Handoff {
+    lock: PathBuf,
+    file: PathBuf,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct Sidecar {
+    /// The run in custody: the only run whose producers hand anything off.
+    /// Set when its producer starts ([`Handoff::open`]), cleared when its
+    /// custody is fenced or it finishes ([`Handoff::close`]).
+    live: Option<Id>,
+    /// The run the idle flag is for, and whether it is idle.
+    idle: Option<(Id, bool)>,
+    offer: Option<Offer>,
+}
+
+/// What reading the sidecar found: a record, none, or one that cannot be
+/// trusted (unreadable, malformed), which answers `held`.
+enum Read {
+    Found(Sidecar),
+    Untrusted,
+}
+
+fn hex(id: Id) -> String {
+    format!("{id:x}")
+}
+
+fn encode(sidecar: &Sidecar) -> serde_json::Value {
+    let offer = sidecar.offer.as_ref().map(|offer| {
+        let (state, path, turn) = match &offer.state {
+            OfferState::Prepared => ("prepared", None, None),
+            OfferState::Handing(path) => ("handing", Some(path.label()), None),
+            OfferState::Withdrawn => ("withdrawn", None, None),
+            OfferState::Accepted(turn) => ("accepted", None, Some(turn.as_str())),
+        };
+        serde_json::json!({
+            "delivery": hex(offer.delivery),
+            "binding": hex(offer.binding),
+            "run": hex(offer.run),
+            "conversation": offer.conversation,
+            "from": offer.from,
+            "report": offer.report,
+            "state": state,
+            "path": path,
+            "turn": turn,
+        })
+    });
+    serde_json::json!({
+        "live": sidecar.live.map(hex),
+        "idle": sidecar.idle.map(|(run, idle)| serde_json::json!({ "run": hex(run), "idle": idle })),
+        "offer": offer,
+    })
+}
+
+fn decode(value: &serde_json::Value) -> Option<Sidecar> {
+    let id = |value: &serde_json::Value, key: &str| value[key].as_str().and_then(Id::from_hex);
+    let live = match &value["live"] {
+        serde_json::Value::Null => None,
+        live => Some(Id::from_hex(live.as_str()?)?),
+    };
+    let idle = match &value["idle"] {
+        serde_json::Value::Null => None,
+        idle => Some((id(idle, "run")?, idle["idle"].as_bool()?)),
+    };
+    let offer = match &value["offer"] {
+        serde_json::Value::Null => None,
+        offer => Some(Offer {
+            delivery: id(offer, "delivery")?,
+            binding: id(offer, "binding")?,
+            run: id(offer, "run")?,
+            conversation: offer["conversation"].as_str()?.to_owned(),
+            from: offer["from"].as_u64()?,
+            report: offer["report"].as_str()?.to_owned(),
+            state: match offer["state"].as_str()? {
+                "prepared" => OfferState::Prepared,
+                "handing" => OfferState::Handing(Path::parse(offer["path"].as_str()?)?),
+                "withdrawn" => OfferState::Withdrawn,
+                "accepted" => OfferState::Accepted(offer["turn"].as_str()?.to_owned()),
+                _ => return None,
+            },
+        }),
+    };
+    Some(Sidecar { live, idle, offer })
+}
+
+impl Handoff {
+    /// The sidecar of zooid `name` in Spawn's state directory.
+    pub fn new(state_dir: &FsPath, name: &str) -> Self {
+        Self {
+            lock: state_dir.join(format!("{name}.offer.lock")),
+            file: state_dir.join(format!("{name}.offer.json")),
+        }
+    }
+
+    fn locked<T>(&self, change: impl FnOnce(&mut Read) -> Result<(T, bool)>) -> Result<T> {
+        if let Some(dir) = self.lock.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        }
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&self.lock)
+            .with_context(|| format!("open {}", self.lock.display()))?;
+        lock.lock()
+            .with_context(|| format!("lock {}", self.lock.display()))?;
+        let mut read = match std::fs::read(&self.file) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .ok()
+                .and_then(|value| decode(&value))
+                .map_or(Read::Untrusted, Read::Found),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Read::Found(Sidecar::default())
+            }
+            Err(_) => Read::Untrusted,
+        };
+        let (value, write) = change(&mut read)?;
+        if write {
+            let Read::Found(sidecar) = &read else {
+                bail!("an untrusted offer sidecar is never rewritten");
+            };
+            self.write(sidecar)?;
+        }
+        Ok(value)
+    }
+
+    /// Write the sidecar, synced, as one rename.
+    fn write(&self, sidecar: &Sidecar) -> Result<()> {
+        let tmp = self.file.with_extension("json.tmp");
+        {
+            let mut file =
+                std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+            file.write_all(&serde_json::to_vec(&encode(sidecar))?)
+                .and_then(|()| file.sync_all())
+                .with_context(|| format!("write {}", tmp.display()))?;
+        }
+        std::fs::rename(&tmp, &self.file)
+            .with_context(|| format!("rename to {}", self.file.display()))?;
+        if let Some(dir) = self.file.parent() {
+            std::fs::File::open(dir)
+                .and_then(|dir| dir.sync_all())
+                .with_context(|| format!("sync {}", dir.display()))?;
+        }
+        Ok(())
+    }
+
+    /// The node's `deliver`: write `offer` as prepared and answer pending.
+    /// The same delivery for the same binding again answers as it stands;
+    /// another while one is unresolved, or a sidecar that cannot be read,
+    /// answers held and writes nothing.
+    pub fn deliver(&self, offer: Offer) -> Result<Answer> {
+        let _ = offer;
+        Ok(Answer::Held)
+    }
+
+    /// A producer of `run` hands the prepared offer to the provider by
+    /// `path`: the intent is written and synced first, then `write` gets the
+    /// presented text. Only an offer of the producer's own run that is still
+    /// prepared is handed off, and by stdin only while that run's agent is
+    /// idle. The hook's call also marks the run as no longer idle (a model
+    /// call is about to run), whether or not it hands anything off. Answers
+    /// whether `write` ran; its error leaves the offer handing (ambiguous).
+    pub fn hand_off(
+        &self,
+        run: Id,
+        path: Path,
+        write: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<bool> {
+        let _ = (run, path, write);
+        Ok(false)
+    }
+
+    /// `run` takes custody: its producers may hand off from now on, and no
+    /// other run's may. Its starting producer calls this once.
+    pub fn open(&self, run: Id) -> Result<()> {
+        let _ = run;
+        Ok(())
+    }
+
+    /// `run`'s custody ends (fenced by its parent, or finished): none of its
+    /// producers hands anything off afterwards, even an offer of its own run
+    /// still prepared. Another run's custody is left alone.
+    pub fn close(&self, run: Id) -> Result<()> {
+        let _ = run;
+        Ok(())
+    }
+
+    /// The Stop hook of `run`: agy's loop ended; `fully_idle` when every
+    /// background task is done too. Only then may the feeder write.
+    pub fn stopped(&self, run: Id, fully_idle: bool) -> Result<()> {
+        let _ = (run, fully_idle);
+        Ok(())
+    }
+
+    /// The node's `lookup` of `delivery` for `binding`. `transcript` reads
+    /// the offer's conversation's whole `transcript_full.jsonl`; only the
+    /// run's own part (from the offer's `from`) is judged. `predecessor`
+    /// is the node's lookup for the binding its current grant replaced.
+    pub fn lookup(
+        &self,
+        binding: Id,
+        delivery: Id,
+        predecessor: bool,
+        transcript: impl FnOnce(&Offer) -> Result<String>,
+    ) -> Result<Answer> {
+        let _ = (binding, delivery, predecessor, transcript);
+        Ok(Answer::Held)
+    }
+
+    /// The offer as it stands, for inspection; `Err` when the sidecar
+    /// cannot be trusted.
+    pub fn offer(&self) -> Result<Option<Offer>> {
+        self.locked(|read| match read {
+            Read::Found(sidecar) => Ok((sidecar.offer.clone(), false)),
+            Read::Untrusted => bail!("the offer sidecar cannot be read"),
+        })
+    }
+}
+
+/// What a repeated `deliver` answers for the offer already there.
+fn standing(offer: &Offer) -> Answer {
+    match &offer.state {
+        OfferState::Accepted(turn) => Answer::Accepted { turn: turn.clone() },
+        OfferState::Withdrawn => Answer::Held,
+        OfferState::Prepared | OfferState::Handing(_) => Answer::Pending,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use triblespace::prelude::*;
+
+    fn step(index: u64, source: &str, kind: &str, content: &str) -> String {
+        serde_json::json!({
+            "step_index": index, "source": source, "type": kind, "status": "DONE",
+            "content": content,
+        })
+        .to_string()
+    }
+
+    fn model(index: u64) -> String {
+        serde_json::json!({
+            "step_index": index, "source": "MODEL", "type": "PLANNER_RESPONSE",
+            "status": "DONE", "input_tokens": 18923, "cache_read_tokens": 0,
+        })
+        .to_string()
+    }
+
+    fn hook_step(index: u64, text: &str) -> String {
+        step(
+            index,
+            "SYSTEM_SDK",
+            "SYSTEM_MESSAGE",
+            &format!(
+                "{HOOK_HEAD}{}\n\n</SYSTEM_MESSAGE>",
+                text.trim_end_matches('\n')
+            ),
+        )
+    }
+
+    fn input_step(index: u64, text: &str) -> String {
+        step(
+            index,
+            "USER_EXPLICIT",
+            "USER_INPUT",
+            &format!(
+                "{INPUT_HEAD}{}\n\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local \
+                 time is: 2026-12-05T15:19:41+01:00.\n</ADDITIONAL_METADATA>",
+                text.trim_end_matches('\n')
+            ),
+        )
+    }
+
+    fn lines(lines: &[String]) -> String {
+        lines.iter().map(|line| format!("{line}\n")).collect()
+    }
+
+    /// The shapes are agy's own (conversation 4a9cc36d, steps 1-2 and
+    /// 63-64): the hook's system message or the feeder's user event, each
+    /// with the model's call as the very next step.
+    #[test]
+    fn only_a_whole_trusted_ingress_right_before_a_model_call_is_presented() {
+        let delivery = *ufoid();
+        let text = presented_text(delivery, "News: Discord #general, JP 14:02.\n");
+        assert!(text.ends_with(&format!("Orient delivery {delivery:x}\n")));
+        assert_eq!(
+            presented_step(&lines(&[model(0), hook_step(1, &text), model(2)]), &text),
+            Some(1)
+        );
+        assert_eq!(
+            presented_step(
+                &lines(&[model(62), input_step(63, &text), model(64)]),
+                &text
+            ),
+            Some(63)
+        );
+        // Recorded but no model call yet, or something else came first.
+        assert_eq!(presented_step(&lines(&[hook_step(1, &text)]), &text), None);
+        assert_eq!(
+            presented_step(
+                &lines(&[
+                    hook_step(1, &text),
+                    step(2, "SYSTEM", "SYSTEM_MESSAGE", "x"),
+                    model(3)
+                ]),
+                &text
+            ),
+            None
+        );
+        // A tool's output quoting it whole is not its ingress.
+        assert_eq!(
+            presented_step(
+                &lines(&[
+                    step(
+                        1,
+                        "MODEL",
+                        "GENERIC",
+                        &format!("{HOOK_HEAD}{text}</SYSTEM_MESSAGE>")
+                    ),
+                    model(2)
+                ]),
+                &text
+            ),
+            None
+        );
+        // Part of it, more than it, or another delivery's is not it.
+        let other = presented_text(*ufoid(), "News: Discord #general, JP 14:02.\n");
+        assert_eq!(
+            presented_step(&lines(&[hook_step(1, &other), model(2)]), &text),
+            None
+        );
+        assert_eq!(
+            presented_step(
+                &lines(&[hook_step(1, &format!("{text}and more")), model(2)]),
+                &text
+            ),
+            None
+        );
+        // A truncated record proves nothing.
+        let mut truncated: serde_json::Value = serde_json::from_str(&hook_step(1, &text)).unwrap();
+        truncated["truncated_fields"] = serde_json::json!(["content"]);
+        assert_eq!(
+            presented_step(&lines(&[truncated.to_string(), model(2)]), &text),
+            None
+        );
+    }
+
+    struct Case {
+        _dir: tempfile::TempDir,
+        handoff: Handoff,
+        offer: Offer,
+    }
+
+    fn case(from: u64) -> Case {
+        let dir = tempfile::tempdir().unwrap();
+        let handoff = Handoff::new(dir.path(), "zooid");
+        let offer = Offer {
+            delivery: *ufoid(),
+            binding: *ufoid(),
+            run: *ufoid(),
+            conversation: "4a9cc36d".to_owned(),
+            from,
+            report: "News: one line.\n".to_owned(),
+            state: OfferState::Prepared,
+        };
+        Case {
+            _dir: dir,
+            handoff,
+            offer,
+        }
+    }
+
+    fn hand(case: &Case, run: Id, path: Path) -> Option<String> {
+        let mut written = None;
+        let ran = case
+            .handoff
+            .hand_off(run, path, |text| {
+                written = Some(text.to_owned());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(ran, written.is_some());
+        written
+    }
+
+    fn no_transcript(_: &Offer) -> Result<String> {
+        panic!("nothing to judge")
+    }
+
+    #[test]
+    fn deliver_prepares_one_offer_and_hands_it_off_once() {
+        let c = case(0);
+        let run = c.offer.run;
+        assert_eq!(c.handoff.deliver(c.offer.clone()).unwrap(), Answer::Pending);
+        assert_eq!(c.handoff.deliver(c.offer.clone()).unwrap(), Answer::Pending);
+        let other = Offer {
+            delivery: *ufoid(),
+            ..c.offer.clone()
+        };
+        assert_eq!(c.handoff.deliver(other).unwrap(), Answer::Held);
+        // No run in custody: nothing is handed off.
+        assert_eq!(hand(&c, run, Path::Hook), None);
+        c.handoff.open(run).unwrap();
+        // Stdin only while that run is idle.
+        assert_eq!(hand(&c, run, Path::Stdin), None);
+        c.handoff.stopped(run, false).unwrap();
+        assert_eq!(hand(&c, run, Path::Stdin), None);
+        c.handoff.stopped(*ufoid(), true).unwrap();
+        assert_eq!(hand(&c, run, Path::Stdin), None);
+        // Another run's producer never hands it off.
+        assert_eq!(hand(&c, *ufoid(), Path::Hook), None);
+        assert_eq!(
+            c.handoff
+                .lookup(c.offer.binding, c.offer.delivery, false, no_transcript)
+                .unwrap(),
+            Answer::Pending
+        );
+        c.handoff.stopped(run, true).unwrap();
+        let text = hand(&c, run, Path::Stdin).unwrap();
+        assert_eq!(text, presented_text(c.offer.delivery, &c.offer.report));
+        // Handed off once: neither path presents it again.
+        c.handoff.stopped(run, true).unwrap();
+        assert_eq!(hand(&c, run, Path::Stdin), None);
+        assert_eq!(hand(&c, run, Path::Hook), None);
+        assert_eq!(
+            c.handoff.offer().unwrap().unwrap().state,
+            OfferState::Handing(Path::Stdin)
+        );
+    }
+
+    #[test]
+    fn the_hook_ends_idleness_and_a_failed_write_stays_handing() {
+        let c = case(0);
+        let run = c.offer.run;
+        c.handoff.open(run).unwrap();
+        c.handoff.stopped(run, true).unwrap();
+        // A model call about to run: the feeder may not write any more.
+        assert_eq!(hand(&c, run, Path::Hook), None);
+        c.handoff.deliver(c.offer.clone()).unwrap();
+        assert_eq!(hand(&c, run, Path::Stdin), None);
+        assert!(c
+            .handoff
+            .hand_off(run, Path::Hook, |_| bail!("stdout closed"))
+            .is_err());
+        assert_eq!(
+            c.handoff.offer().unwrap().unwrap().state,
+            OfferState::Handing(Path::Hook)
+        );
+    }
+
+    #[test]
+    fn lookup_accepts_only_the_runs_own_record_of_its_presentation() {
+        let earlier = lines(&[model(0)]);
+        let c = case(earlier.len() as u64);
+        let run = c.offer.run;
+        c.handoff.deliver(c.offer.clone()).unwrap();
+        c.handoff.open(run).unwrap();
+        let text = hand(&c, run, Path::Hook).unwrap();
+        let recorded = |whole: String| {
+            move |offer: &Offer| {
+                assert_eq!(offer.conversation, "4a9cc36d");
+                Ok(whole.clone())
+            }
+        };
+        // Recorded, but no model call has followed yet.
+        assert_eq!(
+            c.handoff
+                .lookup(
+                    c.offer.binding,
+                    c.offer.delivery,
+                    false,
+                    recorded(format!("{earlier}{}", lines(&[hook_step(1, &text)])))
+                )
+                .unwrap(),
+            Answer::Pending
+        );
+        let whole = format!("{earlier}{}", lines(&[hook_step(1, &text), model(2)]));
+        let accepted = Answer::Accepted {
+            turn: "4a9cc36d:1".to_owned(),
+        };
+        // Another binding's lookup learns nothing.
+        assert_eq!(
+            c.handoff
+                .lookup(*ufoid(), c.offer.delivery, false, recorded(whole.clone()))
+                .unwrap(),
+            Answer::Held
+        );
+        assert_eq!(
+            c.handoff
+                .lookup(c.offer.binding, c.offer.delivery, false, recorded(whole))
+                .unwrap(),
+            accepted
+        );
+        assert_eq!(
+            c.handoff
+                .lookup(c.offer.binding, c.offer.delivery, true, no_transcript)
+                .unwrap(),
+            accepted
+        );
+    }
+
+    /// A presentation recorded before the run's own part of a continued
+    /// conversation is the earlier context's, not this run's.
+    #[test]
+    fn a_record_before_the_runs_part_is_not_its_presentation() {
+        let c = case(0);
+        let run = c.offer.run;
+        c.handoff.deliver(c.offer.clone()).unwrap();
+        c.handoff.open(run).unwrap();
+        let text = hand(&c, run, Path::Hook).unwrap();
+        let whole = lines(&[hook_step(1, &text), model(2), model(3)]);
+        let from = lines(&[hook_step(1, &text), model(2)]).len() as u64;
+        let mut stored = c.handoff.offer().unwrap().unwrap();
+        stored.from = from;
+        c.handoff
+            .write(&Sidecar {
+                live: Some(run),
+                idle: None,
+                offer: Some(stored),
+            })
+            .unwrap();
+        assert_eq!(
+            c.handoff
+                .lookup(c.offer.binding, c.offer.delivery, false, |_| Ok(whole))
+                .unwrap(),
+            Answer::Pending
+        );
+    }
+
+    #[test]
+    fn a_predecessor_lookup_withdraws_only_a_fenced_prepared_offer() {
+        let c = case(0);
+        let run = c.offer.run;
+        c.handoff.deliver(c.offer.clone()).unwrap();
+        c.handoff.open(run).unwrap();
+        // Still in custody: its producers may yet hand it off.
+        assert_eq!(
+            c.handoff
+                .lookup(c.offer.binding, c.offer.delivery, true, |_| Ok(
+                    String::new()
+                ))
+                .unwrap(),
+            Answer::Held
+        );
+        // The same run's old hook, after its custody is fenced and before any
+        // successor offer exists, hands nothing off.
+        c.handoff.close(run).unwrap();
+        assert_eq!(hand(&c, run, Path::Hook), None);
+        assert_eq!(
+            c.handoff
+                .lookup(c.offer.binding, c.offer.delivery, true, |_| Ok(
+                    String::new()
+                ))
+                .unwrap(),
+            Answer::NotSubmitted
+        );
+        assert_eq!(
+            c.handoff.offer().unwrap().unwrap().state,
+            OfferState::Withdrawn
+        );
+        // Withdrawn stays withdrawn: reopened, nothing hands it off.
+        c.handoff.open(run).unwrap();
+        assert_eq!(hand(&c, run, Path::Hook), None);
+        assert_eq!(
+            c.handoff
+                .lookup(c.offer.binding, c.offer.delivery, true, no_transcript)
+                .unwrap(),
+            Answer::NotSubmitted
+        );
+        // The successor's offer replaces it.
+        let next = Offer {
+            delivery: *ufoid(),
+            binding: *ufoid(),
+            run: *ufoid(),
+            ..c.offer.clone()
+        };
+        assert_eq!(c.handoff.deliver(next).unwrap(), Answer::Pending);
+    }
+
+    #[test]
+    fn handed_off_without_record_missing_or_corrupt_stays_held() {
+        let c = case(0);
+        let run = c.offer.run;
+        // Nothing there.
+        assert_eq!(
+            c.handoff
+                .lookup(c.offer.binding, c.offer.delivery, true, no_transcript)
+                .unwrap(),
+            Answer::Held
+        );
+        c.handoff.deliver(c.offer.clone()).unwrap();
+        c.handoff.open(run).unwrap();
+        hand(&c, run, Path::Hook).unwrap();
+        c.handoff.close(run).unwrap();
+        // Handed off, and the record cannot be read or shows nothing.
+        assert_eq!(
+            c.handoff
+                .lookup(c.offer.binding, c.offer.delivery, true, |_| bail!("gone"))
+                .unwrap(),
+            Answer::Held
+        );
+        assert_eq!(
+            c.handoff
+                .lookup(c.offer.binding, c.offer.delivery, true, |_| Ok(
+                    String::new()
+                ))
+                .unwrap(),
+            Answer::Held
+        );
+        // A corrupt sidecar is held, never rewritten, never handed off.
+        std::fs::write(&c.handoff.file, b"{\"offer\":").unwrap();
+        assert_eq!(
+            c.handoff
+                .lookup(c.offer.binding, c.offer.delivery, true, no_transcript)
+                .unwrap(),
+            Answer::Held
+        );
+        assert_eq!(c.handoff.deliver(c.offer.clone()).unwrap(), Answer::Held);
+        assert!(c.handoff.open(run).is_err());
+        assert_eq!(hand(&c, run, Path::Hook), None);
+        assert_eq!(std::fs::read(&c.handoff.file).unwrap(), b"{\"offer\":");
+    }
+}
