@@ -12327,7 +12327,8 @@ mod tests {
         let mut pile: FacultyStore = FacultyStore::lazy(
             crate::storage::open_pile_strict_as(&fixture.path, fixture.signer.verifying_key())
                 .unwrap(),
-            fixture.signer.clone(),
+            triblespace_net::identity::endpoint_identity(&fixture.signer),
+            fixture.signer.verifying_key(),
             PeerConfig {
                 daemon: None,
                 provider_publication_budget: Some(0),

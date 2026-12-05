@@ -92,6 +92,7 @@ pub type FactArchive = UnionArchive<OrderedUniverse>;
 /// Local writes remain available; foreground operations never serve the pile's
 /// resident inventory or activate collection replication.
 pub type FacultyStore = triblespace_net::peer::Leech<Pile>;
+pub use triblespace_net::host::SyncDaemon;
 
 /// The live store's frozen observation with an async exact-blob reader.
 pub type FacultySnapshot = <FacultyStore as SnapshotSource>::Snapshot;
@@ -134,7 +135,7 @@ pub struct Storage {
     key: Option<PathBuf>,
     /// An application's explicit first contact, which replaces the CLI's
     /// pile-key default: `Some(None)` is no contact at all.
-    daemon: Option<Option<VerifyingKey>>,
+    daemon: Option<Option<SyncDaemon>>,
     collections: Option<Arc<CollectionRoutes>>,
     workspace: Option<Arc<crate::workspace::Workspace>>,
     expected_signer: Option<VerifyingKey>,
@@ -258,15 +259,16 @@ impl Storage {
         }
     }
 
-    /// An embedded application's explicit first contact: the key of the sync
-    /// daemon its leech dials, at the addresses that daemon recorded in the
-    /// pile's configuration, or none. Unlike CLI storage, this owner never
-    /// derives the contact from the host key, including when it is `None`.
-    /// Exact acquisitions still use one ephemeral, non-serving leech identity.
+    /// An embedded application's explicit first contact: the sync daemon its
+    /// leech dials (its endpoint handle, and the key whose configuration
+    /// records its addresses; [`sync_daemon`] makes one from the daemon's
+    /// key), or none. Unlike CLI storage, this owner never derives the
+    /// contact from the host key, including when it is `None`. Exact
+    /// acquisitions still use one ephemeral, non-serving leech identity.
     pub fn shared_with_daemon(
         pile: PathBuf,
         key: Option<PathBuf>,
-        daemon: Option<VerifyingKey>,
+        daemon: Option<SyncDaemon>,
     ) -> Self {
         Self {
             pile,
@@ -313,10 +315,11 @@ impl Storage {
         if self.local_only {
             return Ok(FacultyStore::local(open_pile_strict_as(&self.pile, host)?));
         }
-        match self.daemon {
-            Some(daemon) => lazy_store(|| open_pile_strict_as(&self.pile, host), daemon),
-            None => open_store_as(&self.pile, host),
-        }
+        let daemon = match self.daemon {
+            Some(daemon) => daemon,
+            None => configured_daemon(self.key.as_deref(), &self.pile),
+        };
+        lazy_store(|| open_pile_strict_as(&self.pile, host), daemon)
     }
 
     pub fn key_path(&self) -> Option<&Path> {
@@ -936,30 +939,52 @@ where
 /// pile's own key, when that key's file resolves (`TRIBLESPACE_KEY`, else
 /// `self.key` beside the pile); without one it has no contact.
 pub fn open_store(path: &Path) -> Result<FacultyStore> {
-    let daemon = signing_key_file::load_existing(&signing_key_file::resolve_path(None, path))
-        .ok()
-        .map(|key| key.verifying_key());
-    lazy_store(|| open_pile_strict(path), daemon)
+    lazy_store(|| open_pile_strict(path), configured_daemon(None, path))
 }
 
 /// [`open_store`] as `host`, the durable key the caller signs with: the fold
 /// believes the MERGEs `host` signed and no other key's, so the caller's own
 /// carries are believed and its reads attach its own merges. The leech's
-/// first contact is the sync daemon that runs as `host`.
+/// first contact is the pile's sync daemon as [`open_store`] finds it, from
+/// the daemon's own key file; `host` does not name it.
 pub fn open_store_as(path: &Path, host: VerifyingKey) -> Result<FacultyStore> {
-    lazy_store(|| open_pile_strict_as(path, host), Some(host))
+    lazy_store(
+        || open_pile_strict_as(path, host),
+        configured_daemon(None, path),
+    )
+}
+
+/// The sync daemon whose key is `key`, as a pile's own processes first dial
+/// it: its endpoint is the handle of the ML-DSA-44 identity the daemon
+/// configures from that key ([`triblespace_net::identity::endpoint_identity`],
+/// as `trible pile net sync` does), and its addresses are those recorded in
+/// the configuration `key` signs. The pile signer of whoever dials it plays
+/// no part.
+pub fn sync_daemon(key: &SigningKey) -> SyncDaemon {
+    SyncDaemon {
+        endpoint: triblespace_net::identity::endpoint_identity(key).endpoint_id(),
+        authority: Some(key.verifying_key()),
+    }
+}
+
+/// The daemon whose key file resolves for `pile` (`explicit`, else
+/// `TRIBLESPACE_KEY`, else `self.key` beside the pile), if one does.
+fn configured_daemon(explicit: Option<&Path>, pile: &Path) -> Option<SyncDaemon> {
+    signing_key_file::load_existing(&signing_key_file::resolve_path(explicit, pile))
+        .ok()
+        .map(|key| sync_daemon(&key))
 }
 
 /// Wrap the pile `open` returns in the foreground leech, whose one first
-/// contact is `daemon`, the key the pile's sync daemon runs as. The leech
-/// dials it at the addresses the daemon recorded in the pile's
-/// configuration, or finds it by key when there are none, and the daemon's
-/// DHT replies lead on to the providers. The leech syncs no collection and
-/// announces no providers. Its transport identity is a fresh key per process,
-/// separate from both the durable author and the daemon's endpoint.
+/// contact is `daemon`, the pile's sync daemon. The leech dials its endpoint
+/// handle at the addresses the daemon recorded in the pile's configuration,
+/// or finds it by handle when there are none, and the daemon's DHT replies
+/// lead on to the providers. The leech syncs no collection and announces no
+/// providers. Its transport identity and configuration authority are a fresh
+/// key per process, separate from both the durable author and the daemon.
 fn lazy_store(
     open: impl FnOnce() -> Result<Pile>,
-    daemon: Option<VerifyingKey>,
+    daemon: Option<SyncDaemon>,
 ) -> Result<FacultyStore> {
     use rand_core::RngCore;
     use triblespace_net::peer::PeerConfig;
@@ -970,9 +995,11 @@ fn lazy_store(
     let key = SigningKey::from_bytes(&secret);
     use zeroize::Zeroize;
     secret.zeroize();
+    let identity = triblespace_net::identity::endpoint_identity(&key);
     Ok(FacultyStore::lazy(
         open()?,
-        key,
+        identity,
+        key.verifying_key(),
         PeerConfig {
             daemon,
             provider_publication_budget: Some(0),
