@@ -1777,8 +1777,10 @@ pub enum FeedEnd {
 
 /// What a node is told by its claimed feeder ([`Spawn::feed_until_observed`]):
 /// the run, and the conversation that run's own agy named in its `init`
-/// event. `Err` when the node could not bind it: the feeder tells it again
-/// on its next read; once it returned `Ok`, never again.
+/// event. It is called outside the run's custody lock, so custody, checked
+/// when the `init` was read, may have ended by the time it runs. `Err` when
+/// the node could not bind it: the feeder tells it again on its next read;
+/// once it returned `Ok`, never again.
 pub type ConversationObserver<'a> = dyn FnMut(Id, &str) -> Result<()> + 'a;
 
 /// How far a claimed feeder got reading its run's report for agy's `init`.
@@ -1877,11 +1879,16 @@ impl InitReader {
         if let Err(error) = file.read_to_end(&mut self.buffer) {
             return InitRead::Never(format!("read {path}: {error}"));
         }
-        while let Some(end) = self.buffer[self.scanned..].iter().position(|&byte| byte == b'\n') {
+        while let Some(end) = self.buffer[self.scanned..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+        {
             let line = &self.buffer[self.scanned..self.scanned + end];
             self.scanned += end + 1;
             match super::agy::stream_start(line) {
-                super::agy::StreamStart::Init(conversation) => return InitRead::Named(conversation),
+                super::agy::StreamStart::Init(conversation) => {
+                    return InitRead::Named(conversation)
+                }
                 super::agy::StreamStart::Unnamed => {
                     return InitRead::Never("agy's init event names no usable conversation".into())
                 }
@@ -5639,8 +5646,10 @@ impl Spawn {
 
     /// [`Self::feed_until`] that also tells `observe` the conversation the
     /// run's own agy names in its `init` event, the first event a fed agy
-    /// writes, before any turn's result. Only a claimed feeder tells, only
-    /// while its run holds custody, and never once it is stopped.
+    /// writes, before any turn's result. Only a claimed feeder tells, and only
+    /// an `init` it read while its run held custody; never once it is stopped.
+    /// Custody may have ended by the time `observe` runs, so this is an
+    /// observation, not a grant: the node fences its own bind and retirement.
     pub fn feed_until_observed(
         &self,
         request: &FeedRequest,
@@ -5715,7 +5724,13 @@ impl Spawn {
                     (&handoff, in_custody, init.as_mut(), observe.as_deref_mut())
                 {
                     if !stopping()
-                        && self.observe_init(request, handoff, reader, continued.as_deref(), observe)
+                        && self.observe_init(
+                            request,
+                            handoff,
+                            reader,
+                            continued.as_deref(),
+                            observe,
+                        )
                     {
                         init = None;
                     }
