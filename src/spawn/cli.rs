@@ -345,6 +345,11 @@ enum Command {
         /// ([`INPUT_CLOSED_GRACE`]).
         #[arg(long, value_name = "PID")]
         agent: Option<u32>,
+        /// The node delivers this zooid's news: read none, hold the run's
+        /// custody of the offer sidecar, write a prepared offer only while
+        /// the agent is idle.
+        #[arg(long)]
+        claimed: bool,
     },
     /// The unit's stop-post step: record the end, message the spawner as the
     /// zooid, then retire the persona. Safe to run again after a failure: an
@@ -876,6 +881,7 @@ pub fn run() -> Result<()> {
         run,
         interval,
         agent,
+        claimed,
     } = &command
     {
         // Like a wait it lasts a context: every read opens the pile afresh.
@@ -887,6 +893,7 @@ pub fn run() -> Result<()> {
                 run,
                 interval: Duration::from_secs((*interval).max(1)),
                 rounds: None,
+                claimed: *claimed,
             },
             &mut std::io::stdout().lock(),
         )?;

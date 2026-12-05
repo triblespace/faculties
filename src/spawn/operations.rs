@@ -1736,6 +1736,10 @@ pub struct FeedRequest {
     /// Stop after this many reads (tests); `None` runs until the context is
     /// over or the agent is gone.
     pub rounds: Option<u64>,
+    /// The node delivers this zooid's news ([`super::handoff`]): the feeder
+    /// reads none, holds the run's custody of the offer sidecar for its
+    /// context, and writes a prepared offer only while the agent is idle.
+    pub claimed: bool,
 }
 
 /// Why a feeder ended.
@@ -14060,6 +14064,7 @@ mod tests {
                     run,
                     interval: Duration::from_millis(1),
                     rounds: Some(rounds),
+                    claimed: false,
                 },
                 &mut out,
             )
@@ -14139,6 +14144,79 @@ mod tests {
             .unwrap()
             .iter()
             .any(|m| m.id == shown));
+    }
+
+    /// A claimed feeder (the node delivers this zooid's news): it reads no
+    /// news, takes its run's custody of the offer sidecar once the run is
+    /// known, writes a prepared offer only once the Stop hook stamped the
+    /// agent idle, and gives custody back when the context is over.
+    #[test]
+    fn a_claimed_feeder_hands_off_only_while_idle_and_ends_custody() {
+        use super::super::handoff::{presented_text, Answer, Handoff, Offer, OfferState, Path};
+        let f = fixture();
+        let mut request = named(&f, "Fed agy, claimed.", "claimed-test", true);
+        request.provider = Provider::Agy;
+        let launched = f.spawn.run(&request).unwrap();
+        let run = launched.run;
+        let news = ScriptedNews::default();
+        *news.reads.lock().unwrap() = vec![vec![item(byte_id(7), "News: old route", true)]];
+        let spawn = f.spawn.clone().with_news(Arc::new(news));
+        let claimed = |rounds| {
+            let mut out = Vec::new();
+            let end = spawn
+                .feed(
+                    &FeedRequest {
+                        name: "claimed-test".to_owned(),
+                        run,
+                        interval: Duration::from_millis(1),
+                        rounds: Some(rounds),
+                        claimed: true,
+                    },
+                    &mut out,
+                )
+                .unwrap();
+            (end, fed_texts(&out))
+        };
+        let handoff = Handoff::new(&f.spawn.launch.state_dir, "claimed-test");
+        let (end, texts) = claimed(1);
+        assert_eq!(end, FeedEnd::Rounds);
+        assert_eq!(texts.len(), 1, "the prompt only, no news: {texts:?}");
+        assert_eq!(handoff.custody().unwrap(), Some(run));
+        let offer = Offer {
+            delivery: byte_id(11),
+            binding: byte_id(12),
+            run,
+            conversation: "c-now".to_owned(),
+            from: 0,
+            report: "News: JP on Discord.\n".to_owned(),
+            state: OfferState::Prepared,
+        };
+        assert_eq!(handoff.deliver(offer.clone()).unwrap(), Answer::Pending);
+        // Not idle yet: the PreInvocation hook may still present it.
+        let (_, texts) = claimed(2);
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        handoff.stopped(run, true).unwrap();
+        let (_, texts) = claimed(2);
+        assert_eq!(
+            texts[1..],
+            [presented_text(offer.delivery, &offer.report)],
+            "once: {texts:?}"
+        );
+        assert_eq!(
+            handoff.offer().unwrap().unwrap().state,
+            OfferState::Handing(Path::Stdin)
+        );
+        // The context is over: custody ends with it.
+        let home = agy_home_of(&f, "claimed-test");
+        agy_transcript(
+            &home,
+            "c-now",
+            &[agy_line(0, 0), agy_line(1, 450_000), agy_line(2, SUMMARY)],
+            "",
+        );
+        let (end, _) = claimed(3);
+        assert_eq!(end, FeedEnd::ContextOver);
+        assert_eq!(handoff.custody().unwrap(), None);
     }
 
     /// A news source that records whether each read was given a store
@@ -14232,6 +14310,7 @@ mod tests {
                     run: launched.run,
                     interval: Duration::from_millis(1),
                     rounds: None,
+                    claimed: false,
                 },
                 &mut Closed,
             )
@@ -14689,6 +14768,7 @@ mod tests {
                     run,
                     interval: Duration::from_millis(1),
                     rounds: Some(1),
+                    claimed: false,
                 },
                 out,
             )
@@ -14861,6 +14941,7 @@ mod tests {
                     run,
                     interval: Duration::from_millis(20),
                     rounds: Some(500),
+                    claimed: false,
                 },
                 &mut out,
             )
