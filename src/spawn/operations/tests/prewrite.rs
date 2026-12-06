@@ -25,23 +25,34 @@ fn slot_request(spawner: &str, name: &str, slot: &str) -> SpawnRequest {
     }
 }
 
-/// The bytes of a commit stranded with [`strand_in`] arrive.
-fn bytes_arrive(storage: &Storage, late: &Fragment) {
+/// The bytes of a commit stranded with [`strand_in`] arrive: everything
+/// the same commit carries (its facts, metadata and attachments), as a
+/// sync would bring them.
+fn bytes_arrive(storage: &Storage, scope: Id, late: &Fragment) {
+    use triblespace::core::blob::encodings::UnknownBlob;
+    use triblespace::core::repo::memoryrepo::MemoryRepo;
+    use triblespace::core::repo::{BlobStoreGet, BlobStoreList, SnapshotSource};
     storage
-        .with_pile(|pile, _| {
-            pile.put::<blobencodings::SimpleArchive, _>(late.facts().clone())?;
-            pile.put::<blobencodings::SimpleArchive, _>(TribleSet::new())?;
+        .with_pile(|pile, signer| {
+            let source = storage.open_collection_local(pile, scope, signer.verifying_key())?;
+            let mut elsewhere = MemoryRepo::default();
+            elsewhere.commit(source, signer, late.clone())?;
+            let carried = elsewhere.snapshot().unwrap();
+            for blob in carried.blobs() {
+                let handle = blob.unwrap().handle;
+                pile.put::<UnknownBlob, _>(carried.get::<anybytes::Bytes, _>(handle).unwrap())?;
+            }
             Ok(())
         })
         .unwrap();
 }
 
 /// A Relations write, which maintains the Relations views first.
-fn maintained_past(storage: &Storage) {
+fn maintained_past(storage: &Storage, label: &str) {
     Relations::with_storage(storage.clone())
         .add(
             ProfileInput {
-                label: "agent-other".to_owned(),
+                label: label.to_owned(),
                 ..Default::default()
             },
             None,
@@ -79,7 +90,7 @@ fn a_pending_persona_read_is_attested_before_this_spawn_wrote_anything() {
     )
     .unwrap();
     let away = strand_in(&f.storage, RELATIONS_SCOPE, late.clone());
-    maintained_past(&f.storage);
+    maintained_past(&f.storage, "agent-other");
     let before = pile_bytes(&f);
 
     let error = f
@@ -96,9 +107,20 @@ fn a_pending_persona_read_is_attested_before_this_spawn_wrote_anything() {
     assert!(shown.contains(&away), "{shown}");
     assert_eq!(pile_bytes(&f), before, "the refused spawn wrote nothing");
 
-    // Asked again once the bytes are here, the same spawn writes its
-    // occurrence, once.
-    bytes_arrive(&f.storage, &late);
+    // The bytes arriving alone doesn't change the answer: a read never
+    // maintains, so the views still select the foundation as unread.
+    bytes_arrive(&f.storage, RELATIONS_SCOPE, &late);
+    let before = pile_bytes(&f);
+    let error = f
+        .spawn
+        .spawn(&slot_request("agent-cc", "steady", "first"))
+        .unwrap_err();
+    assert!(attested(&error), "{error:#}");
+    assert_eq!(pile_bytes(&f), before, "the refused spawn wrote nothing");
+
+    // Once a write has maintained the views past them, the same spawn asked
+    // again writes its occurrence, once.
+    maintained_past(&f.storage, "agent-third");
     let spawned = f
         .spawn
         .spawn(&slot_request("agent-cc", "steady", "first"))
