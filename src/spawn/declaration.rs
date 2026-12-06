@@ -1504,7 +1504,22 @@ impl Spawn {
     /// at rest is [`Spawn::despawn`]; starting a context for a declaration
     /// placed on this host is [`Spawn::realise`].
     pub fn spawn(&self, request: &SpawnRequest) -> Result<Spawned> {
-        let spawner = self.active_persona(&request.spawner)?;
+        // The persona read is the first thing this call does and is
+        // read-only: a typed pend here is attested as before any write, so a
+        // caller may ask again. Only this read: later ones may follow a
+        // rebrief, a name or a declaration this call already published.
+        let spawner = self.active_persona(&request.spawner).map_err(|error| {
+            if error
+                .downcast_ref::<crate::storage::IncompleteAttachedRead>()
+                .is_some()
+            {
+                error.context(PendingBeforeWrite {
+                    stage: "reading the spawner's persona",
+                })
+            } else {
+                error
+            }
+        })?;
         #[cfg(test)]
         if let Some(seam) = AFTER_PERSONA_READ.with(|seam| seam.borrow_mut().take()) {
             seam();
