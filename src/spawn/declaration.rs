@@ -1270,9 +1270,10 @@ pub struct Submitted {
 impl Submitted {
     pub(super) fn line(&self, name: &str) -> String {
         let state = match &self.disposition {
-            Some(Disposition::Pending) | None => {
+            Some(Disposition::Pending) => {
                 "pending: a host it is placed on starts its next context for it".to_owned()
             }
+            None => "disposition not observed yet".to_owned(),
             Some(Disposition::Superseded { by }) => {
                 format!("superseded by {by:x}; it will not start")
             }

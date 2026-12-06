@@ -1148,6 +1148,10 @@ fn a_pending_read_after_the_write_answers_the_occurrence_without_its_disposition
     let submitted = spawned.submitted.unwrap();
     assert!(!submitted.already);
     assert_eq!(submitted.disposition, None, "not observed yet");
+    // What the CLI and MCP say: no promise that a host starts it.
+    let said = submitted.line("occ-pend");
+    assert!(said.contains("disposition not observed yet"), "{said}");
+    assert!(!said.contains("starts its next context"), "{said}");
     // B's own strict read is still incomplete: the pend was real.
     assert!(is_pending(&h.b.occurrences(first.zooid).unwrap_err()));
     // Read back independently once caught up: exactly one occurrence, with
@@ -1186,6 +1190,11 @@ fn the_disposition_a_pending_read_missed_is_read_once_caught_up() {
     assert!(again.already);
     assert_eq!(again.occurrence, submitted.occurrence);
     assert_eq!(again.disposition, Some(Disposition::Pending));
+    let said = again.line("occ-later");
+    assert!(
+        said.contains("pending: a host it is placed on starts its next context"),
+        "{said}"
+    );
 }
 
 /// A pending read before anything is written still fails the call, and
