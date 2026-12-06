@@ -605,13 +605,13 @@ impl Handoff {
     }
 
     /// `read`, run while `run` holds custody and the sidecar is locked: no
-    /// other run takes custody meanwhile, and `run`'s is not fenced. `None`
-    /// when `run` does not hold it.
-    pub(crate) fn while_in_custody<T>(
-        &self,
-        run: Id,
-        read: impl FnOnce() -> T,
-    ) -> Result<Option<T>> {
+    /// other run takes custody meanwhile, and `run`'s is not fenced (its
+    /// parent's [`Self::close`] waits). `None` when `run` does not hold it.
+    /// A parent publishes what depends on the run's custody in `read`, so it
+    /// is published before the run's fence or not at all. The lock is held
+    /// while `read` runs: keep it short, and take inside it no lock whose
+    /// holder may wait for this one.
+    pub fn while_in_custody<T>(&self, run: Id, read: impl FnOnce() -> T) -> Result<Option<T>> {
         self.locked(|sidecar| match sidecar {
             Read::Found(sidecar) if sidecar.live == Some(run) => Ok((Some(read()), false)),
             Read::Found(_) => Ok((None, false)),
