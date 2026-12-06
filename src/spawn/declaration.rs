@@ -1259,7 +1259,11 @@ pub struct Submitted {
     pub under: Id,
     /// The slot was submitted before: nothing was written.
     pub already: bool,
-    /// What became of it, read after the submission.
+    /// What became of it, read after the submission. `None`: the
+    /// disposition was not observed yet. A submission this call wrote whose
+    /// read-back found the collection not yet fully indexed here returns
+    /// `None` rather than failing, so the caller still learns its occurrence
+    /// id; a later read gives the disposition.
     pub disposition: Option<Disposition>,
 }
 
@@ -1608,11 +1612,28 @@ impl Spawn {
         if let Some(seam) = AFTER_SUBMIT_WRITE.with(|seam| seam.borrow_mut().take()) {
             seam();
         }
-        let disposition = self
-            .occurrences(zooid)?
-            .into_iter()
-            .find(|occurrence| occurrence.id == id)
-            .map(|occurrence| occurrence.disposition);
+        // The disposition is read back only to inform the caller. Once this
+        // call's own publish has succeeded, a read-back that is merely
+        // incomplete (the index here has not caught up yet) must not turn a
+        // written occurrence into a failure the caller cannot tell from
+        // "nothing was written": it answers the id with the disposition not
+        // observed yet. Any other read error, and any read when nothing was
+        // written here, fails as before.
+        let disposition = match self.occurrences(zooid) {
+            Ok(occurrences) => occurrences
+                .into_iter()
+                .find(|occurrence| occurrence.id == id)
+                .map(|occurrence| occurrence.disposition),
+            Err(error)
+                if !already
+                    && error
+                        .downcast_ref::<crate::storage::IncompleteAttachedRead>()
+                        .is_some() =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
         Ok(Submitted {
             occurrence: id,
             slot,
