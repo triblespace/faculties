@@ -8,7 +8,10 @@
 //! answers the node's two calls:
 //!
 //! - `deliver`: the report is written as `prepared` and the answer is
-//!   `pending`. Nothing is handed to the provider by this call.
+//!   `pending`. Nothing is handed to the provider by this call. A new
+//!   delivery for a run whose custody was fenced is not written at all and
+//!   answers `refused_before_prepare`: this call prepared nothing, which is
+//!   not a claim that the delivery was never handed off.
 //! - `lookup`: `accepted` only on the provider's own record that the exact
 //!   presented text was on the input path of a model call ([`presented_step`]);
 //!   `pending` while the live binding may still hand it off; on a lookup for
@@ -86,10 +89,15 @@ pub struct Offer {
 /// The adapter's answer to the node, as the wire names it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Answer {
-    Accepted { turn: String },
+    Accepted {
+        turn: String,
+    },
     Pending,
     NotSubmitted,
     Held,
+    /// A `deliver` declined before anything was prepared: its run's
+    /// custody was fenced, and this call wrote nothing.
+    RefusedBeforePrepare,
 }
 
 impl Answer {
@@ -99,6 +107,7 @@ impl Answer {
             Self::Pending => "pending",
             Self::NotSubmitted => "not_submitted",
             Self::Held => "held",
+            Self::RefusedBeforePrepare => "refused_before_prepare",
         }
     }
 }
@@ -377,12 +386,28 @@ impl Handoff {
         Ok(())
     }
 
-    /// The node's `deliver`: write `offer` as prepared and answer pending,
-    /// whether or not its run is in custody (nobody hands off an offer of a
-    /// run out of custody).
-    /// The same delivery for the same binding again answers as it stands;
-    /// another while one is unresolved, or a sidecar that cannot be read,
-    /// answers held and writes nothing.
+    /// The node's `deliver`, in this order:
+    ///
+    /// 1. A sidecar that cannot be read answers held and writes nothing.
+    /// 2. The same delivery for the same binding again answers as it stands
+    ///    ([`standing`]), whether or not its run is in custody: a repeat
+    ///    changes nothing. An offer prepared while its run was in custody and
+    ///    repeated after the fence is answered here, not refused.
+    /// 3. A new delivery for a run whose custody was fenced ([`Handoff::close`])
+    ///    answers [`Answer::RefusedBeforePrepare`] and writes nothing, even
+    ///    while another run's offer is unresolved (that offer is untouched).
+    ///    A fenced run never takes custody again, so nothing this call did can
+    ///    ever be handed off. That is all the refusal proves: the sidecar holds
+    ///    one offer and no history of deliveries, so a delivery handed off
+    ///    earlier and since replaced in the slot is refused the same way. Only
+    ///    the node can know a refusal is a delivery's first dispatch.
+    ///    The sidecar keeps the newest [`FENCED_KEPT`] fenced runs; a run
+    ///    pushed out of that window is not known to be fenced and goes on to 4.
+    /// 4. Another delivery while one is unresolved (prepared or handing)
+    ///    answers held and writes nothing.
+    /// 5. Otherwise `offer` is written as prepared and answers pending,
+    ///    whether its run is in custody or yet to take it (it gets its
+    ///    offset then). Nobody hands off an offer of a run out of custody.
     pub fn deliver(&self, offer: Offer) -> Result<Answer> {
         self.locked(|read| {
             let Read::Found(sidecar) = read else {
@@ -390,21 +415,20 @@ impl Handoff {
             };
             if let Some(existing) = &sidecar.offer {
                 if existing.delivery == offer.delivery && existing.binding == offer.binding {
-                    // Answered as it stands, custody or not: a repeat
-                    // changes nothing.
                     return Ok((standing(existing), false));
                 }
-                if matches!(
+            }
+            if sidecar.fenced.contains(&offer.run) {
+                return Ok((Answer::RefusedBeforePrepare, false));
+            }
+            if sidecar.offer.as_ref().is_some_and(|existing| {
+                matches!(
                     existing.state,
                     OfferState::Prepared | OfferState::Handing(_)
-                ) {
-                    return Ok((Answer::Held, false));
-                }
+                )
+            }) {
+                return Ok((Answer::Held, false));
             }
-            // Prepared whether or not its run is in custody: a run out of
-            // custody hands nothing off, so a closed run's offer stays
-            // prepared until its successor's predecessor lookup withdraws
-            // it; a run yet to take custody gets its offset then.
             let from = if sidecar.live == Some(offer.run) {
                 sidecar.from
             } else {
@@ -1146,31 +1170,185 @@ mod tests {
         assert_eq!(c.handoff.deliver(next).unwrap(), Answer::Pending);
     }
 
-    /// Graceful rollover: the node may still deliver to a binding whose
-    /// context is over. Its offer is prepared, handed off by nobody (its run
-    /// is out of custody), and withdrawn by the successor's predecessor
-    /// lookup, never left held. An offer delivered before its run took
-    /// custody is judged from where that custody says its part starts.
+    fn sidecar_bytes(case: &Case) -> Option<Vec<u8>> {
+        std::fs::read(&case.handoff.file).ok()
+    }
+
+    /// An offer prepared while its run held custody, delivered again after
+    /// the run was fenced, answers as it stands: the repeat changes nothing.
     #[test]
-    fn an_offer_out_of_custody_is_prepared_and_never_handed_off() {
+    fn a_repeat_after_the_fence_answers_as_it_stands() {
+        let c = case(0);
+        let run = c.offer.run;
+        c.handoff.open(run, 0).unwrap();
+        assert_eq!(c.handoff.deliver(c.offer.clone()).unwrap(), Answer::Pending);
+        c.handoff.close(run).unwrap();
+        let before = sidecar_bytes(&c);
+        assert!(before.is_some());
+        assert_eq!(c.handoff.deliver(c.offer.clone()).unwrap(), Answer::Pending);
+        assert_eq!(sidecar_bytes(&c), before);
+        assert_eq!(
+            c.handoff.offer().unwrap().unwrap().state,
+            OfferState::Prepared
+        );
+    }
+
+    /// A run neither in custody nor fenced may still take custody: its
+    /// offer is prepared, as before.
+    #[test]
+    fn a_run_yet_to_take_custody_is_still_prepared() {
+        let c = case(0);
+        assert_eq!(sidecar_bytes(&c), None);
+        assert_eq!(c.handoff.deliver(c.offer.clone()).unwrap(), Answer::Pending);
+        assert!(sidecar_bytes(&c).is_some());
+        let written = c.handoff.offer().unwrap().unwrap();
+        assert_eq!(written.delivery, c.offer.delivery);
+        assert_eq!(written.state, OfferState::Prepared);
+    }
+
+    /// A new delivery for a run whose custody was fenced is refused before
+    /// anything is prepared: the sidecar is left byte for byte as it was.
+    #[test]
+    fn a_new_delivery_for_a_fenced_run_is_refused_and_writes_nothing() {
         let c = case(0);
         let run = c.offer.run;
         c.handoff.open(run, 0).unwrap();
         c.handoff.close(run).unwrap();
+        let before = sidecar_bytes(&c);
+        assert!(before.is_some());
+        assert_eq!(
+            c.handoff.deliver(c.offer.clone()).unwrap(),
+            Answer::RefusedBeforePrepare
+        );
+        assert_eq!(sidecar_bytes(&c), before);
+        assert_eq!(c.handoff.offer().unwrap(), None);
+        // Fenced without ever holding custody: refused all the same.
+        let never = case(0);
+        never.handoff.close(never.offer.run).unwrap();
+        let before = sidecar_bytes(&never);
+        assert_eq!(
+            never.handoff.deliver(never.offer.clone()).unwrap(),
+            Answer::RefusedBeforePrepare
+        );
+        assert_eq!(sidecar_bytes(&never), before);
+    }
+
+    /// The refusal comes before the one-slot check: a fenced run's new
+    /// delivery is refused, not held, and the other run's prepared offer
+    /// stays exactly as it was.
+    #[test]
+    fn a_fenced_run_is_refused_even_while_another_offer_is_prepared() {
+        let c = case(0);
+        let other = Offer {
+            delivery: *ufoid(),
+            binding: *ufoid(),
+            run: *ufoid(),
+            ..c.offer.clone()
+        };
+        c.handoff.open(other.run, 0).unwrap();
+        assert_eq!(c.handoff.deliver(other.clone()).unwrap(), Answer::Pending);
+        c.handoff.close(c.offer.run).unwrap();
+        let before = sidecar_bytes(&c);
+        assert_eq!(
+            c.handoff.deliver(c.offer.clone()).unwrap(),
+            Answer::RefusedBeforePrepare
+        );
+        assert_eq!(sidecar_bytes(&c), before);
+        let standing = c.handoff.offer().unwrap().unwrap();
+        assert_eq!(standing.delivery, other.delivery);
+        assert_eq!(standing.state, OfferState::Prepared);
+    }
+
+    /// A refusal proves only that this call wrote nothing. Here the same
+    /// delivery was presented and accepted, then a successor's offer
+    /// replaced the resolved slot: a late repeat of it is refused like a
+    /// first attempt, though it was handed off. Telling the two apart is
+    /// the node's to do; the successor's offer is untouched.
+    #[test]
+    fn a_replay_after_an_accepted_offer_was_replaced_is_refused_too() {
+        let c = case(0);
+        let run = c.offer.run;
+        c.handoff.open(run, 0).unwrap();
+        c.handoff.deliver(c.offer.clone()).unwrap();
+        let text = hand(&c, run, Path::Hook).unwrap();
+        let whole = lines(&[hook_step(1, &text), model(2)]);
+        assert!(matches!(
+            c.handoff
+                .lookup(c.offer.binding, c.offer.delivery, false, |_| Ok(whole))
+                .unwrap(),
+            Answer::Accepted { .. }
+        ));
+        c.handoff.close(run).unwrap();
+        let next = Offer {
+            delivery: *ufoid(),
+            binding: *ufoid(),
+            run: *ufoid(),
+            ..c.offer.clone()
+        };
+        c.handoff.open(next.run, 0).unwrap();
+        assert_eq!(c.handoff.deliver(next.clone()).unwrap(), Answer::Pending);
+        let before = sidecar_bytes(&c);
+        assert_eq!(
+            c.handoff.deliver(c.offer.clone()).unwrap(),
+            Answer::RefusedBeforePrepare
+        );
+        assert_eq!(sidecar_bytes(&c), before);
+        let standing = c.handoff.offer().unwrap().unwrap();
+        assert_eq!(standing.delivery, next.delivery);
+        assert_eq!(standing.state, OfferState::Prepared);
+    }
+
+    /// The sidecar keeps only the newest [`FENCED_KEPT`] fenced runs: a run
+    /// pushed out of that window is not known to be fenced, and its
+    /// delivery is prepared as for any run out of custody.
+    #[test]
+    fn a_run_beyond_the_fence_window_is_prepared_as_before() {
+        let c = case(0);
+        let run = c.offer.run;
+        c.handoff.close(run).unwrap();
+        for _ in 0..FENCED_KEPT {
+            c.handoff.close(*ufoid()).unwrap();
+        }
         assert_eq!(c.handoff.deliver(c.offer.clone()).unwrap(), Answer::Pending);
+        assert_eq!(
+            c.handoff.offer().unwrap().unwrap().state,
+            OfferState::Prepared
+        );
         assert_eq!(hand(&c, run, Path::Hook), None);
+    }
+
+    /// Graceful rollover: the node may still deliver to a binding whose
+    /// context is over. A new delivery for that fenced run is refused and
+    /// nothing is written, so nothing is there for a lookup to find: it
+    /// answers held, and the node's own record decides. (An offer prepared
+    /// before the fence is withdrawn by the successor's predecessor lookup,
+    /// as before.) An offer delivered before its run took custody is
+    /// prepared, and judged from where that custody says its part starts.
+    #[test]
+    fn a_late_offer_is_refused_and_an_early_one_is_prepared() {
+        let c = case(0);
+        let run = c.offer.run;
+        c.handoff.open(run, 0).unwrap();
+        c.handoff.close(run).unwrap();
         assert_eq!(
-            c.handoff
-                .lookup(c.offer.binding, c.offer.delivery, false, no_transcript)
-                .unwrap(),
-            Answer::Pending
+            c.handoff.deliver(c.offer.clone()).unwrap(),
+            Answer::RefusedBeforePrepare
         );
-        assert_eq!(
-            c.handoff
-                .lookup(c.offer.binding, c.offer.delivery, true, no_transcript)
-                .unwrap(),
-            Answer::NotSubmitted
-        );
+        assert_eq!(hand(&c, run, Path::Hook), None);
+        assert_eq!(c.handoff.offer().unwrap(), None);
+        for predecessor in [false, true] {
+            assert_eq!(
+                c.handoff
+                    .lookup(
+                        c.offer.binding,
+                        c.offer.delivery,
+                        predecessor,
+                        no_transcript
+                    )
+                    .unwrap(),
+                Answer::Held
+            );
+        }
 
         let early = case(0);
         let run = early.offer.run;
@@ -1373,6 +1551,15 @@ mod tests {
         assert_eq!(
             answer_of(Call::Lookup, request(&next, None, Some(true))),
             wire(&next, "not_submitted", None)
+        );
+        // A new delivery for that fenced run: refused before prepare.
+        let late = Offer {
+            delivery: *ufoid(),
+            ..next.clone()
+        };
+        assert_eq!(
+            answer_of(Call::Deliver, request(&late, Some("News: three.\n"), None)),
+            wire(&late, "refused_before_prepare", None)
         );
 
         // Not the wire's shape: an error, never an answer.
