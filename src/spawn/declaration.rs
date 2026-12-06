@@ -1250,6 +1250,40 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// [`Spawn::spawn`]'s first read, of the spawner's persona, could not
+/// complete because a foundation it selects is not readable yet (a typed
+/// [`crate::storage::IncompleteAttachedRead`], kept as this error's
+/// source). That read comes before anything the call writes, and it is
+/// read-only: this call wrote nothing, so the same spawn can be asked
+/// again. Only that read is attested. Spawn's later reads, Relations reads
+/// elsewhere and reads inside a submission keep their own errors, because
+/// a brief, a name or a declaration may already have been written by then.
+#[derive(Debug)]
+pub struct PendingBeforeWrite {
+    /// What was being read.
+    pub stage: &'static str,
+}
+
+impl std::fmt::Display for PendingBeforeWrite {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "pending before this call wrote anything ({})",
+            self.stage
+        )
+    }
+}
+
+impl std::error::Error for PendingBeforeWrite {}
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: taken and run once, right after [`Spawn::spawn`] has read
+    /// the spawner's persona and before its next read.
+    pub(crate) static AFTER_PERSONA_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// What a submission recorded, or found already there.
 #[derive(Clone, Debug)]
 pub struct Submitted {
@@ -1471,6 +1505,10 @@ impl Spawn {
     /// placed on this host is [`Spawn::realise`].
     pub fn spawn(&self, request: &SpawnRequest) -> Result<Spawned> {
         let spawner = self.active_persona(&request.spawner)?;
+        #[cfg(test)]
+        if let Some(seam) = AFTER_PERSONA_READ.with(|seam| seam.borrow_mut().take()) {
+            seam();
+        }
         let (place, host_label) = self.resolve_place(request.place)?;
         if place == Place::Rest {
             bail!("spawning places a zooid somewhere; `zooid despawn` puts one at rest");

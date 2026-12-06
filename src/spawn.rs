@@ -35,8 +35,9 @@ pub use colony::{
 };
 pub use declaration::{
     placed, workdir_root, Declaration, DeclareRequest, DeclareWish, Declared, DeclaredZooid,
-    Declaring, DespawnRequest, Despawning, LaunchWish, OccurrenceWish, Place, PlaceWish, Placed,
-    Placement, RealiseRequest, Realised, Refusal, SpawnRequest, Spawned, Standing, Submitted,
+    Declaring, DespawnRequest, Despawning, LaunchWish, OccurrenceWish, PendingBeforeWrite, Place,
+    PlaceWish, Placed, Placement, RealiseRequest, Realised, Refusal, SpawnRequest, Spawned,
+    Standing, Submitted,
 };
 pub use operations::parent::{
     ChildExit, ChildSpec, Commit, Finished, LaunchRequest, UnfinishedRun,

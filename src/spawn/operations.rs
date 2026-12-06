@@ -7869,6 +7869,7 @@ mod tests {
     mod hosted_rollover;
     mod occurrences;
     mod parented;
+    mod prewrite;
     mod signer_admission;
     mod spawn_declares;
 
