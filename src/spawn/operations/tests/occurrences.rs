@@ -1044,3 +1044,208 @@ fn a_first_context_starts_once_for_a_new_zooid_and_again_after_a_rest() {
     assert_eq!(units(&h.b_launcher), 1);
     assert_eq!(units(&h.a.launcher), 1);
 }
+
+/// Run `write` once, right after the next `submit` of this thread has written
+/// (or found its slot already there) and before it reads the disposition back.
+fn after_submit_write(write: impl FnOnce() + 'static) {
+    crate::spawn::declaration::AFTER_SUBMIT_WRITE
+        .with(|seam| *seam.borrow_mut() = Some(Box::new(write)));
+}
+
+/// Another host's commit into the Spawn collection whose signed record has
+/// reached this pile ahead of its bytes, as sync delivers records before the
+/// blobs they name. No upkeep here can attach it, so every strict read of
+/// Spawn is incomplete until the bytes arrive ([`bytes_arrive`]).
+fn record_without_bytes(storage: Storage, late: Fragment) -> impl FnOnce() + 'static {
+    move || {
+        storage
+            .with_pile(|pile, signer| {
+                let source = storage.open_collection_local(
+                    pile,
+                    DEFAULT_SCOPE_ID,
+                    signer.verifying_key(),
+                )?;
+                crate::storage::residual_fixture::strand(pile, source, signer, late)?;
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+/// The bytes of a [`record_without_bytes`] commit arrive.
+fn bytes_arrive(storage: &Storage, late: &Fragment) {
+    use triblespace::core::repo::BlobStorePut;
+    storage
+        .with_pile(|pile, _| {
+            pile.put::<blobencodings::SimpleArchive, _>(late.facts().clone())?;
+            pile.put::<blobencodings::SimpleArchive, _>(TribleSet::new())?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn slot_request(name: &str, slot: &str) -> SpawnRequest {
+    SpawnRequest {
+        brief: Some(format!("Recurring brief of {name}.")),
+        name: Some(name.to_owned()),
+        place: PlaceWish::Here,
+        declare: DeclareWish::default(),
+        spawner: "agent-cc".to_owned(),
+        occurrence: Some(OccurrenceWish {
+            slot: slot.to_owned(),
+            workdir: None,
+            reason: None,
+        }),
+    }
+}
+
+fn is_pending(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<crate::storage::IncompleteAttachedRead>()
+        .is_some()
+}
+
+/// B stands a zooid with its first slot; both hosts see everything.
+fn standing_on_b(h: &TwoHosts, name: &str) -> Spawned {
+    h.upkeep(&h.b);
+    let first = h.b.spawn(&slot_request(name, "first")).unwrap();
+    h.upkeep(&h.b);
+    first
+}
+
+/// The occurrences of `zooid` in `slot`, read once the late bytes have
+/// arrived and B has caught up.
+fn caught_up(
+    h: &TwoHosts,
+    late: &Fragment,
+    zooid: Id,
+    slot: &str,
+) -> Vec<crate::spawn::occurrence::Occurrence> {
+    bytes_arrive(&h.a.spawn.storage, late);
+    h.upkeep(&h.b);
+    h.b.occurrences(zooid)
+        .unwrap()
+        .into_iter()
+        .filter(|occurrence| occurrence.slot == vec![slot.to_owned()])
+        .collect()
+}
+
+/// A recurring slot submitted while another host's write lands right after
+/// it: the occurrence is written, so the call answers its exact id with the
+/// disposition not observed yet, instead of an error that hides the write.
+#[test]
+fn a_pending_read_after_the_write_answers_the_occurrence_without_its_disposition() {
+    let h = two_hosts();
+    let first = standing_on_b(&h, "occ-pend");
+    let late = crate::storage::residual_fixture::unrelated_fragment();
+    after_submit_write(record_without_bytes(
+        h.a.spawn.storage.clone(),
+        late.clone(),
+    ));
+    let spawned =
+        h.b.spawn(&slot_request("occ-pend", "second"))
+            .unwrap_or_else(|error| panic!("a written occurrence failed the call: {error:#}"));
+    let submitted = spawned.submitted.unwrap();
+    assert!(!submitted.already);
+    assert_eq!(submitted.disposition, None, "not observed yet");
+    // B's own strict read is still incomplete: the pend was real.
+    assert!(is_pending(&h.b.occurrences(first.zooid).unwrap_err()));
+    // Read back independently once caught up: exactly one occurrence, with
+    // the id the call answered, submitted once.
+    let written = caught_up(&h, &late, first.zooid, "second");
+    assert_eq!(written.len(), 1);
+    assert_eq!(written[0].id, submitted.occurrence);
+    assert_eq!(written[0].submitted_at.len(), 1);
+}
+
+/// Once the index catches up, a later read gives the disposition the call
+/// could not observe.
+#[test]
+fn the_disposition_a_pending_read_missed_is_read_once_caught_up() {
+    let h = two_hosts();
+    let first = standing_on_b(&h, "occ-later");
+    let late = crate::storage::residual_fixture::unrelated_fragment();
+    after_submit_write(record_without_bytes(
+        h.a.spawn.storage.clone(),
+        late.clone(),
+    ));
+    let submitted =
+        h.b.spawn(&slot_request("occ-later", "second"))
+            .unwrap()
+            .submitted
+            .unwrap();
+    assert_eq!(submitted.disposition, None);
+    let written = caught_up(&h, &late, first.zooid, "second");
+    assert_eq!(written[0].disposition, Disposition::Pending);
+    // Submitting the same slot again finds it, now with its disposition.
+    let again =
+        h.b.spawn(&slot_request("occ-later", "second"))
+            .unwrap()
+            .submitted
+            .unwrap();
+    assert!(again.already);
+    assert_eq!(again.occurrence, submitted.occurrence);
+    assert_eq!(again.disposition, Some(Disposition::Pending));
+}
+
+/// A pending read before anything is written still fails the call, and
+/// nothing is written.
+#[test]
+fn a_pending_read_before_the_write_fails_and_writes_nothing() {
+    let h = two_hosts();
+    let first = standing_on_b(&h, "occ-before");
+    let author = h.b.occurrences(first.zooid).unwrap()[0].author[0];
+    let late = crate::storage::residual_fixture::unrelated_fragment();
+    record_without_bytes(h.a.spawn.storage.clone(), late.clone())();
+    let error =
+        h.b.submit(
+            first.zooid,
+            &first.declaring,
+            &OccurrenceWish {
+                slot: "second".to_owned(),
+                workdir: None,
+                reason: None,
+            },
+            author,
+        )
+        .unwrap_err();
+    assert!(is_pending(&error), "{error:#}");
+    assert!(
+        caught_up(&h, &late, first.zooid, "second").is_empty(),
+        "nothing written"
+    );
+}
+
+/// A slot that was already submitted writes nothing, and its read-back is
+/// as strict as before: a pending read there still fails the call.
+#[test]
+fn an_already_submitted_slot_is_unchanged_by_a_pending_read() {
+    let h = two_hosts();
+    let first = standing_on_b(&h, "occ-again");
+    let original = first.submitted.clone().unwrap();
+    let late = crate::storage::residual_fixture::unrelated_fragment();
+    after_submit_write(record_without_bytes(
+        h.a.spawn.storage.clone(),
+        late.clone(),
+    ));
+    let error = h.b.spawn(&slot_request("occ-again", "first")).unwrap_err();
+    assert!(is_pending(&error), "{error:#}");
+    let written = caught_up(&h, &late, first.zooid, "first");
+    assert_eq!(written.len(), 1);
+    assert_eq!(written[0].id, original.occurrence);
+    assert_eq!(written[0].submitted_at.len(), 1, "nothing written again");
+}
+
+/// A read-back that fails for any other reason than an incomplete read
+/// still fails the call after the write.
+#[test]
+fn a_faulty_read_after_the_write_still_fails_the_call() {
+    let h = two_hosts();
+    standing_on_b(&h, "occ-fault");
+    let b_storage = h.b.storage.clone();
+    after_submit_write(move || {
+        crate::storage::residual_fixture::malformed_attachment_in(&b_storage, DEFAULT_SCOPE_ID)
+    });
+    let error = h.b.spawn(&slot_request("occ-fault", "second")).unwrap_err();
+    assert!(!is_pending(&error), "a fault is not a pend: {error:#}");
+}

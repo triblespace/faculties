@@ -1240,6 +1240,16 @@ pub struct OccurrenceWish {
     pub reason: Option<String>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test seam: taken and run once, right after [`Spawn::submit`]'s write
+    /// step (or its finding that the slot was already there) and before it
+    /// reads the disposition back. A test lands a concurrent write here; the
+    /// read that follows meets it through the real storage layer.
+    pub(crate) static AFTER_SUBMIT_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// What a submission recorded, or found already there.
 #[derive(Clone, Debug)]
 pub struct Submitted {
@@ -1593,6 +1603,10 @@ impl Spawn {
             });
             debug_assert_eq!(written, id);
             self.publish(fragment)?;
+        }
+        #[cfg(test)]
+        if let Some(seam) = AFTER_SUBMIT_WRITE.with(|seam| seam.borrow_mut().take()) {
+            seam();
         }
         let disposition = self
             .occurrences(zooid)?
