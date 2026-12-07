@@ -2176,10 +2176,15 @@ mod tests {
     /// of this binary may fork a child while this test holds the lock; until
     /// that child execs (the descriptor is close-on-exec), its inherited copy
     /// of the descriptor keeps the flock. A retake at `Duration::ZERO` then
-    /// fails (goal f2d145f5: 1 of 7 full-binary runs on 7 Dec).
+    /// fails (goal f2d145f5: 1 of 7 full-binary runs on 7 Dec). So a
+    /// retake waits, boundedly: a child holds it only until it execs.
     fn retake(path: &Path) -> CopyLock {
-        CopyLock::acquire(path, Duration::ZERO).unwrap()
+        CopyLock::acquire(path, RETAKE_WAIT).unwrap()
     }
+
+    /// Far longer than any fork-to-exec window, short enough that a lock
+    /// really left held still fails the test.
+    const RETAKE_WAIT: Duration = Duration::from_secs(10);
 
     /// Hand `lock` to a forked child that keeps it `hold` long, as a child
     /// between fork and exec does: the child inherits the descriptor, and
