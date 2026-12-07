@@ -9,8 +9,9 @@ run() {   # run DAMAGED(0|1) -> prints the wrapper's output, returns its status
   local T; T=$(mktemp -d)
   mkdir -p "$T/home/.codex/sessions/2026/12/06" "$T/home/.claude/projects" "$T/bin" "$T/state/faculties"
   printf '{"x":1}\n' > "$T/home/.codex/sessions/2026/12/06/rollout-a.jsonl"
-  touch -d '2 hours ago' "$T/home/.codex/sessions/2026/12/06/rollout-a.jsonl"
-  touch -d '3 days ago' "$T/state/faculties/ingest-sessions.stamp"
+  # POSIX touch -t (BSD touch on the Mac has no relative -d): the stamp first, the session after it, both long past.
+  touch -t 202001010000 "$T/state/faculties/ingest-sessions.stamp" || { echo "FAIL: touch -t on the stamp"; exit 2; }
+  touch -t 202101010000 "$T/home/.codex/sessions/2026/12/06/rollout-a.jsonl" || { echo "FAIL: touch -t on the session"; exit 2; }
   {
     echo '#!/bin/bash'
     if [ "$1" = 1 ]; then
