@@ -123,7 +123,7 @@ impl UnitSpec {
             "-p".to_owned(),
             format!(
                 "ExecStartPre=/usr/bin/touch {}",
-                self.started_mark().display()
+                exec_word(&self.started_mark())
             ),
         ];
         if let Some(seconds) = self.runtime_max {
@@ -190,7 +190,7 @@ impl WaiterSpec {
             "-p".to_owned(),
             format!(
                 "ExecStartPre=/usr/bin/touch {}",
-                self.started_mark().display()
+                exec_word(&self.started_mark())
             ),
             "--".to_owned(),
             "/bin/bash".to_owned(),
@@ -211,10 +211,35 @@ impl WaiterSpec {
 /// `ExecStartPre` runs only once the conditions have passed, and the start job
 /// `systemd-run` waits for ends only after it, so the mark exists when
 /// `systemd-run` returns exactly when the unit started (goal 834573cf).
+///
+/// The unit touches it in its own `WorkingDirectory`, so the mark is made
+/// absolute here, against the caller's directory, the one `systemd-run`
+/// resolves the log against.
 pub fn started_mark(log: &Path, unit: &str) -> PathBuf {
-    let mut mark = log.as_os_str().to_owned();
+    let mut mark = std::path::absolute(log)
+        .unwrap_or_else(|_| log.to_path_buf())
+        .into_os_string();
     mark.push(format!(".{unit}.started"));
     PathBuf::from(mark)
+}
+
+/// A path as one word of a transient unit's Exec line: double-quoted, the
+/// quote and backslash escaped, and `$` doubled so variable expansion leaves
+/// it alone. `%` stays: systemd expands no specifiers in a transient unit's
+/// properties (on a scratch manager, systemd 255, `%%` reached the command
+/// as `%%`).
+fn exec_word(path: &Path) -> String {
+    let mut word = String::from('"');
+    for c in path.display().to_string().chars() {
+        match c {
+            '"' => word.push_str("\\\""),
+            '\\' => word.push_str("\\\\"),
+            '$' => word.push_str("$$"),
+            c => word.push(c),
+        }
+    }
+    word.push('"');
+    word
 }
 
 /// Start a transient unit with `systemd-run`, and return only once its
@@ -9741,7 +9766,7 @@ mod tests {
         let mark = started[0].started_mark();
         let at = args
             .iter()
-            .position(|arg| arg == &format!("ExecStartPre=/usr/bin/touch {}", mark.display()))
+            .position(|arg| arg == &format!("ExecStartPre=/usr/bin/touch {}", exec_word(&mark)))
             .unwrap();
         assert_eq!(args[at - 1], "-p");
         assert!(at < args.iter().position(|arg| arg == "--").unwrap());
