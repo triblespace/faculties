@@ -465,3 +465,122 @@ fn a_keyed_seed_by_a_key_the_store_does_not_believe_fails() {
         "nor under the store's own key"
     );
 }
+
+/// Count the opens of `path` while `operation` runs, by an inotify watch on
+/// the key file itself: the operating system's count, not the code's account
+/// of its own loads. The watch takes closes too, because inotify merges an
+/// event identical to the last unread one: six back-to-back opens of a file
+/// would read as one IN_OPEN, while open/close pairs alternate and do not.
+#[cfg(target_os = "linux")]
+fn opens_of<T>(path: &Path, operation: impl FnOnce() -> T) -> (usize, T) {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: plain libc calls on a descriptor this function owns.
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    assert!(
+        fd >= 0,
+        "inotify_init1: {}",
+        std::io::Error::last_os_error()
+    );
+    let mask = libc::IN_OPEN | libc::IN_CLOSE_NOWRITE | libc::IN_CLOSE_WRITE;
+    let watch = unsafe { libc::inotify_add_watch(fd, name.as_ptr(), mask) };
+    assert!(
+        watch >= 0,
+        "inotify_add_watch: {}",
+        std::io::Error::last_os_error()
+    );
+    let value = operation();
+    let (mut opens, mut closes) = (0, 0);
+    let mut buffer = [0u8; 4096];
+    loop {
+        let read = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+        if read <= 0 {
+            break;
+        }
+        let mut offset = 0;
+        while offset < read as usize {
+            // SAFETY: the kernel wrote whole events into `buffer`.
+            let event: libc::inotify_event =
+                unsafe { std::ptr::read_unaligned(buffer[offset..].as_ptr().cast()) };
+            assert_eq!(
+                event.mask & libc::IN_Q_OVERFLOW,
+                0,
+                "inotify queue overflowed"
+            );
+            if event.mask & libc::IN_OPEN != 0 {
+                opens += 1;
+            }
+            if event.mask & (libc::IN_CLOSE_NOWRITE | libc::IN_CLOSE_WRITE) != 0 {
+                closes += 1;
+            }
+            offset += std::mem::size_of::<libc::inotify_event>() + event.len as usize;
+        }
+    }
+    unsafe { libc::close(fd) };
+    // Overlapping opens could still merge; every open here closes before
+    // the next, which equal counts confirm.
+    assert_eq!(opens, closes, "{} opens, {} closes", opens, closes);
+    (opens, value)
+}
+
+/// One ordinary Knowledge view loads its signer once: one open of a legacy
+/// key file and one of a typed ML-DSA-44 key file, the same validated signer
+/// choosing the path and running the read. A typed Ed25519 key file is opened
+/// once and refused by name, never read as legacy.
+#[cfg(target_os = "linux")]
+#[test]
+fn one_view_opens_its_key_file_once() {
+    // Legacy: the ordinary fast path, one open as before keyed storage.
+    let dir = tempfile::tempdir().unwrap();
+    let pile = dir.path().join("legacy.pile");
+    let key = dir.path().join("legacy.key");
+    std::fs::File::create(&pile).unwrap();
+    faculties::storage::initialize_signer(&pile, Some(&key)).unwrap();
+    let knowledge = Knowledge::new(pile.clone(), Some(key.clone()));
+    knowledge
+        .create(
+            "Legacy opens",
+            "= Legacy opens\n\nopencountneedle\n",
+            &[],
+            false,
+        )
+        .unwrap();
+    let (legacy, hits) = opens_of(&key, || {
+        knowledge.search_hits("opencountneedle", false, false)
+    });
+    assert_eq!(hits.unwrap().hits.len(), 1);
+
+    // Keyed: one decoded ML-DSA-44 signer for the dispatch and the read.
+    let fixture = fixture();
+    fixture.knowledge_as("a").maintain_keyed().unwrap();
+    let knowledge = fixture.knowledge_as("a");
+    let (keyed, hits) = opens_of(&fixture.key("a"), || {
+        knowledge.search_hits(NEEDLE, false, false)
+    });
+    assert_eq!(hits.unwrap().hits.len(), 1);
+
+    // Typed Ed25519: classified by its format, unsupported in this slice.
+    let typed_ed25519 = fixture.dir.join("typed-ed25519.key");
+    signing_key_file::init_typed(&typed_ed25519, SCHEME_ED25519).unwrap();
+    let knowledge = Knowledge::with_storage(
+        Storage::new(fixture.pile.clone(), Some(typed_ed25519.clone()))
+            .with_collections(fixture.routes()),
+    );
+    let (ed25519, refused) = opens_of(&typed_ed25519, || {
+        knowledge.search_hits(NEEDLE, false, false)
+    });
+    let Err(refused) = refused else {
+        panic!("a typed Ed25519 key file must be refused");
+    };
+    assert!(
+        format!("{refused:#}").contains("typed Ed25519"),
+        "{refused:#}"
+    );
+
+    eprintln!("key-file opens: legacy {legacy}, keyed {keyed}, typed Ed25519 {ed25519}");
+    assert_eq!(
+        (legacy, keyed, ed25519),
+        (1, 1, 1),
+        "key-file opens for one legacy view, one keyed view, one typed Ed25519 refusal"
+    );
+}
