@@ -3647,6 +3647,36 @@ mod tests {
                 item(&format!("{}1{}", r#"{"a":"#.repeat(126), "}".repeat(126))),
                 Read,
             ),
+            // The grammar check has no depth of its own: deep nesting is
+            // read to its last byte, then valid JSON meets the importer.
+            ("513 opens, no closers", b"[".repeat(513), Warned),
+            ("a hundred thousand opens", b"[".repeat(100_000), Warned),
+            (
+                "600 object opens, no closers",
+                r#"{"a":"#.repeat(600).into_bytes(),
+                Warned,
+            ),
+            ("arrays 600 deep", item(&nested(600)), Refused),
+            (
+                "objects 600 deep",
+                item(&format!("{}1{}", r#"{"a":"#.repeat(600), "}".repeat(600))),
+                Refused,
+            ),
+            (
+                "600 deep, a wrong closer last",
+                format!("{}{}}}", "[".repeat(600), "]".repeat(599)).into_bytes(),
+                Warned,
+            ),
+            (
+                "600 deep, garbage at the bottom",
+                format!("{}x{}", "[".repeat(600), "]".repeat(600)).into_bytes(),
+                Warned,
+            ),
+            (
+                "600 deep, one closer short",
+                item(&format!("{}0{}", "[".repeat(600), "]".repeat(599))),
+                Warned,
+            ),
             ("form feed", [item("{}"), b"\x0c".to_vec()].concat(), Warned),
             (
                 "non-dialogue garbage",
@@ -3665,6 +3695,7 @@ mod tests {
         // outside the vocabulary is no warning. A JSON record the importer
         // cannot hold (a number out of range, nesting past its depth) is
         // refused as before, now with its line and bytes.
+        let mut wrong = Vec::new();
         for (name, extra, read) in cases {
             let mut text = base(&extra);
             let start = text.len() - extra.len() - 1;
@@ -3674,29 +3705,47 @@ mod tests {
             );
             text.push(b'\n');
             let result = project_bytes("bad.jsonl", Bytes::from_source(text), |_| Ok(()));
-            if read == Refused {
-                let error = format!("{:#}", result.expect_err(name));
-                assert!(error.contains("line 3"), "{name}: {error}");
-                assert!(
-                    error.contains(&format!("bytes {start}..{end}")),
-                    "{name}: {error}"
-                );
-                continue;
+            // Every case is classified before anything is asserted, so a
+            // failure names all the cases that went wrong, not the first.
+            let seen = match result {
+                Err(error) => {
+                    let error = format!("{error:#}");
+                    if !error.contains("line 3")
+                        || !error.contains(&format!("bytes {start}..{end}"))
+                    {
+                        wrong.push(format!("{name}: refused without its place: {error}"));
+                        continue;
+                    }
+                    Refused
+                }
+                Ok(summary) => {
+                    let unreadable: Vec<u64> = summary
+                        .damaged_lines
+                        .iter()
+                        .filter(|damaged| matches!(damaged.damage, Damage::Unreadable { .. }))
+                        .map(|damaged| damaged.line)
+                        .collect();
+                    // hello, the world state when it reads, and after.
+                    let shape = (
+                        unreadable,
+                        summary.damaged_lines.len(),
+                        summary.stats.source_projections,
+                    );
+                    if shape == (vec![], 0, 3) {
+                        Read
+                    } else if shape == (vec![3], 1, 2) {
+                        Warned
+                    } else {
+                        wrong.push(format!("{name}: neither read nor warned: {shape:?}"));
+                        continue;
+                    }
+                }
+            };
+            if seen != read {
+                wrong.push(format!("{name}: expected {read:?}, was {seen:?}"));
             }
-            let summary = result.unwrap_or_else(|error| panic!("{name}: {error:#}"));
-            let unreadable: Vec<u64> = summary
-                .damaged_lines
-                .iter()
-                .filter(|damaged| matches!(damaged.damage, Damage::Unreadable { .. }))
-                .map(|damaged| damaged.line)
-                .collect();
-            let expected: Vec<u64> = if read == Read { vec![] } else { vec![3] };
-            assert_eq!(unreadable, expected, "{name}");
-            assert_eq!(summary.damaged_lines.len(), expected.len(), "{name}");
-            // hello, the world state when it reads, and after.
-            let projected = if read == Read { 3 } else { 2 };
-            assert_eq!(summary.stats.source_projections, projected, "{name}");
         }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
         // A legacy rollout's header must name the session.
         for (name, header, accepted) in [
             ("legacy", r#"{"id":"legacy-eq"}"#, true),
