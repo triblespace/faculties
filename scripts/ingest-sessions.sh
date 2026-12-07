@@ -25,10 +25,14 @@
 # The stamp ($XDG_STATE_HOME/faculties/ingest-sessions.stamp) takes the START time
 # of a run that finished without error, so a file written during a run is seen
 # by the next one. A failed run leaves the stamp alone and exits non-zero.
-# The importer stops at the first session file it cannot import, and so does
-# the run: a session file of ours that will not read or parse may mean our own
-# history is damaged, which is investigated, never skipped. The failure names
-# the file and the importer's reason.
+# Inside a session file, a complete line the importer cannot read is left out
+# and the import goes on (JP, 7 Dec 2026: skip a line it can't read and give us
+# a warning). The importer reports each such line as "warning: ..." (what it
+# held is unknown) or "recovered: ..." (a torn write whose complete retry follows
+# it); this script passes those lines through and counts both in its receipt, so
+# the warning reaches whoever runs it. Read them before marking the habit done.
+# A file the importer cannot import at all still stops the run: the failure
+# names the file and the importer's reason, and the stamp does not move.
 # Without a stamp the script refuses to run until told where to begin: on a host
 # whose sessions were already imported from a copy, re-reading all of them would
 # only cost hours, and that is a decision, not a default.
@@ -106,7 +110,7 @@ START=$STATE/ingest-sessions.start
 touch "$START"
 t0=$(date +%s)
 pile0=$(size "$PILE")
-files=0 bytes=0 pieces=0 commits=0
+files=0 bytes=0 pieces=0 commits=0 recovered=0 unreadable=0
 OUT=$(mktemp) ERR=$(mktemp)
 trap 'rm -f "$OUT" "$ERR"; [ -x "$LOCK" ] && "$LOCK" release "$HOST" "ingest-sessions-$HOST" >/dev/null' EXIT
 
@@ -122,6 +126,10 @@ run_chunk() {
   local p c
   read -r p c < <(awk '/^Archive collection: /{p+=$3; c+=$6} END{print p+0, c+0}' "$OUT")
   pieces=$(( pieces + p )) commits=$(( commits + c ))
+  # Damaged lines the importer left out or recovered: shown as they are, and counted.
+  grep -E '^(warning|recovered): ' "$OUT"
+  recovered=$(( recovered + $(grep -cE '^recovered: ' "$OUT") ))
+  unreadable=$(( unreadable + $(grep -cE '^warning: ' "$OUT") ))
   if [ $rc -ne 0 ]; then
     # The importer stops at the file it failed on: the last one it announced,
     # or the only one it was given.
@@ -156,4 +164,7 @@ for pair in "${PAIRS[@]}"; do
 done
 
 mv "$START" "$STAMP"
-echo "ingest-sessions $HOST: $files file(s), $bytes source bytes, $pieces piece(s) in $commits COMMIT(s) published, pile +$(( $(size "$PILE") - pile0 )) bytes, $(( $(date +%s) - t0 )) s"
+echo "ingest-sessions $HOST: $files file(s), $bytes source bytes, $pieces piece(s) in $commits COMMIT(s) published, pile +$(( $(size "$PILE") - pile0 )) bytes, $(( $(date +%s) - t0 )) s, $recovered recovered, $unreadable unreadable line(s)"
+if [ $(( recovered + unreadable )) -gt 0 ]; then
+  echo "ingest-sessions: $unreadable line(s) could not be read and $recovered torn line(s) were recovered from their retries (listed above). An unreadable line of ours is lost history: tell JP what was left out."
+fi
