@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- Codex import goes on past a damaged line (JP, 2026-12-07). A complete line
+  that is not JSON (a torn write from a full disk, a run of NUL bytes) is left
+  out and the import continues with the records and files after it. The receipt
+  names it by place only: `recovered_retries=` and `unreadable_lines=` on the
+  stats line, then one line each naming the session, file, line and byte range.
+  A torn line followed by its complete retry (same ordinal, and the torn bytes
+  after the timestamp are an exact prefix of the retry's) is `recovered:`, with
+  the retry imported. Anything else is a `warning:` that what the line held is
+  not known. Valid JSON the importer cannot hold (a number out of range, nesting
+  past 127) is still refused, now with its line and bytes. Source files are
+  never changed, and a live tail still waits.
+
 - Exclusive voice notifications (goal a5a1a746). Voice in a Discord channel
   stays shared by default; a persona can ask for a temporary exclusive period
   for itself: `discord exclusive request <channel> [--persona P] [--for

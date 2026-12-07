@@ -134,6 +134,48 @@ pub struct ProjectionSummary {
     /// A final non-newline record retained exactly but deferred semantically.
     pub trailing_bytes_ignored: u64,
     pub stats: ProjectionStats,
+    /// The rollout's session, as its leaf names it: `session/<id>`.
+    pub source_locator: String,
+    /// The rollout as it was given.
+    pub source_path: PathBuf,
+    /// Complete lines of the frozen prefix that are not readable JSON, in
+    /// file order. None of them is imported; the import continues past
+    /// each one, and the receipt names it.
+    pub damaged_lines: Vec<DamagedLine>,
+}
+
+/// One complete line of a rollout that is not readable JSON.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DamagedLine {
+    /// Its line number, counting from 1.
+    pub line: u64,
+    /// Its bytes in the source, `start..end`, without the newline.
+    pub start: u64,
+    pub end: u64,
+    pub damage: Damage,
+}
+
+/// What is known about a damaged line.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Damage {
+    /// A write torn off and written again: the next line is a complete
+    /// record with the same ordinal, and everything this line holds after
+    /// its timestamp is a byte prefix of what the retry holds after its
+    /// own. The retry is imported; only the first attempt's timestamp is
+    /// not kept.
+    Retried {
+        ordinal: u64,
+        retry_line: u64,
+        retry_start: u64,
+        retry_end: u64,
+    },
+    /// Not readable and not recovered: what it held is not known.
+    Unreadable {
+        /// Every byte of the line is NUL.
+        all_nul: bool,
+        /// Why the JSON reader refused it.
+        reason: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -321,7 +363,8 @@ where
         last_ms: plan.fork_start_ms.unwrap_or(0),
         stats: ProjectionStats::default(),
     };
-    let projected = scan_frozen_prefix(&frozen.bytes, |line, raw| {
+    let mut damaged_lines = Vec::new();
+    let projected = scan_readable_prefix(&frozen.bytes, path, &mut damaged_lines, |line, raw| {
         projector.project_record(line, raw)
     })?;
     if projected.complete_bytes != plan.complete_bytes {
@@ -370,6 +413,9 @@ where
         frozen_bytes: plan.observed_bytes,
         trailing_bytes_ignored: plan.trailing_bytes,
         stats,
+        source_locator: format!("session/{}", plan.session_id),
+        source_path: path.to_path_buf(),
+        damaged_lines,
     })
 }
 
@@ -414,6 +460,10 @@ impl PlanScan {
             return Ok(());
         }
         let raw = Bytes::from_source(raw.to_vec());
+        if json_syntax(&raw).is_err() {
+            // Not readable: the projection leaves it out and reports it.
+            return Ok(());
+        }
         let record = parse_record(raw.clone(), path)?;
         if record.record_type.as_deref() != Some("session_meta") {
             return Ok(());
@@ -505,7 +555,9 @@ where
 {
     let path = Path::new(source_name);
     let mut planned = PlanScan::default();
-    let scan = scan_frozen_prefix(&bytes, |_line, raw| planned.observe(raw.as_ref(), path))?;
+    let scan = scan_frozen_prefix(&bytes, path, |_line, raw| {
+        planned.observe(raw.as_ref(), path)
+    })?;
     let (session_id, legacy, has_events, fork_start_ms, labels) = planned.finish(path)?;
     let observed_bytes = u64::try_from(bytes.len()).context("resident Codex length exceeds u64")?;
     let digest = *blake3::hash(bytes.as_ref()).as_bytes();
@@ -598,7 +650,14 @@ where
             continue;
         }
         records_seen += 1;
-        visit(line, raw)?;
+        let start = complete_bytes - u64::try_from(read).expect("one read length fits u64");
+        visit(line, raw).with_context(|| {
+            format!(
+                "{} line {line} (bytes {start}..{})",
+                path.display(),
+                complete_bytes - 1
+            )
+        })?;
     }
     Ok((
         LineScan {
@@ -611,29 +670,232 @@ where
 
 /// Scan the immutable snapshot without allocating a buffer for every JSONL
 /// row. Each callback receives a zero-copy view backed by the frozen mapping.
-fn scan_frozen_prefix<F>(frozen: &Bytes, mut visit: F) -> Result<LineScan>
+fn scan_frozen_prefix<F>(frozen: &Bytes, path: &Path, mut visit: F) -> Result<LineScan>
 where
     F: FnMut(u64, Bytes) -> Result<()>,
 {
-    let mut line = 0u64;
-    let mut start = 0usize;
     let mut records_seen = 0usize;
-    for newline in memchr_iter(b'\n', frozen.as_ref()) {
-        line = line
-            .checked_add(1)
-            .ok_or_else(|| anyhow!("Codex rollout has more than u64::MAX lines"))?;
-        let raw = frozen.slice(start..newline);
-        start = newline + 1;
+    let mut complete = 0usize;
+    for (line, start, end) in frozen_lines(frozen) {
+        complete = end + 1;
+        let raw = frozen.slice(start..end);
         if trim_ascii_whitespace(raw.as_ref()).is_empty() {
             continue;
         }
         records_seen += 1;
-        visit(line, raw)?;
+        visit(line, raw).with_context(|| line_context(path, line, start, end))?;
     }
     Ok(LineScan {
-        complete_bytes: u64::try_from(start).expect("frozen complete prefix length fits u64"),
+        complete_bytes: u64::try_from(complete).expect("frozen complete prefix length fits u64"),
         records_seen,
     })
+}
+
+/// [`scan_frozen_prefix`] for the projection: a complete line that is not
+/// readable JSON is not visited. It is reported in `damaged`, as a torn
+/// write recovered from its retry when it is exactly that, and as
+/// unreadable otherwise, and the scan goes on.
+fn scan_readable_prefix<F>(
+    frozen: &Bytes,
+    path: &Path,
+    damaged: &mut Vec<DamagedLine>,
+    mut visit: F,
+) -> Result<LineScan>
+where
+    F: FnMut(u64, Bytes) -> Result<()>,
+{
+    let mut records_seen = 0usize;
+    let mut complete = 0usize;
+    let mut previous: Option<(usize, usize)> = None;
+    let mut lines = frozen_lines(frozen).peekable();
+    while let Some((line, start, end)) = lines.next() {
+        complete = end + 1;
+        let before = previous.replace((start, end));
+        let raw = frozen.slice(start..end);
+        if trim_ascii_whitespace(raw.as_ref()).is_empty() {
+            continue;
+        }
+        records_seen += 1;
+        let error = match json_syntax(&raw) {
+            Ok(()) => {
+                visit(line, raw).with_context(|| line_context(path, line, start, end))?;
+                continue;
+            }
+            Err(error) => error,
+        };
+        let text = frozen.as_ref();
+        let retried = lines
+            .peek()
+            .and_then(|&(retry_line, retry_start, retry_end)| {
+                let ordinal = torn_retry(
+                    before.map(|(start, end)| &text[start..end]),
+                    &raw,
+                    &frozen.slice(retry_start..retry_end),
+                )?;
+                Some(Damage::Retried {
+                    ordinal,
+                    retry_line,
+                    retry_start: retry_start as u64,
+                    retry_end: retry_end as u64,
+                })
+            });
+        damaged.push(DamagedLine {
+            line,
+            start: start as u64,
+            end: end as u64,
+            damage: retried.unwrap_or_else(|| Damage::Unreadable {
+                all_nul: raw.iter().all(|byte| *byte == 0),
+                reason: error.to_string(),
+            }),
+        });
+    }
+    Ok(LineScan {
+        complete_bytes: u64::try_from(complete).expect("frozen complete prefix length fits u64"),
+        records_seen,
+    })
+}
+
+/// Whether a line is one JSON value by the grammar alone: UTF-8, one
+/// value, nothing but whitespace after it. Every byte is read, however
+/// deep the nesting: open containers are kept on an explicit stack, not
+/// the call stack. A number outside the importer's range or nesting
+/// deeper than it reads is still readable here; the importer then
+/// refuses that record by its line and bytes, as it did before, rather
+/// than leaving it out.
+fn json_syntax(raw: &Bytes) -> std::result::Result<(), sc::ScanError> {
+    /// A member's key and colon, leaving the cursor at its value.
+    fn key(bytes: &mut Bytes) -> std::result::Result<(), sc::ScanError> {
+        sc::skip_ws(bytes);
+        sc::parse_string(bytes)?;
+        sc::skip_ws(bytes);
+        sc::expect(bytes, b':')?;
+        sc::skip_ws(bytes);
+        Ok(())
+    }
+    std::str::from_utf8(raw.as_ref()).map_err(|_| scan_syntax("JSON is not UTF-8"))?;
+    let mut bytes = raw.clone();
+    // The containers still open, innermost last: the closer each expects.
+    let mut open: Vec<u8> = Vec::new();
+    sc::skip_ws(&mut bytes);
+    'value: loop {
+        // The cursor is at a value.
+        match bytes.first().copied() {
+            Some(opener @ (b'{' | b'[')) => {
+                let closer = if opener == b'{' { b'}' } else { b']' };
+                bytes.pop_front();
+                sc::skip_ws(&mut bytes);
+                if bytes.first() == Some(&closer) {
+                    bytes.pop_front();
+                } else {
+                    open.push(closer);
+                    if closer == b'}' {
+                        key(&mut bytes)?;
+                    }
+                    continue 'value;
+                }
+            }
+            // A scalar: no nesting, so the scanner reads it whole.
+            _ => sc::skip_value(&mut bytes)?,
+        }
+        // A value is complete: separate or close.
+        while let Some(&closer) = open.last() {
+            sc::skip_ws(&mut bytes);
+            match bytes.pop_front() {
+                Some(b',') => {
+                    if closer == b'}' {
+                        key(&mut bytes)?;
+                    } else {
+                        sc::skip_ws(&mut bytes);
+                    }
+                    continue 'value;
+                }
+                Some(byte) if byte == closer => {
+                    open.pop();
+                }
+                _ if closer == b'}' => return Err(scan_syntax("expected ',' or '}' in object")),
+                _ => return Err(scan_syntax("expected ',' or ']' in array")),
+            }
+        }
+        break;
+    }
+    sc::skip_ws(&mut bytes);
+    if !bytes.is_empty() {
+        return Err(scan_syntax("trailing bytes after JSON value"));
+    }
+    Ok(())
+}
+
+/// Every newline-terminated line: its number from 1, and its bytes
+/// `start..end` without the newline.
+fn frozen_lines(frozen: &Bytes) -> impl Iterator<Item = (u64, usize, usize)> + '_ {
+    let mut start = 0usize;
+    memchr_iter(b'\n', frozen.as_ref())
+        .zip(1u64..)
+        .map(move |(newline, line)| {
+            let range = (line, start, newline);
+            start = newline + 1;
+            range
+        })
+}
+
+fn line_context(path: &Path, line: u64, start: usize, end: usize) -> String {
+    format!("{} line {line} (bytes {start}..{end})", path.display())
+}
+
+/// The ordinal of a torn write whose retry is `next`: `torn` is not
+/// readable, `next` is a readable record, both carry the same ordinal
+/// right after the timestamp, and what `torn` holds after its timestamp
+/// is a strict byte prefix of what `next` holds after its own. `None` when
+/// any of that fails, or when the line before `torn` is another torn
+/// attempt at the same record: which attempt the retry answers is then
+/// not known.
+fn torn_retry(before: Option<&[u8]>, torn: &[u8], next: &Bytes) -> Option<u64> {
+    let torn_body = after_timestamp(torn)?;
+    let retry_body = after_timestamp(next.as_ref())?;
+    if torn_body.len() >= retry_body.len() || !retry_body.starts_with(torn_body) {
+        return None;
+    }
+    let ordinal = leading_ordinal(torn_body)?;
+    let record = json_document(next.clone()).ok()?;
+    let [kind, retry_ordinal] = json_members(&record, ["type", "ordinal"]);
+    json_str(&kind?)?;
+    let retry_ordinal = match json_number(&retry_ordinal?)? {
+        JsonNumber::PosInt(ordinal) => ordinal,
+        _ => return None,
+    };
+    if retry_ordinal != ordinal {
+        return None;
+    }
+    let earlier_attempt = before
+        .and_then(after_timestamp)
+        .is_some_and(|body| body.len() < retry_body.len() && retry_body.starts_with(body));
+    (!earlier_attempt).then_some(ordinal)
+}
+
+/// What a line holds after a leading `{"timestamp":"..."` field.
+fn after_timestamp(line: &[u8]) -> Option<&[u8]> {
+    let rest = line.strip_prefix(b"{\"timestamp\":\"")?;
+    let close = rest.iter().position(|byte| *byte == b'"')?;
+    if rest[..close].contains(&b'\\') {
+        return None;
+    }
+    Some(&rest[close + 1..])
+}
+
+/// The ordinal a body opens with, `,"ordinal":N` followed by `,` or `}`.
+fn leading_ordinal(body: &[u8]) -> Option<u64> {
+    let digits = body.strip_prefix(b",\"ordinal\":")?;
+    let length = digits
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if length == 0 || (length > 1 && digits[0] == b'0') {
+        return None;
+    }
+    if !matches!(digits.get(length), Some(b',' | b'}')) {
+        return None;
+    }
+    std::str::from_utf8(&digits[..length]).ok()?.parse().ok()
 }
 
 impl Projector<'_> {
@@ -3271,44 +3533,44 @@ mod tests {
     }
 
     const PINNED: &[(&str, &str)] = &[
-        ("items", "0490d45c2df6adb44288ca501ff65ada"),
-        ("events", "270149f19dc247308c072a8e077f8746"),
-        ("rollout", "f1b89cbc50a3550f5bace1eb3b560707"),
-        ("parent", "d2435260cb6d1b028a65978244aaf3dc"),
-        ("fork", "27ec4ad2ca93c5fde807eef9f3be178a"),
-        ("grand-2025", "bfd100937842e50d3165678b7358c39f"),
-        ("resume-2025", "9ef9338f3072b29c19bdd19616d2317f"),
-        ("legacy", "f07f567dd8a73e0956780cf511f60e45"),
-        ("legacy-duplicate-id", "3103b588b5a06370c269dad94501c69b"),
-        ("legacy-escaped-id", "b1a7c425194578be65a0e7bc5917ebba"),
+        ("items", "a5f233b8ab9c6c82b80c228de8ea8c03"),
+        ("events", "56fc9c9011408479e935ab6772144717"),
+        ("rollout", "7e68d9575176217307d7ad7fadaa9d14"),
+        ("parent", "ff03a67b684fc0cf8cf4beeb962140de"),
+        ("fork", "3076eb14ec4e0d1e28d040b8d9505577"),
+        ("grand-2025", "2b8e563d46ef745d4f5e14005e3265ac"),
+        ("resume-2025", "45ac3b0db5d271ce49184fb482f7acc3"),
+        ("legacy", "5eb909b2e61ea0f840c9b8d29b80aa02"),
+        ("legacy-duplicate-id", "cf5ab2c2062d726558383ec71993778a"),
+        ("legacy-escaped-id", "60b98cad2380767e94a51f0ae14b99f4"),
         (
             "fork-float-start-turn-id",
-            "ca2ef10b880b0cfcfe1e79c63c508d3d",
+            "3edff521e6c1b04d240092f1ddef86b9",
         ),
-        ("fork-int-start", "43c02a2e611ea0baf8df06ddc014eb9c"),
+        ("fork-int-start", "12b55095bcae1a398b987b9b7f0304a9"),
         (
             "fork-negative-zero-start",
-            "ef8c4a03aa6a0f39fc559c97b2777841",
+            "ef4b9824776b5f19f648ad5abb1ebe8d",
         ),
-        ("fork-negative-start", "20d1166d6740f1445c8aabd48d1dba78"),
-        ("fork-u64-start", "0906107d72723ae8e0833d2ddf25dcb6"),
-        ("fork-exponent-start", "e74435b917469633a90b52458a529262"),
-        ("fork-string-start", "e74435b917469633a90b52458a529262"),
-        ("fork-duplicate-start", "c260ec20ec1aaaea5c3c9d367877c17c"),
-        ("fork-unparsable-turn", "0375bdf1a7476121a6724b016018c0bb"),
+        ("fork-negative-start", "9dd675bad5d4b2fcd2a318813dbf2f33"),
+        ("fork-u64-start", "012f90efeeb9b7ee275262cbe3206390"),
+        ("fork-exponent-start", "bb1b8b79214ee45ff83918699f280869"),
+        ("fork-string-start", "73d4bb13b87959c4b2b9b69b028bead1"),
+        ("fork-duplicate-start", "f1019f5e381b754314ee76336a708a6b"),
+        ("fork-unparsable-turn", "ade2e3293cba0768038017ebce115bc2"),
         (
             "fork-context-ends-replay",
-            "a3b827a147ffd3be3278de4e35f436b2",
+            "1d47f775cde04c2e702521bafae026e5",
         ),
-        ("fork-single-meta", "9d1dee15104d859cb25263cdcf69c318"),
-        ("fork-unparsable-meta", "42d14c47c81e304c3e6f39ddb1dbfe12"),
-        ("fork-blank-forked-from", "593bc6660552d9425de05bd0dc0d0b50"),
+        ("fork-single-meta", "ea44ac49d874b902ee09a6f2f50d9e82"),
+        ("fork-unparsable-meta", "2416ca06829f48a76aaf870e370bbc14"),
+        ("fork-blank-forked-from", "f1e1d6cb96b0e27725cd04dce97beac9"),
         (
             "fork-number-forked-from",
-            "bd54fee6da09b8768df1b9a785b240f3",
+            "208b03f8f3eeb34188bf4b4abbdcfaf2",
         ),
-        ("fork-deep-meta", "218ef3018f2ca4061c04378f7e54fea0"),
-        ("fork-too-deep-meta", "e88591c222c2381c0ed0d67ce7a889fb"),
+        ("fork-deep-meta", "22e1cd5dc8cd08a9e35812cb35ef4630"),
+        ("fork-too-deep-meta", "5618ef4dffab52e10c1b00fd81bcb992"),
     ];
 
     #[test]
@@ -3339,9 +3601,9 @@ mod tests {
         }
     }
 
-    /// Records the importer refuses, and near misses it accepts.
+    /// Records the importer cannot read, and near misses it reads.
     #[test]
-    fn record_reads_refuse_exactly_what_they_refused() {
+    fn unreadable_records_are_left_out_exactly_where_they_were_refused() {
         let base = |extra: &[u8]| {
             let mut text = lines(&[
                 r#"{"timestamp":"2026-09-03T10:00:00.000Z","type":"session_meta","payload":{"id":"bad-eq"}}"#,
@@ -3362,67 +3624,157 @@ mod tests {
         let at = overlong.len() - 5;
         overlong[at] = 0xc0;
         overlong[at + 1] = 0xaf;
-        let cases: Vec<(&str, Vec<u8>, bool)> = vec![
-            ("trailing comma", item(r#"{"a":1,}"#), false),
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Outcome {
+            Read,
+            Warned,
+            Refused,
+        }
+        use Outcome::{Read, Refused, Warned};
+        let cases: Vec<(&str, Vec<u8>, Outcome)> = vec![
+            ("trailing comma", item(r#"{"a":1,}"#), Warned),
             (
                 "trailing garbage",
                 [item("{}"), b" x".to_vec()].concat(),
-                false,
+                Warned,
             ),
-            ("two values", [item("{}"), b" {}".to_vec()].concat(), false),
+            ("two values", [item("{}"), b" {}".to_vec()].concat(), Warned),
             (
                 "unclosed",
                 br#"{"type":"world_state","payload":{"a":1}"#.to_vec(),
-                false,
+                Warned,
             ),
-            ("out of range", item(r#"{"n":1e400}"#), false),
-            ("out of range negative", item(r#"{"n":-1e309}"#), false),
+            ("out of range", item(r#"{"n":1e400}"#), Refused),
+            ("out of range negative", item(r#"{"n":-1e309}"#), Refused),
             (
                 "long out of range",
                 item(&format!(r#"{{"n":1{}}}"#, "0".repeat(400))),
-                false,
+                Refused,
             ),
-            ("huge exponent", item(r#"{"n":1e99999999999}"#), false),
-            ("zero huge exponent", item(r#"{"n":0e99999999999}"#), true),
-            ("tiny", item(r#"{"n":1e-99999999999}"#), true),
-            ("leading zero", item(r#"{"n":01}"#), false),
-            ("bare fraction", item(r#"{"n":1.}"#), false),
-            ("plus sign", item(r#"{"n":+1}"#), false),
-            ("bad literal", item(r#"{"n":tru}"#), false),
-            ("lone low surrogate", item(r#"{"s":"\udc00"}"#), false),
-            ("lone high surrogate", item(r#"{"s":"\ud800x"}"#), false),
-            ("bad escape", item(r#"{"s":"\q"}"#), false),
-            ("raw control", item("{\"s\":\"a\u{1}b\"}"), false),
-            ("invalid utf-8", invalid_utf8, false),
-            ("overlong utf-8", overlong, false),
-            ("depth 127", item(&nested(126)), true),
-            ("depth 128", item(&nested(127)), false),
+            ("huge exponent", item(r#"{"n":1e99999999999}"#), Refused),
+            ("zero huge exponent", item(r#"{"n":0e99999999999}"#), Read),
+            ("tiny", item(r#"{"n":1e-99999999999}"#), Read),
+            ("leading zero", item(r#"{"n":01}"#), Warned),
+            ("bare fraction", item(r#"{"n":1.}"#), Warned),
+            ("plus sign", item(r#"{"n":+1}"#), Warned),
+            ("bad literal", item(r#"{"n":tru}"#), Warned),
+            ("lone low surrogate", item(r#"{"s":"\udc00"}"#), Warned),
+            ("lone high surrogate", item(r#"{"s":"\ud800x"}"#), Warned),
+            ("bad escape", item(r#"{"s":"\q"}"#), Warned),
+            ("raw control", item("{\"s\":\"a\u{1}b\"}"), Warned),
+            ("invalid utf-8", invalid_utf8, Warned),
+            ("overlong utf-8", overlong, Warned),
+            ("depth 127", item(&nested(126)), Read),
+            ("depth 128", item(&nested(127)), Refused),
             (
                 "nested objects 128",
                 item(&format!("{}1{}", r#"{"a":"#.repeat(127), "}".repeat(127))),
-                false,
+                Refused,
             ),
             (
                 "nested objects 127",
                 item(&format!("{}1{}", r#"{"a":"#.repeat(126), "}".repeat(126))),
-                true,
+                Read,
             ),
-            ("form feed", [item("{}"), b"\x0c".to_vec()].concat(), false),
+            // The grammar check has no depth of its own: deep nesting is
+            // read to its last byte, then valid JSON meets the importer.
+            ("513 opens, no closers", b"[".repeat(513), Warned),
+            ("a hundred thousand opens", b"[".repeat(100_000), Warned),
+            (
+                "600 object opens, no closers",
+                r#"{"a":"#.repeat(600).into_bytes(),
+                Warned,
+            ),
+            ("arrays 600 deep", item(&nested(600)), Refused),
+            (
+                "objects 600 deep",
+                item(&format!("{}1{}", r#"{"a":"#.repeat(600), "}".repeat(600))),
+                Refused,
+            ),
+            (
+                "600 deep, a wrong closer last",
+                format!("{}{}}}", "[".repeat(600), "]".repeat(599)).into_bytes(),
+                Warned,
+            ),
+            (
+                "600 deep, garbage at the bottom",
+                format!("{}x{}", "[".repeat(600), "]".repeat(600)).into_bytes(),
+                Warned,
+            ),
+            (
+                "600 deep, one closer short",
+                item(&format!("{}0{}", "[".repeat(600), "]".repeat(599))),
+                Warned,
+            ),
+            ("form feed", [item("{}"), b"\x0c".to_vec()].concat(), Warned),
             (
                 "non-dialogue garbage",
                 b"{\"type\":\"telemetry\" garbage".to_vec(),
-                true,
+                // Not JSON, though it was skipped unread before.
+                Warned,
             ),
             (
                 "bom",
                 [b"\xef\xbb\xbf".to_vec(), item("{}")].concat(),
-                false,
+                Warned,
             ),
         ];
-        for (name, extra, accepted) in cases {
-            let result = pinned_digest("bad.jsonl", &base(&extra));
-            assert_eq!(result.is_ok(), accepted, "{name}: {result:?}");
+        // A record that is not JSON is left out with a warning, and the
+        // import goes on: the record after it still lands. A valid record
+        // outside the vocabulary is no warning. A JSON record the importer
+        // cannot hold (a number out of range, nesting past its depth) is
+        // refused as before, now with its line and bytes.
+        let mut wrong = Vec::new();
+        for (name, extra, read) in cases {
+            let mut text = base(&extra);
+            let start = text.len() - extra.len() - 1;
+            let end = start + extra.len();
+            text.extend_from_slice(
+                br#"{"timestamp":"2026-09-03T10:00:02.000Z","type":"event_msg","payload":{"type":"agent_message","message":"after"}}"#,
+            );
+            text.push(b'\n');
+            let result = project_bytes("bad.jsonl", Bytes::from_source(text), |_| Ok(()));
+            // Every case is classified before anything is asserted, so a
+            // failure names all the cases that went wrong, not the first.
+            let seen = match result {
+                Err(error) => {
+                    let error = format!("{error:#}");
+                    if !error.contains("line 3")
+                        || !error.contains(&format!("bytes {start}..{end}"))
+                    {
+                        wrong.push(format!("{name}: refused without its place: {error}"));
+                        continue;
+                    }
+                    Refused
+                }
+                Ok(summary) => {
+                    let unreadable: Vec<u64> = summary
+                        .damaged_lines
+                        .iter()
+                        .filter(|damaged| matches!(damaged.damage, Damage::Unreadable { .. }))
+                        .map(|damaged| damaged.line)
+                        .collect();
+                    // hello, the world state when it reads, and after.
+                    let shape = (
+                        unreadable,
+                        summary.damaged_lines.len(),
+                        summary.stats.source_projections,
+                    );
+                    if shape == (vec![], 0, 3) {
+                        Read
+                    } else if shape == (vec![3], 1, 2) {
+                        Warned
+                    } else {
+                        wrong.push(format!("{name}: neither read nor warned: {shape:?}"));
+                        continue;
+                    }
+                }
+            };
+            if seen != read {
+                wrong.push(format!("{name}: expected {read:?}, was {seen:?}"));
+            }
         }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
         // A legacy rollout's header must name the session.
         for (name, header, accepted) in [
             ("legacy", r#"{"id":"legacy-eq"}"#, true),
@@ -3443,5 +3795,277 @@ mod tests {
             let result = pinned_digest("legacy.jsonl", &legacy_rollout(header));
             assert_eq!(result.is_ok(), accepted, "{name}: {result:?}");
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Damaged lines. Invented records: a writer interrupted mid-line (a
+    // full disk, a crash) and, sometimes, the same record written again
+    // on the next line with a later timestamp.
+    // -----------------------------------------------------------------
+
+    const TORN_META: &str = r#"{"timestamp":"2026-12-01T08:00:00.000Z","ordinal":0,"type":"session_meta","payload":{"id":"torn-eq","session_id":"torn-eq"}}"#;
+
+    fn said(ordinal: u64, at: &str, text: &str) -> String {
+        format!(
+            r#"{{"timestamp":"2026-12-01T08:00:{at}Z","ordinal":{ordinal},"type":"event_msg","payload":{{"type":"agent_message","message":"{text}"}}}}"#
+        )
+    }
+
+    /// A record without an ordinal, as older rollouts write them.
+    fn quiet(at: &str, text: &str) -> String {
+        format!(
+            r#"{{"timestamp":"2026-12-01T08:00:{at}Z","type":"event_msg","payload":{{"type":"agent_message","message":"{text}"}}}}"#
+        )
+    }
+
+    /// A record whose last `lost` bytes a torn write never wrote.
+    fn torn(record: &str, lost: usize) -> String {
+        record[..record.len() - lost].to_owned()
+    }
+
+    fn rollout(lines: &[String]) -> String {
+        lines.iter().map(|line| format!("{line}\n")).collect()
+    }
+
+    /// The summary and the nodes a rollout projects to.
+    fn nodes(text: &str) -> (ProjectionSummary, BTreeSet<Id>) {
+        let (_directory, summary, fragment) = project_text(text, "rollout.jsonl");
+        (summary, ids_with_tag(&fragment, schema::block::KIND))
+    }
+
+    /// Line `number`'s bytes, counting lines from 1, without the newline.
+    fn line_range(text: &str, number: u64) -> (u64, u64) {
+        let mut start = 0;
+        for (index, line) in text.split_inclusive('\n').enumerate() {
+            if index as u64 + 1 == number {
+                return (start as u64, (start + line.len() - 1) as u64);
+            }
+            start += line.len();
+        }
+        panic!("no line {number}");
+    }
+
+    fn unreadable_lines(summary: &ProjectionSummary) -> Vec<u64> {
+        summary
+            .damaged_lines
+            .iter()
+            .map(|damaged| {
+                assert!(
+                    matches!(damaged.damage, Damage::Unreadable { .. }),
+                    "line {} is not claimed as recovered: {damaged:?}",
+                    damaged.line
+                );
+                damaged.line
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_torn_write_retried_on_the_next_line_is_recovered_and_the_rest_imports() {
+        let middle = said(2, "02.000", "the middle answer");
+        let retry = said(2, "07.500", "the middle answer");
+        let lines = vec![
+            TORN_META.to_owned(),
+            said(1, "01.000", "before"),
+            torn(&middle, 6),
+            retry.clone(),
+            said(3, "08.000", "after"),
+        ];
+        let text = rollout(&lines);
+        let (summary, held) = nodes(&text);
+        let repaired = rollout(&[lines[0].clone(), lines[1].clone(), retry, lines[4].clone()]);
+        let (_, expected) = nodes(&repaired);
+        assert_eq!(held.len(), 3);
+        assert_eq!(
+            held, expected,
+            "the nodes of the file without the torn line"
+        );
+        let (start, end) = line_range(&text, 3);
+        let (retry_start, retry_end) = line_range(&text, 4);
+        assert_eq!(
+            summary.damaged_lines,
+            vec![DamagedLine {
+                line: 3,
+                start,
+                end,
+                damage: Damage::Retried {
+                    ordinal: 2,
+                    retry_line: 4,
+                    retry_start,
+                    retry_end,
+                },
+            }]
+        );
+        assert_eq!(summary.source_locator, "session/torn-eq");
+    }
+
+    #[test]
+    fn a_torn_header_retried_on_the_next_line_still_names_the_session() {
+        let retry = TORN_META.replace("08:00:00.000Z", "08:00:00.900Z");
+        let text = rollout(&[torn(TORN_META, 9), retry, said(1, "01.000", "first")]);
+        let (summary, held) = nodes(&text);
+        assert_eq!(summary.source_locator, "session/torn-eq");
+        assert_eq!(held.len(), 1);
+        assert!(matches!(
+            summary.damaged_lines.as_slice(),
+            [DamagedLine {
+                line: 1,
+                damage: Damage::Retried {
+                    ordinal: 0,
+                    retry_line: 2,
+                    ..
+                },
+                ..
+            }]
+        ));
+    }
+
+    /// Everything that is not exactly a torn write and its retry: the line
+    /// is left out as unreadable, never claimed as recovered, and every
+    /// readable record after it still lands.
+    #[test]
+    fn a_broken_line_that_is_not_exactly_a_retried_tear_is_unreadable() {
+        let middle = said(2, "02.000", "the middle answer");
+        let again = said(2, "05.000", "the middle answer");
+        let retry = said(2, "07.500", "the middle answer");
+        let before = said(1, "01.000", "before");
+        let after = said(3, "08.000", "after");
+        let unquiet = quiet("02.000", "the middle answer");
+        let cases: Vec<(&str, Vec<String>, Vec<u64>, usize)> = vec![
+            ("at the end", vec![torn(&middle, 6)], vec![3], 1),
+            (
+                "retry torn too",
+                vec![torn(&middle, 30), torn(&retry, 6), after.clone()],
+                vec![3, 4],
+                2,
+            ),
+            (
+                "bytes differ",
+                vec![
+                    torn(&middle, 6),
+                    said(2, "07.500", "the middle reply"),
+                    after.clone(),
+                ],
+                vec![3],
+                3,
+            ),
+            (
+                "ordinal differs",
+                vec![
+                    r#"{"timestamp":"2026-12-01T08:00:02.000Z","ordinal":2"#.to_owned(),
+                    said(21, "07.500", "the middle answer"),
+                    after.clone(),
+                ],
+                vec![3],
+                3,
+            ),
+            (
+                "no ordinal",
+                vec![
+                    torn(&unquiet, 6),
+                    quiet("07.500", "the middle answer"),
+                    after.clone(),
+                ],
+                vec![3],
+                3,
+            ),
+            (
+                "retry ordinal unreadable",
+                vec![
+                    torn(&middle, 6),
+                    format!(r#"{},"ordinal":"two"}}"#, &retry[..retry.len() - 1]),
+                    after.clone(),
+                ],
+                vec![3],
+                3,
+            ),
+            (
+                // A reader takes the last of a repeated name: the retry's
+                // ordinal is then 5, though its bytes open like the tear's.
+                "retry names another ordinal last",
+                vec![
+                    torn(&middle, 6),
+                    format!(r#"{},"ordinal":5}}"#, &retry[..retry.len() - 1]),
+                    after.clone(),
+                ],
+                vec![3],
+                3,
+            ),
+            (
+                "two torn attempts",
+                vec![
+                    torn(&middle, 30),
+                    torn(&again, 6),
+                    retry.clone(),
+                    after.clone(),
+                ],
+                vec![3, 4],
+                3,
+            ),
+            (
+                "a blank line between",
+                vec![
+                    torn(&middle, 6),
+                    String::new(),
+                    retry.clone(),
+                    after.clone(),
+                ],
+                vec![3],
+                3,
+            ),
+        ];
+        for (name, damaged, unreadable, projected) in cases {
+            let mut lines = vec![TORN_META.to_owned(), before.clone()];
+            lines.extend(damaged);
+            let (summary, held) = nodes(&rollout(&lines));
+            assert_eq!(unreadable_lines(&summary), unreadable, "{name}");
+            assert_eq!(held.len(), projected, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_line_of_nul_bytes_is_named_and_the_rollout_goes_on() {
+        let text = rollout(&[
+            TORN_META.to_owned(),
+            said(1, "01.000", "before"),
+            "\0".repeat(24),
+            said(2, "02.000", "after"),
+        ]);
+        let (summary, held) = nodes(&text);
+        assert_eq!(held.len(), 2);
+        let (start, end) = line_range(&text, 3);
+        assert!(
+            matches!(
+                summary.damaged_lines.as_slice(),
+                [DamagedLine {
+                    line: 3,
+                    damage: Damage::Unreadable { all_nul: true, .. },
+                    ..
+                }]
+            ),
+            "{:?}",
+            summary.damaged_lines
+        );
+        assert_eq!(
+            (summary.damaged_lines[0].start, summary.damaged_lines[0].end),
+            (start, end)
+        );
+    }
+
+    #[test]
+    fn a_readable_record_the_importer_refuses_names_its_line_and_bytes() {
+        let text = rollout(&[
+            TORN_META.to_owned(),
+            said(1, "01.000", "before"),
+            r#"{"timestamp":"2026-12-01T08:00:02.000Z","ordinal":2,"type":"event_msg"}"#.to_owned(),
+        ]);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("refused.jsonl");
+        fs::write(&path, &text).unwrap();
+        let error = format!("{:#}", project_path(&path, |_| Ok(())).unwrap_err());
+        let (start, end) = line_range(&text, 3);
+        assert!(error.contains("no object field \"payload\""), "{error}");
+        assert!(error.contains("line 3"), "{error}");
+        assert!(error.contains(&format!("bytes {start}..{end}")), "{error}");
     }
 }

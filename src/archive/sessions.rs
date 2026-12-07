@@ -1155,6 +1155,64 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_line_is_named_in_the_receipt_and_the_pass_goes_on() {
+        let f = Fixture::new();
+        let said = |ordinal: u64, text: &str| {
+            format!("{{\"timestamp\":\"2026-08-16T08:0{ordinal}:00Z\",\"ordinal\":{ordinal},\"type\":\"event_msg\",\"payload\":{{\"type\":\"agent_message\",\"message\":\"{text}\"}}}}")
+        };
+        let meta = "{\"timestamp\":\"2026-08-16T08:00:00Z\",\"ordinal\":0,\"type\":\"session_meta\",\"payload\":{\"id\":\"damaged\",\"session_id\":\"damaged\"}}";
+        let answer = said(2, "an answer");
+        let body = format!(
+            "{meta}\n{}\n{}\n{}\n{}\n{}\n",
+            said(1, "first"),
+            &answer[..answer.len() - 6],
+            answer.replace("08:02:00Z", "08:02:09Z"),
+            "\0".repeat(16),
+            said(3, "last"),
+        );
+        f.file("a.jsonl", &body, 1000);
+        f.file("b.jsonl", CODEX, 1000);
+        let mut printed = String::new();
+        let report = f
+            .archive
+            .ingest_sessions(&f.options, |event| {
+                if let SessionEvent::Imported { receipt, .. } = event {
+                    receipt.write(&mut Out::new(&mut |part| {
+                        if let crate::out::Part::Text { text } = part {
+                            printed.push_str(&text);
+                        }
+                        Ok(())
+                    }))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(report.imported, 2, "the damaged file and the one after it");
+        assert!(f.options.state_dir.join("ingest-sessions.json").exists());
+        assert!(
+            printed.contains("recovered_retries=1 unreadable_lines=1"),
+            "{printed}"
+        );
+        let recovered = printed
+            .lines()
+            .find(|line| line.starts_with("recovered: session/damaged"))
+            .unwrap_or_else(|| panic!("{printed}"));
+        assert!(recovered.contains("line 3"), "{recovered}");
+        assert!(recovered.contains("ordinal 2"), "{recovered}");
+        assert!(recovered.contains("line 4"), "{recovered}");
+        let warning = printed
+            .lines()
+            .find(|line| line.starts_with("warning: session/damaged"))
+            .unwrap_or_else(|| panic!("{printed}"));
+        assert!(warning.contains("line 5"), "{warning}");
+        assert!(warning.contains("all NUL"), "{warning}");
+        assert!(
+            !printed.contains("an answer"),
+            "no transcript content: {printed}"
+        );
+    }
+
+    #[test]
     fn uninitialized_or_changed_binding_requires_explicit_baseline() {
         let mut f = Fixture::new();
         f.file("a.jsonl", CODEX, 1000);

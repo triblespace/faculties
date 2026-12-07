@@ -611,8 +611,13 @@ fn print_codex_import_summary(
         summary.stats.source_projections,
         summary.stats.content_parts,
     ))?;
+    let recovered = summary
+        .damaged_lines
+        .iter()
+        .filter(|damaged| matches!(damaged.damage, archive_codex::Damage::Retried { .. }))
+        .count();
     out.line(format!(
-        "records={} skipped={} mirrored_prompts={} held_back={} record(s)/{} fact(s) invalid_timestamps={} undecodable_assets={} frozen_bytes={} trailing_bytes_ignored={}",
+        "records={} skipped={} mirrored_prompts={} held_back={} record(s)/{} fact(s) invalid_timestamps={} undecodable_assets={} frozen_bytes={} trailing_bytes_ignored={} recovered_retries={} unreadable_lines={}",
         summary.stats.records_seen,
         summary.stats.skipped_records,
         summary.stats.mirrored_prompts,
@@ -622,7 +627,35 @@ fn print_codex_import_summary(
         summary.stats.undecodable_assets,
         summary.frozen_bytes,
         summary.trailing_bytes_ignored,
+        recovered,
+        summary.damaged_lines.len() - recovered,
     ))?;
+    // Where the source is damaged, by place only: never its content.
+    let source = format!(
+        "{} ({})",
+        summary.source_locator,
+        summary.source_path.display()
+    );
+    for damaged in &summary.damaged_lines {
+        let at = format!(
+            "line {} (bytes {}..{})",
+            damaged.line, damaged.start, damaged.end
+        );
+        out.line(match &damaged.damage {
+            archive_codex::Damage::Retried {
+                ordinal,
+                retry_line,
+                retry_start,
+                retry_end,
+            } => format!(
+                "recovered: {source} {at} is a torn write of ordinal {ordinal}; line {retry_line} (bytes {retry_start}..{retry_end}) is its complete retry and holds every byte it held after its timestamp. The retry was imported; only the torn attempt's timestamp is not kept."
+            ),
+            archive_codex::Damage::Unreadable { all_nul, reason } => format!(
+                "warning: {source} {at} is not readable ({}) and was not imported; what it held is not known.",
+                if *all_nul { "all NUL bytes".to_owned() } else { reason.clone() }
+            ),
+        })?;
+    }
     print_collection_publication(publication, out)?;
     Ok(())
 }
