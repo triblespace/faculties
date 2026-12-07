@@ -64,7 +64,6 @@
 //! written yet is held back with what follows it, so a longer rollout only
 //! appends nodes.
 
-use std::cell::Cell;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -756,38 +755,68 @@ where
     })
 }
 
-/// Nesting the syntax check follows before it leaves a line to the
-/// importer, which refuses past its own depth with the line's place.
-const SYNTAX_DEPTH: u16 = 512;
-
 /// Whether a line is one JSON value by the grammar alone: UTF-8, one
-/// value, nothing but whitespace after it. A number outside the
-/// importer's range or nesting deeper than it reads is still readable
-/// here; the importer then refuses that record by its line and bytes,
-/// as it did before, rather than leaving it out.
+/// value, nothing but whitespace after it. Every byte is read, however
+/// deep the nesting: open containers are kept on an explicit stack, not
+/// the call stack. A number outside the importer's range or nesting
+/// deeper than it reads is still readable here; the importer then
+/// refuses that record by its line and bytes, as it did before, rather
+/// than leaving it out.
 fn json_syntax(raw: &Bytes) -> std::result::Result<(), sc::ScanError> {
-    fn value(
-        bytes: &mut Bytes,
-        depth: u16,
-        deep: &Cell<bool>,
-    ) -> std::result::Result<(), sc::ScanError> {
-        match bytes.first().copied() {
-            Some(b'{' | b'[') if depth == 0 => {
-                deep.set(true);
-                Err(scan_syntax("nested past the syntax check"))
-            }
-            Some(b'{') => sc::object(bytes, (), |(), _key, member| value(member, depth - 1, deep)),
-            Some(b'[') => sc::array(bytes, (), |(), element| value(element, depth - 1, deep)),
-            _ => sc::skip_value(bytes),
-        }
+    /// A member's key and colon, leaving the cursor at its value.
+    fn key(bytes: &mut Bytes) -> std::result::Result<(), sc::ScanError> {
+        sc::skip_ws(bytes);
+        sc::parse_string(bytes)?;
+        sc::skip_ws(bytes);
+        sc::expect(bytes, b':')?;
+        sc::skip_ws(bytes);
+        Ok(())
     }
     std::str::from_utf8(raw.as_ref()).map_err(|_| scan_syntax("JSON is not UTF-8"))?;
     let mut bytes = raw.clone();
+    // The containers still open, innermost last: the closer each expects.
+    let mut open: Vec<u8> = Vec::new();
     sc::skip_ws(&mut bytes);
-    let deep = Cell::new(false);
-    match value(&mut bytes, SYNTAX_DEPTH, &deep) {
-        Err(_) if deep.get() => return Ok(()),
-        result => result?,
+    'value: loop {
+        // The cursor is at a value.
+        match bytes.first().copied() {
+            Some(opener @ (b'{' | b'[')) => {
+                let closer = if opener == b'{' { b'}' } else { b']' };
+                bytes.pop_front();
+                sc::skip_ws(&mut bytes);
+                if bytes.first() == Some(&closer) {
+                    bytes.pop_front();
+                } else {
+                    open.push(closer);
+                    if closer == b'}' {
+                        key(&mut bytes)?;
+                    }
+                    continue 'value;
+                }
+            }
+            // A scalar: no nesting, so the scanner reads it whole.
+            _ => sc::skip_value(&mut bytes)?,
+        }
+        // A value is complete: separate or close.
+        while let Some(&closer) = open.last() {
+            sc::skip_ws(&mut bytes);
+            match bytes.pop_front() {
+                Some(b',') => {
+                    if closer == b'}' {
+                        key(&mut bytes)?;
+                    } else {
+                        sc::skip_ws(&mut bytes);
+                    }
+                    continue 'value;
+                }
+                Some(byte) if byte == closer => {
+                    open.pop();
+                }
+                _ if closer == b'}' => return Err(scan_syntax("expected ',' or '}' in object")),
+                _ => return Err(scan_syntax("expected ',' or ']' in array")),
+            }
+        }
+        break;
     }
     sc::skip_ws(&mut bytes);
     if !bytes.is_empty() {
