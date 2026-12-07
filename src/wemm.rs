@@ -2172,6 +2172,34 @@ mod tests {
 
     /// A host whose `/proc/meminfo` stand-in, `name` in `dir`, reports
     /// `available_kib` as MemAvailable.
+    /// Take the copy lock again after this test released it. Another test
+    /// of this binary may fork a child while this test holds the lock; until
+    /// that child execs (the descriptor is close-on-exec), its inherited copy
+    /// of the descriptor keeps the flock. A retake at `Duration::ZERO` then
+    /// fails (goal f2d145f5: 1 of 7 full-binary runs on 7 Dec).
+    fn retake(path: &Path) -> CopyLock {
+        CopyLock::acquire(path, Duration::ZERO).unwrap()
+    }
+
+    /// Hand `lock` to a forked child that keeps it `hold` long, as a child
+    /// between fork and exec does: the child inherits the descriptor, and
+    /// the flock lives until every descriptor of it is closed. Returns the
+    /// child's pid, for `waitpid`.
+    #[cfg(unix)]
+    fn held_by_a_forked_child(lock: CopyLock, hold: Duration) -> libc::pid_t {
+        // SAFETY: the child only sleeps and `_exit`s, both async-signal-safe.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            unsafe {
+                libc::usleep(hold.as_micros() as libc::useconds_t);
+                libc::_exit(0);
+            }
+        }
+        drop(lock);
+        pid
+    }
+
     fn copy_host(dir: &Path, name: &str, available_kib: u64) -> CopyHost {
         let meminfo = dir.join(name);
         std::fs::write(
@@ -2256,7 +2284,7 @@ mod tests {
         // Every bind above released the copy lock when it returned, and a
         // copy waits for one that holds it while a zero-copy bind does not.
         let lock = roomy.lock.as_deref().unwrap();
-        let other = CopyLock::acquire(lock, Duration::ZERO).unwrap();
+        let other = retake(lock);
         let error = bind_error(&pile, request(WeightResidence::DeviceCopy, margin), &roomy);
         assert!(error.contains("still holds"), "{error}");
         let error = bind_error(&pile, request(WeightResidence::PileAliased, margin), &roomy);
@@ -2282,7 +2310,28 @@ mod tests {
         drop(first);
         // Released, never removed: the next copy locks the same file.
         assert!(path.exists());
-        let _next = CopyLock::acquire(&path, Duration::ZERO).unwrap();
+        let _next = retake(&path);
+    }
+
+    /// The flake's shape, made deterministic: this test released the lock,
+    /// but a forked child still holds the inherited descriptor for 300 ms.
+    /// A retake waits that out instead of failing.
+    #[cfg(unix)]
+    #[test]
+    fn a_retake_waits_out_a_forked_childs_copy_of_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wemm-device-copy.lock");
+        let lock = CopyLock::acquire(&path, Duration::ZERO).unwrap();
+        let child = held_by_a_forked_child(lock, Duration::from_millis(300));
+        // The control: the child really holds it.
+        assert!(
+            CopyLock::acquire(&path, Duration::ZERO).is_err(),
+            "the forked child did not hold the lock"
+        );
+        let _lock = retake(&path);
+        let mut status = 0;
+        // SAFETY: our own child, waited for once.
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
     }
 
     #[test]
@@ -2340,7 +2389,7 @@ mod tests {
             "an admitted copy did not hold the lock"
         );
         drop(admission);
-        CopyLock::acquire(&lock, Duration::ZERO).unwrap();
+        retake(&lock);
     }
 
     #[test]
