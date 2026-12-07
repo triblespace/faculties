@@ -58,7 +58,9 @@ struct Scratch {
     run: PathBuf,
     units: PathBuf,
     marker: PathBuf,
-    cgroup: PathBuf,
+    /// The scratch cgroup, once this invocation has created it: Drop
+    /// removes only what it created.
+    cgroup: Option<PathBuf>,
     manager: Option<Child>,
 }
 
@@ -198,12 +200,14 @@ impl Drop for Scratch {
             let _ = manager.kill();
             let _ = manager.wait();
         }
-        // Leave no cgroup behind: deepest first.
-        let mut dirs = Vec::new();
-        collect_dirs(&self.cgroup, &mut dirs);
-        dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
-        for dir in dirs {
-            let _ = fs::remove_dir(&dir);
+        // Leave no cgroup behind, deepest first, and only one we created.
+        if let Some(cgroup) = self.cgroup.take() {
+            let mut dirs = Vec::new();
+            collect_dirs(&cgroup, &mut dirs);
+            dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+            for dir in dirs {
+                let _ = fs::remove_dir(&dir);
+            }
         }
         // The manager leaves mode-000 entries (run/systemd/inaccessible).
         let _ = Command::new("chmod")
@@ -256,22 +260,34 @@ fn install_holds(s: &Scratch) {
 }
 
 fn setup() -> Scratch {
-    // Short: the private socket's path must fit in a sockaddr_un.
-    let dir = PathBuf::from(format!("/tmp/w13-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    let run = dir.join("run");
-    let units = dir.join("units");
+    // Short, so the private socket's path fits in a sockaddr_un, and
+    // created exclusively (mkdtemp, mode 0700): this invocation owns it, and
+    // Drop removes it. Nothing at a predictable path is removed first.
+    let dir = tempfile::Builder::new()
+        .prefix("w13-")
+        .tempdir_in("/tmp")
+        .expect("create a private scratch directory in /tmp")
+        .keep();
+    // Owned from here: a panic below still removes it, through Drop.
+    let mut scratch = Scratch {
+        marker: dir.join("cutover-hold"),
+        run: dir.join("run"),
+        units: dir.join("units"),
+        dir,
+        cgroup: None,
+        manager: None,
+    };
     for d in [
-        &run,
-        &units,
-        &dir.join("config"),
-        &dir.join("data"),
-        &dir.join("receipts"),
+        &scratch.run,
+        &scratch.units,
+        &scratch.dir.join("config"),
+        &scratch.dir.join("data"),
+        &scratch.receipts(),
     ] {
         fs::create_dir_all(d).unwrap();
     }
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&scratch.run, fs::Permissions::from_mode(0o700)).unwrap();
 
     // Stubs: services pull basic.target in by default, and a manager
     // without default.target does not come up.
@@ -279,21 +295,11 @@ fn setup() -> Scratch {
         "default", "basic", "sysinit", "timers", "sockets", "paths", "shutdown", "exit",
     ] {
         fs::write(
-            units.join(format!("{target}.target")),
+            scratch.units.join(format!("{target}.target")),
             format!("[Unit]\nDescription=W13 scratch {target}\n"),
         )
         .unwrap();
     }
-
-    let cgroup = own_cgroup().join(format!("w13-{}", std::process::id()));
-    let mut scratch = Scratch {
-        marker: dir.join("cutover-hold"),
-        dir,
-        run,
-        units,
-        cgroup,
-        manager: None,
-    };
 
     for name in [WRITER, TICK] {
         let script = scratch.script(name);
@@ -327,17 +333,21 @@ fn setup() -> Scratch {
     std::env::set_var("XDG_RUNTIME_DIR", &scratch.run);
     std::env::remove_var("DBUS_SESSION_BUS_ADDRESS");
 
-    fs::create_dir(&scratch.cgroup).unwrap_or_else(|error| {
+    // The cgroup takes the scratch directory's unique name. Exclusive: an
+    // existing cgroup of that name is not ours to use or remove.
+    let cgroup = own_cgroup().join(scratch.dir.file_name().unwrap());
+    fs::create_dir(&cgroup).unwrap_or_else(|error| {
         panic!(
             "cannot make the scratch cgroup {}: {error}",
-            scratch.cgroup.display()
+            cgroup.display()
         )
     });
+    scratch.cgroup = Some(cgroup.clone());
     let manager = Command::new("/bin/sh")
         .arg("-c")
         .arg(r#"echo $$ > "$W13_CGROUP/cgroup.procs" && exec /usr/lib/systemd/systemd --user"#)
         .env_clear()
-        .env("W13_CGROUP", &scratch.cgroup)
+        .env("W13_CGROUP", &cgroup)
         .env("HOME", &scratch.dir)
         .env("PATH", "/usr/bin:/bin")
         .env("XDG_RUNTIME_DIR", &scratch.run)
