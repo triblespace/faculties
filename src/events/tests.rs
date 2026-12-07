@@ -411,7 +411,7 @@ fn vevent(uid: &str, lines: &[&str]) -> String {
 /// Parse every VEVENT of one document the way `ingest` does.
 fn parse_document(text: &str, options: IngestOptions) -> Result<Vec<IcalEvent>> {
     let mut events = Vec::new();
-    for calendar in ical::IcalParser::new(text.as_bytes()) {
+    for calendar in ical::IcalParser::new(unfold(text).as_bytes()) {
         let calendar = calendar?;
         let zones = calendar_zones(&calendar);
         for source in &calendar.events {

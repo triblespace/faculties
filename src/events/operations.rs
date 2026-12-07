@@ -1067,6 +1067,33 @@ struct IcalEvent {
 /// resolves through chrono-tz first, whatever its VTIMEZONE says.
 type ZoneTable = BTreeMap<String, chrono_tz::Tz>;
 
+/// RFC 5545 3.1 unfolding: a line break (CRLF, or a bare LF) followed by one
+/// space or tab is removed together with that one character, and nothing
+/// else is. The `ical` 0.11 line reader unfolds as well, but trims trailing
+/// whitespace from every physical line before joining it, so a fold right
+/// after a space lost that space ("Region:bremen", events-scan, 7 Dec 2026).
+/// It is only ever handed unfolded text.
+fn unfold(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let line_break = match bytes[at] {
+            b'\r' if bytes.get(at + 1) == Some(&b'\n') => 2,
+            b'\n' => 1,
+            _ => 0,
+        };
+        if line_break > 0 && matches!(bytes.get(at + line_break), Some(b' ' | b'\t')) {
+            at += line_break + 1;
+            continue;
+        }
+        out.push(bytes[at]);
+        at += 1;
+    }
+    // Only ASCII bytes were removed, each a whole character.
+    String::from_utf8(out).expect("unfolding removes whole ASCII characters")
+}
+
 fn calendar_zones(calendar: &ical::parser::ical::component::IcalCalendar) -> ZoneTable {
     let mut zones = ZoneTable::new();
     for timezone in &calendar.timezones {
@@ -1470,7 +1497,7 @@ fn ingest(
         let mut exported_at = None::<DateTime<Utc>>;
 
         for document in documents {
-            for calendar in ical::IcalParser::new(document.text.as_bytes()) {
+            for calendar in ical::IcalParser::new(unfold(document.text).as_bytes()) {
                 let calendar = calendar.with_context(|| format!("parse {}", document.name))?;
                 let zones = calendar_zones(&calendar);
                 for source in &calendar.events {
