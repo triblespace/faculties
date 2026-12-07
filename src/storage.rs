@@ -60,6 +60,9 @@ use triblespace::core::blob::encodings::succinctarchive::{
     OrderedUniverse, Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob, UnionArchive,
 };
 use triblespace::core::blob::encodings::UnknownBlob;
+use triblespace::core::capability::{CapabilityResource, QuorumOutcome};
+use triblespace::core::collection::successor::{decide_authenticated_peer, AdmissionDependency};
+use triblespace::core::collection::ACTION_READ;
 use triblespace::core::collection::{
     ensure_downstream as core_ensure_downstream, maintain_downstream as core_maintain_downstream,
     realize_attached_as, succinctarchive_union, Attached, AttachedRead, AttachedSnapshot,
@@ -71,6 +74,7 @@ use triblespace::core::collection::{
 };
 use triblespace::core::id::Id;
 use triblespace::core::inline::encodings::hash::Handle;
+use triblespace::core::inline::Inline;
 use triblespace::core::inline::InlineEncoding;
 use triblespace::core::metadata::MetaDescribe;
 use triblespace::core::repo::async_store::AsyncBlobStoreAcquire;
@@ -79,6 +83,8 @@ use triblespace::core::repo::{
     BlobStoreGet, BlobStoreList, CapabilityProofRead, MissingBlob, SnapshotSource, StorageClose,
     Store, StoreRead,
 };
+use triblespace::core::repo::{KeyedAttachStore, KeyedProofRead};
+use triblespace::core::signing::{Signer, SigningPublicKey, SCHEME_ED25519, SCHEME_ML_DSA_44};
 use triblespace::core::signing_key_file;
 use triblespace::core::trible::{Fragment, TribleSet};
 use triblespace_search::portable_bm25::PortableBM25Blob;
@@ -424,6 +430,83 @@ impl Storage {
             );
         }
         Ok(signer)
+    }
+
+    /// The durable node signer by its key file's validated format
+    /// ([`load_node_signer`]). A legacy key keeps the workspace pin check.
+    pub fn node_signer(&self) -> Result<NodeSigner> {
+        match load_node_signer(&self.pile, self.key.as_deref())? {
+            NodeSigner::Legacy(_) => self.load_signer().map(NodeSigner::Legacy),
+            keyed => Ok(keyed),
+        }
+    }
+
+    /// Borrow a resident-only store opened as the typed ML-DSA-44 node key
+    /// for one operation. The store believes that key's keyed ATTACHes and no
+    /// other key's, and it never starts a host, dials or discovers. One-shot
+    /// storage only: a shared owner, a pinned workspace or an expected legacy
+    /// signer is refused, as is a legacy key.
+    pub fn with_keyed_store<T>(
+        &self,
+        operation: impl FnOnce(&mut FacultyStore, &Signer, &Arc<tokio::runtime::Runtime>) -> Result<T>,
+    ) -> Result<T> {
+        let NodeSigner::Keyed(signer) = load_node_signer(&self.pile, self.key.as_deref())? else {
+            anyhow::bail!(
+                "keyed storage opens as a typed ML-DSA-44 key; {} holds a legacy Ed25519 key",
+                signer_path(&self.pile, self.key.as_deref()).display()
+            );
+        };
+        anyhow::ensure!(
+            self.shared.is_none(),
+            "a shared storage owner does not open as a typed ML-DSA-44 key"
+        );
+        anyhow::ensure!(
+            self.workspace.is_none() && self.expected_signer.is_none(),
+            "a pinned workspace does not open as a typed ML-DSA-44 key"
+        );
+        let runtime = Arc::new(runtime()?);
+        let host = signer.public_key().get_handle();
+        let pile = refreshed(
+            &self.pile,
+            Pile::open_as_keyed(&self.pile, host)
+                .with_context(|| format!("open pile {}", self.pile.display()))?,
+        )?;
+        let mut store = FacultyStore::local(pile);
+        let result = operation(&mut store, &signer, &runtime);
+        finish_close(result, store.close().context("close keyed faculty store"))
+    }
+
+    /// Open the exact selected root of `scope` for a keyed READ: the explicit
+    /// route, or without routes the explicit configured handle
+    /// ([`crate::collection_names::configured_handle`]). With neither it is
+    /// refused: a keyed read never registers a default descriptor. The
+    /// descriptor is checked like the legacy opener (route: a named root; no
+    /// route: the faculty's own name), then READ is decided for the keyed
+    /// signer on the store's resident evidence ([`decide_keyed_read`]).
+    pub fn open_collection_read_keyed(
+        &self,
+        store: &mut FacultyStore,
+        scope: Id,
+        signer: &Signer,
+    ) -> Result<Collection<SimpleArchive>> {
+        let handle = self.collection_handle(scope)?.ok_or_else(|| {
+            anyhow!(
+                "a keyed read opens only an explicitly configured collection; set {} to the \
+                 {:?} collection descriptor handle",
+                crate::collection_names::override_env_name(scope),
+                crate::collection_names::require_name(scope),
+            )
+        })?;
+        let snapshot = store
+            .snapshot()
+            .context("freeze the store for the keyed READ decision")?;
+        let collection = if self.collections.is_some() {
+            crate::collection_names::open_workspace_in(&*snapshot, handle)?
+        } else {
+            crate::collection_names::open_exact_in(&*snapshot, scope, handle)?
+        };
+        decide_keyed_read(&*snapshot, collection, signer)?;
+        Ok(collection)
     }
 
     /// Exact configured handle, or `None` for the standalone CLI default.
@@ -1646,13 +1729,58 @@ pub fn signer_path(pile: &Path, explicit: Option<&Path>) -> PathBuf {
     signing_key_file::resolve_path(explicit, pile)
 }
 
-/// Strictly load an existing durable signer.
+/// Strictly load an existing durable legacy Ed25519 signer.
 ///
-/// This never creates a key and never substitutes an ephemeral identity.
+/// This never creates a key and never substitutes an ephemeral identity. A
+/// typed ML-DSA-44 key file is refused by name: this operation has no keyed
+/// path ([`load_node_signer`] is the form that has one).
 pub fn load_signer(pile: &Path, explicit: Option<&Path>) -> Result<SigningKey> {
+    match load_node_signer(pile, explicit)? {
+        NodeSigner::Legacy(signer) => Ok(signer),
+        NodeSigner::Keyed(signer) => Err(anyhow!(
+            "durable signing key {} is a typed ML-DSA-44 key ({}); this operation \
+             reads and writes only as a legacy Ed25519 key",
+            signer_path(pile, explicit).display(),
+            hex::encode(signer.public_key().get_handle().raw),
+        )),
+    }
+}
+
+/// A durable node signer, chosen by its key file's validated format.
+pub enum NodeSigner {
+    /// An untyped legacy Ed25519 seed: every faculty's existing path.
+    Legacy(SigningKey),
+    /// A typed ML-DSA-44 key: a resident-only store opened as its handle,
+    /// for keyed reads and keyed attachment upkeep.
+    Keyed(Signer),
+}
+
+/// Strictly load an existing durable signer by its validated file format.
+///
+/// Only a genuine untyped legacy file ([`signing_key_file::Error::LegacyUntyped`])
+/// takes the legacy decoding. A typed ML-DSA-44 file is a keyed signer. A
+/// typed Ed25519 file is refused by name: no faculty opens one yet, and it is
+/// not read as the legacy key it may have been converted from.
+pub fn load_node_signer(pile: &Path, explicit: Option<&Path>) -> Result<NodeSigner> {
     let path = signer_path(pile, explicit);
-    signing_key_file::load_existing(&path)
-        .with_context(|| format!("load durable signing key {}", path.display()))
+    let loaded = match signing_key_file::load_typed(&path) {
+        Ok(signer) if signer.scheme() == SCHEME_ML_DSA_44 => Ok(NodeSigner::Keyed(signer)),
+        Ok(signer) if signer.scheme() == SCHEME_ED25519 => Err(anyhow!(
+            "a typed Ed25519 key file is not supported; faculties open an untyped legacy \
+             Ed25519 key file or a typed ML-DSA-44 key file"
+        )),
+        Ok(signer) => Err(anyhow!(
+            "a typed key file of scheme {:X} is not supported",
+            signer.scheme()
+        )),
+        Err(signing_key_file::Error::LegacyUntyped { .. }) => {
+            signing_key_file::load_existing(&path)
+                .map(NodeSigner::Legacy)
+                .map_err(anyhow::Error::from)
+        }
+        Err(error) => Err(anyhow::Error::from(error)),
+    };
+    loaded.with_context(|| format!("load durable signing key {}", path.display()))
 }
 
 /// Explicitly initialize a durable signer, or load the concurrent winner.
@@ -4121,23 +4249,161 @@ where
         .map_err(|error| anyhow!("maintain the collections downstream of the source: {error}"))
 }
 
-/// Keyed counterpart of [`seed_attached`]. Not implemented yet.
-pub async fn seed_attached_keyed<S, T>(
-    _pile: &mut S,
-    _target: Collection<T>,
-    _signer: &triblespace::core::signing::Signer,
+/// Decide READ of `collection` for the keyed `signer`, from what `snapshot`
+/// holds: its descriptor's bindings, the keyed proofs for the exact
+/// collection, and the key, definition and signature blobs they name. The
+/// signer's own key handle is the subject. Nothing is fetched: evidence that
+/// is not here leaves the decision undefined, which is refused like a denial
+/// but reported apart from one. An absent definition is not open access.
+pub fn decide_keyed_read<R>(
+    snapshot: &R,
+    collection: Collection<SimpleArchive>,
+    signer: &Signer,
 ) -> Result<()>
 where
-    S: Store + AsyncBlobStoreAcquire + triblespace::core::repo::KeyedAttachStore + Send,
+    R: BlobStoreGet + KeyedProofRead,
+{
+    let subject = signer.public_key().get_handle();
+    let proofs = snapshot
+        .keyed_proofs(CapabilityResource::from(collection.handle()))
+        .map_err(|error| anyhow!("read the collection's keyed proofs: {error}"))?;
+    match decide_authenticated_peer(snapshot, collection.handle(), subject, ACTION_READ, &proofs) {
+        QuorumOutcome::Met => Ok(()),
+        QuorumOutcome::Unmet => Err(KeyedReadRefused {
+            collection,
+            subject,
+            missing: Vec::new(),
+        }
+        .into()),
+        QuorumOutcome::Undefined(missing) => Err(KeyedReadRefused {
+            collection,
+            subject,
+            missing,
+        }
+        .into()),
+    }
+}
+
+/// A keyed READ that is not met: denied when `missing` is empty, otherwise
+/// undecided because this store does not hold the evidence `missing` names.
+#[derive(Debug)]
+pub struct KeyedReadRefused {
+    pub collection: Collection<SimpleArchive>,
+    pub subject: Inline<Handle<SigningPublicKey>>,
+    pub missing: Vec<AdmissionDependency>,
+}
+
+impl std::fmt::Display for KeyedReadRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.missing.is_empty() {
+            return write!(
+                formatter,
+                "typed key {} is not admitted to READ collection {}",
+                hex::encode(self.subject.raw),
+                hex::encode(self.collection.handle().raw),
+            );
+        }
+        let missing = self
+            .missing
+            .iter()
+            .map(|dependency| match dependency {
+                AdmissionDependency::Descriptor(handle) => {
+                    format!("descriptor {}", hex::encode(handle.raw))
+                }
+                AdmissionDependency::Definition(handle) => {
+                    format!("capability definition {}", hex::encode(handle.raw))
+                }
+                AdmissionDependency::Key(handle) => format!("key {}", hex::encode(handle.raw)),
+                AdmissionDependency::Signature(handle) => {
+                    format!("signature {}", hex::encode(handle.raw))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        write!(
+            formatter,
+            "cannot decide READ of collection {} for typed key {}: this pile does not hold {}",
+            hex::encode(self.collection.handle().raw),
+            hex::encode(self.subject.raw),
+            missing,
+        )
+    }
+}
+
+impl std::error::Error for KeyedReadRefused {}
+
+/// [`seed_attached`] for a store opened as a typed key: attach the parent's
+/// current frontier into `target` under `signer`'s keyed ATTACH. There is no
+/// listing shortcut: another host's attachment lists `target` but is not
+/// believed here, so this host's first upkeep must still run. A refused pass
+/// is an error, a [`CollectionRealizationError::KeyedHostMismatch`] included.
+/// Attaching what is already attached adds nothing.
+pub async fn seed_attached_keyed<S, T>(
+    pile: &mut S,
+    target: Collection<T>,
+    signer: &Signer,
+) -> Result<()>
+where
+    S: Store + AsyncBlobStoreAcquire + KeyedAttachStore + Send,
     T: CollectionAttachment,
     Handle<T>: InlineEncoding,
 {
-    Err(anyhow!("keyed attachment seeding is not implemented"))
+    pile.ensure_attached_keyed(target, signer)
+        .await
+        .map(drop)
+        .map_err(|error| anyhow!("seed a keyed attached collection: {error}"))
 }
 
 /// What one keyed upkeep pass did for a source.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct KeyedUpkeep {
+    /// Collections this pass attached the source's frontier into under the
+    /// keyed signer.
     pub maintained: Vec<CollectionHandle>,
+    /// Collections attached to or derived from the source that this pass did
+    /// not maintain: keyed upkeep covers the fact-index pair and the
+    /// caller's own seeds, and no derived collection or keyed carry.
     pub not_maintained: Vec<CollectionHandle>,
+}
+
+/// [`ensure_downstream`] for a store opened as the typed `signer`, as far as
+/// it goes: attach the Succinct and Rank9 pair to `source` and keyed-attach
+/// the source's current frontier into each, then report every other
+/// collection attached to or derived from it as not maintained. `seeded`
+/// names collections the caller keyed-attached in this pass. No MERGE is
+/// published and nothing is carried.
+pub async fn ensure_downstream_keyed<S>(
+    pile: &mut S,
+    source: Collection<SimpleArchive>,
+    seeded: &[CollectionHandle],
+    signer: &Signer,
+) -> Result<KeyedUpkeep>
+where
+    S: Store + AsyncBlobStoreAcquire + KeyedAttachStore + Send,
+{
+    let (succinct, rank9) = attach_fact_indexes(pile, source)?;
+    seed_attached_keyed(pile, succinct, signer).await?;
+    seed_attached_keyed(pile, rank9, signer).await?;
+    let mut upkeep = KeyedUpkeep {
+        maintained: vec![succinct.handle(), rank9.handle()],
+        not_maintained: Vec::new(),
+    };
+    upkeep.maintained.extend(seeded.iter().copied());
+    let snapshot = pile
+        .snapshot()
+        .context("freeze the store after keyed upkeep")?;
+    let attached = triblespace::core::collection::attached_to(&snapshot, source.handle())
+        .map_err(|error| anyhow!("list the collections attached to the source: {error}"))?;
+    let derived = triblespace::core::collection::derived_from(&snapshot, source.handle())
+        .map_err(|error| anyhow!("list the collections derived from the source: {error}"))?;
+    for handle in attached
+        .iter()
+        .map(|attached| attached.handle)
+        .chain(derived.iter().map(|derived| derived.handle))
+    {
+        if !upkeep.maintained.contains(&handle) && !upkeep.not_maintained.contains(&handle) {
+            upkeep.not_maintained.push(handle);
+        }
+    }
+    Ok(upkeep)
 }

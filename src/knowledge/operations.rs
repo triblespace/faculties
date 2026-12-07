@@ -248,9 +248,23 @@ impl Knowledge {
         self.read(|storage| cmd_tag_mint(storage, name.into()))
             .map(|minted| minted.value)
     }
-    /// Keyed attachment upkeep for Knowledge. Not implemented yet.
+    /// Keyed attachment upkeep for Knowledge as the typed ML-DSA-44 node key:
+    /// the explicitly configured collection, READ decided for the key, then
+    /// its current frontier keyed-attached into the supersession index and
+    /// the Succinct and Rank9 fact indexes. This is a direct library call; no
+    /// operator command runs it. What it did not maintain is reported.
     pub fn maintain_keyed(&self) -> Result<crate::storage::KeyedUpkeep> {
-        Err(anyhow!("keyed Knowledge maintenance is not implemented"))
+        self.storage.with_keyed_store(|pile, signer, runtime| {
+            let source =
+                self.storage
+                    .open_collection_read_keyed(pile, schema::DEFAULT_SCOPE_ID, signer)?;
+            runtime.block_on(async {
+                let latest = knowledge_model::latest_for_source(pile, source)?;
+                crate::storage::seed_attached_keyed(pile, latest, signer).await?;
+                crate::storage::ensure_downstream_keyed(pile, source, &[latest.handle()], signer)
+                    .await
+            })
+        })
     }
     pub fn search(&self, query: &str, context: bool, all: bool) -> Result<Noted<String>> {
         self.read(|storage| cmd_search(storage, query.into(), context, all))
@@ -447,6 +461,9 @@ impl KnowledgeStorage<'_> {
         scopes: &[(Id, &str)],
         prepare: impl FnMut(&KnowledgeView, &[FactArchive]) -> Result<T>,
     ) -> Result<T> {
+        if let crate::storage::NodeSigner::Keyed(_) = self.storage.node_signer()? {
+            return self.keyed_views(scopes, prepare);
+        }
         self.with_pile(|pile, signer, runtime| {
             let source = self.storage.open_collection_read(
                 pile,
@@ -464,15 +481,31 @@ impl KnowledgeStorage<'_> {
                 )?;
                 auxiliaries.push((collection, label));
             }
-            views_in(
-                pile,
-                source,
-                signer,
-                &auxiliaries,
-                runtime,
-                self.notes,
-                prepare,
-            )
+            views_in(pile, source, &auxiliaries, runtime, self.notes, prepare)
+        })
+    }
+
+    /// [`Self::views`] as a typed ML-DSA-44 node key: a resident-only store
+    /// opened as the key's handle, each collection the explicitly configured
+    /// one with READ decided for the key, and the same read over what the
+    /// store believes, which is this key's own keyed attachments.
+    fn keyed_views<T>(
+        &self,
+        scopes: &[(Id, &str)],
+        prepare: impl FnMut(&KnowledgeView, &[FactArchive]) -> Result<T>,
+    ) -> Result<T> {
+        self.storage.with_keyed_store(|pile, signer, runtime| {
+            let source =
+                self.storage
+                    .open_collection_read_keyed(pile, schema::DEFAULT_SCOPE_ID, signer)?;
+            let mut auxiliaries = Vec::with_capacity(scopes.len());
+            for &(scope, label) in scopes {
+                let collection = self
+                    .storage
+                    .open_collection_read_keyed(pile, scope, signer)?;
+                auxiliaries.push((collection, label));
+            }
+            views_in(pile, source, &auxiliaries, runtime, self.notes, prepare)
         })
     }
 
@@ -538,7 +571,6 @@ impl KnowledgeStorage<'_> {
 fn views_in<T>(
     pile: &mut FacultyStore,
     knowledge_source: Collection<blobencodings::SimpleArchive>,
-    _signer: &ed25519_dalek::SigningKey,
     scopes: &[(Collection<blobencodings::SimpleArchive>, &str)],
     runtime: &std::sync::Arc<tokio::runtime::Runtime>,
     notes: Option<&std::cell::RefCell<Vec<String>>>,
@@ -2957,20 +2989,12 @@ fn similar_scores(
         let query = crate::wemm::Query::Text(query);
         let scores = scorer.cosines(pile, source, &content_attributes(), runtime, query)?;
         scores.require_rows("Knowledge")?;
-        views_in(
-            pile,
-            source,
-            signer,
-            &[],
-            runtime,
-            storage.notes,
-            |view, _| {
-                Ok((
-                    similar_revisions(view, &scores.cosines),
-                    scores.partial_note("Knowledge"),
-                ))
-            },
-        )
+        views_in(pile, source, &[], runtime, storage.notes, |view, _| {
+            Ok((
+                similar_revisions(view, &scores.cosines),
+                scores.partial_note("Knowledge"),
+            ))
+        })
     })
 }
 
@@ -2990,32 +3014,24 @@ fn cmd_similar(
         let query = crate::wemm::Query::Text(&query);
         let scores = scorer.cosines(pile, source, &content_attributes(), runtime, query)?;
         scores.require_rows("Knowledge")?;
-        views_in(
-            pile,
-            source,
-            signer,
-            &[],
-            runtime,
-            storage.notes,
-            |view, _| {
-                let mut report = String::new();
-                for (score, revision) in similar_revisions(view, &scores.cosines)
-                    .into_iter()
-                    .take(10)
-                {
-                    let title = knowledge_model::revision_records(&view.facts, revision)
-                        .first()
-                        .map(|row| revision_title(&view.reader, row))
-                        .transpose()?
-                        .unwrap_or_default();
-                    writeln!(report, "{score:6.3}  {revision:x}  {title}").unwrap();
-                }
-                if let Some(note) = scores.partial_note("Knowledge") {
-                    writeln!(report, "{note}").unwrap();
-                }
-                Ok(report)
-            },
-        )
+        views_in(pile, source, &[], runtime, storage.notes, |view, _| {
+            let mut report = String::new();
+            for (score, revision) in similar_revisions(view, &scores.cosines)
+                .into_iter()
+                .take(10)
+            {
+                let title = knowledge_model::revision_records(&view.facts, revision)
+                    .first()
+                    .map(|row| revision_title(&view.reader, row))
+                    .transpose()?
+                    .unwrap_or_default();
+                writeln!(report, "{score:6.3}  {revision:x}  {title}").unwrap();
+            }
+            if let Some(note) = scores.partial_note("Knowledge") {
+                writeln!(report, "{note}").unwrap();
+            }
+            Ok(report)
+        })
     })
 }
 
@@ -3518,10 +3534,15 @@ mod tests {
         // A raw commit is the worker's to carry; no read images it.
         fixture.carry(&[]);
         let owner_read = |notes: Option<&std::cell::RefCell<Vec<String>>>| {
-            storage.with_pile(|pile, signer, runtime| {
-                views_in(pile, source, signer, &[], runtime, notes, |view, _| {
-                    Ok(view.clone())
-                })
+            storage.with_pile(|pile, _, runtime| {
+                views_in(
+                    pile,
+                    source,
+                    &[],
+                    runtime,
+                    notes,
+                    |view, _| Ok(view.clone()),
+                )
             })
         };
         let current = owner_read(None).unwrap();
@@ -3648,11 +3669,10 @@ mod tests {
             // every member is still warm here, so the carry needs no cold bytes.
             fixture.carry(&[auxiliary]);
             let warm = storage
-                .with_pile(|pile, signer, runtime| {
+                .with_pile(|pile, _, runtime| {
                     views_in(
                         pile,
                         source,
-                        signer,
                         &[(auxiliary, "Files")],
                         runtime,
                         None,
@@ -3719,7 +3739,6 @@ mod tests {
                     let error = views_in(
                         pile,
                         source,
-                        signer,
                         &[(auxiliary, "Files")],
                         runtime,
                         None,
