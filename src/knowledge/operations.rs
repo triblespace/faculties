@@ -248,6 +248,10 @@ impl Knowledge {
         self.read(|storage| cmd_tag_mint(storage, name.into()))
             .map(|minted| minted.value)
     }
+    /// Keyed attachment upkeep for Knowledge. Not implemented yet.
+    pub fn maintain_keyed(&self) -> Result<crate::storage::KeyedUpkeep> {
+        Err(anyhow!("keyed Knowledge maintenance is not implemented"))
+    }
     pub fn search(&self, query: &str, context: bool, all: bool) -> Result<Noted<String>> {
         self.read(|storage| cmd_search(storage, query.into(), context, all))
     }

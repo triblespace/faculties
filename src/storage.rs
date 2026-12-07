@@ -4120,3 +4120,24 @@ where
         .await
         .map_err(|error| anyhow!("maintain the collections downstream of the source: {error}"))
 }
+
+/// Keyed counterpart of [`seed_attached`]. Not implemented yet.
+pub async fn seed_attached_keyed<S, T>(
+    _pile: &mut S,
+    _target: Collection<T>,
+    _signer: &triblespace::core::signing::Signer,
+) -> Result<()>
+where
+    S: Store + AsyncBlobStoreAcquire + triblespace::core::repo::KeyedAttachStore + Send,
+    T: CollectionAttachment,
+    Handle<T>: InlineEncoding,
+{
+    Err(anyhow!("keyed attachment seeding is not implemented"))
+}
+
+/// What one keyed upkeep pass did for a source.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct KeyedUpkeep {
+    pub maintained: Vec<CollectionHandle>,
+    pub not_maintained: Vec<CollectionHandle>,
+}
