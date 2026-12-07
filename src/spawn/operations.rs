@@ -92,6 +92,11 @@ pub struct UnitSpec {
 }
 
 impl UnitSpec {
+    /// The file this unit's `ExecStartPre` touches: see [`started_mark`].
+    pub fn started_mark(&self) -> PathBuf {
+        started_mark(&self.log, &self.unit)
+    }
+
     /// The `systemd-run` arguments that start this unit.
     pub fn systemd_run_args(&self) -> Vec<String> {
         let script = self.script.display().to_string();
@@ -115,6 +120,11 @@ impl UnitSpec {
             format!("StandardError=append:{log}"),
             "-p".to_owned(),
             format!("ExecStopPost=/bin/bash {script} settle"),
+            "-p".to_owned(),
+            format!(
+                "ExecStartPre=/usr/bin/touch {}",
+                self.started_mark().display()
+            ),
         ];
         if let Some(seconds) = self.runtime_max {
             // Settlement runs after the limit fires: ExecStopPost is not
@@ -157,6 +167,11 @@ pub struct WaiterSpec {
 }
 
 impl WaiterSpec {
+    /// The file the waiter's `ExecStartPre` touches: see [`started_mark`].
+    pub fn started_mark(&self) -> PathBuf {
+        started_mark(&self.log, &self.unit)
+    }
+
     /// The `systemd-run` arguments that start the waiter.
     pub fn systemd_run_args(&self) -> Vec<String> {
         let log = self.log.display().to_string();
@@ -172,11 +187,90 @@ impl WaiterSpec {
             format!("StandardOutput=append:{log}"),
             "-p".to_owned(),
             format!("StandardError=append:{log}"),
+            "-p".to_owned(),
+            format!(
+                "ExecStartPre=/usr/bin/touch {}",
+                self.started_mark().display()
+            ),
             "--".to_owned(),
             "/bin/bash".to_owned(),
             self.script.display().to_string(),
             "next".to_owned(),
         ]
+    }
+}
+
+/// The mark a unit's `ExecStartPre` leaves beside its log, so a start can be
+/// shown to have happened.
+///
+/// `systemd-run` exits 0 for a unit whose start condition failed (a cutover
+/// hold's `ConditionPathExists=!` drop-in on `spawn-`): its start job ends
+/// "done" and nothing runs. With `--collect` such a unit is gone by the time
+/// `systemd-run` returns, and so is a unit that ran and exited at once: an
+/// unloaded unit reads `ConditionResult=no` with a zero timestamp either way.
+/// `ExecStartPre` runs only once the conditions have passed, and the start job
+/// `systemd-run` waits for ends only after it, so the mark exists when
+/// `systemd-run` returns exactly when the unit started (goal 834573cf).
+pub fn started_mark(log: &Path, unit: &str) -> PathBuf {
+    let mut mark = log.as_os_str().to_owned();
+    mark.push(format!(".{unit}.started"));
+    PathBuf::from(mark)
+}
+
+/// Start a transient unit with `systemd-run`, and return only once its
+/// [`started_mark`] shows it started. The mark is removed before and after.
+fn start_transient(unit: &str, args: &[String], mark: &Path) -> Result<()> {
+    let clear = |mark: &Path| match std::fs::remove_file(mark) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("remove {}", mark.display())),
+    };
+    clear(mark)?;
+    let status = Command::new("systemd-run")
+        .args(args)
+        .status()
+        .context("run systemd-run")?;
+    if !status.success() {
+        bail!("systemd-run refused unit {unit}: {status}");
+    }
+    if clear(mark)? {
+        return Ok(());
+    }
+    let shown = Command::new("systemctl")
+        .args(["--user", "show", "-p", "LoadState", "-p", "ConditionResult"])
+        .args(["-p", "ConditionTimestampMonotonic", unit])
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    bail!("{}", not_started(unit, &shown))
+}
+
+/// Why a unit that `systemd-run` accepted did not start, from its
+/// `systemctl show` properties: held, when its failed condition can still be
+/// read; otherwise gone, which a held unit under `--collect` is too.
+fn not_started(unit: &str, shown: &str) -> String {
+    let property = |name: &str| {
+        shown
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+            .unwrap_or("")
+    };
+    let checked = !matches!(property("ConditionTimestampMonotonic"), "" | "0");
+    if property("LoadState") == "loaded" && checked && property("ConditionResult") == "no" {
+        format!(
+            "{unit} did not start: it was held, a start condition failed; systemd-run exited 0 \
+             and nothing ran"
+        )
+    } else {
+        format!(
+            "{unit} did not start: systemd-run exited 0, but its start never ran (no ExecStartPre \
+             mark) and the unit is gone (LoadState={}); a failed start condition, such as a \
+             cutover hold, does this, so it is most likely held",
+            match property("LoadState") {
+                "" => "unknown",
+                state => state,
+            }
+        )
     }
 }
 
@@ -186,25 +280,15 @@ pub struct SystemdLauncher;
 
 impl Launcher for SystemdLauncher {
     fn start(&self, unit: &UnitSpec) -> Result<()> {
-        let status = Command::new("systemd-run")
-            .args(unit.systemd_run_args())
-            .status()
-            .context("run systemd-run")?;
-        if !status.success() {
-            bail!("systemd-run refused unit {}: {status}", unit.unit);
-        }
-        Ok(())
+        start_transient(&unit.unit, &unit.systemd_run_args(), &unit.started_mark())
     }
 
     fn start_waiter(&self, waiter: &WaiterSpec) -> Result<()> {
-        let status = Command::new("systemd-run")
-            .args(waiter.systemd_run_args())
-            .status()
-            .context("run systemd-run")?;
-        if !status.success() {
-            bail!("systemd-run refused unit {}: {status}", waiter.unit);
-        }
-        Ok(())
+        start_transient(
+            &waiter.unit,
+            &waiter.systemd_run_args(),
+            &waiter.started_mark(),
+        )
     }
 
     fn state(&self, unit: &str) -> Result<String> {
@@ -9558,6 +9642,38 @@ mod tests {
         }
     }
 
+    /// A unit systemd-run accepted that left no start mark: "held" when its
+    /// failed condition can still be read, "gone" (most likely held) when it
+    /// was collected, as a held unit under --collect is (goal 834573cf).
+    #[test]
+    fn a_unit_without_a_start_mark_is_reported_held_or_gone() {
+        let held = not_started(
+            "spawn-a",
+            "LoadState=loaded\nConditionResult=no\nConditionTimestampMonotonic=123\n",
+        );
+        assert!(
+            held.contains("did not start") && held.contains("was held"),
+            "{held}"
+        );
+        let gone = not_started(
+            "spawn-a",
+            "LoadState=not-found\nConditionResult=no\nConditionTimestampMonotonic=0\n",
+        );
+        assert!(gone.contains("did not start"), "{gone}");
+        assert!(
+            gone.contains("LoadState=not-found") && gone.contains("most likely held"),
+            "{gone}"
+        );
+        // Defaults read off an unloaded unit are not a failed condition.
+        assert!(!gone.contains("was held"), "{gone}");
+        let unknown = not_started("spawn-a", "");
+        assert!(unknown.contains("LoadState=unknown"), "{unknown}");
+        assert_eq!(
+            started_mark(Path::new("/x/run.log"), "spawn-a"),
+            PathBuf::from("/x/run.log.spawn-a.started")
+        );
+    }
+
     #[test]
     fn run_records_the_spawn_and_refuses_a_live_duplicate() {
         let f = fixture();
@@ -9578,6 +9694,14 @@ mod tests {
             .iter()
             .any(|arg| arg.starts_with("ExecStopPost=/bin/bash ")));
         assert!(args.contains(&"--collect".to_owned()));
+        // The start is confirmed by a mark only a started unit leaves.
+        let mark = started[0].started_mark();
+        let at = args
+            .iter()
+            .position(|arg| arg == &format!("ExecStartPre=/usr/bin/touch {}", mark.display()))
+            .unwrap();
+        assert_eq!(args[at - 1], "-p");
+        assert!(at < args.iter().position(|arg| arg == "--").unwrap());
         let script = std::fs::read_to_string(&started[0].script).unwrap();
         assert!(script.contains(&format!("--run {:x}", launched.run)));
 
