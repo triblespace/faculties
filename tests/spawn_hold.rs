@@ -36,10 +36,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use faculties::spawn::operations::{Launcher, SystemdLauncher, UnitSpec};
+use faculties::spawn::operations::{Launcher, SystemdLauncher, UnitSpec, WaiterSpec};
 
 const WRITER: &str = "hold-writer";
 const TICK: &str = "hold-tick";
@@ -62,7 +63,14 @@ struct Scratch {
     /// removes only what it created.
     cgroup: Option<PathBuf>,
     manager: Option<Child>,
+    /// Held for the whole test, and released after Drop has cleaned up:
+    /// `XDG_RUNTIME_DIR` is process-wide, so two scratch managers in one
+    /// test binary would each be reached by the other's clients.
+    _serial: MutexGuard<'static, ()>,
 }
+
+/// One scratch manager per test binary at a time.
+static SERIAL: Mutex<()> = Mutex::new(());
 
 impl Scratch {
     fn receipts(&self) -> PathBuf {
@@ -134,8 +142,9 @@ impl Scratch {
         assert!(ok, "systemctl start {unit}: {text}");
     }
 
-    /// The real spawn shape, through the real launcher.
-    fn spawn(&self, unit: &str) {
+    /// The real spawn shape, through the real launcher: what
+    /// `SystemdLauncher::start` reports.
+    fn try_spawn(&self, unit: &str) -> Result<(), String> {
         let script = self.script(unit);
         let spec = UnitSpec {
             unit: unit.to_owned(),
@@ -148,7 +157,38 @@ impl Scratch {
         };
         SystemdLauncher
             .start(&spec)
-            .unwrap_or_else(|error| panic!("SystemdLauncher refused {unit}: {error:#}"));
+            .map_err(|error| format!("{error:#}"))
+    }
+
+    /// A spawn that must start.
+    fn spawn(&self, unit: &str) {
+        self.try_spawn(unit)
+            .unwrap_or_else(|error| panic!("SystemdLauncher refused {unit}: {error}"));
+    }
+
+    /// A spawn under the hold: `systemd-run` exits 0 for it, and the
+    /// launcher must still say it did not start (goal 834573cf), or realise
+    /// records a run that never ran and whose settlement never fires.
+    fn spawn_held(&self, unit: &str) {
+        match self.try_spawn(unit) {
+            Ok(()) => panic!("{unit} was reported started under the hold"),
+            Err(error) => assert!(error.contains("did not start"), "{unit}: {error}"),
+        }
+    }
+
+    /// The waiter a resident's settlement starts (`spawn-<name>-next`), which
+    /// the `spawn-` prefix drop-in holds too.
+    fn try_waiter(&self, unit: &str) -> Result<(), String> {
+        let script = self.script(unit);
+        let waiter = WaiterSpec {
+            unit: unit.to_owned(),
+            workdir: self.dir.clone(),
+            script,
+            log: self.dir.join(format!("{unit}.log")),
+        };
+        SystemdLauncher
+            .start_waiter(&waiter)
+            .map_err(|error| format!("{error:#}"))
     }
 
     fn wait_answering(&self) {
@@ -260,6 +300,11 @@ fn install_holds(s: &Scratch) {
 }
 
 fn setup() -> Scratch {
+    // A test that panicked still cleaned up through Drop; its poison is not
+    // a reason to refuse the next.
+    let serial = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     // Short, so the private socket's path fits in a sockaddr_un, and
     // created exclusively (mkdtemp, mode 0700): this invocation owns it, and
     // Drop removes it. Nothing at a predictable path is removed first.
@@ -276,6 +321,7 @@ fn setup() -> Scratch {
         dir,
         cgroup: None,
         manager: None,
+        _serial: serial,
     };
     for d in [
         &scratch.run,
@@ -393,7 +439,7 @@ fn the_hold_holds() {
         let tick = s.wait_tick(tick_after);
         s.assert_held(TICK, round);
 
-        s.spawn(&format!("spawn-w13-{round}"));
+        s.spawn_held(&format!("spawn-w13-{round}"));
         s.spawn(&format!("{CONTROL}-{round}"));
         s.wait_receipt(&format!("{CONTROL}-{round}"));
         tick
@@ -433,4 +479,42 @@ fn the_hold_holds() {
         .wait_receipt("spawn-w13-lifted")
         .starts_with("spawn-w13-lifted main\n"));
     eprintln!("W13: held before and after daemon-reexec; ran once lifted");
+}
+
+/// Goal 834573cf: under the hold, `systemd-run --collect` exits 0 for a
+/// `spawn-` unit and the unit is gone by the time it returns, so the
+/// launcher has to look. Both the run and its `-next` waiter report "did not
+/// start", and a transient unit outside the prefix still starts beside them
+/// (the control); lifted, both start.
+#[test]
+#[ignore = "needs systemd and a writable own cgroup; run with --ignored"]
+fn a_held_spawn_unit_is_reported_as_not_started() {
+    let s = setup();
+    fs::write(&s.marker, "").unwrap();
+    install_holds(&s);
+    let (ok, text) = s.systemctl(&["daemon-reload"]);
+    assert!(ok, "daemon-reload: {text}");
+
+    s.spawn_held("spawn-held-run");
+    match s.try_waiter("spawn-held-run-next") {
+        Ok(()) => panic!("the held waiter was reported started"),
+        Err(error) => assert!(error.contains("did not start"), "{error}"),
+    }
+    s.spawn(&format!("{CONTROL}-held"));
+    s.wait_receipt(&format!("{CONTROL}-held"));
+    sleep(Duration::from_secs(1));
+    for name in ["spawn-held-run", "spawn-held-run-next"] {
+        assert_eq!(s.receipt(name), None, "{name} ran under the hold");
+    }
+
+    fs::remove_file(&s.marker).unwrap();
+    s.spawn("spawn-lifted-run");
+    assert!(s
+        .wait_receipt("spawn-lifted-run")
+        .starts_with("spawn-lifted-run main\n"));
+    s.try_waiter("spawn-lifted-run-next")
+        .unwrap_or_else(|error| panic!("the lifted waiter: {error}"));
+    assert!(s
+        .wait_receipt("spawn-lifted-run-next")
+        .starts_with("spawn-lifted-run-next next\n"));
 }
