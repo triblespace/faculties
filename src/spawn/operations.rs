@@ -9674,6 +9674,49 @@ mod tests {
         );
     }
 
+    /// The start mark is touched by the unit, in its own WorkingDirectory, so
+    /// a relative log must not make it relative: it resolves against the
+    /// caller's directory, where `systemd-run` resolves the log itself. And it
+    /// reaches the Exec line as one word, quoted, with `$` escaped against
+    /// variable expansion (a transient unit expands no `%` specifiers), or a
+    /// path with a space or a `$` starts nothing (gate of 9729d699: two zooid_drive_task tests with a relative
+    /// log failed on `touch`).
+    #[test]
+    fn a_start_mark_is_absolute_and_one_exec_word() {
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(
+            started_mark(Path::new("out/run.log"), "spawn-a"),
+            here.join("out/run.log.spawn-a.started")
+        );
+        let log = PathBuf::from("/x/a b%c$d\"e\\f.log");
+        let quoted = r#"ExecStartPre=/usr/bin/touch "/x/a b%c$$d\"e\\f.log.spawn-a.started""#;
+        let unit = UnitSpec {
+            unit: "spawn-a".to_owned(),
+            workdir: PathBuf::from("/x"),
+            script: PathBuf::from("/x/run.sh"),
+            log: log.clone(),
+            memory_max: "1G".to_owned(),
+            runtime_max: None,
+            interrupt: false,
+        };
+        assert!(
+            unit.systemd_run_args().iter().any(|arg| arg == quoted),
+            "{:?}",
+            unit.systemd_run_args()
+        );
+        let waiter = WaiterSpec {
+            unit: "spawn-a".to_owned(),
+            workdir: PathBuf::from("/x"),
+            script: PathBuf::from("/x/run.sh"),
+            log,
+        };
+        assert!(
+            waiter.systemd_run_args().iter().any(|arg| arg == quoted),
+            "{:?}",
+            waiter.systemd_run_args()
+        );
+    }
+
     #[test]
     fn run_records_the_spawn_and_refuses_a_live_duplicate() {
         let f = fixture();
