@@ -67,8 +67,16 @@ impl Scratch {
         self.dir.join("receipts")
     }
 
+    /// A unit's receipt, or `None` when it has none. Only a receipt that
+    /// does not exist is absent: any other read error is surfaced, never
+    /// counted as a held unit.
     fn receipt(&self, name: &str) -> Option<String> {
-        fs::read_to_string(self.receipts().join(name)).ok()
+        let path = self.receipts().join(name);
+        match fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("read the receipt {}: {error}", path.display()),
+        }
     }
 
     fn script(&self, name: &str) -> PathBuf {
