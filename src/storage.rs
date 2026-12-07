@@ -420,6 +420,12 @@ impl Storage {
 
     fn load_signer(&self) -> Result<SigningKey> {
         let signer = load_signer(&self.pile, self.key.as_deref())?;
+        self.check_expected_signer(&signer)?;
+        Ok(signer)
+    }
+
+    /// The workspace pin: a legacy signer must be the expected one.
+    fn check_expected_signer(&self, signer: &SigningKey) -> Result<()> {
         if let Some(expected) = self.expected_signer {
             anyhow::ensure!(
                 signer.verifying_key() == expected,
@@ -429,16 +435,19 @@ impl Storage {
                 hex::encode(signer.verifying_key().to_bytes())
             );
         }
-        Ok(signer)
+        Ok(())
     }
 
     /// The durable node signer by its key file's validated format
-    /// ([`load_node_signer`]). A legacy key keeps the workspace pin check.
+    /// ([`load_node_signer`]), loaded once. A legacy key keeps the workspace
+    /// pin check. Within the crate an operation passes it on to
+    /// `with_store_as` or `with_keyed_store_as` rather than loading it again.
     pub fn node_signer(&self) -> Result<NodeSigner> {
-        match load_node_signer(&self.pile, self.key.as_deref())? {
-            NodeSigner::Legacy(_) => self.load_signer().map(NodeSigner::Legacy),
-            keyed => Ok(keyed),
+        let signer = load_node_signer(&self.pile, self.key.as_deref())?;
+        if let NodeSigner::Legacy(legacy) = &signer {
+            self.check_expected_signer(legacy)?;
         }
+        Ok(signer)
     }
 
     /// Borrow a resident-only store opened as the typed ML-DSA-44 node key
@@ -456,6 +465,16 @@ impl Storage {
                 signer_path(&self.pile, self.key.as_deref()).display()
             );
         };
+        self.with_keyed_store_as(signer, operation)
+    }
+
+    /// [`Self::with_keyed_store`] as a typed signer already loaded by
+    /// [`Self::node_signer`], so one operation loads its key once.
+    pub(crate) fn with_keyed_store_as<T>(
+        &self,
+        signer: Signer,
+        operation: impl FnOnce(&mut FacultyStore, &Signer, &Arc<tokio::runtime::Runtime>) -> Result<T>,
+    ) -> Result<T> {
         anyhow::ensure!(
             self.shared.is_none(),
             "a shared storage owner does not open as a typed ML-DSA-44 key"
@@ -730,7 +749,20 @@ impl Storage {
             &Arc<tokio::runtime::Runtime>,
         ) -> Result<T>,
     ) -> Result<T> {
-        let signer = self.load_signer()?;
+        self.with_store_as(self.load_signer()?, operation)
+    }
+
+    /// [`Self::with_store`] as a legacy signer already loaded and pin-checked
+    /// by [`Self::node_signer`], so one operation loads its key once.
+    pub(crate) fn with_store_as<T>(
+        &self,
+        signer: SigningKey,
+        operation: impl FnOnce(
+            &mut FacultyStore,
+            &SigningKey,
+            &Arc<tokio::runtime::Runtime>,
+        ) -> Result<T>,
+    ) -> Result<T> {
         if self.shared.is_some() {
             return self.with_session(signer.verifying_key(), |session| {
                 self.validate_workspace_at(
@@ -1755,7 +1787,8 @@ pub enum NodeSigner {
     Keyed(Signer),
 }
 
-/// Strictly load an existing durable signer by its validated file format.
+/// Strictly load an existing durable signer by its validated file format,
+/// with one open and one read ([`signing_key_file::load_any`]).
 ///
 /// Only a genuine untyped legacy file ([`signing_key_file::Error::LegacyUntyped`])
 /// takes the legacy decoding. A typed ML-DSA-44 file is a keyed signer. A
@@ -1763,21 +1796,21 @@ pub enum NodeSigner {
 /// not read as the legacy key it may have been converted from.
 pub fn load_node_signer(pile: &Path, explicit: Option<&Path>) -> Result<NodeSigner> {
     let path = signer_path(pile, explicit);
-    let loaded = match signing_key_file::load_typed(&path) {
-        Ok(signer) if signer.scheme() == SCHEME_ML_DSA_44 => Ok(NodeSigner::Keyed(signer)),
-        Ok(signer) if signer.scheme() == SCHEME_ED25519 => Err(anyhow!(
-            "a typed Ed25519 key file is not supported; faculties open an untyped legacy \
-             Ed25519 key file or a typed ML-DSA-44 key file"
-        )),
-        Ok(signer) => Err(anyhow!(
+    let loaded = match signing_key_file::load_any(&path) {
+        Ok(signing_key_file::LoadedKey::Legacy(signer)) => Ok(NodeSigner::Legacy(signer)),
+        Ok(signing_key_file::LoadedKey::Typed(signer)) if signer.scheme() == SCHEME_ML_DSA_44 => {
+            Ok(NodeSigner::Keyed(signer))
+        }
+        Ok(signing_key_file::LoadedKey::Typed(signer)) if signer.scheme() == SCHEME_ED25519 => {
+            Err(anyhow!(
+                "a typed Ed25519 key file is not supported; faculties open an untyped legacy \
+                 Ed25519 key file or a typed ML-DSA-44 key file"
+            ))
+        }
+        Ok(signing_key_file::LoadedKey::Typed(signer)) => Err(anyhow!(
             "a typed key file of scheme {:X} is not supported",
             signer.scheme()
         )),
-        Err(signing_key_file::Error::LegacyUntyped { .. }) => {
-            signing_key_file::load_existing(&path)
-                .map(NodeSigner::Legacy)
-                .map_err(anyhow::Error::from)
-        }
         Err(error) => Err(anyhow::Error::from(error)),
     };
     loaded.with_context(|| format!("load durable signing key {}", path.display()))

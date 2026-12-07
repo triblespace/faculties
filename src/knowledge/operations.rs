@@ -461,10 +461,14 @@ impl KnowledgeStorage<'_> {
         scopes: &[(Id, &str)],
         prepare: impl FnMut(&KnowledgeView, &[FactArchive]) -> Result<T>,
     ) -> Result<T> {
-        if let crate::storage::NodeSigner::Keyed(_) = self.storage.node_signer()? {
-            return self.keyed_views(scopes, prepare);
-        }
-        self.with_pile(|pile, signer, runtime| {
+        // One validated signer per operation: it chooses the path and runs the read.
+        let signer = match self.storage.node_signer()? {
+            crate::storage::NodeSigner::Keyed(signer) => {
+                return self.keyed_views(signer, scopes, prepare);
+            }
+            crate::storage::NodeSigner::Legacy(signer) => signer,
+        };
+        self.storage.with_store_as(signer, |pile, signer, runtime| {
             let source = self.storage.open_collection_read(
                 pile,
                 schema::DEFAULT_SCOPE_ID,
@@ -491,22 +495,26 @@ impl KnowledgeStorage<'_> {
     /// store believes, which is this key's own keyed attachments.
     fn keyed_views<T>(
         &self,
+        signer: triblespace::core::signing::Signer,
         scopes: &[(Id, &str)],
         prepare: impl FnMut(&KnowledgeView, &[FactArchive]) -> Result<T>,
     ) -> Result<T> {
-        self.storage.with_keyed_store(|pile, signer, runtime| {
-            let source =
-                self.storage
-                    .open_collection_read_keyed(pile, schema::DEFAULT_SCOPE_ID, signer)?;
-            let mut auxiliaries = Vec::with_capacity(scopes.len());
-            for &(scope, label) in scopes {
-                let collection = self
-                    .storage
-                    .open_collection_read_keyed(pile, scope, signer)?;
-                auxiliaries.push((collection, label));
-            }
-            views_in(pile, source, &auxiliaries, runtime, self.notes, prepare)
-        })
+        self.storage
+            .with_keyed_store_as(signer, |pile, signer, runtime| {
+                let source = self.storage.open_collection_read_keyed(
+                    pile,
+                    schema::DEFAULT_SCOPE_ID,
+                    signer,
+                )?;
+                let mut auxiliaries = Vec::with_capacity(scopes.len());
+                for &(scope, label) in scopes {
+                    let collection = self
+                        .storage
+                        .open_collection_read_keyed(pile, scope, signer)?;
+                    auxiliaries.push((collection, label));
+                }
+                views_in(pile, source, &auxiliaries, runtime, self.notes, prepare)
+            })
     }
 
     fn view<T>(&self, mut prepare: impl FnMut(&KnowledgeView) -> Result<T>) -> Result<T> {
