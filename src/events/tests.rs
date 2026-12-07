@@ -971,6 +971,46 @@ fn ingest_unescapes_text_and_a_manual_backslash_is_kept() {
     assert_eq!(manual.location.as_deref(), Some(r"room\n2"));
 }
 
+/// RFC 5545 3.1: unfolding removes a line break and the ONE space or tab
+/// after it, nothing else. A fold right after a space keeps that space
+/// (the 7 Dec events-scan lost it: "Region:bremen", "Freeto"); a
+/// continuation that starts with two spaces keeps the second; a tab fold
+/// is a fold too.
+#[test]
+fn a_fold_keeps_the_space_on_either_side_of_it() {
+    let directory = TestDirectory::new();
+    let (pile, key) = fresh_storage(&directory);
+    let events = Events::new(pile, Some(key));
+    let text = vevent_calendar(
+        "BEGIN:VEVENT\r\nUID:fold@example\r\nSUMMARY:fold\r\nDTSTART:20260809T120000Z\r\n\
+         DESCRIPTION:Topic: software. Region: \r\n bremen.\r\n  Cost: \"Free \r\n to attend\"\r\n\
+         \t and\r\n\ttabbed\r\nEND:VEVENT\r\n",
+    );
+    ingest_text(&events, &text);
+    let listed = events
+        .list(
+            (
+                chrono_to_epoch(utc("2026-08-01T00:00:00Z")),
+                chrono_to_epoch(utc("2026-08-31T00:00:00Z")),
+            ),
+            false,
+        )
+        .unwrap();
+    let detail = events.show(&format!("{:x}", listed[0].event_id)).unwrap();
+    let description = detail.description.clone().unwrap();
+    assert!(description.contains("Region: bremen."), "{description:?}");
+    assert!(
+        description.contains("\"Free to attend\""),
+        "{description:?}"
+    );
+    // The control: a continuation's second leading space is content.
+    assert!(description.contains("bremen. Cost"), "{description:?}");
+    assert_eq!(
+        description,
+        "Topic: software. Region: bremen. Cost: \"Free to attend\" andtabbed"
+    );
+}
+
 #[test]
 fn reingest_over_an_escaped_reading_makes_the_unescaped_version_current() {
     let directory = TestDirectory::new();
