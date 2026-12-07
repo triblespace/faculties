@@ -232,8 +232,19 @@ fn hold_conf(marker: &Path) -> String {
     format!("[Unit]\nConditionPathExists=!{}\n", marker.display())
 }
 
+/// The three hold drop-ins of C2.1: the ordinary service, the timer's
+/// service, and the prefix drop-in that reaches every transient `spawn-`
+/// unit (a zooid's run and its `-next` waiter alike).
 fn install_holds(s: &Scratch) {
-    let _ = s;
+    for unit in [
+        format!("{WRITER}.service"),
+        format!("{TICK}.service"),
+        "spawn-.service".to_owned(),
+    ] {
+        let dir = s.units.join(format!("{unit}.d"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("cutover-hold.conf"), hold_conf(&s.marker)).unwrap();
+    }
 }
 
 fn setup() -> Scratch {
