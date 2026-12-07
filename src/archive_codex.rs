@@ -3902,6 +3902,18 @@ mod tests {
                 3,
             ),
             (
+                // A reader takes the last of a repeated name: the retry's
+                // ordinal is then 5, though its bytes open like the tear's.
+                "retry names another ordinal last",
+                vec![
+                    torn(&middle, 6),
+                    format!(r#"{},"ordinal":5}}"#, &retry[..retry.len() - 1]),
+                    after.clone(),
+                ],
+                vec![3],
+                3,
+            ),
+            (
                 "two torn attempts",
                 vec![
                     torn(&middle, 30),
