@@ -89,6 +89,11 @@ struct World {
     /// Frames are this size regardless of the calibration (0 = calibration's).
     frame_size: (u32, u32),
     body_yaw: Option<f64>,
+    /// `(z, floor)`: with the head lower than `z` metres, its pitch cannot go
+    /// below `floor` radians (pitch is positive down). The live head, low at
+    /// z -0.006, settled near +2° whatever pitch-up it was sent, and followed
+    /// a pitch-up once raised to z +0.010 (pisib-patod, 8 Dec 2026).
+    pitch_floor: Option<(f64, f64)>,
 }
 
 impl World {
@@ -105,6 +110,7 @@ impl World {
             flat: false,
             frame_size: (0, 0),
             body_yaw: Some(0.0),
+            pitch_floor: None,
         }
     }
 
@@ -182,8 +188,14 @@ impl Head for World {
             }
         }
         change[1] += self.drag * change[0].abs();
+        let mut pitch = a[1] + change[1];
+        if let Some((z, floor)) = self.pitch_floor {
+            if now[2][3] < z {
+                pitch = pitch.max(floor);
+            }
+        }
         self.head
-            .set(geometry::orient(now, [a[0] + change[0], a[1] + change[1]]));
+            .set(geometry::orient(now, [a[0] + change[0], pitch]));
         Ok(())
     }
 }
@@ -245,11 +257,11 @@ fn centres_a_target_despite_a_head_that_falls_short() {
         "a head realising 70% cannot centre in one move"
     );
     for m in &run.moves {
-        let r = m.residual().expect("found after every move");
+        let r = m.prediction_error().expect("found after every move");
         // The world is at infinity and the head turns about the camera here,
         // so what remains is the patch match's own error.
-        assert!(r[0].hypot(r[1]) < 1.0, "residual {r:?} px");
-        assert!(run.residual_angle(m).unwrap() < 0.3f64.to_radians());
+        assert!(r[0].hypot(r[1]) < 1.0, "prediction error {r:?} px");
+        assert!(run.prediction_error_angle(m).unwrap() < 0.3f64.to_radians());
     }
     assert!(run.off_centre(run.moves.last().unwrap()).unwrap() < settings.tolerance);
 }
@@ -313,7 +325,7 @@ fn a_target_that_is_gone_is_reported_not_found() {
     assert_eq!(run.outcome, Outcome::Lost, "{}", describe(&run));
     assert_eq!(run.moves.len(), 1);
     let m = &run.moves[0];
-    assert!(m.found().is_none() && m.residual().is_none());
+    assert!(m.found().is_none() && m.prediction_error().is_none());
     assert!(m.search.unwrap().best < GazeSettings::default().min_score);
 }
 
@@ -332,7 +344,7 @@ fn a_head_that_does_not_move_is_stuck() {
     assert_eq!(run.outcome, Outcome::Stuck, "{}", describe(&run));
     assert_eq!(run.moves.len(), 1);
     // It was seen where it was: nothing moved, nothing to correct.
-    assert!(run.moves[0].residual().unwrap()[0].abs() < 1.0);
+    assert!(run.moves[0].prediction_error().unwrap()[0].abs() < 1.0);
 }
 
 #[test]
@@ -354,7 +366,8 @@ fn a_flat_patch_takes_one_unchecked_move() {
 #[test]
 fn the_cap_ends_a_slow_approach() {
     let mut world = World::new(start());
-    world.realise = [0.3, 0.3];
+    // 0.4 of each move: slow, but above the third a followed axis realises.
+    world.realise = [0.4, 0.4];
     let settings = GazeSettings {
         max_step: 0.08,
         ..Default::default()
@@ -469,7 +482,8 @@ fn the_run_is_recorded_as_body_facts() {
         text_handle("the blue mug")
     )));
 
-    // One step per move, carrying its residual and its fresh frame.
+    // One step per move, carrying its prediction error, how far off centre
+    // the target was seen, and its fresh frame.
     let steps: Vec<Id> = find!(s: Id, pattern!(facts, [{ id @ gaze::step: ?s }])).collect();
     assert_eq!(steps.len(), run.moves.len());
     for (i, m) in run.moves.iter().enumerate() {
@@ -483,29 +497,31 @@ fn the_run_is_recorded_as_body_facts() {
             Inline<F64>,
             Inline<F64>,
             Inline<F64>,
+            Inline<F64>,
         )> = find!(
             (s: Id, commanded: TextHandle, fresh: Id, fu: Inline<F64>, fv: Inline<F64>,
-             ru: Inline<F64>, rv: Inline<F64>, score: Inline<F64>),
+             eu: Inline<F64>, ev: Inline<F64>, off: Inline<F64>, score: Inline<F64>),
             pattern!(facts, [{ ?s @
                 gaze_step::index: index,
                 gaze_step::commanded: ?commanded,
                 gaze_step::fresh: ?fresh,
                 gaze_step::found_u: ?fu,
                 gaze_step::found_v: ?fv,
-                gaze_step::residual_u: ?ru,
-                gaze_step::residual_v: ?rv,
+                gaze_step::prediction_error_u: ?eu,
+                gaze_step::prediction_error_v: ?ev,
+                gaze_step::off_centre: ?off,
                 gaze_step::score: ?score,
             }])
         )
         .collect();
         assert_eq!(rows.len(), 1, "move {}", i + 1);
-        let (s, commanded, fresh, fu, fv, ru, rv, score) = rows[0];
+        let (s, commanded, fresh, fu, fv, eu, ev, off, score) = rows[0];
         assert!(steps.contains(&s));
         assert_eq!(commanded, text_handle(&pose_json(&m.step.pose)));
         let found = m.found().unwrap();
-        let residual = m.residual().unwrap();
         assert_eq!([f64_of(fu), f64_of(fv)], found.at);
-        assert_eq!([f64_of(ru), f64_of(rv)], residual);
+        assert_eq!([f64_of(eu), f64_of(ev)], m.prediction_error().unwrap());
+        assert_eq!(Some(f64_of(off)), run.off_centre(m));
         assert_eq!(f64_of(score), found.score);
         assert!(captures
             .iter()
@@ -541,10 +557,14 @@ fn the_run_is_recorded_as_body_facts() {
     let aimed_seq: Vec<Inline<U256BE>> =
         find!(q: Inline<U256BE>, pattern!(facts, [{ g @ camera_frame::seq: ?q }])).collect();
     assert_eq!(aimed_seq, vec![run.aimed_in.stamp.unwrap().seq.to_inline()]);
+    // Only an out_of_reach gaze names an axis.
+    let axes: Vec<TextHandle> =
+        find!(a: TextHandle, pattern!(facts, [{ gaze::out_of_reach_axis: ?a }])).collect();
+    assert!(axes.is_empty());
 }
 
 #[test]
-fn a_lost_move_is_recorded_without_a_residual() {
+fn a_lost_move_is_recorded_without_a_prediction_error() {
     let mut world = World::new(start());
     world.seeds = (11, 99);
     let run = run(
@@ -563,9 +583,13 @@ fn a_lost_move_is_recorded_without_a_residual() {
     let scores: Vec<Inline<F64>> =
         find!(s: Inline<F64>, pattern!(facts, [{ gaze_step::score: ?s }])).collect();
     assert_eq!(scores.len(), 1);
-    let residuals: Vec<Inline<F64>> =
-        find!(r: Inline<F64>, pattern!(facts, [{ gaze_step::residual_u: ?r }])).collect();
-    assert!(residuals.is_empty());
+    for errors in [
+        find!(r: Inline<F64>, pattern!(facts, [{ gaze_step::prediction_error_u: ?r }]))
+            .collect::<Vec<_>>(),
+        find!(r: Inline<F64>, pattern!(facts, [{ gaze_step::off_centre: ?r }])).collect(),
+    ] {
+        assert!(errors.is_empty());
+    }
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -625,7 +649,11 @@ fn a_target_past_the_neck_is_refused_before_moving() {
         GazeSettings::default(),
     )
     .unwrap();
-    assert_ne!(run.outcome, Outcome::OutOfReach);
+    assert!(
+        !matches!(run.outcome, Outcome::OutOfReach(_)),
+        "{}",
+        describe(&run)
+    );
 }
 
 #[test]
@@ -635,4 +663,117 @@ fn the_neck_is_measured_from_the_body_the_short_way_round() {
     assert!(within_neck(1.2, Some(0.2)));
     assert!(within_neck(-3.0, Some(3.0)));
     assert!(within_neck(2.0, None));
+}
+
+/// The live head at rest, low: z -0.006, pitched down 0.05.
+fn low_start() -> Pose {
+    geometry::pose_from_xyz_rpy([0.0, 0.0, -0.006, 0.0, 0.05, 0.0])
+}
+
+/// A head that cannot pitch up from where it sits.
+fn low_world(start: Pose) -> World {
+    let mut world = World::new(start);
+    world.pitch_floor = Some((0.005, 0.035));
+    world
+}
+
+#[test]
+fn a_pitch_the_head_does_not_follow_is_out_of_reach_after_one_move() {
+    // A target 0.2 rad above the view. The first move commands about -0.2 of
+    // pitch; the head stops at +0.035, 0.015 of it, a twelfth.
+    let world = low_world(low_start());
+    let run = run(
+        &world,
+        &world,
+        pixel_off_axis(0.0, -0.2),
+        GazeSettings::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        run.outcome,
+        Outcome::OutOfReach(Axis::Pitch),
+        "{}",
+        describe(&run)
+    );
+    assert_eq!(run.moves.len(), 1, "no correction spent after it");
+    let m = &run.moves[0];
+    assert!(m.commanded()[1] < -0.15, "{:?}", m.commanded());
+    assert!(
+        (m.realised()[1] - -0.015).abs() < 1e-9,
+        "{:?}",
+        m.realised()
+    );
+    assert_eq!(world.commanded.borrow().len(), 1);
+}
+
+#[test]
+fn the_same_pitch_from_a_raised_head_is_reached() {
+    let mut raised = low_start();
+    raised[2][3] = 0.010;
+    let world = low_world(raised);
+    let run = run(
+        &world,
+        &world,
+        pixel_off_axis(0.0, -0.2),
+        GazeSettings::default(),
+    )
+    .unwrap();
+    assert_eq!(run.outcome, Outcome::Centred, "{}", describe(&run));
+}
+
+#[test]
+fn the_axis_out_of_reach_is_recorded() {
+    let world = low_world(low_start());
+    let run = run(
+        &world,
+        &world,
+        pixel_off_axis(0.0, -0.2),
+        GazeSettings::default(),
+    )
+    .unwrap();
+    let (id, fragment) = gaze_fragment(&run, None).unwrap();
+    let facts = fragment.facts();
+    let rows: Vec<(TextHandle, TextHandle)> = find!(
+        (o: TextHandle, a: TextHandle),
+        pattern!(facts, [{ id @ gaze::outcome: ?o, gaze::out_of_reach_axis: ?a }])
+    )
+    .collect();
+    assert_eq!(
+        rows,
+        vec![(text_handle("out_of_reach"), text_handle("pitch"))]
+    );
+}
+
+#[test]
+fn an_axis_follows_when_it_realises_a_third_of_a_judged_command() {
+    // Commands under JUDGED_CHANGE are not judged, whatever happened.
+    assert_eq!(unfollowed([0.049, -0.049], [0.0, 0.03]), None);
+    // A third or more, in the commanded direction, is followed.
+    assert_eq!(unfollowed([0.3, -0.3], [0.1, -0.1]), None);
+    assert_eq!(unfollowed([0.3, -0.3], [0.21, -0.12]), None);
+    // Less, nothing, or the wrong way is not.
+    assert_eq!(unfollowed([0.3, 0.0], [0.09, 0.0]), Some(Axis::Yaw));
+    assert_eq!(unfollowed([0.0, -0.2], [0.0, 0.0]), Some(Axis::Pitch));
+    assert_eq!(unfollowed([0.0, -0.2], [0.0, 0.1]), Some(Axis::Pitch));
+    assert_eq!(unfollowed([-0.2, 0.2], [0.0, 0.01]), Some(Axis::Both));
+    assert_eq!(unfollowed([0.1, -0.1], [-0.1, 0.0]), Some(Axis::Both));
+}
+
+#[test]
+fn realised_yaw_is_measured_the_short_way_round() {
+    // Turned from 3.1 to -3.1 is 0.083 rad round, not -6.2.
+    let world = World::new(geometry::orient(start(), [3.1, 0.0]));
+    let step = geometry::step_toward(&world.head.get(), [-3.1, 0.0], 0.3);
+    assert!(step.step[0] > 0.0 && step.step[0] < 0.1, "{:?}", step.step);
+    world.head.set(geometry::orient(start(), [-3.1, 0.0]));
+    let m = GazeMove {
+        settled: world.head.get(),
+        settled_state: String::new(),
+        fresh: world.render(),
+        predicted: None,
+        search: None,
+        step,
+    };
+    let r = m.realised();
+    assert!((r[0] - (std::f64::consts::TAU - 6.2)).abs() < 1e-9, "{r:?}");
 }

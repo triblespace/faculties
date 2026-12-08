@@ -107,6 +107,9 @@ pub mod gaze {
         "CF80F8E29F5355EA4184F4AF2F8335CE" as pub outcome: Handle<UTF8String>;
         /// One entity per move.
         "89B18BBF3057C34BAE776ACCDE46EE4C" as pub step: GenId;
+        /// With outcome "out_of_reach": the axis the head could not get
+        /// there on, "yaw", "pitch" or "both". Minted 2026-12-08.
+        "241719A68457D8C0336CDD3F4811E901" as pub out_of_reach_axis: Handle<UTF8String>;
     }
 }
 
@@ -132,12 +135,18 @@ pub mod gaze_step {
         /// was not found with confidence.
         "2ACA5C60B8BA9AD492DB6F1456888842" as pub found_u: F64;
         "39D81BFAD1336BFFCED3A30E41D9459C" as pub found_v: F64;
-        /// Found minus predicted, pixels: the prediction is where the target's
-        /// bearing lands under the SETTLED pose read back after the move, so
-        /// this is the geometry's error (calibration, parallax), not the
-        /// head's shortfall. Absent when not found.
-        "E489B45A381338BA4FCBB4CAB977EB9E" as pub residual_u: F64;
-        "2F47908D4F7D5A0B95C94934B61F9171" as pub residual_v: F64;
+        /// The prediction error, found minus predicted, pixels: the
+        /// prediction is where the target's bearing lands under the SETTLED
+        /// pose read back after the move, so this is the geometry's error
+        /// (calibration, parallax), not the head's shortfall; that is
+        /// `off_centre`. Absent when not found. (Named `residual_u`/`_v`
+        /// until 8 Dec 2026; same ids, same meaning.)
+        "E489B45A381338BA4FCBB4CAB977EB9E" as pub prediction_error_u: F64;
+        "2F47908D4F7D5A0B95C94934B61F9171" as pub prediction_error_v: F64;
+        /// How far from the optical axis the target was seen in the fresh
+        /// frame, radians: what is still left to turn. Absent when not
+        /// found. Minted 2026-12-08.
+        "BCC0FCEF2BEE4AAD930C90395AB78A1B" as pub off_centre: F64;
         /// Best normalized cross-correlation of the search, found or not.
         "3B4EB5984DB35F48F1C70A18806BB138" as pub score: F64;
     }

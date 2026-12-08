@@ -881,6 +881,23 @@ explicit frontend modules live in the library. `habit` uses the `habits`
 Rust module. The GUI family shares `viewer` composition instead of copying
 widget setup or invoking a capture subprocess.
 
+### Body: who sends a body yaw
+
+`body act` takes seven reals, the head's x y z roll pitch yaw and the body
+yaw, and sends that body yaw to the daemon with every pose: it turns the
+body to it. `body gaze` never sends one; its goto carries the head pose
+alone, so the daemon keeps the body yaw it has, and the gaze reads that yaw
+to know where the neck's ±65° are measured from. A gaze that follows an
+`act` therefore starts from the body yaw the `act` left.
+
+`body gaze` ends `out_of_reach`, naming `yaw`, `pitch` or `both`, when the
+target lies past the neck, or when the head does not follow a move: less
+than a third of a commanded change of 0.05 rad or more happened on that
+axis. It then spends no further corrections. Each recorded state asks the
+daemon for the leg angles and the commanded legs, head pose and body yaw
+beside the measured pose, so a head that was stopped can be told from a
+pose the daemon refused.
+
 ### Habit: explicit unknown predicate results
 
 Ordinary `when <command>` predicates are unchanged: exit 0 is true, 1 is false,

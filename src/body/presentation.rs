@@ -106,7 +106,10 @@ pub fn gazed(run: &super::gaze::GazeRun, id: Id, out: &mut Out<'_>) -> Result<()
         "gaze at ({:.1}, {:.1}): {} after {} move{} (bound {:.1}° per axis, tolerance {:.2}°)",
         run.pixel[0],
         run.pixel[1],
-        run.outcome.word(),
+        match run.outcome {
+            super::gaze::Outcome::OutOfReach(axis) => format!("out_of_reach ({})", axis.word()),
+            outcome => outcome.word().to_owned(),
+        },
         run.moves.len(),
         if run.moves.len() == 1 { "" } else { "s" },
         deg(run.settings.max_step),
@@ -116,24 +119,36 @@ pub fn gazed(run: &super::gaze::GazeRun, id: Id, out: &mut Out<'_>) -> Result<()
     for (i, m) in run.moves.iter().enumerate() {
         let [_, _, _, _, pitch, yaw] = soma_client::gaze::xyz_rpy(&m.step.pose);
         let [_, _, _, _, s_pitch, s_yaw] = soma_client::gaze::xyz_rpy(&m.settled);
-        let seen = match (m.found(), m.residual(), run.residual_angle(m), run.off_centre(m)) {
+        let seen = match (
+            m.found(),
+            m.prediction_error(),
+            run.prediction_error_angle(m),
+            run.off_centre(m),
+        ) {
             (Some(f), Some(r), Some(a), Some(c)) => format!(
-                "found ({:.1}, {:.1}) score {:.2}, residual ({:+.1}, {:+.1}) px = {:.2}°, {:.2}° off centre",
-                f.at[0], f.at[1], f.score, r[0], r[1], deg(a), deg(c)
+                "found ({:.1}, {:.1}) score {:.2}, {:.2}° off centre (prediction error ({:+.1}, {:+.1}) px = {:.2}°)",
+                f.at[0], f.at[1], f.score, deg(c), r[0], r[1], deg(a)
             ),
             _ => match m.search {
                 Some(s) if s.best.is_finite() => format!("not found (best score {:.2})", s.best),
                 _ => "not found".to_owned(),
             },
         };
+        let [c_yaw, c_pitch] = m.commanded();
+        let [r_yaw, r_pitch] = m.realised();
         out.line(format!(
-            "  {}. commanded yaw {:+.2}° pitch {:+.2}°{}, settled yaw {:+.2}° pitch {:+.2}°: {seen}",
+            "  {}. commanded yaw {:+.2}° pitch {:+.2}°{}, settled yaw {:+.2}° pitch {:+.2}° \
+             (moved {:+.2}° of {:+.2}°, {:+.2}° of {:+.2}°): {seen}",
             i + 1,
             deg(yaw),
             deg(pitch),
             if m.step.clamped { " (clamped)" } else { "" },
             deg(s_yaw),
             deg(s_pitch),
+            deg(r_yaw),
+            deg(c_yaw),
+            deg(r_pitch),
+            deg(c_pitch),
         ))?;
     }
     Ok(())

@@ -26,7 +26,8 @@
 //! the calibration (the whole JSON as a blob), the bound, every move and how
 //! it ended. Each move carries the state before it, the pose commanded and
 //! the move's duration, its fresh frame (whose pose is the state after), the
-//! patch match and its residual; each frame's camera stamp (epoch, seq,
+//! patch match, its prediction error and how far off centre the target was
+//! seen; each frame's camera stamp (epoch, seq,
 //! capture instants) sits on the entity that names it, so command against
 //! outcome and frame against time read straight off the record.
 
@@ -167,6 +168,46 @@ impl GazeSettings {
     }
 }
 
+/// An axis of the head the gaze turns.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Axis {
+    Yaw,
+    Pitch,
+    /// Yaw and pitch together.
+    Both,
+}
+
+impl Axis {
+    pub fn word(self) -> &'static str {
+        match self {
+            Axis::Yaw => "yaw",
+            Axis::Pitch => "pitch",
+            Axis::Both => "both",
+        }
+    }
+}
+
+/// A commanded change smaller than this on an axis is not judged, radians.
+/// On the live head (pisib-patod, 8 Dec 2026) corrections under about 0.03
+/// rad may not move at all, and a move drags the other axis by 0.01 to 0.05
+/// rad, so a smaller command can be undone by the other axis's motion alone.
+pub const JUDGED_CHANGE: f64 = 0.05;
+
+/// An axis followed its command when it realised at least this fraction of
+/// the change commanded on it, in its direction. The same measurement found a
+/// continued move realising 60 to 81% and a move after a reversal 37 to 43%,
+/// so a third lies below every move the head could make. On 8 Dec a pitch-up
+/// from the low rest pose realised about a quarter on its first move and
+/// nothing after.
+pub const FOLLOWED_FRACTION: f64 = 1.0 / 3.0;
+
+/// The axis that did not follow: a change of at least [`JUDGED_CHANGE`] was
+/// commanded on it and less than [`FOLLOWED_FRACTION`] of it happened.
+pub fn unfollowed(commanded: [f64; 2], realised: [f64; 2]) -> Option<Axis> {
+    let _ = (commanded, realised);
+    None // red: not yet judged
+}
+
 /// How a gaze ended.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Outcome {
@@ -178,8 +219,10 @@ pub enum Outcome {
     Stuck,
     /// The iteration cap came first.
     Cap,
-    /// Seen after a move, the target lay past the neck's reach over the body.
-    OutOfReach,
+    /// The head cannot get there on this axis: seen after a move, the target
+    /// lay past the neck's reach over the body (yaw), or the settled head did
+    /// not follow the command on the axis ([`unfollowed`]).
+    OutOfReach(Axis),
     /// The patch around the pixel is too flat to find again: one move, unchecked.
     Untextured,
 }
@@ -191,7 +234,7 @@ impl Outcome {
             Outcome::Lost => "lost",
             Outcome::Stuck => "stuck",
             Outcome::Cap => "cap",
-            Outcome::OutOfReach => "out_of_reach",
+            Outcome::OutOfReach(_) => "out_of_reach",
             Outcome::Untextured => "untextured",
         }
     }
@@ -213,8 +256,27 @@ impl GazeMove {
     pub fn found(&self) -> Option<geometry::Found> {
         self.search.and_then(|s| s.found)
     }
-    /// Found minus predicted, pixels.
-    pub fn residual(&self) -> Option<[f64; 2]> {
+    /// The change of yaw and pitch commanded.
+    pub fn commanded(&self) -> [f64; 2] {
+        self.step.step
+    }
+    /// The change of yaw and pitch that happened: the settled heading minus
+    /// the heading the move started from (yaw the short way round).
+    pub fn realised(&self) -> [f64; 2] {
+        let to = geometry::heading(&self.settled);
+        let d = (to[0] - self.step.from[0]).rem_euclid(std::f64::consts::TAU);
+        let yaw = if d > std::f64::consts::PI {
+            d - std::f64::consts::TAU
+        } else {
+            d
+        };
+        [yaw, to[1] - self.step.from[1]]
+    }
+    /// Found minus predicted, pixels: the prediction error of the geometry
+    /// under the SETTLED pose (calibration, parallax, timing). It says
+    /// nothing about how far the head fell short; that is
+    /// [`GazeRun::off_centre`].
+    pub fn prediction_error(&self) -> Option<[f64; 2]> {
         let f = self.found()?;
         let p = self.predicted?;
         Some([f.at[0] - p[0], f.at[1] - p[1]])
@@ -239,7 +301,7 @@ pub struct GazeRun {
 
 impl GazeRun {
     /// The angle between the found target's ray and the predicted one, radians.
-    pub fn residual_angle(&self, m: &GazeMove) -> Option<f64> {
+    pub fn prediction_error_angle(&self, m: &GazeMove) -> Option<f64> {
         let f = m.found()?;
         let p = m.predicted?;
         Some(geometry::angle(
@@ -402,21 +464,31 @@ pub fn run(
             predicted,
             search,
         });
-        let Some(seen) = found.and_then(|f| geometry::head_ray(&calibration, f.at)) else {
-            run.outcome = Outcome::Lost;
-            return Ok(run);
-        };
-        if geometry::angle(seen, [1.0, 0.0, 0.0]) < settings.tolerance {
+        let seen = found.and_then(|f| geometry::head_ray(&calibration, f.at));
+        if seen.is_some_and(|seen| geometry::angle(seen, [1.0, 0.0, 0.0]) < settings.tolerance) {
             run.outcome = Outcome::Centred;
             return Ok(run);
         }
+        // What the head did is judged before what the eye saw: a move the
+        // head could not make is the reason the target is still off (or out
+        // of the search), and spending the remaining moves on it changes
+        // nothing.
         if !moved {
             run.outcome = Outcome::Stuck;
             return Ok(run);
         }
+        let last = run.moves.last().expect("just pushed");
+        if let Some(axis) = unfollowed(last.commanded(), last.realised()) {
+            run.outcome = Outcome::OutOfReach(axis);
+            return Ok(run);
+        }
+        let Some(seen) = seen else {
+            run.outcome = Outcome::Lost;
+            return Ok(run);
+        };
         target = geometry::bearing(&settled, seen);
         if !within_neck(target[0], body_yaw) {
-            run.outcome = Outcome::OutOfReach;
+            run.outcome = Outcome::OutOfReach(Axis::Yaw);
             return Ok(run);
         }
         pose = settled;
@@ -481,7 +553,8 @@ pub fn gaze_fragment(run: &GazeRun, note: Option<&str>) -> Result<(Id, Fragment)
             Some(format!("gaze move {}", i + 1)),
         )?;
         let found = m.found();
-        let residual = m.residual();
+        let error = m.prediction_error();
+        let off_centre = run.off_centre(m);
         let commanded = fragment.put::<blobencodings::UTF8String, _>(pose_json(&m.step.pose));
         let before_state = fragment.put::<blobencodings::UTF8String, _>(before.to_owned());
         before = &m.settled_state;
@@ -494,8 +567,9 @@ pub fn gaze_fragment(run: &GazeRun, note: Option<&str>) -> Result<(Id, Fragment)
             gaze_step::fresh: fresh,
             gaze_step::found_u?: found.map(|f| f.at[0]),
             gaze_step::found_v?: found.map(|f| f.at[1]),
-            gaze_step::residual_u?: residual.map(|r| r[0]),
-            gaze_step::residual_v?: residual.map(|r| r[1]),
+            gaze_step::prediction_error_u?: error.map(|r| r[0]),
+            gaze_step::prediction_error_v?: error.map(|r| r[1]),
+            gaze_step::off_centre?: off_centre,
             gaze_step::score?: m.search.map(|s| s.best).filter(|b| b.is_finite()),
             camera_frame::epoch?: stamp.map(|s| s.epoch),
             camera_frame::seq?: stamp.map(|s| s.seq),
@@ -509,6 +583,13 @@ pub fn gaze_fragment(run: &GazeRun, note: Option<&str>) -> Result<(Id, Fragment)
         serde_json::to_string(&run.calibration).context("calibration as JSON")?,
     );
     let outcome = fragment.put::<blobencodings::UTF8String, _>(run.outcome.word().to_owned());
+    let unreachable = match run.outcome {
+        // red: axis not yet recorded
+        Outcome::OutOfReach(_) => {
+            Some(fragment.put::<blobencodings::UTF8String, _>(String::new())).filter(|_| false)
+        }
+        _ => None,
+    };
     let stamp = run.aimed_in.stamp;
     let record = entity! {
         metadata::tag: &KIND_GAZE,
@@ -520,6 +601,7 @@ pub fn gaze_fragment(run: &GazeRun, note: Option<&str>) -> Result<(Id, Fragment)
         gaze::max_step: run.settings.max_step,
         gaze::tolerance: run.settings.tolerance,
         gaze::outcome: outcome,
+        gaze::out_of_reach_axis?: unreachable,
         gaze::step*: steps.iter(),
         camera_frame::epoch?: stamp.map(|s| s.epoch),
         camera_frame::seq?: stamp.map(|s| s.seq),

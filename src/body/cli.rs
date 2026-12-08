@@ -89,7 +89,12 @@ enum Command {
     /// Turn the head toward pixel (U, V) of Soma's current frame, then check
     /// in fresh frames that the patch there sits in the frame centre; correct
     /// up to --iterations times. Each move changes yaw and pitch by at most
-    /// --max-step-deg. Keeps every frame and the residual of each move.
+    /// --max-step-deg. Ends out_of_reach, naming the axis, when the head does
+    /// not follow a move (less than a third of a change of 0.05 rad or more)
+    /// or the target lies past the neck. Keeps every frame, the state around
+    /// each move (with the legs and the daemon's targets), each move's
+    /// prediction error and how far off centre the target was seen. Never
+    /// sends a body yaw (`body act` does).
     Gaze {
         /// Column of the pixel, OpenCV convention (centre of pixel 0 at 0).
         u: f64,

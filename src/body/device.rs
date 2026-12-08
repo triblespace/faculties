@@ -310,12 +310,22 @@ fn goto(
 /// (goto already waits the move's duration and 50 ms).
 const GAZE_SETTLE: Duration = Duration::from_millis(150);
 
+/// The state the gaze reads and records around every move: the head pose and
+/// body yaw it steers by, and beside them the six leg angles the head sits
+/// on, the leg angles and head pose last commanded, and the body yaw last
+/// commanded. Commanded legs that the measured legs do not reach say the
+/// legs were stopped (by the head meeting the body, or a servo limit); a
+/// commanded pose that is not the one the gaze sent says the daemon refused
+/// it (IK without a solution keeps the last target). The daemon serves the
+/// extra fields only when asked (reachy_mini 1.15.1, `/api/state/full`).
+pub(crate) const GAZE_STATE: &str = "/api/state/full"; // red: no flags yet
+
 /// The gaze's seam to the head: the Pollen daemon's state and goto, today.
 /// When Soma owns the Wireless's motors this is the one implementation to
 /// replace, with Soma's `/motion/goto`.
 impl super::gaze::Head for Device {
     fn pose(&self) -> Result<super::gaze::HeadReading> {
-        let state = daemon_get(&self.daemon, "/api/state/full")?;
+        let state = daemon_get(&self.daemon, GAZE_STATE)?;
         let head = &state["head_pose"];
         let mut p = [0.0; 6];
         for (slot, key) in p.iter_mut().zip(["x", "y", "z", "roll", "pitch", "yaw"]) {
@@ -335,7 +345,9 @@ impl super::gaze::Head for Device {
         if ![x, y, z, roll, pitch, yaw].iter().all(|v| v.is_finite()) {
             bail!("head pose values must be finite");
         }
-        // Head only: antennas and body yaw stay where they are.
+        // Head only: antennas and body yaw stay where they are. No body_yaw
+        // is sent, so the daemon's goto keeps the body yaw it has (`body act`
+        // is the verb that sends one).
         goto(
             &self.daemon,
             Some((x, y, z, roll, pitch, yaw)),
@@ -673,5 +685,58 @@ mod tests {
             .unwrap();
         assert_eq!((frame.width, frame.height), (2, 1));
         assert_eq!(frame.bytes.as_ref(), daemon.as_bytes());
+    }
+
+    /// The pose the gaze reads asks the daemon for the legs and the targets,
+    /// and keeps them in the recorded state.
+    #[test]
+    fn the_gaze_reads_the_legs_and_the_targets() {
+        use super::super::gaze::Head;
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            let body = r#"{"head_pose":{"x":0.0,"y":0.0,"z":-0.006,"roll":0.0,"pitch":0.03,"yaw":0.1},"body_yaw":0.0,"head_joints":[0.0,0.5,-0.6,0.5,-0.6,0.5,-0.6],"target_head_joints":[0.0,0.4,-0.6,0.5,-0.6,0.5,-0.7],"target_head_pose":{"x":0.0,"y":0.0,"z":-0.006,"roll":0.0,"pitch":-0.15,"yaw":0.1},"target_body_yaw":0.0}"#;
+            let mut stream = stream;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            request
+        });
+        let device = Device::new(format!("http://{address}"), String::new());
+        let reading = Head::pose(&device).unwrap();
+        let request = server.join().unwrap();
+        let path = request.split_whitespace().nth(1).unwrap();
+        let (route, query) = path.split_once('?').expect("a query");
+        assert_eq!(route, "/api/state/full");
+        let mut flags: Vec<&str> = query.split('&').collect();
+        flags.sort();
+        assert_eq!(
+            flags,
+            [
+                "with_head_joints=true",
+                "with_target_body_yaw=true",
+                "with_target_head_joints=true",
+                "with_target_head_pose=true",
+            ]
+        );
+        let state: serde_json::Value = serde_json::from_str(&reading.state).unwrap();
+        assert_eq!(state["target_head_pose"]["pitch"], -0.15);
+        assert_eq!(state["head_joints"][1], 0.5);
+        assert_eq!(reading.body_yaw, Some(0.0));
     }
 }
