@@ -12679,9 +12679,106 @@ mod tests {
         older_selection_after_a_confirmed_habit(ConfirmAt::BeforeOrdinarySnapshot);
     }
 
+    /// As the second, and beside the confirmation two arrivals from another
+    /// host: a grant on the receipt collection whose definition is not here
+    /// yet, and a receipt whose record is here and whose bytes are not. Upkeep
+    /// of the receipt projection that may acquire asks a provider for that
+    /// definition, and this store's provider never answers. Deciding the older
+    /// selection's Ready frame must not wait for it: it decides the confirmed
+    /// occurrence from what is resident, the next pass's health poll still
+    /// runs, and the wait still ends at its own timeout.
+    #[test]
+    fn a_stalled_receipt_acquisition_holds_up_neither_the_decision_nor_the_wait() {
+        older_selection_after_a_confirmed_habit(ConfirmAt::BesideAStrandedReceipt);
+    }
+
     enum ConfirmAt {
         BeforeNextPass,
         BeforeOrdinarySnapshot,
+        BesideAStrandedReceipt,
+    }
+
+    /// The test's store: the wait's own, except that, when `stall` is set, an
+    /// acquisition is counted and never answers, as a provider that holds a
+    /// fetch open forever.
+    struct StalledAcquisition<'a> {
+        store: &'a mut FacultyStore,
+        stall: bool,
+        acquisitions: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl SnapshotSource for StalledAcquisition<'_> {
+        type Snapshot = FacultySnapshot;
+        type SnapshotError = <FacultyStore as SnapshotSource>::SnapshotError;
+        fn snapshot(&mut self) -> std::result::Result<FacultySnapshot, Self::SnapshotError> {
+            self.store.snapshot()
+        }
+    }
+
+    impl triblespace::core::repo::BlobStorePut for StalledAcquisition<'_> {
+        type PutError = <FacultyStore as triblespace::core::repo::BlobStorePut>::PutError;
+        fn put<S, T>(
+            &mut self,
+            item: T,
+        ) -> std::result::Result<Inline<inlineencodings::Handle<S>>, Self::PutError>
+        where
+            S: triblespace::core::blob::BlobEncoding + 'static,
+            T: triblespace::core::blob::IntoBlob<S>,
+            inlineencodings::Handle<S>: triblespace::core::inline::InlineEncoding,
+        {
+            self.store.put(item)
+        }
+    }
+
+    impl triblespace::core::collection::CollectionStore for StalledAcquisition<'_> {
+        type InsertError =
+            <FacultyStore as triblespace::core::collection::CollectionStore>::InsertError;
+        fn insert(
+            &mut self,
+            record: triblespace::core::collection::CollectionRecord,
+        ) -> std::result::Result<(), Self::InsertError> {
+            triblespace::core::collection::CollectionStore::insert(self.store, record)
+        }
+    }
+
+    impl triblespace::core::repo::CapabilityProofStore for StalledAcquisition<'_> {
+        type InsertError =
+            <FacultyStore as triblespace::core::repo::CapabilityProofStore>::InsertError;
+        fn insert_proof(
+            &mut self,
+            proof: triblespace::core::capability::CapabilityProof,
+        ) -> std::result::Result<(), Self::InsertError> {
+            self.store.insert_proof(proof)
+        }
+    }
+
+    impl triblespace::core::repo::async_store::AsyncBlobStoreAcquire for StalledAcquisition<'_> {
+        type AcquireError =
+            <FacultyStore as triblespace::core::repo::async_store::AsyncBlobStoreAcquire>::AcquireError;
+        async fn acquire(
+            &mut self,
+            handle: Inline<inlineencodings::Handle<blobencodings::UnknownBlob>>,
+        ) -> std::result::Result<Option<Bytes>, Self::AcquireError> {
+            if self.stall {
+                self.acquisitions
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            }
+            self.store.acquire(handle).await
+        }
+
+        fn acquires_remotely(&self) -> bool {
+            self.stall || self.store.acquires_remotely()
+        }
+    }
+
+    impl FacultyAccess for StalledAcquisition<'_> {
+        fn with_local<T>(
+            &mut self,
+            operation: impl FnOnce(&mut triblespace::core::repo::pile::Pile) -> Result<T>,
+        ) -> Result<T> {
+            self.store.with_local(operation)
+        }
     }
 
     fn older_selection_after_a_confirmed_habit(confirm_at: ConfirmAt) {
@@ -12731,9 +12828,21 @@ mod tests {
         let persona = format!("{:x}", f.ada);
         let waiter_hold = hold.clone();
         let waiter_window = window.clone();
+        let stall = matches!(confirm_at, ConfirmAt::BesideAStrandedReceipt);
+        // A stalled wait ends at its own timeout, well before the test's
+        // bounds; the others are ended by the test.
+        let wait_timeout = Duration::from_secs(if stall { 30 } else { 90 });
+        let acquisitions = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let waiter_acquisitions = acquisitions.clone();
+        let (ended_tx, ended_rx) = mpsc::channel::<()>();
         let wait = std::thread::spawn(move || {
             let place = habits::ConditionPlace::of(&storage);
-            storage.with_store(|pile, signer, runtime| {
+            let ended = storage.with_store(|pile, signer, runtime| {
+                let mut pile = StalledAcquisition {
+                    store: pile,
+                    stall,
+                    acquisitions: waiter_acquisitions,
+                };
                 let claimed = std::cell::RefCell::new(None::<PresentationClaim>);
                 let mut claim = |offered: &PresentationClaim| {
                     *claimed.borrow_mut() = Some(offered.clone());
@@ -12755,7 +12864,7 @@ mod tests {
                     _ => Ok(()),
                 };
                 let options = WaitOptions {
-                    timeout: Some(Duration::from_secs(90)),
+                    timeout: Some(wait_timeout),
                     poll_interval: Duration::from_millis(10),
                     form: NewsForm::Report,
                     evaluate_habits: true,
@@ -12763,7 +12872,7 @@ mod tests {
                 };
                 runtime.block_on(observe_wait(
                     &storage,
-                    pile,
+                    &mut pile,
                     signer,
                     &place,
                     Some(&persona),
@@ -12777,7 +12886,9 @@ mod tests {
                     Some(&*waiter_window),
                     Some(&waiter_hold),
                 ))
-            })
+            });
+            let _ = ended_tx.send(());
+            ended
         });
         let next = || {
             seen.recv_timeout(Duration::from_secs(60))
@@ -12851,6 +12962,105 @@ mod tests {
                 confirm(&first);
                 release_tx.send(()).unwrap();
                 go.send(()).unwrap();
+            }
+            ConfirmAt::BesideAStrandedReceipt => {
+                // As BeforeOrdinarySnapshot, and beside the confirmation a
+                // grant and a receipt arrive from another host, each without
+                // its bytes.
+                let go = window.arm();
+                reply_tx.send(true).unwrap();
+                assert_eq!(
+                    entered.recv_timeout(Duration::from_secs(60)).unwrap(),
+                    Boundary::Ordinary
+                );
+                confirm(&first);
+                {
+                    let signer = crate::storage::load_signer(&f.pile, Some(&f.key)).unwrap();
+                    let mut store =
+                        crate::storage::open_pile_strict_as(&f.pile, signer.verifying_key())
+                            .unwrap();
+                    let receipts = store
+                        .collection(
+                            crate::schemas::orient::RECEIPT_COLLECTION_NAME,
+                            crate::collection_names::private_policy(signer.verifying_key()),
+                        )
+                        .unwrap();
+                    // A reader's grant on the receipt collection, rooted in
+                    // its policy's key: acquiring upkeep fetches the grant's
+                    // definition before it carries the collection.
+                    let elsewhere: triblespace::core::capability::CapabilityHandle =
+                        Inline::new([0x5a; 32]);
+                    triblespace::core::repo::CapabilityProofStore::insert_proof(
+                        &mut store,
+                        triblespace::core::capability::CapabilityProof::new(
+                            triblespace::core::capability::CapabilityResource::from(
+                                receipts.handle(),
+                            ),
+                            &signer,
+                            elsewhere,
+                            SigningKey::from_bytes(&[0x71; 32]).verifying_key(),
+                        ),
+                    )
+                    .unwrap();
+                    crate::storage::residual_fixture::strand(
+                        &mut store,
+                        receipts,
+                        &signer,
+                        orient_model::receipt_fragment(
+                            f.ada,
+                            [*fucid()],
+                            clock::point_now().unwrap(),
+                        ),
+                    )
+                    .unwrap();
+                    store.close().unwrap();
+                }
+                release_tx.send(()).unwrap();
+                // This pass decides the older selection's Ready frame; the
+                // next one is paused at its ordinary snapshot, after its
+                // health poll.
+                let later = window.arm();
+                go.send(()).unwrap();
+                let reached = entered.recv_timeout(Duration::from_secs(20));
+                if let Ok(Seen::Offer { text, claim }) = seen.try_recv() {
+                    panic!(
+                        "the confirmed occurrence {:?} was presented a second time as {:?}: {text}",
+                        first.habits, claim.habits
+                    );
+                }
+                assert_eq!(
+                    reached
+                        .expect("deciding the older selection held up the next pass's health poll"),
+                    Boundary::Ordinary
+                );
+                // Any further offer ends the wait with FINISHED instead of
+                // blocking it.
+                reply_tx.send(false).unwrap();
+                later.send(()).unwrap();
+                ended_rx
+                    .recv_timeout(wait_timeout + Duration::from_secs(30))
+                    .expect("the wait ends at its own timeout while acquisition stalls");
+                let outcome = wait.join().unwrap();
+                while let Ok(seen) = seen.try_recv() {
+                    if let Seen::Offer { text, claim } = seen {
+                        panic!(
+                            "offered again while acquisition stalled: {:?}: {text}",
+                            claim.habits
+                        );
+                    }
+                }
+                let outcome = outcome.expect("a timed-out wait is not an error");
+                assert!(!outcome.news_printed, "nothing more was news");
+                // The stall was real: an acquiring step the wait bounds by its
+                // deadlines asked for the grant's definition and never got it.
+                // The decision itself reads resident receipts only (an
+                // acquiring refresh there hangs this test before the next
+                // pass's health poll).
+                assert!(
+                    acquisitions.load(std::sync::atomic::Ordering::SeqCst) > 0,
+                    "nothing asked for the grant's definition: the fixture stalls nothing"
+                );
+                return;
             }
         }
 
