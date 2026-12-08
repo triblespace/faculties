@@ -218,7 +218,7 @@ mailparse = "0.16"          # mail (RFC 5322 parser)
 memchr = "2"                # archive (bounded streaming rollout prefilter)
 mime = "0.3"                # shared canonical file media-type parsing
 zmij = "1"                  # archive (canonical JSON float spelling)
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }  # mail POP transport, home (pinned bridge TLS)
+rustls = { version = "0.23", default-features = false, features = ["ring", "aws_lc_rs", "std", "tls12"] }  # mail POP transport, home (pinned bridge TLS), the process default (tls.rs, aws-lc-rs as triblespace-net enables it)
 rustls-native-certs = "0.8" # mail POP transport (platform trust roots)
 quick-xml = "0.37"          # posture (OOXML part parsing)
 rayon = "1.10"              # archive
