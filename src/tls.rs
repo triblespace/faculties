@@ -23,8 +23,10 @@
 //! sync transport's own provider: Microsoft's endpoints
 //! (login.microsoftonline.com, graph.microsoft.com, teams.microsoft.com,
 //! outlook.office365.com) negotiate only P-256 and P-384 and reset the
-//! connection when neither is offered (goal 60088161). Servers that speak the
-//! hybrid still choose it, because it is offered first.
+//! connection when neither is offered (goal 60088161). Offering the hybrid
+//! first states our preference; the server chooses among the offered groups
+//! (RFC 8446 4.2.7-8). Probes with this list on 8 Dec 2026 saw Discord and
+//! OpenAI select the hybrid and Microsoft select P-384.
 
 use rustls::crypto::aws_lc_rs::kx_group;
 
