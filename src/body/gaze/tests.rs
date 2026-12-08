@@ -90,9 +90,12 @@ struct World {
     frame_size: (u32, u32),
     body_yaw: Option<f64>,
     /// `(z, floor)`: with the head lower than `z` metres, its pitch cannot go
-    /// below `floor` radians (pitch is positive down). The live head, low at
-    /// z -0.006, settled near +2° whatever pitch-up it was sent, and followed
-    /// a pitch-up once raised to z +0.010 (pisib-patod, 8 Dec 2026).
+    /// below `floor` radians (pitch is positive down): a head that does not
+    /// follow a pitch-up from one pose and does from another. On 8 Dec 2026
+    /// the live head at z -0.006 settled near +2° on some pitch-ups and
+    /// reached -10° on others from the same pose, with its legs short of
+    /// their targets when it stopped (pisib-patod); the cause is not known
+    /// and need not be z. The fixture only needs some pose that blocks.
     pitch_floor: Option<(f64, f64)>,
 }
 

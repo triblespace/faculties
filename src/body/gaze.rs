@@ -198,7 +198,7 @@ pub const JUDGED_CHANGE: f64 = 0.05;
 /// continued move realising 60 to 81% and a move after a reversal 37 to 43%,
 /// so a third lies below every move the head could make. On 8 Dec a pitch-up
 /// from the low rest pose realised about a quarter on its first move and
-/// nothing after.
+/// nothing after; later the same day the same pitch-ups realised over 90%.
 pub const FOLLOWED_FRACTION: f64 = 1.0 / 3.0;
 
 /// The axis that did not follow: a change of at least [`JUDGED_CHANGE`] was
