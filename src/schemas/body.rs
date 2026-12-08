@@ -102,14 +102,20 @@ pub mod gaze {
         "9E2C912E23755A8537BC10C6802DF1F4" as pub max_step: F64;
         /// Off-centre angle under which the target counts as centred, radians.
         "5031AC998A2FF2BFE9BCCB7ADB443EBE" as pub tolerance: F64;
-        /// How it ended: "centred", "lost", "stuck", "cap", "out_of_reach"
-        /// or "untextured".
+        /// How it ended: "centred", "lost", "stuck", "cap", "out_of_reach",
+        /// "untextured" or "stopped".
         "CF80F8E29F5355EA4184F4AF2F8335CE" as pub outcome: Handle<UTF8String>;
         /// One entity per move.
         "89B18BBF3057C34BAE776ACCDE46EE4C" as pub step: GenId;
         /// With outcome "out_of_reach": the axis the head could not get
         /// there on, "yaw", "pitch" or "both". Minted 2026-12-08.
         "241719A68457D8C0336CDD3F4811E901" as pub out_of_reach_axis: Handle<UTF8String>;
+        /// With outcome "stopped": where the loop stopped and why, in words
+        /// (a turn whose delivery is unknown, a readback, frame or decode
+        /// that failed after an accepted turn, no body yaw to check the neck
+        /// against, a frame exposed before the move's boundary). Minted
+        /// 2026-12-08.
+        "882800D3CB1B97319AD7AEACE20D4CBE" as pub stopped: Handle<UTF8String>;
     }
 }
 
@@ -130,7 +136,22 @@ pub mod gaze_step {
         "DD67ED16A30880088D4393E8AF9EBA8D" as pub before: Handle<UTF8String>;
         /// The vision capture taken after the move settled (its
         /// `capture::pose` is the body state read back after the move).
+        /// Absent when no fresh frame was had (the gaze then says why in
+        /// `gaze::stopped`).
         "9B18E11A5DE33B671A7A6117F33F142E" as pub fresh: GenId;
+        /// What became of the command: "accepted" when the head took it and
+        /// returned, "unknown" when the turn failed and the command may or
+        /// may not have reached the head. Minted 2026-12-08.
+        "7F34F5A105FFE608B73C3A8FD684A526" as pub delivery: Handle<UTF8String>;
+        /// The body state read back after the move, verbatim. Absent when the
+        /// readback failed ("accepted, no readback"). Minted 2026-12-08.
+        "5F64A1239B1569C62BE2C247DAC0AADA" as pub after: Handle<UTF8String>;
+        /// The fresh frame's boundary: the eye's clock (Soma's
+        /// `CLOCK_MONOTONIC`, the clock of `capture_mono_ns`), nanoseconds,
+        /// read after the move returned and its state was read back. The
+        /// fresh frame's `capture_mono_ns` is at or past it: its exposure
+        /// began after the move. Minted 2026-12-08.
+        "85F1DBF7B60125957E6A65D546B96B72" as pub fresh_after_mono_ns: U256BE;
         /// Where the target patch was found in the fresh frame. Absent when it
         /// was not found with confidence.
         "2ACA5C60B8BA9AD492DB6F1456888842" as pub found_u: F64;
@@ -166,5 +187,10 @@ pub mod camera_frame {
         "03EF38DE462956964C649E13158F95F2" as pub capture_unix_ns: U256BE;
         /// Capture instant on the camera host's monotonic clock, nanoseconds.
         "80D044800D8E046A0EE8366FA54746FB" as pub capture_mono_ns: U256BE;
+        /// When the camera host served the frame, on the same monotonic
+        /// clock, nanoseconds (Soma's `x-soma-served-mono-ns`): served minus
+        /// capture is how old the frame was when it was handed out. Minted
+        /// 2026-12-08.
+        "C0C921E0AAD8E86A909A99A5A53A6138" as pub served_mono_ns: U256BE;
     }
 }

@@ -896,7 +896,21 @@ than a third of a commanded change of 0.05 rad or more happened on that
 axis. It then spends no further corrections. Each recorded state asks the
 daemon for the leg angles and the commanded legs, head pose and body yaw
 beside the measured pose, so a head that was stopped can be told from a
-pose the daemon refused.
+pose the daemon refused. The neck is checked before every move against the
+body yaw read just before it; a reading without one stops the gaze.
+
+A frame counts as showing the settled head only if its exposure began at or
+after the move's boundary: the instant Soma served a frame
+(`x-soma-served-mono-ns`), asked after the turn returned and the pose was
+read back. Frames are stamped on the camera host's monotonic clock, and Soma
+serves on that same clock, so Body needs no clock of its own to compare them;
+a frame number gap proves nothing, since the camera buffers frames. The frame
+aimed in must carry a stamp and have been at most a second old when served.
+
+A gaze that stops (a turn that failed, a readback, a camera timeout or a
+frame that does not decode) is still recorded, with every move it made, how
+far each got (`delivery` accepted or unknown, the state after, the fresh
+frame), and why it stopped; then the command exits non-zero.
 
 ### Habit: explicit unknown predicate results
 

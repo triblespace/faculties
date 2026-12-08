@@ -116,9 +116,23 @@ pub fn gazed(run: &super::gaze::GazeRun, id: Id, out: &mut Out<'_>) -> Result<()
         deg(run.settings.tolerance),
     ))?;
     out.line(format!("  id   {id:x}"))?;
+    if let Some(why) = &run.stopped {
+        out.line(format!("  stopped: {why}"))?;
+    }
     for (i, m) in run.moves.iter().enumerate() {
         let [_, _, _, _, pitch, yaw] = soma_client::gaze::xyz_rpy(&m.step.pose);
-        let [_, _, _, _, s_pitch, s_yaw] = soma_client::gaze::xyz_rpy(&m.settled);
+        let (Some(settled), Some(realised)) = (&m.settled, m.realised()) else {
+            out.line(format!(
+                "  {}. commanded yaw {:+.2}° pitch {:+.2}°{}, delivery {}, no readback",
+                i + 1,
+                deg(yaw),
+                deg(pitch),
+                if m.step.clamped { " (clamped)" } else { "" },
+                m.delivery.word(),
+            ))?;
+            continue;
+        };
+        let [_, _, _, _, s_pitch, s_yaw] = soma_client::gaze::xyz_rpy(&settled.pose);
         let seen = match (
             m.found(),
             m.prediction_error(),
@@ -129,13 +143,14 @@ pub fn gazed(run: &super::gaze::GazeRun, id: Id, out: &mut Out<'_>) -> Result<()
                 "found ({:.1}, {:.1}) score {:.2}, {:.2}° off centre (prediction error ({:+.1}, {:+.1}) px = {:.2}°)",
                 f.at[0], f.at[1], f.score, deg(c), r[0], r[1], deg(a)
             ),
-            _ => match m.search {
-                Some(s) if s.best.is_finite() => format!("not found (best score {:.2})", s.best),
+            _ => match (m.search, &m.fresh) {
+                (_, None) => "no fresh frame".to_owned(),
+                (Some(s), _) if s.best.is_finite() => format!("not found (best score {:.2})", s.best),
                 _ => "not found".to_owned(),
             },
         };
         let [c_yaw, c_pitch] = m.commanded();
-        let [r_yaw, r_pitch] = m.realised();
+        let [r_yaw, r_pitch] = realised;
         out.line(format!(
             "  {}. commanded yaw {:+.2}° pitch {:+.2}°{}, settled yaw {:+.2}° pitch {:+.2}° \
              (moved {:+.2}° of {:+.2}°, {:+.2}° of {:+.2}°): {seen}",

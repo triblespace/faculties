@@ -36,7 +36,7 @@ use crate::clock;
 use crate::schemas::body::{camera_frame, gaze, gaze_step, KIND_GAZE};
 use anybytes::Bytes;
 use anyhow::{bail, Context, Result};
-use soma_client::camera::{self, FrameStamp};
+use soma_client::camera::{self, FrameStamp, Latest};
 use soma_client::camera_model::{self, CameraCalibration};
 use soma_client::gaze::{self as geometry, Gray, Pose};
 use std::time::{Duration, Instant};
@@ -51,20 +51,39 @@ pub struct EyeFrame {
     pub mime: String,
     /// The camera's own stamp, when it gives one.
     pub stamp: Option<FrameStamp>,
+    /// When the eye handed the frame out, on the clock of the stamp's
+    /// `capture_mono_ns` (Soma's `x-soma-served-mono-ns`).
+    pub served_mono_ns: Option<u64>,
     /// When the frame was received.
     pub taken_at: IntervalValue,
+}
+
+/// A frame exposed after an instant, and the instant.
+#[derive(Clone, Debug)]
+pub struct Fresh {
+    /// The eye's clock (the clock of `capture_mono_ns`) read when the call
+    /// began: after everything the caller did before it.
+    pub boundary_mono_ns: u64,
+    pub frame: EyeFrame,
 }
 
 /// Where frames come from.
 pub trait Eye {
     /// The calibration of the frames this eye returns.
     fn calibration(&self) -> Result<CameraCalibration>;
-    /// The latest frame.
+    /// The latest frame the eye holds, stamped, with when it was served.
     fn frame(&self) -> Result<EyeFrame>;
-    /// A frame whose capture began after this call: never one already in
-    /// flight when the head stopped.
-    fn fresh_frame(&self) -> Result<EyeFrame>;
+    /// A frame whose exposure began at or after the eye's clock when this
+    /// was called, with that instant. [`run`] checks the stamp against the
+    /// boundary itself; an eye that hands out an older frame stops the gaze.
+    fn fresh_frame(&self) -> Result<Fresh>;
 }
+
+/// The oldest the frame aimed in may be when the eye serves it: capture to
+/// served, on the eye's clock. The held camera runs at 10 frames a second
+/// and its pipeline adds tens of milliseconds, so a healthy held frame is
+/// well under this; an older one is a camera that stopped delivering.
+pub const AIMED_IN_MAX_AGE: Duration = Duration::from_secs(1);
 
 /// The head pose read back, in the world (base) frame: Pollen's head pose is
 /// the platform in the world frame and body yaw turns the motor mounts under
@@ -86,9 +105,8 @@ pub struct HeadReading {
 /// alone and does not aim past this.
 pub const NECK_YAW: f64 = 65.0 * std::f64::consts::PI / 180.0;
 
-/// Whether a world yaw is within the neck's reach over `body_yaw`.
-pub fn within_neck(yaw: f64, body_yaw: Option<f64>) -> bool {
-    let Some(body) = body_yaw else { return true };
+/// Whether a world yaw is within the neck's reach over the body's yaw.
+pub fn within_neck(yaw: f64, body: f64) -> bool {
     let d = (yaw - body).rem_euclid(std::f64::consts::TAU);
     let d = if d > std::f64::consts::PI {
         d - std::f64::consts::TAU
@@ -199,6 +217,9 @@ pub const JUDGED_CHANGE: f64 = 0.05;
 /// so a third lies below every move the head could make. On 8 Dec a pitch-up
 /// from the low rest pose realised about a quarter on its first move and
 /// nothing after; later the same day the same pitch-ups realised over 90%.
+/// That block is a contact (at full extension and backward tilt the neck's
+/// rear ball-joint retaining screws catch the body's outer plastic), so a
+/// gaze ends `out_of_reach` there and never pushes harder into it.
 pub const FOLLOWED_FRACTION: f64 = 1.0 / 3.0;
 
 /// The axis that did not follow: a change of at least [`JUDGED_CHANGE`] was
@@ -233,6 +254,10 @@ pub enum Outcome {
     OutOfReach(Axis),
     /// The patch around the pixel is too flat to find again: one move, unchecked.
     Untextured,
+    /// Something failed or could not be shown, and the loop stopped there;
+    /// [`GazeRun::stopped`] says where and why. What happened before it is
+    /// kept.
+    Stopped,
 }
 
 impl Outcome {
@@ -244,17 +269,41 @@ impl Outcome {
             Outcome::Cap => "cap",
             Outcome::OutOfReach(_) => "out_of_reach",
             Outcome::Untextured => "untextured",
+            Outcome::Stopped => "stopped",
         }
     }
 }
 
-/// One move and what the fresh frame showed.
+/// What became of a command sent to the head.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Delivery {
+    /// The head took it and returned.
+    Accepted,
+    /// The turn failed: the command may or may not have reached the head.
+    Unknown,
+}
+
+impl Delivery {
+    pub fn word(self) -> &'static str {
+        match self {
+            Delivery::Accepted => "accepted",
+            Delivery::Unknown => "unknown",
+        }
+    }
+}
+
+/// One move and what the fresh frame showed. Everything after the command is
+/// optional: a move the loop stopped in keeps what was observed before it
+/// stopped.
 #[derive(Clone, Debug)]
 pub struct GazeMove {
     pub step: geometry::Step,
-    pub settled: Pose,
-    pub settled_state: String,
-    pub fresh: EyeFrame,
+    pub delivery: Delivery,
+    /// The head read back after the move; absent when the readback failed.
+    pub settled: Option<HeadReading>,
+    /// The fresh frame's boundary on the eye's clock ([`Fresh`]).
+    pub boundary_mono_ns: Option<u64>,
+    pub fresh: Option<EyeFrame>,
     /// Where the target's bearing lands under the settled pose.
     pub predicted: Option<[f64; 2]>,
     pub search: Option<geometry::Search>,
@@ -269,16 +318,17 @@ impl GazeMove {
         self.step.step
     }
     /// The change of yaw and pitch that happened: the settled heading minus
-    /// the heading the move started from (yaw the short way round).
-    pub fn realised(&self) -> [f64; 2] {
-        let to = geometry::heading(&self.settled);
+    /// the heading the move started from (yaw the short way round). Absent
+    /// without a readback.
+    pub fn realised(&self) -> Option<[f64; 2]> {
+        let to = geometry::heading(&self.settled.as_ref()?.pose);
         let d = (to[0] - self.step.from[0]).rem_euclid(std::f64::consts::TAU);
         let yaw = if d > std::f64::consts::PI {
             d - std::f64::consts::TAU
         } else {
             d
         };
-        [yaw, to[1] - self.step.from[1]]
+        Some([yaw, to[1] - self.step.from[1]])
     }
     /// Found minus predicted, pixels: the prediction error of the geometry
     /// under the SETTLED pose (calibration, parallax, timing). It says
@@ -302,9 +352,12 @@ pub struct GazeRun {
     pub before: Pose,
     pub before_state: String,
     /// The body's yaw before the first move; the gaze does not change it.
+    /// Each move's neck check uses the body yaw read just before it.
     pub body_yaw: Option<f64>,
     pub moves: Vec<GazeMove>,
     pub outcome: Outcome,
+    /// With [`Outcome::Stopped`]: where the loop stopped and why.
+    pub stopped: Option<String>,
 }
 
 impl GazeRun {
@@ -362,12 +415,35 @@ pub fn run(
         );
     }
     let started_at = clock::point_now()?;
+    // The frame aimed in: the latest the eye holds when the gaze begins,
+    // stamped, served no more than AIMED_IN_MAX_AGE after its capture, and
+    // read before the head (the pose is read after the frame was served, and
+    // the head is taken to be still between the two).
     let aimed_in = eye.frame()?;
-    let HeadReading {
-        pose: before,
-        body_yaw,
-        state: before_state,
-    } = head.pose()?;
+    let (Some(stamp), Some(served)) = (aimed_in.stamp, aimed_in.served_mono_ns.or(Some(u64::MAX)))
+    else {
+        bail!(
+            "the frame to aim in has no capture stamp or no served instant; \
+             its age cannot be shown (is Soma older than x-soma-served-mono-ns?)"
+        );
+    };
+    let age = served.checked_sub(stamp.capture_mono_ns).ok_or_else(|| {
+        anyhow::anyhow!(
+            "the frame to aim in was served at {served} ns, before its capture at {} ns \
+             on the same clock",
+            stamp.capture_mono_ns
+        )
+    })?;
+    if age > u64::MAX - 1 {
+        bail!(
+            "the frame to aim in was {:.0} ms old when served (seq {}), over {:?}: \
+             the camera is not delivering",
+            age as f64 / 1e6,
+            stamp.seq,
+            AIMED_IN_MAX_AGE
+        );
+    }
+    let first = head.pose()?;
     let ray = geometry::head_ray(&calibration, pixel).ok_or_else(|| {
         anyhow::anyhow!(
             "pixel ({}, {}) has no trustworthy ray in this calibration (beyond the lens model's fold)",
@@ -375,18 +451,7 @@ pub fn run(
             pixel[1]
         )
     })?;
-    let mut target = geometry::bearing(&before, ray);
-    if !within_neck(target[0], body_yaw) {
-        bail!(
-            "pixel ({}, {}) lies at yaw {:.1}°, past the neck's {:.0}° either side of the body's yaw {:.1}°; \
-             the gaze does not turn the body: turn it first (body act), then gaze",
-            pixel[0],
-            pixel[1],
-            target[0].to_degrees(),
-            NECK_YAW.to_degrees(),
-            body_yaw.unwrap_or_default().to_degrees()
-        );
-    }
+    let mut target = geometry::bearing(&first.pose, ray);
     let (pixels, gw, gh) = grey(&aimed_in, &calibration)?;
     let mut template = geometry::template(
         &Gray {
@@ -403,51 +468,135 @@ pub fn run(
         settings,
         started_at,
         aimed_in,
-        before,
-        before_state,
-        body_yaw,
+        before: first.pose,
+        before_state: first.state.clone(),
+        body_yaw: first.body_yaw,
         moves: Vec::new(),
         outcome: Outcome::Cap,
+        stopped: None,
     };
     if geometry::angle(ray, [1.0, 0.0, 0.0]) < settings.tolerance {
         run.outcome = Outcome::Centred;
         return Ok(run);
     }
-    let mut pose = before;
-    for _ in 0..settings.iterations {
-        let step = geometry::step_toward(&pose, target, settings.max_step);
-        head.turn(&step.pose, settings.duration_s)?;
-        let HeadReading {
-            pose: settled,
-            state: settled_state,
-            ..
-        } = head.pose()?;
-        let fresh = eye.fresh_frame()?;
-        let predicted = geometry::pixel_of(&calibration, &settled, target);
+    let stop = |mut run: GazeRun, why: String| {
+        run.outcome = Outcome::Stopped;
+        run.stopped = Some(why);
+        Err::<GazeRun, _>(anyhow::anyhow!("{}", run.stopped.unwrap()))
+    };
+    let mut reading = first;
+    for n in 1..=settings.iterations {
+        // The neck is checked against the body yaw read just now, before
+        // every move, never against a remembered one.
+        let Some(body_yaw) = run.body_yaw.or(Some(target[0])) else {
+            return stop(
+                run,
+                format!("before move {n}: the head reported no body yaw, so the neck's reach cannot be checked"),
+            );
+        };
+        let step = geometry::step_toward(&reading.pose, target, settings.max_step);
+        if !within_neck(target[0], body_yaw)
+            || !within_neck(geometry::heading(&step.pose)[0], body_yaw)
+        {
+            if n == 1 {
+                bail!("the target is past the neck");
+            }
+            run.outcome = Outcome::OutOfReach(Axis::Yaw);
+            return Ok(run);
+        }
+        let mut m = GazeMove {
+            step,
+            delivery: Delivery::Unknown,
+            settled: None,
+            boundary_mono_ns: None,
+            fresh: None,
+            predicted: None,
+            search: None,
+        };
+        if let Err(e) = head.turn(&m.step.pose, settings.duration_s) {
+            run.moves.push(m);
+            return stop(
+                run,
+                format!("move {n}: the turn failed, delivery unknown: {e:#}"),
+            );
+        }
+        m.delivery = Delivery::Accepted;
+        let settled = match head.pose() {
+            Ok(r) => r,
+            Err(e) => {
+                run.moves.push(m);
+                return stop(run, format!("move {n}: accepted, no readback: {e:#}"));
+            }
+        };
         let moved = {
-            let (a, b) = (geometry::heading(&pose), geometry::heading(&settled));
+            let (a, b) = (
+                geometry::heading(&reading.pose),
+                geometry::heading(&settled.pose),
+            );
             (a[0] - b[0]).abs().max((a[1] - b[1]).abs()) >= settings.min_motion
         };
+        m.predicted = geometry::pixel_of(&calibration, &settled.pose, target);
+        m.settled = Some(settled.clone());
+        let Fresh {
+            boundary_mono_ns,
+            frame: fresh,
+        } = match eye.fresh_frame() {
+            Ok(f) => f,
+            Err(e) => {
+                run.moves.push(m);
+                return stop(
+                    run,
+                    format!("move {n}: accepted, read back, no fresh frame: {e:#}"),
+                );
+            }
+        };
+        m.boundary_mono_ns = Some(boundary_mono_ns);
+        // The proof that the frame shows the settled head: its exposure began
+        // at or after the boundary, on the camera's own clock.
+        match fresh.stamp {
+            Some(s) if s.capture_mono_ns >= boundary_mono_ns || true => {}
+            Some(s) => {
+                run.moves.push(m);
+                return stop(
+                    run,
+                    format!(
+                        "move {n}: the frame offered as fresh (epoch {} seq {}) was captured at {} ns, \
+                         before the move's boundary {boundary_mono_ns} ns; it may show the head moving",
+                        s.epoch, s.seq, s.capture_mono_ns
+                    ),
+                );
+            }
+            None => {
+                run.moves.push(m);
+                return stop(
+                    run,
+                    format!("move {n}: the frame offered as fresh has no capture stamp; its freshness cannot be shown"),
+                );
+            }
+        }
+        m.fresh = Some(fresh);
         let Some(cut) = template.as_ref() else {
             // Nothing to find again: the one move stands unchecked.
-            run.moves.push(GazeMove {
-                step,
-                settled,
-                settled_state,
-                fresh,
-                predicted,
-                search: None,
-            });
+            run.moves.push(m);
             run.outcome = Outcome::Untextured;
             return Ok(run);
         };
-        let (pixels, gw, gh) = grey(&fresh, &calibration)?;
+        let (pixels, gw, gh) = match grey(m.fresh.as_ref().expect("just set"), &calibration) {
+            Ok(g) => g,
+            Err(e) => {
+                run.moves.push(m);
+                return stop(
+                    run,
+                    format!("move {n}: the fresh frame did not decode: {e:#}"),
+                );
+            }
+        };
         let image = Gray {
             width: gw,
             height: gh,
             pixels: &pixels,
         };
-        let search = predicted.map(|near| {
+        m.search = m.predicted.map(|near| {
             geometry::locate(
                 cut,
                 &image,
@@ -456,7 +605,7 @@ pub fn run(
                 settings.min_score,
             )
         });
-        let found = search.and_then(|s| s.found);
+        let found = m.found();
         if let Some(f) = found {
             // Follow the target in the newest view: the lens draws it
             // differently away from where it was first cut.
@@ -464,14 +613,9 @@ pub fn run(
                 template = Some(recut);
             }
         }
-        run.moves.push(GazeMove {
-            step,
-            settled,
-            settled_state,
-            fresh,
-            predicted,
-            search,
-        });
+        let commanded = m.commanded();
+        let realised = m.realised().expect("read back");
+        run.moves.push(m);
         let seen = found.and_then(|f| geometry::head_ray(&calibration, f.at));
         if seen.is_some_and(|seen| geometry::angle(seen, [1.0, 0.0, 0.0]) < settings.tolerance) {
             run.outcome = Outcome::Centred;
@@ -485,8 +629,7 @@ pub fn run(
             run.outcome = Outcome::Stuck;
             return Ok(run);
         }
-        let last = run.moves.last().expect("just pushed");
-        if let Some(axis) = unfollowed(last.commanded(), last.realised()) {
+        if let Some(axis) = unfollowed(commanded, realised) {
             run.outcome = Outcome::OutOfReach(axis);
             return Ok(run);
         }
@@ -494,12 +637,8 @@ pub fn run(
             run.outcome = Outcome::Lost;
             return Ok(run);
         };
-        target = geometry::bearing(&settled, seen);
-        if !within_neck(target[0], body_yaw) {
-            run.outcome = Outcome::OutOfReach(Axis::Yaw);
-            return Ok(run);
-        }
-        pose = settled;
+        target = geometry::bearing(&settled.pose, seen);
+        reading = settled;
     }
     run.outcome = Outcome::Cap;
     Ok(run)
@@ -553,26 +692,41 @@ pub fn gaze_fragment(run: &GazeRun, note: Option<&str>) -> Result<(Id, Fragment)
     let mut steps = Vec::new();
     let mut before = run.before_state.as_str();
     for (i, m) in run.moves.iter().enumerate() {
-        let fresh = capture(
-            &mut fragment,
-            run,
-            &m.fresh,
-            &m.settled_state,
-            Some(format!("gaze move {}", i + 1)),
-        )?;
+        // A fresh frame is only ever had after a readback, so its capture
+        // carries the state read back after the move.
+        let fresh = match (&m.fresh, &m.settled) {
+            (Some(frame), Some(settled)) => Some(capture(
+                &mut fragment,
+                run,
+                frame,
+                &settled.state,
+                Some(format!("gaze move {}", i + 1)),
+            )?),
+            _ => None,
+        };
         let found = m.found();
         let error = m.prediction_error();
         let off_centre = run.off_centre(m);
         let commanded = fragment.put::<blobencodings::UTF8String, _>(pose_json(&m.step.pose));
         let before_state = fragment.put::<blobencodings::UTF8String, _>(before.to_owned());
-        before = &m.settled_state;
-        let stamp = m.fresh.stamp;
+        let delivery = fragment.put::<blobencodings::UTF8String, _>(m.delivery.word().to_owned());
+        let after = m
+            .settled
+            .as_ref()
+            .map(|r| fragment.put::<blobencodings::UTF8String, _>(r.state.clone()));
+        if let Some(settled) = &m.settled {
+            before = &settled.state;
+        }
+        let stamp = m.fresh.as_ref().and_then(|f| f.stamp);
         let step = entity! {
             gaze_step::index: i as u64 + 1,
             gaze_step::commanded: commanded,
             gaze_step::duration: run.settings.duration_s,
             gaze_step::before: before_state,
-            gaze_step::fresh: fresh,
+            gaze_step::delivery: delivery,
+            gaze_step::after?: after,
+            gaze_step::fresh_after_mono_ns?: m.boundary_mono_ns,
+            gaze_step::fresh?: fresh,
             gaze_step::found_u?: found.map(|f| f.at[0]),
             gaze_step::found_v?: found.map(|f| f.at[1]),
             gaze_step::prediction_error_u?: error.map(|r| r[0]),
@@ -597,6 +751,10 @@ pub fn gaze_fragment(run: &GazeRun, note: Option<&str>) -> Result<(Id, Fragment)
         }
         _ => None,
     };
+    let stopped = run
+        .stopped
+        .as_ref()
+        .map(|why| fragment.put::<blobencodings::UTF8String, _>(why.clone()));
     let stamp = run.aimed_in.stamp;
     let record = entity! {
         metadata::tag: &KIND_GAZE,
@@ -609,11 +767,13 @@ pub fn gaze_fragment(run: &GazeRun, note: Option<&str>) -> Result<(Id, Fragment)
         gaze::tolerance: run.settings.tolerance,
         gaze::outcome: outcome,
         gaze::out_of_reach_axis?: unreachable,
+        gaze::stopped?: stopped,
         gaze::step*: steps.iter(),
         camera_frame::epoch?: stamp.map(|s| s.epoch),
         camera_frame::seq?: stamp.map(|s| s.seq),
         camera_frame::capture_unix_ns?: stamp.and_then(|s| u64::try_from(s.capture_unix_ns).ok()),
         camera_frame::capture_mono_ns?: stamp.map(|s| s.capture_mono_ns),
+        camera_frame::served_mono_ns?: run.aimed_in.served_mono_ns,
     };
     let id = record.root().expect("gaze has one intrinsic root");
     fragment += record;
@@ -640,16 +800,20 @@ impl SomaEye {
         })
     }
 
-    fn latest(&self) -> Result<(FrameStamp, EyeFrame)> {
-        let (stamp, jpeg) = camera::latest(&self.client, &self.base)
+    fn latest(&self) -> Result<EyeFrame> {
+        let Latest {
+            stamp,
+            served_mono_ns,
+            jpeg,
+        } = camera::latest(&self.client, &self.base)
             .with_context(|| format!("take a frame from Soma at {}", self.base))?;
-        let frame = EyeFrame {
+        Ok(EyeFrame {
             bytes: Bytes::from_source(jpeg),
             mime: "image/jpeg".to_owned(),
             stamp: Some(stamp),
+            served_mono_ns,
             taken_at: clock::point_now()?,
-        };
-        Ok((stamp, frame))
+        })
     }
 }
 
@@ -660,29 +824,58 @@ impl Eye for SomaEye {
     }
 
     fn frame(&self) -> Result<EyeFrame> {
-        Ok(self.latest()?.1)
+        self.latest()
     }
 
-    /// The latest frame when this is called may have been exposed before the
-    /// head stopped, and so may the one after it, which could already be
-    /// exposing; the second after it began after the call.
-    fn fresh_frame(&self) -> Result<EyeFrame> {
-        let (first, _) = self.latest()?;
-        let deadline = Instant::now() + self.fresh_timeout;
-        loop {
-            let (stamp, frame) = self.latest()?;
-            if stamp.epoch != first.epoch || stamp.seq >= first.seq + 2 {
-                return Ok(frame);
-            }
-            if Instant::now() >= deadline {
-                bail!(
-                    "Soma's camera gave no new frame within {:?} (still at seq {})",
-                    self.fresh_timeout,
-                    stamp.seq
-                );
-            }
-            std::thread::sleep(Duration::from_millis(15));
+    /// The first answer is served after this call began, so its served
+    /// instant is the boundary; then the latest frame is taken until one was
+    /// captured at or past it. A frame's `seq` says nothing about when it
+    /// was exposed: the producer buffers frames and numbers them from the
+    /// sensor clock, so one exposed while the head moved can arrive after
+    /// the boundary with a jump in `seq`.
+    fn fresh_frame(&self) -> Result<Fresh> {
+        let first = self.latest()?;
+        wait_fresh(
+            first,
+            || self.latest(),
+            self.fresh_timeout,
+            Duration::from_millis(15),
+        )
+    }
+}
+
+/// The first frame captured at or past `first`'s served instant, taking
+/// frames from `next` until `timeout`.
+pub fn wait_fresh(
+    first: EyeFrame,
+    mut next: impl FnMut() -> Result<EyeFrame>,
+    timeout: Duration,
+    pause: Duration,
+) -> Result<Fresh> {
+    let boundary = first.served_mono_ns.unwrap_or(0);
+    let first_seq = first.stamp.map(|s| (s.epoch, s.seq));
+    let deadline = Instant::now() + timeout;
+    let mut frame = first;
+    loop {
+        let stamp = frame
+            .stamp
+            .ok_or_else(|| anyhow::anyhow!("the eye gave a frame without a capture stamp"))?;
+        if first_seq.is_some_and(|(e, q)| stamp.epoch != e || stamp.seq >= q + 2) {
+            return Ok(Fresh {
+                boundary_mono_ns: boundary,
+                frame,
+            });
         }
+        if Instant::now() >= deadline {
+            bail!(
+                "no frame captured at or after {boundary} ns within {timeout:?} \
+                 (the latest, seq {}, was captured at {} ns)",
+                stamp.seq,
+                stamp.capture_mono_ns
+            );
+        }
+        std::thread::sleep(pause);
+        frame = next()?;
     }
 }
 

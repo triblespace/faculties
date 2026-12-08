@@ -94,9 +94,36 @@ struct World {
     /// follow a pitch-up from one pose and does from another. On 8 Dec 2026
     /// the live head at z -0.006 settled near +2° on some pitch-ups and
     /// reached -10° on others from the same pose, with its legs short of
-    /// their targets when it stopped (pisib-patod); the cause is not known
-    /// and need not be z. The fixture only needs some pose that blocks.
+    /// their targets when it stopped (pisib-patod). The cause, found by hand
+    /// with the motors off: at full extension and backward tilt the rear
+    /// ball-joint retaining screws in the neck catch the body's outer
+    /// plastic, and more upward tilt would need the front levers to rise.
+    /// One contact configuration, not a z cutoff; the fixture only needs
+    /// some pose that blocks.
     pitch_floor: Option<(f64, f64)>,
+    /// The camera host's monotonic clock, ns: frames are stamped with it,
+    /// each frame takes a 100 ms period and each turn its duration.
+    clock: Cell<u64>,
+    /// How long before being served the frame aimed in was captured, ns.
+    aimed_in_age: u64,
+    /// Serve frames without a served instant (a Soma older than the header).
+    no_served: bool,
+    /// On this fresh frame (1-based), hand out a frame exposed while the
+    /// head was still at the pose before the move, delayed in the
+    /// producer's buffer: captured before the boundary, with a real jump in
+    /// seq. What a camera that buffers two frames can deliver.
+    stale_fresh_at: Option<usize>,
+    fresh_calls: Cell<usize>,
+    /// The head before the last turn and the clock when the turn began.
+    last_turn: Cell<Option<(Pose, u64)>>,
+    /// The turn (1-based) that fails.
+    fail_turn_at: Option<usize>,
+    /// The readback after this turn (1-based) fails.
+    fail_readback_after: Option<usize>,
+    /// The fresh frame (1-based) that times out.
+    fail_fresh_at: Option<usize>,
+    /// From this turn on (1-based), the body reports this yaw.
+    body_yaw_after: Option<(usize, Option<f64>)>,
 }
 
 impl World {
@@ -114,14 +141,33 @@ impl World {
             frame_size: (0, 0),
             body_yaw: Some(0.0),
             pitch_floor: None,
+            clock: Cell::new(5_000_000_000),
+            aimed_in_age: 40_000_000,
+            no_served: false,
+            stale_fresh_at: None,
+            fresh_calls: Cell::new(0),
+            last_turn: Cell::new(None),
+            fail_turn_at: None,
+            fail_readback_after: None,
+            fail_fresh_at: None,
+            body_yaw_after: None,
         }
     }
 
+    fn turns(&self) -> usize {
+        self.commanded.borrow().len()
+    }
+
+    /// The next frame, exposed now, showing the head where it is.
     fn render(&self) -> EyeFrame {
-        let seq = self.seq.get();
+        let capture = self.clock.get();
+        self.clock.set(capture + 100_000_000);
+        self.render_at(self.head.get(), capture, self.seq.get())
+    }
+
+    fn render_at(&self, pose: Pose, capture: u64, seq: u64) -> EyeFrame {
         self.seq.set(seq + 1);
         let seed = if seq == 0 { self.seeds.0 } else { self.seeds.1 };
-        let pose = self.head.get();
         let (w, h) = match self.frame_size {
             (0, 0) => (self.calibration.width, self.calibration.height),
             size => size,
@@ -145,9 +191,10 @@ impl World {
             stamp: Some(FrameStamp {
                 epoch: 3,
                 seq,
-                capture_unix_ns: 1_796_000_000_000_000_000 + seq as i64 * 33_000_000,
-                capture_mono_ns: 5_000_000_000 + seq * 33_000_000,
+                capture_unix_ns: 1_796_000_000_000_000_000 + capture as i64,
+                capture_mono_ns: capture,
             }),
+            served_mono_ns: None,
             taken_at: clock::point_now().unwrap(),
         }
     }
@@ -158,29 +205,64 @@ impl Eye for World {
         Ok(self.calibration.clone())
     }
     fn frame(&self) -> Result<EyeFrame> {
-        Ok(self.render())
+        let mut frame = self.render();
+        let capture = frame.stamp.unwrap().capture_mono_ns;
+        self.clock.set(capture + self.aimed_in_age);
+        frame.served_mono_ns = (!self.no_served).then_some(capture + self.aimed_in_age);
+        Ok(frame)
     }
-    fn fresh_frame(&self) -> Result<EyeFrame> {
-        Ok(self.render())
+    fn fresh_frame(&self) -> Result<Fresh> {
+        let n = self.fresh_calls.get() + 1;
+        self.fresh_calls.set(n);
+        if self.fail_fresh_at == Some(n) {
+            bail!("Soma's camera gave no new frame within 3s (test)");
+        }
+        let boundary = self.clock.get();
+        let frame = if self.stale_fresh_at == Some(n) {
+            // Exposed as the turn began, numbered from the sensor clock: a
+            // seq two past the last frame handed out.
+            let (pose, began) = self.last_turn.get().expect("a turn came first");
+            let seq = self.seq.get() + 2;
+            self.render_at(pose, began, seq)
+        } else {
+            self.render()
+        };
+        Ok(Fresh {
+            boundary_mono_ns: boundary,
+            frame,
+        })
     }
 }
 
 impl Head for World {
     fn pose(&self) -> Result<HeadReading> {
+        if self.fail_readback_after.is_some_and(|n| n == self.turns()) {
+            bail!("daemon state: connection reset (test)");
+        }
         let pose = self.head.get();
+        let body_yaw = match self.body_yaw_after {
+            Some((n, yaw)) if self.turns() >= n => yaw,
+            _ => self.body_yaw,
+        };
         Ok(HeadReading {
             pose,
-            body_yaw: self.body_yaw,
+            body_yaw,
             state: serde_json::json!({
                 "head_pose": serde_json::from_str::<serde_json::Value>(&pose_json(&pose)).unwrap(),
-                "body_yaw": self.body_yaw,
+                "body_yaw": body_yaw,
                 "antennas_position": [0.1, -0.1],
             })
             .to_string(),
         })
     }
-    fn turn(&self, pose: &Pose, _duration_s: f64) -> Result<()> {
+    fn turn(&self, pose: &Pose, duration_s: f64) -> Result<()> {
+        if self.fail_turn_at == Some(self.turns() + 1) {
+            bail!("daemon goto: timed out (test)");
+        }
         let now = self.head.get();
+        let began = self.clock.get();
+        self.last_turn.set(Some((now, began)));
+        self.clock.set(began + (duration_s * 1e9) as u64);
         self.commanded.borrow_mut().push((now, *pose));
         let (a, b) = (geometry::heading(&now), geometry::heading(pose));
         let mut change = [0.0; 2];
@@ -241,9 +323,10 @@ fn describe(run: &GazeRun) -> String {
         })
         .collect();
     format!(
-        "{:?} after {} moves: {moves:#?}",
+        "{:?} after {} moves (stopped: {:?}): {moves:#?}",
         run.outcome,
-        run.moves.len()
+        run.moves.len(),
+        run.stopped
     )
 }
 
@@ -526,16 +609,36 @@ fn the_run_is_recorded_as_body_facts() {
         assert_eq!([f64_of(eu), f64_of(ev)], m.prediction_error().unwrap());
         assert_eq!(Some(f64_of(off)), run.off_centre(m));
         assert_eq!(f64_of(score), found.score);
+        let settled = m.settled.as_ref().unwrap();
         assert!(captures
             .iter()
-            .any(|(c, pose, _)| *c == fresh && *pose == text_handle(&m.settled_state)));
+            .any(|(c, pose, _)| *c == fresh && *pose == text_handle(&settled.state)));
+        // The command was accepted, the state after was read back, and the
+        // fresh frame's boundary is recorded beside its capture instant.
+        let delivered: Vec<(TextHandle, TextHandle, Inline<U256BE>)> = find!(
+            (d: TextHandle, a: TextHandle, b: Inline<U256BE>),
+            pattern!(facts, [{ s @
+                gaze_step::delivery: ?d,
+                gaze_step::after: ?a,
+                gaze_step::fresh_after_mono_ns: ?b,
+            }])
+        )
+        .collect();
+        assert_eq!(
+            delivered,
+            vec![(
+                text_handle("accepted"),
+                text_handle(&settled.state),
+                m.boundary_mono_ns.unwrap().to_inline()
+            )]
+        );
 
         // Command against what happened: the state before, the pose
         // commanded with its duration, and (above) the state after.
         let before = if i == 0 {
             &run.before_state
         } else {
-            &run.moves[i - 1].settled_state
+            &run.moves[i - 1].settled.as_ref().unwrap().state
         };
         let timing: Vec<(TextHandle, Inline<F64>, Inline<U256BE>, Inline<U256BE>, Inline<U256BE>)> = find!(
             (b: TextHandle, d: Inline<F64>, seq: Inline<U256BE>, mono: Inline<U256BE>, unix: Inline<U256BE>),
@@ -552,7 +655,8 @@ fn the_run_is_recorded_as_body_facts() {
         let (b, d, seq, mono, unix) = timing[0];
         assert_eq!(b, text_handle(before));
         assert_eq!(f64_of(d), run.settings.duration_s);
-        let stamp = m.fresh.stamp.unwrap();
+        let stamp = m.fresh.as_ref().unwrap().stamp.unwrap();
+        assert!(stamp.capture_mono_ns >= m.boundary_mono_ns.unwrap());
         assert_eq!(seq, stamp.seq.to_inline());
         assert_eq!(mono, stamp.capture_mono_ns.to_inline());
         assert_eq!(unix, (stamp.capture_unix_ns as u64).to_inline());
@@ -560,6 +664,16 @@ fn the_run_is_recorded_as_body_facts() {
     let aimed_seq: Vec<Inline<U256BE>> =
         find!(q: Inline<U256BE>, pattern!(facts, [{ g @ camera_frame::seq: ?q }])).collect();
     assert_eq!(aimed_seq, vec![run.aimed_in.stamp.unwrap().seq.to_inline()]);
+    let served: Vec<Inline<U256BE>> =
+        find!(q: Inline<U256BE>, pattern!(facts, [{ g @ camera_frame::served_mono_ns: ?q }]))
+            .collect();
+    assert_eq!(
+        served,
+        vec![run.aimed_in.served_mono_ns.unwrap().to_inline()]
+    );
+    let stopped: Vec<TextHandle> =
+        find!(w: TextHandle, pattern!(facts, [{ gaze::stopped: ?w }])).collect();
+    assert!(stopped.is_empty());
     // Only an out_of_reach gaze names an axis.
     let axes: Vec<TextHandle> =
         find!(a: TextHandle, pattern!(facts, [{ gaze::out_of_reach_axis: ?a }])).collect();
@@ -628,21 +742,38 @@ fn recorded_frames_are_listed_as_captures() {
 }
 
 #[test]
-fn a_target_past_the_neck_is_refused_before_moving() {
+fn a_target_past_the_neck_at_the_start_is_out_of_reach_in_yaw() {
     // The head's yaw is a world yaw; the neck reaches 65° either side of the
     // body's. Turned right under a body at -60°, a target 0.3 rad left of the
     // view lies at about +11°, 71° from the body.
     let mut world = World::new(start());
     world.body_yaw = Some(-60f64.to_radians());
-    let error = run(
+    let gaze = run(
         &world,
         &world,
         pixel_off_axis(0.3, 0.0),
         GazeSettings::default(),
     )
-    .unwrap_err();
-    assert!(error.to_string().contains("past the neck"), "{error:#}");
+    .unwrap();
+    assert_eq!(
+        gaze.outcome,
+        Outcome::OutOfReach(Axis::Yaw),
+        "{}",
+        describe(&gaze)
+    );
+    assert!(gaze.moves.is_empty());
     assert!(world.commanded.borrow().is_empty());
+    let (id, fragment) = gaze_fragment(&gaze, None).unwrap();
+    let facts = fragment.facts();
+    let rows: Vec<(TextHandle, TextHandle)> = find!(
+        (o: TextHandle, a: TextHandle),
+        pattern!(facts, [{ id @ gaze::outcome: ?o, gaze::out_of_reach_axis: ?a }])
+    )
+    .collect();
+    assert_eq!(
+        rows,
+        vec![(text_handle("out_of_reach"), text_handle("yaw"))]
+    );
     // The same target with the body under it is in reach.
     world.body_yaw = Some(0.0);
     let run = run(
@@ -661,11 +792,10 @@ fn a_target_past_the_neck_is_refused_before_moving() {
 
 #[test]
 fn the_neck_is_measured_from_the_body_the_short_way_round() {
-    assert!(within_neck(1.1, Some(0.0)));
-    assert!(!within_neck(1.2, Some(0.0)));
-    assert!(within_neck(1.2, Some(0.2)));
-    assert!(within_neck(-3.0, Some(3.0)));
-    assert!(within_neck(2.0, None));
+    assert!(within_neck(1.1, 0.0));
+    assert!(!within_neck(1.2, 0.0));
+    assert!(within_neck(1.2, 0.2));
+    assert!(within_neck(-3.0, 3.0));
 }
 
 /// The live head at rest, low: z -0.006, pitched down 0.05.
@@ -702,7 +832,7 @@ fn a_pitch_the_head_does_not_follow_is_out_of_reach_after_one_move() {
     let m = &run.moves[0];
     assert!(m.commanded()[1] < -0.15, "{:?}", m.commanded());
     assert!(
-        (m.realised()[1] - -0.015).abs() < 1e-9,
+        (m.realised().unwrap()[1] - -0.015).abs() < 1e-9,
         "{:?}",
         m.realised()
     );
@@ -770,13 +900,307 @@ fn realised_yaw_is_measured_the_short_way_round() {
     assert!(step.step[0] > 0.0 && step.step[0] < 0.1, "{:?}", step.step);
     world.head.set(geometry::orient(start(), [-3.1, 0.0]));
     let m = GazeMove {
-        settled: world.head.get(),
-        settled_state: String::new(),
-        fresh: world.render(),
+        delivery: Delivery::Accepted,
+        settled: Some(HeadReading {
+            pose: world.head.get(),
+            body_yaw: Some(0.0),
+            state: String::new(),
+        }),
+        boundary_mono_ns: None,
+        fresh: Some(world.render()),
         predicted: None,
         search: None,
         step,
     };
-    let r = m.realised();
+    let r = m.realised().unwrap();
     assert!((r[0] - (std::f64::consts::TAU - 6.2)).abs() < 1e-9, "{r:?}");
+}
+
+// Astra's review of the lane (8 Dec 2026): freshness, the record of a
+// stopped gaze, and the neck's reference.
+
+fn stamped(seq: u64, capture: u64, served: Option<u64>) -> EyeFrame {
+    EyeFrame {
+        bytes: Bytes::from_source(Vec::<u8>::new()),
+        mime: "image/jpeg".to_owned(),
+        stamp: Some(FrameStamp {
+            epoch: 1,
+            seq,
+            capture_unix_ns: capture as i64,
+            capture_mono_ns: capture,
+        }),
+        served_mono_ns: served,
+        taken_at: clock::point_now().unwrap(),
+    }
+}
+
+/// The camera buffers frames and numbers them from the sensor clock, so a
+/// frame exposed while the head was still moving can arrive after the move
+/// with a jump in seq. Only its capture instant against the boundary tells.
+#[test]
+fn a_delayed_frame_with_a_seq_gap_is_not_fresh() {
+    let first = stamped(10, 1_000, Some(2_000));
+    let mut later = vec![
+        stamped(12, 1_900, Some(2_100)),
+        stamped(13, 2_050, Some(2_150)),
+    ]
+    .into_iter();
+    let fresh = wait_fresh(
+        first,
+        || Ok(later.next().expect("asked once too often")),
+        Duration::from_secs(1),
+        Duration::ZERO,
+    )
+    .unwrap();
+    assert_eq!(fresh.boundary_mono_ns, 2_000);
+    let stamp = fresh.frame.stamp.unwrap();
+    assert_eq!(
+        stamp.seq, 13,
+        "seq 12 was exposed at 1900, before the boundary"
+    );
+    assert!(stamp.capture_mono_ns >= fresh.boundary_mono_ns);
+}
+
+#[test]
+fn an_eye_that_does_not_say_when_it_served_cannot_give_a_fresh_frame() {
+    let error = wait_fresh(
+        stamped(10, 1_000, None),
+        || Ok(stamped(13, 9_000, None)),
+        Duration::from_secs(1),
+        Duration::ZERO,
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("x-soma-served-mono-ns"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn a_frame_exposed_before_the_boundary_stops_the_gaze() {
+    let mut world = World::new(start());
+    world.stale_fresh_at = Some(1);
+    let gaze = run(
+        &world,
+        &world,
+        pixel_off_axis(-0.2, -0.12),
+        GazeSettings::default(),
+    )
+    .unwrap();
+    assert_eq!(gaze.outcome, Outcome::Stopped, "{}", describe(&gaze));
+    assert_eq!(gaze.moves.len(), 1);
+    let m = &gaze.moves[0];
+    assert_eq!(m.delivery, Delivery::Accepted);
+    assert!(m.settled.is_some() && m.boundary_mono_ns.is_some());
+    assert!(m.fresh.is_none(), "a stale frame is not kept as fresh");
+    let why = gaze.stopped.as_deref().unwrap();
+    assert!(why.contains("before the move's boundary"), "{why}");
+    assert_eq!(world.commanded.borrow().len(), 1, "no move aimed from it");
+}
+
+#[test]
+fn the_frame_aimed_in_must_be_recent_and_dated() {
+    let mut world = World::new(start());
+    world.aimed_in_age = 2_000_000_000;
+    let error = run(
+        &world,
+        &world,
+        pixel_off_axis(-0.2, -0.12),
+        GazeSettings::default(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("old when served"), "{error:#}");
+    let mut world = World::new(start());
+    world.no_served = true;
+    let error = run(
+        &world,
+        &world,
+        pixel_off_axis(-0.2, -0.12),
+        GazeSettings::default(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("served instant"), "{error:#}");
+    assert!(world.commanded.borrow().is_empty());
+}
+
+fn step_rows(facts: &TribleSet) -> Vec<(u64, TextHandle)> {
+    let mut rows: Vec<(u64, TextHandle)> = find!(
+        (i: Inline<U256BE>, d: TextHandle),
+        pattern!(facts, [{ gaze_step::index: ?i, gaze_step::delivery: ?d }])
+    )
+    .map(|(i, d)| (i.try_from_inline::<u64>().unwrap(), d))
+    .collect();
+    rows.sort_by_key(|r| r.0);
+    rows
+}
+
+#[test]
+fn a_camera_timeout_after_an_accepted_turn_is_recorded() {
+    let mut world = World::new(start());
+    world.fail_fresh_at = Some(2);
+    let gaze = run(
+        &world,
+        &world,
+        pixel_off_axis(-0.2, -0.12),
+        GazeSettings::default(),
+    )
+    .unwrap();
+    assert_eq!(gaze.outcome, Outcome::Stopped, "{}", describe(&gaze));
+    assert_eq!(gaze.moves.len(), 2, "the completed first move is kept");
+    assert!(gaze.moves[0].fresh.is_some());
+    let m = &gaze.moves[1];
+    assert_eq!(m.delivery, Delivery::Accepted);
+    assert!(m.settled.is_some());
+    assert!(m.fresh.is_none());
+    let why = gaze.stopped.clone().unwrap();
+    assert!(
+        why.contains("move 2") && why.contains("no fresh frame"),
+        "{why}"
+    );
+
+    let (id, fragment) = gaze_fragment(&gaze, None).unwrap();
+    let facts = fragment.facts();
+    assert_eq!(
+        step_rows(&facts),
+        vec![(1, text_handle("accepted")), (2, text_handle("accepted"))]
+    );
+    let gazes: Vec<(TextHandle, TextHandle)> = find!(
+        (o: TextHandle, w: TextHandle),
+        pattern!(&facts, [{ id @ gaze::outcome: ?o, gaze::stopped: ?w }])
+    )
+    .collect();
+    assert_eq!(gazes, vec![(text_handle("stopped"), text_handle(&why))]);
+    // The second step has its state after and its command, and no frame.
+    let index: Inline<U256BE> = 2u64.to_inline();
+    let after: Vec<(TextHandle, TextHandle)> = find!(
+        (a: TextHandle, c: TextHandle),
+        pattern!(&facts, [{ gaze_step::index: index, gaze_step::after: ?a, gaze_step::commanded: ?c }])
+    )
+    .collect();
+    assert_eq!(
+        after,
+        vec![(
+            text_handle(&m.settled.as_ref().unwrap().state),
+            text_handle(&pose_json(&m.step.pose))
+        )]
+    );
+    let frames: Vec<Id> =
+        find!(f: Id, pattern!(&facts, [{ gaze_step::index: index, gaze_step::fresh: ?f }]))
+            .collect();
+    assert!(frames.is_empty());
+    let captures: Vec<Id> =
+        find!(c: Id, pattern!(&facts, [{ ?c @ metadata::tag: KIND_CAPTURE }])).collect();
+    assert_eq!(captures.len(), 2, "the frame aimed in and move 1's");
+}
+
+#[test]
+fn a_turn_that_fails_is_recorded_as_delivery_unknown() {
+    let mut world = World::new(start());
+    world.fail_turn_at = Some(1);
+    let gaze = run(
+        &world,
+        &world,
+        pixel_off_axis(-0.2, -0.12),
+        GazeSettings::default(),
+    )
+    .unwrap();
+    assert_eq!(gaze.outcome, Outcome::Stopped);
+    assert_eq!(gaze.moves.len(), 1);
+    assert_eq!(gaze.moves[0].delivery, Delivery::Unknown);
+    assert!(gaze.moves[0].settled.is_none());
+    assert!(gaze
+        .stopped
+        .as_deref()
+        .unwrap()
+        .contains("delivery unknown"));
+    let (_, fragment) = gaze_fragment(&gaze, None).unwrap();
+    let facts = fragment.facts();
+    assert_eq!(step_rows(&facts), vec![(1, text_handle("unknown"))]);
+    let after: Vec<TextHandle> =
+        find!(a: TextHandle, pattern!(&facts, [{ gaze_step::after: ?a }])).collect();
+    assert!(after.is_empty());
+}
+
+#[test]
+fn a_readback_that_fails_after_an_accepted_turn_is_recorded() {
+    let mut world = World::new(start());
+    world.fail_readback_after = Some(1);
+    let gaze = run(
+        &world,
+        &world,
+        pixel_off_axis(-0.2, -0.12),
+        GazeSettings::default(),
+    )
+    .unwrap();
+    assert_eq!(gaze.outcome, Outcome::Stopped);
+    assert_eq!(gaze.moves.len(), 1);
+    assert_eq!(gaze.moves[0].delivery, Delivery::Accepted);
+    assert!(gaze.moves[0].settled.is_none());
+    assert!(gaze
+        .stopped
+        .as_deref()
+        .unwrap()
+        .contains("accepted, no readback"));
+    let (_, fragment) = gaze_fragment(&gaze, None).unwrap();
+    assert_eq!(
+        step_rows(&fragment.facts()),
+        vec![(1, text_handle("accepted"))]
+    );
+}
+
+#[test]
+fn no_body_yaw_stops_the_gaze_before_the_first_move() {
+    let mut world = World::new(start());
+    world.body_yaw = None;
+    let gaze = run(
+        &world,
+        &world,
+        pixel_off_axis(-0.2, -0.12),
+        GazeSettings::default(),
+    )
+    .unwrap();
+    assert_eq!(gaze.outcome, Outcome::Stopped, "{}", describe(&gaze));
+    assert!(gaze.moves.is_empty());
+    assert!(world.commanded.borrow().is_empty());
+    assert!(gaze.stopped.as_deref().unwrap().contains("before move 1"));
+}
+
+#[test]
+fn a_body_yaw_lost_after_a_move_stops_the_next() {
+    let mut world = World::new(start());
+    world.body_yaw_after = Some((1, None));
+    let gaze = run(
+        &world,
+        &world,
+        pixel_off_axis(-0.2, -0.12),
+        GazeSettings::default(),
+    )
+    .unwrap();
+    assert_eq!(gaze.outcome, Outcome::Stopped, "{}", describe(&gaze));
+    assert_eq!(gaze.moves.len(), 1);
+    assert_eq!(world.commanded.borrow().len(), 1);
+    assert!(gaze.stopped.as_deref().unwrap().contains("before move 2"));
+}
+
+#[test]
+fn a_body_yaw_that_changed_is_the_one_the_next_move_is_checked_against() {
+    // In reach over a body at 0; once the body reads -60° after the first
+    // move, the target (about +11° in the world) is 71° from it.
+    let mut world = World::new(start());
+    world.body_yaw_after = Some((1, Some(-60f64.to_radians())));
+    let gaze = run(
+        &world,
+        &world,
+        pixel_off_axis(0.3, 0.0),
+        GazeSettings::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        gaze.outcome,
+        Outcome::OutOfReach(Axis::Yaw),
+        "{}",
+        describe(&gaze)
+    );
+    assert_eq!(gaze.moves.len(), 1);
+    assert_eq!(world.commanded.borrow().len(), 1);
 }

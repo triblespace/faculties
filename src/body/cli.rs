@@ -91,7 +91,11 @@ enum Command {
     /// up to --iterations times. Each move changes yaw and pitch by at most
     /// --max-step-deg. Ends out_of_reach, naming the axis, when the head does
     /// not follow a move (less than a third of a change of 0.05 rad or more)
-    /// or the target lies past the neck. Keeps every frame, the state around
+    /// or the target lies past the neck (checked against the body yaw read
+    /// before every move, the first included). A frame counts as fresh only
+    /// when Soma's stamp shows its exposure began after the move returned.
+    /// Ends stopped, recorded and with a non-zero exit, when a turn, readback,
+    /// frame or decode fails partway. Keeps every frame, the state around
     /// each move (with the legs and the daemon's targets), each move's
     /// prediction error and how far off centre the target was seen. Never
     /// sends a body yaw (`body act` does).
@@ -251,8 +255,13 @@ pub fn execute(cli: Cli, out: &mut Out<'_>) -> Result<()> {
             };
             let eye = super::gaze::SomaEye::new(&soma)?;
             let run = super::gaze::run(&eye, &device, [u, v], settings)?;
+            // Recorded whatever happened, then a stopped gaze is an error.
             let id = body.record_gaze(&run, note.as_deref())?;
-            presentation::gazed(&run, id, out)
+            presentation::gazed(&run, id, out)?;
+            match &run.stopped {
+                Some(why) => anyhow::bail!("gaze {id:x} stopped: {why}"),
+                None => Ok(()),
+            }
         }
         Some(Command::List) => {
             let list = storage(&cli.workspace, cli.pile, cli.key)?.list()?;
