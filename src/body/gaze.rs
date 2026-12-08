@@ -87,7 +87,14 @@ pub const NECK_YAW: f64 = 65.0 * std::f64::consts::PI / 180.0;
 
 /// Whether a world yaw is within the neck's reach over `body_yaw`.
 pub fn within_neck(yaw: f64, body_yaw: Option<f64>) -> bool {
-    todo!("red: within_neck")
+    let Some(body) = body_yaw else { return true };
+    let d = (yaw - body).rem_euclid(std::f64::consts::TAU);
+    let d = if d > std::f64::consts::PI {
+        d - std::f64::consts::TAU
+    } else {
+        d
+    };
+    d.abs() <= NECK_YAW
 }
 
 /// The head as read and commanded. The one seam to change when the move goes
@@ -252,7 +259,18 @@ impl GazeRun {
 
 /// A JPEG or PNG as greyscale, checked against the calibration's size.
 pub fn grey(frame: &EyeFrame, calibration: &CameraCalibration) -> Result<(Vec<u8>, usize, usize)> {
-    todo!("red: grey")
+    let image = image::load_from_memory(&frame.bytes)
+        .with_context(|| format!("decode frame ({})", frame.mime))?
+        .to_luma8();
+    let (w, h) = image.dimensions();
+    if (w, h) != (calibration.width, calibration.height) {
+        bail!(
+            "frame is {w}x{h} but the calibration is for {}x{}; a calibration is never rescaled silently",
+            calibration.width,
+            calibration.height
+        );
+    }
+    Ok((image.into_raw(), w as usize, h as usize))
 }
 
 /// Run the loop. Moves the head.
@@ -262,7 +280,149 @@ pub fn run(
     pixel: [f64; 2],
     settings: GazeSettings,
 ) -> Result<GazeRun> {
-    todo!("red: run")
+    settings.validate()?;
+    let calibration = eye.calibration()?;
+    calibration.validate().map_err(anyhow::Error::msg)?;
+    let (w, h) = (calibration.width as f64, calibration.height as f64);
+    if !(pixel[0] >= -0.5 && pixel[0] < w - 0.5 && pixel[1] >= -0.5 && pixel[1] < h - 0.5) {
+        bail!(
+            "pixel ({}, {}) is outside the {w}x{h} frame",
+            pixel[0],
+            pixel[1]
+        );
+    }
+    let started_at = clock::point_now()?;
+    let aimed_in = eye.frame()?;
+    let HeadReading {
+        pose: before,
+        body_yaw,
+        state: before_state,
+    } = head.pose()?;
+    let ray = geometry::head_ray(&calibration, pixel).ok_or_else(|| {
+        anyhow::anyhow!(
+            "pixel ({}, {}) has no trustworthy ray in this calibration (beyond the lens model's fold)",
+            pixel[0],
+            pixel[1]
+        )
+    })?;
+    let mut target = geometry::bearing(&before, ray);
+    if !within_neck(target[0], body_yaw) {
+        bail!(
+            "pixel ({}, {}) lies at yaw {:.1}°, past the neck's {:.0}° either side of the body's yaw {:.1}°; \
+             the gaze does not turn the body: turn it first (body act), then gaze",
+            pixel[0],
+            pixel[1],
+            target[0].to_degrees(),
+            NECK_YAW.to_degrees(),
+            body_yaw.unwrap_or_default().to_degrees()
+        );
+    }
+    let (pixels, gw, gh) = grey(&aimed_in, &calibration)?;
+    let mut template = geometry::template(
+        &Gray {
+            width: gw,
+            height: gh,
+            pixels: &pixels,
+        },
+        pixel,
+        settings.patch_half,
+    );
+    let mut run = GazeRun {
+        pixel,
+        calibration: calibration.clone(),
+        settings,
+        started_at,
+        aimed_in,
+        before,
+        before_state,
+        body_yaw,
+        moves: Vec::new(),
+        outcome: Outcome::Cap,
+    };
+    if geometry::angle(ray, [1.0, 0.0, 0.0]) < settings.tolerance {
+        run.outcome = Outcome::Centred;
+        return Ok(run);
+    }
+    let mut pose = before;
+    for _ in 0..settings.iterations {
+        let step = geometry::step_toward(&pose, target, settings.max_step);
+        head.turn(&step.pose, settings.duration_s)?;
+        let HeadReading {
+            pose: settled,
+            state: settled_state,
+            ..
+        } = head.pose()?;
+        let fresh = eye.fresh_frame()?;
+        let predicted = geometry::pixel_of(&calibration, &settled, target);
+        let moved = {
+            let (a, b) = (geometry::heading(&pose), geometry::heading(&settled));
+            (a[0] - b[0]).abs().max((a[1] - b[1]).abs()) >= settings.min_motion
+        };
+        let Some(cut) = template.as_ref() else {
+            // Nothing to find again: the one move stands unchecked.
+            run.moves.push(GazeMove {
+                step,
+                settled,
+                settled_state,
+                fresh,
+                predicted,
+                search: None,
+            });
+            run.outcome = Outcome::Untextured;
+            return Ok(run);
+        };
+        let (pixels, gw, gh) = grey(&fresh, &calibration)?;
+        let image = Gray {
+            width: gw,
+            height: gh,
+            pixels: &pixels,
+        };
+        let search = predicted.map(|near| {
+            geometry::locate(
+                cut,
+                &image,
+                near,
+                settings.search_radius,
+                settings.min_score,
+            )
+        });
+        let found = search.and_then(|s| s.found);
+        if let Some(f) = found {
+            // Follow the target in the newest view: the lens draws it
+            // differently away from where it was first cut.
+            if let Some(recut) = geometry::template(&image, f.at, settings.patch_half) {
+                template = Some(recut);
+            }
+        }
+        run.moves.push(GazeMove {
+            step,
+            settled,
+            settled_state,
+            fresh,
+            predicted,
+            search,
+        });
+        let Some(seen) = found.and_then(|f| geometry::head_ray(&calibration, f.at)) else {
+            run.outcome = Outcome::Lost;
+            return Ok(run);
+        };
+        if geometry::angle(seen, [1.0, 0.0, 0.0]) < settings.tolerance {
+            run.outcome = Outcome::Centred;
+            return Ok(run);
+        }
+        if !moved {
+            run.outcome = Outcome::Stuck;
+            return Ok(run);
+        }
+        target = geometry::bearing(&settled, seen);
+        if !within_neck(target[0], body_yaw) {
+            run.outcome = Outcome::OutOfReach;
+            return Ok(run);
+        }
+        pose = settled;
+    }
+    run.outcome = Outcome::Cap;
+    Ok(run)
 }
 
 fn capture(
@@ -272,17 +432,103 @@ fn capture(
     state: &str,
     note: Option<String>,
 ) -> Result<Id> {
-    todo!("red: capture")
+    let part = super::capture_fragment(
+        &CaptureInput {
+            signal: Signal::Vision {
+                bytes: frame.bytes.clone(),
+                mime: frame.mime.clone(),
+                width: run.calibration.width as u64,
+                height: run.calibration.height as u64,
+            },
+            pose: state.to_owned(),
+            note,
+        },
+        frame.taken_at,
+    )?;
+    let id = part.root().expect("capture has one intrinsic root");
+    *fragment += part;
+    Ok(id)
 }
 
 fn pose_json(pose: &Pose) -> String {
-    todo!("red: pose_json")
+    let [x, y, z, roll, pitch, yaw] = geometry::xyz_rpy(pose);
+    serde_json::json!({"x": x, "y": y, "z": z, "roll": roll, "pitch": pitch, "yaw": yaw})
+        .to_string()
 }
 
 /// The facts of a run: a vision capture per frame, a step entity per move,
 /// and the gaze entity over them. Returns the gaze id with the fragment.
 pub fn gaze_fragment(run: &GazeRun, note: Option<&str>) -> Result<(Id, Fragment)> {
-    todo!("red: gaze_fragment")
+    let mut fragment = Fragment::empty();
+    let aimed_in = capture(
+        &mut fragment,
+        run,
+        &run.aimed_in,
+        &run.before_state,
+        Some(match note {
+            Some(n) => n.to_owned(),
+            None => format!("gaze at ({:.1}, {:.1})", run.pixel[0], run.pixel[1]),
+        }),
+    )?;
+    let mut steps = Vec::new();
+    let mut before = run.before_state.as_str();
+    for (i, m) in run.moves.iter().enumerate() {
+        let fresh = capture(
+            &mut fragment,
+            run,
+            &m.fresh,
+            &m.settled_state,
+            Some(format!("gaze move {}", i + 1)),
+        )?;
+        let found = m.found();
+        let residual = m.residual();
+        let commanded = fragment.put::<blobencodings::UTF8String, _>(pose_json(&m.step.pose));
+        let before_state = fragment.put::<blobencodings::UTF8String, _>(before.to_owned());
+        before = &m.settled_state;
+        let stamp = m.fresh.stamp;
+        let step = entity! {
+            gaze_step::index: i as u64 + 1,
+            gaze_step::commanded: commanded,
+            gaze_step::duration: run.settings.duration_s,
+            gaze_step::before: before_state,
+            gaze_step::fresh: fresh,
+            gaze_step::found_u?: found.map(|f| f.at[0]),
+            gaze_step::found_v?: found.map(|f| f.at[1]),
+            gaze_step::residual_u?: residual.map(|r| r[0]),
+            gaze_step::residual_v?: residual.map(|r| r[1]),
+            gaze_step::score?: m.search.map(|s| s.best).filter(|b| b.is_finite()),
+            camera_frame::epoch?: stamp.map(|s| s.epoch),
+            camera_frame::seq?: stamp.map(|s| s.seq),
+            camera_frame::capture_unix_ns?: stamp.and_then(|s| u64::try_from(s.capture_unix_ns).ok()),
+            camera_frame::capture_mono_ns?: stamp.map(|s| s.capture_mono_ns),
+        };
+        steps.push(step.root().expect("step has one intrinsic root"));
+        fragment += step;
+    }
+    let calibration = fragment.put::<blobencodings::UTF8String, _>(
+        serde_json::to_string(&run.calibration).context("calibration as JSON")?,
+    );
+    let outcome = fragment.put::<blobencodings::UTF8String, _>(run.outcome.word().to_owned());
+    let stamp = run.aimed_in.stamp;
+    let record = entity! {
+        metadata::tag: &KIND_GAZE,
+        metadata::created_at: run.started_at,
+        gaze::aimed_in: aimed_in,
+        gaze::u: run.pixel[0],
+        gaze::v: run.pixel[1],
+        gaze::calibration: calibration,
+        gaze::max_step: run.settings.max_step,
+        gaze::tolerance: run.settings.tolerance,
+        gaze::outcome: outcome,
+        gaze::step*: steps.iter(),
+        camera_frame::epoch?: stamp.map(|s| s.epoch),
+        camera_frame::seq?: stamp.map(|s| s.seq),
+        camera_frame::capture_unix_ns?: stamp.and_then(|s| u64::try_from(s.capture_unix_ns).ok()),
+        camera_frame::capture_mono_ns?: stamp.map(|s| s.capture_mono_ns),
+    };
+    let id = record.root().expect("gaze has one intrinsic root");
+    fragment += record;
+    Ok((id, fragment))
 }
 
 /// Soma's held camera and the calibration it serves.
