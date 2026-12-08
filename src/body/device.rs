@@ -318,7 +318,8 @@ const GAZE_SETTLE: Duration = Duration::from_millis(150);
 /// commanded pose that is not the one the gaze sent says the daemon refused
 /// it (IK without a solution keeps the last target). The daemon serves the
 /// extra fields only when asked (reachy_mini 1.15.1, `/api/state/full`).
-pub(crate) const GAZE_STATE: &str = "/api/state/full"; // red: no flags yet
+pub(crate) const GAZE_STATE: &str = "/api/state/full?with_head_joints=true\
+&with_target_head_joints=true&with_target_head_pose=true&with_target_body_yaw=true";
 
 /// The gaze's seam to the head: the Pollen daemon's state and goto, today.
 /// When Soma owns the Wireless's motors this is the one implementation to

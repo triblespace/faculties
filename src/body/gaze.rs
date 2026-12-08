@@ -204,8 +204,16 @@ pub const FOLLOWED_FRACTION: f64 = 1.0 / 3.0;
 /// The axis that did not follow: a change of at least [`JUDGED_CHANGE`] was
 /// commanded on it and less than [`FOLLOWED_FRACTION`] of it happened.
 pub fn unfollowed(commanded: [f64; 2], realised: [f64; 2]) -> Option<Axis> {
-    let _ = (commanded, realised);
-    None // red: not yet judged
+    let missed = |k: usize| {
+        commanded[k].abs() >= JUDGED_CHANGE
+            && realised[k] * commanded[k].signum() < FOLLOWED_FRACTION * commanded[k].abs()
+    };
+    match (missed(0), missed(1)) {
+        (true, true) => Some(Axis::Both),
+        (true, false) => Some(Axis::Yaw),
+        (false, true) => Some(Axis::Pitch),
+        (false, false) => None,
+    }
 }
 
 /// How a gaze ended.
@@ -584,9 +592,8 @@ pub fn gaze_fragment(run: &GazeRun, note: Option<&str>) -> Result<(Id, Fragment)
     );
     let outcome = fragment.put::<blobencodings::UTF8String, _>(run.outcome.word().to_owned());
     let unreachable = match run.outcome {
-        // red: axis not yet recorded
-        Outcome::OutOfReach(_) => {
-            Some(fragment.put::<blobencodings::UTF8String, _>(String::new())).filter(|_| false)
+        Outcome::OutOfReach(axis) => {
+            Some(fragment.put::<blobencodings::UTF8String, _>(axis.word().to_owned()))
         }
         _ => None,
     };
