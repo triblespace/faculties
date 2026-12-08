@@ -387,7 +387,10 @@ fn earlier_reading_click_changes_the_visible_native_observation() {
     for shape in &first.shapes {
         before.visit(&shape.shape);
     }
-    assert!(before.text.iter().any(|s| s.contains("80% used")));
+    // The inspected reading's own line, not the row's strip above, which
+    // always shows the latest reading.
+    let inspected_line = |s: &String, used: &str| s.starts_with(&format!("{used} used  ·  "));
+    assert!(before.text.iter().any(|s| inspected_line(s, "80%")));
     for pressed in [true, false] {
         let output = render(vec![
             egui::Event::PointerMoved(button),
@@ -403,8 +406,8 @@ fn earlier_reading_click_changes_the_visible_native_observation() {
             for shape in &output.shapes {
                 after.visit(&shape.shape);
             }
-            assert!(after.text.iter().any(|s| s.contains("20% used")));
-            assert!(!after.text.iter().any(|s| s.contains("80% used")));
+            assert!(after.text.iter().any(|s| inspected_line(s, "20%")));
+            assert!(!after.text.iter().any(|s| inspected_line(s, "80%")));
         }
     }
     drop(render);
@@ -877,16 +880,38 @@ fn rows_state_pace_in_words_and_show_each_account_once() {
         "pace unknown · the last reading is older than 6h",
     );
     let has = |wanted: &str| frame.text.iter().any(|text| text.contains(wanted));
-    assert!(has("over pace · at this rate, runs out about"));
-    let under = |text: &String| text.starts_with("under pace · ") && text.ends_with(" to go");
-    assert!(frame.text.iter().any(under));
+    // 70% used at 42.8% elapsed (three days less ten minutes of seven).
+    assert!(has("27.2 pp over even pace at the "), "{:?}", frame.text);
+    assert!(has(
+        " reading: 70% used, 42.8% of the window elapsed · at that rate, runs out about"
+    ));
+    // 10% used at 28.4% elapsed.
+    assert!(has("18.4 pp under even pace at the "), "{:?}", frame.text);
+    // The strip's marks and its gap, on the same scale.
+    for label in ["70% used", "42.8% elapsed", "10% used", "28.4% elapsed"] {
+        assert!(
+            frame.text.iter().any(|text| text == label),
+            "{label}: {:?}",
+            frame.text
+        );
+    }
+    assert!(frame
+        .text
+        .iter()
+        .any(|text| text == "27.2 pp over even pace"));
+    assert!(frame
+        .text
+        .iter()
+        .any(|text| text == "18.4 pp under even pace"));
+    // A stale reading draws no comparison as if it were current.
+    assert!(!has("40% used"), "{:?}", frame.text);
     assert!(has("30% left"), "the remaining quota is the readout");
     // ...and only the readout: the sentence beside it does not repeat it.
     assert!(
         !frame
             .text
             .iter()
-            .any(|text| text.contains("pace · ") && text.contains("% left")),
+            .any(|text| text.contains("pace") && text.contains("% left")),
         "{:?}",
         frame.text
     );
@@ -907,16 +932,131 @@ fn rows_state_pace_in_words_and_show_each_account_once() {
     let frame = frame_containing(
         Target::Quota,
         observe(&mut pile, &signer, Some(calm)),
-        "under pace · ",
+        "18.4 pp under even pace at the ",
     );
-    // The frame's chrome has its own accent marks; over pace adds meter
-    // segments past the even tick (70% used against 47.9% elapsed + margin).
+    // The frame's chrome has its own accent marks; over pace adds the span
+    // of usage past the elapsed mark (70% used against 42.8% elapsed).
     assert!(
-        over_accents >= frame.accent_rects + 3,
-        "over pace lights meter segments in the accent: {over_accents} vs {} under pace",
+        over_accents > frame.accent_rects,
+        "over pace fills its excess in the accent: {over_accents} vs {} under pace",
         frame.accent_rects
     );
     pile.close().unwrap();
+}
+
+/// Astra's case through the card: a 5h window read an hour ago at 50%
+/// elapsed with 60% used. The window is now 70% through, but the row says
+/// what the reading says: 10 pp over even pace, at that reading.
+#[test]
+fn the_row_compares_at_the_reading_not_at_now() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let signer = SigningKey::from_bytes(&[55; 32]);
+    let mut pile = Pile::open_as(file.path(), signer.verifying_key()).unwrap();
+    let collection = pile.collection("quota", open()).unwrap();
+    let now = tai_ns_to_unix(crate::clock::tai_nanoseconds_now().unwrap());
+    let observed = now - 3_600;
+    publish(
+        &mut pile,
+        &signer,
+        collection,
+        Observation {
+            provider: PROVIDER_CLAUDE,
+            account: "synthetic-five-hour".into(),
+            window_secs: 5 * 3_600,
+            used_percent: 60.0,
+            resets_at: observed + 9_000,
+            observed_at: observed,
+            host: "fixture".into(),
+            bucket: None,
+        },
+    );
+    let frame = frame_containing(
+        Target::Quota,
+        observe(&mut pile, &signer, Some(collection)),
+        "10 pp over even pace at the ",
+    );
+    let exact = |wanted: &str| frame.text.iter().any(|text| text == wanted);
+    assert!(
+        exact("60% used") && exact("50% elapsed"),
+        "{:?}",
+        frame.text
+    );
+    assert!(exact("10 pp over even pace · on pace") || exact("10 pp over even pace"));
+    assert!(
+        !frame.text.iter().any(|text| text.contains("70%")),
+        "{:?}",
+        frame.text
+    );
+    pile.close().unwrap();
+}
+
+/// Usage exactly at even pace says so, with no direction.
+#[test]
+fn a_row_at_even_pace_says_so() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let signer = SigningKey::from_bytes(&[56; 32]);
+    let mut pile = Pile::open_as(file.path(), signer.verifying_key()).unwrap();
+    let collection = pile.collection("quota", open()).unwrap();
+    let now = tai_ns_to_unix(crate::clock::tai_nanoseconds_now().unwrap());
+    // 2.5h of a 5h window gone when read: 50% elapsed, 50% used.
+    publish(
+        &mut pile,
+        &signer,
+        collection,
+        Observation {
+            provider: PROVIDER_CLAUDE,
+            account: "synthetic-even".into(),
+            window_secs: 5 * 3_600,
+            used_percent: 50.0,
+            resets_at: now - 60 + 9_000,
+            observed_at: now - 60,
+            host: "fixture".into(),
+            bucket: None,
+        },
+    );
+    let frame = frame_containing(
+        Target::Quota,
+        observe(&mut pile, &signer, Some(collection)),
+        "on pace, at even pace at the ",
+    );
+    assert!(frame.text.iter().any(|text| text == "at even pace"));
+    assert!(!frame
+        .text
+        .iter()
+        .any(|text| text.contains(" pp over") || text.contains(" pp under")));
+    pile.close().unwrap();
+}
+
+#[test]
+fn mark_labels_slide_apart_at_edges_and_never_overlap() {
+    let (min, max) = (0.0_f32, 360.0_f32);
+    let cases = [
+        // Far apart: each beside its own mark.
+        (100.0, 60.0, 200.0, 70.0),
+        // Nearly equal in the middle.
+        (180.0, 60.0, 181.0, 70.0),
+        // Both near zero, both near the right edge.
+        (2.0, 60.0, 5.0, 70.0),
+        (355.0, 60.0, 359.0, 70.0),
+        // Equal at either edge.
+        (0.0, 60.0, 0.0, 70.0),
+        (360.0, 60.0, 360.0, 70.0),
+    ];
+    for (left_mark, left_width, right_mark, right_width) in cases {
+        let (left, right) = place_pair(left_mark, left_width, right_mark, right_width, min, max);
+        assert!(
+            left >= min && right + right_width <= max,
+            "{left_mark} {right_mark}"
+        );
+        assert!(
+            left + left_width + LABEL_GAP <= right + 0.001,
+            "{left_mark} {right_mark}"
+        );
+    }
+    // Far apart, the labels hug their marks.
+    let (left, right) = place_pair(100.0, 60.0, 200.0, 70.0, min, max);
+    assert_eq!(left + 60.0 + LABEL_PAD, 100.0);
+    assert_eq!(right, 200.0 + LABEL_PAD);
 }
 
 /// Renders the card the way a host does, but with the column narrowed, as a
@@ -962,6 +1102,50 @@ fn capture_fixture(now: i64) -> Vec<Observation> {
         observed_at: now - 300,
         host: "fixture".into(),
         bucket: Some("codex".into()),
+    });
+    // Astra's case: a 5h window read an hour ago at 50% elapsed, 60% used.
+    rows.push(Observation {
+        provider: PROVIDER_CLAUDE,
+        account: "synthetic-claude".into(),
+        window_secs: 5 * 3_600,
+        used_percent: 60.0,
+        resets_at: now - 3_600 + 9_000,
+        observed_at: now - 3_600,
+        host: "fixture".into(),
+        bucket: Some("five-hour".into()),
+    });
+    // Exactly even: 50% used at 50% elapsed.
+    rows.push(Observation {
+        provider: crate::schemas::quota::PROVIDER_GEMINI,
+        account: "synthetic-gemini-b".into(),
+        window_secs: 5 * 3_600,
+        used_percent: 50.0,
+        resets_at: now - 120 + 9_000,
+        observed_at: now - 120,
+        host: "fixture".into(),
+        bucket: Some("gemini-5h".into()),
+    });
+    // Both marks at the left edge: 1% used at 3% elapsed.
+    rows.push(Observation {
+        provider: crate::schemas::quota::PROVIDER_GEMINI,
+        account: "synthetic-gemini-c".into(),
+        window_secs: 7 * DAY as u64,
+        used_percent: 1.0,
+        resets_at: now - 60 + 7 * DAY - 18_144,
+        observed_at: now - 60,
+        host: "fixture".into(),
+        bucket: Some("gemini-week".into()),
+    });
+    // Used up before the reset: 100% at 80% elapsed.
+    rows.push(Observation {
+        provider: crate::schemas::quota::PROVIDER_CODEX,
+        account: "synthetic-codex-c".into(),
+        window_secs: 5 * 3_600,
+        used_percent: 100.0,
+        resets_at: now - 300 + 3_600,
+        observed_at: now - 300,
+        host: "fixture".into(),
+        bucket: Some("codex-5h".into()),
     });
     let reset = now - 3 * DAY;
     let mut at = now - 7 * DAY + 3_600;
@@ -1009,7 +1193,7 @@ fn capture_quota_card() {
         publish(&mut pile, &signer, collection, reading);
     }
     let observation = Rc::new(observe(&mut pile, &signer, Some(collection)));
-    for (name, width) in [("768", 768.0_f32), ("390", 390.0)] {
+    for (name, width) in [("768", 768.0_f32), ("390", 390.0), ("320", 320.0)] {
         let host = NarrowHost(observation.clone(), width);
         let mut written = 0;
         GORBIE::NotebookConfig::new(format!("quota capture {name}"))

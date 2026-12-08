@@ -11,11 +11,12 @@ use triblespace::core::{metadata, repo::BlobStoreGet};
 use triblespace::prelude::*;
 
 use crate::quota::render::{
-    format_age, format_percent, format_span, format_window, outlook_summary, remaining_percent,
+    format_age, format_percent, format_span, format_window, gap_words, outlook_summary,
+    remaining_percent, round_tenth,
 };
 use crate::quota::{
-    outlook, reading_values, tai_ns_to_unix, unix_to_tai_ns, GroupKey, Outlook, PACE_MARGIN_POINTS,
-    STALE_AFTER_SECONDS,
+    outlook, reading_values, tai_ns_to_unix, unix_to_tai_ns, GroupKey, Outlook, Pace,
+    PACE_MARGIN_POINTS, STALE_AFTER_SECONDS,
 };
 use crate::widgets::{DatasetRevision, DatasetView, SourceKey, WidgetContext};
 
@@ -497,9 +498,10 @@ fn draw_history(
 }
 
 /// One allowance: its title and account once, the remaining quota as the
-/// largest figure, a meter of used against elapsed time, the pace in words,
-/// and the reset and reading age in small type. Returns whether the title was
-/// clicked to select it for the history below.
+/// largest figure, a strip comparing used with elapsed at the latest
+/// reading, the same comparison in words, and the reset and reading age in
+/// small type. Returns whether the title was clicked to select it for the
+/// history below.
 fn draw_allowance(ui: &mut Ui, allowance: &Allowance, now: i128, selected: bool) -> bool {
     let latest = allowance
         .readings
@@ -515,6 +517,8 @@ fn draw_allowance(ui: &mut Ui, allowance: &Allowance, now: i128, selected: bool)
             clicked
         })
         .inner;
+    // One comparison: the reading's usage against the share of the window
+    // elapsed when it was read. Freshness and the reset are judged at now.
     let verdict = outlook(
         now,
         latest.at,
@@ -522,50 +526,223 @@ fn draw_allowance(ui: &mut Ui, allowance: &Allowance, now: i128, selected: bool)
         &latest.resets,
         allowance.key.window,
     );
-    ui.horizontal(|ui| {
-        match latest.used.as_slice() {
-            [used] if valid_usage(*used) => {
-                // The readout keeps its one ink: a recoloured LCD would make
-                // over and under pace a red/green pair. Pace is carried by
-                // the meter's position and the sentence below.
-                GORBIE::widgets::lcd_readout(
-                    ui,
-                    &format!("{} left", format_percent(remaining_percent(*used))),
-                    None,
-                );
-                ui.add(meter(ui, *used, &verdict));
-            }
-            _ => {
-                ui.label(latest.amount());
-            }
+    let strip = match verdict {
+        Outlook::Running {
+            pace,
+            used,
+            elapsed,
+            ..
+        } => Some((used, elapsed, pace)),
+        Outlook::UsedUp { used, elapsed, .. } => {
+            let over = used - elapsed > PACE_MARGIN_POINTS;
+            Some((used, elapsed, if over { Pace::Over } else { Pace::On }))
         }
-    });
-    ui.label(outlook_summary(&verdict));
+        Outlook::Unknown(_) | Outlook::Reset => None,
+    };
+    let readout = |ui: &mut Ui| match latest.used.as_slice() {
+        // The readout keeps its one ink: a recoloured LCD would make over
+        // and under pace a red/green pair. It counts what is left; the
+        // strip counts what is used.
+        [used] if valid_usage(*used) => {
+            GORBIE::widgets::lcd_readout(
+                ui,
+                &format!("{} left", format_percent(remaining_percent(*used))),
+                None,
+            );
+        }
+        _ => {
+            ui.label(latest.amount());
+        }
+    };
+    match strip {
+        // Wide: the readout and the strip share a row. Compact: the strip
+        // takes its own row, so its labels keep their room.
+        Some((used, elapsed, pace)) if ui.available_width() >= WIDE_ROW => {
+            ui.horizontal(|ui| {
+                readout(ui);
+                pace_strip(ui, used, elapsed, pace);
+            });
+        }
+        Some((used, elapsed, pace)) => {
+            readout(ui);
+            pace_strip(ui, used, elapsed, pace);
+        }
+        None => readout(ui),
+    }
+    ui.label(outlook_summary(&verdict, &utc(latest.at, "%H:%M UTC")));
     ui.small(egui::RichText::new(latest.status(now)).weak());
     clicked
 }
 
-/// Used percent as lit segments. When the window is running and the reading
-/// is fresh, a tick marks the elapsed share of the window (where even
-/// spending would be), and segments lit beyond the Quota faculty's pace
-/// margin past it take the accent: over pace shows by position and shape as
-/// well as hue, and the words below the meter say it too.
-fn meter(ui: &Ui, used: f64, verdict: &Outlook) -> GORBIE::widgets::ProgressBar {
-    let ink = ui.visuals().text_color();
-    let rail = ui.visuals().extreme_bg_color;
-    // Labelled: the readout beside it counts what is left, the bar what is used.
-    let bar = GORBIE::widgets::ProgressBar::new((used / 100.0).clamp(0.0, 1.0) as f32)
-        .text("used")
-        .fill(GORBIE::themes::blend(rail, ink, 0.6));
-    match *verdict {
-        Outlook::Running { elapsed, .. } => {
-            let even = (elapsed / 100.0) as f32;
-            let over = ((elapsed + PACE_MARGIN_POINTS) / 100.0) as f32;
-            bar.zone(over..=1.0, GORBIE::themes::button_light_on())
-                .scale_labels([(even, "even")])
-        }
-        _ => bar,
+/// Below this width the readout and the strip stack.
+const WIDE_ROW: f32 = 520.0;
+const TRACK_HEIGHT: f32 = 12.0;
+const LABEL_PAD: f32 = 3.0;
+const LABEL_GAP: f32 = 8.0;
+
+/// Used and elapsed on one 0-100% scale, each a labelled mark, with the gap
+/// between them bracketed and named in percentage points. Direction never
+/// rests on hue alone: over even pace the used fill runs past the elapsed
+/// mark (in the accent beyond the Quota faculty's pace margin); under it the
+/// unspent share up to the mark is an outlined, empty span; the bracket's
+/// arrow points from even pace to usage, and its label says "over" or
+/// "under".
+fn pace_strip(ui: &mut Ui, used: f64, elapsed: f64, pace: Pace) -> egui::Response {
+    let font = TextStyle::Small.resolve(ui.style());
+    let text_height = ui.fonts_mut(|fonts| fonts.row_height(&font));
+    let height = text_height + 4.0 + TRACK_HEIGHT + 9.0 + text_height;
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
+    if !ui.is_rect_visible(rect) || rect.width() < 2.0 {
+        return response;
     }
+    let style = GORBIE::themes::GorbieProgressBarStyle::from(ui.style().as_ref());
+    let ink = ui.visuals().text_color();
+    let weak = ui.visuals().weak_text_color();
+    let accent = GORBIE::themes::button_light_on();
+    let painter = ui.painter_at(rect.expand(1.0));
+    let track = Rect::from_min_size(
+        Pos2::new(rect.left(), rect.top() + text_height + 4.0),
+        egui::vec2(rect.width(), TRACK_HEIGHT),
+    );
+    let fill_area = track.shrink(style.fill_inset.max(1.0));
+    let x = |percent: f64| {
+        fill_area.left() + fill_area.width() * (percent.clamp(0.0, 100.0) / 100.0) as f32
+    };
+    let (ux, ex) = (x(used), x(elapsed));
+    painter.rect_filled(track, 0.0, style.rail_bg);
+    painter.rect_stroke(
+        track,
+        0.0,
+        Stroke::new(1.0, style.outline),
+        egui::StrokeKind::Inside,
+    );
+    let span = |from: f32, to: f32| {
+        Rect::from_min_max(
+            Pos2::new(from.min(to), fill_area.top()),
+            Pos2::new(from.max(to), fill_area.bottom()),
+        )
+    };
+    // The rail is the page's ink, so usage is drawn in the page's paper:
+    // it contrasts with the rail in light and dark themes alike.
+    let neutral = GORBIE::themes::blend(ui.visuals().panel_fill, style.rail_bg, 0.2);
+    if ux > fill_area.left() {
+        painter.rect_filled(span(fill_area.left(), ux.min(ex)), 0.0, neutral);
+    }
+    if ux > ex {
+        // Usage past even pace: the accent only outside the margin.
+        let over = if pace == Pace::Over { accent } else { neutral };
+        painter.rect_filled(span(ex, ux), 0.0, over);
+    } else if ex - ux >= 1.0 {
+        // Unspent share up to even pace: outlined, never filled.
+        painter.rect_stroke(
+            span(ux, ex),
+            0.0,
+            Stroke::new(1.0, neutral),
+            egui::StrokeKind::Inside,
+        );
+    }
+    // The marks: used thin, elapsed (even pace) heavier and through the track.
+    let marks_top = rect.top() + text_height;
+    painter.vline(ux, marks_top..=track.top() + 1.0, Stroke::new(1.0, ink));
+    painter.vline(ex, marks_top..=track.bottom() + 2.0, Stroke::new(2.0, ink));
+    let used_text = format!("{} used", format_percent(round_tenth(used)));
+    let elapsed_text = format!("{} elapsed", format_percent(round_tenth(elapsed)));
+    let galley = |text: String, color| painter.layout_no_wrap(text, font.clone(), color);
+    let used_galley = galley(used_text, ink);
+    let elapsed_galley = galley(elapsed_text, ink);
+    // The smaller mark's label sits left of its mark, the other right of
+    // its; ties put usage left.
+    let used_left = ux <= ex;
+    let (left, right) = if used_left {
+        ((ux, &used_galley), (ex, &elapsed_galley))
+    } else {
+        ((ex, &elapsed_galley), (ux, &used_galley))
+    };
+    let (left_x, right_x) = place_pair(
+        left.0,
+        left.1.size().x,
+        right.0,
+        right.1.size().x,
+        rect.left(),
+        rect.right(),
+    );
+    painter.galley(Pos2::new(left_x, rect.top()), left.1.clone(), ink);
+    painter.galley(Pos2::new(right_x, rect.top()), right.1.clone(), ink);
+
+    // The gap: a bracket from even pace to usage, its arrow at usage.
+    let gap = used - elapsed;
+    let bracket_y = track.bottom() + 5.0;
+    let words = match pace {
+        Pace::On if round_tenth(gap) != 0.0 => format!("{} · on pace", gap_words(gap)),
+        _ => gap_words(gap),
+    };
+    if (ux - ex).abs() >= 1.0 {
+        let stroke = Stroke::new(1.0, ink);
+        painter.hline(ex.min(ux)..=ex.max(ux), bracket_y, stroke);
+        painter.vline(ex, bracket_y - 3.0..=bracket_y, stroke);
+        let dir = (ux - ex).signum();
+        let head = (ux - ex).abs().min(5.0);
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                Pos2::new(ux, bracket_y),
+                Pos2::new(ux - dir * head, bracket_y - 3.0),
+                Pos2::new(ux - dir * head, bracket_y + 3.0),
+            ],
+            ink,
+            Stroke::NONE,
+        ));
+    }
+    let gap_galley = galley(words, ink);
+    let width = gap_galley.size().x;
+    let gap_x = ((ex + ux) / 2.0 - width / 2.0)
+        .min(rect.right() - width)
+        .max(rect.left());
+    let label_y = bracket_y + 4.0;
+    let gap_rect = Rect::from_min_size(Pos2::new(gap_x, label_y), gap_galley.size());
+    painter.galley(gap_rect.min, gap_galley, ink);
+    // The scale's ends, where the gap's label leaves them room.
+    for (text, align) in [("0%", Align2::LEFT_TOP), ("100%", Align2::RIGHT_TOP)] {
+        let at = if align == Align2::LEFT_TOP {
+            Pos2::new(rect.left(), label_y)
+        } else {
+            Pos2::new(rect.right(), label_y)
+        };
+        let end = galley(text.to_owned(), weak);
+        let end_rect = align.anchor_size(at, end.size());
+        if !end_rect
+            .expand2(egui::vec2(LABEL_GAP, 0.0))
+            .intersects(gap_rect)
+        {
+            painter.galley(end_rect.min, end, weak);
+        }
+    }
+    response
+}
+
+/// Left edges for two labels on one row: the first ends just left of its
+/// mark, the second starts just right of its mark, both inside `[min, max]`
+/// and at least [`LABEL_GAP`] apart. Near an edge or each other they slide
+/// apart in order rather than overlap; only a row too narrow for both can
+/// make them touch.
+fn place_pair(
+    left_mark: f32,
+    left_width: f32,
+    right_mark: f32,
+    right_width: f32,
+    min: f32,
+    max: f32,
+) -> (f32, f32) {
+    let mut left = (left_mark - LABEL_PAD - left_width).max(min);
+    let mut right = (right_mark + LABEL_PAD).min(max - right_width).max(min);
+    if right < left + left_width + LABEL_GAP {
+        right = left + left_width + LABEL_GAP;
+        if right + right_width > max {
+            right = (max - right_width).max(min);
+            left = (right - LABEL_GAP - left_width).max(min);
+        }
+    }
+    (left, right)
 }
 
 fn paged<'a, T>(ui: &mut Ui, rows: &'a [T], page: &mut usize) -> &'a [T] {
