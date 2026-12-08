@@ -12815,8 +12815,8 @@ mod tests {
         // can start, so the next thing seen decides it.
         match next() {
             Seen::Offer { text, claim } => panic!(
-                "the confirmed occurrence {:?} was presented a second time: {text}",
-                first.habits
+                "the confirmed occurrence {:?} was presented a second time as {:?}: {text}",
+                first.habits, claim.habits
             ),
             Seen::Selection { .. } => {}
         }
