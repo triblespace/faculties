@@ -4401,11 +4401,13 @@ fn render_due_habits_unreceipted(
 /// Only when the frame would present a due occurrence: bring the receipt
 /// projection forward (best effort, as before any observation) and decide
 /// against the receipts at the newest snapshot. A committed receipt is in the
-/// projection only once attached, and while a selection is in flight this
-/// wait does no upkeep, so reading the newest snapshot without the refresh
-/// can still miss it. The frame's facts stay pinned: what is due, its labels
-/// and its news are the frame's; only "already presented" reads newer.
-/// `None` means the frame's own receipts decide.
+/// projection only once attached. Each pass's health poll attaches what it
+/// sees, but a receipt committed after that poll, and already in the
+/// snapshot the pass samples, is not attached yet; while a selection is in
+/// flight the pass does no other upkeep, so reading the newest snapshot
+/// without the refresh can still miss it. The frame's facts stay pinned: what
+/// is due, its labels and its news are the frame's; only "already presented"
+/// reads newer. `None` means the frame's own receipts decide.
 async fn newest_presentations(
     pile: &mut impl FacultyAccess,
     signer: &SigningKey,
