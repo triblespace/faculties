@@ -12664,6 +12664,26 @@ mod tests {
     /// fd482429, quota-pace on 8 Dec 01:56:10 and 01:56:47 UTC).
     #[test]
     fn a_selection_older_than_a_confirmed_habit_does_not_present_it_again() {
+        older_selection_after_a_confirmed_habit(ConfirmAt::BeforeNextPass);
+    }
+
+    /// As above, but the receipt is committed inside the pass that completes
+    /// the older selection: after that pass's health poll has attached the
+    /// receipts it could see, before it samples the snapshot that holds the
+    /// receipt. Deciding against the newest snapshot alone would miss it; it
+    /// is not attached yet.
+    #[test]
+    fn a_receipt_committed_after_the_health_poll_still_stops_the_older_selection() {
+        older_selection_after_a_confirmed_habit(ConfirmAt::BeforeOrdinarySnapshot);
+    }
+
+    enum ConfirmAt {
+        BeforeNextPass,
+        BeforeOrdinarySnapshot,
+    }
+
+    fn older_selection_after_a_confirmed_habit(confirm_at: ConfirmAt) {
+        use super::next::quiet_snapshot_test::{Boundary, Rendezvous};
         use crate::orient::owner_tests::{main_receipt, Fixture};
         use std::sync::mpsc;
 
@@ -12703,9 +12723,12 @@ mod tests {
             },
             release,
         ));
+        let (window, entered) = Rendezvous::unarmed(Boundary::Ordinary);
+        let window = std::sync::Arc::new(window);
         let storage = Storage::new(f.pile.clone(), Some(f.key.clone()));
         let persona = format!("{:x}", f.ada);
         let waiter_hold = hold.clone();
+        let waiter_window = window.clone();
         let wait = std::thread::spawn(move || {
             let place = habits::ConditionPlace::of(&storage);
             storage.with_store(|pile, signer, runtime| {
@@ -12749,7 +12772,7 @@ mod tests {
                     None,
                     &mut Out::new(&mut emit),
                     Some(&mut claim),
-                    None,
+                    Some(&*waiter_window),
                     Some(&waiter_hold),
                 ))
             })
@@ -12806,10 +12829,28 @@ mod tests {
             }
             Seen::Selection { .. } => panic!("no selection starts while one is held"),
         };
-        confirm(&first);
-        reply_tx.send(true).unwrap();
-        // Now the older selection, started before the receipt, completes.
-        release_tx.send(()).unwrap();
+        match confirm_at {
+            ConfirmAt::BeforeNextPass => {
+                confirm(&first);
+                reply_tx.send(true).unwrap();
+                // Now the older selection, started before the receipt, completes.
+                release_tx.send(()).unwrap();
+            }
+            ConfirmAt::BeforeOrdinarySnapshot => {
+                // The next pass polls health (attaching the receipts it can
+                // see, none for this occurrence yet) and stops before its
+                // ordinary snapshot; the receipt lands there.
+                let go = window.arm();
+                reply_tx.send(true).unwrap();
+                assert_eq!(
+                    entered.recv_timeout(Duration::from_secs(60)).unwrap(),
+                    Boundary::Ordinary
+                );
+                confirm(&first);
+                release_tx.send(()).unwrap();
+                go.send(()).unwrap();
+            }
+        }
 
         // Its Ready frame is rendered and applied before any other selection
         // can start, so the next thing seen decides it.

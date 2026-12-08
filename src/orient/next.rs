@@ -456,6 +456,30 @@ pub(super) mod quiet_snapshot_test {
             )
         }
 
+        /// A rendezvous that passes every boundary until [`Self::arm`]ed, so
+        /// a test can pause one chosen later pass rather than the first.
+        pub(in crate::orient::operations) fn unarmed(
+            boundary: Boundary,
+        ) -> (Self, Receiver<Boundary>) {
+            let (entered, ready) = mpsc::channel();
+            (
+                Self {
+                    boundary,
+                    entered,
+                    release: std::sync::Mutex::new(None),
+                },
+                ready,
+            )
+        }
+
+        /// Pause the next pass through this boundary until the returned
+        /// sender fires (or is dropped).
+        pub(in crate::orient::operations) fn arm(&self) -> tokio::sync::oneshot::Sender<()> {
+            let (release, go) = tokio::sync::oneshot::channel();
+            *self.release.lock().unwrap() = Some(go);
+            release
+        }
+
         pub(in crate::orient::operations) async fn pause(&self, boundary: Boundary) -> Result<()> {
             if boundary != self.boundary {
                 return Ok(());
