@@ -4399,16 +4399,24 @@ fn render_due_habits_unreceipted(
 /// receipts presented the same (habit, due_at) a second time (goal fd482429).
 ///
 /// Only when the frame would present a due occurrence: bring the receipt
-/// projection forward (best effort, as before any observation) and decide
-/// against the receipts at the newest snapshot. A committed receipt is in the
-/// projection only once attached. Each pass's health poll attaches what it
-/// sees, but a receipt committed after that poll, and already in the
-/// snapshot the pass samples, is not attached yet; while a selection is in
-/// flight the pass does no other upkeep, so reading the newest snapshot
-/// without the refresh can still miss it. The frame's facts stay pinned: what
-/// is due, its labels and its news are the frame's; only "already presented"
-/// reads newer. `None` means the frame's own receipts decide.
-async fn newest_presentations(
+/// projection forward and decide against the receipts at the newest
+/// snapshot. A committed receipt is in the projection only once attached.
+/// Each pass's health poll attaches what it sees, but a receipt committed
+/// after that poll, and already in the snapshot the pass samples, is not
+/// attached yet; while a selection is in flight the pass does no other
+/// upkeep, so reading the newest snapshot alone can still miss it.
+///
+/// The refresh is the health poll's own receipt upkeep: resident only, on the
+/// local pile, best effort. It runs at a decision point between the wait's
+/// deadline checks, so it must not wait on a provider: this function is
+/// synchronous and touches no acquiring store. A receipt this host committed
+/// (this wait's own, or its host's confirmation) is resident; one whose bytes
+/// are still elsewhere stays unattached and may let an occurrence repeat,
+/// exactly as the health poll and the ordinary upkeep allow. The frame's
+/// facts stay pinned: what is due, its labels and its news are the frame's;
+/// only "already presented" reads newer. `None` means the frame's own
+/// receipts decide.
+fn newest_presentations(
     pile: &mut impl FacultyAccess,
     signer: &SigningKey,
     sources: &OrientSources,
@@ -4420,7 +4428,13 @@ async fn newest_presentations(
     if render_due_habits_unreceipted(habits, frame, recipient).is_none() {
         return Ok(None);
     }
-    refresh_receipts_before_observation(pile, signer, sources, output).await?;
+    let refreshed =
+        pile.with_local(|local| pollster::block_on(sources.presentations.maintain(local, signer)));
+    if let Err(error) = refreshed {
+        output.note(format!(
+            "Orient receipt membership not refreshed ({error:#}); a recent event may repeat"
+        ))?;
+    }
     let snapshot = pile.snapshot()?;
     Ok(Some(sources.presentations.observe(&snapshot)?))
 }
@@ -6861,8 +6875,7 @@ async fn observe_wait(
                                 habits,
                                 observation.facts.presentations.view(),
                                 persona,
-                            )
-                            .await?;
+                            )?;
                             let (due_report, due_events) = render_due_habits_unreceipted(
                                 habits,
                                 newest.as_ref().map_or(
@@ -6920,8 +6933,7 @@ async fn observe_wait(
                                     &current_habits,
                                     observation.facts.presentations.view(),
                                     persona,
-                                )
-                                .await?;
+                                )?;
                                 let (habit_report, due_events) = render_habit_transitions(
                                     seen,
                                     &current_habits,
@@ -6945,8 +6957,7 @@ async fn observe_wait(
                                     habits,
                                     observation.facts.presentations.view(),
                                     persona,
-                                )
-                                .await?;
+                                )?;
                                 let (report, due_events) = render_habit_transitions(
                                     seen,
                                     habits,
@@ -7056,8 +7067,7 @@ async fn observe_wait(
             &habit_seen,
             current.facts.presentations.view(),
             persona_id,
-        )
-        .await?;
+        )?;
         let presented = newest
             .as_ref()
             .map_or(current.facts.presentations.view(), ReceiptObservation::view);
@@ -7232,8 +7242,7 @@ async fn observe_wait(
                             &candidate.habits,
                             candidate.observation.facts.presentations.view(),
                             candidate.persona,
-                        )
-                        .await?;
+                        )?;
                         let (habit_report, due_events) = render_habit_transitions(
                             &habit_seen,
                             &candidate.habits,
@@ -7346,8 +7355,7 @@ async fn observe_wait(
                 &current_habits,
                 sweep_receipts,
                 sweep_recipient,
-            )
-            .await?;
+            )?;
             let (habit_report, due_events) = render_habit_transitions(
                 &habit_seen,
                 &current_habits,
