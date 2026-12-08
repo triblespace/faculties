@@ -2186,23 +2186,43 @@ mod tests {
     /// really left held still fails the test.
     const RETAKE_WAIT: Duration = Duration::from_secs(10);
 
-    /// Hand `lock` to a forked child that keeps it `hold` long, as a child
-    /// between fork and exec does: the child inherits the descriptor, and
-    /// the flock lives until every descriptor of it is closed. Returns the
-    /// child's pid, for `waitpid`.
+    /// Hand `lock` to a forked child, as a child between fork and exec holds
+    /// it: the child inherits the descriptor, and the flock lives until every
+    /// descriptor of it is closed. The child keeps it until the parent writes
+    /// to (or closes) the returned pipe, then keeps it `linger` longer and
+    /// exits. Returns the child's pid, for `waitpid`, and the pipe.
     #[cfg(unix)]
-    fn held_by_a_forked_child(lock: CopyLock, hold: Duration) -> libc::pid_t {
-        // SAFETY: the child only sleeps and `_exit`s, both async-signal-safe.
+    fn held_by_a_forked_child(lock: CopyLock, linger: Duration) -> (libc::pid_t, std::fs::File) {
+        use std::os::fd::FromRawFd;
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: a fresh two-element array for pipe to fill. The parent
+        // writes a byte, so another process inheriting `write` cannot keep
+        // the child waiting.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let [read, write] = fds;
+        for fd in fds {
+            // SAFETY: a descriptor pipe just gave us.
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+        // SAFETY: the child only closes, reads, sleeps and `_exit`s, all
+        // async-signal-safe.
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork failed");
         if pid == 0 {
             unsafe {
-                libc::usleep(hold.as_micros() as libc::useconds_t);
+                libc::close(write);
+                let mut byte = 0u8;
+                // One byte, or end of file if the parent is gone.
+                libc::read(read, (&mut byte as *mut u8).cast(), 1);
+                libc::usleep(linger.as_micros() as libc::useconds_t);
                 libc::_exit(0);
             }
         }
+        // SAFETY: `read` is ours and closed once; `write` is ours and owned
+        // by the returned File from here on.
+        unsafe { libc::close(read) };
         drop(lock);
-        pid
+        (pid, unsafe { std::fs::File::from_raw_fd(write) })
     }
 
     fn copy_host(dir: &Path, name: &str, available_kib: u64) -> CopyHost {
@@ -2319,20 +2339,24 @@ mod tests {
     }
 
     /// The flake's shape, made deterministic: this test released the lock,
-    /// but a forked child still holds the inherited descriptor for 300 ms.
-    /// A retake waits that out instead of failing.
+    /// but a forked child still holds the inherited descriptor. It keeps it
+    /// for certain until told to let go, and then 300 ms more. A retake
+    /// waits that out instead of failing.
     #[cfg(unix)]
     #[test]
     fn a_retake_waits_out_a_forked_childs_copy_of_the_lock() {
+        use std::io::Write;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("wemm-device-copy.lock");
         let lock = CopyLock::acquire(&path, Duration::ZERO).unwrap();
-        let child = held_by_a_forked_child(lock, Duration::from_millis(300));
-        // The control: the child really holds it.
+        let (child, mut release) = held_by_a_forked_child(lock, Duration::from_millis(300));
+        // The control: the child really holds it, however long this took.
         assert!(
             CopyLock::acquire(&path, Duration::ZERO).is_err(),
             "the forked child did not hold the lock"
         );
+        release.write_all(&[1]).unwrap();
+        drop(release);
         let _lock = retake(&path);
         let mut status = 0;
         // SAFETY: our own child, waited for once.
