@@ -1342,6 +1342,8 @@ struct OrientSources {
     goals_status: Collection<LwwRegisterBlob>,
     #[cfg(test)]
     observations: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    selection_hold: Option<std::sync::Arc<SelectionHold>>,
 }
 
 impl OrientSources {
@@ -1405,6 +1407,8 @@ impl OrientSources {
             goals_status,
             #[cfg(test)]
             observations: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            selection_hold: None,
         })
     }
 }
@@ -1667,7 +1671,13 @@ fn start_observation(
     let receipts_target = sources.presentations.rank9;
     let status_target = sources.goals_status;
     let runtime = tokio::runtime::Handle::current();
+    #[cfg(test)]
+    let hold = sources.selection_hold.clone();
     tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        if let Some(hold) = &hold {
+            hold.enter();
+        }
         let mut reader = crate::storage::AcquiringReader::with_handle(snapshot.clone(), runtime);
         if let Some(control) = &control {
             reader = reader.with_control(control.clone());
@@ -5999,6 +6009,48 @@ struct WaitSelection {
     task: tokio::task::JoinHandle<Result<OrientObservation>>,
 }
 
+/// Test equipment: tells the test each time a selection starts, and holds the
+/// first one started after [`SelectionHold::arm`] until the test releases it.
+/// Its snapshot is already fixed when it is held, so a test can commit to the
+/// pile meanwhile and then let an older selection complete.
+#[cfg(test)]
+pub(super) struct SelectionHold {
+    started: Box<dyn Fn(bool) + Send + Sync>,
+    armed: std::sync::atomic::AtomicBool,
+    release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+#[cfg(test)]
+impl SelectionHold {
+    pub(super) fn new(
+        started: impl Fn(bool) + Send + Sync + 'static,
+        release: std::sync::mpsc::Receiver<()>,
+    ) -> Self {
+        Self {
+            started: Box::new(started),
+            armed: std::sync::atomic::AtomicBool::new(false),
+            release: std::sync::Mutex::new(Some(release)),
+        }
+    }
+
+    pub(super) fn arm(&self) {
+        self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn enter(&self) {
+        let held = self.armed.swap(false, std::sync::atomic::Ordering::SeqCst);
+        (self.started)(held);
+        if held {
+            let release = self.release.lock().unwrap().take();
+            if let Some(release) = release {
+                // Bounded, so a failed test cannot leave the wait's
+                // settlement joining this task forever.
+                let _ = release.recv_timeout(Duration::from_secs(60));
+            }
+        }
+    }
+}
+
 struct PendingWaitFrame {
     watermark: FacultySnapshot,
     reason: PendingWaitReason,
@@ -6536,6 +6588,8 @@ async fn cmd_observe(
         claim,
         #[cfg(test)]
         None,
+        #[cfg(test)]
+        None,
     )
     .await?;
     if !continuous && !outcome.news_printed {
@@ -6558,6 +6612,7 @@ async fn observe_wait(
     output: &mut Out<'_>,
     mut claim: Option<&mut dyn FnMut(&PresentationClaim) -> Result<()>>,
     #[cfg(test)] quiet_snapshot: Option<&next::quiet_snapshot_test::Rendezvous>,
+    #[cfg(test)] selection_hold: Option<&std::sync::Arc<SelectionHold>>,
 ) -> Result<WaitOutcome> {
     let host_records = claim.is_some();
     use futures_util::FutureExt;
@@ -6627,6 +6682,11 @@ async fn observe_wait(
                 boundary = health::deadline(next_health_change) => { boundary?; }
                 sources = OrientSources::open(routing, pile, signer, options.habit_selection()) => break sources?,
             }
+        };
+        #[cfg(test)]
+        let sources = OrientSources {
+            selection_hold: selection_hold.cloned(),
+            ..sources
         };
         // Keep the prefix which selected these target views as the polling
         // watermark, including while their lazy payload reads are pending.
@@ -12468,6 +12528,216 @@ mod tests {
             pattern!(&facts, [{ _?receipt @ presentation::habit: ?habit }])
         )
         .collect()
+    }
+
+    /// Commit a habit-collection fragment to the owner fixture's pile.
+    fn commit_fixture_habits(f: &crate::orient::owner_tests::Fixture, fragment: Fragment) {
+        let signer = crate::storage::load_signer(&f.pile, Some(&f.key)).unwrap();
+        let mut store =
+            crate::storage::open_pile_strict_as(&f.pile, signer.verifying_key()).unwrap();
+        let habits = crate::collection_names::open_configured(
+            &mut store,
+            crate::schemas::habit::DEFAULT_SCOPE_ID,
+            signer.verifying_key(),
+        )
+        .unwrap();
+        store.commit(habits, &signer, fragment).unwrap();
+        store.close().unwrap();
+    }
+
+    /// A selection is started, and its snapshot fixed, before a habit
+    /// occurrence is offered; the sweep offers it, the confirmation commits
+    /// its receipt, and only then does that older selection complete. Its
+    /// Ready frame must not present the same (habit, due_at) again, and the
+    /// next occurrence of the habit is still presented. On sky the older
+    /// selection completed about 30 s later and did present it again (goal
+    /// fd482429, quota-pace on 8 Dec 01:56:10 and 01:56:47 UTC).
+    #[test]
+    fn a_selection_older_than_a_confirmed_habit_does_not_present_it_again() {
+        use crate::orient::owner_tests::{main_receipt, Fixture};
+        use std::sync::mpsc;
+
+        const FINISHED: &str = "the test has seen what it needs";
+        enum Seen {
+            Selection {
+                held: bool,
+            },
+            Offer {
+                text: String,
+                claim: PresentationClaim,
+            },
+        }
+
+        let f = Fixture::new();
+        // The group message is already presented: the habit is ada's only news.
+        f.commit_receipts(main_receipt(f.event));
+        let (fragment, habit) = habits::habit_fragment(
+            "scratch-pace",
+            "every 4s",
+            "check the pace",
+            None,
+            &[],
+            &[f.ada],
+        )
+        .unwrap();
+        let (done, _) = habits::completion_fragment(habit, clock::point_now().unwrap()).unwrap();
+        commit_fixture_habits(&f, fragment + done);
+
+        let (seen_tx, seen) = mpsc::channel::<Seen>();
+        let (release_tx, release) = mpsc::channel::<()>();
+        let (reply_tx, reply) = mpsc::channel::<bool>();
+        let started_tx = seen_tx.clone();
+        let hold = std::sync::Arc::new(SelectionHold::new(
+            move |held| {
+                let _ = started_tx.send(Seen::Selection { held });
+            },
+            release,
+        ));
+        let storage = Storage::new(f.pile.clone(), Some(f.key.clone()));
+        let persona = format!("{:x}", f.ada);
+        let waiter_hold = hold.clone();
+        let wait = std::thread::spawn(move || {
+            let place = habits::ConditionPlace::of(&storage);
+            storage.with_store(|pile, signer, runtime| {
+                let claimed = std::cell::RefCell::new(None::<PresentationClaim>);
+                let mut claim = |offered: &PresentationClaim| {
+                    *claimed.borrow_mut() = Some(offered.clone());
+                    Ok(())
+                };
+                // Each complete report is an offer the test confirms (or not)
+                // before the owner goes on, as a claimed owner waits for its
+                // acceptance.
+                let mut emit = |part| match part {
+                    crate::out::Part::Text { text } => {
+                        let claim = claimed.borrow_mut().take().expect("an offer has its claim");
+                        seen_tx.send(Seen::Offer { text, claim }).unwrap();
+                        if reply.recv_timeout(Duration::from_secs(60))? {
+                            Ok(())
+                        } else {
+                            bail!(FINISHED)
+                        }
+                    }
+                    _ => Ok(()),
+                };
+                let options = WaitOptions {
+                    timeout: Some(Duration::from_secs(90)),
+                    poll_interval: Duration::from_millis(10),
+                    form: NewsForm::Report,
+                    evaluate_habits: true,
+                    habit_root: None,
+                };
+                runtime.block_on(observe_wait(
+                    &storage,
+                    pile,
+                    signer,
+                    &place,
+                    Some(&persona),
+                    &options,
+                    Duration::from_secs(180),
+                    None,
+                    true,
+                    None,
+                    &mut Out::new(&mut emit),
+                    Some(&mut claim),
+                    None,
+                    Some(&waiter_hold),
+                ))
+            })
+        });
+        let next = || {
+            seen.recv_timeout(Duration::from_secs(60))
+                .expect("the wait reports within a minute")
+        };
+        let confirm = |claim: &PresentationClaim| f.orient().present(claim).unwrap();
+
+        // The first selection is the arm's. Hold the next one, which an
+        // unrelated commit forces while the habit is still cooling.
+        assert!(matches!(next(), Seen::Selection { held: false }));
+        hold.arm();
+        let (unrelated, _, _) = relations::person_fragment(
+            *fucid(),
+            crate::relations::ProfileInput {
+                label: "scratch-unrelated".to_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        {
+            let signer = crate::storage::load_signer(&f.pile, Some(&f.key)).unwrap();
+            let mut store =
+                crate::storage::open_pile_strict_as(&f.pile, signer.verifying_key()).unwrap();
+            let people = crate::collection_names::open_configured(
+                &mut store,
+                crate::schemas::relations::DEFAULT_SCOPE_ID,
+                signer.verifying_key(),
+            )
+            .unwrap();
+            store.commit(people, &signer, unrelated).unwrap();
+            store.close().unwrap();
+        }
+        loop {
+            match next() {
+                Seen::Selection { held: true } => break,
+                Seen::Selection { held: false } => {}
+                Seen::Offer { text, .. } => {
+                    panic!("fixture too slow: offered before a selection was held: {text}")
+                }
+            }
+        }
+
+        // The habit falls due while that selection is held: the sweep offers
+        // it, and the confirmation commits its receipt.
+        let first = match next() {
+            Seen::Offer { text, claim } => {
+                assert!(text.contains("check the pace"), "{text}");
+                assert_eq!(claim.habits.len(), 1, "{claim:?}");
+                assert_eq!(claim.habits[0].0, habit);
+                claim
+            }
+            Seen::Selection { .. } => panic!("no selection starts while one is held"),
+        };
+        confirm(&first);
+        reply_tx.send(true).unwrap();
+        // Now the older selection, started before the receipt, completes.
+        release_tx.send(()).unwrap();
+
+        // Its Ready frame is rendered and applied before any other selection
+        // can start, so the next thing seen decides it.
+        match next() {
+            Seen::Offer { text, claim } => panic!(
+                "the confirmed occurrence {:?} was presented a second time: {text}",
+                first.habits
+            ),
+            Seen::Selection { .. } => {}
+        }
+
+        // Done again: the next occurrence has a later due_at and is news.
+        let (done, _) = habits::completion_fragment(habit, clock::point_now().unwrap()).unwrap();
+        commit_fixture_habits(&f, done);
+        let second = loop {
+            match next() {
+                Seen::Offer { text, claim } => {
+                    assert!(text.contains("check the pace"), "{text}");
+                    break claim;
+                }
+                Seen::Selection { .. } => {}
+            }
+        };
+        assert_eq!(second.habits.len(), 1, "{second:?}");
+        assert_eq!(second.habits[0].0, habit);
+        assert!(
+            second.habits[0].1 > first.habits[0].1,
+            "a later occurrence: {:?} then {:?}",
+            first.habits,
+            second.habits
+        );
+        confirm(&second);
+        reply_tx.send(false).unwrap();
+        let ended = match wait.join().unwrap() {
+            Ok(_) => panic!("the owner ended without the test finishing it"),
+            Err(ended) => ended,
+        };
+        assert!(format!("{ended:#}").contains(FINISHED), "{ended:#}");
     }
 
     #[test]

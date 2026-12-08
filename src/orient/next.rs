@@ -225,6 +225,8 @@ impl Next {
                     false, self.control.deadline(), &mut Out::new(&mut emit), None,
                     #[cfg(test)]
                     self.quiet_snapshot.as_ref(),
+                    #[cfg(test)]
+                    None,
                 ))
             };
             // This is still inside scope: a subsequent storage close
