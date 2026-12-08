@@ -308,6 +308,9 @@ impl Delivery {
 /// stopped.
 #[derive(Clone, Debug)]
 pub struct GazeMove {
+    /// The head reading sampled immediately before authorizing and dispatching
+    /// this move (never carried across a preceding camera wait).
+    pub before: HeadReading,
     pub step: geometry::Step,
     pub delivery: Delivery,
     /// The head read back after the move; absent when the readback failed.
@@ -494,10 +497,18 @@ pub fn run(
         run.stopped = Some(why);
         Ok(run)
     };
-    let mut reading = first;
     for n in 1..=settings.iterations {
-        // The neck is checked against the body yaw read just now, before
-        // every move, never against a remembered one.
+        // Read the head right before authorizing and dispatching every move,
+        // never carrying a pose or body_yaw across a camera wait or patch match.
+        let reading = match head.pose() {
+            Ok(r) => r,
+            Err(e) => {
+                return stop(
+                    run,
+                    format!("before move {n}: failed to read head pose before dispatch: {e:#}"),
+                );
+            }
+        };
         let Some(body_yaw) = reading.body_yaw else {
             return stop(
                 run,
@@ -512,6 +523,7 @@ pub fn run(
             return Ok(run);
         }
         let mut m = GazeMove {
+            before: reading.clone(),
             step,
             delivery: Delivery::Unknown,
             settled: None,
@@ -559,25 +571,33 @@ pub fn run(
         };
         m.boundary_mono_ns = Some(boundary_mono_ns);
         // The proof that the frame shows the settled head: its exposure began
-        // at or after the boundary, on the camera's own clock.
-        match fresh.stamp {
-            Some(s) if s.capture_mono_ns >= boundary_mono_ns => {}
-            Some(s) => {
+        // past the boundary plus the producer clock-skew margin AND no later
+        // than the served instant of the response that carried it.
+        match check_fresh_frame(boundary_mono_ns, &fresh) {
+            Ok(FreshCheck::Ready) => {}
+            Ok(FreshCheck::TooEarly {
+                epoch,
+                seq,
+                capture,
+                min_capture,
+            }) => {
                 run.moves.push(m);
                 return stop(
                     run,
                     format!(
-                        "move {n}: the frame offered as fresh (epoch {} seq {}) was captured at {} ns, \
-                         before the move's boundary {boundary_mono_ns} ns; it may show the head moving",
-                        s.epoch, s.seq, s.capture_mono_ns
+                        "move {n}: the frame offered as fresh (epoch {epoch} seq {seq}) was captured at {capture} ns, \
+                         before the move's boundary {boundary_mono_ns} ns + {:?} ({min_capture} ns); it may show the head moving",
+                        FRESH_CAPTURE_MARGIN
                     ),
                 );
             }
-            None => {
+            Err(e) => {
                 run.moves.push(m);
                 return stop(
                     run,
-                    format!("move {n}: the frame offered as fresh has no capture stamp; its freshness cannot be shown"),
+                    format!(
+                        "move {n}: the frame offered as fresh failed freshness validation: {e:#}"
+                    ),
                 );
             }
         }
@@ -645,7 +665,6 @@ pub fn run(
             return Ok(run);
         };
         target = geometry::bearing(&settled.pose, seen);
-        reading = settled;
     }
     run.outcome = Outcome::Cap;
     Ok(run)
@@ -697,7 +716,6 @@ pub fn gaze_fragment(run: &GazeRun, note: Option<&str>) -> Result<(Id, Fragment)
         }),
     )?;
     let mut steps = Vec::new();
-    let mut before = run.before_state.as_str();
     for (i, m) in run.moves.iter().enumerate() {
         // A fresh frame is only ever had after a readback, so its capture
         // carries the state read back after the move.
@@ -715,16 +733,14 @@ pub fn gaze_fragment(run: &GazeRun, note: Option<&str>) -> Result<(Id, Fragment)
         let error = m.prediction_error();
         let off_centre = run.off_centre(m);
         let commanded = fragment.put::<blobencodings::UTF8String, _>(pose_json(&m.step.pose));
-        let before_state = fragment.put::<blobencodings::UTF8String, _>(before.to_owned());
+        let before_state = fragment.put::<blobencodings::UTF8String, _>(m.before.state.clone());
         let delivery = fragment.put::<blobencodings::UTF8String, _>(m.delivery.word().to_owned());
         let after = m
             .settled
             .as_ref()
             .map(|r| fragment.put::<blobencodings::UTF8String, _>(r.state.clone()));
-        if let Some(settled) = &m.settled {
-            before = &settled.state;
-        }
         let stamp = m.fresh.as_ref().and_then(|f| f.stamp);
+        let fresh_served = m.fresh.as_ref().and_then(|f| f.served_mono_ns);
         let step = entity! {
             gaze_step::index: i as u64 + 1,
             gaze_step::commanded: commanded,
@@ -744,6 +760,7 @@ pub fn gaze_fragment(run: &GazeRun, note: Option<&str>) -> Result<(Id, Fragment)
             camera_frame::seq?: stamp.map(|s| s.seq),
             camera_frame::capture_unix_ns?: stamp.and_then(|s| u64::try_from(s.capture_unix_ns).ok()),
             camera_frame::capture_mono_ns?: stamp.map(|s| s.capture_mono_ns),
+            camera_frame::served_mono_ns?: fresh_served,
         };
         steps.push(step.root().expect("step has one intrinsic root"));
         fragment += step;
@@ -808,11 +825,15 @@ impl SomaEye {
     }
 
     fn latest(&self) -> Result<EyeFrame> {
+        self.latest_with(&self.client)
+    }
+
+    fn latest_with(&self, client: &reqwest::blocking::Client) -> Result<EyeFrame> {
         let Latest {
             stamp,
             served_mono_ns,
             jpeg,
-        } = camera::latest(&self.client, &self.base)
+        } = camera::latest(client, &self.base)
             .with_context(|| format!("take a frame from Soma at {}", self.base))?;
         Ok(EyeFrame {
             bytes: Bytes::from_source(jpeg),
@@ -821,6 +842,53 @@ impl SomaEye {
             served_mono_ns,
             taken_at: clock::point_now()?,
         })
+    }
+}
+
+enum FreshCheck {
+    Ready,
+    TooEarly {
+        epoch: u64,
+        seq: u64,
+        capture: u64,
+        min_capture: u64,
+    },
+}
+
+fn check_fresh_frame(boundary_mono_ns: u64, frame: &EyeFrame) -> Result<FreshCheck> {
+    let stamp = frame.stamp.ok_or_else(|| {
+        anyhow::anyhow!(
+            "the eye gave a frame without a capture stamp; its freshness cannot be shown"
+        )
+    })?;
+    let served = frame.served_mono_ns.ok_or_else(|| {
+        anyhow::anyhow!(
+            "the eye did not say when it served (x-soma-served-mono-ns); \
+             a frame exposed after the move cannot be verified against its served instant"
+        )
+    })?;
+    if stamp.capture_mono_ns > served {
+        bail!(
+            "the frame (epoch {} seq {}) was captured at {} ns, after its own served instant {served} ns on the same clock",
+            stamp.epoch,
+            stamp.seq,
+            stamp.capture_mono_ns
+        );
+    }
+    let margin_ns = u64::try_from(FRESH_CAPTURE_MARGIN.as_nanos())
+        .context("FRESH_CAPTURE_MARGIN overflows u64")?;
+    let min_capture = boundary_mono_ns.checked_add(margin_ns).ok_or_else(|| {
+        anyhow::anyhow!("freshness boundary {boundary_mono_ns} ns overflowed u64")
+    })?;
+    if stamp.capture_mono_ns < min_capture {
+        Ok(FreshCheck::TooEarly {
+            epoch: stamp.epoch,
+            seq: stamp.seq,
+            capture: stamp.capture_mono_ns,
+            min_capture,
+        })
+    } else {
+        Ok(FreshCheck::Ready)
     }
 }
 
@@ -836,55 +904,87 @@ impl Eye for SomaEye {
 
     /// The first answer is served after this call began, so its served
     /// instant is the boundary; then the latest frame is taken until one was
-    /// captured at or past it. A frame's `seq` says nothing about when it
-    /// was exposed: the producer buffers frames and numbers them from the
-    /// sensor clock, so one exposed while the head moved can arrive after
-    /// the boundary with a jump in `seq`.
+    /// captured past `boundary + FRESH_CAPTURE_MARGIN` and no later than its
+    /// own served instant. Uses a client bounded by `fresh_timeout` so a
+    /// stalled HTTP request cannot outrun the freshness deadline.
     fn fresh_frame(&self) -> Result<Fresh> {
+        let fresh_client = reqwest::blocking::Client::builder()
+            .timeout(self.fresh_timeout)
+            .build()
+            .context("build Soma fresh-frame HTTP client")?;
         wait_fresh(
-            || self.latest(),
+            || self.latest_with(&fresh_client),
             self.fresh_timeout,
             Duration::from_millis(15),
         )
     }
 }
 
-/// The first frame captured past the first response's served instant, taking
-/// frames from `fetch` until `timeout`.
+/// The first frame captured at or past `first`'s served instant plus
+/// [`FRESH_CAPTURE_MARGIN`] and no later than its own served instant, taking
+/// frames from `fetch` within `timeout` (measured from before the first fetch).
 pub fn wait_fresh(
     mut fetch: impl FnMut() -> Result<EyeFrame>,
     timeout: Duration,
     pause: Duration,
 ) -> Result<Fresh> {
+    let deadline = Instant::now() + timeout;
     let first = fetch()?;
+    if Instant::now() > deadline {
+        bail!("no fresh frame within {timeout:?} (first request exceeded deadline)");
+    }
     let boundary = first.served_mono_ns.ok_or_else(|| {
         anyhow::anyhow!(
             "the eye did not say when it served (x-soma-served-mono-ns); \
              a frame exposed after the move cannot be told from one exposed before it"
         )
     })?;
-    let deadline = Instant::now() + timeout;
     let mut frame = first;
     loop {
-        let stamp = frame
-            .stamp
-            .ok_or_else(|| anyhow::anyhow!("the eye gave a frame without a capture stamp"))?;
-        if stamp.capture_mono_ns >= boundary {
-            return Ok(Fresh {
-                boundary_mono_ns: boundary,
-                frame,
-            });
+        match check_fresh_frame(boundary, &frame)? {
+            FreshCheck::Ready => {
+                if Instant::now() > deadline {
+                    let seq = frame.stamp.map(|s| s.seq).unwrap_or(0);
+                    bail!(
+                        "no frame captured at or after {boundary} ns + {:?} within {timeout:?} \
+                         (seq {seq} arrived after the deadline)",
+                        FRESH_CAPTURE_MARGIN
+                    );
+                }
+                return Ok(Fresh {
+                    boundary_mono_ns: boundary,
+                    frame,
+                });
+            }
+            FreshCheck::TooEarly {
+                seq,
+                capture,
+                min_capture,
+                ..
+            } => {
+                let now = Instant::now();
+                if now >= deadline {
+                    bail!(
+                        "no frame captured at or after {min_capture} ns (boundary {boundary} ns + {:?}) \
+                         within {timeout:?} (the latest, seq {seq}, was captured at {capture} ns)",
+                        FRESH_CAPTURE_MARGIN
+                    );
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                let sleep_for = pause.min(remaining);
+                if !sleep_for.is_zero() {
+                    std::thread::sleep(sleep_for);
+                }
+                if Instant::now() >= deadline {
+                    bail!(
+                        "no frame captured at or after {min_capture} ns (boundary {boundary} ns + {:?}) \
+                         within {timeout:?} (the latest, seq {seq}, was captured at {capture} ns)",
+                        FRESH_CAPTURE_MARGIN
+                    );
+                }
+                frame = fetch()?;
+            }
         }
-        if Instant::now() >= deadline {
-            bail!(
-                "no frame captured at or after {boundary} ns within {timeout:?} \
-                 (the latest, seq {}, was captured at {} ns)",
-                stamp.seq,
-                stamp.capture_mono_ns
-            );
-        }
-        std::thread::sleep(pause);
-        frame = fetch()?;
     }
 }
 
@@ -896,7 +996,8 @@ impl Body {
         Ok(id)
     }
 
-    /// Run a gaze and record its facts.
+    /// Verify storage, signing key, and Body WRITE admission before any head
+    /// motion, then run the gaze loop and record its facts.
     pub fn gaze(
         &self,
         eye: &impl Eye,
@@ -905,6 +1006,7 @@ impl Body {
         settings: GazeSettings,
         note: Option<&str>,
     ) -> Result<(Id, GazeRun)> {
+        self.verify_write_ready()?;
         let run = run(eye, head, pixel, settings)?;
         let id = self.record_gaze(&run, note)?;
         Ok((id, run))

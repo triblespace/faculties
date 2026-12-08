@@ -950,6 +950,11 @@ fn realised_yaw_is_measured_the_short_way_round() {
     assert!(step.step[0] > 0.0 && step.step[0] < 0.1, "{:?}", step.step);
     world.head.set(geometry::orient(start(), [-3.1, 0.0]));
     let m = GazeMove {
+        before: HeadReading {
+            pose: geometry::orient(start(), [3.1, 0.0]),
+            body_yaw: Some(0.0),
+            state: String::new(),
+        },
         delivery: Delivery::Accepted,
         settled: Some(HeadReading {
             pose: world.head.get(),
@@ -1501,14 +1506,15 @@ fn unwritable_body_storage_refuses_gaze_before_moving_the_head() {
     let err = denied_body
         .gaze(&world, &world, pixel, settings, None)
         .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("not admitted to write the Body collection"),
-        "expected WRITE admission refusal, got {err:#}"
-    );
     assert_eq!(
         world.turns(),
         0,
         "unadmitted writer must refuse before any head move"
+    );
+    let err_msg = format!("{err:#}");
+    assert!(
+        err_msg.contains("not admitted to WRITE") || err_msg.contains("not admitted to write"),
+        "expected WRITE admission refusal, got {err_msg}"
     );
 
     // Control: admitted owner moves and records cleanly.

@@ -160,6 +160,14 @@ impl Body {
         self.storage().publish(fragment)
     }
 
+    /// Open storage, load the signing key, and verify WRITE admission on the
+    /// Body collection without committing any facts. Called before hardware
+    /// motion so a known-at-start storage or authority refusal ends with zero
+    /// moves.
+    pub(super) fn verify_write_ready(&self) -> Result<()> {
+        self.storage().verify_write_ready()
+    }
+
     pub fn set_intent(&self, text: &str) -> Result<IntentObservation> {
         let created = clock::point_now()?;
         let fragment = intent_fragment(text, created);
@@ -357,6 +365,26 @@ struct BodyStorage<'a> {
 }
 
 impl BodyStorage<'_> {
+    fn verify_write_ready(&self) -> Result<()> {
+        self.storage.with_store(|store, signer, runtime| {
+            let collection = self.storage.open_collection_write(
+                store,
+                DEFAULT_SCOPE_ID,
+                signer.verifying_key(),
+                runtime,
+            )?;
+            crate::collection_names::require_command_write_admission_acquiring(
+                store,
+                collection,
+                signer,
+                "Body",
+                "body show",
+                runtime,
+            )?;
+            Ok(())
+        })
+    }
+
     fn publish(&self, fragment: Fragment) -> Result<()> {
         self.storage.with_store(|store, signer, runtime| {
             let collection = self.storage.open_collection_write(
