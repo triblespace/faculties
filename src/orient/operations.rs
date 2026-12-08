@@ -4389,6 +4389,40 @@ fn render_due_habits_unreceipted(
     Some((out, presented_now))
 }
 
+/// The receipts that decide whether a frame's due occurrences are news now.
+///
+/// A frame's own presentations are pinned at the snapshot its selection
+/// started from. A wait keeps one selection across clock and health cuts, so
+/// by the time it completes, this wait may already have presented one of its
+/// due occurrences and that report's receipt been committed: by this wait,
+/// or by a host's confirmation of the claim. Rendering against the frame's
+/// receipts presented the same (habit, due_at) a second time (goal fd482429).
+///
+/// Only when the frame would present a due occurrence: bring the receipt
+/// projection forward (best effort, as before any observation) and decide
+/// against the receipts at the newest snapshot. A committed receipt is in the
+/// projection only once attached, and while a selection is in flight this
+/// wait does no upkeep, so reading the newest snapshot without the refresh
+/// can still miss it. The frame's facts stay pinned: what is due, its labels
+/// and its news are the frame's; only "already presented" reads newer.
+/// `None` means the frame's own receipts decide.
+async fn newest_presentations(
+    pile: &mut impl FacultyAccess,
+    signer: &SigningKey,
+    sources: &OrientSources,
+    output: &mut Out<'_>,
+    habits: &HabitObservation,
+    frame: &FactArchive,
+    recipient: Id,
+) -> Result<Option<ReceiptObservation>> {
+    if render_due_habits_unreceipted(habits, frame, recipient).is_none() {
+        return Ok(None);
+    }
+    refresh_receipts_before_observation(pile, signer, sources, output).await?;
+    let snapshot = pile.snapshot()?;
+    Ok(Some(sources.presentations.observe(&snapshot)?))
+}
+
 /// Has this observer already been shown this intention's due occurrence?
 ///
 /// An ordinary join on what identifies the occurrence -- the intention and the
@@ -6817,9 +6851,22 @@ async fn observe_wait(
                             // while a news body is still pending -- and
                             // receipted, so a rearmed watcher does not present
                             // the same occurrence again.
-                            let (due_report, due_events) = render_due_habits_unreceipted(
+                            let newest = newest_presentations(
+                                pile,
+                                signer,
+                                &sources,
+                                output,
                                 habits,
                                 observation.facts.presentations.view(),
+                                persona,
+                            )
+                            .await?;
+                            let (due_report, due_events) = render_due_habits_unreceipted(
+                                habits,
+                                newest.as_ref().map_or(
+                                    observation.facts.presentations.view(),
+                                    ReceiptObservation::view,
+                                ),
                                 persona,
                             )
                             .unwrap_or_default();
@@ -6863,10 +6910,23 @@ async fn observe_wait(
                                     now_secs,
                                     persona,
                                 )?;
+                                let newest = newest_presentations(
+                                    pile,
+                                    signer,
+                                    &sources,
+                                    output,
+                                    &current_habits,
+                                    observation.facts.presentations.view(),
+                                    persona,
+                                )
+                                .await?;
                                 let (habit_report, due_events) = render_habit_transitions(
                                     seen,
                                     &current_habits,
-                                    observation.facts.presentations.view(),
+                                    newest.as_ref().map_or(
+                                        observation.facts.presentations.view(),
+                                        ReceiptObservation::view,
+                                    ),
                                     persona,
                                 )
                                 .unwrap_or_default();
@@ -6875,10 +6935,23 @@ async fn observe_wait(
                                 // A newly readable pending frame may contain
                                 // a completion or a new due occurrence even
                                 // while its directed-news body is unavailable.
+                                let newest = newest_presentations(
+                                    pile,
+                                    signer,
+                                    &sources,
+                                    output,
+                                    habits,
+                                    observation.facts.presentations.view(),
+                                    persona,
+                                )
+                                .await?;
                                 let (report, due_events) = render_habit_transitions(
                                     seen,
                                     habits,
-                                    observation.facts.presentations.view(),
+                                    newest.as_ref().map_or(
+                                        observation.facts.presentations.view(),
+                                        ReceiptObservation::view,
+                                    ),
                                     persona,
                                 )
                                 .unwrap_or_default();
@@ -6973,7 +7046,19 @@ async fn observe_wait(
         // With a baseline taken while news was pending, what fell due since is
         // news at this frame and the fresh observation is kept; without one,
         // an owned intention already due is reported at arm.
-        let presented = current.facts.presentations.view();
+        let newest = newest_presentations(
+            pile,
+            signer,
+            &sources,
+            output,
+            &habit_seen,
+            current.facts.presentations.view(),
+            persona_id,
+        )
+        .await?;
+        let presented = newest
+            .as_ref()
+            .map_or(current.facts.presentations.view(), ReceiptObservation::view);
         let (arm_report, arm_due_events) = match pending_habits_seen.take() {
             Some(seen) => render_habit_transitions(&seen, &habit_seen, presented, persona_id),
             None => render_due_habits_unreceipted(&habit_seen, presented, persona_id),
@@ -7137,10 +7222,23 @@ async fn observe_wait(
                         pending_frame = None;
                         view_pending = false;
                         current_habit_context_valid = true;
+                        let newest = newest_presentations(
+                            pile,
+                            signer,
+                            &sources,
+                            output,
+                            &candidate.habits,
+                            candidate.observation.facts.presentations.view(),
+                            candidate.persona,
+                        )
+                        .await?;
                         let (habit_report, due_events) = render_habit_transitions(
                             &habit_seen,
                             &candidate.habits,
-                            candidate.observation.facts.presentations.view(),
+                            newest.as_ref().map_or(
+                                candidate.observation.facts.presentations.view(),
+                                ReceiptObservation::view,
+                            ),
                             candidate.persona,
                         )
                         .unwrap_or_default();
@@ -7238,10 +7336,22 @@ async fn observe_wait(
                 place,
                 now_secs,
             )?;
+            let newest = newest_presentations(
+                pile,
+                signer,
+                &sources,
+                output,
+                &current_habits,
+                sweep_receipts,
+                sweep_recipient,
+            )
+            .await?;
             let (habit_report, due_events) = render_habit_transitions(
                 &habit_seen,
                 &current_habits,
-                sweep_receipts,
+                newest
+                    .as_ref()
+                    .map_or(sweep_receipts, ReceiptObservation::view),
                 sweep_recipient,
             )
             .unwrap_or_default();
