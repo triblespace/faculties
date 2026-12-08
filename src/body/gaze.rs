@@ -85,6 +85,17 @@ pub trait Eye {
 /// well under this; an older one is a camera that stopped delivering.
 pub const AIMED_IN_MAX_AGE: Duration = Duration::from_secs(1);
 
+/// Conservative lower-bound margin past `boundary_mono_ns` required before a
+/// post-turn frame is accepted as fresh. `soma-camera.py` (lines 110-112, 130)
+/// converts GStreamer PTS into `CLOCK_MONOTONIC` by sampling `clock.get_time()`
+/// and `time.monotonic_ns()` separately and subtracting `age` without clamping
+/// negative PTS age, so scheduling skew between the two clock reads or a
+/// slightly negative PTS age shifts reported `capture_mono_ns` forward.
+/// Requiring capture to clear the boundary by at least half a 10 fps frame
+/// period (50 ms) — alongside the upper bound `capture_mono_ns <= served_mono_ns`
+/// — keeps pre-settle frames out despite producer clock-conversion skew.
+pub const FRESH_CAPTURE_MARGIN: Duration = Duration::from_millis(50);
+
 /// The head pose read back, in the world (base) frame: Pollen's head pose is
 /// the platform in the world frame and body yaw turns the motor mounts under
 /// it, so the head's yaw is where it looks whatever the body's yaw.
@@ -830,9 +841,7 @@ impl Eye for SomaEye {
     /// sensor clock, so one exposed while the head moved can arrive after
     /// the boundary with a jump in `seq`.
     fn fresh_frame(&self) -> Result<Fresh> {
-        let first = self.latest()?;
         wait_fresh(
-            first,
             || self.latest(),
             self.fresh_timeout,
             Duration::from_millis(15),
@@ -840,14 +849,14 @@ impl Eye for SomaEye {
     }
 }
 
-/// The first frame captured at or past `first`'s served instant, taking
-/// frames from `next` until `timeout`.
+/// The first frame captured past the first response's served instant, taking
+/// frames from `fetch` until `timeout`.
 pub fn wait_fresh(
-    first: EyeFrame,
-    mut next: impl FnMut() -> Result<EyeFrame>,
+    mut fetch: impl FnMut() -> Result<EyeFrame>,
     timeout: Duration,
     pause: Duration,
 ) -> Result<Fresh> {
+    let first = fetch()?;
     let boundary = first.served_mono_ns.ok_or_else(|| {
         anyhow::anyhow!(
             "the eye did not say when it served (x-soma-served-mono-ns); \
@@ -875,7 +884,7 @@ pub fn wait_fresh(
             );
         }
         std::thread::sleep(pause);
-        frame = next()?;
+        frame = fetch()?;
     }
 }
 
@@ -885,6 +894,20 @@ impl Body {
         let (id, fragment) = gaze_fragment(run, note)?;
         self.publish_fragment(fragment)?;
         Ok(id)
+    }
+
+    /// Run a gaze and record its facts.
+    pub fn gaze(
+        &self,
+        eye: &impl Eye,
+        head: &impl Head,
+        pixel: [f64; 2],
+        settings: GazeSettings,
+        note: Option<&str>,
+    ) -> Result<(Id, GazeRun)> {
+        let run = run(eye, head, pixel, settings)?;
+        let id = self.record_gaze(&run, note)?;
+        Ok((id, run))
     }
 }
 

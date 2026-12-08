@@ -88,7 +88,7 @@ struct World {
     flat: bool,
     /// Frames are this size regardless of the calibration (0 = calibration's).
     frame_size: (u32, u32),
-    body_yaw: Option<f64>,
+    body_yaw: Cell<Option<f64>>,
     /// `(z, floor)`: with the head lower than `z` metres, its pitch cannot go
     /// below `floor` radians (pitch is positive down): a head that does not
     /// follow a pitch-up from one pose and does from another. On 8 Dec 2026
@@ -124,6 +124,17 @@ struct World {
     fail_fresh_at: Option<usize>,
     /// From this turn on (1-based), the body reports this yaw.
     body_yaw_after: Option<(usize, Option<f64>)>,
+    /// On this fresh frame (1-based), return `capture = boundary + offset_ns`
+    /// (with `served = Some(capture + served_delta_ns)`), simulating clock skew
+    /// or a frame captured after its own served instant.
+    fresh_timing_override: Option<(usize, u64, Option<i64>)>,
+    /// Inside this fresh frame wait (1-based, after `settled = head.pose()`),
+    /// update `body_yaw` to simulate body rotation during the camera wait.
+    body_yaw_during_fresh: Option<(usize, Option<f64>)>,
+    /// Inside this fresh frame wait (1-based, after `settled = head.pose()`),
+    /// shift head yaw by this delta (radians) to simulate head movement during
+    /// the camera wait.
+    head_yaw_shift_during_fresh: Option<(usize, f64)>,
 }
 
 impl World {
@@ -139,7 +150,7 @@ impl World {
             seeds: (11, 11),
             flat: false,
             frame_size: (0, 0),
-            body_yaw: Some(0.0),
+            body_yaw: Cell::new(Some(0.0)),
             pitch_floor: None,
             clock: Cell::new(5_000_000_000),
             aimed_in_age: 40_000_000,
@@ -151,6 +162,9 @@ impl World {
             fail_readback_after: None,
             fail_fresh_at: None,
             body_yaw_after: None,
+            fresh_timing_override: None,
+            body_yaw_during_fresh: None,
+            head_yaw_shift_during_fresh: None,
         }
     }
 
@@ -218,15 +232,51 @@ impl Eye for World {
             bail!("Soma's camera gave no new frame within 3s (test)");
         }
         let boundary = self.clock.get();
-        let frame = if self.stale_fresh_at == Some(n) {
+        let mut frame = if self.stale_fresh_at == Some(n) {
             // Exposed as the turn began, numbered from the sensor clock: a
             // seq two past the last frame handed out.
             let (pose, began) = self.last_turn.get().expect("a turn came first");
             let seq = self.seq.get() + 2;
-            self.render_at(pose, began, seq)
+            let mut f = self.render_at(pose, began, seq);
+            f.served_mono_ns = Some(boundary + 20_000_000);
+            f
+        } else if let Some((target_n, offset_ns, served_delta_ns)) = self.fresh_timing_override {
+            if target_n == n {
+                let capture = boundary + offset_ns;
+                let seq = self.seq.get();
+                let mut f = self.render_at(self.head.get(), capture, seq);
+                f.served_mono_ns = served_delta_ns.map(|d| (capture as i64 + d) as u64);
+                self.clock.set(capture + 100_000_000);
+                f
+            } else {
+                let capture = boundary + 100_000_000;
+                self.clock.set(capture + 40_000_000);
+                let mut f = self.render_at(self.head.get(), capture, self.seq.get());
+                f.served_mono_ns = Some(capture + 40_000_000);
+                f
+            }
         } else {
-            self.render()
+            let capture = boundary + 100_000_000;
+            self.clock.set(capture + 40_000_000);
+            let mut f = self.render_at(self.head.get(), capture, self.seq.get());
+            f.served_mono_ns = Some(capture + 40_000_000);
+            f
         };
+        if let Some((target_n, yaw)) = self.body_yaw_during_fresh {
+            if target_n == n {
+                self.body_yaw.set(yaw);
+            }
+        }
+        if let Some((target_n, dyaw)) = self.head_yaw_shift_during_fresh {
+            if target_n == n {
+                let cur = self.head.get();
+                let h = geometry::heading(&cur);
+                self.head.set(geometry::orient(cur, [h[0] + dyaw, h[1]]));
+            }
+        }
+        if frame.served_mono_ns.is_none() && self.fresh_timing_override.is_none() {
+            frame.served_mono_ns = frame.stamp.map(|s| s.capture_mono_ns + 40_000_000);
+        }
         Ok(Fresh {
             boundary_mono_ns: boundary,
             frame,
@@ -242,7 +292,7 @@ impl Head for World {
         let pose = self.head.get();
         let body_yaw = match self.body_yaw_after {
             Some((n, yaw)) if self.turns() >= n => yaw,
-            _ => self.body_yaw,
+            _ => self.body_yaw.get(),
         };
         Ok(HeadReading {
             pose,
@@ -747,7 +797,7 @@ fn a_target_past_the_neck_at_the_start_is_out_of_reach_in_yaw() {
     // body's. Turned right under a body at -60°, a target 0.3 rad left of the
     // view lies at about +11°, 71° from the body.
     let mut world = World::new(start());
-    world.body_yaw = Some(-60f64.to_radians());
+    world.body_yaw.set(Some(-60f64.to_radians()));
     let gaze = run(
         &world,
         &world,
@@ -775,7 +825,7 @@ fn a_target_past_the_neck_at_the_start_is_out_of_reach_in_yaw() {
         vec![(text_handle("out_of_reach"), text_handle("yaw"))]
     );
     // The same target with the body under it is in reach.
-    world.body_yaw = Some(0.0);
+    world.body_yaw.set(Some(0.0));
     let run = run(
         &world,
         &world,
@@ -939,33 +989,32 @@ fn stamped(seq: u64, capture: u64, served: Option<u64>) -> EyeFrame {
 /// with a jump in seq. Only its capture instant against the boundary tells.
 #[test]
 fn a_delayed_frame_with_a_seq_gap_is_not_fresh() {
-    let first = stamped(10, 1_000, Some(2_000));
-    let mut later = vec![
-        stamped(12, 1_900, Some(2_100)),
-        stamped(13, 2_050, Some(2_150)),
+    let mut frames = vec![
+        stamped(10, 1_000_000_000, Some(2_000_000_000)),
+        stamped(12, 1_900_000_000, Some(2_100_000_000)),
+        stamped(13, 2_060_000_000, Some(2_150_000_000)),
     ]
     .into_iter();
     let fresh = wait_fresh(
-        first,
-        || Ok(later.next().expect("asked once too often")),
+        || Ok(frames.next().expect("asked once too often")),
         Duration::from_secs(1),
         Duration::ZERO,
     )
     .unwrap();
-    assert_eq!(fresh.boundary_mono_ns, 2_000);
+    assert_eq!(fresh.boundary_mono_ns, 2_000_000_000);
     let stamp = fresh.frame.stamp.unwrap();
     assert_eq!(
         stamp.seq, 13,
-        "seq 12 was exposed at 1900, before the boundary"
+        "seq 12 was exposed at 1900 ms, before the boundary"
     );
     assert!(stamp.capture_mono_ns >= fresh.boundary_mono_ns);
 }
 
 #[test]
 fn an_eye_that_does_not_say_when_it_served_cannot_give_a_fresh_frame() {
+    let mut frames = vec![stamped(10, 1_000, None), stamped(13, 9_000, None)].into_iter();
     let error = wait_fresh(
-        stamped(10, 1_000, None),
-        || Ok(stamped(13, 9_000, None)),
+        || Ok(frames.next().unwrap()),
         Duration::from_secs(1),
         Duration::ZERO,
     )
@@ -1151,7 +1200,7 @@ fn a_readback_that_fails_after_an_accepted_turn_is_recorded() {
 #[test]
 fn no_body_yaw_stops_the_gaze_before_the_first_move() {
     let mut world = World::new(start());
-    world.body_yaw = None;
+    world.body_yaw.set(None);
     let gaze = run(
         &world,
         &world,
@@ -1203,4 +1252,317 @@ fn a_body_yaw_that_changed_is_the_one_the_next_move_is_checked_against() {
     );
     assert_eq!(gaze.moves.len(), 1);
     assert_eq!(world.commanded.borrow().len(), 1);
+}
+
+// Astra's re-review of ce606b3f (01ad2365 / goal 52aec84a note 5991e487):
+// (1) freshness upper bound capture <= served + conservative lower bound for
+//     two-clock skew / negative PTS age;
+// (2) authorize & construct each move from a pose read right before dispatch;
+// (3) verify storage, key, and Body WRITE admission before the first move;
+// (4) wait_fresh deadline covers first request and checks before late success.
+
+#[test]
+fn a_fresh_frame_captured_after_its_own_served_time_is_refused() {
+    // wait_fresh must refuse capture_mono_ns > served_mono_ns (negative PTS age / clock glitch)
+    // and missing served_mono_ns on the candidate frame.
+    let mut future = vec![
+        stamped(10, 1_000_000_000, Some(2_000_000_000)),
+        stamped(11, 2_500_000_000, Some(2_400_000_000)),
+    ]
+    .into_iter();
+    let err = wait_fresh(
+        || Ok(future.next().unwrap()),
+        Duration::from_secs(1),
+        Duration::ZERO,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("after its own served")
+            || err.to_string().contains("before its capture"),
+        "{err:#}"
+    );
+
+    let mut unserved = vec![
+        stamped(10, 1_000_000_000, Some(2_000_000_000)),
+        stamped(11, 2_200_000_000, None),
+    ]
+    .into_iter();
+    let err = wait_fresh(
+        || Ok(unserved.next().unwrap()),
+        Duration::from_secs(1),
+        Duration::ZERO,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("x-soma-served-mono-ns")
+            || err.to_string().contains("served instant"),
+        "{err:#}"
+    );
+
+    // run() must also stop the gaze (retaining the accepted move) if Eye::fresh_frame
+    // returns a frame whose capture_mono_ns > served_mono_ns or lacks served_mono_ns.
+    let mut world = World::new(start());
+    world.fresh_timing_override = Some((1, 100_000_000, Some(-10_000_000)));
+    let gaze = run(
+        &world,
+        &world,
+        pixel_off_axis(-0.2, -0.12),
+        GazeSettings::default(),
+    )
+    .unwrap();
+    assert_eq!(gaze.outcome, Outcome::Stopped, "{}", describe(&gaze));
+    assert_eq!(gaze.moves.len(), 1);
+    assert!(gaze.moves[0].fresh.is_none());
+
+    let mut world = World::new(start());
+    world.fresh_timing_override = Some((1, 100_000_000, None));
+    let gaze = run(
+        &world,
+        &world,
+        pixel_off_axis(-0.2, -0.12),
+        GazeSettings::default(),
+    )
+    .unwrap();
+    assert_eq!(gaze.outcome, Outcome::Stopped, "{}", describe(&gaze));
+    assert_eq!(gaze.moves.len(), 1);
+    assert!(gaze.moves[0].fresh.is_none());
+}
+
+#[test]
+fn a_frame_within_the_clock_skew_margin_past_boundary_is_not_fresh() {
+    // 10 ms past boundary is inside FRESH_CAPTURE_MARGIN (50 ms): soma-camera.py's
+    // two-clock sampling (lines 110-112, 130) can shift a pre-settle frame forward
+    // by scheduling skew or slightly negative PTS age.
+    let mut frames = vec![
+        stamped(10, 1_900_000_000, Some(2_000_000_000)),
+        stamped(11, 2_010_000_000, Some(2_040_000_000)),
+        stamped(12, 2_060_000_000, Some(2_090_000_000)),
+    ]
+    .into_iter();
+    let fresh = wait_fresh(
+        || Ok(frames.next().expect("asked once too often")),
+        Duration::from_secs(1),
+        Duration::ZERO,
+    )
+    .unwrap();
+    assert_eq!(
+        fresh.frame.stamp.unwrap().seq,
+        12,
+        "seq 11 (+10 ms) is within FRESH_CAPTURE_MARGIN and must be skipped"
+    );
+
+    // run() must also reject a frame inside FRESH_CAPTURE_MARGIN and stop cleanly.
+    let mut world = World::new(start());
+    world.fresh_timing_override = Some((1, 10_000_000, Some(30_000_000)));
+    let gaze = run(
+        &world,
+        &world,
+        pixel_off_axis(-0.2, -0.12),
+        GazeSettings::default(),
+    )
+    .unwrap();
+    assert_eq!(gaze.outcome, Outcome::Stopped, "{}", describe(&gaze));
+    assert_eq!(gaze.moves.len(), 1);
+    assert!(gaze.moves[0].fresh.is_none());
+}
+
+#[test]
+fn a_body_yaw_change_during_the_camera_wait_stops_the_next_move() {
+    // Move 1 starts with body_yaw = 0 (target at +11° is in reach). After Move 1
+    // settles and its pose is read back, body_yaw rotates to -60° DURING the
+    // fresh_frame() wait. Move 2 must re-read head.pose() right before dispatch
+    // and refuse OutOfReach(Yaw) instead of dispatching Move 2 from stale state.
+    let mut world = World::new(start());
+    world.body_yaw_during_fresh = Some((1, Some(-60f64.to_radians())));
+    let gaze = run(
+        &world,
+        &world,
+        pixel_off_axis(0.3, 0.0),
+        GazeSettings::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        gaze.outcome,
+        Outcome::OutOfReach(Axis::Yaw),
+        "{}",
+        describe(&gaze)
+    );
+    assert_eq!(gaze.moves.len(), 1, "Move 2 must not be dispatched");
+    assert_eq!(world.turns(), 1);
+}
+
+#[test]
+fn a_head_shift_during_the_camera_wait_recomputes_the_next_step_and_before_state() {
+    // After Move 1 settles, the head shifts +0.12 rad in yaw DURING fresh_frame().
+    // Move 2 must construct step_toward from the live pre-dispatch pose (keeping
+    // actual commanded change from the live head within max_step) and record that
+    // live pose as gaze_step::before rather than Move 1's stale settled state.
+    let mut world = World::new(start());
+    world.head_yaw_shift_during_fresh = Some((1, 0.12));
+    let settings = GazeSettings {
+        max_step: 0.1,
+        iterations: 2,
+        ..Default::default()
+    };
+    let gaze = run(&world, &world, pixel_off_axis(-0.25, 0.0), settings).unwrap();
+    assert_eq!(world.turns(), 2, "{}", describe(&gaze));
+    let changes = commanded_changes(&world);
+    assert!(
+        changes[1][0].abs() <= settings.max_step + 1e-9,
+        "Move 2 commanded delta {:?} from live head exceeded max_step {} (built from stale pose)",
+        changes[1],
+        settings.max_step
+    );
+    let (_, fragment) = gaze_fragment(&gaze, None).unwrap();
+    let facts = fragment.facts();
+    let step2_index: Inline<U256BE> = 2u64.to_inline();
+    let step2_before: Vec<TextHandle> = find!(
+        b: TextHandle,
+        pattern!(facts, [{ gaze_step::index: step2_index, gaze_step::before: ?b }])
+    )
+    .collect();
+    assert_eq!(step2_before.len(), 1);
+    let stale_after1 = text_handle(&gaze.moves[0].settled.as_ref().unwrap().state);
+    assert_ne!(
+        step2_before[0], stale_after1,
+        "gaze_step::before for Move 2 must record the live pre-dispatch state, not Move 1's stale settled state"
+    );
+}
+
+#[test]
+fn unwritable_body_storage_refuses_gaze_before_moving_the_head() {
+    use std::collections::BTreeMap;
+
+    let directory = std::env::temp_dir().join(format!(
+        "faculties-body-gaze-preflight-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir_all(&directory).unwrap();
+
+    let pile = directory.join("body.pile");
+    let owner_key = directory.join("owner.key");
+    let denied_key = directory.join("denied.key");
+    let missing_pile = directory.join("missing.pile");
+    let missing_key = directory.join("missing.key");
+    File::create(&pile).unwrap();
+    crate::storage::initialize_signer(&pile, Some(&owner_key)).unwrap();
+    crate::storage::initialize_signer(&pile, Some(&denied_key)).unwrap();
+
+    // Open owner's Body collection to obtain its CollectionHandle for routing denied_key to it.
+    let owner_signer = crate::storage::load_signer(&pile, Some(&owner_key)).unwrap();
+    let mut raw_pile = crate::storage::open_pile_strict(&pile).unwrap();
+    let body_col = crate::collection_names::open_configured(
+        &mut raw_pile,
+        crate::schemas::body::DEFAULT_SCOPE_ID,
+        owner_signer.verifying_key(),
+    )
+    .unwrap();
+    raw_pile.close().unwrap();
+
+    let pixel = pixel_off_axis(-0.2, -0.12);
+    let settings = GazeSettings::default();
+
+    // (a) Missing pile -> zero moves
+    let world = World::new(start());
+    let bad_pile = Body::with_storage(crate::storage::Storage::new(
+        missing_pile,
+        Some(owner_key.clone()),
+    ));
+    assert!(bad_pile
+        .gaze(&world, &world, pixel, settings, None)
+        .is_err());
+    assert_eq!(
+        world.turns(),
+        0,
+        "missing pile must refuse before any head move"
+    );
+
+    // (b) Missing key -> zero moves
+    let world = World::new(start());
+    let bad_key = Body::with_storage(crate::storage::Storage::new(
+        pile.clone(),
+        Some(missing_key),
+    ));
+    assert!(bad_key.gaze(&world, &world, pixel, settings, None).is_err());
+    assert_eq!(
+        world.turns(),
+        0,
+        "missing key must refuse before any head move"
+    );
+
+    // (c) Valid pile + valid key lacking WRITE admission on Body -> zero moves
+    let world = World::new(start());
+    let routes = BTreeMap::from([(crate::schemas::body::DEFAULT_SCOPE_ID, body_col.handle())]);
+    let denied_body = Body::with_storage(
+        crate::storage::Storage::new(pile.clone(), Some(denied_key)).with_collections(routes),
+    );
+    let err = denied_body
+        .gaze(&world, &world, pixel, settings, None)
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("not admitted to write the Body collection"),
+        "expected WRITE admission refusal, got {err:#}"
+    );
+    assert_eq!(
+        world.turns(),
+        0,
+        "unadmitted writer must refuse before any head move"
+    );
+
+    // Control: admitted owner moves and records cleanly.
+    let world = World::new(start());
+    let owner_body = Body::with_storage(crate::storage::Storage::new(pile, Some(owner_key)));
+    let (_, run) = owner_body
+        .gaze(&world, &world, pixel, settings, Some("admitted"))
+        .unwrap();
+    assert_eq!(run.outcome, Outcome::Centred);
+    assert!(world.turns() >= 1);
+    assert_eq!(owner_body.list().unwrap().value.len(), 1 + run.moves.len());
+
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn wait_fresh_enforces_deadline_across_the_first_request_and_late_success() {
+    // Case A: first fetch itself exceeds timeout -> must fail timeout, never accept.
+    let mut calls = 0usize;
+    let err = wait_fresh(
+        || {
+            calls += 1;
+            std::thread::sleep(Duration::from_millis(45));
+            Ok(stamped(10, 2_060_000_000, Some(2_080_000_000)))
+        },
+        Duration::from_millis(20),
+        Duration::ZERO,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("within"),
+        "slow first request past timeout must fail timeout, got {err:#}"
+    );
+    assert_eq!(calls, 1);
+
+    // Case B: first fetch is fast (stale), second fetch blocks past timeout and returns
+    // a fresh frame -> must fail timeout rather than accepting a late success.
+    let mut step = 0usize;
+    let err = wait_fresh(
+        || {
+            step += 1;
+            if step == 1 {
+                Ok(stamped(10, 1_900_000_000, Some(2_000_000_000)))
+            } else {
+                std::thread::sleep(Duration::from_millis(45));
+                Ok(stamped(12, 2_060_000_000, Some(2_090_000_000)))
+            }
+        },
+        Duration::from_millis(20),
+        Duration::ZERO,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("within"),
+        "late fresh frame after deadline must fail timeout, got {err:#}"
+    );
 }

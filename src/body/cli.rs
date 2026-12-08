@@ -254,9 +254,8 @@ pub fn execute(cli: Cli, out: &mut Out<'_>) -> Result<()> {
                 ..Default::default()
             };
             let eye = super::gaze::SomaEye::new(&soma)?;
-            let run = super::gaze::run(&eye, &device, [u, v], settings)?;
             // Recorded whatever happened, then a stopped gaze is an error.
-            let id = body.record_gaze(&run, note.as_deref())?;
+            let (id, run) = body.gaze(&eye, &device, [u, v], settings, note.as_deref())?;
             presentation::gazed(&run, id, out)?;
             match &run.stopped {
                 Some(why) => anyhow::bail!("gaze {id:x} stopped: {why}"),
