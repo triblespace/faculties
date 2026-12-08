@@ -11,6 +11,7 @@ use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 pub mod cli;
 pub mod device;
+pub mod gaze;
 pub mod mcp;
 mod operations;
 pub mod presentation;

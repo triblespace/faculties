@@ -86,6 +86,34 @@ enum Command {
         #[arg(long)]
         note: Option<String>,
     },
+    /// Turn the head toward pixel (U, V) of Soma's current frame, then check
+    /// in fresh frames that the patch there sits in the frame centre; correct
+    /// up to --iterations times. Each move changes yaw and pitch by at most
+    /// --max-step-deg. Keeps every frame and the residual of each move.
+    Gaze {
+        /// Column of the pixel, OpenCV convention (centre of pixel 0 at 0).
+        u: f64,
+        /// Row of the pixel.
+        v: f64,
+        /// Soma base URL: the camera and its calibration.
+        #[arg(long, env = "SOMA_URL", default_value = soma_client::DEFAULT_BASE)]
+        soma: String,
+        /// Largest change of yaw and of pitch in one move, degrees (at most 34).
+        #[arg(long, default_value_t = 0.3f64.to_degrees())]
+        max_step_deg: f64,
+        /// Centred when the target is within this of the optical axis, degrees.
+        #[arg(long, default_value_t = 1.5)]
+        tolerance_deg: f64,
+        /// Most moves (1 to 5).
+        #[arg(long, default_value_t = 3)]
+        iterations: usize,
+        /// Duration of each move, seconds.
+        #[arg(long, default_value_t = 0.6)]
+        duration: f64,
+        /// A note for the frame aimed in.
+        #[arg(long)]
+        note: Option<String>,
+    },
     /// List deliberate captures kept in the pile.
     List,
     /// Extract a capture's payload. Use @- for stdout, or omit for a default name.
@@ -158,7 +186,7 @@ pub fn execute(cli: Cli, out: &mut Out<'_>) -> Result<()> {
     if cli.workspace.workspace.is_some() && cli.command.is_some() {
         anyhow::ensure!(
             matches!(&cli.command, Some(Command::Intent { .. } | Command::Look { .. }
-                | Command::List | Command::Get { .. } | Command::Feel { keep: true, .. })),
+                | Command::Gaze { .. } | Command::List | Command::Get { .. } | Command::Feel { keep: true, .. })),
             "workspace selection applies only to stored Body captures and intents, not hardware-only commands; omit --workspace and unset FACULTIES_WORKSPACE for this command"
         );
     }
@@ -198,6 +226,29 @@ pub fn execute(cli: Cli, out: &mut Out<'_>) -> Result<()> {
             )?,
             out,
         ),
+        Some(Command::Gaze {
+            u,
+            v,
+            soma,
+            max_step_deg,
+            tolerance_deg,
+            iterations,
+            duration,
+            note,
+        }) => {
+            let body = storage(&cli.workspace, cli.pile, cli.key)?;
+            let settings = super::gaze::GazeSettings {
+                max_step: max_step_deg.to_radians(),
+                tolerance: tolerance_deg.to_radians(),
+                iterations,
+                duration_s: duration,
+                ..Default::default()
+            };
+            let eye = super::gaze::SomaEye::new(&soma)?;
+            let run = super::gaze::run(&eye, &device, [u, v], settings)?;
+            let id = body.record_gaze(&run, note.as_deref())?;
+            presentation::gazed(&run, id, out)
+        }
         Some(Command::List) => {
             let list = storage(&cli.workspace, cli.pile, cli.key)?.list()?;
             out.notes(&list.notes)?;

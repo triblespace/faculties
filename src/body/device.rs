@@ -306,6 +306,48 @@ fn goto(
     Ok(())
 }
 
+/// What the head may be left to settle after the daemon's goto returned
+/// (goto already waits the move's duration and 50 ms).
+const GAZE_SETTLE: Duration = Duration::from_millis(150);
+
+/// The gaze's seam to the head: the Pollen daemon's state and goto, today.
+/// When Soma owns the Wireless's motors this is the one implementation to
+/// replace, with Soma's `/motion/goto`.
+impl super::gaze::Head for Device {
+    fn pose(&self) -> Result<super::gaze::HeadReading> {
+        let state = daemon_get(&self.daemon, "/api/state/full")?;
+        let head = &state["head_pose"];
+        let mut p = [0.0; 6];
+        for (slot, key) in p.iter_mut().zip(["x", "y", "z", "roll", "pitch", "yaw"]) {
+            *slot = head[key]
+                .as_f64()
+                .with_context(|| format!("daemon state has no head_pose.{key}: {state}"))?;
+        }
+        Ok(super::gaze::HeadReading {
+            pose: soma_client::gaze::pose_from_xyz_rpy(p),
+            body_yaw: state["body_yaw"].as_f64(),
+            state: state.to_string(),
+        })
+    }
+
+    fn turn(&self, pose: &soma_client::gaze::Pose, duration_s: f64) -> Result<()> {
+        let [x, y, z, roll, pitch, yaw] = soma_client::gaze::xyz_rpy(pose);
+        if ![x, y, z, roll, pitch, yaw].iter().all(|v| v.is_finite()) {
+            bail!("head pose values must be finite");
+        }
+        // Head only: antennas and body yaw stay where they are.
+        goto(
+            &self.daemon,
+            Some((x, y, z, roll, pitch, yaw)),
+            None,
+            None,
+            duration_s,
+        )?;
+        std::thread::sleep(GAZE_SETTLE);
+        Ok(())
+    }
+}
+
 /// A small happy antenna-wiggle — the body's way of answering a touch.
 fn wiggle(daemon: &str) -> Result<()> {
     for _ in 0..2 {

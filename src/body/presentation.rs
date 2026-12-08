@@ -5,6 +5,7 @@ use crate::out::Out;
 use anyhow::Result;
 use hifitime::efmt::{consts::ISO8601, Formatter};
 use hifitime::Epoch;
+use triblespace::prelude::Id;
 
 pub fn format_time(tai_ns: i128) -> String {
     const NANOS_PER_CENTURY: i128 = 3_155_760_000_000_000_000;
@@ -96,6 +97,44 @@ pub fn captured(value: &CaptureReceipt, out: &mut Out<'_>) -> Result<()> {
     out.line(format!("  id   {:x}", value.id))?;
     if let Some(note) = &value.note {
         out.line(format!("  note {note}"))?;
+    }
+    Ok(())
+}
+pub fn gazed(run: &super::gaze::GazeRun, id: Id, out: &mut Out<'_>) -> Result<()> {
+    let deg = f64::to_degrees;
+    out.line(format!(
+        "gaze at ({:.1}, {:.1}): {} after {} move{} (bound {:.1}° per axis, tolerance {:.2}°)",
+        run.pixel[0],
+        run.pixel[1],
+        run.outcome.word(),
+        run.moves.len(),
+        if run.moves.len() == 1 { "" } else { "s" },
+        deg(run.settings.max_step),
+        deg(run.settings.tolerance),
+    ))?;
+    out.line(format!("  id   {id:x}"))?;
+    for (i, m) in run.moves.iter().enumerate() {
+        let [_, _, _, _, pitch, yaw] = soma_client::gaze::xyz_rpy(&m.step.pose);
+        let [_, _, _, _, s_pitch, s_yaw] = soma_client::gaze::xyz_rpy(&m.settled);
+        let seen = match (m.found(), m.residual(), run.residual_angle(m), run.off_centre(m)) {
+            (Some(f), Some(r), Some(a), Some(c)) => format!(
+                "found ({:.1}, {:.1}) score {:.2}, residual ({:+.1}, {:+.1}) px = {:.2}°, {:.2}° off centre",
+                f.at[0], f.at[1], f.score, r[0], r[1], deg(a), deg(c)
+            ),
+            _ => match m.search {
+                Some(s) if s.best.is_finite() => format!("not found (best score {:.2})", s.best),
+                _ => "not found".to_owned(),
+            },
+        };
+        out.line(format!(
+            "  {}. commanded yaw {:+.2}° pitch {:+.2}°{}, settled yaw {:+.2}° pitch {:+.2}°: {seen}",
+            i + 1,
+            deg(yaw),
+            deg(pitch),
+            if m.step.clamped { " (clamped)" } else { "" },
+            deg(s_yaw),
+            deg(s_pitch),
+        ))?;
     }
     Ok(())
 }

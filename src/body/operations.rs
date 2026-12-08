@@ -154,6 +154,12 @@ impl Body {
         })
     }
 
+    /// Publish a fragment built by a sibling verb (the gaze) through the same
+    /// admission and derived-view upkeep as a capture.
+    pub(super) fn publish_fragment(&self, fragment: Fragment) -> Result<()> {
+        self.storage().publish(fragment)
+    }
+
     pub fn set_intent(&self, text: &str) -> Result<IntentObservation> {
         let created = clock::point_now()?;
         let fragment = intent_fragment(text, created);

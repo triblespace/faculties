@@ -78,3 +78,84 @@ pub mod capture {
         "509530F784B438714D7A6F2A236F2CFB" unsafe as pub pose: Handle<UTF8String>;
     }
 }
+
+/// Tag for a GAZE: a deliberate turn of the head toward a pixel of a frame,
+/// with the frames and poses that show whether it got there. Every id of this
+/// tag and the `gaze` and `gaze_step` attributes below was minted with
+/// `trible genid` on 2026-12-08.
+pub const KIND_GAZE: Id = id_hex!("F8026BC298568981365790167D946E00");
+
+pub mod gaze {
+    use super::*;
+    use triblespace::prelude::inlineencodings::{GenId, F64};
+    attributes! {
+        /// The vision capture whose pixel was aimed at (its `capture::pose`
+        /// is the head before the first move).
+        "35A2E6E4E5867735C9E325B50305FA91" as pub aimed_in: GenId;
+        /// The pixel aimed at, OpenCV convention (centre of pixel 0 at 0.0).
+        "4978742E89B52D0749B49B2C09C84DC7" as pub u: F64;
+        "96EA6B952DC6B90BD9A403254FED1713" as pub v: F64;
+        /// The camera calibration used, as Soma served it (JSON
+        /// `soma_client::camera_model::CameraCalibration`, with its source).
+        "45F0C586A77007D87A4FC1404E4F64D1" as pub calibration: Handle<UTF8String>;
+        /// The largest change per axis (yaw, pitch) of one move, radians.
+        "9E2C912E23755A8537BC10C6802DF1F4" as pub max_step: F64;
+        /// Off-centre angle under which the target counts as centred, radians.
+        "5031AC998A2FF2BFE9BCCB7ADB443EBE" as pub tolerance: F64;
+        /// How it ended: "centred", "lost", "stuck", "cap", "out_of_reach"
+        /// or "untextured".
+        "CF80F8E29F5355EA4184F4AF2F8335CE" as pub outcome: Handle<UTF8String>;
+        /// One entity per move.
+        "89B18BBF3057C34BAE776ACCDE46EE4C" as pub step: GenId;
+    }
+}
+
+pub mod gaze_step {
+    use super::*;
+    use triblespace::prelude::inlineencodings::{GenId, F64};
+    attributes! {
+        /// 1 for the first move.
+        "71E7DB6B4C2909FEEEF41D429A885EDF" as pub index: U256BE;
+        /// The head pose commanded (JSON x, y, z, roll, pitch, yaw).
+        "A0E8103A8AA301664D476252F23317F3" as pub commanded: Handle<UTF8String>;
+        /// How long the move was given, seconds.
+        "BB369499BC89C3CE1601BB22A887E2EE" as pub duration: F64;
+        /// The body state read back before the move, verbatim: the same blob
+        /// as the previous frame's `capture::pose` (the aimed-in frame's for
+        /// the first move). With `commanded` and the fresh frame's pose, the
+        /// command against what happened reads straight off one step.
+        "DD67ED16A30880088D4393E8AF9EBA8D" as pub before: Handle<UTF8String>;
+        /// The vision capture taken after the move settled (its
+        /// `capture::pose` is the body state read back after the move).
+        "9B18E11A5DE33B671A7A6117F33F142E" as pub fresh: GenId;
+        /// Where the target patch was found in the fresh frame. Absent when it
+        /// was not found with confidence.
+        "2ACA5C60B8BA9AD492DB6F1456888842" as pub found_u: F64;
+        "39D81BFAD1336BFFCED3A30E41D9459C" as pub found_v: F64;
+        /// Found minus predicted, pixels: the prediction is where the target's
+        /// bearing lands under the SETTLED pose read back after the move, so
+        /// this is the geometry's error (calibration, parallax), not the
+        /// head's shortfall. Absent when not found.
+        "E489B45A381338BA4FCBB4CAB977EB9E" as pub residual_u: F64;
+        "2F47908D4F7D5A0B95C94934B61F9171" as pub residual_v: F64;
+        /// Best normalized cross-correlation of the search, found or not.
+        "3B4EB5984DB35F48F1C70A18806BB138" as pub score: F64;
+    }
+}
+
+/// Where a camera frame came from in its camera's stream, as Soma's held
+/// camera stamps it (`x-soma-camera-frame`). On a gaze entity they describe
+/// the frame aimed in; on a gaze step, its fresh frame. Absent when the eye
+/// gave no stamp.
+pub mod camera_frame {
+    use super::*;
+    attributes! {
+        /// The camera open the frame belongs to; `seq` counts within it.
+        "28C2824BDE2A51D6A4E8706BB25FEC89" as pub epoch: U256BE;
+        "DADEED082DCB9FE6D89B3B1C6D17237C" as pub seq: U256BE;
+        /// Capture instant on the camera host's clock, Unix nanoseconds.
+        "03EF38DE462956964C649E13158F95F2" as pub capture_unix_ns: U256BE;
+        /// Capture instant on the camera host's monotonic clock, nanoseconds.
+        "80D044800D8E046A0EE8366FA54746FB" as pub capture_mono_ns: U256BE;
+    }
+}
