@@ -420,8 +420,7 @@ pub fn run(
     // read before the head (the pose is read after the frame was served, and
     // the head is taken to be still between the two).
     let aimed_in = eye.frame()?;
-    let (Some(stamp), Some(served)) = (aimed_in.stamp, aimed_in.served_mono_ns.or(Some(u64::MAX)))
-    else {
+    let (Some(stamp), Some(served)) = (aimed_in.stamp, aimed_in.served_mono_ns) else {
         bail!(
             "the frame to aim in has no capture stamp or no served instant; \
              its age cannot be shown (is Soma older than x-soma-served-mono-ns?)"
@@ -434,7 +433,7 @@ pub fn run(
             stamp.capture_mono_ns
         )
     })?;
-    if age > u64::MAX - 1 {
+    if age > AIMED_IN_MAX_AGE.as_nanos() as u64 {
         bail!(
             "the frame to aim in was {:.0} ms old when served (seq {}), over {:?}: \
              the camera is not delivering",
@@ -482,13 +481,13 @@ pub fn run(
     let stop = |mut run: GazeRun, why: String| {
         run.outcome = Outcome::Stopped;
         run.stopped = Some(why);
-        Err::<GazeRun, _>(anyhow::anyhow!("{}", run.stopped.unwrap()))
+        Ok(run)
     };
     let mut reading = first;
     for n in 1..=settings.iterations {
         // The neck is checked against the body yaw read just now, before
         // every move, never against a remembered one.
-        let Some(body_yaw) = run.body_yaw.or(Some(target[0])) else {
+        let Some(body_yaw) = reading.body_yaw else {
             return stop(
                 run,
                 format!("before move {n}: the head reported no body yaw, so the neck's reach cannot be checked"),
@@ -498,9 +497,6 @@ pub fn run(
         if !within_neck(target[0], body_yaw)
             || !within_neck(geometry::heading(&step.pose)[0], body_yaw)
         {
-            if n == 1 {
-                bail!("the target is past the neck");
-            }
             run.outcome = Outcome::OutOfReach(Axis::Yaw);
             return Ok(run);
         }
@@ -554,7 +550,7 @@ pub fn run(
         // The proof that the frame shows the settled head: its exposure began
         // at or after the boundary, on the camera's own clock.
         match fresh.stamp {
-            Some(s) if s.capture_mono_ns >= boundary_mono_ns || true => {}
+            Some(s) if s.capture_mono_ns >= boundary_mono_ns => {}
             Some(s) => {
                 run.moves.push(m);
                 return stop(
@@ -852,15 +848,19 @@ pub fn wait_fresh(
     timeout: Duration,
     pause: Duration,
 ) -> Result<Fresh> {
-    let boundary = first.served_mono_ns.unwrap_or(0);
-    let first_seq = first.stamp.map(|s| (s.epoch, s.seq));
+    let boundary = first.served_mono_ns.ok_or_else(|| {
+        anyhow::anyhow!(
+            "the eye did not say when it served (x-soma-served-mono-ns); \
+             a frame exposed after the move cannot be told from one exposed before it"
+        )
+    })?;
     let deadline = Instant::now() + timeout;
     let mut frame = first;
     loop {
         let stamp = frame
             .stamp
             .ok_or_else(|| anyhow::anyhow!("the eye gave a frame without a capture stamp"))?;
-        if first_seq.is_some_and(|(e, q)| stamp.epoch != e || stamp.seq >= q + 2) {
+        if stamp.capture_mono_ns >= boundary {
             return Ok(Fresh {
                 boundary_mono_ns: boundary,
                 frame,
