@@ -462,3 +462,130 @@ fn a_next_context_is_told_the_messages_its_predecessor_left_unacknowledged() {
     assert!(section.contains("on demand"), "{section}");
     assert!(!section.contains("Then, read"), "{section}");
 }
+
+fn record_fresh_quota(f: &Fixture, provider: Id, used_percent: f64) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    crate::quota::operations::Quota::with_storage(f.storage.clone())
+        .record(crate::quota::Observation {
+            provider,
+            account: "fixture-account".to_owned(),
+            window_secs: 604_800,
+            used_percent,
+            resets_at: now + 86_400,
+            observed_at: now,
+            host: "test-host".to_owned(),
+            bucket: None,
+        })
+        .unwrap();
+}
+
+#[test]
+fn provider_error_rolls_codex_over_to_another_provider_preferring_quota_headroom() {
+    use crate::schemas::quota::{PROVIDER_CLAUDE, PROVIDER_CODEX};
+
+    let f = fixture();
+    record_fresh_quota(&f, PROVIDER_CLAUDE, 20.0);
+    record_fresh_quota(&f, PROVIDER_CODEX, 100.0);
+
+    let mut request = f.request("A Codex zooid that hits its usage limit.");
+    request.provider = Provider::Codex;
+    let first = f.spawn.run(&request).unwrap();
+    codex_transcript(
+        &f,
+        &first,
+        Some(codex_end(
+            json!({"codex_error_info": "usage_limit_exceeded"}),
+        )),
+    );
+    set_unit(&f, "inactive");
+    settle_as(&f, &first, provider_failure()).unwrap();
+    let ended = newest_run(&f.spawn, &first);
+    assert!(!ended.limit_ended, "quota error is not a context limit end");
+    assert_eq!(
+        f.launcher.waiters.lock().unwrap().len(),
+        1,
+        "provider error must arm a next-context waiter"
+    );
+
+    let NextContext::Started(second) = next(&f, &first.name, first.run).unwrap() else {
+        panic!("provider error did not start a successor on another provider");
+    };
+    assert_eq!(second.provider, Provider::Claude);
+    let successor = newest_run(&f.spawn, &second);
+    assert_eq!(successor.previous_context, [first.run]);
+    assert_eq!(successor.provider, ["claude"]);
+    assert!(
+        successor
+            .provider_reason
+            .iter()
+            .any(|r| r.contains("codex") && r.contains("usage_limit_exceeded")),
+        "successor provider_reason must record why it switched: {:?}",
+        successor.provider_reason
+    );
+
+    let prompt = std::fs::read_to_string(second.report.with_extension("prompt")).unwrap();
+    let section = &prompt[prompt.find("## Your previous context").expect(&prompt)..];
+    assert!(section.contains(&format!("{:x}", first.run)), "{section}");
+    assert!(section.contains("codex"), "{section}");
+    assert!(section.contains("usage_limit_exceeded"), "{section}");
+    assert!(section.contains("claude"), "{section}");
+    assert!(
+        !section.contains("ended at its limit"),
+        "provider-error rollover must not claim the context ended at its limit: {section}"
+    );
+    assert!(
+        section.contains(&format!("`session/{CODEX_THREAD}`")),
+        "{section}"
+    );
+}
+
+#[test]
+fn provider_error_falls_back_to_agy_when_quota_tracked_providers_are_exhausted_and_stops_when_all_fail(
+) {
+    use crate::schemas::quota::{PROVIDER_CLAUDE, PROVIDER_CODEX};
+
+    let f = fixture();
+    record_fresh_quota(&f, PROVIDER_CLAUDE, 100.0);
+    record_fresh_quota(&f, PROVIDER_CODEX, 100.0);
+
+    // 1. Claude hits rate_limit with Codex also at 100% -> rolls over to Agy.
+    let mut request = f.request("A Claude zooid when both Claude and Codex are at 100%.");
+    request.provider = Provider::Claude;
+    let first = f.spawn.run(&request).unwrap();
+    let session = claude_session_in_script(&f, &first).unwrap();
+    claude_transcript(&f, &session, TEXT);
+    claude_result(&first, &session, "rate_limit", true);
+    set_unit(&f, "inactive");
+    settle_as(&f, &first, provider_failure()).unwrap();
+    assert_eq!(f.launcher.waiters.lock().unwrap().len(), 1);
+
+    let NextContext::Started(second) = next(&f, &first.name, first.run).unwrap() else {
+        panic!("rate_limit did not roll over to Agy");
+    };
+    assert_eq!(second.provider, Provider::Agy);
+    let second_run = newest_run(&f.spawn, &second);
+    assert_eq!(second_run.previous_context, [first.run]);
+    assert_eq!(second_run.provider, ["agy"]);
+
+    // 2. Agy also hits quota -> all eligible providers are exhausted/failed, so stop.
+    std::fs::write(
+        &second.report,
+        json!({
+            "conversation_id": "agy-conv-1",
+            "status": "ERROR",
+            "error": "RESOURCE_EXHAUSTED: model quota exceeded",
+            "usage": {}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    set_unit(&f, "inactive");
+    settle_as(&f, &second, provider_failure()).unwrap();
+    assert!(
+        next(&f, &second.name, second.run).is_err(),
+        "when every eligible provider has failed or is exhausted, automatic rollover must stop"
+    );
+}
