@@ -153,6 +153,15 @@ impl Search {
                     || files.search_hits(options.query),
                     Hit::Files,
                 ),
+                source(
+                    storage,
+                    crate::schemas::mail::DEFAULT_SCOPE_ID,
+                    "mail",
+                    "bm25_word_subject_and_body_per_projection",
+                    options.limit_per_source,
+                    || mail.search_hits(options.query),
+                    Hit::Mail,
+                ),
             ];
             Ok(Report {
                 query: options.query.to_owned(),

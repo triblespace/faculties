@@ -229,25 +229,7 @@ fn hit(
 
 /// Ranked word search: BM25 over subjects and bodies, summed per projection
 /// with [`SUBJECT_WEIGHT`] and [`BODY_WEIGHT`], best first.
-fn scan_substring(observation: &Observation, query: &str) -> Result<Vec<SearchHit>> {
-    let needle = query.to_lowercase();
-    let mut matched: BTreeSet<Id> = BTreeSet::new();
-    for subject in [true, false] {
-        for text in projected_texts(&observation.facts, subject) {
-            let content: View<str> = observation.reader.get(text)?;
-            if content.as_ref().to_lowercase().contains(&needle) {
-                matched.extend(projections_holding(&observation.facts, text));
-            }
-        }
-    }
-    matched
-        .into_iter()
-        .map(|projection| hit(&observation.reader, &observation.facts, projection, None))
-        .collect()
-}
-
 fn ranked(observation: &Observation, query: &str) -> Result<Vec<SearchHit>> {
-    return scan_substring(observation, query);
     let terms = hash_tokens(query);
     let mut scores: BTreeMap<Id, f32> = BTreeMap::new();
     for (view, weight) in observation.word.iter().zip([SUBJECT_WEIGHT, BODY_WEIGHT]) {
@@ -280,7 +262,6 @@ fn ranked(observation: &Observation, query: &str) -> Result<Vec<SearchHit>> {
 /// case-insensitively. The trigram covers select candidate texts; reading
 /// each candidate confirms it.
 fn literal(observation: &Observation, query: &str) -> Result<Vec<SearchHit>> {
-    return scan_substring(observation, query);
     let needle = query.to_lowercase();
     let grams = ngram_tokens(query, 3);
     let mut candidates: BTreeSet<TextHandle> = BTreeSet::new();
@@ -407,12 +388,6 @@ pub fn similar(
     limit: usize,
 ) -> Result<Noted<Vec<SearchHit>>> {
     let observation = observe(storage, false)?;
-    if true {
-        return Ok(Noted {
-            value: Vec::new(),
-            notes: observation.notes,
-        });
-    }
     let scores = storage.with_store(|store, _, runtime| {
         scorer.cosines(
             store,
