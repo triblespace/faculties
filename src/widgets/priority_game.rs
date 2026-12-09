@@ -10,8 +10,9 @@
 //! nothing and moves no status, and the game moves on. A goal stays out of
 //! the game while an unclear note on it is unanswered
 //! ([`crate::goals::unclear_goals`]); a note that supersedes it, the
-//! explanation, brings it back. A goal's title opens its details (status, parents, notes) inside
-//! the card, read from the same view. The widget reads only the immutable
+//! explanation, brings it back. Clicking or keyboard-activating either goal
+//! chooses it; its "details" button opens its status, parents and notes inside
+//! the card without voting, read from the same view. The widget reads only the immutable
 //! [`DatasetView`] it is given and keeps session-local UI state: the pairs
 //! already offered, the current pair, the goals whose details are open, and
 //! a small seeded generator.
@@ -133,18 +134,32 @@ impl PriorityGame {
                 return;
             };
             ui.label(egui::RichText::new("Which matters more?").strong());
+            let parent_id = ui.id();
             let details = &mut self.details;
             ui.columns(2, |columns| {
                 for (column, (goal, other)) in
                     columns.iter_mut().zip([(left, right), (right, left)])
                 {
-                    goal_card(column, dataset, goal, details);
+                    let open = details.contains(&goal);
+                    if goal_card(column, dataset, goal, parent_id, open) {
+                        answer = Some(Answer::Write(GameWrite::Prioritize {
+                            higher: goal,
+                            lower: other,
+                        }));
+                    }
                     column.horizontal(|ui| {
-                        if ui.button("this one").clicked() {
-                            answer = Some(Answer::Write(GameWrite::Prioritize {
-                                higher: goal,
-                                lower: other,
-                            }));
+                        let details_label = if open { "hide details" } else { "details" };
+                        if ui
+                            .button(details_label)
+                            .on_hover_text(if open {
+                                "Hide status, parents and notes without voting."
+                            } else {
+                                "Show status, parents and notes without voting."
+                            })
+                            .clicked()
+                            && !details.remove(&goal)
+                        {
+                            details.insert(goal);
                         }
                         if ui
                             .button("unclear")
@@ -356,7 +371,13 @@ fn goal_choice_id(parent: egui::Id, goal: Id) -> egui::Id {
     parent.with(("priority_goal_choice", goal))
 }
 
-fn goal_card(ui: &mut egui::Ui, dataset: DatasetView<'_>, goal: Id, details: &mut BTreeSet<Id>) {
+fn goal_card(
+    ui: &mut egui::Ui,
+    dataset: DatasetView<'_>,
+    goal: Id,
+    parent_id: egui::Id,
+    open: bool,
+) -> bool {
     let facts = dataset.facts;
     let status = dataset
         .lww_register(board::status_of.id(), metadata::created_at.id())
@@ -391,23 +412,12 @@ fn goal_card(ui: &mut egui::Ui, dataset: DatasetView<'_>, goal: Id, details: &mu
             .map(str::to_owned)
     });
 
-    let open = details.contains(&goal);
-    egui::Frame::group(ui.style()).show(ui, |ui| {
+    let mut prepared = egui::Frame::group(ui.style()).begin(ui);
+    {
+        let ui = &mut prepared.content_ui;
         ui.set_width(ui.available_width());
-        // The title opens the goal's details in place; it never votes.
-        let marker = if open { "\u{25BE}" } else { "\u{25B8}" };
-        let heading = ui
-            .add(
-                egui::Label::new(
-                    egui::RichText::new(format!("{marker} {}", title(dataset, goal))).strong(),
-                )
-                .sense(egui::Sense::click()),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(if open { "Hide details" } else { "Show details" });
-        if heading.clicked() && !details.remove(&goal) {
-            details.insert(goal);
-        }
+        ui.style_mut().interaction.selectable_labels = false;
+        ui.label(egui::RichText::new(title(dataset, goal)).strong());
         ui.label(
             egui::RichText::new(format!("{status} · {}", &format!("{goal:x}")[..8]))
                 .small()
@@ -421,7 +431,19 @@ fn goal_card(ui: &mut egui::Ui, dataset: DatasetView<'_>, goal: Id, details: &mu
         } else if let Some(note) = note {
             ui.label(egui::RichText::new(note).small().italics());
         }
-    });
+    }
+    let rect = prepared.allocate_space(ui).rect;
+    let response = ui
+        .interact(rect, goal_choice_id(parent_id, goal), egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Choose this goal");
+    if response.hovered() || response.has_focus() {
+        let visuals = ui.style().interact(&response);
+        prepared.frame.fill = visuals.weak_bg_fill;
+        prepared.frame.stroke = visuals.bg_stroke;
+    }
+    prepared.paint(ui);
+    response.clicked()
 }
 
 /// The goal's full id, parent chain and current notes, newest first: the
