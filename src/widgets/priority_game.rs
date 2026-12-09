@@ -990,4 +990,133 @@ mod tests {
         drop(observed);
         pile.close().unwrap();
     }
+
+    #[test]
+    fn recheck_button_is_shown_for_both_goals_and_never_casts_a_priority_vote() {
+        let (_file, pile, observed, _alpha, _beta) = observed_two_goals();
+        let observed = std::sync::Arc::new(observed);
+        let (ctx, mut nb, writes, pair_slot, _) = setup_game_notebook(observed.clone(), 7);
+        let mut now = 0.0;
+        let _ = run_game_frame(&ctx, &mut nb, &mut now, vec![]);
+        let out = run_game_frame(&ctx, &mut nb, &mut now, vec![]);
+        let (_left, _right) = pair_slot.lock().unwrap().expect("pair offered");
+
+        let mut recheck_rects: Vec<egui::Rect> = collect_texts(&out.shapes)
+            .into_iter()
+            .filter(|(t, _)| t.trim().eq_ignore_ascii_case("recheck"))
+            .map(|(_, rect)| rect)
+            .collect();
+        recheck_rects.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+        assert_eq!(
+            recheck_rects.len(),
+            2,
+            "both goals in the comparison pair must show a Recheck button"
+        );
+
+        let _ = click_pos(&ctx, &mut nb, &mut now, recheck_rects[0].center());
+        let recorded = writes.lock().unwrap().clone();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "clicking Recheck must emit one host write"
+        );
+        assert!(
+            !matches!(recorded[0], GameWrite::Prioritize { .. }),
+            "clicking Recheck must never cast a priority vote"
+        );
+
+        drop(observed);
+        pile.close().unwrap();
+    }
+
+    #[test]
+    fn recheck_tagged_goal_leaves_playable_goals_until_superseded() {
+        use ed25519_dalek::SigningKey;
+        use triblespace::core::collection::{
+            AdmissionPolicy, CollectionPolicy, CollectionStoreExt,
+        };
+        use triblespace::core::repo::pile::Pile;
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let signer = SigningKey::from_bytes(&[23; 32]);
+        let mut pile = Pile::open_as(file.path(), signer.verifying_key()).unwrap();
+        let policy = CollectionPolicy::new(AdmissionPolicy::Open, AdmissionPolicy::Open);
+        let collection = pile.collection("goals", policy).unwrap();
+
+        let mut fragment = Fragment::empty();
+        let alpha = goal(&mut fragment, "Maybe stale goal", None);
+        let beta = goal(&mut fragment, "Active goal", None);
+        let (recheck_frag, recheck_note) = crate::goals::note_fragment(
+            alpha,
+            "Recheck: this goal may no longer apply.",
+            vec!["recheck".to_owned()],
+            vec![],
+            vec![],
+            None,
+            point(2.0),
+        )
+        .unwrap();
+        fragment += recheck_frag;
+        pile.commit(collection, &signer, fragment).unwrap();
+        pollster::block_on(crate::storage::ensure_downstream(
+            &mut pile, collection, &signer,
+        ))
+        .unwrap();
+        let routes: crate::storage::CollectionRoutes = [(
+            crate::schemas::compass::DEFAULT_SCOPE_ID,
+            collection.handle(),
+        )]
+        .into_iter()
+        .collect();
+
+        {
+            let observed = pollster::block_on(
+                crate::widgets::storage::WorkspaceObservation::observe(&mut pile, &signer, &routes),
+            )
+            .unwrap();
+            let view = observed
+                .loaded_context()
+                .dataset(crate::widgets::storage::SourceKey::Goals)
+                .unwrap();
+            assert_eq!(
+                playable_goals(view),
+                BTreeSet::from([beta]),
+                "a goal with an unanswered recheck note must stay out of the game"
+            );
+        }
+
+        let (reply_frag, _) = crate::goals::note_fragment(
+            alpha,
+            "Confirmed still relevant.",
+            vec![],
+            vec![],
+            vec![recheck_note],
+            None,
+            point(3.0),
+        )
+        .unwrap();
+        pile.commit(collection, &signer, reply_frag).unwrap();
+        pollster::block_on(crate::storage::ensure_downstream(
+            &mut pile, collection, &signer,
+        ))
+        .unwrap();
+
+        {
+            let observed = pollster::block_on(
+                crate::widgets::storage::WorkspaceObservation::observe(&mut pile, &signer, &routes),
+            )
+            .unwrap();
+            let view = observed
+                .loaded_context()
+                .dataset(crate::widgets::storage::SourceKey::Goals)
+                .unwrap();
+            assert_eq!(
+                playable_goals(view),
+                BTreeSet::from([alpha, beta]),
+                "superseding the recheck note must return the goal to the game"
+            );
+        }
+
+        pile.close().unwrap();
+    }
 }
