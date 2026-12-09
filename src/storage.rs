@@ -20,10 +20,10 @@
 //!   the unrepresented foundations as pending), and for a record writer that neither
 //!   publishes nor reads merges or attachments, such as the
 //!   `faculties-migrations` crate. [`open_store`] and [`open_store_as`]
-//!   supply the live store, resident-only: a foreground process has no
-//!   transport identity, so it acquires nothing from elsewhere (fetching a
-//!   miss is the pile owner's work, through a local request to it that this
-//!   build does not have yet); the `open_pile_*` functions are the plain
+//!   supply the live store: a foreground process has no transport identity,
+//!   so it asks the pile's owner to acquire a miss over the owner's local
+//!   socket, and says `owner unavailable` when none answers
+//!   ([`FacultyStore`]); the `open_pile_*` functions are the plain
 //!   local boundary. All of them report a malformed suffix as evidence
 //!   through [`pile_read_error`] rather than silently truncating it.
 //! - **Publication and discovery.** [`publish_fragment`] / [`publish_fragments`]
@@ -97,11 +97,16 @@ pub type FactArchive = UnionArchive<OrderedUniverse>;
 
 /// A live faculty store. Its snapshots freeze collection records, proofs, and
 /// residency observations while permitting shared async exact-blob reads.
-/// Every store a faculty opens is resident-only ([`triblespace_net::peer::Leech::local`]):
-/// a foreground process has no transport identity of its own, so it never
-/// binds, dials or discovers, and an exact miss is missing at once. Fetching a
-/// miss belongs to the owner of the pile's network identity, asked through a
-/// local request that does not exist yet. Local writes remain available;
+/// A foreground process has no transport identity of its own: no store a
+/// faculty opens binds, dials or discovers. A store opened for a pile asks
+/// the pile's owner -- the process that holds the node's network identity --
+/// to acquire an exact miss, over the owner's local socket for that pile
+/// ([`triblespace_net::peer::Leech::delegating`], [`triblespace_net::owner`]):
+/// the owner lands the verified bytes in the pile, or says that its completed
+/// lookup found no provider among the peers it names. When no owner answers,
+/// the miss is `owner unavailable`, never "no provider". A store opened
+/// [`Storage::shared_local`] stays resident-only
+/// ([`triblespace_net::peer::Leech::local`]). Local writes remain available;
 /// foreground operations never serve the pile's resident inventory or
 /// activate collection replication.
 pub type FacultyStore = triblespace_net::peer::Leech<Pile>;
@@ -134,7 +139,8 @@ mod workspace_freshness_tests;
 /// A one-shot caller uses [`Self::new`]: each operation opens and closes its
 /// pile, reporting close errors before returning. A long-lived application
 /// uses [`Self::shared`] and passes clones to its faculties. Those clones
-/// share one resident-only leech, pile indexes and I/O runtime, not collection views or
+/// share one leech (asking the pile's owner on a miss, or resident-only for
+/// [`Self::shared_local`]), pile indexes and I/O runtime, not collection views or
 /// snapshots. Construction and tool discovery perform no I/O in either case.
 ///
 /// A shared owner must call [`Self::close`] (or [`Self::finish`]) at shutdown
@@ -149,6 +155,9 @@ pub struct Storage {
     workspace: Option<Arc<crate::workspace::Workspace>>,
     expected_signer: Option<VerifyingKey>,
     local_only: bool,
+    /// Where the pile's owner listens, when not at
+    /// [`triblespace_net::owner::socket_path`] of the pile.
+    owner_socket: Option<PathBuf>,
     shared: Option<Arc<Mutex<Option<Session>>>>,
     protected_access: Option<Arc<ProtectedResolver>>,
 }
@@ -245,6 +254,7 @@ impl Storage {
             workspace: None,
             expected_signer: None,
             local_only: false,
+            owner_socket: None,
             shared: None,
             protected_access: None,
         }
@@ -261,6 +271,7 @@ impl Storage {
             workspace: None,
             expected_signer: None,
             local_only: false,
+            owner_socket: None,
             shared: Some(Arc::new(Mutex::new(None))),
             protected_access: None,
         }
@@ -268,6 +279,14 @@ impl Storage {
 
     pub fn path(&self) -> &Path {
         &self.pile
+    }
+
+    /// Ask the pile's owner at `socket` rather than at the pile's default
+    /// owner socket ([`triblespace_net::owner::socket_path`]); for an owner
+    /// that serves a scratch pile at a scratch socket.
+    pub fn with_owner_socket(mut self, socket: PathBuf) -> Self {
+        self.owner_socket = Some(socket);
+        self
     }
 
     pub fn with_protected_access(mut self, resolver: Arc<ProtectedResolver>) -> Self {
@@ -285,11 +304,10 @@ impl Storage {
     }
 
     /// One resident-only application owner: its leech never starts a host,
-    /// dials, or discovers. Exact missing bytes are missing at once, so a
-    /// partial read names them unread; neither an absent daemon nor ambient
-    /// discovery is treated as network consent. Every owner is resident-only
-    /// today ([`FacultyStore`]); this one stays so when a pile owner's local
-    /// acquisition path exists.
+    /// dials, or discovers, and does not ask the pile's owner either. Exact
+    /// missing bytes are missing at once, so a partial read names them
+    /// unread; neither an absent daemon nor ambient discovery is treated as
+    /// network consent.
     pub fn shared_local(pile: PathBuf, key: Option<PathBuf>) -> Self {
         let mut storage = Self::shared(pile, key);
         storage.local_only = true;
@@ -297,7 +315,22 @@ impl Storage {
     }
 
     fn open_owned_store(&self, host: VerifyingKey) -> Result<FacultyStore> {
-        open_store_as(&self.pile, host)
+        let pile = open_pile_strict_as(&self.pile, host)?;
+        self.store_over(pile)
+    }
+
+    /// This owner's store over `pile`: resident-only for
+    /// [`shared_local`](Self::shared_local), otherwise asking the pile's
+    /// owner on a miss.
+    fn store_over(&self, pile: Pile) -> Result<FacultyStore> {
+        if self.local_only {
+            return Ok(FacultyStore::local(pile));
+        }
+        #[cfg(unix)]
+        if let Some(socket) = &self.owner_socket {
+            return Ok(FacultyStore::delegating_at(pile, &self.pile, socket));
+        }
+        foreground_store(pile, &self.pile)
     }
 
     pub fn key_path(&self) -> Option<&Path> {
@@ -425,9 +458,10 @@ impl Storage {
         Ok(signer)
     }
 
-    /// Borrow a resident-only store opened as the typed ML-DSA-44 node key
-    /// for one operation. The store believes that key's keyed ATTACHes and no
-    /// other key's, and it never starts a host, dials or discovers. One-shot
+    /// Borrow a store opened as the typed ML-DSA-44 node key for one
+    /// operation. The store believes that key's keyed ATTACHes and no other
+    /// key's; it never starts a host, dials or discovers, and asks the pile's
+    /// owner on a miss as every foreground store does ([`FacultyStore`]). One-shot
     /// storage only: a shared owner, a pinned workspace or an expected legacy
     /// signer is refused, as is a legacy key.
     pub fn with_keyed_store<T>(
@@ -465,7 +499,7 @@ impl Storage {
             Pile::open_as_keyed(&self.pile, host)
                 .with_context(|| format!("open pile {}", self.pile.display()))?,
         )?;
-        let mut store = FacultyStore::local(pile);
+        let mut store = self.store_over(pile)?;
         let result = operation(&mut store, &signer, &runtime);
         finish_close(result, store.close().context("close keyed faculty store"))
     }
@@ -931,9 +965,17 @@ pub type Unreadable<'a> = dyn Fn(&anyhow::Error) -> Option<String> + 'a;
 /// read it makes. Exactly two kinds of error may leave a payload out:
 ///
 /// - a missing blob whose acquisition was attempted and lost, reported as
-///   `no provider` (from a store that asks other holders),
-///   `not resident` (from one that answers from its own blobs alone, which
-///   says nothing of other holders) or `acquisition failed: <cause>`;
+///   `no provider` (from a store that asks other holders; one that asks the
+///   pile's owner names the peers the owner's completed lookup contacted),
+///   `owner unavailable: <cause>` (no owner answered, so nothing was looked
+///   up), `not resident` (from a store that answers from its own blobs
+///   alone, which says nothing of other holders) or
+///   `acquisition failed: <cause>`;
+///   A reader that itself acquires on a miss reports a lost acquisition
+///   with the live backend's own text (`owner unavailable: <cause>`,
+///   `acquisition failed: <cause>`); a closure that propagates such an
+///   error instead of asking fails the presentation, as nothing names the
+///   blob to acquire again;
 /// - bytes that cannot be decoded as the payload's encoding, reported as
 ///   `undecodable: <cause>`.
 ///
@@ -970,6 +1012,14 @@ where
             .find_map(|error| error.downcast_ref::<anybytes::view::ViewError>())
             .map(|error| format!("undecodable: {error}"))
     };
+    // A reader that acquires on a miss already asked and lost: the owner
+    // was unavailable or reported a failure, in its own labelled words.
+    let lost_by_reader = |error: &anyhow::Error| {
+        let error: &(dyn std::error::Error + 'static) = error.as_ref();
+        triblespace::core::repo::recovery_chain(error)
+            .find_map(|error| error.downcast_ref::<triblespace_net::peer::PeerAcquireError>())
+            .map(ToString::to_string)
+    };
     // Why each blob whose acquisition was attempted and lost is absent.
     let mut lost = BTreeMap::new();
     let mut reader = snapshot.clone();
@@ -980,7 +1030,7 @@ where
                 pending.borrow_mut().insert(handle);
                 "acquisition pending".to_owned()
             })),
-            None => undecodable(error),
+            None => lost_by_reader(error).or_else(|| undecodable(error)),
         });
         let mut pending = pending.into_inner();
         match result {
@@ -1003,18 +1053,26 @@ where
                     hex::encode(handle.raw)
                 );
             }
+            // A store that asks an owner knows more than its result: whether
+            // the owner was there at all, and whom its lookup contacted.
             match store.acquire(handle).await {
                 Ok(Some(_)) => arrived = true,
                 Ok(None) => {
-                    let reason = if store.acquires_remotely() {
-                        "no provider"
-                    } else {
-                        "not resident, and this process fetches nothing from elsewhere"
-                    };
-                    lost.insert(handle, reason.to_owned());
+                    let reason = store.explain_miss(handle).unwrap_or_else(|| {
+                        if store.acquires_remotely() {
+                            "no provider".to_owned()
+                        } else {
+                            "not resident, and this process fetches nothing from elsewhere"
+                                .to_owned()
+                        }
+                    });
+                    lost.insert(handle, reason);
                 }
                 Err(error) => {
-                    lost.insert(handle, format!("acquisition failed: {error}"));
+                    let reason = store
+                        .explain_miss(handle)
+                        .unwrap_or_else(|| format!("acquisition failed: {error}"));
+                    lost.insert(handle, reason);
                 }
             }
         }
@@ -1029,18 +1087,33 @@ where
 /// reader that holds no key; anything that publishes or reads through merges
 /// opens with [`open_store_as`].
 ///
-/// The store is resident-only ([`FacultyStore`]): this process has no
-/// transport identity, and a miss is missing at once.
+/// This process has no transport identity: a miss is asked of the pile's
+/// owner, or is `owner unavailable` ([`FacultyStore`]).
 pub fn open_store(path: &Path) -> Result<FacultyStore> {
-    Ok(FacultyStore::local(open_pile_strict(path)?))
+    foreground_store(open_pile_strict(path)?, path)
+}
+
+/// A foreground store over `pile`, opened from `path`, that asks the pile's
+/// owner to acquire what is not here. It mints no endpoint.
+fn foreground_store(pile: Pile, path: &Path) -> Result<FacultyStore> {
+    #[cfg(unix)]
+    {
+        FacultyStore::delegating(pile, path)
+            .with_context(|| format!("name the owner socket of {}", path.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(FacultyStore::local(pile))
+    }
 }
 
 /// [`open_store`] as `host`, the durable key the caller signs with: the fold
 /// believes the MERGEs `host` signed and no other key's, so the caller's own
-/// carries are believed and its reads attach its own merges. Resident-only,
-/// as [`open_store`].
+/// carries are believed and its reads attach its own merges. A miss is asked
+/// of the pile's owner, as in [`open_store`].
 pub fn open_store_as(path: &Path, host: VerifyingKey) -> Result<FacultyStore> {
-    Ok(FacultyStore::local(open_pile_strict_as(path, host)?))
+    foreground_store(open_pile_strict_as(path, host)?, path)
 }
 
 /// Open the explicitly configured Secrets policy boundary for publication.
@@ -1729,8 +1802,8 @@ pub fn load_signer(pile: &Path, explicit: Option<&Path>) -> Result<SigningKey> {
 pub enum NodeSigner {
     /// An untyped legacy Ed25519 seed: every faculty's existing path.
     Legacy(SigningKey),
-    /// A typed ML-DSA-44 key: a resident-only store opened as its handle,
-    /// for keyed reads and keyed attachment upkeep.
+    /// A typed ML-DSA-44 key: a foreground store opened as its handle, for
+    /// keyed reads and keyed attachment upkeep.
     Keyed(Signer),
 }
 

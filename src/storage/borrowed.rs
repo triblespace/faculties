@@ -217,6 +217,17 @@ impl AsyncBlobStoreAcquire for BorrowedStore {
     fn acquires_remotely(&self) -> bool {
         self.remote
     }
+
+    /// The borrowed owner's store kept the reason its owner gave.
+    fn explain_miss(&self, handle: Inline<Handle<UnknownBlob>>) -> Option<String> {
+        // Not a counted store operation: the reason is bookkeeping, read
+        // after the acquisition it explains.
+        borrow(&self.storage, &self.control(), |store, _, _| {
+            Ok(store.explain_miss(handle))
+        })
+        .ok()
+        .flatten()
+    }
 }
 
 impl FacultyAccess for BorrowedStore {
