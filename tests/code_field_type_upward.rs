@@ -59,6 +59,14 @@ mod upward {
         "A8545D8F224EB423F2220E2D5F266070" as uml_composes: inlineencodings::GenId;
         /// General non-field UML dependency (`?src_item @uml_uses ?dst_item`, e.g. impl/fn referencing a type).
         "E8B91F48F114E182BDF61E42BA572A97" as uml_uses: inlineencodings::GenId;
+        /// Staged intermediate: placement in selected scan (`?pl @pl_in_scope ?scope`).
+        "11538BB3E49F112F3D457B53573F11E5" as pl_in_scope: inlineencodings::GenId;
+        /// Staged intermediate: resolved type occurrence -> declaration (`?occ @resolved_binds ?decl`).
+        "EF7E04E17B30ECA1E318FF1B7D11E293" as resolved_binds: inlineencodings::GenId;
+        /// Staged intermediate: declaration -> item in selected scan (`?decl @decl_item ?item`).
+        "986CCE37DE693BFD187735955E230363" as decl_item: inlineencodings::GenId;
+        /// Staged intermediate: item -> referenced in-revision type item (`?src @item_type_ref ?dst`).
+        "634656ED82B2552D6E7FD5BF9EF8A922" as item_type_ref: inlineencodings::GenId;
     }
 }
 
@@ -583,6 +591,7 @@ fn build_scan_bridges(facts: &TribleSet, scan: Id) -> TribleSet {
     }
 
     let role_def = code::text_handle("definition");
+    let role_type = code::text_handle("type");
     for (&unit, pls) in &placements_by_unit {
         for (occ, range, role) in find!(
             (occ: Id, range: code::SpanValue, role: code::TextHandle),
@@ -593,13 +602,18 @@ fn build_scan_bridges(facts: &TribleSet, scan: Id) -> TribleSet {
                 attrs::role: ?role,
             }])
         ) {
+            if role != role_def && role != role_type {
+                continue;
+            }
             let occ_span = code::span_parts(range);
-            if let Some((pl, _)) = pls
+            let enclosing_pl = pls
                 .iter()
                 .filter(|(_, pspan)| contains_span(*pspan, occ_span))
                 .min_by_key(|(_, pspan)| span_size(*pspan))
-            {
-                let frag = entity! { ExclusiveId::force_ref(pl) @ upward::encloses_occ: &occ };
+                .map(|(pl, _)| *pl);
+
+            if let Some(pl) = enclosing_pl {
+                let frag = entity! { ExclusiveId::force_ref(&pl) @ upward::encloses_occ: &occ };
                 out += frag.into_parts().1;
 
                 if role == role_def {
@@ -607,7 +621,7 @@ fn build_scan_bridges(facts: &TribleSet, scan: Id) -> TribleSet {
                         find!((decl: Id), pattern!(facts, [{ occ @ attrs::binds: ?decl }]))
                     {
                         let frag =
-                            entity! { ExclusiveId::force_ref(pl) @ upward::defines_decl: &decl };
+                            entity! { ExclusiveId::force_ref(&pl) @ upward::defines_decl: &decl };
                         out += frag.into_parts().1;
                     }
                 }
@@ -630,6 +644,17 @@ fn build_scan_bridges(facts: &TribleSet, scan: Id) -> TribleSet {
                     let frag =
                         entity! { ExclusiveId::force_ref(&bind) @ upward::binding_valid_in: &scan };
                     out += frag.into_parts().1;
+                    if role == role_def {
+                        if let Some(pl) = enclosing_pl {
+                            for (decl,) in find!(
+                                (decl: Id),
+                                pattern!(facts, [{ bind @ attrs::binds: ?decl }])
+                            ) {
+                                let frag = entity! { ExclusiveId::force_ref(&pl) @ upward::defines_decl: &decl };
+                                out += frag.into_parts().1;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -642,17 +667,7 @@ fn run_btree_and_uml_upward_compiler(
     facts: &TribleSet,
     scan: Id,
 ) -> (TribleSet, TerminationVerdict) {
-    let h_struct = code::text_handle("struct");
-    let h_enum = code::text_handle("enum");
-    let h_union = code::text_handle("union");
-    let h_type = code::text_handle("type");
-    let h_impl = code::text_handle("impl");
-    let h_fn = code::text_handle("fn");
-    let h_role_type = code::text_handle("type");
-    let h_btreemap = code::text_handle("BTreeMap");
-    let h_btreeset = code::text_handle("BTreeSet");
-
-    let aliases = [
+    let mut aliases: Vec<(&str, Id)> = vec![
         ("holds", attrs::holds.id()),
         ("extractor", attrs::extractor.id()),
         ("unit", attrs::unit.id()),
@@ -666,310 +681,262 @@ fn run_btree_and_uml_upward_compiler(
         ("tag", metadata::tag.id()),
         ("selected", upward::selected.id()),
         ("unit_in_scope", upward::unit_in_scope.id()),
+        ("pl_in_scope", upward::pl_in_scope.id()),
         ("encloses_occ", upward::encloses_occ.id()),
         ("defines_decl", upward::defines_decl.id()),
         ("binding_valid_in", upward::binding_valid_in.id()),
+        ("resolved_binds", upward::resolved_binds.id()),
+        ("decl_item", upward::decl_item.id()),
+        ("item_type_ref", upward::item_type_ref.id()),
         ("structural_type_edge", upward::structural_type_edge.id()),
         ("holds_btree_direct", upward::holds_btree_direct.id()),
         ("aliases_btree_direct", upward::aliases_btree_direct.id()),
         ("holds_btree", upward::holds_btree.id()),
         ("uml_composes", upward::uml_composes.id()),
         ("uml_uses", upward::uml_uses.id()),
-        ("KIND_DECL", KIND_DECLARATION),
-        ("V2", EXTRACTOR_RUST_SYN_V2),
     ];
+    for var_name in [
+        "scan",
+        "scope",
+        "u",
+        "pl",
+        "it",
+        "k_field",
+        "k_type",
+        "k_use",
+        "bt",
+        "v2",
+        "rt",
+        "kind_decl",
+        "src",
+        "dst",
+        "occ",
+        "decl",
+        "bind",
+        "outer",
+        "inner",
+    ] {
+        aliases.push((var_name, *ufoid()));
+    }
 
-    let hex = |h: code::TextHandle| hex::encode(h.raw);
-    let rule_src = format!(
-        r#"
-// U1: Units in selected scan that carry the rust-syn-v2 coverage mark.
-when {{
-    ?scan selected ?scope,
-    ?scan holds ?u,
-    ?u extractor V2,
-}} emit {{
-    ?u unit_in_scope ?scope,
-}}
+    let mut rule_src = String::new();
+    let mut emit_rule = |literals: &[&str], matches: &[&str], emits: &[&str]| {
+        let rid = *ufoid();
+        rule_src.push_str(&format!("rule id\"{rid:x}\" {{\n  operation POSITIVE;\n"));
+        for lit in literals {
+            rule_src.push_str(&format!("  literal {lit};\n"));
+        }
+        for m in matches {
+            let cid = *ufoid();
+            rule_src.push_str(&format!("  matches id\"{cid:x}\" {m};\n"));
+        }
+        for e in emits {
+            let cid = *ufoid();
+            rule_src.push_str(&format!("  emits id\"{cid:x}\" {e};\n"));
+        }
+        rule_src.push_str("}\n");
+    };
 
-// U2: Direct BTreeMap/BTreeSet in struct/enum/union fields.
-when {{
-    ?u unit_in_scope ?scope,
-    ?pl unit ?u,
-    ?pl item ?it,
-    ?it kind h"{h_struct}",
-    ?it field_type h"{h_btreemap}",
-}} emit {{
-    ?it holds_btree_direct h"{h_btreemap}",
-}}
-when {{
-    ?u unit_in_scope ?scope,
-    ?pl unit ?u,
-    ?pl item ?it,
-    ?it kind h"{h_struct}",
-    ?it field_type h"{h_btreeset}",
-}} emit {{
-    ?it holds_btree_direct h"{h_btreeset}",
-}}
-when {{
-    ?u unit_in_scope ?scope,
-    ?pl unit ?u,
-    ?pl item ?it,
-    ?it kind h"{h_enum}",
-    ?it field_type h"{h_btreemap}",
-}} emit {{
-    ?it holds_btree_direct h"{h_btreemap}",
-}}
-when {{
-    ?u unit_in_scope ?scope,
-    ?pl unit ?u,
-    ?pl item ?it,
-    ?it kind h"{h_enum}",
-    ?it field_type h"{h_btreeset}",
-}} emit {{
-    ?it holds_btree_direct h"{h_btreeset}",
-}}
-when {{
-    ?u unit_in_scope ?scope,
-    ?pl unit ?u,
-    ?pl item ?it,
-    ?it kind h"{h_union}",
-    ?it field_type h"{h_btreemap}",
-}} emit {{
-    ?it holds_btree_direct h"{h_btreemap}",
-}}
-when {{
-    ?u unit_in_scope ?scope,
-    ?pl unit ?u,
-    ?pl item ?it,
-    ?it kind h"{h_union}",
-    ?it field_type h"{h_btreeset}",
-}} emit {{
-    ?it holds_btree_direct h"{h_btreeset}",
-}}
+    let v2_lit = format!("?v2 genid(id\"{:x}\")", EXTRACTOR_RUST_SYN_V2);
+    let kind_decl_lit = format!("?kind_decl genid(id\"{:x}\")", KIND_DECLARATION);
 
-// U3: Direct BTreeMap/BTreeSet on type alias RHS.
-when {{
-    ?u unit_in_scope ?scope,
-    ?pl unit ?u,
-    ?pl item ?it,
-    ?it kind h"{h_type}",
-    ?it alias_type h"{h_btreemap}",
-}} emit {{
-    ?it aliases_btree_direct h"{h_btreemap}",
-}}
-when {{
-    ?u unit_in_scope ?scope,
-    ?pl unit ?u,
-    ?pl item ?it,
-    ?it kind h"{h_type}",
-    ?it alias_type h"{h_btreeset}",
-}} emit {{
-    ?it aliases_btree_direct h"{h_btreeset}",
-}}
-
-// U4: Resolved structural type edges (own-file binds AND scan-valid KIND_BINDING)
-//     from struct/enum/union fields and type alias RHSs.
-when {{
-    ?u1 unit_in_scope ?scope,
-    ?u2 unit_in_scope ?scope,
-    ?pl1 unit ?u1,
-    ?pl1 item ?src,
-    ?src kind h"{h_struct}",
-    ?pl1 encloses_occ ?occ,
-    ?occ role h"{h_role_type}",
-    ?occ binds ?decl,
-    ?decl tag KIND_DECL,
-    ?pl2 defines_decl ?decl,
-    ?pl2 unit ?u2,
-    ?pl2 item ?dst,
-}} emit {{
-    ?src structural_type_edge ?dst,
-    ?src uml_composes ?dst,
-}}
-when {{
-    ?scan selected ?scope,
-    ?u1 unit_in_scope ?scope,
-    ?u2 unit_in_scope ?scope,
-    ?pl1 unit ?u1,
-    ?pl1 item ?src,
-    ?src kind h"{h_struct}",
-    ?pl1 encloses_occ ?occ,
-    ?occ role h"{h_role_type}",
-    ?bind occurrence ?occ,
-    ?bind binding_valid_in ?scan,
-    ?bind binds ?decl,
-    ?decl tag KIND_DECL,
-    ?pl2 defines_decl ?decl,
-    ?pl2 unit ?u2,
-    ?pl2 item ?dst,
-}} emit {{
-    ?src structural_type_edge ?dst,
-    ?src uml_composes ?dst,
-}}
-when {{
-    ?u1 unit_in_scope ?scope,
-    ?u2 unit_in_scope ?scope,
-    ?pl1 unit ?u1,
-    ?pl1 item ?src,
-    ?src kind h"{h_enum}",
-    ?pl1 encloses_occ ?occ,
-    ?occ role h"{h_role_type}",
-    ?occ binds ?decl,
-    ?decl tag KIND_DECL,
-    ?pl2 defines_decl ?decl,
-    ?pl2 unit ?u2,
-    ?pl2 item ?dst,
-}} emit {{
-    ?src structural_type_edge ?dst,
-    ?src uml_composes ?dst,
-}}
-when {{
-    ?scan selected ?scope,
-    ?u1 unit_in_scope ?scope,
-    ?u2 unit_in_scope ?scope,
-    ?pl1 unit ?u1,
-    ?pl1 item ?src,
-    ?src kind h"{h_enum}",
-    ?pl1 encloses_occ ?occ,
-    ?occ role h"{h_role_type}",
-    ?bind occurrence ?occ,
-    ?bind binding_valid_in ?scan,
-    ?bind binds ?decl,
-    ?decl tag KIND_DECL,
-    ?pl2 defines_decl ?decl,
-    ?pl2 unit ?u2,
-    ?pl2 item ?dst,
-}} emit {{
-    ?src structural_type_edge ?dst,
-    ?src uml_composes ?dst,
-}}
-when {{
-    ?u1 unit_in_scope ?scope,
-    ?u2 unit_in_scope ?scope,
-    ?pl1 unit ?u1,
-    ?pl1 item ?src,
-    ?src kind h"{h_type}",
-    ?pl1 encloses_occ ?occ,
-    ?occ role h"{h_role_type}",
-    ?occ binds ?decl,
-    ?decl tag KIND_DECL,
-    ?pl2 defines_decl ?decl,
-    ?pl2 unit ?u2,
-    ?pl2 item ?dst,
-}} emit {{
-    ?src structural_type_edge ?dst,
-}}
-when {{
-    ?scan selected ?scope,
-    ?u1 unit_in_scope ?scope,
-    ?u2 unit_in_scope ?scope,
-    ?pl1 unit ?u1,
-    ?pl1 item ?src,
-    ?src kind h"{h_type}",
-    ?pl1 encloses_occ ?occ,
-    ?occ role h"{h_role_type}",
-    ?bind occurrence ?occ,
-    ?bind binding_valid_in ?scan,
-    ?bind binds ?decl,
-    ?decl tag KIND_DECL,
-    ?pl2 defines_decl ?decl,
-    ?pl2 unit ?u2,
-    ?pl2 item ?dst,
-}} emit {{
-    ?src structural_type_edge ?dst,
-}}
-
-// U5: Non-field UML dependency (impl or fn referencing a type).
-when {{
-    ?scan selected ?scope,
-    ?u1 unit_in_scope ?scope,
-    ?u2 unit_in_scope ?scope,
-    ?pl1 unit ?u1,
-    ?pl1 item ?src,
-    ?src kind h"{h_fn}",
-    ?pl1 encloses_occ ?occ,
-    ?occ role h"{h_role_type}",
-    ?bind occurrence ?occ,
-    ?bind binding_valid_in ?scan,
-    ?bind binds ?decl,
-    ?decl tag KIND_DECL,
-    ?pl2 defines_decl ?decl,
-    ?pl2 unit ?u2,
-    ?pl2 item ?dst,
-}} emit {{
-    ?src uml_uses ?dst,
-}}
-when {{
-    ?scan selected ?scope,
-    ?u1 unit_in_scope ?scope,
-    ?u2 unit_in_scope ?scope,
-    ?pl1 unit ?u1,
-    ?pl1 item ?src,
-    ?src kind h"{h_impl}",
-    ?pl1 encloses_occ ?occ,
-    ?occ role h"{h_role_type}",
-    ?bind occurrence ?occ,
-    ?bind binding_valid_in ?scan,
-    ?bind binds ?decl,
-    ?decl tag KIND_DECL,
-    ?pl2 defines_decl ?decl,
-    ?pl2 unit ?u2,
-    ?pl2 item ?dst,
-}} emit {{
-    ?src uml_uses ?dst,
-}}
-
-// U6: Transitive BTree* containment across fields and type aliases.
-when {{
-    ?it holds_btree_direct ?bt,
-}} emit {{
-    ?it holds_btree ?bt,
-}}
-when {{
-    ?it aliases_btree_direct ?bt,
-}} emit {{
-    ?it holds_btree ?bt,
-}}
-when {{
-    ?outer structural_type_edge ?inner,
-    ?inner holds_btree ?bt,
-}} emit {{
-    ?outer holds_btree ?bt,
-}}
-"#,
-        h_struct = hex(h_struct),
-        h_enum = hex(h_enum),
-        h_union = hex(h_union),
-        h_type = hex(h_type),
-        h_impl = hex(h_impl),
-        h_fn = hex(h_fn),
-        h_role_type = hex(h_role_type),
-        h_btreemap = hex(h_btreemap),
-        h_btreeset = hex(h_btreeset),
+    // R1: Units in selected scan carrying the rust-syn-v2 coverage mark.
+    emit_rule(
+        &[&v2_lit],
+        &[
+            "(?scan @selected ?scope)",
+            "(?scan @holds ?u)",
+            "(?u @extractor ?v2)",
+        ],
+        &["(?u @unit_in_scope ?scope)"],
     );
 
+    // R2: Placements in selected scan.
+    emit_rule(
+        &[],
+        &["(?u @unit_in_scope ?scope)", "(?pl @unit ?u)"],
+        &["(?pl @pl_in_scope ?scope)"],
+    );
+
+    // R3a/b: Collapse own-file binds and scan-valid KIND_BINDING for `role: "type"`
+    // occurrences into one binary relation `(?occ @resolved_binds ?decl)`.
+    emit_rule(
+        &["?rt utf8(\"type\")"],
+        &[
+            "(?pl @pl_in_scope ?scope)",
+            "(?pl @encloses_occ ?occ)",
+            "(?occ @role ?rt)",
+            "(?occ @binds ?decl)",
+        ],
+        &["(?occ @resolved_binds ?decl)"],
+    );
+    emit_rule(
+        &["?rt utf8(\"type\")"],
+        &[
+            "(?scan @selected ?scope)",
+            "(?bind @binding_valid_in ?scan)",
+            "(?bind @occurrence ?occ)",
+            "(?occ @role ?rt)",
+            "(?bind @binds ?decl)",
+        ],
+        &["(?occ @resolved_binds ?decl)"],
+    );
+
+    // R4: Map each in-scan KIND_DECLARATION to its defining KIND_ITEM.
+    emit_rule(
+        &[&kind_decl_lit],
+        &[
+            "(?pl @pl_in_scope ?scope)",
+            "(?pl @defines_decl ?decl)",
+            "(?decl @tag ?kind_decl)",
+            "(?pl @item ?dst)",
+        ],
+        &["(?decl @decl_item ?dst)"],
+    );
+
+    // R5: Item-to-item type reference across the selected scan (5-clause staged join).
+    emit_rule(
+        &[],
+        &[
+            "(?pl @pl_in_scope ?scope)",
+            "(?pl @item ?src)",
+            "(?pl @encloses_occ ?occ)",
+            "(?occ @resolved_binds ?decl)",
+            "(?decl @decl_item ?dst)",
+        ],
+        &["(?src @item_type_ref ?dst)"],
+    );
+
+    // R6/R7/R8: Classify item_type_ref by source item kind into UML composition,
+    // structural alias/field containment, and non-field uses.
+    emit_rule(
+        &[
+            "?k_field utf8(\"struct\")",
+            "?k_field utf8(\"enum\")",
+            "?k_field utf8(\"union\")",
+        ],
+        &["(?src @item_type_ref ?dst)", "(?src @kind ?k_field)"],
+        &[
+            "(?src @structural_type_edge ?dst)",
+            "(?src @uml_composes ?dst)",
+        ],
+    );
+    emit_rule(
+        &["?k_type utf8(\"type\")"],
+        &["(?src @item_type_ref ?dst)", "(?src @kind ?k_type)"],
+        &["(?src @structural_type_edge ?dst)"],
+    );
+    emit_rule(
+        &["?k_use utf8(\"fn\")", "?k_use utf8(\"impl\")"],
+        &["(?src @item_type_ref ?dst)", "(?src @kind ?k_use)"],
+        &["(?src @uml_uses ?dst)"],
+    );
+
+    // R9a: Direct BTreeMap/BTreeSet in struct/enum/union fields.
+    emit_rule(
+        &[
+            "?k_field utf8(\"struct\")",
+            "?k_field utf8(\"enum\")",
+            "?k_field utf8(\"union\")",
+            "?bt utf8(\"BTreeMap\")",
+            "?bt utf8(\"BTreeSet\")",
+        ],
+        &[
+            "(?pl @pl_in_scope ?scope)",
+            "(?pl @item ?it)",
+            "(?it @kind ?k_field)",
+            "(?it @field_type ?bt)",
+        ],
+        &["(?it @holds_btree_direct ?bt)"],
+    );
+
+    // R9b: Direct BTreeMap/BTreeSet on type alias RHS.
+    emit_rule(
+        &[
+            "?k_type utf8(\"type\")",
+            "?bt utf8(\"BTreeMap\")",
+            "?bt utf8(\"BTreeSet\")",
+        ],
+        &[
+            "(?pl @pl_in_scope ?scope)",
+            "(?pl @item ?it)",
+            "(?it @kind ?k_type)",
+            "(?it @alias_type ?bt)",
+        ],
+        &["(?it @aliases_btree_direct ?bt)"],
+    );
+
+    // R10: Transitive BTree* containment across fields and type aliases.
+    emit_rule(
+        &[],
+        &["(?it @holds_btree_direct ?bt)"],
+        &["(?it @holds_btree ?bt)"],
+    );
+    emit_rule(
+        &[],
+        &["(?it @aliases_btree_direct ?bt)"],
+        &["(?it @holds_btree ?bt)"],
+    );
+    emit_rule(
+        &[],
+        &[
+            "(?outer @structural_type_edge ?inner)",
+            "(?inner @holds_btree ?bt)",
+        ],
+        &["(?outer @holds_btree ?bt)"],
+    );
+
+    let t0 = std::time::Instant::now();
     let (rule_facts, rule_revs) = parse_rules(&aliases, &rule_src);
     let report =
         analyze(&rule_facts, rule_revs.iter().copied()).expect("static analysis of upward rules");
     let verdict = report.termination.clone();
+    let t_analyze = t0.elapsed();
 
     let scope = *ufoid();
+    let t1 = std::time::Instant::now();
     let bridges = build_scan_bridges(facts, scan);
+    let t_bridges = t1.elapsed();
     let select_facts = entity! { ExclusiveId::force_ref(&scan) @ upward::selected: &scope }
         .into_parts()
         .1;
+    eprintln!(
+        "[upward pre-advance] analyze={t_analyze:?} strata={} bridges={t_bridges:?} bridge_facts={}",
+        report.strata.len(),
+        bridges.len()
+    );
 
+    // Execute stratum-by-stratum using the topological Tarjan SCC order from
+    // `reactive::analysis::analyze`, avoiding round-robin Batch::new churn across
+    // unrelated strata on large (1.5M+ trible) fact sets.
+    let t2 = std::time::Instant::now();
     let mut env = Environment::new();
     env.extend(facts);
     env.extend(&rule_facts);
     env.extend(&bridges);
     env.extend(&select_facts);
-    env.select(rule_revs);
-    let advance = env.advance(100_000).expect("advance upward compiler");
-    assert_eq!(
-        advance.progress,
-        Progress::Quiescent,
-        "upward compiler must reach quiescence"
+    let mut total_firings = 0usize;
+    for (idx, stratum) in report.strata.iter().enumerate() {
+        let ts = std::time::Instant::now();
+        env.select(stratum.rules.iter().copied());
+        let advance = env.advance(1_000_000).expect("advance upward stratum");
+        assert_eq!(
+            advance.progress,
+            Progress::Quiescent,
+            "upward compiler stratum {idx} must reach quiescence"
+        );
+        total_firings += advance.firings.len();
+        eprintln!(
+            "  stratum {idx} (rules={}): firings={} elapsed={:?}",
+            stratum.rules.len(),
+            advance.firings.len(),
+            ts.elapsed()
+        );
+    }
+    let t_advance = t2.elapsed();
+    eprintln!(
+        "[upward timings] total_firings={total_firings} advance={t_advance:?} derived_facts={}",
+        env.facts().len()
     );
     (env.facts().clone(), verdict)
 }
@@ -1146,6 +1113,7 @@ fn collect_rs_files(root: &Path, base: &Path, out: &mut Vec<(String, Vec<u8>)>) 
 }
 
 #[test]
+#[ignore = "real triblespace-core workspace audit; run explicitly with -- --ignored --nocapture"]
 fn triblespace_core_real_btree_upward_audit() {
     let repo_root =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../triblespace-rs/triblespace-core");
@@ -1161,7 +1129,14 @@ fn triblespace_core_real_btree_upward_audit() {
     }
     assert!(files.len() > 20, "expected real triblespace-core sources");
 
+    let t_stage = std::time::Instant::now();
     let staged = stage_files("triblespace-core", "workspace", &files);
+    eprintln!(
+        "[triblespace-core stage_files] files={} facts={} elapsed={:?}",
+        files.len(),
+        staged.facts.len(),
+        t_stage.elapsed()
+    );
     let (derived, verdict) = run_btree_and_uml_upward_compiler(&staged.facts, staged.scan);
     assert!(matches!(
         verdict,

@@ -24,8 +24,8 @@ use triblespace::prelude::*;
 
 use crate::code::{self, extract, git, ingest, TextHandle};
 use crate::schemas::code::{
-    attrs, ItemKind, Language, EXTRACTOR_RUST_SYN_V1_NAME, KIND_REF_MARK, KIND_RESOLUTION,
-    KIND_SCAN, KIND_UNIT, RESOLVER_RUST_NAV_V1,
+    attrs, ItemKind, Language, EXTRACTOR_RUST_SYN_V2, EXTRACTOR_RUST_SYN_V2_NAME, KIND_REF_MARK,
+    KIND_RESOLUTION, KIND_SCAN, KIND_UNIT, RESOLVER_RUST_NAV_V1,
 };
 use crate::storage::{FactArchive, Storage};
 use triblespace::core::metadata;
@@ -417,7 +417,7 @@ impl Code {
         let reader = observed.snapshot();
         let mut texts = Texts::new(reader);
         let scans = select_scans(&facts, &mut texts, filter)?;
-        let provenance = provenance(&facts, &scans, &notes);
+        let provenance = provenance(&facts, &mut texts, &scans, &notes)?;
 
         let handle = code::text_handle(name);
         let mut hits = Vec::new();
@@ -471,7 +471,7 @@ impl Code {
         let reader = observed.snapshot();
         let mut texts = Texts::new(reader);
         let scans = select_scans(&facts, &mut texts, filter)?;
-        let provenance = provenance(&facts, &scans, &notes);
+        let provenance = provenance(&facts, &mut texts, &scans, &notes)?;
 
         let handle = code::text_handle(identifier);
         let mut hits = Vec::new();
@@ -510,7 +510,7 @@ impl Code {
         let reader = observed.snapshot();
         let mut texts = Texts::new(reader);
         let scans = select_scans(&facts, &mut texts, filter)?;
-        let provenance = provenance(&facts, &scans, &notes);
+        let provenance = provenance(&facts, &mut texts, &scans, &notes)?;
         let count = code::import_root_frequency(&facts, code::text_handle(root));
         Ok((count, provenance))
     }
@@ -528,7 +528,7 @@ impl Code {
         let mut texts = Texts::new(reader);
         let filter = Filter::default();
         let scans = select_scans(&facts, &mut texts, &filter)?;
-        let provenance = provenance(&facts, &scans, &notes);
+        let provenance = provenance(&facts, &mut texts, &scans, &notes)?;
 
         let item = resolve_item(&facts, &mut texts, &scans, selector)
             .map_err(|error| crate::storage::with_unread_notes(error, &notes))?;
@@ -589,7 +589,7 @@ impl Code {
         let reader = observed.snapshot();
         let mut texts = Texts::new(reader);
         let scans = select_scans(&facts, &mut texts, filter)?;
-        let provenance = provenance(&facts, &scans, &notes);
+        let provenance = provenance(&facts, &mut texts, &scans, &notes)?;
 
         let mut pairs: BTreeSet<(Id, Id, Id)> = BTreeSet::new();
         for (index, left_scan) in scans.iter().enumerate() {
@@ -723,13 +723,14 @@ impl Code {
                 kinds,
             });
         }
+        let extractor = scan_extractor_label(&facts, &mut texts, &scans)?;
         Ok(StatsReport {
             rows,
             provenance: Provenance {
                 scans,
                 units: total_units,
                 placements: total_placements,
-                extractor: EXTRACTOR_RUST_SYN_V1_NAME.to_owned(),
+                extractor,
                 notes,
             },
         })
@@ -973,6 +974,15 @@ where
         writer.stage_fragment(scan_fragment)?;
         scan
     };
+    if !exists!(
+        (),
+        pattern!(writer.published(), [{ scan @ attrs::extractor: &EXTRACTOR_RUST_SYN_V2 }])
+    ) && !exists!(
+        (),
+        pattern!(writer.staged(), [{ scan @ attrs::extractor: &EXTRACTOR_RUST_SYN_V2 }])
+    ) {
+        writer.stage_fragment(code::scan_extractor_mark(scan))?;
+    }
 
     // A ref is stamped onto its mark only when this scan is not already the
     // newest one marked with it, asked by scan id rather than a rebuilt mark
@@ -1056,6 +1066,7 @@ where
                 attrs::repo: repo_handle,
                 attrs::path: path_handle,
                 crate::schemas::files::file::content: content_handle,
+                attrs::extractor: &EXTRACTOR_RUST_SYN_V2,
             }])
         )
         .chain(find!(
@@ -1065,6 +1076,7 @@ where
                 attrs::repo: repo_handle,
                 attrs::path: path_handle,
                 crate::schemas::files::file::content: content_handle,
+                attrs::extractor: &EXTRACTOR_RUST_SYN_V2,
             }])
         ))
         .collect();
@@ -1366,24 +1378,44 @@ pub(crate) fn read_notes(unread: &Support, indexes: &[Support]) -> Vec<String> {
     notes
 }
 
+fn scan_extractor_label(
+    facts: &FactArchive,
+    texts: &mut Texts<'_>,
+    scans: &[ScanSummary],
+) -> Result<String> {
+    let mut names = BTreeSet::new();
+    for scan in scans {
+        for handle in code::scan_extractor_names(facts, scan.id) {
+            names.insert(texts.get(handle)?);
+        }
+    }
+    if names.is_empty() {
+        Ok(EXTRACTOR_RUST_SYN_V2_NAME.to_owned())
+    } else {
+        Ok(names.into_iter().collect::<Vec<_>>().join(", "))
+    }
+}
+
 pub(crate) fn provenance(
     facts: &FactArchive,
+    texts: &mut Texts<'_>,
     scans: &[ScanSummary],
     notes: &[String],
-) -> Provenance {
+) -> Result<Provenance> {
     let mut units = 0;
     let mut placements = 0;
     for scan in scans {
         units += code::units_in_scan(facts, scan.id).len();
         placements += code::placement_count_in_scan(facts, scan.id);
     }
-    Provenance {
+    let extractor = scan_extractor_label(facts, texts, scans)?;
+    Ok(Provenance {
         scans: scans.to_vec(),
         units,
         placements,
-        extractor: EXTRACTOR_RUST_SYN_V1_NAME.to_owned(),
+        extractor,
         notes: notes.to_vec(),
-    }
+    })
 }
 
 /// Assemble one display row for one surviving result.

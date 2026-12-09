@@ -131,6 +131,7 @@ struct Context<'a> {
 
 impl Context<'_> {
     /// Record one declaration and return its index, so children can name it.
+    #[allow(clippy::too_many_arguments)]
     fn record(
         &mut self,
         kind: ItemKind,
@@ -141,6 +142,8 @@ impl Context<'_> {
         span: proc_macro2::Span,
         anchor: proc_macro2::Span,
         parent: Option<usize>,
+        field_types: BTreeSet<String>,
+        alias_types: BTreeSet<String>,
     ) -> usize {
         let walked = walk(tokens);
         // Two spans, deliberately. `span` covers the whole item INCLUDING its
@@ -165,8 +168,8 @@ impl Context<'_> {
             doc: non_empty(doc),
             visibility,
             mentions: walked.mentions,
-            field_types: BTreeSet::new(),
-            alias_types: BTreeSet::new(),
+            field_types,
+            alias_types,
             span: (
                 declared as u64 + self.line_offset,
                 start.column as u64,
@@ -193,9 +196,15 @@ impl Context<'_> {
                     span,
                     spanned(&node.sig),
                     parent,
+                    BTreeSet::new(),
+                    BTreeSet::new(),
                 );
             }
             Item::Struct(node) => {
+                let mut bound = BTreeSet::new();
+                collect_generic_type_params(&node.generics, &mut bound);
+                let mut field_types = BTreeSet::new();
+                collect_fields_type_refs(&node.fields, &bound, &mut field_types);
                 self.record(
                     ItemKind::Struct,
                     Some(node.ident.to_string()),
@@ -205,9 +214,17 @@ impl Context<'_> {
                     span,
                     node.ident.span(),
                     parent,
+                    field_types,
+                    BTreeSet::new(),
                 );
             }
             Item::Enum(node) => {
+                let mut bound = BTreeSet::new();
+                collect_generic_type_params(&node.generics, &mut bound);
+                let mut field_types = BTreeSet::new();
+                for variant in &node.variants {
+                    collect_fields_type_refs(&variant.fields, &bound, &mut field_types);
+                }
                 self.record(
                     ItemKind::Enum,
                     Some(node.ident.to_string()),
@@ -217,9 +234,17 @@ impl Context<'_> {
                     span,
                     node.ident.span(),
                     parent,
+                    field_types,
+                    BTreeSet::new(),
                 );
             }
             Item::Union(node) => {
+                let mut bound = BTreeSet::new();
+                collect_generic_type_params(&node.generics, &mut bound);
+                let mut field_types = BTreeSet::new();
+                for field in &node.fields.named {
+                    collect_type_refs(&field.ty, &bound, &mut field_types);
+                }
                 self.record(
                     ItemKind::Union,
                     Some(node.ident.to_string()),
@@ -229,9 +254,15 @@ impl Context<'_> {
                     span,
                     node.ident.span(),
                     parent,
+                    field_types,
+                    BTreeSet::new(),
                 );
             }
             Item::Type(node) => {
+                let mut bound = BTreeSet::new();
+                collect_generic_type_params(&node.generics, &mut bound);
+                let mut alias_types = BTreeSet::new();
+                collect_type_refs(&node.ty, &bound, &mut alias_types);
                 self.record(
                     ItemKind::Type,
                     Some(node.ident.to_string()),
@@ -241,6 +272,8 @@ impl Context<'_> {
                     span,
                     node.ident.span(),
                     parent,
+                    BTreeSet::new(),
+                    alias_types,
                 );
             }
             Item::Const(node) => {
@@ -253,6 +286,8 @@ impl Context<'_> {
                     span,
                     node.ident.span(),
                     parent,
+                    BTreeSet::new(),
+                    BTreeSet::new(),
                 );
             }
             Item::Static(node) => {
@@ -265,6 +300,8 @@ impl Context<'_> {
                     span,
                     node.ident.span(),
                     parent,
+                    BTreeSet::new(),
+                    BTreeSet::new(),
                 );
             }
             Item::TraitAlias(node) => {
@@ -277,6 +314,8 @@ impl Context<'_> {
                     span,
                     node.ident.span(),
                     parent,
+                    BTreeSet::new(),
+                    BTreeSet::new(),
                 );
             }
             Item::ExternCrate(node) => {
@@ -289,6 +328,8 @@ impl Context<'_> {
                     span,
                     node.ident.span(),
                     parent,
+                    BTreeSet::new(),
+                    BTreeSet::new(),
                 );
             }
             Item::Use(node) => {
@@ -304,6 +345,8 @@ impl Context<'_> {
                     span,
                     spanned(&node.use_token),
                     parent,
+                    BTreeSet::new(),
+                    BTreeSet::new(),
                 );
             }
             Item::Macro(node) => {
@@ -316,6 +359,8 @@ impl Context<'_> {
                     span,
                     spanned(&node.mac.path),
                     parent,
+                    BTreeSet::new(),
+                    BTreeSet::new(),
                 );
             }
             Item::Mod(node) => {
@@ -328,6 +373,8 @@ impl Context<'_> {
                     span,
                     node.ident.span(),
                     parent,
+                    BTreeSet::new(),
+                    BTreeSet::new(),
                 );
                 if let Some((_, children)) = &node.content {
                     for child in children {
@@ -336,6 +383,8 @@ impl Context<'_> {
                 }
             }
             Item::Impl(node) => {
+                let mut parent_bound = BTreeSet::new();
+                collect_generic_type_params(&node.generics, &mut parent_bound);
                 let index = self.record(
                     ItemKind::Impl,
                     impl_name(node),
@@ -345,12 +394,16 @@ impl Context<'_> {
                     span,
                     spanned(&node.impl_token),
                     parent,
+                    BTreeSet::new(),
+                    BTreeSet::new(),
                 );
                 for child in &node.items {
-                    self.push_impl_item(child, Some(index));
+                    self.push_impl_item(child, Some(index), &parent_bound);
                 }
             }
             Item::Trait(node) => {
+                let mut parent_bound = BTreeSet::new();
+                collect_generic_type_params(&node.generics, &mut parent_bound);
                 let index = self.record(
                     ItemKind::Trait,
                     Some(node.ident.to_string()),
@@ -360,9 +413,11 @@ impl Context<'_> {
                     span,
                     node.ident.span(),
                     parent,
+                    BTreeSet::new(),
+                    BTreeSet::new(),
                 );
                 for child in &node.items {
-                    self.push_trait_item(child, Some(index));
+                    self.push_trait_item(child, Some(index), &parent_bound);
                 }
             }
             Item::ForeignMod(node) => {
@@ -375,6 +430,8 @@ impl Context<'_> {
                     span,
                     spanned(&node.abi),
                     parent,
+                    BTreeSet::new(),
+                    BTreeSet::new(),
                 );
                 for child in &node.items {
                     self.push_foreign_item(child, Some(index));
@@ -385,7 +442,12 @@ impl Context<'_> {
         }
     }
 
-    fn push_impl_item(&mut self, item: &syn::ImplItem, parent: Option<usize>) {
+    fn push_impl_item(
+        &mut self,
+        item: &syn::ImplItem,
+        parent: Option<usize>,
+        parent_bound: &BTreeSet<String>,
+    ) {
         use syn::ImplItem;
         let span = syn::spanned::Spanned::span(item);
         let tokens = item.to_token_stream();
@@ -400,6 +462,8 @@ impl Context<'_> {
                     span,
                     spanned(&node.sig),
                     parent,
+                    BTreeSet::new(),
+                    BTreeSet::new(),
                 );
             }
             ImplItem::Const(node) => {
@@ -412,9 +476,15 @@ impl Context<'_> {
                     span,
                     node.ident.span(),
                     parent,
+                    BTreeSet::new(),
+                    BTreeSet::new(),
                 );
             }
             ImplItem::Type(node) => {
+                let mut bound = parent_bound.clone();
+                collect_generic_type_params(&node.generics, &mut bound);
+                let mut alias_types = BTreeSet::new();
+                collect_type_refs(&node.ty, &bound, &mut alias_types);
                 self.record(
                     ItemKind::Type,
                     Some(node.ident.to_string()),
@@ -424,6 +494,8 @@ impl Context<'_> {
                     span,
                     node.ident.span(),
                     parent,
+                    BTreeSet::new(),
+                    alias_types,
                 );
             }
             ImplItem::Macro(node) => {
@@ -436,13 +508,20 @@ impl Context<'_> {
                     span,
                     spanned(&node.mac.path),
                     parent,
+                    BTreeSet::new(),
+                    BTreeSet::new(),
                 );
             }
             _ => {}
         }
     }
 
-    fn push_trait_item(&mut self, item: &syn::TraitItem, parent: Option<usize>) {
+    fn push_trait_item(
+        &mut self,
+        item: &syn::TraitItem,
+        parent: Option<usize>,
+        parent_bound: &BTreeSet<String>,
+    ) {
         use syn::TraitItem;
         let span = syn::spanned::Spanned::span(item);
         let tokens = item.to_token_stream();
@@ -457,6 +536,8 @@ impl Context<'_> {
                     span,
                     spanned(&node.sig),
                     parent,
+                    BTreeSet::new(),
+                    BTreeSet::new(),
                 );
             }
             TraitItem::Const(node) => {
@@ -469,9 +550,17 @@ impl Context<'_> {
                     span,
                     node.ident.span(),
                     parent,
+                    BTreeSet::new(),
+                    BTreeSet::new(),
                 );
             }
             TraitItem::Type(node) => {
+                let mut bound = parent_bound.clone();
+                collect_generic_type_params(&node.generics, &mut bound);
+                let mut alias_types = BTreeSet::new();
+                if let Some((_, ty)) = &node.default {
+                    collect_type_refs(ty, &bound, &mut alias_types);
+                }
                 self.record(
                     ItemKind::Type,
                     Some(node.ident.to_string()),
@@ -481,6 +570,8 @@ impl Context<'_> {
                     span,
                     node.ident.span(),
                     parent,
+                    BTreeSet::new(),
+                    alias_types,
                 );
             }
             TraitItem::Macro(node) => {
@@ -493,6 +584,8 @@ impl Context<'_> {
                     span,
                     spanned(&node.mac.path),
                     parent,
+                    BTreeSet::new(),
+                    BTreeSet::new(),
                 );
             }
             _ => {}
@@ -514,6 +607,8 @@ impl Context<'_> {
                     span,
                     spanned(&node.sig),
                     parent,
+                    BTreeSet::new(),
+                    BTreeSet::new(),
                 );
             }
             ForeignItem::Static(node) => {
@@ -526,6 +621,8 @@ impl Context<'_> {
                     span,
                     node.ident.span(),
                     parent,
+                    BTreeSet::new(),
+                    BTreeSet::new(),
                 );
             }
             ForeignItem::Type(node) => {
@@ -538,9 +635,142 @@ impl Context<'_> {
                     span,
                     node.ident.span(),
                     parent,
+                    BTreeSet::new(),
+                    BTreeSet::new(),
                 );
             }
             _ => {}
+        }
+    }
+}
+
+fn collect_generic_type_params(generics: &syn::Generics, out: &mut BTreeSet<String>) {
+    for param in &generics.params {
+        if let syn::GenericParam::Type(ty_param) = param {
+            out.insert(ty_param.ident.to_string());
+        }
+    }
+}
+
+fn collect_fields_type_refs(
+    fields: &syn::Fields,
+    bound_params: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    for field in fields {
+        collect_type_refs(&field.ty, bound_params, out);
+    }
+}
+
+/// Extract type-position paths occurring inside `ty`, excluding bare references
+/// to generic type parameters in `bound_params`.
+fn collect_type_refs(ty: &syn::Type, bound_params: &BTreeSet<String>, out: &mut BTreeSet<String>) {
+    match ty {
+        syn::Type::Path(type_path) => {
+            if let Some(qself) = &type_path.qself {
+                collect_type_refs(&qself.ty, bound_params, out);
+                collect_path_arguments(&type_path.path, bound_params, out);
+            } else {
+                collect_type_path(&type_path.path, bound_params, out);
+            }
+        }
+        syn::Type::Reference(node) => collect_type_refs(&node.elem, bound_params, out),
+        syn::Type::Slice(node) => collect_type_refs(&node.elem, bound_params, out),
+        syn::Type::Array(node) => collect_type_refs(&node.elem, bound_params, out),
+        syn::Type::Tuple(node) => {
+            for elem in &node.elems {
+                collect_type_refs(elem, bound_params, out);
+            }
+        }
+        syn::Type::Ptr(node) => collect_type_refs(&node.elem, bound_params, out),
+        syn::Type::Paren(node) => collect_type_refs(&node.elem, bound_params, out),
+        syn::Type::Group(node) => collect_type_refs(&node.elem, bound_params, out),
+        syn::Type::BareFn(node) => {
+            for input in &node.inputs {
+                collect_type_refs(&input.ty, bound_params, out);
+            }
+            if let syn::ReturnType::Type(_, ret) = &node.output {
+                collect_type_refs(ret, bound_params, out);
+            }
+        }
+        syn::Type::TraitObject(node) => {
+            for bound in &node.bounds {
+                if let syn::TypeParamBound::Trait(trait_bound) = bound {
+                    collect_type_path(&trait_bound.path, bound_params, out);
+                }
+            }
+        }
+        syn::Type::ImplTrait(node) => {
+            for bound in &node.bounds {
+                if let syn::TypeParamBound::Trait(trait_bound) = bound {
+                    collect_type_path(&trait_bound.path, bound_params, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_type_path(
+    path: &syn::Path,
+    bound_params: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    let segments: Vec<String> = path
+        .segments
+        .iter()
+        .map(|segment| segment.ident.to_string())
+        .collect();
+    let shadowed_by_generic = path.leading_colon.is_none()
+        && segments
+            .first()
+            .is_some_and(|first| bound_params.contains(first));
+    if !shadowed_by_generic && !segments.is_empty() {
+        let full = segments.join("::");
+        if let Some(last) = segments.last() {
+            out.insert(last.clone());
+        }
+        out.insert(full);
+    }
+    collect_path_arguments(path, bound_params, out);
+}
+
+fn collect_path_arguments(
+    path: &syn::Path,
+    bound_params: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    for segment in &path.segments {
+        match &segment.arguments {
+            syn::PathArguments::None => {}
+            syn::PathArguments::AngleBracketed(args) => {
+                for arg in &args.args {
+                    match arg {
+                        syn::GenericArgument::Type(inner) => {
+                            collect_type_refs(inner, bound_params, out);
+                        }
+                        syn::GenericArgument::AssocType(assoc) => {
+                            collect_type_refs(&assoc.ty, bound_params, out);
+                        }
+                        syn::GenericArgument::Constraint(constraint) => {
+                            for bound in &constraint.bounds {
+                                if let syn::TypeParamBound::Trait(trait_bound) = bound {
+                                    collect_type_path(&trait_bound.path, bound_params, out);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            syn::PathArguments::Parenthesized(args) => {
+                for input in &args.inputs {
+                    collect_type_refs(input, bound_params, out);
+                }
+                if let syn::ReturnType::Type(_, ret) = &args.output {
+                    collect_type_refs(ret, bound_params, out);
+                }
+            }
         }
     }
 }
