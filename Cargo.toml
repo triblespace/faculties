@@ -268,6 +268,14 @@ tempfile = "3"              # private staging for local Gollum repository import
 # Root patches are not inherited; this source/registry difference is deliberate.
 [patch.crates-io]
 netwatch = { git = "https://github.com/erlkonig-ai/net-tools.git", rev = "10ab7b328809103be74f6ca24258249715fae52b" }
+# PRIVATE /38 LINE: the iroh endpoint-identity fork that triblespace-rs pins,
+# where an endpoint id is the handle of its SigningPublicKey blob. Root
+# patches are not inherited, so this workspace states the same five entries.
+iroh = { git = "https://github.com/erlkonig-ai/iroh", rev = "05ca39500c288eef75aeadb5f5f8c7d6407f594d" }
+iroh-base = { git = "https://github.com/erlkonig-ai/iroh", rev = "05ca39500c288eef75aeadb5f5f8c7d6407f594d" }
+iroh-relay = { git = "https://github.com/erlkonig-ai/iroh", rev = "05ca39500c288eef75aeadb5f5f8c7d6407f594d" }
+iroh-dns = { git = "https://github.com/erlkonig-ai/iroh", rev = "05ca39500c288eef75aeadb5f5f8c7d6407f594d" }
+iroh-mdns-address-lookup = { git = "https://github.com/erlkonig-ai/iroh", rev = "05ca39500c288eef75aeadb5f5f8c7d6407f594d" }
 # SOURCE-BUILD-ONLY: songbird 0.6.0 with its receive path fixed (branch
 # dave-receive-fix): VoiceTick decodes exactly the Opus frame (no DAVE trailer,
 # no RTP padding), loss concealment is one tick at any rate and channel count,
