@@ -44,6 +44,10 @@ pub struct ExtractedItem {
     pub doc: Option<String>,
     pub visibility: Visibility,
     pub mentions: BTreeSet<String>,
+    /// Type paths occurring in `struct`/`enum`/`union` fields (`rust-syn-v2`).
+    pub field_types: BTreeSet<String>,
+    /// Type paths occurring on the RHS of a `type` alias (`rust-syn-v2`).
+    pub alias_types: BTreeSet<String>,
     /// `(start line, start column, end line, end column)`, 1-based lines.
     pub span: (u64, u64, u64, u64),
     /// Index into [`Extracted::items`] of the enclosing declaration.
@@ -161,6 +165,8 @@ impl Context<'_> {
             doc: non_empty(doc),
             visibility,
             mentions: walked.mentions,
+            field_types: BTreeSet::new(),
+            alias_types: BTreeSet::new(),
             span: (
                 declared as u64 + self.line_offset,
                 start.column as u64,

@@ -149,10 +149,10 @@ of a renaming import.";
 /// Minted with `trible genid` on 2026-09-17.
 pub const EXTRACTOR_RUST_SYN_V1: Id = id_hex!("603D7068C8F1B92D5D20AA9206ABF467");
 
-/// Human-readable name of the extraction law above.
+/// Human-readable name of the v1 extraction law above.
 pub const EXTRACTOR_RUST_SYN_V1_NAME: &str = "rust-syn-v1";
 
-/// The normalization law itself, published verbatim with the law entity.
+/// The v1 normalization law itself, published verbatim with the law entity.
 pub const EXTRACTOR_RUST_SYN_V1_LAW: &str = "\
 Rust declarations are located with syn's item visitor over a file whose leading \
 `#!` shebang line (not `#![`) has been stripped. Each visited declaration \
@@ -167,6 +167,34 @@ path, the full `::`-joined spelling of that path, and identifiers and paths \
 recovered from inside macro token streams; mentions are unresolved, so they \
 witness spelling rather than binding. A file that does not parse yields a unit \
 carrying a parse error and no items.";
+
+/// The v2 extraction law: identical item/unit/placement identity to
+/// [`EXTRACTOR_RUST_SYN_V1`], plus additive structural type annotations
+/// ([`attrs::field_type`] on `struct`/`enum`/`union` fields and
+/// [`attrs::alias_type`] on `type` alias RHSs) and a per-unit coverage mark
+/// (`unit @ attrs::extractor: &EXTRACTOR_RUST_SYN_V2`).
+///
+/// Minted with `trible genid` on 2026-12-09.
+pub const EXTRACTOR_RUST_SYN_V2: Id = id_hex!("8EF64E12230DB90F41D21C55CEDE312E");
+
+/// Human-readable name of the v2 extraction law above.
+pub const EXTRACTOR_RUST_SYN_V2_NAME: &str = "rust-syn-v2";
+
+/// The v2 extraction law, published verbatim with the law entity.
+pub const EXTRACTOR_RUST_SYN_V2_LAW: &str = "\
+Identical declaration visiting, normalized token-stream item identity, unit \
+identity, placement identity, and mentions to rust-syn-v1, so re-ingesting a \
+rust-syn-v1 pile re-annotates the same entities without re-minting them. Adds \
+two additive structural type annotations on items: `field_type` for every \
+type-position path inside a struct, enum variant, or union field (both full \
+`::`-joined path without generic arguments and its terminal type segment, \
+recursing into type arguments and compound types while excluding doc comments, \
+attributes, where-bounds, and bare references to the item's own generic type \
+parameters), and `alias_type` for the RHS type of a `type` alias (top-level, \
+impl associated type, or trait associated type default, also excluding \
+enclosing impl/trait generic type parameters). Macro-generated field types are \
+not expanded. Each unit extracted under this law carries `unit @ extractor: \
+rust-syn-v2` as its coverage mark.";
 
 pub mod attrs {
     use super::*;
@@ -254,6 +282,27 @@ pub mod attrs {
         ///
         /// Minted with `trible genid` on 2026-09-17.
         "9ECEFFBFC44F689A941C1214E0BF4C46" as mentions:
+            inlineencodings::Handle<blobencodings::UTF8String>;
+
+        /// A type path occurring inside a `struct`, `enum` variant, or `union`
+        /// field's type expression (`rust-syn-v2`). Repeated, deduped, blob
+        /// stored. Carries both the full `::`-joined path (without leading `::`
+        /// or generic args, e.g. `std::collections::BTreeMap`) and its terminal
+        /// type segment (`BTreeMap`), recursing into nested type arguments and
+        /// compound types while excluding doc comments, attributes, generic
+        /// bounds, and the item's own declared generic type parameters.
+        ///
+        /// Minted with `trible genid` on 2026-12-09.
+        "081BEA7D445267C2D8A1E3A3E6DD0FF7" as field_type:
+            inlineencodings::Handle<blobencodings::UTF8String>;
+
+        /// A type path occurring on the right-hand side of a `type` alias
+        /// (`Item::Type`, `ImplItem::Type`, or `TraitItem::Type` default,
+        /// `rust-syn-v2`). Same path rules as [`field_type`], also excluding
+        /// enclosing `impl`/`trait` generic type parameters.
+        ///
+        /// Minted with `trible genid` on 2026-12-09.
+        "8593A741F725670C60DF5F703E6F9ECE" as alias_type:
             inlineencodings::Handle<blobencodings::UTF8String>;
 
         // ── placement ─────────────────────────────────────────────────────
