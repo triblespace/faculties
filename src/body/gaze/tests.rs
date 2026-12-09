@@ -135,6 +135,9 @@ struct World {
     /// shift head yaw by this delta (radians) to simulate head movement during
     /// the camera wait.
     head_yaw_shift_during_fresh: Option<(usize, f64)>,
+    /// On this fresh frame (1-based), strip producer lower-bound attestation
+    /// (`capture_lower_bound = false`), simulating an older producer or Soma.
+    fresh_unbounded_at: Option<usize>,
 }
 
 impl World {
@@ -165,6 +168,7 @@ impl World {
             fresh_timing_override: None,
             body_yaw_during_fresh: None,
             head_yaw_shift_during_fresh: None,
+            fresh_unbounded_at: None,
         }
     }
 
@@ -209,6 +213,7 @@ impl World {
                 capture_mono_ns: capture,
             }),
             served_mono_ns: None,
+            capture_lower_bound: true,
             taken_at: clock::point_now().unwrap(),
         }
     }
@@ -276,6 +281,9 @@ impl Eye for World {
         }
         if frame.served_mono_ns.is_none() && self.fresh_timing_override.is_none() {
             frame.served_mono_ns = frame.stamp.map(|s| s.capture_mono_ns + 40_000_000);
+        }
+        if self.fresh_unbounded_at == Some(n) {
+            frame.capture_lower_bound = false;
         }
         Ok(Fresh {
             boundary_mono_ns: boundary,
@@ -985,6 +993,7 @@ fn stamped(seq: u64, capture: u64, served: Option<u64>) -> EyeFrame {
             capture_mono_ns: capture,
         }),
         served_mono_ns: served,
+        capture_lower_bound: true,
         taken_at: clock::point_now().unwrap(),
     }
 }
@@ -1334,31 +1343,26 @@ fn a_fresh_frame_captured_after_its_own_served_time_is_refused() {
 }
 
 #[test]
-fn a_frame_within_the_clock_skew_margin_past_boundary_is_not_fresh() {
-    // 10 ms past boundary is inside FRESH_CAPTURE_MARGIN (50 ms): soma-camera.py's
-    // two-clock sampling (lines 110-112, 130) can shift a pre-settle frame forward
-    // by scheduling skew or slightly negative PTS age.
-    let mut frames = vec![
-        stamped(10, 1_900_000_000, Some(2_000_000_000)),
-        stamped(11, 2_010_000_000, Some(2_040_000_000)),
-        stamped(12, 2_060_000_000, Some(2_090_000_000)),
-    ]
-    .into_iter();
-    let fresh = wait_fresh(
+fn a_frame_without_producer_lower_bound_proof_is_refused() {
+    // Even if boundary <= capture <= served, a frame lacking producer-originated
+    // lower-bound proof (x-soma-capture-bound: lower-bound, e.g. legacy flags=0
+    // producer or older Soma 8120fee4) must be refused by both wait_fresh and run().
+    let mut unbounded = stamped(11, 2_060_000_000, Some(2_090_000_000));
+    unbounded.capture_lower_bound = false;
+    let mut frames = vec![stamped(10, 1_900_000_000, Some(2_000_000_000)), unbounded].into_iter();
+    let err = wait_fresh(
         |_| Ok(frames.next().expect("asked once too often")),
         Duration::from_secs(1),
         Duration::ZERO,
     )
-    .unwrap();
-    assert_eq!(
-        fresh.frame.stamp.unwrap().seq,
-        12,
-        "seq 11 (+10 ms) is within FRESH_CAPTURE_MARGIN and must be skipped"
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("x-soma-capture-bound"),
+        "expected lower-bound proof refusal, got {err:#}"
     );
 
-    // run() must also reject a frame inside FRESH_CAPTURE_MARGIN and stop cleanly.
     let mut world = World::new(start());
-    world.fresh_timing_override = Some((1, 10_000_000, Some(30_000_000)));
+    world.fresh_unbounded_at = Some(1);
     let gaze = run(
         &world,
         &world,
@@ -1369,6 +1373,14 @@ fn a_frame_within_the_clock_skew_margin_past_boundary_is_not_fresh() {
     assert_eq!(gaze.outcome, Outcome::Stopped, "{}", describe(&gaze));
     assert_eq!(gaze.moves.len(), 1);
     assert!(gaze.moves[0].fresh.is_none());
+    assert!(
+        gaze.stopped
+            .as_deref()
+            .unwrap_or_default()
+            .contains("x-soma-capture-bound"),
+        "{:?}",
+        gaze.stopped
+    );
 }
 
 #[test]

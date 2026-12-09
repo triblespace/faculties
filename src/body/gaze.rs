@@ -54,6 +54,11 @@ pub struct EyeFrame {
     /// When the eye handed the frame out, on the clock of the stamp's
     /// `capture_mono_ns` (Soma's `x-soma-served-mono-ns`).
     pub served_mono_ns: Option<u64>,
+    /// True only when Soma propagated producer-originated lower-bound timestamp
+    /// proof (`x-soma-capture-bound: lower-bound`, from `SOMACAM1`
+    /// `FLAG_CAPTURE_LOWER_BOUND`). False for legacy `flags = 0` producers and
+    /// older Soma builds.
+    pub capture_lower_bound: bool,
     /// When the frame was received.
     pub taken_at: IntervalValue,
 }
@@ -84,17 +89,6 @@ pub trait Eye {
 /// and its pipeline adds tens of milliseconds, so a healthy held frame is
 /// well under this; an older one is a camera that stopped delivering.
 pub const AIMED_IN_MAX_AGE: Duration = Duration::from_secs(1);
-
-/// Conservative lower-bound margin past `boundary_mono_ns` required before a
-/// post-turn frame is accepted as fresh. `soma-camera.py` (lines 110-112, 130)
-/// converts GStreamer PTS into `CLOCK_MONOTONIC` by sampling `clock.get_time()`
-/// and `time.monotonic_ns()` separately and subtracting `age` without clamping
-/// negative PTS age, so scheduling skew between the two clock reads or a
-/// slightly negative PTS age shifts reported `capture_mono_ns` forward.
-/// Requiring capture to clear the boundary by at least half a 10 fps frame
-/// period (50 ms) — alongside the upper bound `capture_mono_ns <= served_mono_ns`
-/// — keeps pre-settle frames out despite producer clock-conversion skew.
-pub const FRESH_CAPTURE_MARGIN: Duration = Duration::from_millis(50);
 
 /// The head pose read back, in the world (base) frame: Pollen's head pose is
 /// the platform in the world frame and body yaw turns the motor mounts under
@@ -313,7 +307,12 @@ pub struct GazeMove {
     pub before: HeadReading,
     pub step: geometry::Step,
     pub delivery: Delivery,
-    /// The head read back after the move; absent when the readback failed.
+    /// The head read back immediately after the move settled (pre-exposure);
+    /// absent when the readback failed. Combined with the matched pixel to
+    /// compute the next world bearing under the explicit assumption that the
+    /// head stays stationary between readback and exposure; the next move's
+    /// neck check and step construction always re-read `head.pose()` right
+    /// before dispatch.
     pub settled: Option<HeadReading>,
     /// The fresh frame's boundary on the eye's clock ([`Fresh`]).
     pub boundary_mono_ns: Option<u64>,
@@ -570,24 +569,24 @@ pub fn run(
             }
         };
         m.boundary_mono_ns = Some(boundary_mono_ns);
-        // The proof that the frame shows the settled head: its exposure began
-        // past the boundary plus the producer clock-skew margin AND no later
-        // than the served instant of the response that carried it.
+        // The proof that the frame shows the settled head: the producer
+        // attested a conservative lower-bound capture timestamp
+        // (`capture_mono_ns <= true_exposure_mono`, via `FLAG_CAPTURE_LOWER_BOUND`
+        // -> `x-soma-capture-bound: lower-bound`), and
+        // `boundary_mono_ns <= capture_mono_ns <= served_mono_ns`.
         match check_fresh_frame(boundary_mono_ns, &fresh) {
             Ok(FreshCheck::Ready) => {}
             Ok(FreshCheck::TooEarly {
                 epoch,
                 seq,
                 capture,
-                min_capture,
             }) => {
                 run.moves.push(m);
                 return stop(
                     run,
                     format!(
                         "move {n}: the frame offered as fresh (epoch {epoch} seq {seq}) was captured at {capture} ns, \
-                         before the move's boundary {boundary_mono_ns} ns + {:?} ({min_capture} ns); it may show the head moving",
-                        FRESH_CAPTURE_MARGIN
+                         before the move's boundary {boundary_mono_ns} ns; it may show the head moving"
                     ),
                 );
             }
@@ -664,6 +663,11 @@ pub fn run(
             run.outcome = Outcome::Lost;
             return Ok(run);
         };
+        // Next world bearing combines the matched pixel with `settled.pose`,
+        // sampled right after the move settled (pre-exposure) under the
+        // explicit assumption that the head stayed stationary until exposure.
+        // The next iteration's neck check and step construction always re-read
+        // `head.pose()` immediately before dispatch.
         target = geometry::bearing(&settled.pose, seen);
     }
     run.outcome = Outcome::Cap;
@@ -718,14 +722,18 @@ pub fn gaze_fragment(run: &GazeRun, note: Option<&str>) -> Result<(Id, Fragment)
     let mut steps = Vec::new();
     for (i, m) in run.moves.iter().enumerate() {
         // A fresh frame is only ever had after a readback, so its capture
-        // carries the state read back after the move.
+        // carries the pre-exposure settled state read back after the move
+        // (explicitly noted as assumed stationary until exposure).
         let fresh = match (&m.fresh, &m.settled) {
             (Some(frame), Some(settled)) => Some(capture(
                 &mut fragment,
                 run,
                 frame,
                 &settled.state,
-                Some(format!("gaze move {}", i + 1)),
+                Some(format!(
+                    "gaze move {} (pose sampled pre-exposure; assumed stationary until exposure)",
+                    i + 1
+                )),
             )?),
             _ => None,
         };
@@ -825,21 +833,37 @@ impl SomaEye {
     }
 
     fn latest(&self) -> Result<EyeFrame> {
-        self.latest_with(&self.client)
-    }
-
-    fn latest_with(&self, client: &reqwest::blocking::Client) -> Result<EyeFrame> {
         let Latest {
             stamp,
             served_mono_ns,
+            capture_lower_bound,
             jpeg,
-        } = camera::latest(client, &self.base)
+        } = camera::latest(&self.client, &self.base)
             .with_context(|| format!("take a frame from Soma at {}", self.base))?;
         Ok(EyeFrame {
             bytes: Bytes::from_source(jpeg),
             mime: "image/jpeg".to_owned(),
             stamp: Some(stamp),
             served_mono_ns,
+            capture_lower_bound,
+            taken_at: clock::point_now()?,
+        })
+    }
+
+    fn latest_with_timeout(&self, timeout: Duration) -> Result<EyeFrame> {
+        let Latest {
+            stamp,
+            served_mono_ns,
+            capture_lower_bound,
+            jpeg,
+        } = camera::latest_with_timeout(&self.client, &self.base, timeout)
+            .with_context(|| format!("take a frame from Soma at {}", self.base))?;
+        Ok(EyeFrame {
+            bytes: Bytes::from_source(jpeg),
+            mime: "image/jpeg".to_owned(),
+            stamp: Some(stamp),
+            served_mono_ns,
+            capture_lower_bound,
             taken_at: clock::point_now()?,
         })
     }
@@ -847,12 +871,7 @@ impl SomaEye {
 
 enum FreshCheck {
     Ready,
-    TooEarly {
-        epoch: u64,
-        seq: u64,
-        capture: u64,
-        min_capture: u64,
-    },
+    TooEarly { epoch: u64, seq: u64, capture: u64 },
 }
 
 fn check_fresh_frame(boundary_mono_ns: u64, frame: &EyeFrame) -> Result<FreshCheck> {
@@ -867,6 +886,14 @@ fn check_fresh_frame(boundary_mono_ns: u64, frame: &EyeFrame) -> Result<FreshChe
              a frame exposed after the move cannot be verified against its served instant"
         )
     })?;
+    if !frame.capture_lower_bound {
+        bail!(
+            "the frame (epoch {} seq {}) carries no producer lower-bound timestamp proof \
+             (x-soma-capture-bound: lower-bound); upgrade Soma and soma-camera.py together",
+            stamp.epoch,
+            stamp.seq
+        );
+    }
     if stamp.capture_mono_ns > served {
         bail!(
             "the frame (epoch {} seq {}) was captured at {} ns, after its own served instant {served} ns on the same clock",
@@ -875,17 +902,11 @@ fn check_fresh_frame(boundary_mono_ns: u64, frame: &EyeFrame) -> Result<FreshChe
             stamp.capture_mono_ns
         );
     }
-    let margin_ns = u64::try_from(FRESH_CAPTURE_MARGIN.as_nanos())
-        .context("FRESH_CAPTURE_MARGIN overflows u64")?;
-    let min_capture = boundary_mono_ns.checked_add(margin_ns).ok_or_else(|| {
-        anyhow::anyhow!("freshness boundary {boundary_mono_ns} ns overflowed u64")
-    })?;
-    if stamp.capture_mono_ns < min_capture {
+    if stamp.capture_mono_ns < boundary_mono_ns {
         Ok(FreshCheck::TooEarly {
             epoch: stamp.epoch,
             seq: stamp.seq,
             capture: stamp.capture_mono_ns,
-            min_capture,
         })
     } else {
         Ok(FreshCheck::Ready)
@@ -903,33 +924,34 @@ impl Eye for SomaEye {
     }
 
     /// The first answer is served after this call began, so its served
-    /// instant is the boundary; then the latest frame is taken until one was
-    /// captured past `boundary + FRESH_CAPTURE_MARGIN` and no later than its
-    /// own served instant. Uses a client bounded by `fresh_timeout` so a
-    /// stalled HTTP request cannot outrun the freshness deadline.
+    /// instant is the boundary; then the latest frame is taken until one carries
+    /// producer lower-bound proof (`x-soma-capture-bound: lower-bound`) with
+    /// `boundary <= capture_mono_ns <= served_mono_ns`. Each HTTP fetch is
+    /// bounded to the remaining time before `fresh_timeout`.
     fn fresh_frame(&self) -> Result<Fresh> {
-        let fresh_client = reqwest::blocking::Client::builder()
-            .timeout(self.fresh_timeout)
-            .build()
-            .context("build Soma fresh-frame HTTP client")?;
         wait_fresh(
-            |_remaining| self.latest_with(&fresh_client),
+            |remaining| self.latest_with_timeout(remaining),
             self.fresh_timeout,
             Duration::from_millis(15),
         )
     }
 }
 
-/// The first frame captured at or past `first`'s served instant plus
-/// [`FRESH_CAPTURE_MARGIN`] and no later than its own served instant, taking
-/// frames from `fetch` within `timeout` (measured from before the first fetch).
+/// The first frame with producer lower-bound proof captured at or past
+/// `first`'s served instant and no later than its own served instant, taking
+/// frames from `fetch(remaining)` within total `timeout` (measured from before
+/// the first fetch, with every retry capped to the remaining time).
 pub fn wait_fresh(
     mut fetch: impl FnMut(Duration) -> Result<EyeFrame>,
     timeout: Duration,
     pause: Duration,
 ) -> Result<Fresh> {
     let deadline = Instant::now() + timeout;
-    let first = fetch(timeout)?;
+    let first_budget = deadline.saturating_duration_since(Instant::now());
+    if first_budget.is_zero() {
+        bail!("no fresh frame within {timeout:?} (zero budget before first request)");
+    }
+    let first = fetch(first_budget)?;
     if Instant::now() > deadline {
         bail!("no fresh frame within {timeout:?} (first request exceeded deadline)");
     }
@@ -946,9 +968,8 @@ pub fn wait_fresh(
                 if Instant::now() > deadline {
                     let seq = frame.stamp.map(|s| s.seq).unwrap_or(0);
                     bail!(
-                        "no frame captured at or after {boundary} ns + {:?} within {timeout:?} \
-                         (seq {seq} arrived after the deadline)",
-                        FRESH_CAPTURE_MARGIN
+                        "no frame captured at or after {boundary} ns within {timeout:?} \
+                         (seq {seq} arrived after the deadline)"
                     );
                 }
                 return Ok(Fresh {
@@ -956,18 +977,12 @@ pub fn wait_fresh(
                     frame,
                 });
             }
-            FreshCheck::TooEarly {
-                seq,
-                capture,
-                min_capture,
-                ..
-            } => {
+            FreshCheck::TooEarly { seq, capture, .. } => {
                 let now = Instant::now();
                 if now >= deadline {
                     bail!(
-                        "no frame captured at or after {min_capture} ns (boundary {boundary} ns + {:?}) \
-                         within {timeout:?} (the latest, seq {seq}, was captured at {capture} ns)",
-                        FRESH_CAPTURE_MARGIN
+                        "no frame captured at or after {boundary} ns within {timeout:?} \
+                         (the latest, seq {seq}, was captured at {capture} ns)"
                     );
                 }
                 let remaining = deadline.saturating_duration_since(now);
@@ -975,21 +990,21 @@ pub fn wait_fresh(
                 if !sleep_for.is_zero() {
                     std::thread::sleep(sleep_for);
                 }
-                if Instant::now() >= deadline {
+                let next_budget = deadline.saturating_duration_since(Instant::now());
+                if next_budget.is_zero() {
                     bail!(
-                        "no frame captured at or after {min_capture} ns (boundary {boundary} ns + {:?}) \
-                         within {timeout:?} (the latest, seq {seq}, was captured at {capture} ns)",
-                        FRESH_CAPTURE_MARGIN
+                        "no frame captured at or after {boundary} ns within {timeout:?} \
+                         (the latest, seq {seq}, was captured at {capture} ns)"
                     );
                 }
-                frame = fetch(timeout)?;
+                frame = fetch(next_budget)?;
             }
         }
     }
 }
 
-/// CLI entry point for `body gaze`: resolves optional `--workspace`, checks
-/// storage/WRITE admission before moving, runs the gaze loop, and records it.
+/// CLI entry point for `body gaze`: resolves optional `--workspace` and runs
+/// preflight WRITE admission + gaze + record on a single opened store per process.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gaze_with_workspace(
     workspace: &crate::cli_workspace::WorkspaceArgs,
@@ -1001,8 +1016,9 @@ pub(crate) fn gaze_with_workspace(
     settings: GazeSettings,
     note: Option<&str>,
 ) -> Result<(Id, GazeRun)> {
-    let body = Body::with_storage(workspace.storage(pile, key)?);
-    body.gaze(eye, head, pixel, settings, note)
+    workspace.scoped(pile, key, |storage| {
+        Body::with_storage(storage).gaze(eye, head, pixel, settings, note)
+    })
 }
 
 impl Body {
@@ -1014,7 +1030,8 @@ impl Body {
     }
 
     /// Verify storage, signing key, and Body WRITE admission before any head
-    /// motion, then run the gaze loop and record its facts.
+    /// motion, then run the gaze loop and record its facts — opening the pile
+    /// at most once for the whole operation.
     pub fn gaze(
         &self,
         eye: &impl Eye,
@@ -1023,10 +1040,13 @@ impl Body {
         settings: GazeSettings,
         note: Option<&str>,
     ) -> Result<(Id, GazeRun)> {
-        self.verify_write_ready()?;
-        let run = run(eye, head, pixel, settings)?;
-        let id = self.record_gaze(&run, note)?;
-        Ok((id, run))
+        self.scope_storage(|scoped| {
+            let body = Body::with_storage(scoped.clone());
+            body.verify_write_ready()?;
+            let run = run(eye, head, pixel, settings)?;
+            let id = body.record_gaze(&run, note)?;
+            Ok((id, run))
+        })
     }
 }
 

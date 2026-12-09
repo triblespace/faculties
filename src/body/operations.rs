@@ -168,6 +168,15 @@ impl Body {
         self.storage().verify_write_ready()
     }
 
+    /// Run `operation` against a single scoped store so multi-step verbs open
+    /// and close the pile once.
+    pub(super) fn scope_storage<T>(
+        &self,
+        operation: impl FnOnce(&Storage) -> Result<T>,
+    ) -> Result<T> {
+        self.storage.scope(operation)
+    }
+
     pub fn set_intent(&self, text: &str) -> Result<IntentObservation> {
         let created = clock::point_now()?;
         let fragment = intent_fragment(text, created);
