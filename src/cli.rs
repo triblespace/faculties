@@ -384,11 +384,19 @@ mod tests {
         });
         let mut stdout = Vec::new();
         let clip = crate::voice::synthesis::AudioClip::from_samples(&[0.25, -0.5], 24000).unwrap();
+        // The sender runs only as a provisioned typed key (DRIVE_KEY).
+        let keys = tempfile::tempdir().unwrap();
+        let sender_key = keys.path().join("drive-sender.key");
+        triblespace::core::signing_key_file::init_typed(
+            &sender_key,
+            triblespace::core::signing::SCHEME_ML_DSA_44,
+        )
+        .unwrap();
         let mut output: Output<_> = Output::Drive {
             stdout: &mut stdout,
             config: Some(DriveConfig {
                 endpoint: format!("{}@{direct}", endpoint.id()).into(),
-                key: None,
+                key: Some(sender_key),
                 label: "mixed",
             }),
             output: None,
