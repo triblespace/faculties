@@ -75,6 +75,13 @@ type TextHandle = Inline<Handle<UTF8String>>;
 const DEFAULT_VIEWPORT_HEIGHT: f32 = 800.0;
 /// Default zoom: pixels per minute of wall time.
 const TIMELINE_DEFAULT_SCALE: f32 = 2.0;
+/// Zoom floor and ceiling (pixels per minute of wall time).
+const TIMELINE_MIN_SCALE: f32 = 0.01;
+const TIMELINE_MAX_SCALE: f32 = 1000.0;
+/// Maximum events hydrated per page in the on-demand dense-strip inspector.
+const STRIP_INSPECT_PAGE_SIZE: usize = 20;
+/// Pixel rows with more than this many marks use per-source binary search.
+const DENSE_ROW_THRESHOLD: usize = 8;
 
 /// Tick intervals (in nanoseconds) used for label placement. Picks the
 /// smallest interval >= `label_min_ns` so labels never overlap.
@@ -104,6 +111,25 @@ fn format_time_marker(key: i128) -> String {
     let epoch = Epoch::from_tai_duration(ns);
     let (y, m, d, h, min, s, _) = epoch.to_gregorian_utc();
     format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02}:{s:02}")
+}
+
+/// Format a TAI nanosecond key with millisecond (or microsecond) precision for
+/// inspecting events that share a dense strip.
+fn format_precise_time_marker(key: i128, sub_ms: bool) -> String {
+    let ns = HifiDuration::from_total_nanoseconds(key);
+    let epoch = Epoch::from_tai_duration(ns);
+    let (y, m, d, h, min, s, nanos) = epoch.to_gregorian_utc();
+    if sub_ms {
+        format!(
+            "{y:04}-{m:02}-{d:02} {h:02}:{min:02}:{s:02}.{:06}",
+            nanos / 1_000
+        )
+    } else {
+        format!(
+            "{y:04}-{m:02}-{d:02} {h:02}:{min:02}:{s:02}.{:03}",
+            nanos / 1_000_000
+        )
+    }
 }
 
 /// Current TAI time as a ns key, when the system clock is available.
@@ -815,15 +841,36 @@ struct Strip {
     count: usize,
     /// The row's newest mark, selected by a click.
     mark: Mark,
+    /// Inclusive timestamp bounds of marks contributing to this strip.
+    ts_lo: i128,
+    ts_hi: i128,
 }
 
 /// What one viewport draws.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Frame {
     /// Marks with room for a chip, with their text: `(offset, mark, text)`.
     labels: Vec<(f32, Mark, Shown)>,
     /// Marks too dense for a chip, drawn from metadata alone.
     strips: Vec<Strip>,
+}
+
+/// Cache key for a laid-out [`Frame`] within the current source revisions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FrameKey {
+    view_start: i128,
+    ns_per_px_bits: u64,
+    height_bits: u32,
+}
+
+/// On-demand drill-down for a clicked dense strip.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct InspectedStrip {
+    source_idx: usize,
+    source_key: SourceKey,
+    ts_lo: i128,
+    ts_hi: i128,
+    page_offset: usize,
 }
 
 /// Marks in the visible interval and previews already requested. When the
@@ -834,6 +881,11 @@ struct Activity {
     /// ordered by time.
     range: Option<(i128, i128)>,
     marks: Vec<Mark>,
+    /// Per-source sorted slices matching `marks` in lockstep, so dense pixel
+    /// rows aggregate via binary search in `O(height * sources * log N)`.
+    per_source: Vec<Vec<Mark>>,
+    /// Laid-out frame cached for an unchanged `(view_start, ns_per_px, height)`.
+    cached_frame: Option<(FrameKey, Frame)>,
     /// Time facts the last selection examined: its metadata work.
     scanned: usize,
     shown: HashMap<(usize, Label), Shown>,
@@ -851,6 +903,8 @@ impl Activity {
             revisions,
             range: None,
             marks: Vec::new(),
+            per_source: Vec::new(),
+            cached_frame: None,
             scanned: 0,
             shown: HashMap::new(),
             stopped: HashMap::new(),
@@ -874,6 +928,37 @@ impl Activity {
         }
     }
 
+    fn append_per_source(&mut self, sorted_marks: &[Mark]) {
+        for &mark in sorted_marks {
+            if self.per_source.len() <= mark.source_idx {
+                self.per_source.resize_with(mark.source_idx + 1, Vec::new);
+            }
+            self.per_source[mark.source_idx].push(mark);
+        }
+    }
+
+    fn prepend_per_source(&mut self, sorted_marks: &[Mark]) {
+        let mut max_src = self.per_source.len();
+        for &mark in sorted_marks {
+            if mark.source_idx >= max_src {
+                max_src = mark.source_idx + 1;
+            }
+        }
+        if self.per_source.len() < max_src {
+            self.per_source.resize_with(max_src, Vec::new);
+        }
+        let mut buckets: Vec<Vec<Mark>> = vec![Vec::new(); self.per_source.len()];
+        for &mark in sorted_marks {
+            buckets[mark.source_idx].push(mark);
+        }
+        for (slot, mut prefix) in self.per_source.iter_mut().zip(buckets) {
+            if !prefix.is_empty() {
+                prefix.append(slot);
+                *slot = prefix;
+            }
+        }
+    }
+
     /// Keep the marks within the viewport, in ascending timestamp order.
     fn visible(
         &mut self,
@@ -884,16 +969,24 @@ impl Activity {
         if self.range == Some((lo, hi)) {
             return 0..self.marks.len();
         }
+        self.cached_frame = None;
         self.scanned = 0;
         if let Some((old_lo, old_hi)) = self.range.filter(|&(a, b)| a <= hi && lo <= b) {
             let first = self.marks.partition_point(|mark| mark.ts_ns < lo);
             let last = self.marks.partition_point(|mark| mark.ts_ns <= hi);
             self.marks.truncate(last);
             self.marks.drain(..first);
+            for slot in &mut self.per_source {
+                let s_first = slot.partition_point(|mark| mark.ts_ns < lo);
+                let s_last = slot.partition_point(|mark| mark.ts_ns <= hi);
+                slot.truncate(s_last);
+                slot.drain(..s_first);
+            }
             if lo < old_lo {
                 let mut earlier = Vec::new();
                 self.scanned += select(lo, old_lo - 1, &mut earlier);
                 earlier.sort_by_key(|mark| mark.ts_ns);
+                self.prepend_per_source(&earlier);
                 earlier.append(&mut self.marks);
                 self.marks = earlier;
             }
@@ -901,21 +994,138 @@ impl Activity {
                 let offset = self.marks.len();
                 self.scanned += select(old_hi + 1, hi, &mut self.marks);
                 self.marks[offset..].sort_by_key(|mark| mark.ts_ns);
+                let tail: Vec<Mark> = self.marks[offset..].to_vec();
+                self.append_per_source(&tail);
             }
         } else {
             self.marks.clear();
+            for slot in &mut self.per_source {
+                slot.clear();
+            }
             self.scanned = select(lo, hi, &mut self.marks);
             self.marks.sort_by_key(|mark| mark.ts_ns);
+            let all: Vec<Mark> = self.marks.clone();
+            self.append_per_source(&all);
         }
         self.range = Some((lo, hi));
         self.selections += 1;
         0..self.marks.len()
     }
 
-    /// Lay out one viewport. A mark is labelled when its neighbours are at
-    /// least a chip apart; only labels read text, so a frame reads at most
-    /// one label's text per chip height of viewport. Denser marks become
-    /// strips, aggregated per pixel row and source.
+    /// Lay out one viewport, returning a reference to the cached [`Frame`].
+    /// A mark is labelled when its neighbours are at least a chip apart; only
+    /// labels read text, so a frame reads at most one label's text per chip
+    /// height of viewport. Denser marks become strips, aggregated per pixel
+    /// row and source via per-source binary search on dense rows.
+    fn frame_cached<'f>(
+        &mut self,
+        view_start: i128,
+        ns_per_px: f64,
+        height: f32,
+        select: &mut dyn FnMut(i128, i128, &mut Vec<Mark>) -> usize,
+        facts: &dyn Fn(usize) -> Option<&'f FactArchive>,
+        read: &mut dyn FnMut(usize, TextHandle) -> String,
+    ) -> &Frame {
+        let key = FrameKey {
+            view_start,
+            ns_per_px_bits: ns_per_px.to_bits(),
+            height_bits: height.to_bits(),
+        };
+        let view_end = view_start - (height as f64 * ns_per_px) as i128;
+        let visible = self.visible(view_end, view_start, select);
+        if self.cached_frame.as_ref().is_some_and(|(k, _)| *k == key) {
+            self.last_grouping_steps = 0;
+            return &self.cached_frame.as_ref().unwrap().1;
+        }
+
+        let offset = |mark: &Mark| ((view_start - mark.ts_ns) as f64 / ns_per_px) as f32;
+        let mut frame = Frame::default();
+        let mut row: Vec<Strip> = Vec::new();
+        let flush = |row: &mut Vec<Strip>, strips: &mut Vec<Strip>| {
+            row.sort_by_key(|strip| strip.mark.source_idx);
+            strips.append(row);
+        };
+
+        self.frame_builds += 1;
+        let mut steps = 0usize;
+        let mut src_cursor = vec![0usize; self.per_source.len()];
+        let mut i = visible.start;
+        while i < visible.end {
+            let p = offset(&self.marks[i]).floor();
+            let dense_row = i + DENSE_ROW_THRESHOLD < visible.end
+                && offset(&self.marks[i + DENSE_ROW_THRESHOLD]).floor() == p;
+            if !dense_row {
+                let mut j = i;
+                while j < visible.end && offset(&self.marks[j]).floor() == p {
+                    j += 1;
+                }
+                for k in i..j {
+                    steps += 1;
+                    let mark = self.marks[k];
+                    let y = offset(&mark);
+                    let roomy = |idx: usize| (offset(&self.marks[idx]) - y).abs() >= CHIP_H;
+                    let above = k + 1 == visible.end || roomy(k + 1);
+                    let below = k == visible.start || roomy(k - 1);
+                    if above && below {
+                        let shown = self.shown(&mark, facts, read);
+                        frame.labels.push((y, mark, shown));
+                        continue;
+                    }
+                    match row
+                        .iter_mut()
+                        .find(|strip| strip.mark.source_idx == mark.source_idx)
+                    {
+                        // Marks ascend in time, so the last one seen is the newest.
+                        Some(strip) => {
+                            strip.count += 1;
+                            strip.mark = mark;
+                            strip.ts_hi = mark.ts_ns;
+                        }
+                        None => row.push(Strip {
+                            y: p,
+                            count: 1,
+                            mark,
+                            ts_lo: mark.ts_ns,
+                            ts_hi: mark.ts_ns,
+                        }),
+                    }
+                }
+                flush(&mut row, &mut frame.strips);
+                i = j;
+            } else {
+                // Every mark in `i..j` lies in pixel row `p` (< 1 px apart), so
+                // none can satisfy the `CHIP_H` label spacing invariant.
+                let rel = self.marks[i..visible.end].partition_point(|m| offset(m).floor() >= p);
+                let j = i + rel;
+                for (source_idx, src_marks) in self.per_source.iter().enumerate() {
+                    if src_marks.is_empty() {
+                        continue;
+                    }
+                    steps += 1;
+                    let base = src_cursor[source_idx];
+                    let s_lo = base + src_marks[base..].partition_point(|m| offset(m).floor() > p);
+                    let s_hi = s_lo + src_marks[s_lo..].partition_point(|m| offset(m).floor() >= p);
+                    src_cursor[source_idx] = s_hi;
+                    if s_hi > s_lo {
+                        let newest = src_marks[s_hi - 1];
+                        frame.strips.push(Strip {
+                            y: p,
+                            count: s_hi - s_lo,
+                            mark: newest,
+                            ts_lo: src_marks[s_lo].ts_ns,
+                            ts_hi: newest.ts_ns,
+                        });
+                    }
+                }
+                i = j;
+            }
+        }
+        self.last_grouping_steps = steps;
+        self.cached_frame = Some((key, frame));
+        &self.cached_frame.as_ref().unwrap().1
+    }
+
+    /// Lay out one viewport, returning an owned [`Frame`].
     fn frame<'f>(
         &mut self,
         view_start: i128,
@@ -925,53 +1135,21 @@ impl Activity {
         facts: &dyn Fn(usize) -> Option<&'f FactArchive>,
         read: &mut dyn FnMut(usize, TextHandle) -> String,
     ) -> Frame {
-        let view_end = view_start - (height as f64 * ns_per_px) as i128;
-        let visible = self.visible(view_end, view_start, select);
-        let offset = |mark: &Mark| ((view_start - mark.ts_ns) as f64 / ns_per_px) as f32;
+        self.frame_cached(view_start, ns_per_px, height, select, facts, read)
+            .clone()
+    }
 
-        let mut frame = Frame::default();
-        let mut row: Vec<Strip> = Vec::new();
-        let flush = |row: &mut Vec<Strip>, strips: &mut Vec<Strip>| {
-            row.sort_by_key(|strip| strip.mark.source_idx);
-            strips.append(row);
-        };
-        self.frame_builds += 1;
-        let mut steps = 0usize;
-        for i in visible.clone() {
-            steps += 1;
-            let mark = self.marks[i];
-            let y = offset(&mark);
-            let roomy = |j: usize| (offset(&self.marks[j]) - y).abs() >= CHIP_H;
-            let above = i + 1 == visible.end || roomy(i + 1);
-            let below = i == visible.start || roomy(i - 1);
-            if above && below {
-                let shown = self.shown(&mark, facts, read);
-                frame.labels.push((y, mark, shown));
-                continue;
-            }
-            let pixel = y.floor();
-            if row.first().is_some_and(|strip| strip.y != pixel) {
-                flush(&mut row, &mut frame.strips);
-            }
-            match row
-                .iter_mut()
-                .find(|strip| strip.mark.source_idx == mark.source_idx)
-            {
-                // Marks ascend in time, so the last one seen is the newest.
-                Some(strip) => {
-                    strip.count += 1;
-                    strip.mark = mark;
-                }
-                None => row.push(Strip {
-                    y: pixel,
-                    count: 1,
-                    mark,
-                }),
-            }
+    /// Return the marks for `source_idx` within `[ts_lo, ts_hi]` from the cached
+    /// per-source slice when the current visible range covers it.
+    fn cached_strip_marks(&self, source_idx: usize, ts_lo: i128, ts_hi: i128) -> Option<&[Mark]> {
+        let (range_lo, range_hi) = self.range?;
+        if ts_lo < range_lo || ts_hi > range_hi {
+            return None;
         }
-        flush(&mut row, &mut frame.strips);
-        self.last_grouping_steps = steps;
-        frame
+        let slot = self.per_source.get(source_idx)?;
+        let a = slot.partition_point(|m| m.ts_ns < ts_lo);
+        let b = slot.partition_point(|m| m.ts_ns <= ts_hi);
+        Some(&slot[a..b])
     }
 
     /// The text of one drawn label, read once per revision.
@@ -1041,6 +1219,8 @@ pub struct BranchTimeline {
     /// The most-recently-clicked event, if any. Hosts can read this to
     /// drive floating detail cards.
     pub selected_event: Option<(SourceKind, Id)>,
+    /// On-demand paginated inspector for a clicked dense strip.
+    inspected_strip: Option<InspectedStrip>,
 }
 
 impl BranchTimeline {
@@ -1055,6 +1235,7 @@ impl BranchTimeline {
             timeline_scale: TIMELINE_DEFAULT_SCALE,
             first_render: true,
             selected_event: None,
+            inspected_strip: None,
         }
     }
 
@@ -1111,6 +1292,7 @@ impl BranchTimeline {
             // + SPAN + zoom-hint all live as overlays inside the
             // viewport itself.
             self.paint_viewport(ctx, now, datasets);
+            self.paint_inspected_strip(ctx, datasets);
         });
     }
 
@@ -1187,7 +1369,8 @@ impl BranchTimeline {
                 };
 
                 if zoom_factor != 1.0 {
-                    let new_scale = (self.timeline_scale * zoom_factor).clamp(0.01, 1000.0);
+                    let new_scale = (self.timeline_scale * zoom_factor)
+                        .clamp(TIMELINE_MIN_SCALE, TIMELINE_MAX_SCALE);
                     let new_ns_per_px = 60_000_000_000.0 / new_scale as f64;
                     self.timeline_start =
                         cursor_time + (cursor_rel_y as f64 * new_ns_per_px) as i128;
@@ -1388,23 +1571,23 @@ impl BranchTimeline {
             Some(view) => read_text(view, handle),
             None => String::new(),
         };
-        let frame = self
-            .activity
-            .as_mut()
-            .map_or_else(Frame::default, |activity| {
-                activity.frame(
-                    view_start,
-                    ns_per_px,
-                    viewport_height,
-                    &mut select,
-                    &facts,
-                    &mut read,
-                )
-            });
+        let empty_frame = Frame::default();
+        let frame: &Frame = match self.activity.as_mut() {
+            Some(activity) => activity.frame_cached(
+                view_start,
+                ns_per_px,
+                viewport_height,
+                &mut select,
+                &facts,
+                &mut read,
+            ),
+            None => &empty_frame,
+        };
 
         // Per-source chip rows with source-specific decoration.
         let pointer_pos = ui.input(|i| i.pointer.hover_pos());
         let mut clicked_event: Option<(SourceKind, Id)> = None;
+        let mut clicked_strip: Option<InspectedStrip> = None;
         let mut hover_rect: Option<(egui::Rect, egui::Color32)> = None;
 
         let event_left = viewport_rect.left() + max_len + 110.0;
@@ -1601,6 +1784,13 @@ impl BranchTimeline {
                 hover_rect = Some((row_rect, src_color));
                 if viewport_response.clicked() {
                     clicked_event = Some((strip.mark.kind, strip.mark.entity_id));
+                    clicked_strip = Some(InspectedStrip {
+                        source_idx: strip.mark.source_idx,
+                        source_key: sources[strip.mark.source_idx].key(),
+                        ts_lo: strip.ts_lo,
+                        ts_hi: strip.ts_hi,
+                        page_offset: 0,
+                    });
                 }
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 let time_str = format_time_marker(strip.mark.ts_ns);
@@ -1612,6 +1802,11 @@ impl BranchTimeline {
                     })
                     .collect();
                 let newest = id_hex(strip.mark.entity_id);
+                let action_hint = if self.timeline_scale >= TIMELINE_MAX_SCALE {
+                    "MAX ZOOM · CLICK TO INSPECT"
+                } else {
+                    "ZOOM IN OR CLICK TO INSPECT"
+                };
                 egui::Tooltip::always_open(
                     ui.ctx().clone(),
                     ui.layer_id(),
@@ -1637,12 +1832,7 @@ impl BranchTimeline {
                             );
                         });
                     }
-                    tip.label(
-                        egui::RichText::new("ZOOM IN TO READ")
-                            .small()
-                            .monospace()
-                            .weak(),
-                    );
+                    tip.label(egui::RichText::new(action_hint).small().monospace().weak());
                     tip.add(
                         egui::Label::new(egui::RichText::new(newest).monospace().small().weak())
                             .wrap(),
@@ -1663,6 +1853,216 @@ impl BranchTimeline {
         if let Some(sel) = clicked_event {
             self.selected_event = Some(sel);
         }
+        if let Some(insp) = clicked_strip {
+            self.inspected_strip = Some(insp);
+        }
+    }
+
+    /// Render the on-demand, paginated list of events sharing a clicked dense
+    /// strip. Hydrates text only for the events on the currently visible page.
+    fn paint_inspected_strip(&mut self, ctx: &mut CardCtx<'_>, datasets: &WidgetContext<'_>) {
+        let Some(mut inspected) = self.inspected_strip else {
+            return;
+        };
+        let Some(source) = self
+            .sources
+            .get(inspected.source_idx)
+            .filter(|s| s.key() == inspected.source_key)
+        else {
+            self.inspected_strip = None;
+            return;
+        };
+        let src_label = source.label().to_uppercase();
+        let src_color = source.color();
+        let Some(view) = datasets.dataset(source.key()) else {
+            let ui = ctx.ui_mut();
+            let mut close = false;
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{src_label} · dataset unavailable"))
+                            .small()
+                            .monospace(),
+                    );
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            if close {
+                self.inspected_strip = None;
+            }
+            return;
+        };
+
+        let Some(activity) = self.activity.as_mut() else {
+            return;
+        };
+        let owned_fallback: Vec<Mark>;
+        let strip_marks: Vec<Mark> = match activity.cached_strip_marks(
+            inspected.source_idx,
+            inspected.ts_lo,
+            inspected.ts_hi,
+        ) {
+            Some(slice) => slice.to_vec(),
+            None => {
+                let mut tmp = Vec::new();
+                marks_in(
+                    inspected.source_idx,
+                    source,
+                    view.facts,
+                    inspected.ts_lo,
+                    inspected.ts_hi,
+                    &mut tmp,
+                );
+                tmp.sort_by_key(|m| m.ts_ns);
+                owned_fallback = tmp;
+                owned_fallback
+            }
+        };
+
+        let total = strip_marks.len();
+        if total == 0 {
+            inspected.page_offset = 0;
+        } else if inspected.page_offset >= total {
+            inspected.page_offset =
+                ((total - 1) / STRIP_INSPECT_PAGE_SIZE) * STRIP_INSPECT_PAGE_SIZE;
+        }
+        let start = inspected.page_offset;
+        let end = (start + STRIP_INSPECT_PAGE_SIZE).min(total);
+        // Hydrate only the visible page (newest first).
+        let facts_lookup = |idx: usize| (idx == inspected.source_idx).then_some(view.facts);
+        let mut read = |_: usize, handle| read_text(view, handle);
+        let page_rows: Vec<(Mark, Shown)> = (start..end)
+            .map(|offset_from_newest| {
+                let mark = strip_marks[total - 1 - offset_from_newest];
+                let shown = activity.shown(&mark, &facts_lookup, &mut read);
+                (mark, shown)
+            })
+            .collect();
+
+        let sub_ms = inspected.ts_hi - inspected.ts_lo < 1_000_000;
+        let header_range = if inspected.ts_lo == inspected.ts_hi {
+            format_precise_time_marker(inspected.ts_lo, true)
+        } else {
+            format!(
+                "{} – {}",
+                format_precise_time_marker(inspected.ts_lo, sub_ms),
+                format_precise_time_marker(inspected.ts_hi, sub_ms)
+            )
+        };
+
+        let ui = ctx.ui_mut();
+        let mut close = false;
+        let mut clicked_row: Option<(SourceKind, Id)> = None;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                let (dot_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                ui.painter()
+                    .circle_filled(dot_rect.center(), 4.0, src_color);
+                ui.label(
+                    egui::RichText::new(format!("{src_label} · {total} EVENTS IN STRIP"))
+                        .small()
+                        .monospace()
+                        .strong()
+                        .color(src_color),
+                );
+                ui.label(
+                    egui::RichText::new(&header_range)
+                        .small()
+                        .monospace()
+                        .weak(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                    if ui
+                        .add_enabled(end < total, egui::Button::new("Next"))
+                        .clicked()
+                    {
+                        inspected.page_offset = end;
+                    }
+                    if ui
+                        .add_enabled(start > 0, egui::Button::new("Prev"))
+                        .clicked()
+                    {
+                        inspected.page_offset = start.saturating_sub(STRIP_INSPECT_PAGE_SIZE);
+                    }
+                    if total > 0 {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Showing {}\u{2013}{} of {total}",
+                                start + 1,
+                                end
+                            ))
+                            .small()
+                            .monospace()
+                            .weak(),
+                        );
+                    }
+                });
+            });
+            ui.separator();
+            if page_rows.is_empty() {
+                ui.label(
+                    egui::RichText::new("No events remain in this strip.")
+                        .small()
+                        .italics()
+                        .weak(),
+                );
+            } else {
+                for (mark, shown) in &page_rows {
+                    let selected = self.selected_event == Some((mark.kind, mark.entity_id));
+                    let row_resp = ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(format_precise_time_marker(mark.ts_ns, sub_ms))
+                                .small()
+                                .monospace()
+                                .weak(),
+                        );
+                        if let Some(status) = &shown.status {
+                            ui.label(
+                                egui::RichText::new(status.to_uppercase())
+                                    .small()
+                                    .monospace()
+                                    .strong(),
+                            );
+                        }
+                        if let Some(ft) = &shown.from_to {
+                            ui.label(egui::RichText::new(ft).small().monospace().weak());
+                        }
+                        let summary_text = if selected {
+                            egui::RichText::new(&shown.summary).small().strong()
+                        } else {
+                            egui::RichText::new(&shown.summary).small()
+                        };
+                        let label_resp = ui
+                            .add(egui::Label::new(summary_text).sense(egui::Sense::click()))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if label_resp.clicked() {
+                            clicked_row = Some((mark.kind, mark.entity_id));
+                        }
+                        ui.label(
+                            egui::RichText::new(&id_hex(mark.entity_id)[..8])
+                                .small()
+                                .monospace()
+                                .weak(),
+                        );
+                    });
+                    if row_resp.response.clicked() {
+                        clicked_row = Some((mark.kind, mark.entity_id));
+                    }
+                }
+            }
+        });
+
+        if let Some(sel) = clicked_row {
+            self.selected_event = Some(sel);
+        }
+        self.inspected_strip = if close { None } else { Some(inspected) };
     }
 }
 
