@@ -25,7 +25,7 @@ use faculties::code::{self, extract, navigate};
 use faculties::schemas::code::{
     attrs, Language, KIND_BINDING, KIND_DECLARATION, KIND_OCCURRENCE, KIND_PLACEMENT, KIND_UNIT,
 };
-use triblespace::core::blob::MemoryBlobStore;
+use triblespace::core::blob::{MemoryBlobStore, MemoryBlobStoreSnapshot};
 use triblespace::core::metadata;
 use triblespace::core::reactive::schema as r;
 use triblespace::core::reactive::text;
@@ -123,7 +123,7 @@ fn stage_fixture(repo: &str, commit: &str, files: &[(&str, &str)]) -> StagedScan
 }
 
 fn read_text(blobs: &MemoryBlobStore, handle: code::TextHandle) -> String {
-    let snap = blobs.snapshot().expect("blob snapshot");
+    let snap: MemoryBlobStoreSnapshot = blobs.clone().snapshot().expect("blob snapshot");
     let view: View<str> = snap
         .get::<View<str>, blobencodings::UTF8String>(handle)
         .expect("blob text");
