@@ -172,18 +172,6 @@ where
         Ok((source, current, reader))
     }
 
-    /// Whether this exact entity is already catalogued.
-    ///
-    /// The unit fast path: a hit means these exact bytes at this exact path in
-    /// this exact repo are already here, so the file is not parsed at all. One
-    /// Blake3 and one `exists!` per unchanged file is what makes a re-ingest of
-    /// a corpus with three changed files cost three parses.
-    pub fn holds_entity(&self, entity: Id) -> bool {
-        use triblespace::core::metadata;
-        exists!((tag: Id), pattern!(&self.current, [{ entity @ metadata::tag: ?tag }]))
-            || exists!((tag: Id), pattern!(self.delta.facts(), [{ entity @ metadata::tag: ?tag }]))
-    }
-
     /// The facts already published, as of this writer's opening plus every
     /// unit it has committed since. Ingest queries them at the point of use.
     pub fn published(&self) -> &FactArchive {
@@ -195,19 +183,24 @@ where
         self.delta.facts()
     }
 
-    /// The mark with this ref name that was most recently stamped on a scan of
-    /// this repository, among what was already catalogued when this writer
-    /// opened. Ties go to the lower mark id, so two readers agree.
-    pub fn newest_ref_mark(
+    /// The scan with this ref name that was most recently stamped in this
+    /// repository, among published and staged facts. Ties go to the lower mark
+    /// id, so two readers agree.
+    pub fn newest_ref_scan(
         &self,
         repo: crate::code::TextHandle,
         ref_name: crate::code::TextHandle,
     ) -> Option<Id> {
         crate::code::ref_marks_in_repo(&self.current, repo, ref_name)
             .into_iter()
-            .map(|row| (crate::code::interval_lower(row.at), row.mark))
+            .chain(crate::code::ref_marks_in_repo(
+                self.delta.facts(),
+                repo,
+                ref_name,
+            ))
+            .map(|row| (crate::code::interval_lower(row.at), row.mark, row.scan))
             .max_by(|left, right| left.0.cmp(&right.0).then(right.1.cmp(&left.1)))
-            .map(|(_, mark)| mark)
+            .map(|(_, _, scan)| scan)
     }
 
     /// What was catalogued before this run's staged delta, as the binding

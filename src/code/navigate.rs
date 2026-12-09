@@ -140,12 +140,18 @@ pub struct Definition {
 
 impl Definition {
     pub fn declaration(&self) -> Option<&Declaration> {
-        match self.answers.as_slice() {
-            [Answer {
-                bound: Bound::Declaration(declaration),
-                ..
-            }] => Some(declaration),
-            _ => None,
+        let mut iter = self.answers.iter();
+        let Answer {
+            bound: Bound::Declaration(first),
+            ..
+        } = iter.next()?
+        else {
+            return None;
+        };
+        if iter.all(|answer| matches!(&answer.bound, Bound::Declaration(other) if other == first)) {
+            Some(first)
+        } else {
+            None
         }
     }
 }
@@ -775,7 +781,7 @@ fn references_to(
         let within = reading.within(&spot.site)?;
         references.push(Reference { spot, within });
     }
-    references.sort_by(|a, b| a.spot.site.cmp(&b.spot.site));
+    references.sort_by(|a, b| a.spot.cmp(&b.spot));
 
     // The same spellings elsewhere: bound to something else, or not at all.
     let mut elsewhere = Vec::new();
@@ -863,33 +869,47 @@ fn definition_in(
         );
     }
     let units = units_at_path(reading.facts, scan.id, code::text_handle(&selection.path));
-    let Some(&unit) = units.first() else {
+    if units.is_empty() {
         bail!(
             "{} is not a file of {} ({} units); paths are repo-relative, as `code find` prints them",
             selection.path,
             scan.label(),
             code::units_in_scan(reading.facts, scan.id).len()
         );
-    };
-    let mut spot = None;
+    }
+    // Collect EVERY stored occurrence covering the selection (in deterministic
+    // order) so open-world merges carrying distinct occurrence ids at one
+    // position never silently drop an answer or pick an arbitrary winner.
+    let mut spots: Vec<Spot> = Vec::new();
     let mut on_line = Vec::new();
-    for (occurrence, range, spelling) in occurrences_in_unit(reading.facts, unit) {
-        let site = site_of(selection.path.clone(), range);
-        if site.start.line != selection.line {
-            continue;
-        }
-        if selection.column >= site.start.column && selection.column < site.end.column {
-            spot = reading.spot(occurrence)?;
-        } else {
-            on_line.push((site.start.column, reading.texts.get(spelling)?));
+    for unit in units {
+        for (occurrence, range, spelling) in occurrences_in_unit(reading.facts, unit) {
+            let site = site_of(selection.path.clone(), range);
+            if site.start.line != selection.line {
+                continue;
+            }
+            if selection.column >= site.start.column && selection.column < site.end.column {
+                if let Some(s) = reading.spot(occurrence)? {
+                    spots.push(s);
+                }
+            } else {
+                on_line.push((site.start.column, reading.texts.get(spelling)?));
+            }
         }
     }
+    spots.sort();
+    spots.dedup_by_key(|s| s.id);
     on_line.sort();
     on_line.dedup();
-    let answers = match &spot {
-        Some(spot) => reading.answers(spot.id)?,
-        None => Vec::new(),
-    };
+    let spot = spots.first().cloned();
+    let mut answers = Vec::new();
+    for matched in &spots {
+        for answer in reading.answers(matched.id)? {
+            if !answers.contains(&answer) {
+                answers.push(answer);
+            }
+        }
+    }
     let mut definition = Definition {
         scan,
         selection: selection.clone(),
