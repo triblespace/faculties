@@ -30,7 +30,7 @@ use triblespace::core::metadata;
 use triblespace::core::reactive::schema as r;
 use triblespace::core::reactive::text;
 use triblespace::core::reactive::{Environment, Progress};
-use triblespace::core::repo::BlobStoreGet;
+use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
 use triblespace::prelude::*;
 
 /// Derived upward-compiler attributes minted with `trible genid` on 2026-12-09.
@@ -78,7 +78,7 @@ mod upward {
 struct StagedScan {
     scan: Id,
     facts: TribleSet,
-    blobs: MemoryBlobStore<triblespace::prelude::Blake3>,
+    blobs: MemoryBlobStore,
 }
 
 fn stage_fixture(repo: &str, commit: &str, files: &[(&str, &str)]) -> StagedScan {
@@ -122,11 +122,9 @@ fn stage_fixture(repo: &str, commit: &str, files: &[(&str, &str)]) -> StagedScan
     StagedScan { scan, facts, blobs }
 }
 
-fn read_text(
-    blobs: &MemoryBlobStore<triblespace::prelude::Blake3>,
-    handle: code::TextHandle,
-) -> String {
-    let view: View<str> = blobs
+fn read_text(blobs: &MemoryBlobStore, handle: code::TextHandle) -> String {
+    let snap = blobs.snapshot().expect("blob snapshot");
+    let view: View<str> = snap
         .get::<View<str>, blobencodings::UTF8String>(handle)
         .expect("blob text");
     view.as_ref().to_owned()
@@ -227,7 +225,7 @@ fn emit_valid_bindings_in_scan(facts: &TribleSet, scan: Id) -> TribleSet {
 ///   `role = "definition"` occurrence bound to `?decl`.
 fn emit_geometric_enclosure_bridge(
     facts: &TribleSet,
-    blobs: &MemoryBlobStore<triblespace::prelude::Blake3>,
+    blobs: &MemoryBlobStore,
     scan: Id,
 ) -> TribleSet {
     let mut out = TribleSet::new();
@@ -711,22 +709,14 @@ rule @r_uml_cycle {
 }
 "#;
 
-fn unit_path(
-    facts: &TribleSet,
-    blobs: &MemoryBlobStore<triblespace::prelude::Blake3>,
-    unit: Id,
-) -> String {
+fn unit_path(facts: &TribleSet, blobs: &MemoryBlobStore, unit: Id) -> String {
     let h = find!(p: code::TextHandle, pattern!(facts, [{ &unit @ attrs::path: ?p }]))
         .next()
         .expect("unit path");
     read_text(blobs, h)
 }
 
-fn item_label(
-    facts: &TribleSet,
-    blobs: &MemoryBlobStore<triblespace::prelude::Blake3>,
-    item: Id,
-) -> String {
+fn item_label(facts: &TribleSet, blobs: &MemoryBlobStore, item: Id) -> String {
     let kind = find!(k: code::TextHandle, pattern!(facts, [{ &item @ attrs::kind: ?k }]))
         .next()
         .map(|h| read_text(blobs, h))
@@ -1009,13 +999,8 @@ fn multi_revision_binding_validity_proves_monotone_absent_boundary() {
     let mut combined = s1.facts.clone();
     combined += s2.facts.clone();
     let mut blobs = s1.blobs;
-    // Also copy blobs from s2 by reading from s2.blobs where needed:
-    let read_from_either = |h: code::TextHandle| -> String {
-        if let Ok(v) = blobs.get::<View<str>, blobencodings::UTF8String>(h) {
-            return v.as_ref().to_owned();
-        }
-        read_text(&s2.blobs, h)
-    };
+    blobs.union(s2.blobs);
+    let read_from_either = |h: code::TextHandle| -> String { read_text(&blobs, h) };
 
     // Confirm Rev 1 really produced a KIND_BINDING with `attrs::absent` on `src/extra.rs`
     // and `unresolved` on the shared `caller.rs` occurrence.
@@ -1107,5 +1092,4 @@ fn multi_revision_binding_validity_proves_monotone_absent_boundary() {
         stale_bindings_on_rev2_occ >= 1,
         "shared caller.rs occurrence in combined pile holds Rev 1's stale unresolved binding"
     );
-    let _ = &mut blobs;
 }
