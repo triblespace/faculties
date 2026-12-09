@@ -1800,7 +1800,7 @@ fn health_episode_presented(
                     pattern!(facts, [{ event @ attrs::collection: ?collection }])
                 ) {
                     let peers: Vec<_> = find!(
-                        peer: ed25519_dalek::VerifyingKey,
+                        peer: Inline<triblespace::core::inline::encodings::hash::Handle<triblespace::core::signing::SigningPublicKey>>,
                         pattern!(facts, [{ event @ attrs::peer: ?peer }])
                     )
                     .collect();
@@ -1836,7 +1836,7 @@ fn health_episode_presented(
                                     attrs::session: &session,
                                     attrs::state: &state,
                                     attrs::collection: &collection,
-                                    attrs::peer: peer,
+                                    attrs::peer: &peer,
                                     metadata::started_at: &started_at,
                                 }])
                             )
@@ -2060,10 +2060,10 @@ fn render_health(
             .collect();
             collections.sort();
             let mut peers: Vec<String> = find!(
-                peer: ed25519_dalek::VerifyingKey,
+                peer: Inline<triblespace::core::inline::encodings::hash::Handle<triblespace::core::signing::SigningPublicKey>>,
                 pattern!(facts, [{ condition @ attrs::peer: ?peer }])
             )
-            .map(|peer| hex::encode(peer.to_bytes())[..12].to_owned())
+            .map(|peer| hex::encode(peer.raw)[..12].to_owned())
             .collect();
             peers.sort();
             let collection_scope = collections

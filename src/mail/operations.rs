@@ -2825,11 +2825,8 @@ mod tests {
     fn reads_go_on_while_a_mail_foundation_is_away() {
         use crate::storage::residual_fixture::{refuses_incomplete, strand_in, unrelated_fragment};
         let fixture = Fixture::new();
-        let storage = crate::storage::Storage::shared_with_daemon(
-            fixture.pile.clone(),
-            Some(fixture.key.clone()),
-            None,
-        );
+        let storage =
+            crate::storage::Storage::shared(fixture.pile.clone(), Some(fixture.key.clone()));
         let away = strand_in(
             &storage,
             mail_schema::DEFAULT_SCOPE_ID,

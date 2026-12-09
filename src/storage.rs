@@ -20,8 +20,11 @@
 //!   the unrepresented foundations as pending), and for a record writer that neither
 //!   publishes nor reads merges or attachments, such as the
 //!   `faculties-migrations` crate. [`open_store`] and [`open_store_as`]
-//!   supply lazy exact-handle acquisition; the `open_pile_*` functions are the
-//!   local-only boundary. All of them report a malformed suffix as evidence
+//!   supply the live store, resident-only: a foreground process has no
+//!   transport identity, so it acquires nothing from elsewhere (fetching a
+//!   miss is the pile owner's work, through a local request to it that this
+//!   build does not have yet); the `open_pile_*` functions are the plain
+//!   local boundary. All of them report a malformed suffix as evidence
 //!   through [`pile_read_error`] rather than silently truncating it.
 //! - **Publication and discovery.** [`publish_fragment`] / [`publish_fragments`]
 //!   commit whole fragments into one scoped collection; [`discover_target`]
@@ -94,9 +97,13 @@ pub type FactArchive = UnionArchive<OrderedUniverse>;
 
 /// A live faculty store. Its snapshots freeze collection records, proofs, and
 /// residency observations while permitting shared async exact-blob reads.
-/// The network host starts only when an explicitly requested blob is missing.
-/// Local writes remain available; foreground operations never serve the pile's
-/// resident inventory or activate collection replication.
+/// Every store a faculty opens is resident-only ([`triblespace_net::peer::Leech::local`]):
+/// a foreground process has no transport identity of its own, so it never
+/// binds, dials or discovers, and an exact miss is missing at once. Fetching a
+/// miss belongs to the owner of the pile's network identity, asked through a
+/// local request that does not exist yet. Local writes remain available;
+/// foreground operations never serve the pile's resident inventory or
+/// activate collection replication.
 pub type FacultyStore = triblespace_net::peer::Leech<Pile>;
 
 /// The live store's frozen observation with an async exact-blob reader.
@@ -127,7 +134,7 @@ mod workspace_freshness_tests;
 /// A one-shot caller uses [`Self::new`]: each operation opens and closes its
 /// pile, reporting close errors before returning. A long-lived application
 /// uses [`Self::shared`] and passes clones to its faculties. Those clones
-/// share one lazy leech, pile indexes and I/O runtime, not collection views or
+/// share one resident-only leech, pile indexes and I/O runtime, not collection views or
 /// snapshots. Construction and tool discovery perform no I/O in either case.
 ///
 /// A shared owner must call [`Self::close`] (or [`Self::finish`]) at shutdown
@@ -138,9 +145,6 @@ mod workspace_freshness_tests;
 pub struct Storage {
     pile: PathBuf,
     key: Option<PathBuf>,
-    /// An application's explicit first contact, which replaces the CLI's
-    /// pile-key default: `Some(None)` is no contact at all.
-    daemon: Option<Option<VerifyingKey>>,
     collections: Option<Arc<CollectionRoutes>>,
     workspace: Option<Arc<crate::workspace::Workspace>>,
     expected_signer: Option<VerifyingKey>,
@@ -237,7 +241,6 @@ impl Storage {
         Self {
             pile,
             key,
-            daemon: None,
             collections: None,
             workspace: None,
             expected_signer: None,
@@ -254,30 +257,6 @@ impl Storage {
         Self {
             pile,
             key,
-            daemon: None,
-            collections: None,
-            workspace: None,
-            expected_signer: None,
-            local_only: false,
-            shared: Some(Arc::new(Mutex::new(None))),
-            protected_access: None,
-        }
-    }
-
-    /// An embedded application's explicit first contact: the key of the sync
-    /// daemon its leech dials, at the addresses that daemon recorded in the
-    /// pile's configuration, or none. Unlike CLI storage, this owner never
-    /// derives the contact from the host key, including when it is `None`.
-    /// Exact acquisitions still use one ephemeral, non-serving leech identity.
-    pub fn shared_with_daemon(
-        pile: PathBuf,
-        key: Option<PathBuf>,
-        daemon: Option<VerifyingKey>,
-    ) -> Self {
-        Self {
-            pile,
-            key,
-            daemon: Some(daemon),
             collections: None,
             workspace: None,
             expected_signer: None,
@@ -308,21 +287,17 @@ impl Storage {
     /// One resident-only application owner: its leech never starts a host,
     /// dials, or discovers. Exact missing bytes are missing at once, so a
     /// partial read names them unread; neither an absent daemon nor ambient
-    /// discovery is treated as network consent.
+    /// discovery is treated as network consent. Every owner is resident-only
+    /// today ([`FacultyStore`]); this one stays so when a pile owner's local
+    /// acquisition path exists.
     pub fn shared_local(pile: PathBuf, key: Option<PathBuf>) -> Self {
-        let mut storage = Self::shared_with_daemon(pile, key, None);
+        let mut storage = Self::shared(pile, key);
         storage.local_only = true;
         storage
     }
 
     fn open_owned_store(&self, host: VerifyingKey) -> Result<FacultyStore> {
-        if self.local_only {
-            return Ok(FacultyStore::local(open_pile_strict_as(&self.pile, host)?));
-        }
-        match self.daemon {
-            Some(daemon) => lazy_store(|| open_pile_strict_as(&self.pile, host), daemon),
-            None => open_store_as(&self.pile, host),
-        }
+        open_store_as(&self.pile, host)
     }
 
     pub fn key_path(&self) -> Option<&Path> {
@@ -738,7 +713,7 @@ impl Storage {
         }
     }
 
-    /// Borrow the live lazy-fetch store and its runtime for one operation.
+    /// Borrow the live store and its runtime for one operation.
     /// Take fresh snapshots at the point of use; never retain a selected view
     /// here. Do not recursively enter this owner from the callback.
     pub fn with_store<T>(
@@ -956,7 +931,9 @@ pub type Unreadable<'a> = dyn Fn(&anyhow::Error) -> Option<String> + 'a;
 /// read it makes. Exactly two kinds of error may leave a payload out:
 ///
 /// - a missing blob whose acquisition was attempted and lost, reported as
-///   `no provider` or `acquisition failed: <cause>`;
+///   `no provider` (from a store that asks other holders),
+///   `not resident` (from one that answers from its own blobs alone, which
+///   says nothing of other holders) or `acquisition failed: <cause>`;
 /// - bytes that cannot be decoded as the payload's encoding, reported as
 ///   `undecodable: <cause>`.
 ///
@@ -1029,7 +1006,12 @@ where
             match store.acquire(handle).await {
                 Ok(Some(_)) => arrived = true,
                 Ok(None) => {
-                    lost.insert(handle, "no provider".to_owned());
+                    let reason = if store.acquires_remotely() {
+                        "no provider"
+                    } else {
+                        "not resident, and this process fetches nothing from elsewhere"
+                    };
+                    lost.insert(handle, reason.to_owned());
                 }
                 Err(error) => {
                     lost.insert(handle, format!("acquisition failed: {error}"));
@@ -1042,58 +1024,23 @@ where
     }
 }
 
-/// Open a pile with lazy, exact-handle network acquisition, with no host:
-/// the fold believes no MERGE, so every believed foundation is its own
-/// frontier node. Right for a reader that holds no key; anything that
-/// publishes or reads through merges opens with [`open_store_as`].
+/// Open the live store over a pile, with no host: the fold believes no
+/// MERGE, so every believed foundation is its own frontier node. Right for a
+/// reader that holds no key; anything that publishes or reads through merges
+/// opens with [`open_store_as`].
 ///
-/// The leech's first contact is the pile's sync daemon, which runs as the
-/// pile's own key, when that key's file resolves (`TRIBLESPACE_KEY`, else
-/// `self.key` beside the pile); without one it has no contact.
+/// The store is resident-only ([`FacultyStore`]): this process has no
+/// transport identity, and a miss is missing at once.
 pub fn open_store(path: &Path) -> Result<FacultyStore> {
-    let daemon = signing_key_file::load_existing(&signing_key_file::resolve_path(None, path))
-        .ok()
-        .map(|key| key.verifying_key());
-    lazy_store(|| open_pile_strict(path), daemon)
+    Ok(FacultyStore::local(open_pile_strict(path)?))
 }
 
 /// [`open_store`] as `host`, the durable key the caller signs with: the fold
 /// believes the MERGEs `host` signed and no other key's, so the caller's own
-/// carries are believed and its reads attach its own merges. The leech's
-/// first contact is the sync daemon that runs as `host`.
+/// carries are believed and its reads attach its own merges. Resident-only,
+/// as [`open_store`].
 pub fn open_store_as(path: &Path, host: VerifyingKey) -> Result<FacultyStore> {
-    lazy_store(|| open_pile_strict_as(path, host), Some(host))
-}
-
-/// Wrap the pile `open` returns in the foreground leech, whose one first
-/// contact is `daemon`, the key the pile's sync daemon runs as. The leech
-/// dials it at the addresses the daemon recorded in the pile's
-/// configuration, or finds it by key when there are none, and the daemon's
-/// DHT replies lead on to the providers. The leech syncs no collection and
-/// announces no providers. Its transport identity is a fresh key per process,
-/// separate from both the durable author and the daemon's endpoint.
-fn lazy_store(
-    open: impl FnOnce() -> Result<Pile>,
-    daemon: Option<VerifyingKey>,
-) -> Result<FacultyStore> {
-    use rand_core::RngCore;
-    use triblespace_net::peer::PeerConfig;
-    let mut secret = [0; 32];
-    rand_core::OsRng
-        .try_fill_bytes(&mut secret)
-        .context("generate foreground transport identity")?;
-    let key = SigningKey::from_bytes(&secret);
-    use zeroize::Zeroize;
-    secret.zeroize();
-    Ok(FacultyStore::lazy(
-        open()?,
-        key,
-        PeerConfig {
-            daemon,
-            provider_publication_budget: Some(0),
-            bind: None,
-        },
-    ))
+    Ok(FacultyStore::local(open_pile_strict_as(path, host)?))
 }
 
 /// Open the explicitly configured Secrets policy boundary for publication.
@@ -2044,15 +1991,15 @@ pub(crate) mod residual_fixture {
     }
 
     /// A fresh pile and signer in `directory`, and a storage owner over it
-    /// with no first contact: a foundation whose bytes are not here has no
-    /// one to be fetched from, so a read reports it unread at once instead of
-    /// waiting out a fetch deadline. Close it with [`super::Storage::close`].
+    /// which, like every owner, is resident-only: a foundation whose bytes are
+    /// not here is fetched from nowhere, so a read reports it unread at once
+    /// instead of waiting out a fetch deadline. Close it with [`super::Storage::close`].
     pub fn storage(directory: &std::path::Path) -> super::Storage {
         let pile = directory.join("residual.pile");
         let key = directory.join("residual.key");
         std::fs::File::create(&pile).unwrap();
         super::initialize_signer(&pile, Some(&key)).unwrap();
-        super::Storage::shared_with_daemon(pile, Some(key), None)
+        super::Storage::shared(pile, Some(key))
     }
 
     /// [`strand`] into the collection `storage` selects for `scope`, by its
@@ -2582,6 +2529,8 @@ mod tests {
         available: BTreeMap<Inline<Handle<UnknownBlob>>, anybytes::Bytes>,
         failing: BTreeSet<Inline<Handle<UnknownBlob>>>,
         requested: Vec<Inline<Handle<UnknownBlob>>>,
+        /// Whether it asks other holders, as a network store does.
+        remote: bool,
     }
     impl SnapshotSource for Presentable {
         type Snapshot = triblespace::core::repo::pile::PileSnapshot;
@@ -2609,6 +2558,10 @@ mod tests {
             self.pile.put::<UnknownBlob, _>(payload.clone()).unwrap();
             Ok(Some(payload))
         }
+
+        fn acquires_remotely(&self) -> bool {
+            self.remote
+        }
     }
     impl Presentable {
         fn new(files: &TestFiles) -> Self {
@@ -2617,6 +2570,7 @@ mod tests {
                 available: BTreeMap::new(),
                 failing: BTreeSet::new(),
                 requested: Vec::new(),
+                remote: true,
             }
         }
     }
@@ -2689,6 +2643,65 @@ mod tests {
         assert!(result.is_err());
         drop(snapshot);
         store.pile.close().unwrap();
+    }
+
+    /// From a store that asks no other holder, a missing payload is only
+    /// not here: its omission says so, and never claims that no provider
+    /// has it.
+    #[test]
+    fn presentable_read_says_a_resident_only_miss_is_not_resident() {
+        use triblespace::core::repo::BlobStorePut;
+        let files = TestFiles::new();
+        let mut store = Presentable::new(&files);
+        store.remote = false;
+        let elsewhere = MemoryRepo::default()
+            .put::<UTF8String, _>("held elsewhere")
+            .unwrap();
+        let mut renders = 0;
+        let texts = present_texts(&mut store, &[elsewhere], &mut renders).unwrap();
+        let reason = texts[0].as_ref().unwrap_err();
+        assert!(reason.starts_with("not resident"), "{reason}");
+        assert!(!reason.contains("no provider"), "{reason}");
+        store.pile.close().unwrap();
+    }
+
+    /// No foreground store has a transport identity: every one a faculty
+    /// opens answers from its own pile alone, so a miss is missing at once
+    /// and nothing binds, dials or discovers. Fetching a miss is the pile
+    /// owner's work, through a local request this build does not have yet.
+    #[test]
+    fn foreground_stores_are_resident_only() {
+        let files = TestFiles::new();
+        let signer = initialize_signer(&files.pile, Some(&files.key)).unwrap();
+        let missing = Inline::<Handle<UnknownBlob>>::new([233; 32]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let prompt = std::time::Duration::from_secs(2);
+        for mut store in [
+            open_store(&files.pile).unwrap(),
+            open_store_as(&files.pile, signer.verifying_key()).unwrap(),
+        ] {
+            assert!(!store.acquires_remotely());
+            let acquired = runtime
+                .block_on(async { tokio::time::timeout(prompt, store.acquire(missing)).await })
+                .expect("a resident-only store answers a miss at once");
+            assert_eq!(acquired.unwrap(), None);
+            store.close().unwrap();
+        }
+        for storage in [
+            Storage::new(files.pile.clone(), Some(files.key.clone())),
+            Storage::shared(files.pile.clone(), Some(files.key.clone())),
+        ] {
+            storage
+                .with_store(|store, _, _| {
+                    assert!(!store.acquires_remotely());
+                    Ok(())
+                })
+                .unwrap();
+            storage.close().unwrap();
+        }
     }
 
     /// Every payload missing in one pass is acquired before the next, so a

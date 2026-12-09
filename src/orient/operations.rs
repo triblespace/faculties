@@ -11710,7 +11710,7 @@ mod tests {
     }
 
     fn run_wait_for(
-        pile: &mut FacultyStore,
+        pile: &mut impl FacultyAccess,
         fixture: &TestPile,
         persona: &str,
         timeout: Duration,
@@ -12497,22 +12497,14 @@ mod tests {
 
     #[test]
     fn an_owned_clock_gets_its_turn_while_a_body_fetch_stalls() {
-        use triblespace_net::peer::PeerConfig;
         let fixture = TestPile::new();
-        // A leech with no daemon to contact: an exact acquisition of a
-        // handle no provider has occupies its whole budget rather than
-        // failing fast. The foreground store is a Leech now and deliberately
-        // refuses construction from a wired peer, so the stall comes from
-        // having nowhere to ask rather than from a dead wire.
-        let mut pile: FacultyStore = FacultyStore::lazy(
+        // The body's acquisition never completes. A foreground store has no
+        // transport identity and answers a miss at once, so the stall is the
+        // wait's own: every acquisition it makes hangs, as one asked of a
+        // pile owner that does not answer would.
+        let mut pile: FacultyStore = FacultyStore::local(
             crate::storage::open_pile_strict_as(&fixture.path, fixture.signer.verifying_key())
                 .unwrap(),
-            fixture.signer.clone(),
-            PeerConfig {
-                daemon: None,
-                provider_publication_budget: Some(0),
-                bind: None,
-            },
         );
         let sources = test_block_on(OrientSources::open(
             &test_storage(),
@@ -12592,13 +12584,22 @@ mod tests {
         pile.commit(receipts, &fixture.signer, seen_probe).unwrap();
         test_block_on(maintain_sources(&mut pile, &fixture.signer, &sources)).unwrap();
 
+        let acquisitions = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let started = Instant::now();
         let text = run_wait_for(
-            &mut pile,
+            &mut StalledAcquisition {
+                store: &mut pile,
+                stall: true,
+                acquisitions: acquisitions.clone(),
+            },
             &fixture,
             "cc",
             Duration::from_secs(8),
             Duration::from_millis(200),
+        );
+        assert!(
+            acquisitions.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "the wait asked for the missing body"
         );
         assert!(
             text.contains("News: habit became due: cc-clock"),
