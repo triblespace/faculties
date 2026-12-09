@@ -838,8 +838,10 @@ struct Activity {
     scanned: usize,
     shown: HashMap<(usize, Label), Shown>,
     stopped: HashMap<usize, Option<BTreeSet<Id>>>,
-    /// Instrumentation: selections run and texts read by this widget.
+    /// Instrumentation: selections run, frames built, last grouping steps, and texts read.
     selections: usize,
+    frame_builds: usize,
+    last_grouping_steps: usize,
     reads: usize,
 }
 
@@ -853,6 +855,8 @@ impl Activity {
             shown: HashMap::new(),
             stopped: HashMap::new(),
             selections: 0,
+            frame_builds: 0,
+            last_grouping_steps: 0,
             reads: 0,
         }
     }
@@ -861,9 +865,11 @@ impl Activity {
     /// disappeared, or changed revision.
     fn observe(&mut self, revisions: BTreeMap<SourceKey, DatasetRevision>) {
         if self.revisions != revisions {
-            let (selections, reads) = (self.selections, self.reads);
+            let (selections, frame_builds, reads) =
+                (self.selections, self.frame_builds, self.reads);
             *self = Self::new(revisions);
             self.selections = selections;
+            self.frame_builds = frame_builds;
             self.reads = reads;
         }
     }
@@ -929,7 +935,10 @@ impl Activity {
             row.sort_by_key(|strip| strip.mark.source_idx);
             strips.append(row);
         };
+        self.frame_builds += 1;
+        let mut steps = 0usize;
         for i in visible.clone() {
+            steps += 1;
             let mark = self.marks[i];
             let y = offset(&mark);
             let roomy = |j: usize| (offset(&self.marks[j]) - y).abs() >= CHIP_H;
@@ -961,6 +970,7 @@ impl Activity {
             }
         }
         flush(&mut row, &mut frame.strips);
+        self.last_grouping_steps = steps;
         frame
     }
 
@@ -2170,5 +2180,458 @@ mod tests {
         );
         assert_eq!(shown.summary, "said");
         assert_eq!(reads, 1);
+    }
+
+    fn reference_linear_frame(
+        marks: &[Mark],
+        view_start: i128,
+        ns_per_px: f64,
+    ) -> (Vec<(f32, Mark)>, Vec<(f32, usize, Mark)>) {
+        let offset = |mark: &Mark| ((view_start - mark.ts_ns) as f64 / ns_per_px) as f32;
+        let mut labels = Vec::new();
+        let mut strips: Vec<(f32, usize, Mark)> = Vec::new();
+        let mut row: Vec<(f32, usize, Mark)> = Vec::new();
+        let flush = |row: &mut Vec<(f32, usize, Mark)>, out: &mut Vec<(f32, usize, Mark)>| {
+            row.sort_by_key(|s| s.2.source_idx);
+            out.append(row);
+        };
+        for i in 0..marks.len() {
+            let mark = marks[i];
+            let y = offset(&mark);
+            let roomy = |j: usize| (offset(&marks[j]) - y).abs() >= CHIP_H;
+            let above = i + 1 == marks.len() || roomy(i + 1);
+            let below = i == 0 || roomy(i - 1);
+            if above && below {
+                labels.push((y, mark));
+                continue;
+            }
+            let pixel = y.floor();
+            if row.first().is_some_and(|s| s.0 != pixel) {
+                flush(&mut row, &mut strips);
+            }
+            match row.iter_mut().find(|s| s.2.source_idx == mark.source_idx) {
+                Some(s) => {
+                    s.1 += 1;
+                    s.2 = mark;
+                }
+                None => row.push((pixel, 1, mark)),
+            }
+        }
+        flush(&mut row, &mut strips);
+        (labels, strips)
+    }
+
+    #[test]
+    fn wide_zoom_steady_frame_and_pan_preserve_exact_parity_with_bounded_work() {
+        // 20,000 marks across 5 interleaved sources over 800 px at wide zoom,
+        // including coincident timestamps and one isolated sparse mark.
+        let ns_per_px = 60.0 * MINUTE as f64; // 1 hour/px => 800 hours in view
+        let view_start = T0 + 1_000 * 60 * MINUTE;
+        let view_end = view_start - (HEIGHT as f64 * ns_per_px) as i128;
+
+        let mut corpus: Vec<Mark> = Vec::with_capacity(20_010);
+        let base_start = view_end + 100 * 60 * MINUTE;
+        let span = 600 * 60 * MINUTE;
+        for n in 0..20_000_usize {
+            // Every 50th mark shares a coincident timestamp with its predecessor.
+            let ts = if n % 50 == 0 && n > 0 {
+                corpus[n - 1].ts_ns
+            } else {
+                base_start + ((n as i128) * span) / 20_000
+            };
+            let source_idx = n % 5;
+            corpus.push(Mark {
+                ts_ns: ts,
+                source_idx,
+                kind: SourceKind::Reason,
+                entity_id: id(n as u64 + 1),
+                label: Label::Reason {
+                    text: text("synthetic"),
+                },
+            });
+        }
+        // One isolated sparse mark near top of viewport (> 30 px from dense region).
+        corpus.push(Mark {
+            ts_ns: view_start - 20 * 60 * MINUTE,
+            source_idx: 2,
+            kind: SourceKind::Reason,
+            entity_id: id(99_999),
+            label: Label::Reason { text: text("lone") },
+        });
+        corpus.sort_by_key(|m| m.ts_ns);
+
+        let mut activity = Activity::new(BTreeMap::new());
+        let mut select = |lo: i128, hi: i128, out: &mut Vec<Mark>| -> usize {
+            let a = corpus.partition_point(|m| m.ts_ns < lo);
+            let b = corpus.partition_point(|m| m.ts_ns <= hi);
+            out.extend_from_slice(&corpus[a..b]);
+            b - a
+        };
+        let lookup = |_: usize| -> Option<&FactArchive> { None };
+        let mut read = |_: usize, _: TextHandle| -> String { "text".to_owned() };
+
+        // 1. Initial wide-zoom frame: exact parity with linear scan and sublinear work.
+        let frame1 = activity.frame(
+            view_start,
+            ns_per_px,
+            HEIGHT,
+            &mut select,
+            &lookup,
+            &mut read,
+        );
+        let (exp_labels, exp_strips) =
+            reference_linear_frame(&activity.marks, view_start, ns_per_px);
+        let got_labels: Vec<_> = frame1.labels.iter().map(|(y, m, _)| (*y, *m)).collect();
+        let got_strips: Vec<_> = frame1
+            .strips
+            .iter()
+            .map(|s| (s.y, s.count, s.mark))
+            .collect();
+        assert_eq!(got_labels, exp_labels, "label parity on initial wide zoom");
+        assert_eq!(got_strips, exp_strips, "strip parity on initial wide zoom");
+        assert_eq!(
+            activity.reads, 0,
+            "dense overview with no facts reads no text"
+        );
+        assert!(
+            activity.last_grouping_steps <= 5_000,
+            "dense grouping must be O(height * sources), took {} steps for {} marks",
+            activity.last_grouping_steps,
+            activity.marks.len()
+        );
+
+        // 2. Repeated identical viewport frame: cached with zero rebuilds and zero work.
+        let builds_before = activity.frame_builds;
+        let frame2 = activity.frame(
+            view_start,
+            ns_per_px,
+            HEIGHT,
+            &mut select,
+            &lookup,
+            &mut read,
+        );
+        assert_eq!(
+            activity.frame_builds, builds_before,
+            "unchanged viewport must reuse cached frame"
+        );
+        assert_eq!(activity.last_grouping_steps, 0);
+        assert_eq!(frame2.strips.len(), frame1.strips.len());
+
+        // 3. One-pixel pan backward and forward: exact parity and bounded work.
+        for shifted_start in [
+            view_start - ns_per_px as i128,
+            view_start + ns_per_px as i128,
+            view_start - 5 * ns_per_px as i128,
+        ] {
+            let shifted = activity.frame(
+                shifted_start,
+                ns_per_px,
+                HEIGHT,
+                &mut select,
+                &lookup,
+                &mut read,
+            );
+            let (exp_l, exp_s) = reference_linear_frame(&activity.marks, shifted_start, ns_per_px);
+            let got_l: Vec<_> = shifted.labels.iter().map(|(y, m, _)| (*y, *m)).collect();
+            let got_s: Vec<_> = shifted
+                .strips
+                .iter()
+                .map(|s| (s.y, s.count, s.mark))
+                .collect();
+            assert_eq!(got_l, exp_l, "label parity after pan");
+            assert_eq!(got_s, exp_s, "strip parity after pan");
+            assert!(
+                activity.last_grouping_steps <= 5_000,
+                "panned dense grouping must stay O(height * sources), took {} steps",
+                activity.last_grouping_steps
+            );
+        }
+    }
+
+    #[test]
+    fn max_zoom_strip_hover_and_click_inspects_coincident_events_lazily() {
+        use ed25519_dalek::SigningKey;
+        use triblespace::core::collection::{
+            AdmissionPolicy, Collection, CollectionPolicy, CollectionStoreExt,
+        };
+        use triblespace::core::repo::pile::Pile;
+        use triblespace::prelude::Fragment;
+
+        fn collect_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::Rect)> {
+            fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        out.push((
+                            t.galley.text().to_owned(),
+                            egui::Rect::from_min_size(t.pos, t.galley.size()),
+                        ));
+                    }
+                    egui::Shape::Vec(children) => {
+                        for c in children {
+                            walk(c, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for cs in shapes {
+                walk(&cs.shape, &mut out);
+            }
+            out
+        }
+
+        fn find_strip_center(
+            shapes: &[egui::epaint::ClippedShape],
+            color: egui::Color32,
+        ) -> Option<egui::Pos2> {
+            fn walk(shape: &egui::Shape, color: egui::Color32) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Rect(r)
+                        if r.fill == color
+                            && (r.rect.height() - 2.0).abs() < 0.25
+                            && r.rect.width() >= 4.0 =>
+                    {
+                        Some(r.rect.center())
+                    }
+                    egui::Shape::Vec(children) => children.iter().find_map(|c| walk(c, color)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|cs| walk(&cs.shape, color))
+        }
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let signer = SigningKey::from_bytes(&[23; 32]);
+        let mut pile = Pile::open_as(file.path(), signer.verifying_key()).unwrap();
+        let policy = CollectionPolicy::new(AdmissionPolicy::Open, AdmissionPolicy::Open);
+        let collection = pile.collection("cognition", policy).unwrap();
+
+        // 25 events in a single 20 ms burst (all collapse into one strip even at max zoom 1000 px/min = 60 ms/px),
+        // including 5 events sharing the exact same coincident timestamp!
+        let burst_ts = T0 + 10 * SECOND;
+        let mut fragment = Fragment::empty();
+        for n in 0..25_u64 {
+            let rid = id(100 + n);
+            let ts = if n >= 20 {
+                burst_ts + 20_000_000 // 5 coincident newest events
+            } else {
+                burst_ts + (n as i128) * 1_000_000 // 1 ms apart
+            };
+            let body = format!("burst-event-{n:02}");
+            let handle = fragment.put::<UTF8String, _>(body);
+            fragment += entity! { ExclusiveId::force_ref(&rid) @
+                metadata::tag: &KIND_REASON_ID,
+                reason_attrs::text: handle,
+                metadata::created_at: instant(ts),
+            };
+        }
+        pile.commit(collection, &signer, fragment).unwrap();
+        pollster::block_on(crate::storage::ensure_downstream(
+            &mut pile, collection, &signer,
+        ))
+        .unwrap();
+        let routes: crate::storage::CollectionRoutes = [(
+            crate::schemas::cognition::DEFAULT_SCOPE_ID,
+            collection.handle(),
+        )]
+        .into_iter()
+        .collect();
+        let observed = std::sync::Arc::new(
+            pollster::block_on(crate::widgets::storage::WorkspaceObservation::observe(
+                &mut pile, &signer, &routes,
+            ))
+            .unwrap(),
+        );
+
+        let ctx = egui::Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let reads_slot = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+        let selected_slot = std::sync::Arc::new(std::sync::Mutex::new(None::<(SourceKind, Id)>));
+        let r_slot = reads_slot.clone();
+        let s_slot = selected_slot.clone();
+        let obs = observed.clone();
+        let strip_color = reason_source()[0].color();
+
+        let mut notebook = GORBIE::NotebookConfig::new("timeline-max-zoom-test")
+            .without_editor()
+            .embedded(&ctx, move |nb| {
+                let obs = obs.clone();
+                let r_slot = r_slot.clone();
+                let s_slot = s_slot.clone();
+                nb.state(
+                    "activity",
+                    move || {
+                        let mut tl = BranchTimeline::multi(reason_source()).with_height(400.0);
+                        tl.timeline_scale = 1000.0;
+                        tl.timeline_start = burst_ts + 5 * SECOND;
+                        tl.first_render = false;
+                        tl
+                    },
+                    move |ctx, tl| {
+                        ctx.set_default_section_open(true);
+                        tl.render(ctx, &obs.loaded_context());
+                        *r_slot.lock().unwrap() = tl.activity.as_ref().map_or(0, |a| a.reads);
+                        *s_slot.lock().unwrap() = tl.selected_event;
+                    },
+                );
+            });
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 1400.0));
+        let mut now = 0.0_f64;
+        let mut run = |events: Vec<egui::Event>| -> egui::FullOutput {
+            now += 0.25;
+            ctx.run_ui(
+                egui::RawInput {
+                    time: Some(now),
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| notebook.show(ui, None),
+            )
+        };
+
+        // 1. Initial dense render at max zoom: zero text reads.
+        let _ = run(vec![]);
+        let out = run(vec![]);
+        assert_eq!(
+            *reads_slot.lock().unwrap(),
+            0,
+            "dense overview must read zero texts before strip click"
+        );
+        let strip_pos = find_strip_center(&out.shapes, strip_color)
+            .expect("dense burst must paint a reason strip at max zoom");
+
+        // 2. Hover the strip at max zoom: tooltip must guide clicking, not "ZOOM IN TO READ".
+        let _ = run(vec![egui::Event::PointerMoved(strip_pos)]);
+        let out_hover = run(vec![egui::Event::PointerMoved(strip_pos)]);
+        let hover_texts = collect_texts(&out_hover.shapes);
+        assert!(
+            !hover_texts
+                .iter()
+                .any(|(t, _)| t.contains("ZOOM IN TO READ")),
+            "at max zoom the strip tooltip must not say ZOOM IN TO READ"
+        );
+        assert!(
+            hover_texts
+                .iter()
+                .any(|(t, _)| t.contains("CLICK TO INSPECT")),
+            "at max zoom the strip tooltip must say CLICK TO INSPECT; saw {hover_texts:?}"
+        );
+        assert_eq!(
+            *reads_slot.lock().unwrap(),
+            0,
+            "hovering a dense strip must stay metadata-only"
+        );
+
+        // 3. Click the strip: opens bounded page 1 (20 of 25), including all 5 coincident events.
+        let _ = run(vec![
+            egui::Event::PointerMoved(strip_pos),
+            egui::Event::PointerButton {
+                pos: strip_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let _ = run(vec![
+            egui::Event::PointerMoved(strip_pos),
+            egui::Event::PointerButton {
+                pos: strip_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let out_inspected = run(vec![egui::Event::PointerMoved(strip_pos)]);
+        let insp_texts = collect_texts(&out_inspected.shapes);
+        assert!(
+            selected_slot.lock().unwrap().is_some(),
+            "clicking strip keeps selected_event populated"
+        );
+        assert_eq!(
+            *reads_slot.lock().unwrap(),
+            20,
+            "page 1 of a 25-event strip must hydrate only the 20 visible events"
+        );
+        for n in 20..25 {
+            let expected = format!("burst-event-{n:02}");
+            assert!(
+                insp_texts.iter().any(|(t, _)| t.contains(&expected)),
+                "coincident event {expected} must be readable in strip inspector"
+            );
+        }
+
+        // 4. Advance to page 2 ("Next"): hydrates remaining 5 events (burst-event-00..04).
+        let next_rect = insp_texts
+            .iter()
+            .find(|(t, _)| t.trim() == "Next")
+            .expect("Next pagination button must exist for 25-event strip")
+            .1;
+        let _ = run(vec![
+            egui::Event::PointerMoved(next_rect.center()),
+            egui::Event::PointerButton {
+                pos: next_rect.center(),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let _ = run(vec![
+            egui::Event::PointerMoved(next_rect.center()),
+            egui::Event::PointerButton {
+                pos: next_rect.center(),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let out_page2 = run(vec![egui::Event::PointerMoved(next_rect.center())]);
+        let page2_texts = collect_texts(&out_page2.shapes);
+        assert_eq!(*reads_slot.lock().unwrap(), 25);
+        assert!(
+            page2_texts
+                .iter()
+                .any(|(t, _)| t.contains("burst-event-00")),
+            "oldest event in strip must be reachable on page 2"
+        );
+
+        // 5. Dismiss with "Close".
+        let close_rect = page2_texts
+            .iter()
+            .find(|(t, _)| t.trim() == "Close")
+            .expect("Close button must dismiss strip inspector")
+            .1;
+        let _ = run(vec![
+            egui::Event::PointerMoved(close_rect.center()),
+            egui::Event::PointerButton {
+                pos: close_rect.center(),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let _ = run(vec![
+            egui::Event::PointerMoved(close_rect.center()),
+            egui::Event::PointerButton {
+                pos: close_rect.center(),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let out_closed = run(vec![egui::Event::PointerMoved(close_rect.center())]);
+        let closed_texts = collect_texts(&out_closed.shapes);
+        assert!(
+            !closed_texts
+                .iter()
+                .any(|(t, _)| t.contains("burst-event-00")),
+            "Close must dismiss the strip inspector"
+        );
+
+        drop(notebook);
+        drop(observed);
+        pile.close().unwrap();
     }
 }
