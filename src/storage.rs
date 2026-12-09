@@ -971,11 +971,6 @@ pub type Unreadable<'a> = dyn Fn(&anyhow::Error) -> Option<String> + 'a;
 ///   up), `not resident` (from a store that answers from its own blobs
 ///   alone, which says nothing of other holders) or
 ///   `acquisition failed: <cause>`;
-///   A reader that itself acquires on a miss reports a lost acquisition
-///   with the live backend's own text (`owner unavailable: <cause>`,
-///   `acquisition failed: <cause>`); a closure that propagates such an
-///   error instead of asking fails the presentation, as nothing names the
-///   blob to acquire again;
 /// - bytes that cannot be decoded as the payload's encoding, reported as
 ///   `undecodable: <cause>`.
 ///
@@ -1012,14 +1007,6 @@ where
             .find_map(|error| error.downcast_ref::<anybytes::view::ViewError>())
             .map(|error| format!("undecodable: {error}"))
     };
-    // A reader that acquires on a miss already asked and lost: the owner
-    // was unavailable or reported a failure, in its own labelled words.
-    let lost_by_reader = |error: &anyhow::Error| {
-        let error: &(dyn std::error::Error + 'static) = error.as_ref();
-        triblespace::core::repo::recovery_chain(error)
-            .find_map(|error| error.downcast_ref::<triblespace_net::peer::PeerAcquireError>())
-            .map(ToString::to_string)
-    };
     // Why each blob whose acquisition was attempted and lost is absent.
     let mut lost = BTreeMap::new();
     let mut reader = snapshot.clone();
@@ -1030,7 +1017,7 @@ where
                 pending.borrow_mut().insert(handle);
                 "acquisition pending".to_owned()
             })),
-            None => lost_by_reader(error).or_else(|| undecodable(error)),
+            None => undecodable(error),
         });
         let mut pending = pending.into_inner();
         match result {
@@ -2760,11 +2747,13 @@ mod tests {
             let acquired = runtime
                 .block_on(async { tokio::time::timeout(prompt, store.acquire(missing)).await })
                 .expect("an absent owner is reported at once");
-            let error = acquired.expect_err("nothing was looked up");
-            assert!(
-                error.to_string().starts_with("owner unavailable"),
-                "{error}"
-            );
+            // A miss, as on a resident-only store: callers that tolerate
+            // absent blobs keep working with no owner running.
+            assert!(acquired.unwrap().is_none(), "nothing was looked up");
+            assert!(matches!(
+                store.owner_answer(missing),
+                Some(triblespace_net::owner::OwnerAcquired::Unavailable(_))
+            ));
             let reason = store.explain_miss(missing).unwrap();
             assert!(reason.starts_with("owner unavailable"), "{reason}");
             assert!(!reason.contains("no provider"), "{reason}");
