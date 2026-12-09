@@ -451,6 +451,28 @@ mod tests {
         }
     }
 
+    /// A /38 sender runs only as a provisioned typed ML-DSA-44 key: without
+    /// `DRIVE_KEY` nothing binds, no random identity is chosen, and the
+    /// refusal names the variable and the command that provisions the key.
+    #[test]
+    fn a_drive_output_without_a_key_is_refused_before_anything_binds() {
+        let started = std::time::Instant::now();
+        let error = DriveOutput::open(&format!("{UNREACHED}@127.0.0.1:9"), None, "atlas")
+            .err()
+            .expect("a keyless sender is refused");
+        let text = format!("{error:#}");
+        assert!(text.contains("DRIVE_KEY"), "{text}");
+        assert!(text.contains("nothing was bound"), "{text}");
+        assert!(
+            text.contains(triblespace_net::identity::TYPED_KEY_INIT),
+            "{text}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "refused before any connection attempt: {text}"
+        );
+    }
+
     /// Endpoint ids are key handles that no address lookup resolves, so a
     /// bare id is refused at once rather than dialled into a timeout.
     #[test]
