@@ -315,8 +315,84 @@ impl Mail {
     pub fn attachments(&self, message: &str) -> Result<Noted<Vec<AttachmentListing>>> {
         self.with_read_operation(|storage| cmd_attachments(storage, message))
     }
-    pub fn search(&self, query: &str) -> Result<Noted<Vec<mail::ProjectionView>>> {
-        self.with_read_operation(|storage| cmd_search(storage, query))
+    /// Ranked word search over projected subjects and bodies (BM25), or with
+    /// `literal` every projection whose subject or body contains `query` as a
+    /// case-insensitive substring (trigram prefilter, then confirmed). See
+    /// [`mail::index`].
+    pub fn search(&self, query: &str, literal: bool) -> Result<Noted<Vec<mail::index::SearchHit>>> {
+        self.storage
+            .scope(|storage| mail::index::search(storage, query, literal))
+    }
+    /// Observe one synthetic raw message as IMAP UID `uid` of a fixed test
+    /// account and return its wire id: what a fetch publishes, with no
+    /// account configuration or server.
+    #[cfg(test)]
+    pub(crate) fn observe_synthetic(&self, uid: u32, raw: &[u8]) -> Result<Id> {
+        let account = Id::new([0x5a; 16]).expect("nonzero id");
+        let config = Id::new([0x5b; 16]).expect("nonzero id");
+        let publication = mail::imap_publication(account, config, "INBOX", 1, uid, raw)?;
+        self.with_operation(|storage| {
+            publish_source_publication_with(
+                &publication,
+                storage.scopes,
+                |scope, fragment, description| storage.publish(scope, fragment, description),
+            )
+        })?;
+        Ok(publication.wire)
+    }
+    /// [`Self::search`]'s ranked words as one source of the universal search.
+    pub fn search_hits(
+        &self,
+        query: &str,
+    ) -> Result<crate::search::SourceRead<mail::index::SearchHit>> {
+        self.storage
+            .scope(|storage| mail::index::search_hits(storage, query))
+    }
+    /// Register the search covers and bring them up to date over the mail
+    /// already held; later writes keep them current.
+    pub fn index(&self) -> Result<[usize; 4]> {
+        self.storage.scope(mail::index::index)
+    }
+    /// Projections ranked by meaning to `text` (WeMM), embedded by the
+    /// resident maintainer (`crate::wemm::resident`): this process binds no
+    /// model.
+    #[cfg(feature = "wemm")]
+    pub fn similar(&self, text: &str, limit: usize) -> Result<Noted<Vec<mail::index::SearchHit>>> {
+        anyhow::ensure!(!text.trim().is_empty(), "mail similar requires a query");
+        self.storage.require_ambient_models("mail similar")?;
+        let asked =
+            crate::wemm::Asked::text(&self.storage, text, crate::wemm::resident::SIMILAR_WAIT)?;
+        self.storage.scope(|storage| {
+            mail::index::similar(storage, crate::wemm::Scorer::Asked(&asked), text, limit)
+        })
+    }
+    /// [`Self::similar`] with a model already bound in this process.
+    #[cfg(feature = "wemm")]
+    pub fn similar_with(
+        &self,
+        session: &crate::wemm::Session,
+        text: &str,
+        limit: usize,
+    ) -> Result<Noted<Vec<mail::index::SearchHit>>> {
+        self.storage.scope(|storage| {
+            mail::index::similar(storage, crate::wemm::Scorer::Bound(session), text, limit)
+        })
+    }
+    #[cfg(not(feature = "wemm"))]
+    pub fn similar(
+        &self,
+        _text: &str,
+        _limit: usize,
+    ) -> Result<Noted<Vec<mail::index::SearchHit>>> {
+        crate::wemm_unavailable()
+    }
+    /// Derive the WeMM rows Mail's subjects and bodies are missing, with a
+    /// model already bound: what `faculties maintain` runs whenever the pile
+    /// grows. Fetching never embeds.
+    #[cfg(feature = "wemm")]
+    pub fn derive_wemm(&self, session: &crate::wemm::Session) -> Result<crate::wemm::Derived> {
+        self.storage
+            .scope(|storage| mail::index::derive_wemm(storage, session))
     }
 }
 
@@ -1412,26 +1488,6 @@ fn resident_attachment(reader: &PileSnapshot, file: mail::OccurrenceFile) -> Att
         content,
         bytes,
     }
-}
-
-fn cmd_search(storage: &Storage, query: &str) -> Result<Vec<mail::ProjectionView>> {
-    let views = storage.views_read()?;
-    let needle = query.to_lowercase();
-    let projections: BTreeSet<Id> = find!(
-        id: Id,
-        pattern!(&views.mail.facts, [{ ?id @ metadata::tag: &mail_schema::KIND_PARSED_PROJECTION }])
-    )
-    .collect();
-    let mut result = Vec::new();
-    for id in projections {
-        let view = mail::projection_view(&views.mail.reader, &views.mail.facts, id)?;
-        if view.subject.to_lowercase().contains(&needle)
-            || view.body.to_lowercase().contains(&needle)
-        {
-            result.push(view);
-        }
-    }
-    Ok(result)
 }
 
 #[cfg(test)]
@@ -2842,7 +2898,8 @@ mod tests {
         assert_eq!(accounts.len(), 1);
         assert!(named(&accounts.notes), "{:?}", accounts.notes);
         assert!(named(&facade.outbox().unwrap().notes));
-        assert!(named(&facade.search("Hello").unwrap().notes));
+        assert!(named(&facade.search("Hello", false).unwrap().notes));
+        assert!(named(&facade.search("Hello", true).unwrap().notes));
         let error = facade.show(&format!("{:x}", id(71))).err().unwrap();
         assert!(format!("{error:#}").contains(&away), "{error:#}");
 
@@ -2860,5 +2917,125 @@ mod tests {
             .unwrap();
         assert!(refuses_incomplete(&error, &away), "{error:#}");
         storage.close().unwrap();
+    }
+
+    /// A plain synthetic message with one text part.
+    fn plain(message_id: &str, subject: &str, body: &str) -> Vec<u8> {
+        format!(
+            "From: Sender <sender@example.test>\r\nTo: me@example.test\r\nMessage-ID: <{message_id}>\r\nDate: Sat, 8 Aug 2026 00:00:01 +0000\r\nSubject: {subject}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}\r\n"
+        )
+        .into_bytes()
+    }
+
+    fn messages(hits: &[mail::index::SearchHit]) -> Vec<String> {
+        hits.iter().map(|hit| hit.message.clone()).collect()
+    }
+
+    /// Ranked search finds a mail by its words in any order and case, which
+    /// no substring of the query matches, and ranks a subject match (weight
+    /// 1.0) above a body-only one (0.5). A mail fetched after the index was
+    /// built is found without building it again: the write keeps it current.
+    #[test]
+    fn search_ranks_mail_by_words_not_substrings() {
+        let fixture = Fixture::new();
+        let facade = Mail::new(fixture.pile.clone(), Some(fixture.key.clone()));
+        let in_subject = facade
+            .observe_synthetic(
+                1,
+                &plain(
+                    "a@example.test",
+                    "Invoice for March",
+                    "Please find it attached.",
+                ),
+            )
+            .unwrap();
+        let in_body = facade
+            .observe_synthetic(
+                2,
+                &plain(
+                    "b@example.test",
+                    "Notes",
+                    "The March invoice was paid in full.",
+                ),
+            )
+            .unwrap();
+        facade
+            .observe_synthetic(
+                3,
+                &plain("c@example.test", "Weekly report", "Nothing new this week."),
+            )
+            .unwrap();
+        assert_eq!(facade.index().unwrap(), [3, 3, 3, 3]);
+
+        let found = facade.search("march invoice", false).unwrap();
+        assert_eq!(
+            messages(&found.value),
+            [format!("{in_subject:x}"), format!("{in_body:x}")]
+        );
+        assert!(found.value[0].score > found.value[1].score);
+        assert_eq!(found.value[0].subject, "Invoice for March");
+        assert!(found.notes.is_empty(), "{:?}", found.notes);
+
+        let later = facade
+            .observe_synthetic(
+                4,
+                &plain("d@example.test", "Second invoice", "Also for march."),
+            )
+            .unwrap();
+        let found = facade.search("march invoice", false).unwrap();
+        assert!(
+            messages(&found.value).contains(&format!("{later:x}")),
+            "{:?}",
+            found.value
+        );
+        assert!(found.notes.is_empty(), "{:?}", found.notes);
+        facade.storage.close().unwrap();
+    }
+
+    /// Literal search keeps the exact semantics word tokens lose: a fragment
+    /// inside a compound word or an invoice number, case-insensitively, and
+    /// nothing that does not contain it. Ranked word search finds neither.
+    #[test]
+    fn literal_search_finds_a_fragment_inside_a_compound_word() {
+        let fixture = Fixture::new();
+        let facade = Mail::new(fixture.pile.clone(), Some(fixture.key.clone()));
+        let credit = facade
+            .observe_synthetic(
+                1,
+                &plain(
+                    "credit@example.test",
+                    "Ihre Gutschriftsanzeige",
+                    "Auftrag KN8291734 wurde verbucht.",
+                ),
+            )
+            .unwrap();
+        let printing = facade
+            .observe_synthetic(
+                2,
+                &plain("print@example.test", "Druckauftrag", "Fertig zur Abholung."),
+            )
+            .unwrap();
+        facade
+            .observe_synthetic(
+                3,
+                &plain("other@example.test", "Gut gemacht", "Schrift und Bild."),
+            )
+            .unwrap();
+        facade.index().unwrap();
+
+        let literal = |query: &str| messages(&facade.search(query, true).unwrap().value);
+        assert_eq!(literal("gutschrift"), [format!("{credit:x}")]);
+        assert_eq!(literal("kn829"), [format!("{credit:x}")]);
+        assert_eq!(literal("DRUCK"), [format!("{printing:x}")]);
+        // Shorter than one trigram: confirmed against every projected text.
+        assert_eq!(literal("kn"), [format!("{credit:x}")]);
+        assert!(literal("gutschriften").is_empty());
+        assert!(facade.search("gutschrift", true).unwrap().value[0]
+            .score
+            .is_none());
+
+        assert!(facade.search("gutschrift", false).unwrap().value.is_empty());
+        assert!(facade.search("kn829", false).unwrap().value.is_empty());
+        facade.storage.close().unwrap();
     }
 }

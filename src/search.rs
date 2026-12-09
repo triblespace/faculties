@@ -1,4 +1,5 @@
-//! One lexical request over the caller's Knowledge, Memory and Files bindings.
+//! One lexical request over the caller's Knowledge, Memory, Files and Mail
+//! bindings.
 //!
 //! Results are request-local projections, not a second catalog. Each source
 //! observes its own frozen view; this is not an atomic cross-source snapshot.
@@ -90,6 +91,7 @@ pub enum Hit {
     Knowledge(crate::knowledge::operations::SearchHit),
     Memory(crate::memory::operations::SearchHit),
     Files(crate::files::operations::SearchHit),
+    Mail(crate::mail::index::SearchHit),
 }
 
 /// Native operation arguments, scoped by the enclosing collection/workspace.
@@ -106,6 +108,8 @@ pub enum OpenTarget {
     Memory { selector: String },
     #[serde(rename = "files_get")]
     Files { id: String },
+    #[serde(rename = "mail_show")]
+    Mail { message: String },
 }
 
 impl Search {
@@ -120,6 +124,7 @@ impl Search {
             let knowledge = crate::knowledge::Knowledge::with_storage(storage.clone());
             let memory = crate::memory::Memory::with_storage(storage.clone());
             let files = crate::files::Files::with_storage(storage.clone());
+            let mail = crate::mail::Mail::with_storage(storage.clone());
             let sources = vec![
                 source(
                     storage,

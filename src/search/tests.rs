@@ -14,6 +14,7 @@ use triblespace::prelude::*;
 const KNOWLEDGE: Id = crate::schemas::wiki::DEFAULT_SCOPE_ID;
 const MEMORY: Id = crate::schemas::memory::DEFAULT_SCOPE_ID;
 const FILES: Id = crate::schemas::files::DEFAULT_SCOPE_ID;
+const MAIL: Id = crate::schemas::mail::DEFAULT_SCOPE_ID;
 
 struct Fixture {
     directory: tempfile::TempDir,
@@ -32,7 +33,7 @@ impl Fixture {
         let owner = Storage::shared_local(pile, Some(key));
         let routes = owner
             .with_store(|store, signer, _| {
-                [KNOWLEDGE, MEMORY, FILES]
+                [KNOWLEDGE, MEMORY, FILES, MAIL]
                     .into_iter()
                     .map(|scope| {
                         let collection = store.collection(
@@ -95,6 +96,24 @@ impl Fixture {
         let holder = fragment.root().unwrap();
         self.publish(FILES, fragment);
         holder
+    }
+
+    /// One synthetic message observed as IMAP UID `uid`; its wire id.
+    fn mail(&self, uid: u32, subject: &str, body: &str) -> Id {
+        let raw = format!(
+            "From: Sender <sender@example.test>\r\nTo: me@example.test\r\nMessage-ID: <{uid}@example.test>\r\nSubject: {subject}\r\nContent-Type: text/plain\r\n\r\n{body}\r\n"
+        );
+        let publication = crate::mail::imap_publication(
+            Id::new([0x5a; 16]).unwrap(),
+            Id::new([0x5b; 16]).unwrap(),
+            "INBOX",
+            1,
+            uid,
+            raw.as_bytes(),
+        )
+        .unwrap();
+        self.publish(MAIL, publication.mail);
+        publication.wire
     }
 
     fn pin(&self) -> Storage {
@@ -194,7 +213,7 @@ fn exact_workspace_routes_and_method_labels_need_no_models() {
         .unwrap();
     let storage = fixture.pin();
     let workspace = storage.selected_workspace().unwrap().id;
-    assert_eq!(storage.collection_routes().unwrap().len(), 3);
+    assert_eq!(storage.collection_routes().unwrap().len(), 4);
     let report = Search::with_storage(storage)
         .query(Options {
             query: "needle",
@@ -686,4 +705,53 @@ fn stranded_files_foundation(storage: Storage) {
         found.notes
     );
     storage.close().unwrap();
+}
+
+/// Mail answers the universal search by BM25 words over subjects and bodies,
+/// so "march invoice" finds "Invoice for March", and its reading opens the
+/// message with `mail_show`. Before `mail index` has covered what is held,
+/// the source says so instead of answering empty, and the others answer.
+#[test]
+fn mail_answers_by_words_and_opens_the_message() {
+    let fixture = Fixture::new();
+    fixture.memory("march invoice memory");
+    let wire = fixture.mail(1, "Invoice for March", "Please find it attached.");
+    fixture.mail(2, "Weekly report", "Nothing new this week.");
+
+    let report = fixture.query("march invoice", DEFAULT_LIMIT);
+    assert_eq!(report.sources.len(), 4);
+    let mail = &report.sources[3];
+    assert_eq!(mail.role, "mail");
+    assert!(
+        matches!(&mail.outcome,
+            Outcome::Unavailable { message } if message.contains("Mail search index")),
+        "{:?}",
+        mail.outcome
+    );
+    assert_eq!(answered(&report.sources[1]).1, 1);
+
+    crate::mail::index::index(&fixture.selected).unwrap();
+    let report = fixture.query("march invoice", DEFAULT_LIMIT);
+    let mail = &report.sources[3];
+    assert_eq!(mail.method, "bm25_word_subject_and_body_per_projection");
+    assert_eq!(
+        mail.collection,
+        Some(hex::encode(fixture.routes[&MAIL].raw))
+    );
+    let (hits, total, truncated) = answered(mail);
+    assert_eq!((total, truncated), (1, false));
+    let Hit::Mail(hit) = &hits[0] else {
+        panic!("not a Mail reading: {:?}", hits[0]);
+    };
+    assert_eq!(hit.message, format!("{wire:x}"));
+    assert_eq!(hit.subject, "Invoice for March");
+    assert_eq!(
+        hit.open,
+        OpenTarget::Mail {
+            message: format!("{wire:x}")
+        }
+    );
+    let json = report.json().unwrap();
+    assert!(json.contains(r#""operation": "mail_show""#), "{json}");
+    assert!(json.contains(r#""kind": "mail""#), "{json}");
 }

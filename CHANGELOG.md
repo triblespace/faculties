@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- Mail is indexed like the other collections (goal dba27a9d). `mail search
+  QUERY` now ranks by BM25 word tokens over parsed subjects (weight 1.0) and
+  bodies (0.5), so "march invoice" finds "Invoice for March"; `--literal`
+  (MCP `literal: true`) keeps the old exact semantics, every message whose
+  subject or body holds the query as a case-insensitive substring (an
+  invoice number, part of an address or of a compound word), served from
+  trigram covers and confirmed on each candidate instead of a scan. The four
+  covers are attached collections of the generic `TextAttributeToBm25`
+  mapping (word and trigram tokenizers, subject and body): no new mapping or
+  id. `mail index` registers them and covers the mail already held, once;
+  each fetch keeps them current afterwards. `mail similar --text` and MCP
+  `mail_similar` rank by meaning over the same texts (WeMM, derived by
+  `faculties maintain`), and universal `search` gains Mail as a fourth
+  source, opening each reading with `mail_show`.
+
 - Codex import goes on past a damaged line (JP, 2026-12-07). A complete line
   that is not JSON (a torn write from a full disk, a run of NUL bytes) is left
   out and the import continues with the records and files after it. The receipt

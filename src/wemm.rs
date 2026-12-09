@@ -3064,14 +3064,26 @@ mod tests {
 
     fn seed_synthetic_wemm_indexes(storage: &crate::storage::Storage, identity: WemmIdentity) {
         use crate::schemas::{files, memory, wiki};
-        let specs: [(Id, Vec<Id>); 3] = [
-            (
-                memory::DEFAULT_SCOPE_ID,
-                crate::memory::operations::content_attributes().to_vec(),
-            ),
-            (wiki::DEFAULT_SCOPE_ID, vec![wiki::attrs::content.id()]),
-            (files::DEFAULT_SCOPE_ID, vec![files::file::content.id()]),
-        ];
+        seed_synthetic_wemm(
+            storage,
+            identity,
+            vec![
+                (
+                    memory::DEFAULT_SCOPE_ID,
+                    crate::memory::operations::content_attributes().to_vec(),
+                ),
+                (wiki::DEFAULT_SCOPE_ID, vec![wiki::attrs::content.id()]),
+                (files::DEFAULT_SCOPE_ID, vec![files::file::content.id()]),
+            ],
+        );
+    }
+
+    /// Synthetic WeMM rows for each (scope, attributes) of `specs`.
+    fn seed_synthetic_wemm(
+        storage: &crate::storage::Storage,
+        identity: WemmIdentity,
+        specs: Vec<(Id, Vec<Id>)>,
+    ) {
         storage
             .with_store(|store, signer, runtime| {
                 for (scope, attrs) in specs {
@@ -3110,6 +3122,10 @@ mod tests {
     const TAXES: &[u8] = b"Quarterly tax receipts";
     /// The content of the file a file query asks about.
     const NOTE: &[u8] = b"Receipts to file before the deadline";
+    /// The subject and body of the synthetic mail a meaning query finds,
+    /// sharing no word with the query.
+    const PARCEL_SUBJECT: &str = "Your order has shipped";
+    const PARCEL_BODY: &str = "Tracking number 0042, arriving Thursday.";
 
     /// The axis a synthetic row of `content` lies on.
     fn axis(content: &[u8]) -> usize {
@@ -3144,6 +3160,7 @@ mod tests {
             "baking bread" => Ok(unit(axis(SOURDOUGH.as_bytes()))),
             "ownership" => Ok(unit(axis(BORROWING.as_bytes()))),
             "tax receipts" => Ok(unit(axis(TAXES))),
+            "where is my package" => Ok(unit(axis(PARCEL_SUBJECT.as_bytes()))),
             text if text.starts_with("too long") => Err("the text exceeds the token limit".into()),
             text => Ok(unit(text.len() % 4096)),
         }
@@ -3468,6 +3485,85 @@ mod tests {
             fixture.pile_len(),
             before,
             "an answered query writes nothing"
+        );
+        fixture.storage.close().unwrap();
+    }
+
+    /// `mail similar --text` finds a mail by meaning, sharing no word with
+    /// the query, through the resident maintainer and binding nothing: the
+    /// stand-in embeds "where is my package" on the axis of the parcel
+    /// mail's subject, so that mail ranks first at cosine 1 over its subject
+    /// and body. The query's own process loads no model.
+    #[test]
+    fn a_mail_is_found_by_meaning_through_the_resident() {
+        if !isolated("a_mail_is_found_by_meaning_through_the_resident") {
+            return;
+        }
+        let fixture = fixture();
+        let _env = fixture.env();
+        let mail = crate::mail::Mail::with_storage(fixture.storage.clone());
+        let message = |id: &str, subject: &str, body: &str| {
+            format!(
+                "From: Sender <sender@example.test>\r\nTo: me@example.test\r\nMessage-ID: <{id}>\r\nSubject: {subject}\r\nContent-Type: text/plain\r\n\r\n{body}"
+            )
+            .into_bytes()
+        };
+        let parcel = mail
+            .observe_synthetic(
+                1,
+                &message("parcel@example.test", PARCEL_SUBJECT, PARCEL_BODY),
+            )
+            .unwrap();
+        mail.observe_synthetic(
+            2,
+            &message(
+                "lunch@example.test",
+                "Lunch on Friday",
+                "Shall we meet at noon?",
+            ),
+        )
+        .unwrap();
+        for other in [&b"Lunch on Friday"[..], b"Shall we meet at noon?"] {
+            assert_ne!(axis(PARCEL_SUBJECT.as_bytes()), axis(other));
+        }
+        seed_synthetic_wemm(
+            &fixture.storage,
+            fixture.identity,
+            vec![(
+                crate::schemas::mail::DEFAULT_SCOPE_ID,
+                crate::mail::index::text_attributes().to_vec(),
+            )],
+        );
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let maintainer = {
+            let (storage, stop) = (fixture.storage.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    serve_once(&storage);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+        };
+        let found = forbid_in_process_load(|| {
+            resident::with_wait(Duration::from_secs(20), || {
+                mail.similar("where is my package", 5)
+            })
+        })
+        .unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        maintainer.join().unwrap();
+        assert!(found.notes.is_empty(), "{:?}", found.notes);
+        assert_eq!(found.value[0].message, format!("{parcel:x}"));
+        assert_eq!(found.value[0].subject, PARCEL_SUBJECT);
+        assert!(
+            (found.value[0].score.unwrap() - 1.0).abs() < 0.01,
+            "{:?}",
+            found.value
+        );
+        assert!(
+            found.value[1..].iter().all(|hit| hit.score.unwrap() < 0.5),
+            "{:?}",
+            found.value
         );
         fixture.storage.close().unwrap();
     }

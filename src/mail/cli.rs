@@ -52,8 +52,28 @@ enum Command {
     Read { message: String },
     /// Show one inbound or outgoing wire message.
     Show { message: String },
-    /// Case-insensitive substring search over projected subject and body.
-    Search { query: String },
+    /// Search projected subjects and bodies: ranked by BM25 word tokens
+    /// (subject weighs 1.0, body 0.5), or with --literal every message whose
+    /// subject or body contains the query as a case-insensitive substring,
+    /// such as an invoice number or part of a compound word.
+    Search {
+        query: String,
+        /// Match the query as a literal case-insensitive substring instead
+        /// of ranking word tokens.
+        #[arg(long)]
+        literal: bool,
+    },
+    /// Rank messages by meaning to a text (WeMM over subjects and bodies).
+    /// The resident `faculties maintain` embeds the query and derives rows.
+    Similar {
+        #[arg(long)]
+        text: String,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Register Mail's search indexes and bring them up to date over the
+    /// mail already held; later mail keeps them current.
+    Index,
     /// List one wire message's attachments; with --save, write their exact
     /// bytes into a directory. Never overwrites a file and records nothing.
     Attachments {
@@ -278,7 +298,11 @@ fn execute_in(storage: &crate::storage::Storage, cli: Cli, out: &mut Out<'_>) ->
         }
         Command::Read { message } => render::read(&operations.read(&persona()?, &message)?, out),
         Command::Show { message } => render::show(&operations.show(&message)?, out),
-        Command::Search { query } => render::search(&operations.search(&query)?, out),
+        Command::Search { query, literal } => {
+            render::search(&operations.search(&query, literal)?, out)
+        }
+        Command::Similar { text, limit } => render::search(&operations.similar(&text, limit)?, out),
+        Command::Index => render::indexed(operations.index()?, out),
         Command::Attachments { message, save } => {
             let listings = operations.attachments(&message)?;
             let Some(directory) = save else {

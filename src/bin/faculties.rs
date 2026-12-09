@@ -254,12 +254,13 @@ fn maintain(pile: PathBuf, key: Option<PathBuf>, poll: u64) -> Result<()> {
         std::env::var_os("FACULTIES_WORKSPACE").is_none(),
         "faculties maintain does not support workspace selection; unset FACULTIES_WORKSPACE to use its explicit model bootstrap"
     );
-    use faculties::{files::Files, knowledge::Knowledge, memory::Memory};
+    use faculties::{files::Files, knowledge::Knowledge, mail::Mail, memory::Memory};
 
     let storage = faculties::storage::Storage::shared(pile.clone(), key);
     let memory = Memory::with_storage(storage.clone());
     let knowledge = Knowledge::with_storage(storage.clone());
     let files = Files::with_storage(storage.clone());
+    let mail = Mail::with_storage(storage.clone());
     let session = faculties::wemm::Session::from_env(&pile)?;
     // Off unless WEMM_PROBE_DIR names a directory (faculties::wemm::probe).
     session.start_probe_from_env()?;
@@ -282,6 +283,7 @@ fn maintain(pile: PathBuf, key: Option<PathBuf>, poll: u64) -> Result<()> {
                 knowledge.derive_wemm(&session).context("knowledge")?,
             );
             report("files", files.derive_wemm(&session).context("files")?);
+            report("mail", mail.derive_wemm(&session).context("mail")?);
             Ok(None)
         },
         || {
