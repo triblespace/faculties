@@ -135,6 +135,10 @@ struct World {
     /// shift head yaw by this delta (radians) to simulate head movement during
     /// the camera wait.
     head_yaw_shift_during_fresh: Option<(usize, f64)>,
+    /// Strip producer lower-bound attestation on the initial aimed-in frame
+    /// (`capture_lower_bound = false`), simulating a mixed old-producer/new-Body
+    /// or un-upgraded Soma deployment before any move is dispatched.
+    initial_unbounded: bool,
     /// On this fresh frame (1-based), strip producer lower-bound attestation
     /// (`capture_lower_bound = false`), simulating an older producer or Soma.
     fresh_unbounded_at: Option<usize>,
@@ -168,6 +172,7 @@ impl World {
             fresh_timing_override: None,
             body_yaw_during_fresh: None,
             head_yaw_shift_during_fresh: None,
+            initial_unbounded: false,
             fresh_unbounded_at: None,
         }
     }
@@ -228,6 +233,9 @@ impl Eye for World {
         let capture = frame.stamp.unwrap().capture_mono_ns;
         self.clock.set(capture + self.aimed_in_age);
         frame.served_mono_ns = (!self.no_served).then_some(capture + self.aimed_in_age);
+        if self.initial_unbounded {
+            frame.capture_lower_bound = false;
+        }
         Ok(frame)
     }
     fn fresh_frame(&self) -> Result<Fresh> {
@@ -1380,6 +1388,30 @@ fn a_frame_without_producer_lower_bound_proof_is_refused() {
             .contains("x-soma-capture-bound"),
         "{:?}",
         gaze.stopped
+    );
+}
+
+#[test]
+fn an_initial_frame_without_producer_lower_bound_proof_refuses_before_moving() {
+    // Mixed old-producer/new-Body (or Soma lacking x-soma-capture-bound: lower-bound)
+    // must refuse on the initial aimed-in frame with ZERO motor dispatches.
+    let mut world = World::new(start());
+    world.initial_unbounded = true;
+    let err = run(
+        &world,
+        &world,
+        pixel_off_axis(-0.2, -0.12),
+        GazeSettings::default(),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("x-soma-capture-bound"),
+        "expected initial-frame lower-bound proof refusal, got {err:#}"
+    );
+    assert_eq!(
+        world.turns(),
+        0,
+        "mixed old-producer/new-Body must dispatch zero motor moves"
     );
 }
 
