@@ -289,16 +289,21 @@ enum Command {
     },
     /// Every zooid, one line each.
     List,
-    /// Each parent persona: its doing goals, the zooids it started that have
-    /// no end recorded, finished reports it has not read, open ask-jp goals
-    /// and when it was last seen. Read from existing records; a persona with
-    /// no current evidence is `unknown`, never idle.
+    /// Live state of the colony: each active parent persona's doing goals,
+    /// running zooids, open ask-jp goals, and when it was last seen. Pass
+    /// `--all` to include finished runs with unread reports, ended-run tallies,
+    /// ended helper-spawner zooids, and finished unparented runs. Read from
+    /// existing records; a persona with no current evidence is `unknown`, never idle.
     Colony {
         /// Also show this persona (label, alias or id), beside every spawner
         /// and every resident zooid (affinity zooid, not retired, not a
         /// spawned run's own persona).
         #[arg(long = "persona", value_name = "PERSONA")]
         personas: Vec<String>,
+        /// Include finished runs with unread reports, ended-run tallies, ended
+        /// helper-spawner zooids, and finished unparented runs.
+        #[arg(long)]
+        all: bool,
     },
     /// One zooid, where it declares that it lives, its latest runs with the
     /// newest report, how many older runs there are, and what the removed
@@ -1041,9 +1046,11 @@ pub fn run() -> Result<()> {
                 })?;
                 print_spawned(&spawned)
             }
-            Command::Colony { personas } => {
+            Command::Colony { personas, all } => {
                 let view = spawn.colony(&super::ColonyOptions { personas })?;
-                crate::cli::with_output("zooid", |out| out.text(super::render_colony(&view)))
+                crate::cli::with_output("zooid", |out| {
+                    out.text(super::render_colony_with(&view, all))
+                })
             }
             Command::Brief {
                 name,
@@ -1256,12 +1263,18 @@ mod tests {
 
     #[test]
     fn colony_accepts_optional_all_flag() {
-        assert!(Cli::try_parse_from(["zooid", "--pile", "p", "colony"]).is_ok());
-        assert!(Cli::try_parse_from(["zooid", "--pile", "p", "colony", "--all"]).is_ok());
-        assert!(
+        let default_cli = Cli::try_parse_from(["zooid", "--pile", "p", "colony"]).unwrap();
+        assert!(matches!(
+            default_cli.command,
+            Some(Command::Colony { ref personas, all: false }) if personas.is_empty()
+        ));
+        let all_cli =
             Cli::try_parse_from(["zooid", "--pile", "p", "colony", "--persona", "a", "--all"])
-                .is_ok()
-        );
+                .unwrap();
+        assert!(matches!(
+            all_cli.command,
+            Some(Command::Colony { ref personas, all: true }) if personas == &["a"]
+        ));
     }
 
     #[test]

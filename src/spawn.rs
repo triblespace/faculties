@@ -30,8 +30,8 @@ pub mod rebrief;
 pub mod wake_files;
 
 pub use colony::{
-    colony_view, render_colony, ColonyOptions, ColonyRole, ColonyRoles, ColonyView, Evidence,
-    ParentSource, ParentView,
+    colony_view, render_colony, render_colony_with, ColonyOptions, ColonyRole, ColonyRoles,
+    ColonyView, Evidence, ParentSource, ParentView,
 };
 pub use declaration::{
     placed, workdir_root, Declaration, DeclareRequest, DeclareWish, Declared, DeclaredZooid,
