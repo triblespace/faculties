@@ -440,7 +440,8 @@ pub fn settings(workdir: &Path) -> String {
 
 /// Make `home` an agy zooid's home: `.gemini/config` holding only what
 /// spawn wrote (`mcp_config.json`, `hooks.json`), the login linked from
-/// `token`, so a refresh one agy writes is the one every agy here reads,
+/// `token`, so a refresh one agy writes is the one every agy here reads
+/// (agy's own refresh replaces the link with a file; see [`link_login`]),
 /// and every entry of `real` except `.gemini` linked, so the zooid's shell
 /// finds `~/.cargo`, `~/.gitconfig` and the rest. What agy keeps in the
 /// home (conversations, logs) stays from run to run, so a later run can
@@ -460,19 +461,12 @@ pub fn prepare_home(
         std::fs::write(&path, text).with_context(|| format!("write {}", path.display()))?;
     }
     if let Some(token) = token {
-        if !token.is_file() {
-            bail!(
-                "agy is not logged in here: {} is not a file, so an agy zooid would be refused. \
-                 Nothing was started",
-                token.display()
-            );
-        }
         let link = home.join(TOKEN_FILE);
         if let Some(parent) = link.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("create {}", parent.display()))?;
         }
-        relink(&link, token)?;
+        link_login(&link, token)?;
     }
     link_entries(real, home, home)?;
     Ok(())
@@ -513,6 +507,168 @@ fn link_entries(real: &Path, into: &Path, home: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Link the zooid's login at `link` to the host's shared `token`. agy
+/// refreshes by writing a new file over the path, which turns the link into
+/// a login of the zooid's own. That file is adopted, not refused: when it
+/// is a login of the same account and newer than the shared one (by the
+/// token's own expiry, or by modification time where either has none), it
+/// becomes the shared login, and with no shared login it becomes it
+/// regardless; then the link takes its place again. A file of another
+/// account, or one that is not a login spawn can read, is refused and left
+/// as it is. Messages name paths, never a login's account or contents.
+fn link_login(link: &Path, token: &Path) -> Result<()> {
+    let not_logged_in = || {
+        anyhow!(
+            "agy is not logged in here: {} is not a file, so an agy zooid would be refused. \
+             Nothing was started",
+            token.display()
+        )
+    };
+    let own = match std::fs::symlink_metadata(link) {
+        Ok(meta) if meta.file_type().is_symlink() => None,
+        Ok(meta) if meta.file_type().is_file() => Some(Login::read(link)?.ok_or_else(|| {
+            anyhow!(
+                "{} is not a link and not an agy login spawn can read; spawn does not replace it",
+                link.display()
+            )
+        })?),
+        Ok(_) => bail!(
+            "{} exists and is neither a link nor a file; spawn does not replace it",
+            link.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).with_context(|| format!("inspect {}", link.display())),
+    };
+    let Some(own) = own else {
+        if !token.is_file() {
+            return Err(not_logged_in());
+        }
+        return relink(link, token);
+    };
+    match std::fs::symlink_metadata(token) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => install_login(token, &own)?,
+        Err(error) => return Err(error).with_context(|| format!("inspect {}", token.display())),
+        Ok(_) if !token.is_file() => return Err(not_logged_in()),
+        Ok(_) => {
+            let shared = Login::read(token)?.ok_or_else(|| {
+                anyhow!(
+                    "{} is not an agy login spawn can read, so the login at {} can't be \
+                     compared with it; spawn replaces neither",
+                    token.display(),
+                    link.display()
+                )
+            })?;
+            if shared.account != own.account {
+                bail!(
+                    "{} is a login of another account than {}; spawn does not replace it",
+                    link.display(),
+                    token.display()
+                );
+            }
+            if own.newer_than(&shared) {
+                install_login(token, &own)?;
+            }
+        }
+    }
+    swap_in_link(link, token)
+}
+
+/// An agy login as spawn compares it: whose it is and when it expires.
+struct Login {
+    account: String,
+    expiry: Option<chrono::DateTime<chrono::FixedOffset>>,
+    modified: Option<std::time::SystemTime>,
+    bytes: Vec<u8>,
+}
+
+impl Login {
+    /// The login in `path`, or `None` when its bytes are not an agy login
+    /// with an account.
+    fn read(path: &Path) -> Result<Option<Self>> {
+        let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        let modified = std::fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .ok();
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return Ok(None);
+        };
+        let Some(token) = value.get("token").filter(|token| token.is_object()) else {
+            return Ok(None);
+        };
+        let Some(account) = value
+            .get("id_token_email")
+            .and_then(|account| account.as_str())
+            .filter(|account| !account.is_empty())
+        else {
+            return Ok(None);
+        };
+        let expiry = token
+            .get("expiry")
+            .and_then(|expiry| expiry.as_str())
+            .and_then(|expiry| chrono::DateTime::parse_from_rfc3339(expiry).ok());
+        Ok(Some(Self {
+            account: account.to_owned(),
+            expiry,
+            modified,
+            bytes,
+        }))
+    }
+
+    fn newer_than(&self, other: &Self) -> bool {
+        match (self.expiry, other.expiry) {
+            (Some(own), Some(other)) => own > other,
+            _ => self.modified > other.modified,
+        }
+    }
+}
+
+/// Replace `token` with `login`'s bytes in one rename, mode 600.
+fn install_login(token: &Path, login: &Login) -> Result<()> {
+    use std::io::Write;
+    let dir = token
+        .parent()
+        .ok_or_else(|| anyhow!("{} has no directory", token.display()))?;
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let mut staged = tempfile::Builder::new()
+        .prefix(".agy-login.")
+        .tempfile_in(dir)
+        .with_context(|| format!("stage a login in {}", dir.display()))?;
+    staged
+        .write_all(&login.bytes)
+        .and_then(|()| staged.as_file().sync_all())
+        .with_context(|| format!("stage a login in {}", dir.display()))?;
+    staged
+        .persist(token)
+        .map_err(|error| error.error)
+        .with_context(|| format!("replace {}", token.display()))?;
+    Ok(())
+}
+
+/// Replace `link` with a link to `target` in one rename, so an agy reading
+/// the path never finds it missing.
+fn swap_in_link(link: &Path, target: &Path) -> Result<()> {
+    let dir = link
+        .parent()
+        .ok_or_else(|| anyhow!("{} has no directory", link.display()))?;
+    let mut attempt = 0u32;
+    let staged = loop {
+        let staged = dir.join(format!(".agy-login-link.{}.{attempt}", std::process::id()));
+        match std::os::unix::fs::symlink(target, &staged) {
+            Ok(()) => break staged,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && attempt < 64 => {
+                attempt += 1
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("stage a link in {}", dir.display()))
+            }
+        }
+    };
+    std::fs::rename(&staged, link).map_err(|error| {
+        let _ = std::fs::remove_file(&staged);
+        anyhow::Error::from(error).context(format!("replace {}", link.display()))
+    })
 }
 
 fn relink(link: &Path, target: &Path) -> Result<()> {
