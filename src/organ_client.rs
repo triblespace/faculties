@@ -1,10 +1,10 @@
 //! Synchronous CLI adapter for Drive's existing `organ/1` media receiver.
 //!
-//! No custody key is borrowed implicitly. The default sender is an ephemeral
-//! transport identity; a receiver with a peer allowlist needs an explicit
-//! dedicated sender key via `DRIVE_KEY`, a typed ML-DSA-44 key file whose
-//! handle is the sender's endpoint id. An Ed25519 key, legacy or typed, is
-//! refused before anything binds. Endpoint ids are key handles that no
+//! No custody key is borrowed implicitly, and no identity is invented: the
+//! sender runs only as a provisioned dedicated key named by `DRIVE_KEY`, a
+//! typed ML-DSA-44 key file whose handle is the sender's endpoint id. Without
+//! one, or with an Ed25519 key, legacy or typed, the output is refused before
+//! anything binds. Endpoint ids are key handles that no
 //! address lookup names, so Drive is reached at the direct address given
 //! with its id (`<id>@<ip:port>`). This adapter is not used by MCP.
 
@@ -42,15 +42,21 @@ impl DriveOutput {
         };
         let address = EndpointAddr::from(identity)
             .with_ip_addr(direct.parse().context("parse Drive direct address")?);
-        let identity = key
-            .map(triblespace_net::identity::load_endpoint_identity)
-            .transpose()?;
+        let Some(key) = key else {
+            anyhow::bail!(
+                "Drive output needs DRIVE_KEY, a provisioned typed ML-DSA-44 sender key: \
+                 nothing was bound and no identity was chosen. Provision one with `{} --key \
+                 <KEY PATH> <PILE>` and name it in DRIVE_KEY",
+                triblespace_net::identity::TYPED_KEY_INIT
+            );
+        };
+        let identity = triblespace_net::identity::load_endpoint_identity(key)?;
         Self::connect(address, identity, label)
     }
 
     fn connect(
         address: EndpointAddr,
-        identity: Option<iroh::MlDsa44SecretKey>,
+        identity: iroh::MlDsa44SecretKey,
         label: &str,
     ) -> Result<Self> {
         anyhow::ensure!(
@@ -65,11 +71,10 @@ impl DriveOutput {
         let (endpoint, send) = runtime.block_on(async {
             // No address lookup: pkarr names endpoints by raw Ed25519 key,
             // and endpoint ids are key handles.
-            let mut builder = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal);
-            if let Some(identity) = identity {
-                builder = builder.identity(identity);
-            }
-            let endpoint = builder.bind().await?;
+            let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .identity(identity)
+                .bind()
+                .await?;
             let send = tokio::time::timeout(IO_DEADLINE, async {
                 let connection = endpoint.connect(address, ALPN).await?;
                 let mut send = connection.open_uni().await?;
@@ -320,7 +325,11 @@ mod tests {
             .await
             .unwrap()
         });
-        let mut output = DriveOutput::connect(address, None, "atlas").unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let key = directory.path().join("sender.key");
+        signing_key_file::init_typed(&key, triblespace::core::signing::SCHEME_ML_DSA_44).unwrap();
+        let identity = triblespace_net::identity::load_endpoint_identity(&key).unwrap();
+        let mut output = DriveOutput::connect(address, identity, "atlas").unwrap();
         output
             .emit(Part::Text {
                 text: "first\n".into(),
