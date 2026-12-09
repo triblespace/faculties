@@ -399,6 +399,7 @@ use crate::domain::Record;
 
 pub fn inspect(record: &Record) -> u64 {
     let _ = dup();
+    let _ = record.dup();
     record.id_value()
 }
 "#,
@@ -724,6 +725,17 @@ fn item_label(facts: &TribleSet, blobs: &MemoryBlobStore, item: Id) -> String {
     let name = find!(n: code::TextHandle, pattern!(facts, [{ &item @ metadata::name: ?n }]))
         .next()
         .map(|h| read_text(blobs, h));
+    if kind == "impl" {
+        if let Some(sig) = find!(
+            s: code::TextHandle,
+            pattern!(facts, [{ &item @ attrs::signature: ?s }])
+        )
+        .next()
+        .map(|h| read_text(blobs, h))
+        {
+            return sig;
+        }
+    }
     match name {
         Some(n) => format!("{kind} {n}"),
         None => {
@@ -826,11 +838,23 @@ fn tier1_zero_schema_change_avalanche_upward_compiler_over_code_facts() {
     .collect();
     assert!(
         unresolved_by_unit.contains(&("src/ambiguous.rs".into(), "method".into())),
-        "method call in ambiguous.rs must surface as unresolved: {unresolved_by_unit:?}"
+        "method call record.dup() (colliding with top-level dup) must surface as unresolved: {unresolved_by_unit:?}"
     );
     assert!(
         unresolved_by_unit.contains(&("src/ambiguous.rs".into(), "ambiguous".into())),
         "ambiguous glob call dup() in ambiguous.rs must surface as unresolved: {unresolved_by_unit:?}"
+    );
+    // Honest rust-nav-v1 boundary: `record.id_value()` has no top-level declaration
+    // named `id_value`, so `rust-nav-v1` omits it completely (0 stored occurrences).
+    let id_value_occs: usize = find!(
+        (occ: Id, m: code::TextHandle),
+        pattern!(facts, [{ ?occ @ metadata::tag: &KIND_OCCURRENCE, attrs::mentions: ?m }])
+    )
+    .filter(|(_, m)| read_text(&staged.blobs, *m) == "id_value")
+    .count();
+    assert_eq!(
+        id_value_occs, 0,
+        "rust-nav-v1 intentionally omits occurrences whose spelling matches no top-level declaration"
     );
 
     // 4. Lexical BTree* candidate check surfaces LegacyIndex and honestly misses
