@@ -2,7 +2,11 @@
 //!
 //! No custody key is borrowed implicitly. The default sender is an ephemeral
 //! transport identity; a receiver with a peer allowlist needs an explicit
-//! dedicated sender key via `DRIVE_KEY`. This adapter is not used by MCP.
+//! dedicated sender key via `DRIVE_KEY`, a typed ML-DSA-44 key file whose
+//! handle is the sender's endpoint id. An Ed25519 key, legacy or typed, is
+//! refused before anything binds. Endpoint ids are key handles that no
+//! address lookup names, so Drive is reached at the direct address given
+//! with its id (`<id>@<ip:port>`). This adapter is not used by MCP.
 
 mod audio;
 
@@ -12,8 +16,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use framed_stream::{EndStatus, FramedWriter, TEXT_PLAIN, UNIT_BYTES};
-use iroh_base::{EndpointAddr, EndpointId, SecretKey};
-use triblespace::core::signing_key_file;
+use iroh_base::{EndpointAddr, EndpointId};
 
 use crate::out::Part;
 
@@ -27,22 +30,29 @@ pub(crate) struct DriveOutput {
 impl DriveOutput {
     pub(crate) fn open(address: &str, key: Option<&Path>, label: &str) -> Result<Self> {
         let (identity, direct) = match address.split_once('@') {
-            Some((identity, direct)) => (identity, Some(direct.parse()?)),
+            Some((identity, direct)) => (identity, Some(direct)),
             None => (address, None),
         };
         let identity: EndpointId = identity.parse().context("parse Drive endpoint id")?;
-        let mut address = EndpointAddr::from(identity);
-        if let Some(direct) = direct {
-            address = address.with_ip_addr(direct);
-        }
-        let secret = key
-            .map(signing_key_file::load_existing)
-            .transpose()?
-            .map(|key| SecretKey::from(key.to_bytes()));
-        Self::connect(address, secret, label)
+        let Some(direct) = direct else {
+            anyhow::bail!(
+                "Drive endpoint {address} has no direct address: endpoint ids are key handles \
+                 that no address lookup resolves, so give it as <id>@<ip:port>"
+            );
+        };
+        let address = EndpointAddr::from(identity)
+            .with_ip_addr(direct.parse().context("parse Drive direct address")?);
+        let identity = key
+            .map(triblespace_net::identity::load_endpoint_identity)
+            .transpose()?;
+        Self::connect(address, identity, label)
     }
 
-    fn connect(address: EndpointAddr, secret: Option<SecretKey>, label: &str) -> Result<Self> {
+    fn connect(
+        address: EndpointAddr,
+        identity: Option<iroh::MlDsa44SecretKey>,
+        label: &str,
+    ) -> Result<Self> {
         anyhow::ensure!(
             label.len() + 7 <= 256 && !label.contains(['\r', '\n']),
             "invalid faculty label"
@@ -53,9 +63,11 @@ impl DriveOutput {
             .thread_name("faculty-output")
             .build()?;
         let (endpoint, send) = runtime.block_on(async {
-            let mut builder = iroh::Endpoint::builder(iroh::endpoint::presets::N0);
-            if let Some(secret) = secret {
-                builder = builder.secret_key(secret);
+            // No address lookup: pkarr names endpoints by raw Ed25519 key,
+            // and endpoint ids are key handles.
+            let mut builder = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal);
+            if let Some(identity) = identity {
+                builder = builder.identity(identity);
             }
             let endpoint = builder.bind().await?;
             let send = tokio::time::timeout(IO_DEADLINE, async {
@@ -180,6 +192,7 @@ mod tests {
     use framed_stream::{Frame, FramedReader};
 
     use super::*;
+    use triblespace::core::signing_key_file;
 
     #[test]
     fn mixed_parts_roundtrip_through_existing_drive_framing() {
@@ -339,5 +352,115 @@ mod tests {
             Frame::End(EndStatus::Complete)
         );
         runtime.block_on(endpoint.close());
+    }
+
+    /// An id no lookup can resolve, with a port nothing listens on: tests that
+    /// must fail before any connection never reach it.
+    const UNREACHED: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
+    /// A receiver on the loopback interface, and the id@address a sender
+    /// reaches it at, answering the endpoint id of the one sender it accepts.
+    fn receiver(
+        runtime: &tokio::runtime::Runtime,
+    ) -> (iroh::Endpoint, String, tokio::task::JoinHandle<EndpointId>) {
+        let endpoint = runtime.block_on(async {
+            iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .alpns(vec![ALPN.to_vec()])
+                .bind_addr("127.0.0.1:0")
+                .unwrap()
+                .bind()
+                .await
+                .unwrap()
+        });
+        let direct = endpoint
+            .bound_sockets()
+            .into_iter()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let address = format!("{}@{direct}", endpoint.id());
+        let receiver = endpoint.clone();
+        let sender = runtime.spawn(async move {
+            tokio::time::timeout(IO_DEADLINE, async {
+                let connection = receiver.accept().await.unwrap().await.unwrap();
+                let sender = connection.remote_id();
+                let mut stream = connection.accept_uni().await.unwrap();
+                stream.read_to_end(64 * 1024).await.unwrap();
+                sender
+            })
+            .await
+            .unwrap()
+        });
+        (endpoint, address, sender)
+    }
+
+    /// A dedicated sender key is a typed ML-DSA-44 key, and the sender is
+    /// that key on the wire: the receiver sees the key's handle as its id.
+    #[test]
+    fn a_typed_drive_key_is_the_sender_on_the_wire() {
+        use triblespace::core::signing::SCHEME_ML_DSA_44;
+        let directory = tempfile::tempdir().unwrap();
+        let key = directory.path().join("sender.key");
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44).unwrap();
+        let expected = triblespace_net::identity::load_endpoint_identity(&key)
+            .unwrap()
+            .endpoint_id();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (endpoint, address, sender) = receiver(&runtime);
+        let output = DriveOutput::open(&address, Some(&key), "atlas").unwrap();
+        output.finish(None).unwrap();
+        assert_eq!(runtime.block_on(sender).unwrap(), expected);
+        runtime.block_on(endpoint.close());
+    }
+
+    /// An untyped legacy key, or a typed Ed25519 one, is no /38 sender
+    /// identity: it is refused with the transport's own diagnostic before
+    /// anything binds, and the key file is left as it was.
+    #[test]
+    fn an_ed25519_drive_key_is_refused_before_anything_binds() {
+        use triblespace::core::signing::SCHEME_ED25519;
+        let directory = tempfile::tempdir().unwrap();
+        let legacy = directory.path().join("legacy.key");
+        signing_key_file::init(&legacy).unwrap();
+        let typed = directory.path().join("typed-ed25519.key");
+        signing_key_file::init_typed(&typed, SCHEME_ED25519).unwrap();
+        for (key, what) in [
+            (&legacy, "an untyped legacy Ed25519 key"),
+            (&typed, "a typed Ed25519 key"),
+        ] {
+            let before = std::fs::read(key).unwrap();
+            let started = std::time::Instant::now();
+            let error = DriveOutput::open(&format!("{UNREACHED}@127.0.0.1:9"), Some(key), "atlas")
+                .err()
+                .expect("an Ed25519 sender key is refused");
+            let text = format!("{error:#}");
+            assert!(text.contains(what), "{text}");
+            assert!(text.contains("nothing was bound"), "{text}");
+            assert!(
+                text.contains(triblespace_net::identity::TYPED_KEY_INIT),
+                "{text}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "refused before any connection attempt"
+            );
+            assert_eq!(std::fs::read(key).unwrap(), before);
+        }
+    }
+
+    /// Endpoint ids are key handles that no address lookup resolves, so a
+    /// bare id is refused at once rather than dialled into a timeout.
+    #[test]
+    fn a_drive_endpoint_without_a_direct_address_is_refused_at_once() {
+        let started = std::time::Instant::now();
+        let error = DriveOutput::open(UNREACHED, None, "atlas")
+            .err()
+            .expect("a bare id is refused");
+        let text = format!("{error:#}");
+        assert!(text.contains("<id>@<ip:port>"), "{text}");
+        assert!(started.elapsed() < Duration::from_secs(5), "{text}");
     }
 }
