@@ -549,6 +549,7 @@ fn independent_decoders_reject_nested_input_errors_and_credentials_without_stora
             "mail_show",
             "mail_attachments",
             "mail_search",
+            "mail_similar",
         ]
     );
     for (tool, raw) in [
