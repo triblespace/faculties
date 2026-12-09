@@ -168,14 +168,6 @@ fn hosted_rollover_keeps_normal_error_and_operator_stops_distinct() {
             provider_failure(),
         ),
         (
-            Some(
-                json!({"codex_error_info": {"response_too_many_failed_attempts": {
-                    "http_status_code": 429
-                }}}),
-            ),
-            provider_failure(),
-        ),
-        (
             Some(json!({"codex_error_info": "context_window_exceeded"})),
             Exit::from_systemd("killed", "TERM", "signal"),
         ),
@@ -191,8 +183,75 @@ fn hosted_rollover_keeps_normal_error_and_operator_stops_distinct() {
         let ended = newest_run(&f.spawn, &first);
         assert_eq!(ended.source_locator, [format!("session/{CODEX_THREAD}")]);
         assert_eq!(ended.archive_imported, ended.archive_end);
+        assert!(!ended.provider_error_ended);
         assert!(f.launcher.waiters.lock().unwrap().is_empty());
     }
+}
+
+#[test]
+fn codex_http_429_is_provider_error_not_capacity_limit_and_rolls_to_another_provider() {
+    use crate::schemas::quota::{PROVIDER_CLAUDE, PROVIDER_CODEX};
+
+    let f = fixture();
+    record_fresh_quota(&f, PROVIDER_CLAUDE, 15.0);
+    record_fresh_quota(&f, PROVIDER_CODEX, 95.0);
+
+    let mut request = f.request("A Codex run that hits HTTP 429.");
+    request.provider = Provider::Codex;
+    let first = f.spawn.run(&request).unwrap();
+    codex_transcript(
+        &f,
+        &first,
+        Some(codex_end(json!({
+            "codex_error_info": {"response_too_many_failed_attempts": {"http_status_code": 429}}
+        }))),
+    );
+    set_unit(&f, "inactive");
+    settle_as(&f, &first, provider_failure()).unwrap();
+    let ended = newest_run(&f.spawn, &first);
+    assert!(!ended.limit_ended, "HTTP 429 is not a context limit end");
+    assert!(ended.provider_error_ended);
+    assert_eq!(f.launcher.waiters.lock().unwrap().len(), 1);
+
+    let NextContext::Started(second) = next(&f, &first.name, first.run).unwrap() else {
+        panic!("HTTP 429 did not roll over to another provider");
+    };
+    assert_eq!(second.provider, Provider::Claude);
+}
+
+#[test]
+fn repeated_non_provider_task_crash_never_rolls_over_or_switches_provider() {
+    use crate::schemas::quota::{PROVIDER_CLAUDE, PROVIDER_CODEX};
+
+    let f = fixture();
+    record_fresh_quota(&f, PROVIDER_CLAUDE, 10.0);
+    record_fresh_quota(&f, PROVIDER_CODEX, 10.0);
+
+    let mut request = f.request("A task that crashes twice on a non-provider error.");
+    request.provider = Provider::Codex;
+    let first = f.spawn.run(&request).unwrap();
+    codex_transcript(
+        &f,
+        &first,
+        Some(codex_end(json!({"codex_error_info": "other"}))),
+    );
+    set_unit(&f, "inactive");
+    settle_as(&f, &first, provider_failure()).unwrap();
+    assert!(!newest_run(&f.spawn, &first).provider_error_ended);
+    assert!(f.launcher.waiters.lock().unwrap().is_empty());
+    assert!(next(&f, &first.name, first.run).is_err());
+
+    let second = f.spawn.run(&request).unwrap();
+    codex_transcript(
+        &f,
+        &second,
+        Some(codex_end(json!({"codex_error_info": "other"}))),
+    );
+    set_unit(&f, "inactive");
+    settle_as(&f, &second, provider_failure()).unwrap();
+    assert!(!newest_run(&f.spawn, &second).provider_error_ended);
+    assert!(f.launcher.waiters.lock().unwrap().is_empty());
+    assert!(next(&f, &second.name, second.run).is_err());
 }
 
 /// A Claude transcript of timed turns, `(uuid, parent, role, at, text)`.
@@ -584,8 +643,46 @@ fn provider_error_falls_back_to_agy_when_quota_tracked_providers_are_exhausted_a
     .unwrap();
     set_unit(&f, "inactive");
     settle_as(&f, &second, provider_failure()).unwrap();
+    let second_ended = newest_run(&f.spawn, &second);
     assert!(
-        next(&f, &second.name, second.run).is_err(),
-        "when every eligible provider has failed or is exhausted, automatic rollover must stop"
+        second_ended.provider_error_ended,
+        "agy RESOURCE_EXHAUSTED must record TAG_PROVIDER_ERROR_RUN"
+    );
+    let err = next(&f, &second.name, second.run).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("no eligible fallback provider"),
+        "when every eligible provider has failed or is exhausted, rollover must refuse with no eligible fallback provider: {msg}"
+    );
+}
+
+#[test]
+fn auth_error_excludes_failed_provider_even_when_its_quota_headroom_is_highest() {
+    use crate::schemas::quota::{PROVIDER_CLAUDE, PROVIDER_CODEX};
+
+    let f = fixture();
+    // Claude has HIGHER quota headroom (90% left) than Codex (40% left),
+    // yet Claude failed with authentication_failed -> must exclude Claude and
+    // switch to Codex, never re-picking Claude!
+    record_fresh_quota(&f, PROVIDER_CLAUDE, 10.0);
+    record_fresh_quota(&f, PROVIDER_CODEX, 60.0);
+
+    let mut request = f.request("A Claude zooid whose auth expired while quota is high.");
+    request.provider = Provider::Claude;
+    let first = f.spawn.run(&request).unwrap();
+    let session = claude_session_in_script(&f, &first).unwrap();
+    claude_transcript(&f, &session, TEXT);
+    claude_result(&first, &session, "authentication_failed", true);
+    set_unit(&f, "inactive");
+    settle_as(&f, &first, provider_failure()).unwrap();
+    assert!(newest_run(&f.spawn, &first).provider_error_ended);
+
+    let NextContext::Started(second) = next(&f, &first.name, first.run).unwrap() else {
+        panic!("authentication_failed did not roll over to Codex");
+    };
+    assert_eq!(
+        second.provider,
+        Provider::Codex,
+        "must exclude the failed provider even when its quota reading is highest"
     );
 }

@@ -30,12 +30,102 @@ pub(super) fn failed_provider_call(exit: &Exit) -> bool {
     exit.code == Some(1) && exit.signal.is_none() && exit.result.as_deref() == Some("exit-code")
 }
 
-/// Codex 0.171's `exec --json` flattens the error to prose, but the rollout
-/// retains the typed terminal error on `task_complete`. Read the exact byte
-/// prefix admitted to Archive. Spawn's fresh `exec` runs one top-level turn.
-pub(super) fn codex_context_limit(rollout: &[u8]) -> bool {
+/// Typed provider-level error from Claude Code's bound JSON terminal result
+/// (quota/rate limit, login/auth expired, API/service outage). Never matches
+/// `prompt_too_long` (context limit) or local/hook/task failures.
+pub(super) fn claude_provider_error(
+    result: &[u8],
+    launch_session: &str,
+    exit: &Exit,
+) -> Option<String> {
+    if !failed_provider_call(exit) {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(result).ok()?;
+    if value["type"] != "result"
+        || value["is_error"] != true
+        || value["session_id"].as_str() != Some(launch_session)
+    {
+        return None;
+    }
+    if let Some(reason) = value["terminal_reason"].as_str() {
+        return match reason {
+            "rate_limit"
+            | "rate_limit_exceeded"
+            | "api_error"
+            | "overloaded"
+            | "overloaded_error"
+            | "authentication_failed"
+            | "authentication_error"
+            | "billing_error"
+            | "service_unavailable" => Some(format!("claude {reason}")),
+            _ => None,
+        };
+    }
+    let text = value["result"]
+        .as_str()
+        .or_else(|| value["error"].as_str())?;
+    classify_provider_error_text("claude", text)
+}
+
+/// Classify explicit provider-level error messages (quota, auth/login,
+/// service outage). Never matches generic task/tool errors.
+pub(super) fn classify_provider_error_text(provider: &str, text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("prompt_too_long")
+        || lower.contains("context_window_exceeded")
+        || lower.contains("context length")
+        || lower.contains("context window")
+    {
+        return None;
+    }
+    if lower.contains("usage limit")
+        || lower.contains("hit your limit")
+        || lower.contains("quota")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("resource_exhausted")
+        || lower.contains("credit balance")
+        || lower.contains("too many requests")
+        || lower.contains("429")
+    {
+        return Some(format!("{provider} quota/rate limit"));
+    }
+    if lower.contains("not logged in")
+        || lower.contains("login expired")
+        || lower.contains("authentication")
+        || lower.contains("unauthenticated")
+        || lower.contains("unauthorized")
+        || lower.contains("invalid api key")
+        || lower.contains("oauth")
+        || lower.contains("token expired")
+        || lower.contains("401")
+        || lower.contains("403")
+    {
+        return Some(format!("{provider} auth/login error"));
+    }
+    if lower.contains("overloaded")
+        || lower.contains("service unavailable")
+        || lower.contains("server unavailable")
+        || lower.contains("internal server error")
+        || lower.contains("bad gateway")
+        || lower.contains("gateway timeout")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+        || lower.contains("529")
+    {
+        return Some(format!("{provider} service unavailable"));
+    }
+    None
+}
+
+/// Extract the typed terminal `error` object of a single-turn Codex exec
+/// rollout, or `None` if the rollout is incomplete, multi-turn, aborted, or
+/// has no typed error.
+fn codex_terminal_error(rollout: &[u8]) -> Option<serde_json::Value> {
     if !rollout.ends_with(b"\n") {
-        return false;
+        return None;
     }
     let mut started = None;
     let mut ended = None;
@@ -52,7 +142,7 @@ pub(super) fn codex_context_limit(rollout: &[u8]) -> bool {
             continue;
         }
         let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
-            return false;
+            return None;
         };
         if value["type"] != "event_msg" {
             continue;
@@ -60,22 +150,63 @@ pub(super) fn codex_context_limit(rollout: &[u8]) -> bool {
         let payload = &value["payload"];
         match payload["type"].as_str() {
             Some("task_started") if started.is_none() && ended.is_none() => {
-                let Some(turn) = payload["turn_id"].as_str().filter(|id| is_uuid(id)) else {
-                    return false;
-                };
+                let turn = payload["turn_id"].as_str().filter(|id| is_uuid(id))?;
                 started = Some(turn.to_owned());
             }
             Some("task_complete") if ended.is_none() && started.is_some() => {
                 if payload["turn_id"].as_str() != started.as_deref() {
-                    return false;
+                    return None;
                 }
-                ended = Some(payload["error"]["codex_error_info"] == "context_window_exceeded");
+                ended = Some(payload["error"].clone());
             }
-            Some("task_started" | "task_complete" | "turn_aborted") => return false,
+            Some("task_started" | "task_complete" | "turn_aborted") => return None,
             _ => {}
         }
     }
-    ended == Some(true)
+    ended.filter(|err| !err.is_null())
+}
+
+/// Codex 0.171's `exec --json` flattens the error to prose, but the rollout
+/// retains the typed terminal error on `task_complete`. Read the exact byte
+/// prefix admitted to Archive. Spawn's fresh `exec` runs one top-level turn.
+pub(super) fn codex_context_limit(rollout: &[u8]) -> bool {
+    codex_terminal_error(rollout)
+        .is_some_and(|err| err["codex_error_info"] == "context_window_exceeded")
+}
+
+/// Typed provider-level error from a single-turn Codex exec rollout
+/// (`usage_limit_exceeded`, `unauthorized`, HTTP 401/403/429/5xx, transport
+/// or server failures). Never matches `context_window_exceeded` or `"other"`.
+pub(super) fn codex_provider_error(rollout: &[u8]) -> Option<String> {
+    let err = codex_terminal_error(rollout)?;
+    let info = &err["codex_error_info"];
+    if let Some(code) = info.as_str() {
+        return match code {
+            "usage_limit_exceeded"
+            | "rate_limit_exceeded"
+            | "unauthorized"
+            | "http_connection_failed"
+            | "response_stream_disconnected"
+            | "internal_server_error"
+            | "service_unavailable" => Some(format!("codex {code}")),
+            _ => None,
+        };
+    }
+    if let Some(map) = info.as_object() {
+        for (variant, inner) in map {
+            if let Some(status) = inner["http_status_code"].as_u64() {
+                if matches!(status, 401 | 403 | 429 | 500 | 502 | 503 | 504 | 529) {
+                    return Some(format!("codex {variant} (http {status})"));
+                }
+            }
+        }
+        if let Some(status) = info["http_status_code"].as_u64() {
+            if matches!(status, 401 | 403 | 429 | 500 | 502 | 503 | 504 | 529) {
+                return Some(format!("codex http {status}"));
+            }
+        }
+    }
+    None
 }
 
 /// Spawn calls plain `codex exec` in this home for exactly one run. The
@@ -326,5 +457,57 @@ mod tests {
             "type": "message", "role": "assistant", "content": capacity
         }});
         assert!(!matches(&format!("{model_text}\n")));
+    }
+
+    #[test]
+    fn provider_error_detection_classifies_quota_auth_outage_and_ignores_limit_or_other() {
+        let exit = Exit::from_systemd("exited", "1", "exit-code");
+        let claude = |reason: &str, is_error: bool| {
+            let v = json!({
+                "type": "result", "subtype": "success", "is_error": is_error,
+                "terminal_reason": reason, "session_id": SESSION
+            });
+            claude_provider_error(v.to_string().as_bytes(), SESSION, &exit)
+        };
+        assert_eq!(
+            claude("rate_limit", true).as_deref(),
+            Some("claude rate_limit")
+        );
+        assert_eq!(
+            claude("authentication_failed", true).as_deref(),
+            Some("claude authentication_failed")
+        );
+        assert_eq!(
+            claude("api_error", true).as_deref(),
+            Some("claude api_error")
+        );
+        assert!(claude("prompt_too_long", true).is_none());
+        assert!(claude("completed", true).is_none());
+        assert!(claude("hook_stopped", true).is_none());
+        assert!(claude("rate_limit", false).is_none());
+
+        let event = |payload| format!("{}\n", json!({"type": "event_msg", "payload": payload}));
+        let started = event(json!({"type": "task_started", "turn_id": ROLLOUT}));
+        let end = |code: serde_json::Value| {
+            let terminal = event(json!({
+                "type": "task_complete", "turn_id": ROLLOUT, "error": {
+                    "message": "fixture", "codex_error_info": code
+                }
+            }));
+            codex_provider_error(format!("{started}{terminal}").as_bytes())
+        };
+        assert_eq!(
+            end(json!("usage_limit_exceeded")).as_deref(),
+            Some("codex usage_limit_exceeded")
+        );
+        assert_eq!(
+            end(json!("unauthorized")).as_deref(),
+            Some("codex unauthorized")
+        );
+        assert!(
+            end(json!({"response_too_many_failed_attempts": {"http_status_code": 429}})).is_some()
+        );
+        assert!(end(json!("context_window_exceeded")).is_none());
+        assert!(end(json!("other")).is_none());
     }
 }

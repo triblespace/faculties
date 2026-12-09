@@ -43,7 +43,7 @@ use crate::schemas::spawn::{
     spawn as attrs, DEFAULT_SCOPE_ID, KIND_OUTCOME, KIND_REQUEST, KIND_RUN, KIND_SPAWN,
     OUTCOME_ACCEPTED, OUTCOME_REFUSED, OUTCOME_RUNNING, OUTCOME_TERMINAL, TAG_COMPACTED_RUN,
     TAG_CONTEXT_FULL_RUN, TAG_HOOK_ENDED_TURN_RUN, TAG_LIMIT_ENDED_RUN, TAG_PARENT_OWNED_RUN,
-    TAG_RESIDENT_RUN, TAG_STOPPED_UNEXITED_RUN, TAG_TASK_UNFINISHED_RUN,
+    TAG_PROVIDER_ERROR_RUN, TAG_RESIDENT_RUN, TAG_STOPPED_UNEXITED_RUN, TAG_TASK_UNFINISHED_RUN,
 };
 use crate::storage::{AcquiringReader, FactArchive, FacultySnapshot, Storage};
 
@@ -1099,6 +1099,82 @@ pub fn choose_provider(view: &crate::quota::operations::QuotaView) -> Result<(Pr
     }
 }
 
+/// Choose another eligible hosted provider after a provider-level error,
+/// excluding `excluded` (the provider that just errored plus any providers that
+/// already failed in the current consecutive provider-error chain).
+///
+/// Eligible rollover targets are `claude`, `codex`, and `agy` (Mistral bills
+/// money and is only run when explicitly named; `local` is a separate runtime).
+/// Preference order:
+/// 1. Eligible candidate with the highest fresh Quota headroom (`> 0.0%`).
+/// 2. Eligible candidate with no fresh Quota reading (neither exhausted nor
+///    excluded — e.g. `agy` when Claude and Codex are both at 100%).
+/// Never picks an excluded provider or one whose fresh reading reports `<= 0%`.
+pub fn choose_fallback_provider(
+    view: &crate::quota::operations::QuotaView,
+    excluded: &[Provider],
+) -> Result<(Provider, String)> {
+    use crate::schemas::quota::{PROVIDER_CLAUDE, PROVIDER_CODEX, PROVIDER_GEMINI};
+
+    let stale_after = i128::from(crate::quota::STALE_AFTER_SECONDS) * 1_000_000_000;
+    let mut positive = Vec::new();
+    let mut unread = Vec::new();
+    let mut said = Vec::new();
+
+    for (provider, id) in [
+        (Provider::Claude, PROVIDER_CLAUDE),
+        (Provider::Codex, PROVIDER_CODEX),
+        (Provider::Agy, PROVIDER_GEMINI),
+    ] {
+        if excluded.contains(&provider) {
+            said.push(format!("{} excluded (failed)", provider.name()));
+            continue;
+        }
+        let tightest = view
+            .groups
+            .iter()
+            .filter(|group| group.provider == id)
+            .filter(|group| view.now - group.observed <= stale_after)
+            .filter(|group| group.resets_at.iter().any(|at| *at > view.now))
+            .filter_map(|group| {
+                let used = group.used_percent.iter().copied().fold(f64::NAN, f64::max);
+                (!used.is_nan()).then_some((100.0 - used, group))
+            })
+            .min_by(|(a, _), (b, _)| a.total_cmp(b));
+        match tightest {
+            Some((headroom, group)) => {
+                said.push(format!(
+                    "{} {headroom:.1}% left (reading {:x}, {} s window{})",
+                    provider.name(),
+                    group.event,
+                    group.window_secs,
+                    group
+                        .bucket
+                        .as_deref()
+                        .map(|bucket| format!(", bucket {bucket}"))
+                        .unwrap_or_default()
+                ));
+                if headroom > 0.0 {
+                    positive.push((headroom, provider));
+                }
+            }
+            None => {
+                said.push(format!("{} (no fresh quota reading)", provider.name()));
+                unread.push(provider);
+            }
+        }
+    }
+
+    let readings = said.join("; ");
+    if let Some((_, provider)) = positive.into_iter().max_by(|(a, _), (b, _)| a.total_cmp(b)) {
+        return Ok((provider, format!("fallback: {readings}")));
+    }
+    if let Some(provider) = unread.into_iter().next() {
+        return Ok((provider, format!("fallback: {readings}")));
+    }
+    bail!("no eligible fallback provider remains ({readings})")
+}
+
 #[derive(Clone, Debug)]
 pub struct RunRequest {
     /// The brief, verbatim.
@@ -1149,6 +1225,9 @@ pub struct ZooidWish {
     /// lock: when a run names it already or a later one superseded it,
     /// nothing starts. Recorded on the run ([`attrs::occurrence`]).
     pub occurrence: Option<Id>,
+    /// Set only by [`Spawn::next_context`] when rolling a predecessor over
+    /// onto another provider after a provider-level error.
+    pub provider_switch: Option<super::ProviderSwitch>,
 }
 
 /// What a launch asks of its cover's size: `percent` of the worker's
@@ -1512,6 +1591,14 @@ pub struct RunView {
     /// Its own context-limit hook ended it ([`TAG_LIMIT_ENDED_RUN`]): read
     /// only by [`ended_clean`].
     pub limit_ended: bool,
+    /// Its hosted provider ended it on a provider-level error
+    /// ([`TAG_PROVIDER_ERROR_RUN`]): quota/rate limit, auth/login expired, or
+    /// service unavailable. Distinct from [`Self::limit_ended`] and from
+    /// task-level failures.
+    pub provider_error_ended: bool,
+    /// Observed provider-error reason(s) recorded at settlement
+    /// ([`attrs::provider_error`]).
+    pub provider_error: Vec<String>,
     /// Its provider summarised its conversation ([`TAG_COMPACTED_RUN`]): its
     /// context is over, a clean end of it ([`reached_its_limit`]).
     pub compacted: bool,
@@ -3285,7 +3372,16 @@ impl Spawn {
         if let Some(name) = &zooid.name {
             super::given_name(name)?;
         }
-        let (provider, provider_reason) = self.resolve_provider(provider)?;
+        let (provider, provider_reason) = match &zooid.provider_switch {
+            Some(switch) => (
+                provider,
+                format!(
+                    "switched from {} ({}): {}",
+                    switch.from_provider, switch.error_reason, switch.choice_reason
+                ),
+            ),
+            None => self.resolve_provider(provider)?,
+        };
         let (mut spawn_fragment, mut spawn, brief_handle) = super::spawn_core(&brief.text)?;
         // A named zooid given another brief since it began runs that brief
         // as itself, not as the zooid the brief alone would name.
@@ -3583,9 +3679,12 @@ impl Spawn {
             // named by the node it ended at, which this context's archiving
             // does not move.
             let previous = match context.starts_after {
-                Some(previous) => {
-                    Some(self.previous_context(&name, previous, context.predecessor_end)?)
-                }
+                Some(previous) => Some(self.previous_context(
+                    &name,
+                    previous,
+                    context.predecessor_end,
+                    zooid.provider_switch.clone(),
+                )?),
                 None => None,
             };
             let preamble = super::preamble(
@@ -4165,6 +4264,7 @@ impl Spawn {
         if !already_ended {
             let mut reported = Reported::default();
             let mut claude_capacity = false;
+            let mut claude_provider_err: Option<String> = None;
             let report = match &request.report {
                 Some(path) => match std::fs::read(path) {
                     Ok(bytes) if bytes.is_empty() => None,
@@ -4172,6 +4272,16 @@ impl Spawn {
                         claude_capacity = agent.as_deref() == Some(Provider::Claude.name())
                             && bound_claude_session
                             && hosted::claude_context_limit(&bytes, &claude_session, &request.exit);
+                        if !claude_capacity
+                            && agent.as_deref() == Some(Provider::Claude.name())
+                            && bound_claude_session
+                        {
+                            claude_provider_err = hosted::claude_provider_error(
+                                &bytes,
+                                &claude_session,
+                                &request.exit,
+                            );
+                        }
                         let report = self.read_report(
                             &bytes,
                             agent.as_deref(),
@@ -4308,6 +4418,27 @@ impl Spawn {
             if claude_capacity {
                 fragment += entity! { ExclusiveId::force_ref(&run) @
                     metadata::tag: TAG_LIMIT_ENDED_RUN,
+                };
+            }
+            let agy_provider_err = if agent.as_deref() == Some(Provider::Agy.name())
+                && !reported.limit_marker
+                && !reported.context_full
+                && request.exit.signal.is_none()
+                && !request
+                    .exit
+                    .result
+                    .as_deref()
+                    .is_some_and(|r| r == super::TIMEOUT_RESULT)
+            {
+                reported.provider_error.clone()
+            } else {
+                None
+            };
+            if let Some(reason) = claude_provider_err.or(agy_provider_err) {
+                let reason_h = fragment.put::<blobencodings::UTF8String, _>(reason);
+                fragment += entity! { ExclusiveId::force_ref(&run) @
+                    metadata::tag: TAG_PROVIDER_ERROR_RUN,
+                    attrs::provider_error: reason_h,
                 };
             }
             report_handle = handle;
@@ -4551,6 +4682,7 @@ impl Spawn {
                 reported.context_full = super::agy::result_context_full(&result);
                 return None;
             }
+            reported.provider_error = super::agy::result_provider_error(&result);
             return match (result.response, result.error) {
                 (Some(text), _) if !text.is_empty() => Some(text),
                 (_, Some(error)) => Some(format!(
@@ -4806,8 +4938,8 @@ impl Spawn {
             {
                 return Ok(NextContext::AlreadyStarted(newer.id));
             }
-            let context =
-                next_context_due(&view, after, self.local_host()?).map_err(|why| anyhow!(why))?;
+            let (context, cause) = next_context_due_with_cause(&view, after, self.local_host()?)
+                .map_err(|why| anyhow!(why))?;
             let one = |what: &str, values: &[String]| match values {
                 [value] => Ok(value.clone()),
                 _ => Err(anyhow!("run {after:x} records {} {what}", values.len())),
@@ -4823,12 +4955,38 @@ impl Spawn {
                     super::handle_text(view.briefed.current)
                 )
             })?;
+            let (next_provider, provider_switch) = match cause {
+                NextContextCause::LimitReached => (
+                    Provider::parse(&one("providers", &context.provider)?)?,
+                    None,
+                ),
+                NextContextCause::ProviderError {
+                    failed_provider,
+                    reason,
+                    excluded,
+                } => {
+                    let quota_view =
+                        crate::quota::operations::Quota::with_storage(self.storage.clone())
+                            .show()
+                            .context("provider-error rollover reads the quota faculty")?;
+                    let (chosen, choice_reason) = choose_fallback_provider(&quota_view, &excluded)?;
+                    (
+                        chosen,
+                        Some(super::ProviderSwitch {
+                            from_provider: failed_provider.name().to_owned(),
+                            error_reason: reason,
+                            to_provider: chosen.name().to_owned(),
+                            choice_reason,
+                        }),
+                    )
+                }
+            };
             let request = RunRequest {
                 brief,
                 workdir: PathBuf::from(one("working directories", &context.workdir)?),
                 effort: one("efforts", &context.effort)?,
                 spawner,
-                provider: Provider::parse(&one("providers", &context.provider)?)?,
+                provider: next_provider,
                 cover: inherited_cover(context)?,
                 zooid: ZooidWish {
                     name: Some(name.to_owned()),
@@ -4840,6 +4998,7 @@ impl Spawn {
                     realising: None,
                     first_only: false,
                     occurrence: None,
+                    provider_switch,
                 },
             };
             Ok(NextContext::Started(self.run(&request)?))
@@ -5271,15 +5430,17 @@ impl Spawn {
         };
         // What the archive holds is recorded only once it holds it: a fresh
         // context of a resident waits for this.
-        let imported_fact = |end: u64, codex_capacity: bool| {
-            self.publish(
-                entity! { ExclusiveId::force_ref(&view.id) @
-                    attrs::archive_imported: end,
-                    metadata::tag?: codex_capacity.then_some(TAG_LIMIT_ENDED_RUN),
-                }
-                .into(),
-            )
-            .map_err(|error| {
+        let imported_fact = |end: u64, codex_capacity: bool, codex_provider_err: Option<&str>| {
+            let mut frag = Fragment::empty();
+            let err_h = codex_provider_err
+                .map(|reason| frag.put::<blobencodings::UTF8String, _>(reason.to_owned()));
+            frag += entity! { ExclusiveId::force_ref(&view.id) @
+                attrs::archive_imported: end,
+                metadata::tag?: codex_capacity.then_some(TAG_LIMIT_ENDED_RUN),
+                metadata::tag?: codex_provider_err.map(|_| TAG_PROVIDER_ERROR_RUN),
+                attrs::provider_error?: err_h,
+            };
+            self.publish(frag).map_err(|error| {
                 format!(
                     "Its conversation {conversation} was archived, but recording that failed \
                          ({error:#}); settling again records it."
@@ -5287,7 +5448,7 @@ impl Spawn {
             })
         };
         if end == 0 {
-            imported_fact(0, false)?;
+            imported_fact(0, false, None)?;
             return Ok(format!(
                 "Its conversation {conversation} has no complete line to archive.{tail}"
             ));
@@ -5315,7 +5476,16 @@ impl Spawn {
                     && pieces > 0
                     && withheld == 0
                     && hosted::codex_context_limit(&bytes.as_ref()[..end as usize]);
-                imported_fact(end, codex_capacity)?;
+                let codex_provider_err = if !codex_capacity
+                    && found.source == crate::archive::ImportSource::Codex
+                    && is_provider_failure(view)
+                    && withheld == 0
+                {
+                    hosted::codex_provider_error(&bytes.as_ref()[..end as usize])
+                } else {
+                    None
+                };
+                imported_fact(end, codex_capacity, codex_provider_err.as_deref())?;
                 Ok(format!(
                     "Its conversation {conversation} was archived ({pieces} pieces, {end} bytes).{tail}"
                 ))
@@ -6323,6 +6493,7 @@ impl Spawn {
         name: &str,
         previous: Id,
         tail: Option<Id>,
+        provider_switch: Option<super::ProviderSwitch>,
     ) -> Result<super::PreviousContext> {
         let view = self.show(name)?;
         let run = view.runs.iter().find(|context| context.id == previous);
@@ -6377,6 +6548,7 @@ impl Spawn {
             lived,
             journal,
             waiting,
+            provider_switch,
         })
     }
 
@@ -7024,6 +7196,11 @@ fn run_view<R: BlobStoreGet + ?Sized>(
         ),
         resident: exists!(pattern!(facts, [{ run @ metadata::tag: TAG_RESIDENT_RUN }])),
         limit_ended: exists!(pattern!(facts, [{ run @ metadata::tag: TAG_LIMIT_ENDED_RUN }])),
+        provider_error_ended: exists!(pattern!(facts, [{ run @ metadata::tag: TAG_PROVIDER_ERROR_RUN }])),
+        provider_error: texts(
+            find!(handle: TextHandle, pattern!(facts, [{ run @ attrs::provider_error: ?handle }]))
+                .collect(),
+        ),
         compacted: exists!(pattern!(facts, [{ run @ metadata::tag: TAG_COMPACTED_RUN }])),
         context_full: exists!(pattern!(facts, [{ run @ metadata::tag: TAG_CONTEXT_FULL_RUN }])),
         stopped_unexited: exists!(pattern!(
@@ -7416,11 +7593,78 @@ pub const NEXT_CONTEXT_WAIT: Duration = Duration::from_secs(20 * 60);
 /// contexts have not kept ending within minutes. Whether its unit is gone is
 /// not read here: settlement runs while it is still deactivating, and the
 /// waiter checks it before the launch.
+/// Why a zooid's ended context is due a fresh successor context.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NextContextCause {
+    /// Context window filled or compacted cleanly; successor keeps the same provider.
+    LimitReached,
+    /// Hosted provider ended the run on a provider-level error (quota, auth,
+    /// outage); successor switches onto another eligible provider.
+    ProviderError {
+        failed_provider: Provider,
+        reason: String,
+        excluded: Vec<Provider>,
+    },
+}
+
+fn provider_error_rollover(
+    view: &SpawnView,
+    at: usize,
+) -> Option<(Provider, String, Vec<Provider>)> {
+    let context = &view.runs[at];
+    if !context.provider_error_ended
+        || !context.signal.is_empty()
+        || context
+            .result
+            .iter()
+            .any(|result| result == super::TIMEOUT_RESULT)
+    {
+        return None;
+    }
+    let [provider_name] = context.provider.as_slice() else {
+        return None;
+    };
+    let failed_provider = Provider::parse(provider_name).ok()?;
+    if !matches!(
+        failed_provider,
+        Provider::Claude | Provider::Codex | Provider::Agy
+    ) {
+        return None;
+    }
+    let reason = context
+        .provider_error
+        .first()
+        .cloned()
+        .unwrap_or_else(|| format!("{} provider error", failed_provider.name()));
+    let mut excluded = vec![failed_provider];
+    for earlier in view.runs[..at].iter().rev() {
+        if !earlier.provider_error_ended {
+            break;
+        }
+        if let [name] = earlier.provider.as_slice() {
+            if let Ok(p) = Provider::parse(name) {
+                if !excluded.contains(&p) {
+                    excluded.push(p);
+                }
+            }
+        }
+    }
+    Some((failed_provider, reason, excluded))
+}
+
 pub fn next_context_due(
     view: &SpawnView,
     run: Id,
     host: HostKey,
 ) -> std::result::Result<&RunView, String> {
+    next_context_due_with_cause(view, run, host).map(|(context, _)| context)
+}
+
+pub fn next_context_due_with_cause(
+    view: &SpawnView,
+    run: Id,
+    host: HostKey,
+) -> std::result::Result<(&RunView, NextContextCause), String> {
     let Some(at) = view.runs.iter().position(|context| context.id == run) else {
         return Err(format!("run {run:x} is not one of {}'s", view.name));
     };
@@ -7440,16 +7684,32 @@ pub fn next_context_due(
             describe_end(context)
         ));
     }
-    if !ended_clean(
-        context,
-        context.provider.iter().any(|p| p == Provider::Local.name()),
-    ) {
+    let is_local = context.provider.iter().any(|p| p == Provider::Local.name());
+    let cause = if ended_clean(context, is_local) {
+        reached_its_limit(context)?;
+        NextContextCause::LimitReached
+    } else if let Some((failed_provider, reason, excluded)) = provider_error_rollover(view, at) {
+        if excluded.len() >= 3 {
+            let tried = excluded
+                .iter()
+                .map(|p| p.name())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "every eligible hosted provider failed in succession ({tried})"
+            ));
+        }
+        NextContextCause::ProviderError {
+            failed_provider,
+            reason,
+            excluded,
+        }
+    } else {
         return Err(format!(
             "it did not end cleanly ({})",
             describe_end(context)
         ));
-    }
-    reached_its_limit(context)?;
+    };
     match view.declared.heads.as_slice() {
         [] => {}
         [head] => match head.single_place() {
@@ -7498,7 +7758,7 @@ pub fn next_context_due(
             QUICK_CONTEXT.as_secs() / 60
         ));
     }
-    Ok(context)
+    Ok((context, cause))
 }
 
 /// Whether a context that lasted `seconds` counts toward [`QUICK_CONTEXTS`].
@@ -9186,6 +9446,7 @@ mod tests {
             realising: None,
             first_only: false,
             occurrence: None,
+            provider_switch: None,
         };
         let next = spawn.run(&request).unwrap();
         assert_eq!(next.name, first.name);
@@ -9214,6 +9475,7 @@ mod tests {
             lived: context_span(&spawn.show(&first.name).unwrap(), first.run),
             journal: super::super::JournalStop::None,
             waiting: super::super::Waiting::Messages(Vec::new()),
+            provider_switch: None,
         };
         assert_eq!(
             brief,
@@ -9342,6 +9604,7 @@ mod tests {
             realising: None,
             first_only: false,
             occurrence: None,
+            provider_switch: None,
         };
         let next = spawn.run(&request).unwrap();
         assert_eq!(newest_run(&spawn, &next).predecessor_end, [tail]);
@@ -14113,7 +14376,7 @@ mod tests {
         for (case, error, over, exit) in [
             (
                 "other-error",
-                "quota exhausted",
+                "tool execution crashed",
                 true,
                 Exit::from_systemd("exited", "3", "exit-code"),
             ),
@@ -14126,15 +14389,6 @@ mod tests {
             (
                 "not-over",
                 "zooid context limit: this context ends here",
-                false,
-                Exit::from_systemd("exited", "3", "exit-code"),
-            ),
-            // Fixture (d) at settlement: a transport error agy gave up on
-            // (146 retried ones on sky) ends nothing.
-            (
-                "capacity",
-                "API error (attempt 5): transport error (Unavailable, HTTP 503): No capacity \
-                 available for model gemini-4-neon-high on the server",
                 false,
                 Exit::from_systemd("exited", "3", "exit-code"),
             ),
@@ -14155,6 +14409,7 @@ mod tests {
             settle_as(&f, &first, exit).unwrap();
             let run = newest_run(&f.spawn, &first);
             assert!(!ended_clean(&run, false), "{case}: {}", describe_end(&run));
+            assert!(!run.provider_error_ended, "{case}: {run:?}");
             if !over {
                 assert!(
                     !run.compacted && !run.context_full && !run.limit_ended,
@@ -14164,6 +14419,38 @@ mod tests {
             assert!(f.launcher.waiters.lock().unwrap().is_empty(), "{case}");
             assert!(next(&f, &name, first.run).is_err(), "{case}");
             assert_eq!(f.launcher.started.lock().unwrap().len(), 1, "{case}");
+        }
+
+        // Agy provider errors (quota exhausted, HTTP 503 Unavailable) stay
+        // unclean and non-limit ends, and arm provider-error rollover instead.
+        for (case, error) in [
+            ("quota-exhausted", "quota exhausted"),
+            (
+                "capacity-503",
+                "API error (attempt 5): transport error (Unavailable, HTTP 503): No capacity \
+                 available for model gemini-4-neon-high on the server",
+            ),
+        ] {
+            let f = fixture();
+            let name = format!("{case}-test");
+            let first = agy_at_limit_without_result(&f, &name);
+            agy_transcript(
+                &agy_home_of(&f, &name),
+                "c-1",
+                &[agy_line(0, 0), agy_line(1, 50_000)],
+                "",
+            );
+            std::fs::write(&first.report, hook_ended(error)).unwrap();
+            set_unit(&f, "inactive");
+            settle_as(&f, &first, Exit::from_systemd("exited", "3", "exit-code")).unwrap();
+            let run = newest_run(&f.spawn, &first);
+            assert!(!ended_clean(&run, false), "{case}: {}", describe_end(&run));
+            assert!(
+                !run.compacted && !run.context_full && !run.limit_ended,
+                "{case}: {run:?}"
+            );
+            assert!(run.provider_error_ended, "{case}: {run:?}");
+            assert_eq!(f.launcher.waiters.lock().unwrap().len(), 1, "{case}");
         }
     }
 

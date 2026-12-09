@@ -444,6 +444,10 @@ pub struct Reported {
     /// agy's own result reported the context full, or its compaction failed
     /// ([`agy::result_context_full`]).
     pub context_full: bool,
+    /// agy's own result reported a provider-level error (quota, auth, outage)
+    /// ([`agy::result_provider_error`]). Not an annotation in `settlement_fragment`;
+    /// settlement writes `TAG_PROVIDER_ERROR_RUN` and `attrs::provider_error`.
+    pub provider_error: Option<String>,
 }
 
 /// The end of a run, annotating the run itself. `report` is a hosted run's
@@ -487,6 +491,7 @@ pub fn settlement_fragment(
         usage: None,
         limit_marker: false,
         context_full: false,
+        provider_error: None,
         ..reported.clone()
     };
     if annotated != Reported::default() {
@@ -572,6 +577,15 @@ pub fn preamble(
     text
 }
 
+/// Why a next context switched providers after a provider-level error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderSwitch {
+    pub from_provider: String,
+    pub error_reason: String,
+    pub to_provider: String,
+    pub choice_reason: String,
+}
+
 /// The context a zooid's next context follows: its run, the conversation the run
 /// recorded as the archive locates it (`session/<id>`, or `zooid/<name>` for
 /// a native context), where a native context's own history ended, when it lived,
@@ -592,6 +606,9 @@ pub struct PreviousContext {
     /// this context started: told first, since a predecessor may have received
     /// them and ended before it could handle them.
     pub waiting: Waiting,
+    /// Present when this context rolled over onto another provider because the
+    /// predecessor ended on a provider error rather than at its context limit.
+    pub provider_switch: Option<ProviderSwitch>,
 }
 
 /// Messages sent to a zooid that it has not acknowledged, oldest first, as a
@@ -665,11 +682,22 @@ fn utc(tai_ns: i128) -> String {
 /// there on demand, and the next context decides how much of it it needs (JP,
 /// 30 Nov 2026), or goes straight on with its work.
 pub fn previous_context_text(previous: &PreviousContext) -> String {
-    let mut text = format!(
-        "## Your previous context\n\nThis context follows your previous one, run {:x}, which ended at \
-         its limit. ",
-        previous.run
-    );
+    let mut text = match &previous.provider_switch {
+        Some(switch) => format!(
+            "## Your previous context\n\nThis context follows your previous one, run {:x}, which \
+             ended on a provider error on {} ({}), so spawn switched you to {} ({}). ",
+            previous.run,
+            switch.from_provider,
+            switch.error_reason,
+            switch.to_provider,
+            switch.choice_reason
+        ),
+        None => format!(
+            "## Your previous context\n\nThis context follows your previous one, run {:x}, which \
+             ended at its limit. ",
+            previous.run
+        ),
+    };
     if let Some((from, to)) = previous.lived {
         text.push_str(&format!("It lived from {} to {}. ", utc(from), utc(to)));
     }
@@ -1417,6 +1445,7 @@ mod tests {
             lived: None,
             journal: JournalStop::None,
             waiting: Waiting::Messages(Vec::new()),
+            provider_switch: None,
         };
         let next = preamble("lusab-babad", "tutor", false, true, true, Some(&previous));
         assert!(
@@ -1477,6 +1506,7 @@ mod tests {
             lived: None,
             journal: JournalStop::None,
             waiting: Waiting::Messages(messages.clone()),
+            provider_switch: None,
         };
         let text = previous_context_text(&previous);
         let pending = text
@@ -1545,6 +1575,7 @@ mod tests {
                 "agent-cc",
                 "hello",
             )]),
+            provider_switch: None,
         };
         let unknown = PreviousContext {
             waiting: Waiting::Unknown("store closed".to_owned()),

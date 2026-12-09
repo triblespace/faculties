@@ -110,6 +110,16 @@ pub const TAG_RESIDENT_RUN: Id = id_hex!("19F3B0C6CB649C6EBB17C9D3517700C3");
 /// `E94708BFD665E0BE05542D0F93727815`.
 pub const TAG_LIMIT_ENDED_RUN: Id = id_hex!("E94708BFD665E0BE05542D0F93727815");
 
+/// Tag of a hosted run whose provider ended it with a provider-level error
+/// (quota/rate limit, login/auth expired, or service unavailable), distinct
+/// from a context limit ([`TAG_LIMIT_ENDED_RUN`]) and from a task-level crash.
+/// Written only by settlement; read by `next_context_due` to roll the zooid's
+/// next context onto another eligible provider.
+///
+/// Minted with `trible genid` on 2026-12-09:
+/// `66A55BA6CA04269F8526CEB0E34E8CF8`.
+pub const TAG_PROVIDER_ERROR_RUN: Id = id_hex!("66A55BA6CA04269F8526CEB0E34E8CF8");
+
 /// Tag of an agy run whose provider summarised its conversation: settlement
 /// found agy's CHECKPOINT record in the run's own part of its transcript, or
 /// a model call that read less context than the call before it
@@ -315,6 +325,11 @@ pub mod spawn {
         /// Why that provider was chosen: the quota readings that decided an
         /// `auto` choice, or that it was asked for. Minted 2026-11-16.
         "055AE3D781937D52DAA5E9EF2E1B3770" as provider_reason: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Concise provider-level error recorded at settlement when a hosted
+        /// provider ended the run on quota, auth, or outage
+        /// ([`super::TAG_PROVIDER_ERROR_RUN`]). Minted with `trible genid` on
+        /// 2026-12-09.
+        "4DF9428244F77819E3722C16A2A9AB0F" as provider_error: inlineencodings::Handle<blobencodings::UTF8String>;
         /// The model the agent was told to use (`claude --model`, `codex -m`).
         /// On a declaration, a label to show: a wish, never what binds a
         /// model ([`model_spec`]). Minted 2026-11-17.

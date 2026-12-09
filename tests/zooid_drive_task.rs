@@ -1566,6 +1566,7 @@ impl LocalSpawn {
                     realising: None,
                     first_only: false,
                     occurrence: None,
+                    provider_switch: None,
                 },
             ))
             .unwrap()
@@ -1713,6 +1714,7 @@ fn spawn_launches_a_nemotron_first_life_and_its_next_context_through_drive_task(
         lived: faculties::spawn::context_span(&shown, first.run),
         journal: faculties::spawn::JournalStop::None,
         waiting: faculties::spawn::Waiting::Messages(Vec::new()),
+        provider_switch: None,
     };
     let next_brief = std::fs::read_to_string(setup.out.join("brief-seen")).unwrap();
     assert_eq!(

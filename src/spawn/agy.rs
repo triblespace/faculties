@@ -414,6 +414,20 @@ pub fn result_context_full(result: &AgyResult) -> bool {
             .is_some_and(|error| !error.starts_with(CONTEXT_LIMIT_MARKER))
 }
 
+/// Whether agy's result reports a provider-level error (quota/rate limit,
+/// auth/login expired, or service unavailable), distinct from context-limit
+/// ends and ordinary tool/task errors.
+pub fn result_provider_error(result: &AgyResult) -> Option<String> {
+    if ended_by_limit(result) || result_context_full(result) {
+        return None;
+    }
+    if result.status.as_deref() != Some("ERROR") {
+        return None;
+    }
+    let error = result.error.as_deref()?;
+    super::hosted::classify_provider_error_text("agy", error)
+}
+
 /// The zooid's own MCP server, as agy's `mcp_config.json`: its unit script
 /// run as `mcp`. A cold first call can take long; agy's timeout is per call.
 pub fn mcp_config(script: &Path) -> String {
