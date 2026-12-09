@@ -51,6 +51,8 @@ pub enum GameWrite {
     Prioritize { higher: Id, lower: Id },
     /// The reader cannot tell what this goal does; ask for an explanation.
     Unclear(Id),
+    /// The goal may no longer apply; flag it for review without closing or ranking it.
+    Recheck(Id),
 }
 
 /// What the reader did with the pair on screen.
@@ -171,6 +173,16 @@ impl PriorityGame {
                         {
                             answer = Some(Answer::Write(GameWrite::Unclear(goal)));
                         }
+                        if ui
+                            .button("recheck")
+                            .on_hover_text(
+                                "This goal may no longer apply. Records no ranking and does \
+                                 not close it; flags it for review in a note.",
+                            )
+                            .clicked()
+                        {
+                            answer = Some(Answer::Write(GameWrite::Recheck(goal)));
+                        }
                     });
                 }
             });
@@ -196,6 +208,9 @@ impl PriorityGame {
                 (Ok(()), GameWrite::Unclear(goal)) => {
                     format!("Unclear sent: {}", title(dataset, goal))
                 }
+                (Ok(()), GameWrite::Recheck(goal)) => {
+                    format!("Recheck sent: {}", title(dataset, goal))
+                }
             },
         });
         self.next_pair(dataset);
@@ -207,11 +222,12 @@ impl PriorityGame {
     }
 }
 
-/// Open goals that are not waiting for an explanation.
+/// Open goals that are not waiting for an explanation or recheck review.
 fn playable_goals(dataset: DatasetView<'_>) -> BTreeSet<Id> {
     let unclear = crate::goals::unclear_goals(dataset.facts);
+    let recheck = crate::goals::recheck_goals(dataset.facts);
     let mut open = open_goals(dataset);
-    open.retain(|goal| !unclear.contains(goal));
+    open.retain(|goal| !unclear.contains(goal) && !recheck.contains(goal));
     open
 }
 
@@ -995,35 +1011,58 @@ mod tests {
     fn recheck_button_is_shown_for_both_goals_and_never_casts_a_priority_vote() {
         let (_file, pile, observed, _alpha, _beta) = observed_two_goals();
         let observed = std::sync::Arc::new(observed);
-        let (ctx, mut nb, writes, pair_slot, _) = setup_game_notebook(observed.clone(), 7);
-        let mut now = 0.0;
-        let _ = run_game_frame(&ctx, &mut nb, &mut now, vec![]);
-        let out = run_game_frame(&ctx, &mut nb, &mut now, vec![]);
-        let (_left, _right) = pair_slot.lock().unwrap().expect("pair offered");
 
-        let mut recheck_rects: Vec<egui::Rect> = collect_texts(&out.shapes)
-            .into_iter()
-            .filter(|(t, _)| t.trim().eq_ignore_ascii_case("recheck"))
-            .map(|(_, rect)| rect)
-            .collect();
-        recheck_rects.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
-        assert_eq!(
-            recheck_rects.len(),
-            2,
-            "both goals in the comparison pair must show a Recheck button"
-        );
+        // 1. Clicking left goal's Recheck button emits only GameWrite::Recheck(left).
+        {
+            let (ctx, mut nb, writes, pair_slot, _) = setup_game_notebook(observed.clone(), 7);
+            let mut now = 0.0;
+            let _ = run_game_frame(&ctx, &mut nb, &mut now, vec![]);
+            let out = run_game_frame(&ctx, &mut nb, &mut now, vec![]);
+            let (left, _right) = pair_slot.lock().unwrap().expect("pair offered");
 
-        let _ = click_pos(&ctx, &mut nb, &mut now, recheck_rects[0].center());
-        let recorded = writes.lock().unwrap().clone();
-        assert_eq!(
-            recorded.len(),
-            1,
-            "clicking Recheck must emit one host write"
-        );
-        assert!(
-            !matches!(recorded[0], GameWrite::Prioritize { .. }),
-            "clicking Recheck must never cast a priority vote"
-        );
+            let mut recheck_rects: Vec<egui::Rect> = collect_texts(&out.shapes)
+                .into_iter()
+                .filter(|(t, _)| t.trim().eq_ignore_ascii_case("recheck"))
+                .map(|(_, rect)| rect)
+                .collect();
+            recheck_rects.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+            assert_eq!(
+                recheck_rects.len(),
+                2,
+                "both goals in the comparison pair must show a Recheck button"
+            );
+
+            let _ = click_pos(&ctx, &mut nb, &mut now, recheck_rects[0].center());
+            assert_eq!(
+                *writes.lock().unwrap(),
+                vec![GameWrite::Recheck(left)],
+                "clicking left Recheck must emit only GameWrite::Recheck(left)"
+            );
+        }
+
+        // 2. Clicking right goal's Recheck button emits only GameWrite::Recheck(right).
+        {
+            let (ctx, mut nb, writes, pair_slot, _) = setup_game_notebook(observed.clone(), 7);
+            let mut now = 0.0;
+            let _ = run_game_frame(&ctx, &mut nb, &mut now, vec![]);
+            let out = run_game_frame(&ctx, &mut nb, &mut now, vec![]);
+            let (_left, right) = pair_slot.lock().unwrap().expect("pair offered");
+
+            let mut recheck_rects: Vec<egui::Rect> = collect_texts(&out.shapes)
+                .into_iter()
+                .filter(|(t, _)| t.trim().eq_ignore_ascii_case("recheck"))
+                .map(|(_, rect)| rect)
+                .collect();
+            recheck_rects.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+            assert_eq!(recheck_rects.len(), 2);
+
+            let _ = click_pos(&ctx, &mut nb, &mut now, recheck_rects[1].center());
+            assert_eq!(
+                *writes.lock().unwrap(),
+                vec![GameWrite::Recheck(right)],
+                "clicking right Recheck must emit only GameWrite::Recheck(right)"
+            );
+        }
 
         drop(observed);
         pile.close().unwrap();

@@ -79,6 +79,12 @@ pub enum HostAction {
     MarkGoalUnclear {
         goal: Id,
     },
+    /// Flag the goal for review because it may no longer apply, as
+    /// `Goals::mark_recheck` does: an attributed note tagged `recheck`.
+    /// It ranks nothing and moves no status.
+    MarkGoalRecheck {
+        goal: Id,
+    },
 }
 
 /// Perform one Goals write a widget asked for, with the host's own storage
@@ -98,6 +104,9 @@ pub fn perform_storage_action(
             .map(drop),
         HostAction::MarkGoalUnclear { goal } => goals()
             .mark_unclear(&format!("{goal:x}"), persona)
+            .map(drop),
+        HostAction::MarkGoalRecheck { goal } => goals()
+            .mark_recheck(&format!("{goal:x}"), persona)
             .map(drop),
     };
     Some(written.map_err(|error| format!("{error:#}")))
@@ -166,7 +175,9 @@ fn perform(
             KnowledgeViewer::open_file_with(files()?, &selector, || Ok(()))
         }
         HostAction::Entity(entity) => FilesViewer::open_entity_with(files()?, entity, || Ok(())),
-        HostAction::Prioritize { .. } | HostAction::MarkGoalUnclear { .. } => {
+        HostAction::Prioritize { .. }
+        | HostAction::MarkGoalUnclear { .. }
+        | HostAction::MarkGoalRecheck { .. } => {
             unreachable!("Goals writes are storage actions")
         }
     }
@@ -404,6 +415,7 @@ pub fn compose_hosted(nb: &mut NotebookCtx, target: Target, host: impl Host) {
                             HostAction::Prioritize { higher, lower }
                         }
                         GameWrite::Unclear(goal) => HostAction::MarkGoalUnclear { goal },
+                        GameWrite::Recheck(goal) => HostAction::MarkGoalRecheck { goal },
                     })
                 });
             },
@@ -709,6 +721,44 @@ mod tests {
             std::collections::BTreeSet::from([goal])
         );
         assert!(crate::goals::active_priority_edges(view.facts).is_empty());
+    }
+
+    /// The standalone host writes a recheck answer as an attributed note
+    /// the next view reads as recheck, with no priority edge and no status change.
+    #[test]
+    fn standalone_recheck_writes_a_note_without_closing_or_prioritizing() {
+        let directory = tempfile::tempdir().unwrap();
+        let pile = directory.path().join("recheck.pile");
+        let key = directory.path().join("recheck.key");
+        std::fs::File::create(&pile).unwrap();
+        crate::storage::initialize_signer(&pile, Some(&key)).unwrap();
+        let storage = Storage::new(pile, Some(key));
+        let goal = Goals::with_storage(storage.clone())
+            .add("maybe obsolete", Default::default())
+            .unwrap()
+            .goal;
+
+        let mut state = StorageState::with_storage(storage, [SourceKey::Goals]);
+        let view = state.context().dataset(SourceKey::Goals).unwrap();
+        assert!(crate::goals::recheck_goals(view.facts).is_empty());
+        perform(
+            state.storage(),
+            None,
+            state.loaded_context(),
+            HostAction::MarkGoalRecheck { goal },
+        )
+        .unwrap();
+        let view = state.context().dataset(SourceKey::Goals).unwrap();
+        assert_eq!(
+            crate::goals::recheck_goals(view.facts),
+            std::collections::BTreeSet::from([goal])
+        );
+        assert!(crate::goals::active_priority_edges(view.facts).is_empty());
+        let statuses = Goals::with_storage(state.storage().clone())
+            .goal_states()
+            .unwrap();
+        let state_row = statuses.iter().find(|s| s.goal == goal).unwrap();
+        assert_eq!(state_row.status.as_deref(), Some("todo"));
     }
 
     #[test]
