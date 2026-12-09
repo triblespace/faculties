@@ -1271,4 +1271,70 @@ mod tests {
         );
         assert_eq!(a.open.len(), 1);
     }
+
+    #[test]
+    fn default_colony_render_shows_live_state_and_hides_finished_reports() {
+        let (mut fixture, a) = colony();
+        // Add an ended helper-spawner zooid whose only residue is an old unread
+        // report from its child helper (no open runs, not a resident on roster).
+        let (helper_parent_run, helper_parent) = fixture.run("helper parent", a, 15);
+        fixture.settle(helper_parent_run, helper_parent, a, 25);
+        let (child_run, child_zooid) = fixture.run("child helper", helper_parent, 16);
+        fixture.settle(child_run, child_zooid, helper_parent, 26);
+
+        let active = |_: &str| "active".to_owned();
+        let mut view = view(&mut fixture, Withhold::default(), Some(&active), &[]);
+        // Also add one open unparented run and one finished unparented run.
+        let open_orphan = WorkerLine {
+            name: "orphan-running".to_owned(),
+            run: Id::new([0x41; 16]).unwrap(),
+            started: Some(at(40)),
+            finished: None,
+            end: "running".to_owned(),
+            unit: Some("spawn-orphan-running".to_owned()),
+            unit_state_here: Some("active".to_owned()),
+            goal: vec![],
+        };
+        let done_orphan = WorkerLine {
+            name: "orphan-finished".to_owned(),
+            run: Id::new([0x42; 16]).unwrap(),
+            started: Some(at(30)),
+            finished: Some(at(35)),
+            end: "exit 0".to_owned(),
+            unit: Some("spawn-orphan-finished".to_owned()),
+            unit_state_here: None,
+            goal: vec![],
+        };
+        view.unparented.push(open_orphan);
+        view.unparented.push(done_orphan);
+
+        let live = render_colony(&view);
+        assert!(live.contains("parent-a"), "{live}");
+        assert!(live.contains("waiting on 1 running zooid(s)"), "{live}");
+        assert!(live.contains("a goal in doing"), "{live}");
+        assert!(live.contains("a question for JP"), "{live}");
+        assert!(live.contains("zooids with no end recorded:"), "{live}");
+        assert!(live.contains("orphan-running"), "{live}");
+        assert!(!live.to_lowercase().contains("idle"), "{live}");
+        assert!(
+            !live.contains("finished, report unread:"),
+            "default live view must hide finished unread reports:\n{live}"
+        );
+        assert!(
+            !live.contains("other ended runs:"),
+            "default live view must hide ended run counts:\n{live}"
+        );
+        assert!(
+            !live.contains("orphan-finished"),
+            "default live view must hide finished unparented runs:\n{live}"
+        );
+        assert!(
+            !live.contains("child helper"),
+            "default live view must hide finished child reports:\n{live}"
+        );
+        assert!(
+            live.contains("omitted from live view:") && live.contains("--all"),
+            "default live view must state what was omitted and how to show it:\n{live}"
+        );
+    }
 }

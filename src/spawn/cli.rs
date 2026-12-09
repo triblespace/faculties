@@ -1255,6 +1255,16 @@ mod tests {
     }
 
     #[test]
+    fn colony_accepts_optional_all_flag() {
+        assert!(Cli::try_parse_from(["zooid", "--pile", "p", "colony"]).is_ok());
+        assert!(Cli::try_parse_from(["zooid", "--pile", "p", "colony", "--all"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["zooid", "--pile", "p", "colony", "--persona", "a", "--all"])
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn despawn_takes_an_optional_name_and_an_optional_report() {
         for arguments in [
             &[][..],
