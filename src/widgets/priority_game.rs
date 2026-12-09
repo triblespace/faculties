@@ -352,6 +352,10 @@ fn title(dataset: DatasetView<'_>, goal: Id) -> String {
     .unwrap_or_else(|| format!("{goal:x}"))
 }
 
+fn goal_choice_id(parent: egui::Id, goal: Id) -> egui::Id {
+    parent.with(("priority_goal_choice", goal))
+}
+
 fn goal_card(ui: &mut egui::Ui, dataset: DatasetView<'_>, goal: Id, details: &mut BTreeSet<Id>) {
     let facts = dataset.facts;
     let status = dataset
@@ -546,5 +550,422 @@ mod tests {
         let facts = fragment.facts();
         let first = choose_pair(facts, &open, &HashSet::new(), &mut 42);
         assert_eq!(first, choose_pair(facts, &open, &HashSet::new(), &mut 42));
+    }
+
+    fn observed_two_goals() -> (
+        tempfile::NamedTempFile,
+        triblespace::core::repo::pile::Pile,
+        crate::widgets::storage::WorkspaceObservation,
+        Id,
+        Id,
+    ) {
+        use ed25519_dalek::SigningKey;
+        use triblespace::core::collection::{
+            AdmissionPolicy, Collection, CollectionPolicy, CollectionStoreExt,
+        };
+        use triblespace::core::repo::pile::Pile;
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let signer = SigningKey::from_bytes(&[19; 32]);
+        let mut pile = Pile::open_as(file.path(), signer.verifying_key()).unwrap();
+        let policy = CollectionPolicy::new(AdmissionPolicy::Open, AdmissionPolicy::Open);
+        let collection = pile.collection("goals", policy).unwrap();
+
+        let mut fragment = Fragment::empty();
+        let alpha = goal(&mut fragment, "Alpha priority target", None);
+        let beta = goal(&mut fragment, "Beta priority target", None);
+        let note_frag = crate::goals::note_fragment(
+            alpha,
+            "Alpha detail body text",
+            vec![],
+            vec![],
+            vec![],
+            None,
+            point(2.0),
+        )
+        .unwrap()
+        .0;
+        fragment += note_frag;
+        pile.commit(collection, &signer, fragment).unwrap();
+        pollster::block_on(crate::storage::ensure_downstream(
+            &mut pile, collection, &signer,
+        ))
+        .unwrap();
+        let routes: crate::storage::CollectionRoutes = [(
+            crate::schemas::compass::DEFAULT_SCOPE_ID,
+            collection.handle(),
+        )]
+        .into_iter()
+        .collect();
+        let observed = pollster::block_on(crate::widgets::storage::WorkspaceObservation::observe(
+            &mut pile, &signer, &routes,
+        ))
+        .unwrap();
+        (file, pile, observed, alpha, beta)
+    }
+
+    fn collect_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    out.push((text.galley.text().to_owned(), rect));
+                }
+                egui::Shape::Vec(children) => {
+                    for child in children {
+                        walk(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, &mut out);
+        }
+        out
+    }
+
+    fn run_game_frame(
+        ctx: &egui::Context,
+        notebook: &mut GORBIE::Notebook,
+        now: &mut f64,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        *now += 0.25;
+        ctx.run_ui(
+            egui::RawInput {
+                time: Some(*now),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 900.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| notebook.show(ui, None),
+        )
+    }
+
+    fn click_pos(
+        ctx: &egui::Context,
+        notebook: &mut GORBIE::Notebook,
+        now: &mut f64,
+        pos: egui::Pos2,
+    ) -> egui::FullOutput {
+        let _ = run_game_frame(
+            ctx,
+            notebook,
+            now,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_game_frame(
+            ctx,
+            notebook,
+            now,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        run_game_frame(ctx, notebook, now, vec![egui::Event::PointerMoved(pos)])
+    }
+
+    fn press_key(
+        ctx: &egui::Context,
+        notebook: &mut GORBIE::Notebook,
+        now: &mut f64,
+        key: egui::Key,
+    ) -> egui::FullOutput {
+        let _ = run_game_frame(
+            ctx,
+            notebook,
+            now,
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let _ = run_game_frame(
+            ctx,
+            notebook,
+            now,
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        run_game_frame(ctx, notebook, now, vec![])
+    }
+
+    fn setup_game_notebook(
+        observed: std::sync::Arc<crate::widgets::storage::WorkspaceObservation>,
+        seed: u64,
+    ) -> (
+        egui::Context,
+        GORBIE::Notebook,
+        std::sync::Arc<std::sync::Mutex<Vec<GameWrite>>>,
+        std::sync::Arc<std::sync::Mutex<Option<(Id, Id)>>>,
+        std::sync::Arc<std::sync::Mutex<Option<egui::Id>>>,
+    ) {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<GameWrite>::new()));
+        let pair_slot = std::sync::Arc::new(std::sync::Mutex::new(None::<(Id, Id)>));
+        let card_ui_id = std::sync::Arc::new(std::sync::Mutex::new(None::<egui::Id>));
+        let w = writes.clone();
+        let p = pair_slot.clone();
+        let u = card_ui_id.clone();
+        let notebook = GORBIE::NotebookConfig::new("priority-game-ui-test")
+            .without_editor()
+            .embedded(&ctx, move |nb| {
+                let obs = observed.clone();
+                let w = w.clone();
+                let p = p.clone();
+                let u = u.clone();
+                nb.state(
+                    "priority-game",
+                    move || PriorityGame::with_seed(seed),
+                    move |ctx, game| {
+                        ctx.set_default_section_open(true);
+                        let view = obs
+                            .loaded_context()
+                            .dataset(crate::widgets::SourceKey::Goals)
+                            .unwrap();
+                        game.render(ctx, view, |write| {
+                            w.lock().unwrap().push(write);
+                            Ok(())
+                        });
+                        *p.lock().unwrap() = game.pair;
+                        *u.lock().unwrap() = Some(ctx.ui_mut().id());
+                    },
+                );
+            });
+        (ctx, notebook, writes, pair_slot, card_ui_id)
+    }
+
+    #[test]
+    fn clicking_either_goal_card_records_priority_and_removes_this_one_buttons() {
+        let (_file, pile, observed, alpha, beta) = observed_two_goals();
+        let observed = std::sync::Arc::new(observed);
+
+        // 1. Clicking left goal card records Prioritize { higher: left, lower: right },
+        //    no "this one" button exists, and "details" toggles without voting.
+        {
+            let (ctx, mut nb, writes, pair_slot, _) = setup_game_notebook(observed.clone(), 7);
+            let mut now = 0.0;
+            let _ = run_game_frame(&ctx, &mut nb, &mut now, vec![]);
+            let out = run_game_frame(&ctx, &mut nb, &mut now, vec![]);
+            let (left, right) = pair_slot.lock().unwrap().expect("pair offered");
+            assert_eq!(BTreeSet::from([left, right]), BTreeSet::from([alpha, beta]));
+
+            let texts = collect_texts(&out.shapes);
+            assert!(
+                !texts
+                    .iter()
+                    .any(|(t, _)| t.trim().eq_ignore_ascii_case("this one")),
+                "\"this one\" buttons must be removed; saw texts: {texts:?}"
+            );
+
+            // Toggle details without voting.
+            let details_rect = texts
+                .iter()
+                .find(|(t, _)| t.trim().eq_ignore_ascii_case("details"))
+                .expect("details button must be present")
+                .1;
+            let out_details = click_pos(&ctx, &mut nb, &mut now, details_rect.center());
+            assert!(
+                writes.lock().unwrap().is_empty(),
+                "opening details must not record a vote"
+            );
+            let detail_texts = collect_texts(&out_details.shapes);
+            let left_hex = format!("{left:x}");
+            assert!(
+                detail_texts.iter().any(|(t, _)| t.contains(&left_hex)),
+                "opening details must show the goal's full id"
+            );
+
+            // Hide details without voting.
+            let hide_rect = detail_texts
+                .iter()
+                .find(|(t, _)| t.trim().eq_ignore_ascii_case("hide details"))
+                .expect("hide details button must appear while open")
+                .1;
+            let out_hidden = click_pos(&ctx, &mut nb, &mut now, hide_rect.center());
+            assert!(
+                writes.lock().unwrap().is_empty(),
+                "hiding details must not record a vote"
+            );
+
+            // Click the left goal title directly to choose it.
+            let left_title = if left == alpha {
+                "Alpha priority target"
+            } else {
+                "Beta priority target"
+            };
+            let hidden_texts = collect_texts(&out_hidden.shapes);
+            let left_rect = hidden_texts
+                .iter()
+                .find(|(t, _)| t.contains(left_title))
+                .expect("left goal title must be rendered")
+                .1;
+            let _ = click_pos(&ctx, &mut nb, &mut now, left_rect.center());
+            assert_eq!(
+                *writes.lock().unwrap(),
+                vec![GameWrite::Prioritize {
+                    higher: left,
+                    lower: right,
+                }],
+                "clicking the left goal card must prioritize left over right"
+            );
+        }
+
+        // 2. Clicking the right goal card records Prioritize { higher: right, lower: left }.
+        {
+            let (ctx, mut nb, writes, pair_slot, _) = setup_game_notebook(observed.clone(), 7);
+            let mut now = 0.0;
+            let _ = run_game_frame(&ctx, &mut nb, &mut now, vec![]);
+            let out = run_game_frame(&ctx, &mut nb, &mut now, vec![]);
+            let (left, right) = pair_slot.lock().unwrap().expect("pair offered");
+            let right_title = if right == alpha {
+                "Alpha priority target"
+            } else {
+                "Beta priority target"
+            };
+            let right_rect = collect_texts(&out.shapes)
+                .into_iter()
+                .find(|(t, _)| t.contains(right_title))
+                .expect("right goal title must be rendered")
+                .1;
+            let _ = click_pos(&ctx, &mut nb, &mut now, right_rect.center());
+            assert_eq!(
+                *writes.lock().unwrap(),
+                vec![GameWrite::Prioritize {
+                    higher: right,
+                    lower: left,
+                }],
+                "clicking the right goal card must prioritize right over left"
+            );
+        }
+
+        drop(observed);
+        pile.close().unwrap();
+    }
+
+    #[test]
+    fn keyboard_activating_either_goal_card_records_priority_and_unclear_skip_still_work() {
+        let (_file, pile, observed, _alpha, _beta) = observed_two_goals();
+        let observed = std::sync::Arc::new(observed);
+
+        // 1. Focus left goal card via Tab and activate with Enter.
+        {
+            let (ctx, mut nb, writes, pair_slot, card_ui_id) =
+                setup_game_notebook(observed.clone(), 7);
+            let mut now = 0.0;
+            let _ = run_game_frame(&ctx, &mut nb, &mut now, vec![]);
+            let _ = run_game_frame(&ctx, &mut nb, &mut now, vec![]);
+            let (left, right) = pair_slot.lock().unwrap().expect("pair offered");
+            let parent_id = card_ui_id.lock().unwrap().expect("card ui id");
+            let mut reached = false;
+            for _ in 0..16 {
+                let _ = press_key(&ctx, &mut nb, &mut now, egui::Key::Tab);
+                if ctx.memory(|m| m.focused()) == Some(goal_choice_id(parent_id, left)) {
+                    reached = true;
+                    break;
+                }
+            }
+            assert!(reached, "Tab navigation must reach the left goal card");
+            let _ = press_key(&ctx, &mut nb, &mut now, egui::Key::Enter);
+            assert_eq!(
+                *writes.lock().unwrap(),
+                vec![GameWrite::Prioritize {
+                    higher: left,
+                    lower: right,
+                }],
+                "pressing Enter on focused left goal card must prioritize left over right"
+            );
+        }
+
+        // 2. Focus right goal card via Tab and activate with Space.
+        {
+            let (ctx, mut nb, writes, pair_slot, card_ui_id) =
+                setup_game_notebook(observed.clone(), 7);
+            let mut now = 0.0;
+            let _ = run_game_frame(&ctx, &mut nb, &mut now, vec![]);
+            let _ = run_game_frame(&ctx, &mut nb, &mut now, vec![]);
+            let (left, right) = pair_slot.lock().unwrap().expect("pair offered");
+            let parent_id = card_ui_id.lock().unwrap().expect("card ui id");
+            let mut reached = false;
+            for _ in 0..20 {
+                let _ = press_key(&ctx, &mut nb, &mut now, egui::Key::Tab);
+                if ctx.memory(|m| m.focused()) == Some(goal_choice_id(parent_id, right)) {
+                    reached = true;
+                    break;
+                }
+            }
+            assert!(reached, "Tab navigation must reach the right goal card");
+            let _ = press_key(&ctx, &mut nb, &mut now, egui::Key::Space);
+            assert_eq!(
+                *writes.lock().unwrap(),
+                vec![GameWrite::Prioritize {
+                    higher: right,
+                    lower: left,
+                }],
+                "pressing Space on focused right goal card must prioritize right over left"
+            );
+        }
+
+        // 3. Clicking "unclear" records Unclear without prioritizing, and "can't compare" skips.
+        {
+            let (ctx, mut nb, writes, pair_slot, _) = setup_game_notebook(observed.clone(), 7);
+            let mut now = 0.0;
+            let _ = run_game_frame(&ctx, &mut nb, &mut now, vec![]);
+            let out = run_game_frame(&ctx, &mut nb, &mut now, vec![]);
+            let (left, _) = pair_slot.lock().unwrap().expect("pair offered");
+            let unclear_rect = collect_texts(&out.shapes)
+                .into_iter()
+                .find(|(t, _)| t.trim().eq_ignore_ascii_case("unclear"))
+                .expect("unclear button must be present")
+                .1;
+            let _ = click_pos(&ctx, &mut nb, &mut now, unclear_rect.center());
+            assert_eq!(*writes.lock().unwrap(), vec![GameWrite::Unclear(left)]);
+        }
+        {
+            let (ctx, mut nb, writes, pair_slot, _) = setup_game_notebook(observed.clone(), 7);
+            let mut now = 0.0;
+            let _ = run_game_frame(&ctx, &mut nb, &mut now, vec![]);
+            let out = run_game_frame(&ctx, &mut nb, &mut now, vec![]);
+            assert!(pair_slot.lock().unwrap().is_some());
+            let skip_rect = collect_texts(&out.shapes)
+                .into_iter()
+                .find(|(t, _)| t.trim().eq_ignore_ascii_case("can't compare"))
+                .expect("can't compare button must be present")
+                .1;
+            let _ = click_pos(&ctx, &mut nb, &mut now, skip_rect.center());
+            assert!(writes.lock().unwrap().is_empty());
+            assert!(pair_slot.lock().unwrap().is_none());
+        }
+
+        drop(observed);
+        pile.close().unwrap();
     }
 }
