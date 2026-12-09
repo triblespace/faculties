@@ -2665,12 +2665,12 @@ mod tests {
         store.pile.close().unwrap();
     }
 
-    /// No foreground store has a transport identity: every one a faculty
-    /// opens answers from its own pile alone, so a miss is missing at once
-    /// and nothing binds, dials or discovers. Fetching a miss is the pile
-    /// owner's work, through a local request this build does not have yet.
+    /// A foreground store mints no endpoint: it asks the pile's owner for a
+    /// miss. With no owner serving the pile, the miss is promptly "owner
+    /// unavailable" -- never "no provider", which only a completed lookup
+    /// can say. A `shared_local` owner stays resident-only.
     #[test]
-    fn foreground_stores_are_resident_only() {
+    fn foreground_stores_ask_the_pile_owner_and_say_when_none_answers() {
         let files = TestFiles::new();
         let signer = initialize_signer(&files.pile, Some(&files.key)).unwrap();
         let missing = Inline::<Handle<UnknownBlob>>::new([233; 32]);
@@ -2678,30 +2678,134 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let prompt = std::time::Duration::from_secs(2);
+        let prompt = std::time::Duration::from_secs(5);
         for mut store in [
             open_store(&files.pile).unwrap(),
             open_store_as(&files.pile, signer.verifying_key()).unwrap(),
         ] {
-            assert!(!store.acquires_remotely());
+            assert!(store.acquires_remotely());
             let acquired = runtime
                 .block_on(async { tokio::time::timeout(prompt, store.acquire(missing)).await })
-                .expect("a resident-only store answers a miss at once");
-            assert_eq!(acquired.unwrap(), None);
+                .expect("an absent owner is reported at once");
+            let error = acquired.expect_err("nothing was looked up");
+            assert!(
+                error.to_string().starts_with("owner unavailable"),
+                "{error}"
+            );
+            let reason = store.explain_miss(missing).unwrap();
+            assert!(reason.starts_with("owner unavailable"), "{reason}");
+            assert!(!reason.contains("no provider"), "{reason}");
             store.close().unwrap();
         }
-        for storage in [
-            Storage::new(files.pile.clone(), Some(files.key.clone())),
-            Storage::shared(files.pile.clone(), Some(files.key.clone())),
+        for (storage, remote) in [
+            (
+                Storage::new(files.pile.clone(), Some(files.key.clone())),
+                true,
+            ),
+            (
+                Storage::shared(files.pile.clone(), Some(files.key.clone())),
+                true,
+            ),
+            (
+                Storage::shared_local(files.pile.clone(), Some(files.key.clone())),
+                false,
+            ),
         ] {
             storage
                 .with_store(|store, _, _| {
-                    assert!(!store.acquires_remotely());
+                    assert_eq!(store.acquires_remotely(), remote);
                     Ok(())
                 })
                 .unwrap();
             storage.close().unwrap();
         }
+    }
+
+    /// A presentation read through a store that asks the pile's owner says
+    /// what the owner answered: a payload it landed is shown, a completed
+    /// lookup names the peers it contacted, a failure carries its cause, and
+    /// once the owner is gone a miss is "owner unavailable".
+    #[cfg(unix)]
+    #[test]
+    fn presentable_read_reports_the_owner_s_answer_for_each_payload() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use triblespace::core::repo::BlobStorePut;
+        use triblespace_net::owner::{OwnerAcquisition, OwnerAnswer};
+        type Answer = Pin<Box<dyn Future<Output = OwnerAnswer> + Send>>;
+        let files = TestFiles::new();
+        let socket = files.directory.join("run").join("acquire.sock");
+        let mut source = MemoryRepo::default();
+        let landed = source.put::<UTF8String, _>("landed by the owner").unwrap();
+        let nobody = source.put::<UTF8String, _>("no provider has me").unwrap();
+        let failing = source.put::<UTF8String, _>("my fetch fails").unwrap();
+        let pile = files.pile.clone();
+        let acquirer = move |hash: [u8; 32]| -> Answer {
+            let answer = if hash == landed.raw {
+                let mut owner = open_pile_strict(&pile).unwrap();
+                owner
+                    .put::<UnknownBlob, _>(anybytes::Bytes::from(b"landed by the owner".to_vec()))
+                    .unwrap();
+                owner.close().unwrap();
+                OwnerAnswer::Readable
+            } else if hash == nobody.raw {
+                OwnerAnswer::NoProvider {
+                    contacted: vec![[7; 32], [8; 32]],
+                }
+            } else {
+                OwnerAnswer::Failed("routing window closed".into())
+            };
+            Box::pin(async move { answer })
+        };
+        let owner = OwnerAcquisition::serve_at(&files.pile, &socket, acquirer).unwrap();
+        let mut store = FacultyStore::delegating_at(
+            open_pile_strict(&files.pile).unwrap(),
+            &files.pile,
+            &socket,
+        );
+        let present = |store: &mut FacultyStore, handles: &[Inline<Handle<UTF8String>>]| {
+            let snapshot = store.snapshot().unwrap();
+            pollster::block_on(read_presentable(store, &snapshot, |reader, unreadable| {
+                Ok(handles
+                    .iter()
+                    .map(|handle| {
+                        let read = pollster::block_on(reader.get::<View<str>, UTF8String>(*handle));
+                        match read {
+                            Ok(text) => Ok(text.to_string()),
+                            Err(error) => {
+                                let error = anyhow::Error::from(error);
+                                Err(unreadable(&error)
+                                    .unwrap_or_else(|| format!("FATAL {error:#}")))
+                            }
+                        }
+                    })
+                    .collect::<Vec<_>>())
+            }))
+            .unwrap()
+        };
+        let texts = present(&mut store, &[landed, nobody, failing]);
+        assert_eq!(texts[0], Ok("landed by the owner".to_owned()), "{texts:?}");
+        let no_provider = texts[1].clone().unwrap_err();
+        assert!(no_provider.starts_with("no provider"), "{no_provider}");
+        assert!(
+            no_provider.contains(&hex::encode([7; 32]))
+                && no_provider.contains(&hex::encode([8; 32])),
+            "{no_provider}"
+        );
+        let failed = texts[2].clone().unwrap_err();
+        assert!(
+            failed.starts_with("acquisition failed") && failed.contains("routing window closed"),
+            "{failed}"
+        );
+
+        owner.stop_and_join();
+        let gone = present(&mut store, &[nobody]);
+        let unavailable = gone[0].clone().unwrap_err();
+        assert!(
+            unavailable.starts_with("owner unavailable"),
+            "{unavailable}"
+        );
+        store.close().unwrap();
     }
 
     /// Every payload missing in one pass is acquired before the next, so a
