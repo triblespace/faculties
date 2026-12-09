@@ -439,6 +439,12 @@ pub fn run(
              its age cannot be shown (is Soma older than x-soma-served-mono-ns?)"
         );
     };
+    if !aimed_in.capture_lower_bound {
+        bail!(
+            "the frame to aim in lacks producer lower-bound proof \
+             (x-soma-capture-bound: lower-bound); upgrade Soma and soma-camera.py together"
+        );
+    }
     let age = served.checked_sub(stamp.capture_mono_ns).ok_or_else(|| {
         anyhow::anyhow!(
             "the frame to aim in was served at {served} ns, before its capture at {} ns \
