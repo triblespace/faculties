@@ -825,6 +825,7 @@ fn system_step(text: &str) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     /// The steps of run e90ba275's end (conversation c0c43eb4, 3 Dec 2026),
     /// trimmed: a background task started, a finished one reported back, the
@@ -1526,6 +1527,169 @@ mod tests {
         assert!(!real.join(".gemini/config/mcp_config.json").exists());
         // A missing login refuses.
         assert!(prepare_home(&home, &real, Some(&real.join("absent")), "", "").is_err());
+    }
+
+    /// An agy login as agy writes it, for `account`, expiring at `expiry`.
+    fn login(account: &str, expiry: &str, access: &str) -> String {
+        serde_json::json!({
+            "token": {
+                "access_token": access,
+                "token_type": "Bearer",
+                "refresh_token": "the-same-refresh",
+                "expiry": expiry,
+                "expires_in": 3599
+            },
+            "auth_method": "oauth",
+            "id_token_email": account
+        })
+        .to_string()
+    }
+
+    /// A host with a shared login and one agy zooid's home, prepared once so
+    /// its login is a link; then `private`, if any, written over that link the
+    /// way agy's refresh does (a new file replacing the path).
+    fn refreshed_home(
+        shared: Option<&str>,
+        private: &str,
+    ) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("real");
+        let token = real.join(TOKEN_FILE);
+        std::fs::create_dir_all(token.parent().unwrap()).unwrap();
+        std::fs::write(
+            &token,
+            login(
+                "a@example.org",
+                "2026-12-09T03:50:00.000000000+01:00",
+                "first",
+            ),
+        )
+        .unwrap();
+        let home = real.join(".local/state/spawn/n.agy");
+        prepare_home(&home, &real, Some(&token), "", "").unwrap();
+        let path = home.join(TOKEN_FILE);
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let staged = path.with_extension("tmp");
+        std::fs::write(&staged, private).unwrap();
+        std::fs::rename(&staged, &path).unwrap();
+        match shared {
+            Some(text) => std::fs::write(&token, text).unwrap(),
+            None => std::fs::remove_file(&token).unwrap(),
+        }
+        (dir, real, home, token)
+    }
+
+    fn is_link_to(path: &Path, target: &Path) -> bool {
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+            && std::fs::read_link(path).unwrap() == target
+    }
+
+    #[test]
+    fn a_newer_refresh_in_the_zooids_home_is_adopted_and_linked_again() {
+        let shared = login(
+            "a@example.org",
+            "2026-12-09T03:50:00.000000000+01:00",
+            "old",
+        );
+        let newer = login(
+            "a@example.org",
+            "2026-12-09T07:17:00.000000000+01:00",
+            "new",
+        );
+        let (_dir, real, home, token) = refreshed_home(Some(&shared), &newer);
+        prepare_home(&home, &real, Some(&token), "", "").unwrap();
+        assert!(is_link_to(&home.join(TOKEN_FILE), &token));
+        assert_eq!(std::fs::read_to_string(&token).unwrap(), newer);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&token).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // No staging file is left beside either path.
+        for dir in [
+            token.parent().unwrap(),
+            home.join(TOKEN_FILE).parent().unwrap(),
+        ] {
+            let names: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(names.len(), 1, "{names:?}");
+        }
+    }
+
+    #[test]
+    fn an_older_refresh_in_the_zooids_home_keeps_the_shared_login() {
+        let shared = login(
+            "a@example.org",
+            "2026-12-09T07:17:00.000000000+01:00",
+            "new",
+        );
+        let older = login(
+            "a@example.org",
+            "2026-12-09T06:35:00.000000000+01:00",
+            "old",
+        );
+        let (_dir, real, home, token) = refreshed_home(Some(&shared), &older);
+        prepare_home(&home, &real, Some(&token), "", "").unwrap();
+        assert!(is_link_to(&home.join(TOKEN_FILE), &token));
+        assert_eq!(std::fs::read_to_string(&token).unwrap(), shared);
+    }
+
+    #[test]
+    fn a_login_of_another_account_or_an_unreadable_one_is_refused_and_left() {
+        let shared = login(
+            "a@example.org",
+            "2026-12-09T03:50:00.000000000+01:00",
+            "old",
+        );
+        for private in [
+            login(
+                "b@example.org",
+                "2026-12-09T07:17:00.000000000+01:00",
+                "other",
+            ),
+            "not a login".to_owned(),
+        ] {
+            let (_dir, real, home, token) = refreshed_home(Some(&shared), &private);
+            let error = prepare_home(&home, &real, Some(&token), "", "").unwrap_err();
+            let text = format!("{error:#}");
+            assert!(
+                !text.contains("example.org") && !text.contains("refresh"),
+                "{text}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(home.join(TOKEN_FILE)).unwrap(),
+                private
+            );
+            assert!(!std::fs::symlink_metadata(home.join(TOKEN_FILE))
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(std::fs::read_to_string(&token).unwrap(), shared);
+        }
+    }
+
+    #[test]
+    fn a_refresh_in_the_zooids_home_becomes_the_shared_login_when_there_is_none() {
+        let private = login(
+            "a@example.org",
+            "2026-12-09T07:17:00.000000000+01:00",
+            "new",
+        );
+        let (_dir, real, home, token) = refreshed_home(None, &private);
+        prepare_home(&home, &real, Some(&token), "", "").unwrap();
+        assert!(is_link_to(&home.join(TOKEN_FILE), &token));
+        assert_eq!(std::fs::read_to_string(&token).unwrap(), private);
+        // With neither, it still refuses.
+        std::fs::remove_file(&token).unwrap();
+        assert!(prepare_home(&home, &real, Some(&token), "", "").is_err());
     }
 
     #[test]
