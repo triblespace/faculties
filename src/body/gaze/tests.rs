@@ -1001,7 +1001,7 @@ fn a_delayed_frame_with_a_seq_gap_is_not_fresh() {
     ]
     .into_iter();
     let fresh = wait_fresh(
-        || Ok(frames.next().expect("asked once too often")),
+        |_| Ok(frames.next().expect("asked once too often")),
         Duration::from_secs(1),
         Duration::ZERO,
     )
@@ -1019,7 +1019,7 @@ fn a_delayed_frame_with_a_seq_gap_is_not_fresh() {
 fn an_eye_that_does_not_say_when_it_served_cannot_give_a_fresh_frame() {
     let mut frames = vec![stamped(10, 1_000, None), stamped(13, 9_000, None)].into_iter();
     let error = wait_fresh(
-        || Ok(frames.next().unwrap()),
+        |_| Ok(frames.next().unwrap()),
         Duration::from_secs(1),
         Duration::ZERO,
     )
@@ -1276,7 +1276,7 @@ fn a_fresh_frame_captured_after_its_own_served_time_is_refused() {
     ]
     .into_iter();
     let err = wait_fresh(
-        || Ok(future.next().unwrap()),
+        |_| Ok(future.next().unwrap()),
         Duration::from_secs(1),
         Duration::ZERO,
     )
@@ -1293,7 +1293,7 @@ fn a_fresh_frame_captured_after_its_own_served_time_is_refused() {
     ]
     .into_iter();
     let err = wait_fresh(
-        || Ok(unserved.next().unwrap()),
+        |_| Ok(unserved.next().unwrap()),
         Duration::from_secs(1),
         Duration::ZERO,
     )
@@ -1345,7 +1345,7 @@ fn a_frame_within_the_clock_skew_margin_past_boundary_is_not_fresh() {
     ]
     .into_iter();
     let fresh = wait_fresh(
-        || Ok(frames.next().expect("asked once too often")),
+        |_| Ok(frames.next().expect("asked once too often")),
         Duration::from_secs(1),
         Duration::ZERO,
     )
@@ -1535,7 +1535,7 @@ fn wait_fresh_enforces_deadline_across_the_first_request_and_late_success() {
     // Case A: first fetch itself exceeds timeout -> must fail timeout, never accept.
     let mut calls = 0usize;
     let err = wait_fresh(
-        || {
+        |_| {
             calls += 1;
             std::thread::sleep(Duration::from_millis(45));
             Ok(stamped(10, 2_060_000_000, Some(2_080_000_000)))
@@ -1554,7 +1554,7 @@ fn wait_fresh_enforces_deadline_across_the_first_request_and_late_success() {
     // a fresh frame -> must fail timeout rather than accepting a late success.
     let mut step = 0usize;
     let err = wait_fresh(
-        || {
+        |_| {
             step += 1;
             if step == 1 {
                 Ok(stamped(10, 1_900_000_000, Some(2_000_000_000)))
@@ -1570,5 +1570,205 @@ fn wait_fresh_enforces_deadline_across_the_first_request_and_late_success() {
     assert!(
         err.to_string().contains("within"),
         "late fresh frame after deadline must fail timeout, got {err:#}"
+    );
+}
+
+#[test]
+fn wait_fresh_caps_each_retry_to_remaining_deadline() {
+    let mut budgets = Vec::new();
+    let mut step = 0usize;
+    let fresh = wait_fresh(
+        |remaining| {
+            budgets.push(remaining);
+            step += 1;
+            if step == 1 {
+                std::thread::sleep(Duration::from_millis(45));
+                Ok(stamped(10, 1_900_000_000, Some(2_000_000_000)))
+            } else {
+                Ok(stamped(12, 2_060_000_000, Some(2_090_000_000)))
+            }
+        },
+        Duration::from_millis(100),
+        Duration::ZERO,
+    )
+    .unwrap();
+    assert_eq!(fresh.frame.stamp.unwrap().seq, 12);
+    assert_eq!(budgets.len(), 2);
+    assert!(
+        budgets[1] <= Duration::from_millis(65),
+        "retry budget {:?} was not reduced by the 45 ms spent in the first request (total 100 ms)",
+        budgets[1]
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn opens_of<T>(path: &std::path::Path, operation: impl FnOnce() -> T) -> (usize, T) {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    assert!(
+        fd >= 0,
+        "inotify_init1: {}",
+        std::io::Error::last_os_error()
+    );
+    let mask = libc::IN_OPEN | libc::IN_CLOSE_NOWRITE | libc::IN_CLOSE_WRITE;
+    let watch = unsafe { libc::inotify_add_watch(fd, name.as_ptr(), mask) };
+    assert!(
+        watch >= 0,
+        "inotify_add_watch: {}",
+        std::io::Error::last_os_error()
+    );
+    let value = operation();
+    let (mut opens, mut closes) = (0, 0);
+    let mut buffer = [0u8; 4096];
+    loop {
+        let read = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+        if read <= 0 {
+            break;
+        }
+        let mut offset = 0;
+        while offset < read as usize {
+            let event: libc::inotify_event =
+                unsafe { std::ptr::read_unaligned(buffer[offset..].as_ptr().cast()) };
+            assert_eq!(
+                event.mask & libc::IN_Q_OVERFLOW,
+                0,
+                "inotify queue overflowed"
+            );
+            if event.mask & libc::IN_OPEN != 0 {
+                opens += 1;
+            }
+            if event.mask & (libc::IN_CLOSE_NOWRITE | libc::IN_CLOSE_WRITE) != 0 {
+                closes += 1;
+            }
+            offset += std::mem::size_of::<libc::inotify_event>() + event.len as usize;
+        }
+    }
+    unsafe { libc::close(fd) };
+    assert_eq!(opens, closes, "{} opens, {} closes", opens, closes);
+    (opens, value)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn body_gaze_opens_pile_once_with_and_without_workspace() {
+    use crate::cli_workspace::WorkspaceArgs;
+    use crate::schemas::{config::config, workspace as ws_attrs};
+    use triblespace::core::collection::CollectionStoreExt;
+
+    let directory = std::env::temp_dir().join(format!(
+        "faculties-body-gaze-once-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir_all(&directory).unwrap();
+    let pile = directory.join("body.pile");
+    let key = directory.join("body.key");
+    File::create(&pile).unwrap();
+    crate::storage::initialize_signer(&pile, Some(&key)).unwrap();
+
+    // Publish a workspace revision selecting a Body collection root so we can test --workspace too.
+    let revision = genid();
+    let anchor = genid().id;
+    let setup = crate::storage::Storage::new(pile.clone(), Some(key.clone()));
+    setup
+        .with_pile(|p, signer| {
+            let body_col = p.collection(
+                "body-ws",
+                crate::collection_names::private_policy(signer.verifying_key()),
+            )?;
+            let route = entity! {
+                config::anchor: crate::schemas::body::DEFAULT_SCOPE_ID,
+                config::selects: body_col.handle(),
+            };
+            let ws_frag = entity! { &revision @
+                metadata::tag: ws_attrs::WORKSPACE,
+                config::anchor: anchor,
+                ws_attrs::enrolled: true,
+                metadata::name: "Gaze Workspace",
+                ws_attrs::workspace_route*: route,
+            };
+            let cfg = p.collection(
+                crate::config::COLLECTION_NAME,
+                crate::collection_names::private_policy(signer.verifying_key()),
+            )?;
+            p.commit(cfg, signer, ws_frag)?;
+            Ok(())
+        })
+        .unwrap();
+
+    let pixel = pixel_off_axis(-0.2, -0.12);
+    let settings = GazeSettings::default();
+
+    // Case A: without --workspace (plain CLI gaze path) -> exactly 1 pile open.
+    let world = World::new(start());
+    let (opens_plain, res_plain) = opens_of(&pile, || {
+        gaze_with_workspace(
+            &WorkspaceArgs { workspace: None },
+            pile.clone(),
+            Some(key.clone()),
+            &world,
+            &world,
+            pixel,
+            settings,
+            Some("plain-once"),
+        )
+    });
+    res_plain.unwrap();
+    assert_eq!(
+        opens_plain, 1,
+        "plain gaze_with_workspace must open the pile once, got {opens_plain}"
+    );
+
+    // Case B: with explicit --workspace -> still exactly 1 pile open (no separate bootstrap open).
+    let world = World::new(start());
+    let (opens_ws, res_ws) = opens_of(&pile, || {
+        gaze_with_workspace(
+            &WorkspaceArgs {
+                workspace: Some(revision.id),
+            },
+            pile.clone(),
+            Some(key.clone()),
+            &world,
+            &world,
+            pixel,
+            settings,
+            Some("ws-once"),
+        )
+    });
+    res_ws.unwrap();
+    assert_eq!(
+        opens_ws, 1,
+        "workspace gaze_with_workspace must open the pile once, got {opens_ws}"
+    );
+
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn gaze_move_capture_note_states_pre_exposure_pose_assumption() {
+    let world = World::new(start());
+    let run = run(
+        &world,
+        &world,
+        pixel_off_axis(-0.2, -0.12),
+        GazeSettings::default(),
+    )
+    .unwrap();
+    assert!(!run.moves.is_empty());
+    let (_, fragment) = gaze_fragment(&run, Some("aim")).unwrap();
+    let facts = fragment.facts();
+    let expected =
+        text_handle("gaze move 1 (pose sampled pre-exposure; assumed stationary until exposure)");
+    let matched: Vec<Id> = find!(
+        c: Id,
+        pattern!(facts, [{ ?c @ metadata::tag: KIND_CAPTURE, capture::note: expected }])
+    )
+    .collect();
+    assert_eq!(
+        matched.len(),
+        1,
+        "move 1 capture note must explicitly record the pre-exposure pose assumption"
     );
 }

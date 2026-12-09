@@ -913,7 +913,7 @@ impl Eye for SomaEye {
             .build()
             .context("build Soma fresh-frame HTTP client")?;
         wait_fresh(
-            || self.latest_with(&fresh_client),
+            |_remaining| self.latest_with(&fresh_client),
             self.fresh_timeout,
             Duration::from_millis(15),
         )
@@ -924,12 +924,12 @@ impl Eye for SomaEye {
 /// [`FRESH_CAPTURE_MARGIN`] and no later than its own served instant, taking
 /// frames from `fetch` within `timeout` (measured from before the first fetch).
 pub fn wait_fresh(
-    mut fetch: impl FnMut() -> Result<EyeFrame>,
+    mut fetch: impl FnMut(Duration) -> Result<EyeFrame>,
     timeout: Duration,
     pause: Duration,
 ) -> Result<Fresh> {
     let deadline = Instant::now() + timeout;
-    let first = fetch()?;
+    let first = fetch(timeout)?;
     if Instant::now() > deadline {
         bail!("no fresh frame within {timeout:?} (first request exceeded deadline)");
     }
@@ -982,10 +982,27 @@ pub fn wait_fresh(
                         FRESH_CAPTURE_MARGIN
                     );
                 }
-                frame = fetch()?;
+                frame = fetch(timeout)?;
             }
         }
     }
+}
+
+/// CLI entry point for `body gaze`: resolves optional `--workspace`, checks
+/// storage/WRITE admission before moving, runs the gaze loop, and records it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gaze_with_workspace(
+    workspace: &crate::cli_workspace::WorkspaceArgs,
+    pile: std::path::PathBuf,
+    key: Option<std::path::PathBuf>,
+    eye: &impl Eye,
+    head: &impl Head,
+    pixel: [f64; 2],
+    settings: GazeSettings,
+    note: Option<&str>,
+) -> Result<(Id, GazeRun)> {
+    let body = Body::with_storage(workspace.storage(pile, key)?);
+    body.gaze(eye, head, pixel, settings, note)
 }
 
 impl Body {

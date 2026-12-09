@@ -245,7 +245,9 @@ pub fn execute(cli: Cli, out: &mut Out<'_>) -> Result<()> {
             duration,
             note,
         }) => {
-            let body = storage(&cli.workspace, cli.pile, cli.key)?;
+            let pile = cli
+                .pile
+                .context("this command requires --pile (or PILE); hardware-only commands do not")?;
             let settings = super::gaze::GazeSettings {
                 max_step: max_step_deg.to_radians(),
                 tolerance: tolerance_deg.to_radians(),
@@ -255,7 +257,16 @@ pub fn execute(cli: Cli, out: &mut Out<'_>) -> Result<()> {
             };
             let eye = super::gaze::SomaEye::new(&soma)?;
             // Recorded whatever happened, then a stopped gaze is an error.
-            let (id, run) = body.gaze(&eye, &device, [u, v], settings, note.as_deref())?;
+            let (id, run) = super::gaze::gaze_with_workspace(
+                &cli.workspace,
+                pile,
+                cli.key,
+                &eye,
+                &device,
+                [u, v],
+                settings,
+                note.as_deref(),
+            )?;
             presentation::gazed(&run, id, out)?;
             match &run.stopped {
                 Some(why) => anyhow::bail!("gaze {id:x} stopped: {why}"),
