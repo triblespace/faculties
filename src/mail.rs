@@ -7,6 +7,7 @@
 //! the IMAP seam can examine, search and peek, and nothing else.
 
 pub mod cli;
+pub mod index;
 pub mod mcp;
 pub mod operations;
 pub mod render;
