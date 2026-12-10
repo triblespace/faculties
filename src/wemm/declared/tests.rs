@@ -1218,6 +1218,83 @@ fn the_registration_finds_and_maintains_a_wemm_index_through_the_seam() {
     );
 }
 
+/// A query asked while an index has a long backlog waits for one
+/// foundation, not for the whole backlog: the daemon's loop, as
+/// `faculties maintain --declared` runs it, answers it after the first
+/// leaf of six.
+#[test]
+fn a_query_waits_for_one_foundation_not_for_the_whole_backlog() {
+    let fixture = Fixture::new(6);
+    let model = identity(1, GB10_NATIVE_BF16_PROFILE);
+    let index = fixture.declare(model);
+    fixture.name_by_a_record(index);
+    let (daemon, _) = fixture.maintainer(config(1, &[model]), vec![]);
+    let asked = crate::wemm::resident::with_wait(Duration::ZERO, || {
+        crate::wemm::resident::text_embedding(
+            &fixture.storage,
+            model,
+            "asked during a long derive",
+            Duration::ZERO,
+        )
+    });
+    assert!(asked.is_err(), "nothing answered yet");
+    let upkeep = std::cell::RefCell::new(daemon.upkeep);
+    let pile = fixture.storage.path().to_path_buf();
+    let bound = crate::pile_watch::BackingIdentity::of(&pile).unwrap();
+    let mut left_when_answered = None;
+    let ended = crate::pile_watch::run_until_replaced_serving(
+        &pile,
+        &bound,
+        Duration::from_millis(50),
+        Duration::from_millis(10),
+        || upkeep.borrow_mut().pass(&fixture.storage),
+        || {
+            let answered = fixture.storage.with_store(|store, signer, runtime| {
+                upkeep
+                    .borrow()
+                    .other()
+                    .serve_queries(store, signer, runtime)
+            })?;
+            if answered > 0 {
+                left_when_answered = Some(fixture.missing(index));
+                anyhow::bail!("answered");
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(ended.unwrap_err().to_string(), "answered");
+    assert_eq!(
+        left_when_answered,
+        Some(5),
+        "answered after one foundation of six"
+    );
+}
+
+/// A pass that stopped with work left is due again at once, so the daemon
+/// serves queries and passes again without waiting for the pile to grow;
+/// the pass that finishes the backlog is due at no particular time.
+#[test]
+fn a_pass_with_work_left_is_due_again_at_once_until_the_backlog_is_done() {
+    let fixture = Fixture::new(6);
+    let model = identity(1, GB10_NATIVE_BF16_PROFILE);
+    let index = fixture.declare(model);
+    fixture.name_by_a_record(index);
+    let (mut daemon, _) = fixture.maintainer(config(1, &[model]), vec![]);
+    for left in (0..6).rev() {
+        let pass = daemon.pass().unwrap();
+        assert_eq!(fixture.missing(index), left, "{:#?}", pass.lines);
+        if left > 0 {
+            assert!(
+                pass.retry_at.is_some_and(|at| at <= Instant::now()),
+                "{left} left and not due: {:?}",
+                pass.retry_at
+            );
+        } else {
+            assert_eq!(pass.retry_at, None, "the backlog is done");
+        }
+    }
+}
+
 /// The daemon answers a text query of a listed model with that model,
 /// binding it if it must, and leaves a query of a model it does not list
 /// (or cannot bind) pending, for its asker's wait to decide.
