@@ -234,6 +234,28 @@ pub fn prepare_raw(
     finish(fragment, secret, body, false, dek, protection)
 }
 
+fn finish_item(
+    name: &str,
+    created_at: IntervalValue,
+    key: ItemKey,
+    bundle: Bundle<Encrypted<SimpleArchive>>,
+    protection: Protection<'_>,
+) -> Result<SealedVersion> {
+    let secret = key.id();
+    let body = bundle.root();
+    let fragment = entity! { ExclusiveId::force_ref(&secret) @
+    metadata::tag: KIND_ITEM_VERSION, metadata::name: name.to_owned(),
+    metadata::created_at: created_at, structured_body*: bundle };
+    finish(
+        fragment,
+        secret,
+        body.transmute(),
+        true,
+        key.into_dek(),
+        protection,
+    )
+}
+
 pub fn prepare_item(
     name: &str,
     input: item::ItemInput<'_>,
@@ -241,19 +263,20 @@ pub fn prepare_item(
     protection: Protection<'_>,
 ) -> Result<SealedVersion> {
     item::prepare_using(name, input, created_at, |key, bundle| {
-        let secret = key.id();
-        let body = bundle.root();
-        let fragment = entity! { ExclusiveId::force_ref(&secret) @
-        metadata::tag: KIND_ITEM_VERSION, metadata::name: name.to_owned(),
-        metadata::created_at: created_at, structured_body*: bundle };
-        finish(
-            fragment,
-            secret,
-            body.transmute(),
-            true,
-            key.into_dek(),
-            protection,
-        )
+        finish_item(name, created_at, key, bundle, protection)
+    })
+}
+
+/// [`prepare_item`] for fields that carry their order and concealment, such as
+/// a user-protected item fulfilling a secret request. No node wrap is made.
+pub fn prepare_laid_out(
+    name: &str,
+    fields: &[item::LaidOutField<'_>],
+    created_at: IntervalValue,
+    protection: Protection<'_>,
+) -> Result<SealedVersion> {
+    item::prepare_laid_out_using(name, fields, created_at, |key, bundle| {
+        finish_item(name, created_at, key, bundle, protection)
     })
 }
 
