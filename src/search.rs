@@ -141,7 +141,7 @@ impl Search {
                     storage,
                     crate::schemas::wiki::DEFAULT_SCOPE_ID,
                     "knowledge",
-                    "ascii_substring_current_title_and_body",
+                    "bm25_word_title_and_body_current",
                     options.limit_per_source,
                     || knowledge.search_hits(options.query, false, false),
                     Hit::Knowledge,

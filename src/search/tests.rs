@@ -230,10 +230,7 @@ fn exact_workspace_routes_and_method_labels_need_no_models() {
         );
         assert_eq!(answered(source).1, 1);
     }
-    assert_eq!(
-        report.sources[0].method,
-        "ascii_substring_current_title_and_body"
-    );
+    assert_eq!(report.sources[0].method, "bm25_word_title_and_body_current");
     assert_eq!(
         report.sources[1].method,
         "bm25_least_summary_handle_per_chunk"
@@ -1137,4 +1134,108 @@ fn discord_answers_by_words_and_excludes_superseded_edits_and_presence() {
     assert!(short_lit.notes.is_empty(), "{:?}", short_lit.notes);
     assert_eq!(short_lit.value.len(), 1);
     assert_eq!(short_lit.value[0].message, "200000000000000002");
+}
+
+#[test]
+fn knowledge_bm25_ranks_titles_and_multiword_queries_before_and_after_indexing() {
+    let fixture = Fixture::new();
+    // Superseded revision mentioning avalanche must never surface.
+    let old_avalanche = fixture.knowledge(
+        "Avalanche old draft",
+        "Superseded draft about avalanche rules.",
+        &[],
+    );
+    let current_unrelated = fixture.knowledge(
+        "Retired topic",
+        "Now completely about carpentry and wood.",
+        &[old_avalanche],
+    );
+    // Body-only passing mention of avalanche.
+    let passing = fixture.knowledge(
+        "Peak Experiences",
+        "One passing mention of avalanche inside a long essay about flow and awe.",
+        &[],
+    );
+    // Title-only match for avalanche (with non-adjacent words "pile" ... "open" ... "replay" and "Pile::open" in body).
+    let avalanche = fixture.knowledge(
+        "Avalanche: our positive rules language",
+        "Compiles upward rules cleanly.\nSee Pile::open and record replay notes.",
+        &[],
+    );
+    let _ = current_unrelated;
+
+    let knowledge = crate::knowledge::Knowledge::with_storage(fixture.selected.clone());
+
+    let check_all = |label: &str| {
+        // 1. Single word ranks title hit above body-only passing mention and excludes superseded.
+        let hits = knowledge
+            .search_hits("avalanche", false, false)
+            .unwrap()
+            .hits;
+        assert_eq!(hits.len(), 2, "{label}: {hits:?}");
+        assert_eq!(
+            hits[0].revision,
+            format!("{avalanche:x}"),
+            "{label}: title match must rank #1"
+        );
+        assert_eq!(
+            hits[1].revision,
+            format!("{passing:x}"),
+            "{label}: passing mention #2"
+        );
+        assert!(
+            hits[0].score.unwrap() > hits[1].score.unwrap(),
+            "{label}: {hits:?}"
+        );
+
+        // 2. Non-adjacent multi-word query matches cleanly and collects token-matching context lines.
+        let multi = knowledge
+            .search_hits("pile open replay", true, false)
+            .unwrap()
+            .hits;
+        assert_eq!(multi.len(), 1, "{label}: {multi:?}");
+        assert_eq!(multi[0].revision, format!("{avalanche:x}"), "{label}");
+        assert_eq!(
+            multi[0].matching_lines.as_deref(),
+            Some(["See Pile::open and record replay notes.".to_owned()].as_slice()),
+            "{label}"
+        );
+
+        // 3. Literal substring matches exact punctuation ("Pile::open") and short 2-char ("to" -> none, "aw" -> passing).
+        let lit = knowledge
+            .search_hits_with("Pile::open", false, false, true)
+            .unwrap()
+            .hits;
+        assert_eq!(lit.len(), 1, "{label}: {lit:?}");
+        assert_eq!(lit[0].revision, format!("{avalanche:x}"), "{label}");
+        assert!(lit[0].score.is_none(), "{label}");
+
+        let short_lit = knowledge
+            .search_hits_with("aw", false, false, true)
+            .unwrap()
+            .hits;
+        assert_eq!(short_lit.len(), 1, "{label}: {short_lit:?}");
+        assert_eq!(short_lit[0].revision, format!("{passing:x}"), "{label}");
+    };
+
+    // Works before `knowledge index` (ephemeral BM25 / scan over current frontier).
+    check_all("unindexed");
+
+    // Register & maintain the 4 attached BM25/trigram covers, then verify identical results.
+    let [tw, bw, tt, bt] = knowledge.index().unwrap();
+    assert!(
+        tw >= 4 && bw >= 4 && tt >= 4 && bt >= 4,
+        "{tw} {bw} {tt} {bt}"
+    );
+    check_all("indexed");
+
+    // Universal search reports the new method label and ranks the title hit #1.
+    let report = fixture.query("avalanche", DEFAULT_LIMIT);
+    assert_eq!(report.sources[0].method, "bm25_word_title_and_body_current");
+    let (hits, total, _) = answered(&report.sources[0]);
+    assert_eq!(total, 2);
+    let Hit::Knowledge(first) = &hits[0] else {
+        panic!("not Knowledge: {:?}", hits[0]);
+    };
+    assert_eq!(first.revision, format!("{avalanche:x}"));
 }
