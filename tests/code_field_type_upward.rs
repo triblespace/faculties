@@ -10,65 +10,24 @@ use std::path::Path;
 mod code_git;
 
 use faculties::code::ingest::CodeImportWriter;
+use faculties::code::mcp::Code as CodeMcp;
 use faculties::code::operations::{Code, Filter, IngestOptions};
+use faculties::code::upward::{self, attrs as upward_attrs, StructureRequest};
 use faculties::code::{self, extract, navigate};
+use faculties::mcp::Faculty;
+use faculties::out::{Out, Part};
 use faculties::schemas::code::{
     attrs, ItemKind, Language, EXTRACTOR_RUST_SYN_V1, EXTRACTOR_RUST_SYN_V1_LAW,
-    EXTRACTOR_RUST_SYN_V1_NAME, EXTRACTOR_RUST_SYN_V2, EXTRACTOR_RUST_SYN_V2_NAME, KIND_BINDING,
-    KIND_DECLARATION, KIND_ITEM, KIND_OCCURRENCE, KIND_PLACEMENT, KIND_UNIT,
+    EXTRACTOR_RUST_SYN_V1_NAME, EXTRACTOR_RUST_SYN_V2, EXTRACTOR_RUST_SYN_V2_NAME, KIND_ITEM,
+    KIND_PLACEMENT, KIND_UNIT,
 };
 use faculties::storage::initialize_signer;
 use triblespace::core::blob::encodings::UnknownBlob;
 use triblespace::core::blob::{MemoryBlobStore, MemoryBlobStoreSnapshot};
 use triblespace::core::metadata;
-use triblespace::core::reactive::analysis::{analyze, TerminationVerdict};
-use triblespace::core::reactive::schema as r;
-use triblespace::core::reactive::text;
-use triblespace::core::reactive::{Environment, Progress};
+use triblespace::core::reactive::analysis::TerminationVerdict;
 use triblespace::core::repo::{BlobStoreGet, BlobStorePut, SnapshotSource};
 use triblespace::prelude::*;
-
-/// Upward-compiler derived attributes minted with `trible genid` on 2026-12-09.
-mod upward {
-    use super::*;
-
-    attributes! {
-        /// Scopes a scan to one upward-compilation run (`?scan @selected ?scope`).
-        "7D532D316CFA7C958127F6061822C48D" as selected: inlineencodings::GenId;
-        /// A unit belonging to the selected scan (`?unit @unit_in_scope ?scope`).
-        "89C5B11DF04831D589D1E47B84337E67" as unit_in_scope: inlineencodings::GenId;
-        /// Geometric bridge: innermost placement enclosing an occurrence (`?pl @encloses_occ ?occ`).
-        "4B6C3639874575C703C528D320399D06" as encloses_occ: inlineencodings::GenId;
-        /// Geometric bridge: placement defining a declaration (`?pl @defines_decl ?decl`).
-        "849EFB422322269A074A19CD7D9F91B6" as defines_decl: inlineencodings::GenId;
-        /// Snapshot-verified binding validity in a specific scan (`?bind @binding_valid_in ?scan`).
-        "06F98FD67E0548B99C5356B16B4D0C24" as binding_valid_in: inlineencodings::GenId;
-        /// Resolved structural type edge (`?src_item @structural_type_edge ?dst_item`):
-        /// `struct`/`enum`/`union` field or `type` alias referencing an in-revision type.
-        "3766A79E831DB7B70FC220DF7C962169" as structural_type_edge: inlineencodings::GenId;
-        /// Direct `BTreeMap`/`BTreeSet` in a `struct`/`enum`/`union` field (`?item @holds_btree_direct ?type_text`).
-        "ADE8723D139E8B03AEF0C8CA0772DA73" as holds_btree_direct:
-            inlineencodings::Handle<blobencodings::UTF8String>;
-        /// Direct `BTreeMap`/`BTreeSet` on a `type` alias RHS (`?item @aliases_btree_direct ?type_text`).
-        "B209A3B7736A5C9A5BBB88C57973739A" as aliases_btree_direct:
-            inlineencodings::Handle<blobencodings::UTF8String>;
-        /// Transitive `BTreeMap`/`BTreeSet` containment through fields and/or type aliases (`?item @holds_btree ?type_text`).
-        "832C711135FA54EE8145CA34EB634E3E" as holds_btree:
-            inlineencodings::Handle<blobencodings::UTF8String>;
-        /// UML composition edge (`?src_item @uml_composes ?dst_item`, field of struct/enum/union -> struct/enum/union/type).
-        "A8545D8F224EB423F2220E2D5F266070" as uml_composes: inlineencodings::GenId;
-        /// General non-field UML dependency (`?src_item @uml_uses ?dst_item`, e.g. impl/fn referencing a type).
-        "E8B91F48F114E182BDF61E42BA572A97" as uml_uses: inlineencodings::GenId;
-        /// Staged intermediate: placement in selected scan (`?pl @pl_in_scope ?scope`).
-        "11538BB3E49F112F3D457B53573F11E5" as pl_in_scope: inlineencodings::GenId;
-        /// Staged intermediate: resolved type occurrence -> declaration (`?occ @resolved_binds ?decl`).
-        "EF7E04E17B30ECA1E318FF1B7D11E293" as resolved_binds: inlineencodings::GenId;
-        /// Staged intermediate: declaration -> item in selected scan (`?decl @decl_item ?item`).
-        "986CCE37DE693BFD187735955E230363" as decl_item: inlineencodings::GenId;
-        /// Staged intermediate: item -> referenced in-revision type item (`?src @item_type_ref ?dst`).
-        "634656ED82B2552D6E7FD5BF9EF8A922" as item_type_ref: inlineencodings::GenId;
-    }
-}
 
 #[test]
 fn extract_field_and_alias_types_skips_docs_bounds_and_generics() {
@@ -517,428 +476,19 @@ fn read_text(blobs: &MemoryBlobStore, handle: code::TextHandle) -> String {
     view.as_ref().to_owned()
 }
 
-fn parse_rules(aliases: &[(&str, Id)], body: &str) -> (TribleSet, Vec<Id>) {
-    let mut header = String::new();
-    for (name, id) in aliases {
-        header.push_str(&format!("alias {name} = id\"{id:x}\";\n"));
-    }
-    let source = format!("{header}{body}");
-    let fragment = text::parse(source.into_bytes().into()).expect("parse upward rules");
-    let (_, facts, _, _) = fragment.into_parts();
-    let revisions: Vec<Id> = find!(
-        rev: Id,
-        pattern!(&facts, [{ ?rev @ r::operation: r::POSITIVE }])
-    )
-    .collect();
-    assert!(!revisions.is_empty(), "parsed rule set must contain rules");
-    (facts, revisions)
-}
-
-fn contains_span(outer: (u64, u64, u64, u64), inner: (u64, u64, u64, u64)) -> bool {
-    (outer.0, outer.1) <= (inner.0, inner.1) && (inner.2, inner.3) <= (outer.2, outer.3)
-}
-
-fn span_size(span: (u64, u64, u64, u64)) -> (u64, u64) {
-    (
-        span.2.saturating_sub(span.0),
-        if span.2 == span.0 {
-            span.3.saturating_sub(span.1)
-        } else {
-            u64::MAX
-        },
-    )
-}
-
-/// Snapshot-side geometric and binding-validity bridges for one scan.
-///
-/// Positive monotone Avalanche cannot evaluate `source_range` containment
-/// arithmetic or `KIND_BINDING`'s negative `attrs::absent` path check inside
-/// the fixpoint; computing both once per scan keeps every rule strictly
-/// monotone and multi-revision sound.
-fn build_scan_bridges(facts: &TribleSet, scan: Id) -> TribleSet {
-    let mut out = TribleSet::new();
-
-    let units: BTreeSet<Id> = find!(
-        u: Id,
-        pattern!(facts, [{ scan @ attrs::holds: ?u }])
-    )
-    .collect();
-
-    let mut scan_paths: BTreeSet<code::TextHandle> = BTreeSet::new();
-    let mut unit_declares: HashMap<Id, BTreeSet<Id>> = HashMap::new();
-    for &unit in &units {
-        for (path_h,) in
-            find!((path_h: code::TextHandle), pattern!(facts, [{ unit @ attrs::path: ?path_h }]))
-        {
-            scan_paths.insert(path_h);
-        }
-        let decls: BTreeSet<Id> =
-            find!(nf: Id, pattern!(facts, [{ unit @ attrs::declares: ?nf }])).collect();
-        unit_declares.insert(unit, decls);
-    }
-    let all_declared: BTreeSet<Id> = unit_declares.values().flatten().copied().collect();
-
-    let mut placements_by_unit: HashMap<Id, Vec<(Id, (u64, u64, u64, u64))>> = HashMap::new();
-    for &unit in &units {
-        let mut pls = Vec::new();
-        for (pl, range) in find!(
-            (pl: Id, range: code::SpanValue),
-            pattern!(facts, [{ ?pl @ metadata::tag: &KIND_PLACEMENT, attrs::unit: unit, attrs::source_range: ?range }])
-        ) {
-            pls.push((pl, code::span_parts(range)));
-        }
-        placements_by_unit.insert(unit, pls);
-    }
-
-    let role_def = code::text_handle("definition");
-    let role_type = code::text_handle("type");
-    for (&unit, pls) in &placements_by_unit {
-        for (occ, range, role) in find!(
-            (occ: Id, range: code::SpanValue, role: code::TextHandle),
-            pattern!(facts, [{ ?occ @
-                metadata::tag: &KIND_OCCURRENCE,
-                attrs::unit: unit,
-                attrs::source_range: ?range,
-                attrs::role: ?role,
-            }])
-        ) {
-            if role != role_def && role != role_type {
-                continue;
-            }
-            let occ_span = code::span_parts(range);
-            let enclosing_pl = pls
-                .iter()
-                .filter(|(_, pspan)| contains_span(*pspan, occ_span))
-                .min_by_key(|(_, pspan)| span_size(*pspan))
-                .map(|(pl, _)| *pl);
-
-            if let Some(pl) = enclosing_pl {
-                let frag = entity! { ExclusiveId::force_ref(&pl) @ upward::encloses_occ: &occ };
-                out += frag.into_parts().1;
-
-                if role == role_def {
-                    for (decl,) in
-                        find!((decl: Id), pattern!(facts, [{ occ @ attrs::binds: ?decl }]))
-                    {
-                        let frag =
-                            entity! { ExclusiveId::force_ref(&pl) @ upward::defines_decl: &decl };
-                        out += frag.into_parts().1;
-                    }
-                }
-            }
-
-            // Check every environmental KIND_BINDING attached to `occ`.
-            for (bind,) in find!(
-                (bind: Id),
-                pattern!(facts, [{ ?bind @ metadata::tag: &KIND_BINDING, attrs::occurrence: occ }])
-            ) {
-                let relies_ok = find!(nf: Id, pattern!(facts, [{ bind @ attrs::relies: ?nf }]))
-                    .all(|nf| all_declared.contains(&nf));
-                let present_ok =
-                    find!(p: code::TextHandle, pattern!(facts, [{ bind @ attrs::present: ?p }]))
-                        .all(|p| scan_paths.contains(&p));
-                let absent_ok =
-                    find!(p: code::TextHandle, pattern!(facts, [{ bind @ attrs::absent: ?p }]))
-                        .all(|p| !scan_paths.contains(&p));
-                if relies_ok && present_ok && absent_ok {
-                    let frag =
-                        entity! { ExclusiveId::force_ref(&bind) @ upward::binding_valid_in: &scan };
-                    out += frag.into_parts().1;
-                    if role == role_def {
-                        if let Some(pl) = enclosing_pl {
-                            for (decl,) in find!(
-                                (decl: Id),
-                                pattern!(facts, [{ bind @ attrs::binds: ?decl }])
-                            ) {
-                                let frag = entity! { ExclusiveId::force_ref(&pl) @ upward::defines_decl: &decl };
-                                out += frag.into_parts().1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    out
-}
-
 fn run_btree_and_uml_upward_compiler(
     facts: &TribleSet,
     scan: Id,
 ) -> (TribleSet, TerminationVerdict) {
-    let mut aliases: Vec<(&str, Id)> = vec![
-        ("holds", attrs::holds.id()),
-        ("extractor", attrs::extractor.id()),
-        ("unit", attrs::unit.id()),
-        ("item", attrs::item.id()),
-        ("kind", attrs::kind.id()),
-        ("field_type", attrs::field_type.id()),
-        ("alias_type", attrs::alias_type.id()),
-        ("role", attrs::role.id()),
-        ("binds", attrs::binds.id()),
-        ("occurrence", attrs::occurrence.id()),
-        ("tag", metadata::tag.id()),
-        ("selected", upward::selected.id()),
-        ("unit_in_scope", upward::unit_in_scope.id()),
-        ("pl_in_scope", upward::pl_in_scope.id()),
-        ("encloses_occ", upward::encloses_occ.id()),
-        ("defines_decl", upward::defines_decl.id()),
-        ("binding_valid_in", upward::binding_valid_in.id()),
-        ("resolved_binds", upward::resolved_binds.id()),
-        ("decl_item", upward::decl_item.id()),
-        ("item_type_ref", upward::item_type_ref.id()),
-        ("structural_type_edge", upward::structural_type_edge.id()),
-        ("holds_btree_direct", upward::holds_btree_direct.id()),
-        ("aliases_btree_direct", upward::aliases_btree_direct.id()),
-        ("holds_btree", upward::holds_btree.id()),
-        ("uml_composes", upward::uml_composes.id()),
-        ("uml_uses", upward::uml_uses.id()),
-    ];
-    for var_name in [
-        "scan",
-        "scope",
-        "u",
-        "pl",
-        "it",
-        "k_field",
-        "k_type",
-        "k_use",
-        "bt",
-        "v2",
-        "rt",
-        "kind_decl",
-        "src",
-        "dst",
-        "occ",
-        "decl",
-        "bind",
-        "outer",
-        "inner",
-    ] {
-        aliases.push((var_name, *ufoid()));
-    }
-
-    let mut rule_src = String::new();
-    let mut emit_rule = |literals: &[&str], matches: &[&str], emits: &[&str]| {
-        let rid = *ufoid();
-        rule_src.push_str(&format!("rule id\"{rid:x}\" {{\n  operation POSITIVE;\n"));
-        for lit in literals {
-            rule_src.push_str(&format!("  literal {lit};\n"));
-        }
-        for m in matches {
-            let cid = *ufoid();
-            rule_src.push_str(&format!("  matches id\"{cid:x}\" {m};\n"));
-        }
-        for e in emits {
-            let cid = *ufoid();
-            rule_src.push_str(&format!("  emits id\"{cid:x}\" {e};\n"));
-        }
-        rule_src.push_str("}\n");
-    };
-
-    let v2_lit = format!("?v2 genid(id\"{:x}\")", EXTRACTOR_RUST_SYN_V2);
-    let kind_decl_lit = format!("?kind_decl genid(id\"{:x}\")", KIND_DECLARATION);
-
-    // R1: Units in selected scan carrying the rust-syn-v2 coverage mark.
-    emit_rule(
-        &[&v2_lit],
-        &[
-            "(?scan @selected ?scope)",
-            "(?scan @holds ?u)",
-            "(?u @extractor ?v2)",
-        ],
-        &["(?u @unit_in_scope ?scope)"],
-    );
-
-    // R2: Placements in selected scan.
-    emit_rule(
-        &[],
-        &["(?u @unit_in_scope ?scope)", "(?pl @unit ?u)"],
-        &["(?pl @pl_in_scope ?scope)"],
-    );
-
-    // R3a/b: Collapse own-file binds and scan-valid KIND_BINDING for `role: "type"`
-    // occurrences into one binary relation `(?occ @resolved_binds ?decl)`.
-    emit_rule(
-        &["?rt utf8(\"type\")"],
-        &[
-            "(?pl @pl_in_scope ?scope)",
-            "(?pl @encloses_occ ?occ)",
-            "(?occ @role ?rt)",
-            "(?occ @binds ?decl)",
-        ],
-        &["(?occ @resolved_binds ?decl)"],
-    );
-    emit_rule(
-        &["?rt utf8(\"type\")"],
-        &[
-            "(?scan @selected ?scope)",
-            "(?bind @binding_valid_in ?scan)",
-            "(?bind @occurrence ?occ)",
-            "(?occ @role ?rt)",
-            "(?bind @binds ?decl)",
-        ],
-        &["(?occ @resolved_binds ?decl)"],
-    );
-
-    // R4: Map each in-scan KIND_DECLARATION to its defining KIND_ITEM.
-    emit_rule(
-        &[&kind_decl_lit],
-        &[
-            "(?pl @pl_in_scope ?scope)",
-            "(?pl @defines_decl ?decl)",
-            "(?decl @tag ?kind_decl)",
-            "(?pl @item ?dst)",
-        ],
-        &["(?decl @decl_item ?dst)"],
-    );
-
-    // R5: Item-to-item type reference across the selected scan (5-clause staged join).
-    emit_rule(
-        &[],
-        &[
-            "(?pl @pl_in_scope ?scope)",
-            "(?pl @item ?src)",
-            "(?pl @encloses_occ ?occ)",
-            "(?occ @resolved_binds ?decl)",
-            "(?decl @decl_item ?dst)",
-        ],
-        &["(?src @item_type_ref ?dst)"],
-    );
-
-    // R6/R7/R8: Classify item_type_ref by source item kind into UML composition,
-    // structural alias/field containment, and non-field uses.
-    emit_rule(
-        &[
-            "?k_field utf8(\"struct\")",
-            "?k_field utf8(\"enum\")",
-            "?k_field utf8(\"union\")",
-        ],
-        &["(?src @item_type_ref ?dst)", "(?src @kind ?k_field)"],
-        &[
-            "(?src @structural_type_edge ?dst)",
-            "(?src @uml_composes ?dst)",
-        ],
-    );
-    emit_rule(
-        &["?k_type utf8(\"type\")"],
-        &["(?src @item_type_ref ?dst)", "(?src @kind ?k_type)"],
-        &["(?src @structural_type_edge ?dst)"],
-    );
-    emit_rule(
-        &["?k_use utf8(\"fn\")", "?k_use utf8(\"impl\")"],
-        &["(?src @item_type_ref ?dst)", "(?src @kind ?k_use)"],
-        &["(?src @uml_uses ?dst)"],
-    );
-
-    // R9a: Direct BTreeMap/BTreeSet in struct/enum/union fields.
-    emit_rule(
-        &[
-            "?k_field utf8(\"struct\")",
-            "?k_field utf8(\"enum\")",
-            "?k_field utf8(\"union\")",
-            "?bt utf8(\"BTreeMap\")",
-            "?bt utf8(\"BTreeSet\")",
-        ],
-        &[
-            "(?pl @pl_in_scope ?scope)",
-            "(?pl @item ?it)",
-            "(?it @kind ?k_field)",
-            "(?it @field_type ?bt)",
-        ],
-        &["(?it @holds_btree_direct ?bt)"],
-    );
-
-    // R9b: Direct BTreeMap/BTreeSet on type alias RHS.
-    emit_rule(
-        &[
-            "?k_type utf8(\"type\")",
-            "?bt utf8(\"BTreeMap\")",
-            "?bt utf8(\"BTreeSet\")",
-        ],
-        &[
-            "(?pl @pl_in_scope ?scope)",
-            "(?pl @item ?it)",
-            "(?it @kind ?k_type)",
-            "(?it @alias_type ?bt)",
-        ],
-        &["(?it @aliases_btree_direct ?bt)"],
-    );
-
-    // R10: Transitive BTree* containment across fields and type aliases.
-    emit_rule(
-        &[],
-        &["(?it @holds_btree_direct ?bt)"],
-        &["(?it @holds_btree ?bt)"],
-    );
-    emit_rule(
-        &[],
-        &["(?it @aliases_btree_direct ?bt)"],
-        &["(?it @holds_btree ?bt)"],
-    );
-    emit_rule(
-        &[],
-        &[
-            "(?outer @structural_type_edge ?inner)",
-            "(?inner @holds_btree ?bt)",
-        ],
-        &["(?outer @holds_btree ?bt)"],
-    );
-
-    let t0 = std::time::Instant::now();
-    let (rule_facts, rule_revs) = parse_rules(&aliases, &rule_src);
-    let report =
-        analyze(&rule_facts, rule_revs.iter().copied()).expect("static analysis of upward rules");
-    let verdict = report.termination.clone();
-    let t_analyze = t0.elapsed();
-
-    let scope = *ufoid();
-    let t1 = std::time::Instant::now();
-    let bridges = build_scan_bridges(facts, scan);
-    let t_bridges = t1.elapsed();
-    let select_facts = entity! { ExclusiveId::force_ref(&scan) @ upward::selected: &scope }
-        .into_parts()
-        .1;
+    let targets = vec!["BTreeMap".to_owned(), "BTreeSet".to_owned()];
+    let compiled = upward::compile_scan(facts, scan, &targets).expect("compile_scan upward");
     eprintln!(
-        "[upward pre-advance] analyze={t_analyze:?} strata={} bridges={t_bridges:?} bridge_facts={}",
-        report.strata.len(),
-        bridges.len()
+        "[upward timings] strata={} total_firings={} derived_facts={}",
+        compiled.strata,
+        compiled.total_firings,
+        compiled.derived.len()
     );
-
-    // Execute stratum-by-stratum using the topological Tarjan SCC order from
-    // `reactive::analysis::analyze`, avoiding round-robin Batch::new churn across
-    // unrelated strata on large (1.5M+ trible) fact sets.
-    let t2 = std::time::Instant::now();
-    let mut env = Environment::new();
-    env.extend(facts);
-    env.extend(&rule_facts);
-    env.extend(&bridges);
-    env.extend(&select_facts);
-    let mut total_firings = 0usize;
-    for (idx, stratum) in report.strata.iter().enumerate() {
-        let ts = std::time::Instant::now();
-        env.select(stratum.rules.iter().copied());
-        let advance = env.advance(1_000_000).expect("advance upward stratum");
-        assert_eq!(
-            advance.progress,
-            Progress::Quiescent,
-            "upward compiler stratum {idx} must reach quiescence"
-        );
-        total_firings += advance.firings.len();
-        eprintln!(
-            "  stratum {idx} (rules={}): firings={} elapsed={:?}",
-            stratum.rules.len(),
-            advance.firings.len(),
-            ts.elapsed()
-        );
-    }
-    let t_advance = t2.elapsed();
-    eprintln!(
-        "[upward timings] total_firings={total_firings} advance={t_advance:?} derived_facts={}",
-        env.facts().len()
-    );
-    (env.facts().clone(), verdict)
+    (compiled.derived, compiled.verdict)
 }
 
 #[test]
@@ -1039,7 +589,7 @@ impl CleanStruct {
 
     let rev1_btree_items: BTreeSet<String> = find!(
         (it: Id, _bt: code::TextHandle),
-        pattern!(&derived1, [{ ?it @ upward::holds_btree: ?_bt }])
+        pattern!(&derived1, [{ ?it @ upward_attrs::holds_target: ?_bt }])
     )
     .map(|(it, _)| item_name(it))
     .collect();
@@ -1057,7 +607,7 @@ impl CleanStruct {
     // Check UML composition edges (*--) vs function-body uses (..>).
     let compositions: BTreeSet<(String, String)> = find!(
         (src: Id, dst: Id),
-        pattern!(&derived1, [{ ?src @ upward::uml_composes: ?dst }])
+        pattern!(&derived1, [{ ?src @ upward_attrs::uml_composes: ?dst }])
     )
     .map(|(s, d)| (item_name(s), item_name(d)))
     .collect();
@@ -1071,7 +621,7 @@ impl CleanStruct {
 
     let uses: BTreeSet<(String, String)> = find!(
         (src: Id, dst: Id),
-        pattern!(&derived1, [{ ?src @ upward::uml_uses: ?dst }])
+        pattern!(&derived1, [{ ?src @ upward_attrs::uml_uses: ?dst }])
     )
     .map(|(s, d)| (item_name(s), item_name(d)))
     .collect();
@@ -1084,7 +634,7 @@ impl CleanStruct {
     let (derived2, _) = run_btree_and_uml_upward_compiler(&combined_facts, staged2.scan);
     let rev2_btree_items: BTreeSet<String> = find!(
         (it: Id, _bt: code::TextHandle),
-        pattern!(&derived2, [{ ?it @ upward::holds_btree: ?_bt }])
+        pattern!(&derived2, [{ ?it @ upward_attrs::holds_target: ?_bt }])
     )
     .map(|(it, _)| item_name(it))
     .collect();
@@ -1186,7 +736,7 @@ fn triblespace_core_real_btree_upward_audit() {
 
     let direct_field_ids: BTreeSet<Id> = find!(
         (it: Id, bt: code::TextHandle),
-        pattern!(&derived, [{ ?it @ upward::holds_btree_direct: ?bt }])
+        pattern!(&derived, [{ ?it @ upward_attrs::holds_target_direct: ?bt }])
     )
     .map(|(it, bt)| {
         let (path, name) = describe(it);
@@ -1197,7 +747,7 @@ fn triblespace_core_real_btree_upward_audit() {
 
     let direct_alias_ids: BTreeSet<Id> = find!(
         (it: Id, bt: code::TextHandle),
-        pattern!(&derived, [{ ?it @ upward::aliases_btree_direct: ?bt }])
+        pattern!(&derived, [{ ?it @ upward_attrs::aliases_target_direct: ?bt }])
     )
     .map(|(it, bt)| {
         let (path, name) = describe(it);
@@ -1208,7 +758,7 @@ fn triblespace_core_real_btree_upward_audit() {
 
     for (it, bt) in find!(
         (it: Id, bt: code::TextHandle),
-        pattern!(&derived, [{ ?it @ upward::holds_btree: ?bt }])
+        pattern!(&derived, [{ ?it @ upward_attrs::holds_target: ?bt }])
     ) {
         if !direct_field_ids.contains(&it) && !direct_alias_ids.contains(&it) {
             let (path, name) = describe(it);
@@ -1261,11 +811,215 @@ fn triblespace_core_real_btree_upward_audit() {
         eprintln!("  [LEXICAL-ONLY FALSE POSITIVE ELIMINATED] {p} :: {n}");
     }
 
-    // Known retained-state BTree* struct in triblespace-core/src/reactive/environment.rs.
+    // Reactive runtime retained-state structs were migrated off direct BTree*
+    // fields onto PATCH/Vec (triblespace-rs 6637f937 + fb2683d1). (They still
+    // appear transitively via CachedRule -> Error::UnresolvedTerms(BTreeSet) and
+    // CollectionEnvironment -> Resolution::Fork(BTreeSet).)
+    for migrated in ["Environment", "CollectionEnvironment", "Batch"] {
+        assert!(
+            !direct_fields
+                .iter()
+                .any(|(p, n, _)| p.contains("reactive") && n == migrated),
+            "expected reactive {migrated} to be absent from BTree* direct_fields; got {direct_fields:?}"
+        );
+    }
+    assert!(
+        direct_aliases
+            .iter()
+            .any(|(p, n, bt)| p.contains("generation") && n == "CommitContent" && bt == "BTreeSet"),
+        "expected CommitContent -> BTreeSet alias to be surfaced in direct_aliases; got {direct_aliases:?}"
+    );
     assert!(
         direct_fields
             .iter()
-            .any(|(p, n, _)| p.contains("reactive") && n == "Environment"),
-        "expected reactive Environment to be surfaced in direct_fields; got {direct_fields:?}"
+            .any(|(p, n, _)| p.contains("covered") && n == "Memo"),
+        "expected covered::Memo to be surfaced in direct_fields; got {direct_fields:?}"
+    );
+}
+
+#[test]
+fn code_structure_live_pile_and_mcp_supports_arbitrary_holds_uml_and_refuses_v1() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pile = tmp.path().join("code-structure.pile");
+    let key = tmp.path().join("self.key");
+    fs::File::create(&pile).unwrap();
+    initialize_signer(&pile, Some(&key)).unwrap();
+
+    // Repo 1: ingested with ordinary rust-syn-v2, holding a custom MutexGuard
+    // alias + transitive wrapper + doc-only false positive.
+    let repo_v2 = tmp.path().join("demo-v2");
+    fs::create_dir_all(repo_v2.join("src")).unwrap();
+    fs::write(
+        repo_v2.join("src/lib.rs"),
+        "pub mod lock;\npub mod outer;\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_v2.join("src/lock.rs"),
+        "use std::sync::MutexGuard;\npub type Lock<'a, T> = MutexGuard<'a, T>;\npub struct Inner<'a> { pub g: Lock<'a, u32> }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_v2.join("src/outer.rs"),
+        "use std::sync::MutexGuard;\nuse crate::lock::Inner;\npub struct BoundOnly<T> where T: PartialEq<MutexGuard<'static, u32>> { pub n: usize }\npub struct Outer<'a> { pub inner: Inner<'a> }\n",
+    )
+    .unwrap();
+    code_git::initialize(&repo_v2);
+
+    let code_ops = Code::new(pile.clone(), Some(key.clone()));
+    code_ops
+        .ingest(&[repo_v2.clone()], &IngestOptions::default())
+        .unwrap();
+
+    // 1. Live-pile Code::structure with arbitrary `--holds MutexGuard` and `--uml`.
+    let report = code_ops
+        .structure(&StructureRequest {
+            filter: Filter {
+                repo: Some("demo-v2".to_owned()),
+                ..Filter::default()
+            },
+            holds: vec!["MutexGuard".to_owned()],
+            path_prefix: None,
+            include_uml: true,
+            uml_limit: 50,
+        })
+        .unwrap();
+    assert_eq!(report.total_units, 3);
+    assert_eq!(report.v2_units, 3);
+    assert!(report.nav_covered);
+    assert_eq!(report.direct_aliases.len(), 1);
+    assert_eq!(report.direct_aliases[0].item, "Lock");
+    assert_eq!(report.direct_aliases[0].target_type, "MutexGuard");
+    assert_eq!(
+        report
+            .transitive_only
+            .iter()
+            .map(|h| h.item.as_str())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["Inner", "Outer"])
+    );
+    assert!(
+        report
+            .lexical_only_eliminated
+            .iter()
+            .any(|(_, item, t)| item == "BoundOnly" && t == "MutexGuard"),
+        "expected BoundOnly lexical false positive to be surfaced; got {:?}",
+        report.lexical_only_eliminated
+    );
+    assert!(
+        report
+            .uml_composes
+            .iter()
+            .any(|e| e.src_name == "Outer" && e.dst_name == "Inner"),
+        "expected Outer *-- Inner composition edge; got {:?}",
+        report.uml_composes
+    );
+
+    // 2. Path prefix scopes displayed results cleanly.
+    let scoped = code_ops
+        .structure(&StructureRequest {
+            filter: Filter {
+                repo: Some("demo-v2".to_owned()),
+                ..Filter::default()
+            },
+            holds: vec!["MutexGuard".to_owned()],
+            path_prefix: Some("src/outer.rs".to_owned()),
+            include_uml: false,
+            uml_limit: 50,
+        })
+        .unwrap();
+    assert!(scoped.direct_aliases.is_empty());
+    assert_eq!(scoped.transitive_only.len(), 1);
+    assert_eq!(scoped.transitive_only[0].item, "Outer");
+
+    // 3. MCP code_structure renders Mermaid classDiagram, containment hits, and boundary.
+    let mcp = CodeMcp::new(pile.clone(), Some(key.clone()));
+    let mut rendered = String::new();
+    {
+        let mut emit = |part: Part| -> anyhow::Result<()> {
+            if let Part::Text { text } = part {
+                rendered.push_str(&text);
+            }
+            Ok(())
+        };
+        let mut out = Out::new(&mut emit);
+        mcp.call(
+            "code_structure",
+            anybytes::Bytes::from_source(
+                r#"{"repo":"demo-v2","holds":["MutexGuard"],"uml":true}"#
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            &mut out,
+        )
+        .unwrap();
+    }
+    assert!(rendered.contains("direct alias_type: 1"), "{rendered}");
+    assert!(rendered.contains("transitive-only: 2"), "{rendered}");
+    assert!(rendered.contains("```mermaid\nclassDiagram"), "{rendered}");
+    assert!(rendered.contains("*--"), "{rendered}");
+    assert!(rendered.contains("boundary:"), "{rendered}");
+
+    // 4. Legacy v1-only scan in a separate pile must REFUSE `--holds` loudly
+    // rather than returning a false "0 hits" answer.
+    let pile_v1 = tmp.path().join("legacy-v1.pile");
+    let key_v1 = tmp.path().join("legacy-v1.key");
+    fs::File::create(&pile_v1).unwrap();
+    initialize_signer(&pile_v1, Some(&key_v1)).unwrap();
+
+    let v1_src =
+        "use std::collections::BTreeMap;\npub struct Legacy { pub m: BTreeMap<u32, u32> }\n";
+    let mut legacy = Fragment::empty();
+    let v1_law = legacy.put::<blobencodings::UTF8String, _>(EXTRACTOR_RUST_SYN_V1_LAW.to_owned());
+    let v1_name = legacy.put::<blobencodings::UTF8String, _>(EXTRACTOR_RUST_SYN_V1_NAME.to_owned());
+    legacy += entity! { ExclusiveId::force_ref(&EXTRACTOR_RUST_SYN_V1) @
+        metadata::name: v1_name,
+        metadata::description: v1_law,
+    };
+    let repo_h = legacy.put::<blobencodings::UTF8String, _>("legacy-v1".to_owned());
+    let commit_h = legacy.put::<blobencodings::UTF8String, _>("v1only".to_owned());
+    let scan_core = code::scan_core(repo_h, commit_h);
+    let scan_id = scan_core.root().unwrap();
+    legacy += scan_core;
+    let mode_h = legacy.put::<blobencodings::UTF8String, _>("commit".to_owned());
+    legacy += entity! { ExclusiveId::force_ref(&scan_id) @
+        metadata::created_at: faculties::clock::point_now().unwrap(),
+        metadata::description: mode_h,
+        attrs::extractor: &EXTRACTOR_RUST_SYN_V1,
+    };
+    let path_h = legacy.put::<blobencodings::UTF8String, _>("src/lib.rs".to_owned());
+    let content_h = legacy.put::<blobencodings::RawBytes, _>(anybytes::Bytes::from_source(
+        v1_src.as_bytes().to_vec(),
+    ));
+    let u_core = code::unit_core(repo_h, path_h, content_h);
+    let unit_id = u_core.root().unwrap();
+    legacy += u_core;
+    legacy += entity! { ExclusiveId::force_ref(&unit_id) @
+        attrs::language: Language::Rust.name(),
+    };
+    legacy += code::scan_holds(scan_id, unit_id);
+
+    {
+        let mut writer = CodeImportWriter::open(&pile_v1, Some(&key_v1)).unwrap();
+        writer.stage_fragment(legacy).unwrap();
+        writer.close(Ok(())).unwrap();
+    }
+
+    let v1_ops = Code::new(pile_v1, Some(key_v1));
+    let err = v1_ops
+        .structure(&StructureRequest {
+            filter: Filter {
+                repo: Some("legacy-v1".to_owned()),
+                ..Filter::default()
+            },
+            holds: vec!["BTreeMap".to_owned()],
+            path_prefix: None,
+            include_uml: false,
+            uml_limit: 50,
+        })
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("0/1 rust-syn-v2 units"),
+        "expected loud v1-only refusal, got: {err:#}"
     );
 }

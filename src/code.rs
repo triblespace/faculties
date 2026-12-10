@@ -66,6 +66,7 @@ pub mod navigate;
 pub mod operations;
 pub mod render;
 pub mod share;
+pub mod upward;
 
 use anybytes::Bytes;
 use triblespace::core::blob::Blob;

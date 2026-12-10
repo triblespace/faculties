@@ -216,6 +216,7 @@ fn catalog_discovery_preserves_all_adapters_without_opening_configuration() {
     for name in [
         "code_candidates",
         "code_share",
+        "code_structure",
         "files_similar",
         "imagine_auth_set",
         "imagine_auth_status",
@@ -455,6 +456,7 @@ mod http_process {
         for name in [
             "code_candidates",
             "code_share",
+            "code_structure",
             "files_similar",
             "imagine_auth_set",
             "imagine_auth_status",
