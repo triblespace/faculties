@@ -2690,6 +2690,7 @@ fn native_teams_messages(query: &OrientQuery<'_>) -> Result<BTreeSet<Id>> {
 struct TeamsMessageDetailHandles {
     author: Option<teams_model::TextHandle>,
     content: Option<teams_model::TextHandle>,
+    raw: Option<teams_model::TextHandle>,
 }
 
 fn teams_message_detail_handles(
@@ -2714,6 +2715,7 @@ fn teams_message_detail_handles(
         return Ok(TeamsMessageDetailHandles {
             author: None,
             content: None,
+            raw: None,
         });
     };
     let author = find!(
@@ -2726,7 +2728,16 @@ fn teams_message_detail_handles(
         pattern!(query.teams, [{ observation @ archive::content: ?handle }])
     )
     .next();
-    Ok(TeamsMessageDetailHandles { author, content })
+    let raw = find!(
+        handle: teams_model::TextHandle,
+        pattern!(query.teams, [{ observation @ teams::message_raw: ?handle }])
+    )
+    .next();
+    Ok(TeamsMessageDetailHandles {
+        author,
+        content,
+        raw,
+    })
 }
 
 fn teams_message_detail(query: &OrientQuery<'_>, message: Id) -> Result<(String, String)> {
@@ -2740,6 +2751,12 @@ fn teams_message_detail(query: &OrientQuery<'_>, message: Id) -> Result<(String,
         .content
         .map(|handle| read_utf8(&query.payloads, handle, "Teams message content"))
         .transpose()?
+        .map(|body| {
+            let raw = handles
+                .raw
+                .and_then(|handle| read_utf8(&query.payloads, handle, "Teams raw message").ok());
+            crate::teams::operations::message_content_with_forwards(&body, raw.as_deref())
+        })
         .unwrap_or_else(|| "(no content)".to_owned());
     Ok((author, content))
 }
