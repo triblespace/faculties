@@ -898,9 +898,15 @@ fn code_structure_live_pile_and_mcp_supports_arbitrary_holds_uml_and_refuses_v1(
         report
             .transitive_only
             .iter()
-            .map(|h| h.item.as_str())
-            .collect::<BTreeSet<_>>(),
-        BTreeSet::from(["Inner", "Outer"])
+            .map(|h| (h.item.as_str(), h.witness.clone()))
+            .collect::<BTreeMap<_, _>>(),
+        BTreeMap::from([
+            ("Inner", vec!["Lock".to_owned()]),
+            (
+                "Outer",
+                vec!["src/lock.rs::Inner".to_owned(), "Lock".to_owned()]
+            ),
+        ])
     );
     assert!(
         report
@@ -960,6 +966,11 @@ fn code_structure_live_pile_and_mcp_supports_arbitrary_holds_uml_and_refuses_v1(
     }
     assert!(rendered.contains("direct alias_type: 1"), "{rendered}");
     assert!(rendered.contains("transitive-only: 2"), "{rendered}");
+    assert!(
+        rendered.contains("[via src/lock.rs::Inner -> Lock]"),
+        "expected shortest witness chain in MCP output; got:\n{rendered}"
+    );
+    assert!(rendered.contains("[via Lock]"), "{rendered}");
     assert!(rendered.contains("```mermaid\nclassDiagram"), "{rendered}");
     assert!(rendered.contains("*--"), "{rendered}");
     assert!(rendered.contains("boundary:"), "{rendered}");
