@@ -1222,3 +1222,60 @@ fn multiple_occurrences_at_one_position_surface_both_answers_and_preserve_refs()
         );
     }
 }
+
+#[test]
+fn parallel_thread_resolution_does_not_perturb_query_count() {
+    let files = base();
+    let checkout = checkout(0, &files);
+    let pile = Pile::new();
+    pile.ingest(&checkout.repo, false);
+
+    // Positive control: resolving on this thread moves this thread's count.
+    let mut local_sources: std::collections::HashMap<String, String> = files
+        .iter()
+        .map(|(path, text)| ((*path).to_owned(), text.clone()))
+        .collect();
+    let mut local_resolver = Resolver::new(&mut local_sources);
+    let local_occs = local_resolver.occurrences("src/caller.rs").unwrap();
+    assert!(!local_occs.is_empty());
+    let local_before = RESOLUTIONS.load(Ordering::SeqCst);
+    let _ = local_resolver.resolve(&local_occs[0]);
+    assert!(
+        RESOLUTIONS.load(Ordering::SeqCst) > local_before,
+        "local resolve must advance the counter"
+    );
+
+    // Regression: resolving on a sibling thread during our query must not move
+    // our thread's resolution count (goal 29f85bad).
+    let start_query = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let done_resolve = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let bg_start = std::sync::Arc::clone(&start_query);
+    let bg_done = std::sync::Arc::clone(&done_resolve);
+    let bg_files: std::collections::HashMap<String, String> = files
+        .iter()
+        .map(|(path, text)| ((*path).to_owned(), text.clone()))
+        .collect();
+    let handle = std::thread::spawn(move || {
+        let mut sources = bg_files;
+        let mut resolver = Resolver::new(&mut sources);
+        let occs = resolver.occurrences("src/caller.rs").unwrap();
+        bg_start.wait();
+        for occ in &occs {
+            let _ = resolver.resolve(occ);
+        }
+        bg_done.wait();
+    });
+
+    let before = RESOLUTIONS.load(Ordering::SeqCst);
+    start_query.wait();
+    let seen = observations(&pile, &files, &checkout.commit, None);
+    done_resolve.wait();
+    let after = RESOLUTIONS.load(Ordering::SeqCst);
+    handle.join().unwrap();
+
+    assert!(!seen.is_empty());
+    assert_eq!(
+        after, before,
+        "concurrent resolution on another thread perturbed this thread's query resolution count"
+    );
+}
