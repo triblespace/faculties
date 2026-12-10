@@ -5730,4 +5730,145 @@ mod tests {
         );
         storage.close().unwrap();
     }
+
+    #[test]
+    fn forwarded_message_reference_materializes_attachment_and_renders_text() {
+        let fixture = Fixture::new();
+        let mut msg = graph_message(
+            "chat-fwd",
+            "msg-fwd-1",
+            "2026-11-24T14:00:00Z",
+            "2026-11-24T14:00:00Z",
+            "<attachment id=\"1732456800000\"></attachment>",
+        );
+        msg["attachments"] = json!([{
+            "id": "1732456800000",
+            "contentType": "forwardedMessageReference",
+            "contentUrl": null,
+            "content": "{\"originalMessageId\":\"1732450000000\",\"originalMessageContent\":\"<p>Bitte Rechnung pruefen</p>\",\"originalSender\":{\"user\":{\"displayName\":\"Alice\"}}}",
+            "name": null,
+        }]);
+
+        let (page, _) = page_fragment(
+            "tenant-a",
+            vec![msg.clone()],
+            1,
+            [],
+            "https://graph.example/delta-fwd-1",
+        );
+        fixture.publish(page);
+
+        let teams = Teams::new(fixture.pile.clone(), Some(fixture.key.clone()));
+        let read = teams
+            .read(ReadOptions::default(), ArchiveAccess::Resident)
+            .unwrap();
+        assert_eq!(read.value.len(), 1);
+        let body = read.value[0].content.as_deref().unwrap_or("");
+        assert!(
+            body.contains("Bitte Rechnung pruefen"),
+            "forwarded message text must be visible in teams read, got: {body:?}"
+        );
+        assert!(
+            body.contains("Alice"),
+            "forwarded sender should appear when present, got: {body:?}"
+        );
+        assert!(
+            !body.contains("<attachment id=\"1732456800000\"></attachment>"),
+            "placeholder tag should be replaced with forwarded text, got: {body:?}"
+        );
+
+        // Attachment must be materialized (non-empty file bytes) and exportable.
+        let listed = teams
+            .attachments_list(
+                AttachmentListOptions {
+                    chat_id: None,
+                    message_id: None,
+                    limit: 20,
+                    descending: false,
+                },
+                ArchiveAccess::Resident,
+            )
+            .unwrap();
+        assert_eq!(listed.value.len(), 1);
+        assert!(
+            listed.value[0].size.is_some_and(|s| s > 0),
+            "forwarded attachment must carry materialized bytes: {:?}",
+            listed.value[0]
+        );
+        let exported = teams
+            .attachment_get(
+                AttachmentGetOptions {
+                    source_id: "attachment:1732456800000".to_owned(),
+                    chat_id: None,
+                    message_id: None,
+                },
+                ArchiveAccess::Resident,
+            )
+            .unwrap();
+        let AttachmentLookup::Found(exported_data) = exported.value else {
+            panic!(
+                "expected materialized forwarded attachment, got {:?}",
+                exported.value
+            );
+        };
+        let exported_text = String::from_utf8(exported_data.bytes.as_ref().to_vec()).unwrap();
+        assert_eq!(exported_text, "<p>Bitte Rechnung pruefen</p>");
+
+        // Etag-only re-observation must NOT create a spurious conflict even though
+        // teams::message_raw differs by etag.
+        let mut msg_etag2 = msg;
+        msg_etag2["etag"] = json!("etag-second-observation");
+        let (page2, _) = page_fragment(
+            "tenant-a",
+            vec![msg_etag2],
+            2,
+            [],
+            "https://graph.example/delta-fwd-2",
+        );
+        fixture.publish(page2);
+        let read2 = teams
+            .read(ReadOptions::default(), ArchiveAccess::Resident)
+            .unwrap();
+        assert_eq!(read2.value.len(), 1, "etag-only repeat must not conflict");
+        assert_eq!(read2.value[0].version_count, 1);
+    }
+
+    #[test]
+    fn forwarded_message_with_malformed_or_comment_body_keeps_content() {
+        let fixture = Fixture::new();
+        let mut msg_comment = graph_message(
+            "chat-fwd-2",
+            "msg-fwd-2",
+            "2026-11-24T14:05:00Z",
+            "2026-11-24T14:05:00Z",
+            "<p>FYI</p><attachment id=\"fwd-raw\"></attachment>",
+        );
+        msg_comment["attachments"] = json!([{
+            "id": "fwd-raw",
+            "contentType": "forwardedMessageReference",
+            "contentUrl": null,
+            "content": "unparsed raw forward fallback",
+            "name": null,
+        }]);
+        let (page, _) = page_fragment(
+            "tenant-a",
+            vec![msg_comment],
+            1,
+            [],
+            "https://graph.example/delta-fwd-raw",
+        );
+        fixture.publish(page);
+
+        let teams = Teams::new(fixture.pile.clone(), Some(fixture.key.clone()));
+        let read = teams
+            .read(ReadOptions::default(), ArchiveAccess::Resident)
+            .unwrap();
+        assert_eq!(read.value.len(), 1);
+        let body = read.value[0].content.as_deref().unwrap_or("");
+        assert!(body.contains("<p>FYI</p>"), "got: {body:?}");
+        assert!(
+            body.contains("unparsed raw forward fallback"),
+            "non-JSON forward content must survive as fallback, got: {body:?}"
+        );
+    }
 }
