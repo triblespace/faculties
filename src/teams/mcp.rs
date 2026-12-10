@@ -23,7 +23,13 @@ const TOOLS: &[Tool] = &[
     Tool { name: "teams_context_show", description: "Show the configured professional Teams identity and work/privacy boundary without opening credential plaintext.", input_schema: r#"{"type":"object","properties":{"tenant":{"type":"string","description":"Concrete tenant selector. Omit only when one source is configured/available; never an OAuth authority such as common."}},"required":[],"additionalProperties":false}"# },
     Tool { name: "teams_auth_status", description: "Inspect safe auth-profile metadata, exact encrypted Secrets version references, and any profile forks. Never returns credential plaintext.", input_schema: r#"{"type":"object","properties":{"tenant":{"type":"string","description":"Concrete tenant selector. Omit only when one source is configured/available; never an OAuth authority such as common."}},"required":[],"additionalProperties":false}"# },
     Tool { name: "teams_auth_set", description: "Publish or reconcile a complete auth profile using exact existing encrypted Secrets versions. At least one version is required. No raw credentials, host paths, or interactive OAuth input.", input_schema: r#"{"type":"object","properties":{"tenant":{"type":"string","description":"Concrete tenant selector. Omit only when one source is configured/available; never an OAuth authority such as common."},"client_id":{"type":"string"},"user_id":{"type":"string"},"scopes":{"type":"string","description":"Literal whitespace-separated OAuth scopes; @file and @- are not expanded."},"client_secret_version":{"type":"string"},"delegated_token_version":{"type":"string"}},"required":["tenant","client_id","user_id","scopes"],"additionalProperties":false}"# },
+    Tool { name: "teams_search", description: "Search resident live Teams messages by BM25 word tokens, or case-insensitive substring when literal is true (backed by attached BM25/trigram covers). Does not sync with Graph.", input_schema: r#"{"type":"object","properties":{"tenant":{"type":"string","description":"Concrete tenant selector. Omit to search across all resident sources."},"query":{"type":"string","minLength":1},"literal":{"type":"boolean","default":false},"limit":{"type":"integer","minimum":0,"default":20,"description":"Maximum hits (0 = unlimited)."}},"required":["query"],"additionalProperties":false}"# },
+    Tool { name: "teams_similar", description: "Rank resident live Teams messages by meaning to a text in the WeMM space. Scores are reconstructed cosines, not calibrated relevance. Requires the wemm build; the query is embedded by the resident `faculties maintain` (this process loads no model) and that maintainer derives the rows in the background; a partial index says so.", input_schema: r#"{"type":"object","properties":{"tenant":{"type":"string","description":"Concrete tenant selector. Omit to search across all resident sources."},"text":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"default":10}},"required":["text"],"additionalProperties":false}"# },
 ];
+
+fn default_similar_limit() -> usize {
+    10
+}
 
 fn default_limit() -> usize {
     20
@@ -47,6 +53,24 @@ struct Read {
     limit: usize,
     #[serde(default)]
     descending: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Search {
+    tenant: Option<String>,
+    query: String,
+    #[serde(default)]
+    literal: bool,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Similar {
+    tenant: Option<String>,
+    text: String,
+    #[serde(default = "default_similar_limit")]
+    limit: usize,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -476,6 +500,25 @@ impl Faculty for Teams {
                     })?,
                     out,
                 )
+            }
+            "teams_search" => {
+                let args: Search = decode_arguments(arguments)?;
+                nonempty(&args.query, "query")?;
+                let read =
+                    self.selected(args.tenant)?
+                        .search(&args.query, args.literal, args.limit)?;
+                render::search(&read, out)
+            }
+            "teams_similar" => {
+                let args: Similar = decode_arguments(arguments)?;
+                nonempty(&args.text, "text")?;
+                if args.limit == 0 {
+                    return Err(invalid_arguments("limit must be at least 1"));
+                }
+                let read = self
+                    .selected(args.tenant)?
+                    .similar(&args.text, args.limit)?;
+                render::search(&read, out)
             }
             _ => bail!("unknown Teams MCP tool {name:?}"),
         }

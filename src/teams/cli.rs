@@ -53,6 +53,27 @@ enum CommandMode {
         #[arg(long)]
         descending: bool,
     },
+    /// Search live Teams messages by BM25 words, or case-insensitive literal substring.
+    Search {
+        query: String,
+        /// Match the query as a literal case-insensitive substring backed by trigrams.
+        #[arg(long)]
+        literal: bool,
+        /// Maximum number of hits to return (0 = no limit).
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Rank live Teams messages by meaning to a text (WeMM over message bodies).
+    /// The resident `faculties maintain` embeds the query and derives rows.
+    Similar {
+        #[arg(long)]
+        text: String,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Register Teams' BM25 search covers and bring them up to date over what
+    /// the pile holds; later Teams commits keep them current.
+    Index,
     /// Send a message into a Teams chat.
     Send {
         chat_id: String,
@@ -480,6 +501,15 @@ pub fn execute(mut cli: Cli, out: &mut Out<'_>) -> Result<()> {
                 )
             }
         },
+        CommandMode::Search {
+            query,
+            literal,
+            limit,
+        } => render::search(&operations.search(&query, literal, limit)?, out),
+        CommandMode::Similar { text, limit } => {
+            render::search(&operations.similar(&text, limit)?, out)
+        }
+        CommandMode::Index => render::indexed(operations.index()?, out),
         CommandMode::Context { command } => match command {
             ContextCommand::Set {
                 present_as,

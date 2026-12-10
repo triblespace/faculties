@@ -15,6 +15,7 @@ const KNOWLEDGE: Id = crate::schemas::wiki::DEFAULT_SCOPE_ID;
 const MEMORY: Id = crate::schemas::memory::DEFAULT_SCOPE_ID;
 const FILES: Id = crate::schemas::files::DEFAULT_SCOPE_ID;
 const MAIL: Id = crate::schemas::mail::DEFAULT_SCOPE_ID;
+const TEAMS: Id = crate::schemas::teams::DEFAULT_SCOPE_ID;
 
 struct Fixture {
     directory: tempfile::TempDir,
@@ -33,7 +34,7 @@ impl Fixture {
         let owner = Storage::shared_local(pile, Some(key));
         let routes = owner
             .with_store(|store, signer, _| {
-                [KNOWLEDGE, MEMORY, FILES, MAIL]
+                [KNOWLEDGE, MEMORY, FILES, MAIL, TEAMS]
                     .into_iter()
                     .map(|scope| {
                         let collection = store.collection(
@@ -213,7 +214,7 @@ fn exact_workspace_routes_and_method_labels_need_no_models() {
         .unwrap();
     let storage = fixture.pin();
     let workspace = storage.selected_workspace().unwrap().id;
-    assert_eq!(storage.collection_routes().unwrap().len(), 4);
+    assert_eq!(storage.collection_routes().unwrap().len(), 5);
     let report = Search::with_storage(storage)
         .query(Options {
             query: "needle",
@@ -719,7 +720,7 @@ fn mail_answers_by_words_and_opens_the_message() {
     fixture.mail(2, "Weekly report", "Nothing new this week.");
 
     let report = fixture.query("march invoice", DEFAULT_LIMIT);
-    assert_eq!(report.sources.len(), 4);
+    assert_eq!(report.sources.len(), 5);
     let mail = &report.sources[3];
     assert_eq!(mail.role, "mail");
     assert!(
@@ -754,4 +755,205 @@ fn mail_answers_by_words_and_opens_the_message() {
     let json = report.json().unwrap();
     assert!(json.contains(r#""operation": "mail_show""#), "{json}");
     assert!(json.contains(r#""kind": "mail""#), "{json}");
+}
+
+/// Teams answers universal search by BM25 words over currently live Present
+/// message bodies, excluding deleted messages and superseded pre-edit bodies.
+#[test]
+fn teams_answers_by_words_and_excludes_deleted_and_superseded_bodies() {
+    use crate::teams::{
+        coverage_fragment, observation_fragment, source_fragment, MessageObservationInput,
+    };
+    use triblespace::prelude::inlineencodings::NsTAIInterval;
+    use triblespace::prelude::TryToInline;
+
+    let fixture = Fixture::new();
+    fixture.memory("quarterly invoice memory");
+
+    let tenant = "tenant.example";
+    let source = source_fragment(tenant).root().unwrap();
+    let point = |secs: f64| -> Inline<NsTAIInterval> {
+        let ep = hifitime::Epoch::from_unix_seconds(1_700_000_000.0 + secs);
+        (ep, ep).try_to_inline().unwrap()
+    };
+
+    // Message 1: live, matches "quarterly invoice".
+    let (mut frag1, obs1) = observation_fragment(
+        tenant,
+        source,
+        MessageObservationInput {
+            chat_id: "chat-finance".to_owned(),
+            message_id: "msg-live".to_owned(),
+            raw: std::collections::BTreeSet::from(["{\"id\":\"msg-live\"}".to_owned()]),
+            author_user_id: None,
+            author_name: Some("Alice".to_owned()),
+            content: Some("Quarterly invoice ready for review".to_owned()),
+            created_at: Some(point(1.0)),
+            modified_at: point(1.0),
+            deleted_at: None,
+            etag: "e1".to_owned(),
+            attachments: Vec::new(),
+        },
+    )
+    .unwrap();
+    // Message 2: initially mentions "quarterly invoice", then edited to "weekly sync".
+    let (frag2a, obs2a) = observation_fragment(
+        tenant,
+        source,
+        MessageObservationInput {
+            chat_id: "chat-finance".to_owned(),
+            message_id: "msg-edited".to_owned(),
+            raw: std::collections::BTreeSet::from(["{\"id\":\"msg-edited\"}".to_owned()]),
+            author_user_id: None,
+            author_name: Some("Bob".to_owned()),
+            content: Some("Quarterly invoice draft superseded".to_owned()),
+            created_at: Some(point(2.0)),
+            modified_at: point(2.0),
+            deleted_at: None,
+            etag: "e2a".to_owned(),
+            attachments: Vec::new(),
+        },
+    )
+    .unwrap();
+    // Message 3: mentions "quarterly invoice", then deleted.
+    let (frag3a, obs3a) = observation_fragment(
+        tenant,
+        source,
+        MessageObservationInput {
+            chat_id: "chat-finance".to_owned(),
+            message_id: "msg-deleted".to_owned(),
+            raw: std::collections::BTreeSet::from(["{\"id\":\"msg-deleted\"}".to_owned()]),
+            author_user_id: None,
+            author_name: Some("Carol".to_owned()),
+            content: Some("Quarterly invoice mistake".to_owned()),
+            created_at: Some(point(3.0)),
+            modified_at: point(3.0),
+            deleted_at: None,
+            etag: "e3a".to_owned(),
+            attachments: Vec::new(),
+        },
+    )
+    .unwrap();
+    frag1 += frag2a;
+    frag1 += frag3a;
+    let receipt1 = coverage_fragment(
+        source,
+        1,
+        [],
+        "https://graph.example/delta-1",
+        "https://graph.example/delta-1",
+        "delta",
+        [obs1, obs2a, obs3a],
+    )
+    .unwrap();
+    let receipt1_id = receipt1.root().unwrap();
+    frag1 += receipt1;
+    fixture.publish(TEAMS, frag1);
+
+    // Page 2: edit msg-edited and delete msg-deleted.
+    let (mut frag2, obs2b) = observation_fragment(
+        tenant,
+        source,
+        MessageObservationInput {
+            chat_id: "chat-finance".to_owned(),
+            message_id: "msg-edited".to_owned(),
+            raw: std::collections::BTreeSet::from(["{\"id\":\"msg-edited\"}".to_owned()]),
+            author_user_id: None,
+            author_name: Some("Bob".to_owned()),
+            content: Some("Weekly sync moved to Thursday".to_owned()),
+            created_at: Some(point(2.0)),
+            modified_at: point(10.0),
+            deleted_at: None,
+            etag: "e2b".to_owned(),
+            attachments: Vec::new(),
+        },
+    )
+    .unwrap();
+    let (frag3b, obs3b) = observation_fragment(
+        tenant,
+        source,
+        MessageObservationInput {
+            chat_id: "chat-finance".to_owned(),
+            message_id: "msg-deleted".to_owned(),
+            raw: std::collections::BTreeSet::from(["{\"id\":\"msg-deleted\"}".to_owned()]),
+            author_user_id: None,
+            author_name: Some("Carol".to_owned()),
+            content: None,
+            created_at: Some(point(3.0)),
+            modified_at: point(11.0),
+            deleted_at: Some(point(11.0)),
+            etag: "e3b".to_owned(),
+            attachments: Vec::new(),
+        },
+    )
+    .unwrap();
+    frag2 += frag3b;
+    frag2 += coverage_fragment(
+        source,
+        2,
+        [receipt1_id],
+        "https://graph.example/delta-2",
+        "https://graph.example/delta-2",
+        "delta",
+        [obs2b, obs3b],
+    )
+    .unwrap();
+    fixture.publish(TEAMS, frag2);
+
+    // Before `teams index`, universal search reports Teams unavailable while Memory answers.
+    let before = fixture.query("quarterly invoice", DEFAULT_LIMIT);
+    assert_eq!(before.sources.len(), 5);
+    let teams_before = &before.sources[4];
+    assert_eq!(teams_before.role, "teams");
+    assert!(
+        matches!(&teams_before.outcome,
+            Outcome::Unavailable { message } if message.contains("Teams search index")),
+        "{:?}",
+        teams_before.outcome
+    );
+    assert_eq!(answered(&before.sources[1]).1, 1);
+
+    // Index Teams and re-query: ONLY live msg-live must match!
+    let [word_docs, trigram_docs] = crate::teams::index::index(&fixture.selected).unwrap();
+    assert!(word_docs >= 3 && trigram_docs >= 3);
+
+    let after = fixture.query("quarterly invoice", DEFAULT_LIMIT);
+    let teams_after = &after.sources[4];
+    assert_eq!(teams_after.method, "bm25_word_message_content_live");
+    assert_eq!(
+        teams_after.collection,
+        Some(hex::encode(fixture.routes[&TEAMS].raw))
+    );
+    let (hits, total, truncated) = answered(teams_after);
+    assert_eq!((total, truncated), (1, false));
+    let Hit::Teams(hit) = &hits[0] else {
+        panic!("not a Teams reading: {:?}", hits[0]);
+    };
+    assert_eq!(hit.chat, "chat-finance");
+    assert_eq!(hit.message, "msg-live");
+    assert_eq!(hit.author, "Alice");
+    assert_eq!(
+        hit.open,
+        OpenTarget::Teams {
+            chat_id: "chat-finance".to_owned(),
+            message_id: "msg-live".to_owned(),
+        }
+    );
+    let json = after.json().unwrap();
+    assert!(json.contains(r#""operation": "teams_read""#), "{json}");
+    assert!(json.contains(r#""kind": "teams""#), "{json}");
+
+    // Literal trigram search + short-query fallback + edit visibility.
+    let teams_ops = crate::teams::Teams::with_storage(fixture.selected.clone());
+    let lit = teams_ops.search("thursday", true, 10).unwrap();
+    assert!(lit.notes.is_empty(), "{:?}", lit.notes);
+    assert_eq!(lit.value.len(), 1);
+    assert_eq!(lit.value[0].message, "msg-edited");
+    assert!(lit.value[0].score.is_none());
+
+    // Short 2-char literal (no trigram) falls back cleanly and still excludes deleted/superseded.
+    let short_lit = teams_ops.search("to", true, 10).unwrap();
+    assert!(short_lit.notes.is_empty(), "{:?}", short_lit.notes);
+    assert_eq!(short_lit.value.len(), 1);
+    assert_eq!(short_lit.value[0].message, "msg-edited");
 }

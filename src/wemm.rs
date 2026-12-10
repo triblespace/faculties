@@ -3126,6 +3126,7 @@ mod tests {
     /// sharing no word with the query.
     const PARCEL_SUBJECT: &str = "Your order has shipped";
     const PARCEL_BODY: &str = "Tracking number 0042, arriving Thursday.";
+    const TEAMS_SHIP_BODY: &str = "Shipment 0042 left the depot";
 
     /// The axis a synthetic row of `content` lies on.
     fn axis(content: &[u8]) -> usize {
@@ -3161,6 +3162,7 @@ mod tests {
             "ownership" => Ok(unit(axis(BORROWING.as_bytes()))),
             "tax receipts" => Ok(unit(axis(TAXES))),
             "where is my package" => Ok(unit(axis(PARCEL_SUBJECT.as_bytes()))),
+            "did the delivery leave" => Ok(unit(axis(TEAMS_SHIP_BODY.as_bytes()))),
             text if text.starts_with("too long") => Err("the text exceeds the token limit".into()),
             text => Ok(unit(text.len() % 4096)),
         }
@@ -3555,6 +3557,136 @@ mod tests {
         assert!(found.notes.is_empty(), "{:?}", found.notes);
         assert_eq!(found.value[0].message, format!("{parcel:x}"));
         assert_eq!(found.value[0].subject, PARCEL_SUBJECT);
+        assert!(
+            (found.value[0].score.unwrap() - 1.0).abs() < 0.01,
+            "{:?}",
+            found.value
+        );
+        assert!(
+            found.value[1..].iter().all(|hit| hit.score.unwrap() < 0.5),
+            "{:?}",
+            found.value
+        );
+        fixture.storage.close().unwrap();
+    }
+
+    /// `teams similar --text` finds a live Teams message by meaning, sharing
+    /// no word with the query, through the resident maintainer and binding
+    /// nothing.
+    #[test]
+    fn teams_similar_ranks_live_messages_by_meaning_without_loading_a_model() {
+        if !isolated("teams_similar_ranks_live_messages_by_meaning_without_loading_a_model") {
+            return;
+        }
+        use crate::teams::{
+            coverage_fragment, observation_fragment, source_fragment, MessageObservationInput,
+            Teams,
+        };
+        use triblespace::prelude::inlineencodings::NsTAIInterval;
+        use triblespace::prelude::TryToInline;
+
+        let fixture = fixture();
+        let _env = fixture.env();
+        let tenant = "tenant.example";
+        let source = source_fragment(tenant).root().unwrap();
+        let point = |secs: f64| -> Inline<NsTAIInterval> {
+            let ep = hifitime::Epoch::from_unix_seconds(1_700_000_000.0 + secs);
+            (ep, ep).try_to_inline().unwrap()
+        };
+        let (mut frag, obs1) = observation_fragment(
+            tenant,
+            source,
+            MessageObservationInput {
+                chat_id: "chat-ops".to_owned(),
+                message_id: "msg-ship".to_owned(),
+                raw: std::collections::BTreeSet::from(["{\"id\":\"msg-ship\"}".to_owned()]),
+                author_user_id: None,
+                author_name: Some("Alice".to_owned()),
+                content: Some(TEAMS_SHIP_BODY.to_owned()),
+                created_at: Some(point(1.0)),
+                modified_at: point(1.0),
+                deleted_at: None,
+                etag: "e1".to_owned(),
+                attachments: Vec::new(),
+            },
+        )
+        .unwrap();
+        let (frag2, obs2) = observation_fragment(
+            tenant,
+            source,
+            MessageObservationInput {
+                chat_id: "chat-ops".to_owned(),
+                message_id: "msg-lunch".to_owned(),
+                raw: std::collections::BTreeSet::from(["{\"id\":\"msg-lunch\"}".to_owned()]),
+                author_user_id: None,
+                author_name: Some("Bob".to_owned()),
+                content: Some("Shall we meet for coffee at noon?".to_owned()),
+                created_at: Some(point(2.0)),
+                modified_at: point(2.0),
+                deleted_at: None,
+                etag: "e2".to_owned(),
+                attachments: Vec::new(),
+            },
+        )
+        .unwrap();
+        frag += frag2;
+        frag += coverage_fragment(
+            source,
+            1,
+            [],
+            "https://graph.example/delta-1",
+            "https://graph.example/delta-1",
+            "delta",
+            [obs1, obs2],
+        )
+        .unwrap();
+        fixture
+            .storage
+            .with_store(|store, signer, runtime| {
+                let col = fixture.storage.open_collection_write(
+                    store,
+                    crate::schemas::teams::DEFAULT_SCOPE_ID,
+                    signer.verifying_key(),
+                    runtime,
+                )?;
+                store.commit(col, signer, frag)?;
+                runtime.block_on(crate::storage::ensure_downstream(store, col, signer))?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .unwrap();
+        assert_ne!(
+            axis(TEAMS_SHIP_BODY.as_bytes()),
+            axis(b"Shall we meet for coffee at noon?")
+        );
+        seed_synthetic_wemm(
+            &fixture.storage,
+            fixture.identity,
+            vec![(
+                crate::schemas::teams::DEFAULT_SCOPE_ID,
+                crate::teams::index::text_attributes().to_vec(),
+            )],
+        );
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let maintainer = {
+            let (storage, stop) = (fixture.storage.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    serve_once(&storage);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+        };
+        let teams = Teams::with_storage(fixture.storage.clone());
+        let found = forbid_in_process_load(|| {
+            resident::with_wait(Duration::from_secs(20), || {
+                teams.similar("did the delivery leave", 5)
+            })
+        })
+        .unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        maintainer.join().unwrap();
+        assert!(found.notes.is_empty(), "{:?}", found.notes);
+        assert_eq!(found.value[0].message, "msg-ship");
         assert!(
             (found.value[0].score.unwrap() - 1.0).abs() < 0.01,
             "{:?}",

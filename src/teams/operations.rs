@@ -488,6 +488,95 @@ impl Teams {
             )
         })
     }
+
+    /// Search live Teams messages by BM25 words, or case-insensitive literal
+    /// substring (`literal = true`) backed by trigram covers.
+    pub fn search(
+        &self,
+        query: &str,
+        literal: bool,
+        limit: usize,
+    ) -> Result<Noted<Vec<super::index::SearchHit>>> {
+        let tenant = self.config.tenant_selector.as_deref();
+        self.config
+            .storage
+            .scope(|storage| super::index::search(storage, tenant, query, literal, limit))
+    }
+
+    /// Ranked BM25 word search as one source of universal `search`.
+    pub fn search_hits(
+        &self,
+        query: &str,
+    ) -> Result<crate::search::SourceRead<super::index::SearchHit>> {
+        self.config
+            .storage
+            .scope(|storage| super::index::search_hits(storage, query))
+    }
+
+    /// Register and bring Teams' Word and Trigram BM25 covers up to date.
+    pub fn index(&self) -> Result<[usize; 2]> {
+        self.config.storage.scope(super::index::index)
+    }
+
+    /// Live Teams messages ranked by meaning to `text` (WeMM), embedded by the
+    /// resident `faculties maintain` without loading a model in this process.
+    #[cfg(feature = "wemm")]
+    pub fn similar(&self, text: &str, limit: usize) -> Result<Noted<Vec<super::index::SearchHit>>> {
+        anyhow::ensure!(!text.trim().is_empty(), "teams similar requires a query");
+        self.config
+            .storage
+            .require_ambient_models("teams similar")?;
+        let asked = crate::wemm::Asked::text(
+            &self.config.storage,
+            text,
+            crate::wemm::resident::SIMILAR_WAIT,
+        )?;
+        let tenant = self.config.tenant_selector.as_deref();
+        self.config.storage.scope(|storage| {
+            super::index::similar(
+                storage,
+                crate::wemm::Scorer::Asked(&asked),
+                tenant,
+                text,
+                limit,
+            )
+        })
+    }
+
+    #[cfg(feature = "wemm")]
+    pub fn similar_with(
+        &self,
+        session: &crate::wemm::Session,
+        text: &str,
+        limit: usize,
+    ) -> Result<Noted<Vec<super::index::SearchHit>>> {
+        let tenant = self.config.tenant_selector.as_deref();
+        self.config.storage.scope(|storage| {
+            super::index::similar(
+                storage,
+                crate::wemm::Scorer::Bound(session),
+                tenant,
+                text,
+                limit,
+            )
+        })
+    }
+
+    #[cfg(not(feature = "wemm"))]
+    pub fn similar(
+        &self,
+        _text: &str,
+        _limit: usize,
+    ) -> Result<Noted<Vec<super::index::SearchHit>>> {
+        crate::wemm_unavailable()
+    }
+
+    #[cfg(feature = "wemm")]
+    pub fn derive_wemm(&self, session: &crate::wemm::Session) -> Result<crate::wemm::Derived> {
+        self.config
+            .storage
+            .scope(|storage| super::index::derive_wemm(storage, session))
+    }
     /// Interactive host interface. The callback delivers the device-code instructions.
     /// Not exposed as MCP: it can wait for a person and accepts configured credentials.
     pub fn login(
@@ -864,7 +953,7 @@ fn source_fragment(tenant: &str) -> Fragment {
     teams_core::source_fragment(tenant)
 }
 
-fn source_id_for_tenant(tenant: &str) -> Result<Id> {
+pub(super) fn source_id_for_tenant(tenant: &str) -> Result<Id> {
     let tenant = tenant.trim();
     if tenant.is_empty() || is_generic_tenant(tenant) {
         bail!("Teams collection state requires one concrete tenant, got {tenant:?}");

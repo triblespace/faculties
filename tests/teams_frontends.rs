@@ -561,6 +561,8 @@ fn independent_tool_schemas_reject_host_surface_and_bad_arguments_before_storage
             "teams_context_show",
             "teams_auth_status",
             "teams_auth_set",
+            "teams_search",
+            "teams_similar",
         ]
     );
     for (tool, raw) in [
@@ -712,4 +714,52 @@ fn mcp_does_not_use_ambient_tenant_or_persona() {
     assert!(call(&fixture.mcp(), "teams_read", json!({"tenant":TENANT}))
         .unwrap()
         .contains(TENANT));
+}
+
+#[test]
+fn mcp_teams_search_ranks_words_and_scopes_by_tenant() {
+    let fixture = Fixture::new();
+    let (frag_a, _) = page(
+        TENANT,
+        vec![message("chat-a", "m-a", 10.0, "Alpha deployment checklist")],
+        1,
+        vec![],
+    );
+    let (frag_b, _) = page(
+        "other.example",
+        vec![message("chat-b", "m-b", 11.0, "Beta deployment checklist")],
+        1,
+        vec![],
+    );
+    fixture.publish(frag_a);
+    fixture.publish(frag_b);
+
+    let [word_docs, trigram_docs] = fixture.operations().index().unwrap();
+    assert_eq!((word_docs, trigram_docs), (2, 2));
+
+    let all = call(
+        &fixture.mcp(),
+        "teams_search",
+        json!({"query": "deployment checklist"}),
+    )
+    .unwrap();
+    assert!(all.contains("Alpha deployment checklist"), "{all}");
+    assert!(all.contains("Beta deployment checklist"), "{all}");
+
+    let scoped = call(
+        &fixture.mcp(),
+        "teams_search",
+        json!({"tenant": TENANT, "query": "deployment checklist"}),
+    )
+    .unwrap();
+    assert!(scoped.contains("Alpha deployment checklist"), "{scoped}");
+    assert!(!scoped.contains("Beta deployment checklist"), "{scoped}");
+
+    let lit = call(
+        &fixture.mcp(),
+        "teams_search",
+        json!({"tenant": TENANT, "query": "loyment check", "literal": true}),
+    )
+    .unwrap();
+    assert!(lit.contains("Alpha deployment checklist"), "{lit}");
 }

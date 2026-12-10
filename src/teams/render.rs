@@ -1,6 +1,7 @@
 //! Teams presentation shared where the frontend semantics really agree.
 use super::operations::*;
 use crate::out::Out;
+use crate::storage::Noted;
 use anyhow::Result;
 
 pub fn context_banner(context: &PresentationContext) -> String {
@@ -39,6 +40,29 @@ pub fn context(value: &PresentationContext, out: &mut Out<'_>) -> Result<()> {
     out.line(format!(
         "boundary: {}",
         value.boundary.as_deref().unwrap_or("(unset)")
+    ))
+}
+
+pub fn search(read: &Noted<Vec<super::index::SearchHit>>, out: &mut Out<'_>) -> Result<()> {
+    out.notes(&read.notes)?;
+    for hit in &read.value {
+        let score = hit
+            .score
+            .map(|score| format!("{score:.3}  "))
+            .unwrap_or_default();
+        let time = hit.created_at.as_deref().unwrap_or("time unknown");
+        out.line(format!(
+            "{score}[{time}] ({}) {}: {}",
+            hit.chat, hit.author, hit.content
+        ))?;
+    }
+    Ok(())
+}
+
+pub fn indexed(documents: [usize; 2], out: &mut Out<'_>) -> Result<()> {
+    let [word_docs, trigram_docs] = documents;
+    out.line(format!(
+        "indexed words: {word_docs} bodies; trigrams: {trigram_docs} bodies"
     ))
 }
 
