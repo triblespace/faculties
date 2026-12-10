@@ -1261,11 +1261,28 @@ fn triblespace_core_real_btree_upward_audit() {
         eprintln!("  [LEXICAL-ONLY FALSE POSITIVE ELIMINATED] {p} :: {n}");
     }
 
-    // Known retained-state BTree* struct in triblespace-core/src/reactive/environment.rs.
+    // Reactive runtime retained-state structs were migrated off direct BTree*
+    // fields onto PATCH/Vec (triblespace-rs 6637f937 + fb2683d1). (They still
+    // appear transitively via CachedRule -> Error::UnresolvedTerms(BTreeSet) and
+    // CollectionEnvironment -> Resolution::Fork(BTreeSet).)
+    for migrated in ["Environment", "CollectionEnvironment", "Batch"] {
+        assert!(
+            !direct_fields
+                .iter()
+                .any(|(p, n, _)| p.contains("reactive") && n == migrated),
+            "expected reactive {migrated} to be absent from BTree* direct_fields; got {direct_fields:?}"
+        );
+    }
+    assert!(
+        direct_aliases
+            .iter()
+            .any(|(p, n, bt)| p.contains("generation") && n == "CommitContent" && bt == "BTreeSet"),
+        "expected CommitContent -> BTreeSet alias to be surfaced in direct_aliases; got {direct_aliases:?}"
+    );
     assert!(
         direct_fields
             .iter()
-            .any(|(p, n, _)| p.contains("reactive") && n == "Environment"),
-        "expected reactive Environment to be surfaced in direct_fields; got {direct_fields:?}"
+            .any(|(p, n, _)| p.contains("covered") && n == "Memo"),
+        "expected covered::Memo to be surfaced in direct_fields; got {direct_fields:?}"
     );
 }
