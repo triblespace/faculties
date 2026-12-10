@@ -10587,6 +10587,88 @@ mod tests {
     }
 
     #[test]
+    fn nested_cover_view_cancellation_is_recognised_by_type() {
+        use crate::storage::FactView;
+        use triblespace::core::repo::async_store::{
+            AcquiringReadControl, AcquiringReadInterrupted,
+        };
+
+        let fixture = TestPile::new();
+        let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
+        let receipts = ReceiptSource::register(&mut pile, &fixture.signer).unwrap();
+        let status = goals::status_register_for_source(&mut pile, receipts.source).unwrap();
+        let snapshot = pile.snapshot().unwrap();
+        let rt = std::sync::Arc::new(crate::storage::runtime().unwrap());
+
+        for interruption in [
+            AcquiringReadInterrupted::Cancelled,
+            AcquiringReadInterrupted::DeadlineExceeded,
+        ] {
+            let expected_cancelled = matches!(interruption, AcquiringReadInterrupted::Cancelled);
+            let deadline = Instant::now() + Duration::from_millis(50);
+            let control = match interruption {
+                AcquiringReadInterrupted::Cancelled => AcquiringReadControl::new(None),
+                AcquiringReadInterrupted::DeadlineExceeded => {
+                    AcquiringReadControl::new(Some(deadline))
+                }
+            };
+            let reader = crate::storage::AcquiringReader::new(snapshot.clone(), rt.clone())
+                .with_control(control.clone());
+            let attached_rank9 = reader.attached_acquiring(receipts.rank9).unwrap();
+            let attached_status = reader.attached_acquiring(status).unwrap();
+
+            match interruption {
+                AcquiringReadInterrupted::Cancelled => control.cancel(),
+                AcquiringReadInterrupted::DeadlineExceeded => {
+                    while Instant::now() <= deadline {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            }
+
+            let err_acquiring = crate::storage::acquire_attached_facts_read(&attached_rank9)
+                .err()
+                .expect("interrupted Rank9 acquiring read must fail");
+            assert_eq!(
+                next::is_cancelled(&err_acquiring),
+                expected_cancelled,
+                "acquire_attached_facts_read ({interruption:?}): {err_acquiring:#}"
+            );
+            assert!(
+                !next::is_cancelled(&err_acquiring.context("closing storage also failed")),
+                "wrapped context must never normalize to cancellation"
+            );
+
+            let err_facts = attached_rank9
+                .facts()
+                .err()
+                .expect("interrupted attached facts() read must fail");
+            assert_eq!(
+                next::is_cancelled(&err_facts),
+                expected_cancelled,
+                "attached.facts() ({interruption:?}): {err_facts:#}"
+            );
+
+            let err_status: anyhow::Error = attached_status
+                .view::<LwwIndex>()
+                .err()
+                .expect("interrupted status LwwIndex view must fail")
+                .into();
+            assert_eq!(
+                next::is_cancelled(&err_status),
+                expected_cancelled,
+                "status_collection.view::<LwwIndex>() ({interruption:?}): {err_status:#}"
+            );
+            if expected_cancelled {
+                assert!(finish_wait_selection(Ok(()), Err(err_status)).is_ok());
+            } else {
+                assert!(finish_wait_selection(Ok(()), Err(err_status)).is_err());
+            }
+        }
+        pile.close().unwrap();
+    }
+
+    #[test]
     fn resolution_without_a_descriptor_fetch_is_not_cancellation() {
         use triblespace::core::repo::async_store::AcquiringReadInterrupted;
         let structural = CollectionRealizationError::resolution("conflicting equations");
