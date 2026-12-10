@@ -1146,7 +1146,8 @@ impl Session {
         let started = std::time::Instant::now();
         let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
         let backlog = crate::storage::underived(&reader, source, target)?;
-        let maintained = runtime.block_on(self.maintain_in(store, target, backlog, signer));
+        let maintained =
+            runtime.block_on(self.maintain_in(store, target, backlog, signer, || false));
         let after = AcquiringReader::new(store.snapshot()?, runtime.clone());
         let derived = Derived::observe(&after, source, target, backlog, started)?;
         maintained.with_context(|| format!("derive the WeMM index ({derived})"))?;
@@ -1157,14 +1158,18 @@ impl Session {
     /// `backlog` foundations derived with this session's model, the runtime
     /// installed around each poll (so whichever thread polls it computes
     /// with this model), and nothing counted or logged beyond the per
-    /// foundation progress lines. What [`Self::maintain`] and a maintenance
-    /// registration ([`declared::Registration`]) run.
+    /// foundation progress lines. After each foundation it derives, `stop`
+    /// is asked whether to end the call there, the rest left owed
+    /// (`maintain_until_with`); `|| false` derives the whole backlog. What
+    /// [`Self::maintain`] and a maintenance registration
+    /// ([`declared::Registration`]) run.
     pub fn maintain_in<'a, S>(
         &self,
         pile: &'a mut S,
         target: Target,
         backlog: usize,
         signer: &'a SigningKey,
+        stop: impl FnMut() -> bool + Send + 'a,
     ) -> Maintenance<'a, S>
     where
         S: Store + AsyncBlobStoreAcquire + Send,
@@ -1176,7 +1181,7 @@ impl Session {
         PROGRESS.with(|progress| progress.set((0, backlog)));
         Box::pin(InRuntime {
             runtime: Arc::clone(&self.runtime),
-            inner: Box::pin(pile.maintain_with::<Progress>(target, signer)),
+            inner: Box::pin(pile.maintain_until_with::<Progress>(target, signer, stop)),
         })
     }
 

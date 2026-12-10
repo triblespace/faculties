@@ -86,6 +86,15 @@ pub const DEFAULT_BIND_RETRY: Duration = Duration::from_secs(1800);
 /// is configured: a failing bind is never tried in a loop. The daemon also
 /// floors the interval at its poll interval ([`Config::floor_retry`]).
 pub const MIN_BIND_RETRY: Duration = Duration::from_secs(1);
+/// How long one maintenance call derives before it stops at the next
+/// foundation, counted from the call's start. A WeMM foundation takes
+/// seconds, so a call derives one; a backlog of cheap foundations is not
+/// paid for with one restart each. A restart reads every foundation of the
+/// source again, so its cost grows with the source. Over 2000 cheap
+/// foundations (debug build, Stars, 10 Dec 2026): one call took 13.4 s,
+/// this budget 18 passes in 52 s (2.9 s each), and one foundation per
+/// pass had not finished after 26 min.
+pub const DERIVE_BUDGET: Duration = Duration::from_secs(1);
 
 /// One model of [`MODELS_ENV`]: a root under a profile, in one model
 /// collection when one is named, else in any.
@@ -141,6 +150,8 @@ pub struct Config {
     pub max_bound: usize,
     pub models: Vec<Listed>,
     pub retry: Duration,
+    /// [`DERIVE_BUDGET`] unless a test says otherwise.
+    pub derive_budget: Duration,
 }
 
 impl Config {
@@ -215,6 +226,7 @@ impl Config {
             max_bound,
             models: listed,
             retry,
+            derive_budget: DERIVE_BUDGET,
         })
     }
 
@@ -257,14 +269,15 @@ impl Config {
     /// The line the declared mode starts with.
     pub fn describe(&self) -> String {
         format!(
-            "maintain: every WeMM index the pile's records name whose descriptor names one of {} ({MODELS_ENV}), each with that model; at most {} bound ({MAX_BOUND_ENV}), a failed bind retried after {} s ({BIND_RETRY_ENV}); nothing coordinates another maintainer on this host (an application's Driver) that lists the same model, which binds it too",
+            "maintain: every WeMM index the pile's records name whose descriptor names one of {} ({MODELS_ENV}), each with that model; at most {} bound ({MAX_BOUND_ENV}), a failed bind retried after {} s ({BIND_RETRY_ENV}); each index derives for {:.1} s at a time, then queries are answered; nothing coordinates another maintainer on this host (an application's Driver) that lists the same model, which binds it too",
             self.models
                 .iter()
                 .map(Listed::name)
                 .collect::<Vec<_>>()
                 .join(","),
             self.max_bound,
-            self.retry.as_secs()
+            self.retry.as_secs(),
+            self.derive_budget.as_secs_f64()
         )
     }
 }
@@ -311,7 +324,9 @@ pub trait Binder: Send {
         false
     }
     /// Maintain the index `target`, which lacks `backlog` foundations, with
-    /// `model`: the future derives them.
+    /// `model`: the future derives them, asking `stop` after each one it
+    /// derives whether to end there and leave the rest owed
+    /// (`maintain_until_with`).
     fn maintain<'a, S>(
         &self,
         model: &Self::Model,
@@ -319,6 +334,7 @@ pub trait Binder: Send {
         target: Target,
         backlog: usize,
         signer: &'a SigningKey,
+        stop: impl FnMut() -> bool + Send + 'a,
     ) -> Maintenance<'a, S>
     where
         S: Store + AsyncBlobStoreAcquire + Send;
@@ -389,11 +405,12 @@ impl Binder for SessionBinder {
         target: Target,
         backlog: usize,
         signer: &'a SigningKey,
+        stop: impl FnMut() -> bool + Send + 'a,
     ) -> Maintenance<'a, S>
     where
         S: Store + AsyncBlobStoreAcquire + Send,
     {
-        Session::maintain_in(model, pile, target, backlog, signer)
+        Session::maintain_in(model, pile, target, backlog, signer, stop)
     }
 
     fn embed_text(
@@ -475,6 +492,9 @@ struct State<B: Binder> {
     /// a bound model with work, and how many binds the pass has made.
     entitled: Vec<WemmIdentity>,
     binds: usize,
+    /// This pass: a maintenance call stopped with foundations still owed
+    /// ([`Registration::maintain`]), so the next pass is due at once.
+    stopped: bool,
 }
 
 /// The WeMM maintenance registration: runs the WeMM algorithm for every
@@ -531,6 +551,7 @@ impl<B: Binder> Registration<B> {
                 waiting: Vec::new(),
                 entitled: Vec::new(),
                 binds: 0,
+                stopped: false,
             }),
         }
     }
@@ -752,8 +773,18 @@ impl<B: Binder> Mappings for Registration<B> {
         state.passes += 1;
         state.groups.clear();
         state.wanted.clear();
-        state.entitled = std::mem::take(&mut state.waiting);
+        // A call that stopped last pass left its model a backlog under way.
+        // A model that waited then is not entitled to release it, or two
+        // models sharing one slot would swap binds at every foundation: it
+        // keeps waiting until that backlog is done, as it did when a pass
+        // derived a whole backlog.
+        if state.stopped {
+            state.entitled.clear();
+        } else {
+            state.entitled = std::mem::take(&mut state.waiting);
+        }
         state.binds = 0;
+        state.stopped = false;
         let mut declared = match declared_indexes(snapshot) {
             Ok(declared) => declared,
             Err(error) => {
@@ -845,7 +876,14 @@ impl<B: Binder> Mappings for Registration<B> {
     }
 
     /// Bind the index's model if it has work and is not bound (or say why
-    /// not), then derive its backlog with it.
+    /// not), then derive its backlog with it until [`DERIVE_BUDGET`] has
+    /// passed, and stop at the next foundation if more are owed. A
+    /// foundation can take seconds and a backlog hours, and the daemon
+    /// answers queries only between passes ([`Self::serve_queries`]), so a
+    /// call that stopped leaves the next pass due at once
+    /// ([`Mappings::due`]): a query waits for about the budget or one
+    /// foundation, whichever is longer, per index with work, and indexes
+    /// with work take turns. With WeMM's foundations a call derives one.
     fn maintain<'a, S>(
         &'a self,
         pile: &'a mut S,
@@ -889,11 +927,28 @@ impl<B: Binder> Mappings for Registration<B> {
             };
             let started = Instant::now();
             let (source, target) = opened?;
+            // Asked only when another foundation is owed: true means the
+            // call stopped with work left.
+            let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop = {
+                let stopped = stopped.clone();
+                let budget = self.config.derive_budget;
+                move || {
+                    let stop = started.elapsed() >= budget;
+                    if stop {
+                        stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    stop
+                }
+            };
             let future = self
                 .state()
                 .binder
-                .maintain(&model, &mut *pile, target, backlog, signer);
+                .maintain(&model, &mut *pile, target, backlog, signer, stop);
             let result = future.await;
+            if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                self.state().stopped = true;
+            }
             let after = pile
                 .snapshot()
                 .map_err(|e| resolution("observe the index", e))?;
@@ -919,7 +974,7 @@ impl<B: Binder> Mappings for Registration<B> {
     /// already due (it came while later models were maintained): the daemon
     /// then passes again at once, and that pass makes the attempt and pushes
     /// its next one forward by the interval. A model that waits for the next
-    /// pass is due now.
+    /// pass is due now, and so is the rest of a backlog a call stopped in.
     fn due(&self) -> Option<Instant> {
         let state = self.state();
         let retry = self.retry();
@@ -929,7 +984,7 @@ impl<B: Binder> Mappings for Registration<B> {
             .filter(|(identity, _)| state.wanted.contains(identity))
             .map(|(_, ended)| *ended + retry)
             .min();
-        if state.waiting.is_empty() {
+        if state.waiting.is_empty() && !state.stopped {
             failed
         } else {
             Some(failed.map_or_else(Instant::now, |failed| failed.min(Instant::now())))
