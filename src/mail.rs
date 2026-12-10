@@ -46,7 +46,11 @@ use crate::schemas::mail::{
     KIND_SMTP_ACCEPTANCE, KIND_WIRE_MESSAGE, LEGACY_KIND_MESSAGE, LEGACY_KIND_SPAM,
     RECIPE_RFC5322_V1,
 };
-use crate::secrets::SecretsSnapshot;
+use crate::secrets::{
+    item as secret_item,
+    schema::{field_role, field_text, item_field, KIND_ITEM, ROLE_PASSWORD, ROLE_USERNAME},
+    SecretsSnapshot,
+};
 
 pub type TextHandle = Inline<inlineencodings::Handle<blobencodings::UTF8String>>;
 pub type BytesHandle = Inline<inlineencodings::Handle<blobencodings::RawBytes>>;
@@ -1977,11 +1981,13 @@ where
     ))
 }
 
-/// Materialize one current account and open its exact referenced Secrets
-/// version with the pile's durable signing key.
+/// Materialize one current account and open its exact referenced structured
+/// Secrets Login item with the pile's durable signing key.
 ///
-/// The account schema stores one immutable secret id, so this path performs no
-/// name or “latest version” arbitration and has no password-identity fallback.
+/// The account schema stores one immutable Secrets item version id, so this
+/// path performs no name or “latest version” arbitration and has no
+/// password-identity fallback. Resolves typed `ROLE_PASSWORD` (required) and
+/// `ROLE_USERNAME` (optional, defaulting to the account configuration username).
 pub fn open_account<R, P>(
     mail_reader: &impl BlobStoreGet,
     mail_facts: &P,
@@ -1990,7 +1996,7 @@ pub fn open_account<R, P>(
     signing_key: &SigningKey,
 ) -> Result<OpenAccount>
 where
-    R: BlobStoreGet,
+    R: BlobStoreGet + Clone,
     P: TriblePattern,
 {
     let config_id = match account_head(mail_facts, anchor)? {
@@ -2001,7 +2007,9 @@ where
         }
     };
     let config = account_config(mail_facts, config_id)?;
-    let password = secrets.open(config.credential, signing_key)?;
+    let config_username = read_text(mail_reader, config.username)?;
+    let (username, password) =
+        open_account_credential(secrets, config.credential, config_username, signing_key)?;
     Ok(OpenAccount {
         anchor,
         config: config_id,
@@ -2012,10 +2020,97 @@ where
             .map(|handle| read_text(mail_reader, handle))
             .transpose()?,
         smtp_endpoint: read_text(mail_reader, config.smtp_endpoint)?,
-        username: read_text(mail_reader, config.username)?,
-        password: String::from_utf8(password).context("mailbox password is not UTF-8")?,
+        username,
+        password,
         enabled: config.enabled,
     })
+}
+
+fn open_account_credential<R: BlobStoreGet + Clone>(
+    secrets: &SecretsSnapshot<R>,
+    credential: Id,
+    config_username: String,
+    signing_key: &SigningKey,
+) -> Result<(String, String)> {
+    if !secrets.contains_item(credential) {
+        if secrets.contains(credential) {
+            bail!(
+                "mail account credential {credential:x} is a legacy raw secret; Mail requires a structured Secrets Login item"
+            );
+        }
+        if secrets.lag().is_current() {
+            bail!("Secrets Login item {credential:x} not found");
+        }
+        bail!(
+            "Secrets Login item {credential:x} not found in the Secrets view, which lags its source: {}",
+            secrets.lag()
+        );
+    }
+    let facts = secrets
+        .facts()
+        .ok_or_else(|| anyhow!("structured Secrets item {credential:x} is not resident"))?;
+    let items = secret_item::open(
+        secrets.store_snapshot().clone(),
+        facts,
+        credential,
+        signing_key,
+    )?;
+    let mut passwords = BTreeSet::new();
+    let mut usernames = BTreeSet::new();
+    let mut body_has_username = Vec::with_capacity(items.len());
+    for opened in &items {
+        let mut found_password = false;
+        for child in find!(
+            value: secret_item::PrivateText,
+            pattern!(opened.facts(), [
+                { metadata::tag: KIND_ITEM, item_field: _?field },
+                { _?field @ field_role: ROLE_PASSWORD, field_text: ?value },
+            ])
+        ) {
+            let bytes = opened.open_child(child)?;
+            let value =
+                std::str::from_utf8(&bytes.bytes).context("mailbox password is not UTF-8")?;
+            if value.is_empty() {
+                bail!("structured Secrets item {credential:x} has an empty password field");
+            }
+            passwords.insert(value.to_owned());
+            found_password = true;
+        }
+        if !found_password {
+            bail!("structured Secrets item {credential:x} has no password field");
+        }
+
+        let mut found_username = false;
+        for child in find!(
+            value: secret_item::PrivateText,
+            pattern!(opened.facts(), [
+                { metadata::tag: KIND_ITEM, item_field: _?field },
+                { _?field @ field_role: ROLE_USERNAME, field_text: ?value },
+            ])
+        ) {
+            let bytes = opened.open_child(child)?;
+            let value = std::str::from_utf8(&bytes.bytes)
+                .context("mailbox username is not UTF-8")?
+                .trim();
+            if !value.is_empty() {
+                usernames.insert(value.to_owned());
+                found_username = true;
+            }
+        }
+        body_has_username.push(found_username);
+    }
+    if passwords.len() != 1 {
+        bail!("structured Secrets item {credential:x} has conflicting password fields");
+    }
+    if usernames.len() > 1 || (!usernames.is_empty() && body_has_username.iter().any(|has| !*has)) {
+        bail!("structured Secrets item {credential:x} has conflicting username fields");
+    }
+    let password = passwords
+        .into_iter()
+        .next()
+        .expect("checked non-empty unique password set");
+    let username = usernames.into_iter().next().unwrap_or(config_username);
+    Ok((username, password))
 }
 
 fn normalized_mailboxes(
@@ -3024,6 +3119,44 @@ mod tests {
             pile.close().unwrap();
             secret
         }
+
+        fn add_login_item(
+            &self,
+            name: &str,
+            username: &str,
+            password: &str,
+            created_at: IntervalValue,
+        ) -> Id {
+            let signer = self.signer();
+            let mut pile = open_pile_strict_as(&self.pile, signer.verifying_key()).unwrap();
+            let collection = open_secrets_collection(&mut pile, signer.verifying_key()).unwrap();
+            let fields = [
+                secret_item::FieldInput {
+                    role: ROLE_USERNAME,
+                    label: None,
+                    value: secret_item::FieldValue::Text(username),
+                },
+                secret_item::FieldInput {
+                    role: ROLE_PASSWORD,
+                    label: None,
+                    value: secret_item::FieldValue::Text(password),
+                },
+            ];
+            let secret = secret_storage::add_item(
+                &mut pile,
+                &signer,
+                collection,
+                name,
+                secret_item::ItemInput {
+                    fields: &fields,
+                    attachments: &[],
+                },
+                created_at,
+            )
+            .unwrap();
+            pile.close().unwrap();
+            secret
+        }
     }
 
     fn add_person(fixture: &Fixture, person: Id) {
@@ -3041,7 +3174,8 @@ mod tests {
     }
 
     fn add_account(fixture: &Fixture, account_id: Id) -> (Id, Id) {
-        let credential_id = fixture.add_secret("mail/test", b"smtp-secret", at(3));
+        let credential_id =
+            fixture.add_login_item("mail/test", "sender@example.test", "smtp-secret", at(3));
         let mut fragment = Fragment::empty();
         let (config, config_id) = account_config_fragment(
             account_id,
@@ -3146,7 +3280,8 @@ mod tests {
     fn a_pop_era_configuration_stays_readable_without_an_imap_endpoint() {
         let fixture = Fixture::new();
         let account = id(96);
-        let credential = fixture.add_secret("mail/legacy", b"legacy-secret", at(4));
+        let credential =
+            fixture.add_login_item("mail/legacy", "legacy@example.test", "legacy-secret", at(4));
         let mut fragment = Fragment::empty();
         let record = AccountConfigRecord {
             id: account,
@@ -3495,9 +3630,9 @@ mod tests {
     }
 
     #[test]
-    fn opening_an_account_requires_utf8_mailbox_secret_bytes() {
+    fn opening_an_account_rejects_legacy_raw_secret_blob() {
         let fixture = Fixture::new();
-        let secret = fixture.add_secret("mail/non-utf8", &[0xff, 0xfe], at(4));
+        let secret = fixture.add_secret("mail/raw-legacy", b"raw-password", at(4));
         let account = id(85);
         let (config, _) = account_config_fragment(
             account,
@@ -3524,7 +3659,10 @@ mod tests {
             &fixture.signer(),
         )
         .unwrap_err();
-        assert!(format!("{error:#}").contains("not UTF-8"));
+        assert!(
+            format!("{error:#}").contains("legacy raw secret"),
+            "{error:#}"
+        );
     }
 
     #[test]
@@ -3554,8 +3692,170 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            format!("{error:#}").contains("no usable wrap for this signing key"),
+            format!("{error:#}").contains("no resident decryptable structured item")
+                || format!("{error:#}").contains("no usable wrap"),
             "{error:#}"
+        );
+    }
+
+    #[test]
+    fn open_account_resolves_structured_login_roles_and_rejects_missing_or_conflicting_fields() {
+        use crate::secrets::item::{FieldInput, FieldValue, ItemInput};
+        use crate::secrets::schema::ROLE_CUSTOM;
+
+        let fixture = Fixture::new();
+        let secrets = crate::secrets::Secrets::new(fixture.pile.clone(), Some(fixture.key.clone()));
+
+        let login_id = secrets
+            .add_item(
+                "Alice - Mail-Login",
+                ItemInput {
+                    fields: &[
+                        FieldInput {
+                            role: ROLE_USERNAME,
+                            label: None,
+                            value: FieldValue::Text("login-user@example.test"),
+                        },
+                        FieldInput {
+                            role: ROLE_PASSWORD,
+                            label: None,
+                            value: FieldValue::Text("login-pass-42"),
+                        },
+                        FieldInput {
+                            role: ROLE_CUSTOM,
+                            label: Some("server"),
+                            value: FieldValue::Text("imap.example.test"),
+                        },
+                    ],
+                    attachments: &[],
+                },
+            )
+            .unwrap();
+
+        let account = id(87);
+        let (config, _) = account_config_fragment(
+            account,
+            AccountConfigInput {
+                address: "alice@example.test".into(),
+                display_name: "Alice".into(),
+                imap_endpoint: "imap.example.test:993".into(),
+                smtp_endpoint: "smtp.example.test:465".into(),
+                username: "alice@example.test".into(),
+                credential: login_id,
+                enabled: true,
+                quiet: false,
+                predecessors: Vec::new(),
+            },
+        )
+        .unwrap();
+        fixture.publish(mail_schema::DEFAULT_SCOPE_ID, config);
+
+        let views = fixture.views();
+        assert!(!views.secrets.contains(login_id));
+        assert!(views.secrets.contains_item(login_id));
+        let opened = open_account(
+            &views.mail.reader,
+            &views.mail.facts,
+            &views.secrets,
+            account,
+            &fixture.signer(),
+        )
+        .unwrap();
+        assert_eq!(opened.username, "login-user@example.test");
+        assert_eq!(opened.password, "login-pass-42");
+
+        // Item without ROLE_PASSWORD fails clearly.
+        let no_pass_id = secrets
+            .add_item(
+                "No password",
+                ItemInput {
+                    fields: &[FieldInput {
+                        role: ROLE_USERNAME,
+                        label: None,
+                        value: FieldValue::Text("only-user"),
+                    }],
+                    attachments: &[],
+                },
+            )
+            .unwrap();
+        let account_no_pass = id(88);
+        let (config_no_pass, _) = account_config_fragment(
+            account_no_pass,
+            AccountConfigInput {
+                address: "nopass@example.test".into(),
+                display_name: "NoPass".into(),
+                imap_endpoint: "imap.example.test:993".into(),
+                smtp_endpoint: "smtp.example.test:465".into(),
+                username: "nopass@example.test".into(),
+                credential: no_pass_id,
+                enabled: true,
+                quiet: false,
+                predecessors: Vec::new(),
+            },
+        )
+        .unwrap();
+        fixture.publish(mail_schema::DEFAULT_SCOPE_ID, config_no_pass);
+        let views = fixture.views();
+        let err = open_account(
+            &views.mail.reader,
+            &views.mail.facts,
+            &views.secrets,
+            account_no_pass,
+            &fixture.signer(),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("no password field"), "{err:#}");
+
+        // Item with conflicting ROLE_PASSWORD values fails loudly.
+        let conflict_id = secrets
+            .add_item(
+                "Conflicting passwords",
+                ItemInput {
+                    fields: &[
+                        FieldInput {
+                            role: ROLE_PASSWORD,
+                            label: None,
+                            value: FieldValue::Text("first-pass"),
+                        },
+                        FieldInput {
+                            role: ROLE_PASSWORD,
+                            label: None,
+                            value: FieldValue::Text("second-pass"),
+                        },
+                    ],
+                    attachments: &[],
+                },
+            )
+            .unwrap();
+        let account_conflict = id(89);
+        let (config_conflict, _) = account_config_fragment(
+            account_conflict,
+            AccountConfigInput {
+                address: "conflict@example.test".into(),
+                display_name: "Conflict".into(),
+                imap_endpoint: "imap.example.test:993".into(),
+                smtp_endpoint: "smtp.example.test:465".into(),
+                username: "conflict@example.test".into(),
+                credential: conflict_id,
+                enabled: true,
+                quiet: false,
+                predecessors: Vec::new(),
+            },
+        )
+        .unwrap();
+        fixture.publish(mail_schema::DEFAULT_SCOPE_ID, config_conflict);
+        let views = fixture.views();
+        let err = open_account(
+            &views.mail.reader,
+            &views.mail.facts,
+            &views.secrets,
+            account_conflict,
+            &fixture.signer(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("conflicting password fields"),
+            "{err:#}"
         );
     }
 
