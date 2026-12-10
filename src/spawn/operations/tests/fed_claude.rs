@@ -262,8 +262,10 @@ fn a_fed_claude_mid_turn_reads_nothing_then_one_event_after_its_result() {
 
 /// The 10 Dec failure: 41 deliveries settled on a flush and never seen. A
 /// write is no delivery: news whose turn ended with no sign in the session's
-/// transcript stays held, and nothing more goes in. Once the transcript
-/// shows it presented and answered, it is delivered, and the next goes in.
+/// transcript is not delivered. It is offered again, each time with a new
+/// nonce, and after [`MAX_UNSEEN_OFFERS`] such turns in a row it is held:
+/// nothing more goes in. Once the transcript shows it presented and
+/// answered, it is delivered, and the next goes in.
 #[test]
 fn a_fed_claude_offer_without_transcript_evidence_stays_held() {
     let f = fixture();
@@ -275,17 +277,29 @@ fn a_fed_claude_offer_without_transcript_evidence_stays_held() {
     fake.wait_for(1);
     let (first, second) = (byte_id(31), byte_id(32));
     news.push(first, "News: the first message");
-    let texts = fake.wait_for(2);
-    assert!(texts[1].contains("the first message"), "{}", texts[1]);
-    // Its turn ends, and the transcript shows nothing of it.
-    news.push(second, "News: the second message");
+    // Each of its turns ends, and the transcript shows nothing of it.
+    let offers = MAX_UNSEEN_OFFERS as usize;
+    fake.wait_for(1 + offers);
     std::thread::sleep(Duration::from_millis(400));
-    assert_eq!(fake.texts().len(), 2, "held: nothing more goes in");
+    let texts = fake.texts();
+    assert_eq!(texts.len(), 1 + offers, "held after {offers}: {texts:?}");
+    for (n, text) in texts[1..].iter().enumerate() {
+        assert!(text.contains("the first message"), "{text}");
+        assert!(
+            !texts[1..n + 1].contains(text),
+            "a new nonce each time: {text}"
+        );
+    }
     let state = inbox_state(&f, &launched);
     assert!(!state.shown.contains(&first), "not delivered: {state:?}");
-    let offer = state.offer.clone().expect("one offer in flight");
+    assert_eq!(state.unseen, MAX_UNSEEN_OFFERS);
+    let offer = state.offer.clone().expect("the last offer is held");
     assert_eq!(offer.ids, [first]);
-    assert!(texts[1].contains(&offer.nonce), "{}", texts[1]);
+    let last = texts.last().unwrap().clone();
+    assert!(last.contains(&offer.nonce), "{last}");
+    news.push(second, "News: the second message");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(fake.texts().len(), 1 + offers, "held: nothing more goes in");
     // A receipt is not presentation either.
     std::fs::create_dir_all(fake.transcript.parent().unwrap()).unwrap();
     append_text(
@@ -293,12 +307,12 @@ fn a_fed_claude_offer_without_transcript_evidence_stays_held() {
         &format!(
             "{}\n{}\n",
             serde_json::json!({"type": "queue-operation", "operation": "enqueue",
-                "content": texts[1]}),
+                "content": last}),
             serde_json::json!({"type": "assistant", "message": {"content": []}}),
         ),
     );
     std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(fake.texts().len(), 2);
+    assert_eq!(fake.texts().len(), 1 + offers);
     assert!(!inbox_state(&f, &launched).shown.contains(&first));
     // The transcript shows it presented, then answered.
     append_text(
@@ -306,17 +320,18 @@ fn a_fed_claude_offer_without_transcript_evidence_stays_held() {
         &format!(
             "{}\n{}\n",
             serde_json::json!({"type": "user", "message": {"role": "user",
-                "content": [{"type": "text", "text": texts[1]}]}}),
+                "content": [{"type": "text", "text": last}]}}),
             serde_json::json!({"type": "assistant", "message": {"content": []}}),
         ),
     );
-    let texts = fake.wait_for(3);
+    let texts = fake.wait_for(2 + offers);
+    let next = texts.last().unwrap();
     assert!(
-        texts[2].contains("the second message") && !texts[2].contains("the first message"),
-        "{}",
-        texts[2]
+        next.contains("the second message") && !next.contains("the first message"),
+        "{next}"
     );
-    assert!(inbox_state(&f, &launched).shown.contains(&first));
+    let state = inbox_state(&f, &launched);
+    assert!(state.shown.contains(&first), "{state:?}");
     let (end, _) = fake.finish();
     assert_eq!(end, FeedEnd::Stopped);
 }
@@ -433,7 +448,7 @@ fn a_fed_claude_streams_and_has_no_inbox_hooks_and_a_parented_one_keeps_them() {
     );
     assert!(
         script.contains(&format!(
-            "feed {} --run {:x} --agent $$ --provider claude --context-percent 100 2>> ",
+            "feed {} --run {:x} --agent $$ --provider claude --context-percent 90 2>> ",
             launched.name, launched.run
         )),
         "{script}"

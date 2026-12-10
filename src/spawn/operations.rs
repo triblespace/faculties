@@ -1813,11 +1813,19 @@ struct InboxState {
     /// A fed Claude's news written and not yet seen presented in its
     /// session's transcript ([`ClaudeOffer`]): at most one.
     offer: Option<ClaudeOffer>,
+    /// News turns of a fed Claude in a row that ended with nothing in the
+    /// transcript showing their news presented ([`MAX_UNSEEN_OFFERS`]).
+    unseen: u32,
 }
 
-/// News written to a fed Claude, held until the session's transcript shows
-/// it presented ([`super::claude_feed::presented`]). Its items count as
-/// delivered only then; nothing more is written while it is held.
+/// How many news turns in a row a fed Claude's feeder lets end with no
+/// evidence that the news was presented, offering it again after each,
+/// before it holds the last offer until the transcript shows it.
+const MAX_UNSEEN_OFFERS: u32 = 3;
+
+/// News written to a fed Claude, in flight until the session's transcript
+/// shows it presented ([`super::claude_feed::presented`]). Its items count
+/// as delivered only then; nothing more is written while it is in flight.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct ClaudeOffer {
     ids: Vec<Id>,
@@ -1868,6 +1876,10 @@ impl InboxState {
                     transcript_at: offer["transcript_at"].as_u64().unwrap_or(0),
                 }),
             },
+            unseen: value["unseen"]
+                .as_u64()
+                .and_then(|unseen| u32::try_from(unseen).ok())
+                .unwrap_or(0),
         })
     }
 
@@ -1882,6 +1894,7 @@ impl InboxState {
                 "nonce": offer.nonce,
                 "transcript_at": offer.transcript_at,
             })),
+            "unseen": self.unseen,
         });
         format!("{value}\n")
     }
@@ -6315,20 +6328,46 @@ impl Spawn {
                         }
                     }
                     state.offer = None;
+                    state.unseen = 0;
                 })?;
                 claude.told_held = None;
             } else {
-                held = true;
-                if claude.told_held.as_deref() != Some(offer.nonce.as_str()) {
+                // Its turn ended, and nothing shows it was read: it is not
+                // delivered. Offered again it may come twice, which is cheap;
+                // lost, it is not. After MAX_UNSEEN_OFFERS such turns in a
+                // row the feeder holds it: a transcript it cannot read must
+                // not turn news into turns without end.
+                let unseen = self.with_inbox_state(name, run, |state| {
+                    if state.unseen < MAX_UNSEEN_OFFERS {
+                        state.unseen += 1;
+                        if state.unseen < MAX_UNSEEN_OFFERS {
+                            state.offer = None;
+                        }
+                    }
+                    state.unseen
+                })?;
+                if unseen < MAX_UNSEEN_OFFERS {
                     eprintln!(
                         "zooid feed {name}: the turn after news {} ended, and session {}'s \
-                         transcript does not show it presented; its {} item(s) stay held, not \
-                         delivered, and nothing more is written",
+                         transcript does not show it presented; its {} item(s) are offered again",
                         offer.nonce,
                         claude.session,
                         offer.ids.len()
                     );
-                    claude.told_held = Some(offer.nonce.clone());
+                } else {
+                    held = true;
+                    if claude.told_held.as_deref() != Some(offer.nonce.as_str()) {
+                        eprintln!(
+                            "zooid feed {name}: {unseen} news turns in a row ended with nothing \
+                             in session {}'s transcript showing them presented; news {} and its \
+                             {} item(s) stay held, not delivered, and nothing more is written \
+                             until the transcript shows it",
+                            claude.session,
+                            offer.nonce,
+                            offer.ids.len()
+                        );
+                        claude.told_held = Some(offer.nonce.clone());
+                    }
                 }
             }
         }

@@ -23,11 +23,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 
-/// The percent of the window at which a fed Claude context ends, when its
-/// declaration names none: as agy's ([`super::agy::COMPACT_AT`]), the whole
-/// window. Claude compacts before its window is full, and its first
-/// compaction ends the context as agy's does ([`Turns::compacted`]).
-pub const DEFAULT_CONTEXT_PERCENT: u8 = 100;
+/// The percent of the window past which a fed Claude's context ends after
+/// its turn, when nothing names another (agreed in goal 15b161d5 on
+/// 10 Dec 2026; 0.90 to 0.95 was proposed). Claude's own compaction, should
+/// it come first, ends the context too, as agy's does ([`Turns::compacted`]).
+pub const DEFAULT_CONTEXT_PERCENT: u8 = 90;
 
 /// One stream-json user message holding `text`, as a line.
 pub fn user_message(text: &str) -> String {
@@ -441,9 +441,9 @@ mod tests {
         assert!(!turns.over(90), "at the share is not past it");
         turns.occupancy = 901;
         assert!(turns.over(90));
-        assert!(!turns.over(DEFAULT_CONTEXT_PERCENT));
+        assert!(!turns.over(100));
         turns.compacted = true;
-        assert!(turns.over(DEFAULT_CONTEXT_PERCENT));
+        assert!(turns.over(100));
         assert!(!Turns::default().over(1), "no window known is not over");
     }
 
