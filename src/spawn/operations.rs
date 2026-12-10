@@ -10462,9 +10462,10 @@ mod tests {
         let f = fixture_rendering(renderer);
         let brief = "Plain brief.";
         let launched = f.spawn.run(&f.request(brief)).unwrap();
+        // A Claude zooid no node parents is fed: its news comes between turns.
         let expected = super::super::assemble_prompt(
             &format!("STUB-WAKE about {brief}"),
-            &super::super::preamble(&launched.name, "agent-cc", false, false, false, None),
+            &super::super::preamble(&launched.name, "agent-cc", false, true, false, None),
             brief,
         );
         assert_eq!(prompt_of(&f, 0), expected);
