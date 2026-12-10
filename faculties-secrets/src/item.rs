@@ -95,6 +95,19 @@ pub struct LaidOutField<'a> {
     pub concealed: bool,
 }
 
+pub(crate) fn prepare_laid_out_using(
+    public_label: &str,
+    fields: &[LaidOutField<'_>],
+    created_at: IntervalValue,
+    finish: impl FnOnce(ItemKey, Bundle<Encrypted<SimpleArchive>>) -> Result<SealedVersion>,
+) -> Result<SealedVersion> {
+    let fields: Vec<_> = fields
+        .iter()
+        .map(|laid| (&laid.field, Some((laid.ordinal, laid.concealed))))
+        .collect();
+    prepare_fields(public_label, &fields, &[], created_at, finish)
+}
+
 /// [`prepare`] for fields that carry their order and concealment, such as
 /// the item that fulfils a request. Readers that do not know the two private
 /// attributes still read the same field relation.
@@ -105,11 +118,7 @@ pub fn prepare_laid_out(
     created_at: IntervalValue,
     delivery: crate::record::Delivery,
 ) -> Result<SealedVersion> {
-    let fields: Vec<_> = fields
-        .iter()
-        .map(|laid| (&laid.field, Some((laid.ordinal, laid.concealed))))
-        .collect();
-    prepare_fields(public_label, &fields, &[], created_at, |key, bundle| {
+    prepare_laid_out_using(public_label, fields, created_at, |key, bundle| {
         super::resource::seal_item_bundle(signer, public_label, key, bundle, created_at, delivery)
     })
 }

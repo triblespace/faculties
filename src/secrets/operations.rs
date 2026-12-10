@@ -1338,6 +1338,62 @@ impl Secrets {
         })
     }
 
+    /// Save one request as a user-protected structured item (no node wrap),
+    /// with the fact that it fulfils the request in the same commit.
+    pub fn request_fulfil_protected(
+        &self,
+        request: Id,
+        expected_fields: &[Id],
+        values: &[secrets::request::ProvidedValue<'_>],
+        added: &[secrets::request::AddedField<'_>],
+        by: Option<Id>,
+        protection: Protection<'_>,
+    ) -> Result<secret_storage::Fulfilment> {
+        let workspace = self
+            .storage
+            .selected_workspace()
+            .map(|workspace| workspace.id);
+        self.storage().with_store(|pile, signer, runtime| {
+            let collection = self.storage.open_secrets_collection(
+                pile,
+                signer.verifying_key(),
+                runtime,
+                true,
+            )?;
+            let fulfilment = secret_storage::fulfil_request_protected(
+                pile,
+                signer,
+                collection,
+                |pile| acquiring_snapshot(pile, collection, signer, runtime, false),
+                request,
+                workspace,
+                expected_fields,
+                values,
+                added,
+                by,
+                clock::point_now()?,
+                protection,
+            )?;
+            if !fulfilment.reused {
+                drop(
+                    runtime
+                        .block_on(crate::storage::ensure_downstream(
+                            pile,
+                            collection.source(),
+                            signer,
+                        ))
+                        .with_context(|| {
+                            format!(
+                                "Protected request {request:x} was fulfilled by item {:x}, but ensuring its views failed",
+                                fulfilment.items[0]
+                            )
+                        })?,
+                );
+            }
+            Ok(fulfilment)
+        })
+    }
+
     /// Durably decline one open request. Dismissing a form writes nothing.
     pub fn request_decline(&self, request: Id, by: Option<Id>) -> Result<()> {
         self.storage().with_store(|pile, signer, runtime| {
@@ -2395,6 +2451,139 @@ mod tests {
         );
         let bodies = secrets.open_item(saved.items[0]).unwrap();
         assert_eq!(bodies.len(), 1);
+        drop(signer);
+    }
+
+    #[test]
+    fn a_protected_request_fulfilment_requires_unlock_and_recovers_all_fields() {
+        use secrets::request::{AddedField, FieldKind, ProvidedValue, RequestedField};
+        let directory = tempfile::TempDir::new().unwrap();
+        let path = directory.path().join("requests-protected.pile");
+        std::fs::File::create(&path).unwrap();
+        let signer = crate::storage::initialize_signer(&path, None).unwrap();
+        let plain_secrets = Secrets::new(path.clone(), None);
+        let requester = Id::from_hex("11111111111111111111111111111111").unwrap();
+        let recipient = Id::from_hex("22222222222222222222222222222222").unwrap();
+        let request = plain_secrets
+            .request_declare(
+                "Synthetic protected token",
+                "A synthetic fixture asks for a protected item.",
+                requester,
+                recipient,
+                &[RequestedField {
+                    name: "API token",
+                    kind: FieldKind::CustomSecret,
+                    required: true,
+                }],
+            )
+            .unwrap();
+        let form = plain_secrets.request_form(request).unwrap();
+        let shown: Vec<Id> = form.fields.iter().map(|field| field.id).collect();
+        let values = [ProvidedValue {
+            field: form.fields[0].id,
+            value: "SYNTHETIC-PRIVATE-protected-faculty-token",
+        }];
+        let added = [AddedField {
+            name: "Region",
+            kind: FieldKind::CustomText,
+            value: "SYNTHETIC-PRIVATE-protected-region",
+        }];
+        let saved = plain_secrets
+            .request_fulfil_protected(
+                request,
+                &shown,
+                &values,
+                &added,
+                Some(recipient),
+                Protection {
+                    password: b"SYNTHETIC-PRIVATE-faculty-pass",
+                    device: None,
+                },
+            )
+            .unwrap();
+        assert!(!saved.reused);
+        assert_eq!(saved.delivered, 0);
+        assert_eq!(saved.items.len(), 1);
+        let item = saved.items[0];
+        assert!(plain_secrets
+            .requests_pending(recipient)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            plain_secrets.request_form(request).unwrap().fulfilled_by,
+            vec![item]
+        );
+
+        // Listing selectors succeeds without unlocking; opening body fails without unlocker.
+        let bodies = plain_secrets.open_item(item).unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert!(plain_secrets.open_item_body(item, bodies[0]).is_err());
+
+        // With the passphrase unlocker, both requested and added fields decrypt cleanly.
+        let storage = crate::storage::Storage::shared_local(path.clone(), None)
+            .with_protected_access(std::sync::Arc::new(|access| {
+                access.unlock_password(b"SYNTHETIC-PRIVATE-faculty-pass")
+            }));
+        let unlocked_secrets = Secrets::with_storage(storage);
+        let facts = unlocked_secrets.open_item_body(item, bodies[0]).unwrap();
+        let mut pairs: Vec<(String, String)> = find!(
+            (name: secrets::item::PrivateText, value: secrets::item::PrivateText),
+            pattern!(&facts, [{
+                secrets::schema::private_name: ?name,
+                secrets::schema::field_text: ?value
+            }])
+        )
+        .map(|(name, value)| {
+            let n = String::from_utf8(
+                unlocked_secrets
+                    .open_item_child(item, bodies[0], name)
+                    .unwrap()
+                    .bytes
+                    .to_vec(),
+            )
+            .unwrap();
+            let v = String::from_utf8(
+                unlocked_secrets
+                    .open_item_child(item, bodies[0], value)
+                    .unwrap()
+                    .bytes
+                    .to_vec(),
+            )
+            .unwrap();
+            (n, v)
+        })
+        .collect();
+        pairs.sort();
+        assert_eq!(
+            pairs,
+            vec![
+                (
+                    "API token".to_owned(),
+                    "SYNTHETIC-PRIVATE-protected-faculty-token".to_owned()
+                ),
+                (
+                    "Region".to_owned(),
+                    "SYNTHETIC-PRIVATE-protected-region".to_owned()
+                ),
+            ]
+        );
+
+        // Retry reuses without creating a second item.
+        let again = plain_secrets
+            .request_fulfil_protected(
+                request,
+                &shown,
+                &values,
+                &[],
+                Some(recipient),
+                Protection {
+                    password: b"other",
+                    device: None,
+                },
+            )
+            .unwrap();
+        assert!(again.reused);
+        assert_eq!(again.items, vec![item]);
         drop(signer);
     }
 }
