@@ -74,7 +74,7 @@ enum Command {
         #[arg(long, value_name = "URL", requires = "http_listen")]
         http_origin: Vec<String>,
     },
-    /// Keep the WeMM indexes of Memory, Knowledge, Files, Mail and Teams derived: bind the model
+    /// Keep the WeMM indexes of Memory, Knowledge, Files, Mail, Teams and Discord derived: bind the model
     /// once, derive every commit that has no rows, and again whenever the pile
     /// grows. Prints a line for an index only when a pass derived something
     /// or left something missing. Exits 0 when a compaction replaces the
@@ -254,7 +254,10 @@ fn maintain(pile: PathBuf, key: Option<PathBuf>, poll: u64) -> Result<()> {
         std::env::var_os("FACULTIES_WORKSPACE").is_none(),
         "faculties maintain does not support workspace selection; unset FACULTIES_WORKSPACE to use its explicit model bootstrap"
     );
-    use faculties::{files::Files, knowledge::Knowledge, mail::Mail, memory::Memory, teams::Teams};
+    use faculties::{
+        discord::Discord, files::Files, knowledge::Knowledge, mail::Mail, memory::Memory,
+        teams::Teams,
+    };
 
     let storage = faculties::storage::Storage::shared(pile.clone(), key);
     let memory = Memory::with_storage(storage.clone());
@@ -262,6 +265,7 @@ fn maintain(pile: PathBuf, key: Option<PathBuf>, poll: u64) -> Result<()> {
     let files = Files::with_storage(storage.clone());
     let mail = Mail::with_storage(storage.clone());
     let teams = Teams::with_storage(storage.clone());
+    let discord = Discord::with_storage(storage.clone());
     let session = faculties::wemm::Session::from_env(&pile)?;
     // Off unless WEMM_PROBE_DIR names a directory (faculties::wemm::probe).
     session.start_probe_from_env()?;
@@ -286,6 +290,7 @@ fn maintain(pile: PathBuf, key: Option<PathBuf>, poll: u64) -> Result<()> {
             report("files", files.derive_wemm(&session).context("files")?);
             report("mail", mail.derive_wemm(&session).context("mail")?);
             report("teams", teams.derive_wemm(&session).context("teams")?);
+            report("discord", discord.derive_wemm(&session).context("discord")?);
             Ok(None)
         },
         || {

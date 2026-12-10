@@ -3127,6 +3127,7 @@ mod tests {
     const PARCEL_SUBJECT: &str = "Your order has shipped";
     const PARCEL_BODY: &str = "Tracking number 0042, arriving Thursday.";
     const TEAMS_SHIP_BODY: &str = "Shipment 0042 left the depot";
+    const DISCORD_SHIP_BODY: &str = "Courier dropped box 0099 at reception";
 
     /// The axis a synthetic row of `content` lies on.
     fn axis(content: &[u8]) -> usize {
@@ -3163,6 +3164,7 @@ mod tests {
             "tax receipts" => Ok(unit(axis(TAXES))),
             "where is my package" => Ok(unit(axis(PARCEL_SUBJECT.as_bytes()))),
             "did the delivery leave" => Ok(unit(axis(TEAMS_SHIP_BODY.as_bytes()))),
+            "did the courier arrive" => Ok(unit(axis(DISCORD_SHIP_BODY.as_bytes()))),
             text if text.starts_with("too long") => Err("the text exceeds the token limit".into()),
             text => Ok(unit(text.len() % 4096)),
         }
@@ -3687,6 +3689,122 @@ mod tests {
         maintainer.join().unwrap();
         assert!(found.notes.is_empty(), "{:?}", found.notes);
         assert_eq!(found.value[0].message, "msg-ship");
+        assert!(
+            (found.value[0].score.unwrap() - 1.0).abs() < 0.01,
+            "{:?}",
+            found.value
+        );
+        assert!(
+            found.value[1..].iter().all(|hit| hit.score.unwrap() < 0.5),
+            "{:?}",
+            found.value
+        );
+        fixture.storage.close().unwrap();
+    }
+
+    /// `discord similar --text` finds a live Discord message by meaning,
+    /// excluding superseded pre-edit bodies, through the resident maintainer
+    /// without loading a model in this process.
+    #[test]
+    fn discord_similar_ranks_live_messages_by_meaning_without_loading_a_model() {
+        if !isolated("discord_similar_ranks_live_messages_by_meaning_without_loading_a_model") {
+            return;
+        }
+        use crate::discord::{channel_fragment, message_anchor_fragment, user_fragment, Discord};
+        use crate::schemas::archive::archive;
+        use crate::schemas::discord::discord as schema;
+        use triblespace::core::metadata;
+        use triblespace::prelude::inlineencodings::NsTAIInterval;
+        use triblespace::prelude::TryToInline;
+
+        let fixture = fixture();
+        let _env = fixture.env();
+        let point = |secs: f64| -> Inline<NsTAIInterval> {
+            let ep = hifitime::Epoch::from_unix_seconds(1_700_000_000.0 + secs);
+            (ep, ep).try_to_inline().unwrap()
+        };
+        let make = |msg: &str, body: &str, created: f64, edited: Option<f64>| {
+            let mut f = message_anchor_fragment(msg).unwrap();
+            let anchor = f.root().unwrap();
+            let ch = channel_fragment("100000000000000010").unwrap();
+            let ch_id = ch.root().unwrap();
+            f += ch;
+            let u = user_fragment("100000000000000001").unwrap();
+            let u_id = u.root().unwrap();
+            f += u;
+            f += entity! { _ @
+                metadata::tag: schema::kind_user_profile,
+                schema::user: u_id,
+                archive::author_name: "Alice".to_owned(),
+            };
+            f += entity! { _ @
+                metadata::tag: archive::kind_message,
+                schema::message: anchor,
+                schema::channel: ch_id,
+                archive::author: u_id,
+                archive::content: body.to_owned(),
+                metadata::created_at: point(created),
+                archive::edited_at?: edited.map(point),
+            };
+            f
+        };
+
+        let mut frag = make("300000000000000001", DISCORD_SHIP_BODY, 1.0, None);
+        // Superseded pre-edit body that shares the target text must NOT match after edit.
+        frag += make("300000000000000002", DISCORD_SHIP_BODY, 2.0, None);
+        frag += make(
+            "300000000000000002",
+            "Shall we meet for lunch on Friday?",
+            2.0,
+            Some(9.0),
+        );
+        fixture
+            .storage
+            .with_store(|store, signer, runtime| {
+                let col = fixture.storage.open_collection_write(
+                    store,
+                    crate::schemas::discord::DEFAULT_SCOPE_ID,
+                    signer.verifying_key(),
+                    runtime,
+                )?;
+                store.commit(col, signer, frag)?;
+                runtime.block_on(crate::storage::ensure_downstream(store, col, signer))?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .unwrap();
+        assert_ne!(
+            axis(DISCORD_SHIP_BODY.as_bytes()),
+            axis(b"Shall we meet for lunch on Friday?")
+        );
+        seed_synthetic_wemm(
+            &fixture.storage,
+            fixture.identity,
+            vec![(
+                crate::schemas::discord::DEFAULT_SCOPE_ID,
+                crate::discord::index::text_attributes().to_vec(),
+            )],
+        );
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let maintainer = {
+            let (storage, stop) = (fixture.storage.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    serve_once(&storage);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+        };
+        let discord = Discord::with_storage(fixture.storage.clone());
+        let found = forbid_in_process_load(|| {
+            resident::with_wait(Duration::from_secs(20), || {
+                discord.similar(None, "did the courier arrive", 5)
+            })
+        })
+        .unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        maintainer.join().unwrap();
+        assert!(found.notes.is_empty(), "{:?}", found.notes);
+        assert_eq!(found.value[0].message, "300000000000000001");
         assert!(
             (found.value[0].score.unwrap() - 1.0).abs() < 0.01,
             "{:?}",

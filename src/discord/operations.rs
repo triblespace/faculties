@@ -704,6 +704,68 @@ impl Discord {
         self.storage()
             .with_session_read(|session| read_history(&session.view(), &options))
     }
+    /// Search live Discord messages: ranked BM25 words, or with `literal`
+    /// case-insensitive substring matching backed by trigram covers.
+    pub fn search(
+        &self,
+        channel_id: Option<&str>,
+        query: &str,
+        literal: bool,
+        limit: usize,
+    ) -> Result<crate::storage::Noted<Vec<super::index::SearchHit>>> {
+        self.storage
+            .scope(|storage| super::index::search(storage, channel_id, query, literal, limit))
+    }
+    /// Ranked BM25 word search as one source of universal `search`.
+    pub fn search_hits(
+        &self,
+        query: &str,
+    ) -> Result<crate::search::SourceRead<super::index::SearchHit>> {
+        self.storage
+            .scope(|storage| super::index::search_hits(storage, query))
+    }
+    /// Register and bring Discord's Word and Trigram BM25 covers up to date.
+    pub fn index(&self) -> Result<[usize; 2]> {
+        self.storage.scope(super::index::index)
+    }
+    /// Live Discord messages ranked by meaning to `text` (WeMM), embedded by
+    /// the resident `faculties maintain` without loading a model here.
+    #[cfg(feature = "wemm")]
+    pub fn similar(
+        &self,
+        channel_id: Option<&str>,
+        text: &str,
+        limit: usize,
+    ) -> Result<crate::storage::Noted<Vec<super::index::SearchHit>>> {
+        anyhow::ensure!(!text.trim().is_empty(), "discord similar requires a query");
+        self.storage.require_ambient_models("discord similar")?;
+        let asked =
+            crate::wemm::Asked::text(&self.storage, text, crate::wemm::resident::SIMILAR_WAIT)?;
+        self.storage.scope(|storage| {
+            super::index::similar(
+                storage,
+                crate::wemm::Scorer::Asked(&asked),
+                channel_id,
+                text,
+                limit,
+            )
+        })
+    }
+    #[cfg(not(feature = "wemm"))]
+    pub fn similar(
+        &self,
+        _channel_id: Option<&str>,
+        _text: &str,
+        _limit: usize,
+    ) -> Result<crate::storage::Noted<Vec<super::index::SearchHit>>> {
+        anyhow::bail!("discord similar requires the wemm feature")
+    }
+    /// Derive missing WeMM rows for Discord message bodies (`faculties maintain`).
+    #[cfg(feature = "wemm")]
+    pub fn derive_wemm(&self, session: &crate::wemm::Session) -> Result<crate::wemm::Derived> {
+        self.storage
+            .scope(|storage| super::index::derive_wemm(storage, session))
+    }
     /// Pull one complete forward interval plus bounded recent edits, optionally for every visible channel.
     /// Per-channel failures in an all-visible pull are retained explicitly in the report.
     pub fn pull(&self, options: PullOptions) -> Result<PullReport> {

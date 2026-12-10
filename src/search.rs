@@ -1,5 +1,5 @@
-//! One lexical request over the caller's Knowledge, Memory, Files, Mail and
-//! Teams bindings.
+//! One lexical request over the caller's Knowledge, Memory, Files, Mail,
+//! Teams and Discord bindings.
 //!
 //! Results are request-local projections, not a second catalog. Each source
 //! observes its own frozen view; this is not an atomic cross-source snapshot.
@@ -93,6 +93,7 @@ pub enum Hit {
     Files(crate::files::operations::SearchHit),
     Mail(crate::mail::index::SearchHit),
     Teams(crate::teams::index::SearchHit),
+    Discord(crate::discord::index::SearchHit),
 }
 
 /// Native operation arguments, scoped by the enclosing collection/workspace.
@@ -113,6 +114,11 @@ pub enum OpenTarget {
     Mail { message: String },
     #[serde(rename = "teams_read")]
     Teams { chat_id: String, message_id: String },
+    #[serde(rename = "discord_read")]
+    Discord {
+        channel_id: String,
+        message_id: String,
+    },
 }
 
 impl Search {
@@ -129,6 +135,7 @@ impl Search {
             let files = crate::files::Files::with_storage(storage.clone());
             let mail = crate::mail::Mail::with_storage(storage.clone());
             let teams = crate::teams::Teams::with_storage(storage.clone());
+            let discord = crate::discord::Discord::with_storage(storage.clone());
             let sources = vec![
                 source(
                     storage,
@@ -174,6 +181,15 @@ impl Search {
                     options.limit_per_source,
                     || teams.search_hits(options.query),
                     Hit::Teams,
+                ),
+                source(
+                    storage,
+                    crate::schemas::discord::DEFAULT_SCOPE_ID,
+                    "discord",
+                    "bm25_word_message_content_live",
+                    options.limit_per_source,
+                    || discord.search_hits(options.query),
+                    Hit::Discord,
                 ),
             ];
             Ok(Report {

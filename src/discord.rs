@@ -21,6 +21,7 @@ pub mod cli;
 pub mod gateway;
 #[cfg(feature = "discord-hearing")]
 pub mod hearing;
+pub mod index;
 pub mod intake;
 pub mod live;
 pub mod mcp;

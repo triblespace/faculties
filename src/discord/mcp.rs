@@ -26,7 +26,14 @@ const TOOLS: &[Tool] = &[
         input_schema: r#"{"type":"object","properties":{"channel_id":{"type":"string"},"persona":{"type":"string","description":"Whose periods to end: a Relations label, alias or id."}},"required":["channel_id","persona"],"additionalProperties":false}"# },
     Tool { name: "discord_exclusive_status", description: "List every exclusive voice notification period, active or ended: whom it notifies, start and end (end records included), and how many lines discord live published in it.",
         input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"# },
+    Tool { name: "discord_search", description: "Search resident live Discord messages by BM25 word tokens, or case-insensitive substring when literal is true (backed by attached BM25/trigram covers). Includes text messages, exclusive voice messages, and spoken utterance transcripts; excludes superseded pre-edit versions and empty presence notices. No network access.",
+        input_schema: r#"{"type":"object","properties":{"query":{"type":"string","minLength":1},"channel_id":{"type":"string","description":"Optional Discord channel snowflake to restrict hits to."},"literal":{"type":"boolean","default":false},"limit":{"type":"integer","minimum":0,"default":20,"description":"Maximum hits (0 = unlimited)."}},"required":["query"],"additionalProperties":false}"# },
+    Tool { name: "discord_similar", description: "Rank resident live Discord messages by meaning to a text in the WeMM space. Scores are reconstructed cosines, not calibrated relevance. Requires the wemm build; the query is embedded by the resident `faculties maintain` (this process loads no model) and that maintainer derives the rows in the background; a partial index says so.",
+        input_schema: r#"{"type":"object","properties":{"text":{"type":"string","minLength":1},"channel_id":{"type":"string","description":"Optional Discord channel snowflake to restrict hits to."},"limit":{"type":"integer","minimum":1,"default":10}},"required":["text"],"additionalProperties":false}"# },
 ];
+fn similar_limit() -> usize {
+    10
+}
 fn limit() -> usize {
     20
 }
@@ -162,6 +169,24 @@ struct ExclusiveEnd {
     channel_id: String,
     persona: String,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Search {
+    query: String,
+    channel_id: Option<String>,
+    #[serde(default)]
+    literal: bool,
+    #[serde(default = "limit")]
+    limit: usize,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Similar {
+    text: String,
+    channel_id: Option<String>,
+    #[serde(default = "similar_limit")]
+    limit: usize,
+}
 
 #[derive(Clone, Debug)]
 pub struct Discord {
@@ -289,6 +314,38 @@ impl Faculty for Discord {
                 let _: Empty = decode_arguments(arguments)?;
                 let (periods, notes) = self.operations.exclusive_voice_periods()?;
                 render::exclusive_voice(&periods, &notes, None, out)
+            }
+            "discord_search" => {
+                let args: Search = decode_arguments(arguments)?;
+                if args.query.trim().is_empty() {
+                    return Err(invalid_arguments("query must be non-empty"));
+                }
+                if let Some(channel_id) = &args.channel_id {
+                    super::validate_snowflake(channel_id).map_err(invalid_arguments)?;
+                }
+                let read = self.operations.search(
+                    args.channel_id.as_deref(),
+                    &args.query,
+                    args.literal,
+                    args.limit,
+                )?;
+                render::search(&read, out)
+            }
+            "discord_similar" => {
+                let args: Similar = decode_arguments(arguments)?;
+                if args.text.trim().is_empty() {
+                    return Err(invalid_arguments("text must be non-empty"));
+                }
+                if args.limit == 0 {
+                    return Err(invalid_arguments("limit must be at least 1"));
+                }
+                if let Some(channel_id) = &args.channel_id {
+                    super::validate_snowflake(channel_id).map_err(invalid_arguments)?;
+                }
+                let read =
+                    self.operations
+                        .similar(args.channel_id.as_deref(), &args.text, args.limit)?;
+                render::search(&read, out)
             }
             _ => bail!("unknown Discord MCP tool {name:?}"),
         }

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(version = crate::GIT_VERSION, name = "search",
-    about = "Query Knowledge, Memory, Files, Mail and Teams with explicit per-source lexical results")]
+    about = "Query Knowledge, Memory, Files, Mail, Teams and Discord with explicit per-source lexical results")]
 pub struct Cli {
     #[command(flatten)]
     workspace: crate::cli_workspace::WorkspaceArgs,

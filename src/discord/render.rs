@@ -445,3 +445,31 @@ pub fn exclusive_voice(
          same for every reader",
     )
 }
+
+pub fn search(
+    hits: &crate::storage::Noted<Vec<super::index::SearchHit>>,
+    out: &mut Out<'_>,
+) -> Result<()> {
+    out.notes(&hits.notes)?;
+    if hits.value.is_empty() {
+        return out.line("No matching Discord messages.");
+    }
+    for hit in &hits.value {
+        let score = hit
+            .score
+            .map(|value| format!(" (score {value:.3})"))
+            .unwrap_or_default();
+        out.line(format!(
+            "[{}] #{} id={} {}: {}{score}",
+            hit.created_at, hit.channel, hit.message, hit.author, hit.content
+        ))?;
+    }
+    Ok(())
+}
+
+pub fn indexed(docs: [usize; 2], out: &mut Out<'_>) -> Result<()> {
+    out.line(format!(
+        "Indexed Discord: {} word document(s), {} trigram document(s).",
+        docs[0], docs[1]
+    ))
+}

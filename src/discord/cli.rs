@@ -226,6 +226,34 @@ enum CommandMode {
         #[arg(long)]
         descending: bool,
     },
+    /// Search live Discord messages already in the pile (ranked BM25 words, or
+    /// literal case-insensitive substring backed by trigrams).
+    Search {
+        query: String,
+        /// Restrict results to one channel id (global Discord snowflake).
+        #[arg(long)]
+        channel_id: Option<String>,
+        /// Match the query as a literal case-insensitive substring backed by trigrams.
+        #[arg(long)]
+        literal: bool,
+        /// Maximum number of hits to return (0 = no limit).
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Rank live Discord messages by meaning to a text (WeMM over message bodies).
+    /// The resident `faculties maintain` embeds the query and derives rows.
+    Similar {
+        #[arg(long)]
+        text: String,
+        /// Restrict results to one channel id (global Discord snowflake).
+        #[arg(long)]
+        channel_id: Option<String>,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Register Discord's BM25 search covers and bring them up to date over
+    /// what the pile holds; later Discord commits keep them current.
+    Index,
     /// Pull one complete forward interval plus a bounded recent window.
     Pull {
         /// Channel id (global Discord snowflake). If omitted, poll every
@@ -446,6 +474,24 @@ pub fn execute(mut cli: Cli, out: &mut Out<'_>) -> Result<()> {
             read.validate()?;
             render::history(&operations.read(read)?, out)
         }
+        CommandMode::Search {
+            query,
+            channel_id,
+            literal,
+            limit,
+        } => render::search(
+            &operations.search(channel_id.as_deref(), &query, literal, limit)?,
+            out,
+        ),
+        CommandMode::Similar {
+            text,
+            channel_id,
+            limit,
+        } => render::search(
+            &operations.similar(channel_id.as_deref(), &text, limit)?,
+            out,
+        ),
+        CommandMode::Index => render::indexed(operations.index()?, out),
         CommandMode::Pull {
             channel_id,
             fetch_limit,

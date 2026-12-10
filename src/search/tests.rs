@@ -16,6 +16,7 @@ const MEMORY: Id = crate::schemas::memory::DEFAULT_SCOPE_ID;
 const FILES: Id = crate::schemas::files::DEFAULT_SCOPE_ID;
 const MAIL: Id = crate::schemas::mail::DEFAULT_SCOPE_ID;
 const TEAMS: Id = crate::schemas::teams::DEFAULT_SCOPE_ID;
+const DISCORD: Id = crate::schemas::discord::DEFAULT_SCOPE_ID;
 
 struct Fixture {
     directory: tempfile::TempDir,
@@ -34,7 +35,7 @@ impl Fixture {
         let owner = Storage::shared_local(pile, Some(key));
         let routes = owner
             .with_store(|store, signer, _| {
-                [KNOWLEDGE, MEMORY, FILES, MAIL, TEAMS]
+                [KNOWLEDGE, MEMORY, FILES, MAIL, TEAMS, DISCORD]
                     .into_iter()
                     .map(|scope| {
                         let collection = store.collection(
@@ -214,7 +215,7 @@ fn exact_workspace_routes_and_method_labels_need_no_models() {
         .unwrap();
     let storage = fixture.pin();
     let workspace = storage.selected_workspace().unwrap().id;
-    assert_eq!(storage.collection_routes().unwrap().len(), 5);
+    assert_eq!(storage.collection_routes().unwrap().len(), 6);
     let report = Search::with_storage(storage)
         .query(Options {
             query: "needle",
@@ -720,7 +721,7 @@ fn mail_answers_by_words_and_opens_the_message() {
     fixture.mail(2, "Weekly report", "Nothing new this week.");
 
     let report = fixture.query("march invoice", DEFAULT_LIMIT);
-    assert_eq!(report.sources.len(), 5);
+    assert_eq!(report.sources.len(), 6);
     let mail = &report.sources[3];
     assert_eq!(mail.role, "mail");
     assert!(
@@ -902,7 +903,7 @@ fn teams_answers_by_words_and_excludes_deleted_and_superseded_bodies() {
 
     // Before `teams index`, universal search reports Teams unavailable while Memory answers.
     let before = fixture.query("quarterly invoice", DEFAULT_LIMIT);
-    assert_eq!(before.sources.len(), 5);
+    assert_eq!(before.sources.len(), 6);
     let teams_before = &before.sources[4];
     assert_eq!(teams_before.role, "teams");
     assert!(
@@ -956,4 +957,184 @@ fn teams_answers_by_words_and_excludes_deleted_and_superseded_bodies() {
     assert!(short_lit.notes.is_empty(), "{:?}", short_lit.notes);
     assert_eq!(short_lit.value.len(), 1);
     assert_eq!(short_lit.value[0].message, "msg-edited");
+}
+
+#[test]
+fn discord_answers_by_words_and_excludes_superseded_edits_and_presence() {
+    use crate::schemas::archive::archive;
+    use crate::schemas::discord::discord as schema;
+    use triblespace::prelude::inlineencodings::NsTAIInterval;
+    use triblespace::prelude::TryToInline;
+
+    let fixture = Fixture::new();
+    fixture.memory("quarterly invoice reminder in memory");
+
+    let point = |secs: f64| -> Inline<NsTAIInterval> {
+        let ep = hifitime::Epoch::from_unix_seconds(1_700_000_000.0 + secs);
+        (ep, ep).try_to_inline().unwrap()
+    };
+    let channel_a = "100000000000000010";
+    let channel_b = "100000000000000020";
+    let user_a = "100000000000000001";
+    let user_b = "100000000000000002";
+
+    let build_msg = |ch: &str,
+                     msg: &str,
+                     user: &str,
+                     name: &str,
+                     body: &str,
+                     created: f64,
+                     edited: Option<f64>| {
+        let mut f = crate::discord::message_anchor_fragment(msg).unwrap();
+        let anchor = f.root().unwrap();
+        let ch_f = crate::discord::channel_fragment(ch).unwrap();
+        let ch_id = ch_f.root().unwrap();
+        f += ch_f;
+        let u_f = crate::discord::user_fragment(user).unwrap();
+        let u_id = u_f.root().unwrap();
+        f += u_f;
+        f += entity! { _ @
+            metadata::tag: schema::kind_user_profile,
+            schema::user: u_id,
+            archive::author_name: name.to_owned(),
+        };
+        f += entity! { _ @
+            metadata::tag: archive::kind_message,
+            schema::message: anchor,
+            schema::channel: ch_id,
+            archive::author: u_id,
+            archive::content: body.to_owned(),
+            metadata::created_at: point(created),
+            archive::edited_at?: edited.map(point),
+        };
+        f
+    };
+
+    // Message 1: live message matching "quarterly invoice" in channel_a.
+    let mut frag = build_msg(
+        channel_a,
+        "200000000000000001",
+        user_a,
+        "Alice",
+        "Quarterly invoice approved for December",
+        1.0,
+        None,
+    );
+    // Message 2: originally mentions "quarterly invoice", then edited to unrelated text.
+    frag += build_msg(
+        channel_a,
+        "200000000000000002",
+        user_b,
+        "Bob",
+        "Quarterly invoice draft superseded",
+        2.0,
+        None,
+    );
+    frag += build_msg(
+        channel_a,
+        "200000000000000002",
+        user_b,
+        "Bob",
+        "Weekly sync moved to Thursday",
+        2.0,
+        Some(10.0),
+    );
+    // Message 3: voice utterance transcript in channel_b (no Discord snowflake).
+    frag += crate::discord::utterance_fragment(
+        channel_b,
+        user_a,
+        point(3.0),
+        "Quarterly invoice spoken transcript",
+        None,
+        None,
+    )
+    .unwrap();
+    // Message 4: voice presence notice (empty content, must never surface).
+    frag += crate::discord::presence_fragment(
+        channel_b,
+        user_b,
+        Some("Bob"),
+        crate::discord::Presence::Joined,
+        point(4.0),
+    )
+    .unwrap();
+    fixture.publish(DISCORD, frag);
+
+    // Before `discord index`, universal search reports Discord unavailable while Memory answers.
+    let before = fixture.query("quarterly invoice", DEFAULT_LIMIT);
+    assert_eq!(before.sources.len(), 6);
+    let discord_before = &before.sources[5];
+    assert_eq!(discord_before.role, "discord");
+    assert!(
+        matches!(&discord_before.outcome,
+            Outcome::Unavailable { message } if message.contains("Discord search index")),
+        "{:?}",
+        discord_before.outcome
+    );
+    assert_eq!(answered(&before.sources[1]).1, 1);
+
+    // Index Discord and re-query: live text message + voice utterance match; superseded pre-edit does not!
+    let [word_docs, trigram_docs] = crate::discord::index::index(&fixture.selected).unwrap();
+    assert!(word_docs >= 4 && trigram_docs >= 4);
+
+    let after = fixture.query("quarterly invoice", DEFAULT_LIMIT);
+    let discord_after = &after.sources[5];
+    assert_eq!(discord_after.method, "bm25_word_message_content_live");
+    assert_eq!(
+        discord_after.collection,
+        Some(hex::encode(fixture.routes[&DISCORD].raw))
+    );
+    let (hits, total, truncated) = answered(discord_after);
+    assert_eq!((total, truncated), (2, false));
+    let mut channels_seen: BTreeSet<&str> = BTreeSet::new();
+    let mut saw_snowflake = false;
+    let mut saw_utterance = false;
+    for h in hits {
+        let Hit::Discord(hit) = h else {
+            panic!("not a Discord reading: {h:?}");
+        };
+        assert!(!hit.content.contains("superseded"), "{hit:?}");
+        channels_seen.insert(hit.channel.as_str());
+        if hit.message == "200000000000000001" {
+            saw_snowflake = true;
+            assert_eq!(hit.author, "Alice");
+            assert_eq!(
+                hit.open,
+                OpenTarget::Discord {
+                    channel_id: channel_a.to_owned(),
+                    message_id: "200000000000000001".to_owned(),
+                }
+            );
+        } else {
+            saw_utterance = true;
+            assert_eq!(hit.channel, channel_b);
+            assert_eq!(hit.message.len(), 32);
+        }
+    }
+    assert!(saw_snowflake && saw_utterance);
+    assert_eq!(channels_seen, BTreeSet::from([channel_a, channel_b]));
+    let json = after.json().unwrap();
+    assert!(json.contains(r#""operation": "discord_read""#), "{json}");
+    assert!(json.contains(r#""kind": "discord""#), "{json}");
+
+    // Channel filter restricts ranked hits to one channel.
+    let discord_ops = crate::discord::Discord::with_storage(fixture.selected.clone());
+    let ch_only = discord_ops
+        .search(Some(channel_a), "quarterly invoice", false, 10)
+        .unwrap();
+    assert!(ch_only.notes.is_empty(), "{:?}", ch_only.notes);
+    assert_eq!(ch_only.value.len(), 1);
+    assert_eq!(ch_only.value[0].message, "200000000000000001");
+
+    // Literal trigram search + short 2-char literal fallback (excludes superseded & presence).
+    let lit = discord_ops.search(None, "thursday", true, 10).unwrap();
+    assert!(lit.notes.is_empty(), "{:?}", lit.notes);
+    assert_eq!(lit.value.len(), 1);
+    assert_eq!(lit.value[0].message, "200000000000000002");
+    assert!(lit.value[0].score.is_none());
+
+    let short_lit = discord_ops.search(None, "to", true, 10).unwrap();
+    assert!(short_lit.notes.is_empty(), "{:?}", short_lit.notes);
+    assert_eq!(short_lit.value.len(), 1);
+    assert_eq!(short_lit.value[0].message, "200000000000000002");
 }
