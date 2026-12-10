@@ -79,7 +79,7 @@ use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
 use triblespace::core::blob::Blob;
 use triblespace::core::collection::{
     Collection, CollectionHandle, CollectionOperationError, CollectionRealizationError,
-    CollectionSnapshotExt, CollectionStoreExt, DeriveMapping, Maintenance,
+    CollectionSnapshotExt, CollectionStoreExt, DeriveMapping,
 };
 use triblespace::core::inline::encodings::UnknownInline;
 use triblespace::core::repo::async_store::AsyncBlobStoreAcquire;
@@ -1146,8 +1146,13 @@ impl Session {
         let started = std::time::Instant::now();
         let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
         let backlog = crate::storage::underived(&reader, source, target)?;
-        let maintained =
-            runtime.block_on(self.maintain_in(store, target, backlog, signer, || false));
+        let maintained = runtime.block_on(self.maintain_in(
+            store,
+            target,
+            backlog,
+            signer,
+            triblespace::core::budget::Budget::Full,
+        ));
         let after = AcquiringReader::new(store.snapshot()?, runtime.clone());
         let derived = Derived::observe(&after, source, target, backlog, started)?;
         maintained.with_context(|| format!("derive the WeMM index ({derived})"))?;
@@ -1158,9 +1163,9 @@ impl Session {
     /// `backlog` foundations derived with this session's model, the runtime
     /// installed around each poll (so whichever thread polls it computes
     /// with this model), and nothing counted or logged beyond the per
-    /// foundation progress lines. After each foundation it derives, `stop`
-    /// is asked whether to end the call there, the rest left owed
-    /// (`maintain_until_with`); `|| false` derives the whole backlog. What
+    /// foundation progress lines. `budget` bounds the call
+    /// (`maintain_limited_with`): the rest is left owed and the call
+    /// reports `Partial`; `Full` derives the whole backlog. What
     /// [`Self::maintain`] and a maintenance registration
     /// ([`declared::Registration`]) run.
     pub fn maintain_in<'a, S>(
@@ -1169,8 +1174,8 @@ impl Session {
         target: Target,
         backlog: usize,
         signer: &'a SigningKey,
-        stop: impl FnMut() -> bool + Send + 'a,
-    ) -> Maintenance<'a, S>
+        budget: triblespace::core::budget::Budget,
+    ) -> Derivation<'a, S>
     where
         S: Store + AsyncBlobStoreAcquire + Send,
     {
@@ -1181,7 +1186,7 @@ impl Session {
         PROGRESS.with(|progress| progress.set((0, backlog)));
         Box::pin(InRuntime {
             runtime: Arc::clone(&self.runtime),
-            inner: Box::pin(pile.maintain_until_with::<Progress>(target, signer, stop)),
+            inner: Box::pin(pile.maintain_limited_with::<Progress>(target, signer, budget)),
         })
     }
 
@@ -1449,6 +1454,23 @@ impl Drop for Session {
 
 /// A future polled with a WeMM runtime installed in this thread's slot for
 /// the duration of each poll, and removed between polls.
+/// A bounded derivation of a WeMM index: the snapshot after it, and whether
+/// its budget left foundations owed.
+pub type Derivation<'a, S> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = std::result::Result<
+                    (
+                        <S as triblespace::core::repo::SnapshotSource>::Snapshot,
+                        triblespace::core::budget::Progress,
+                    ),
+                    CollectionRealizationError,
+                >,
+            > + Send
+            + 'a,
+    >,
+>;
+
 struct InRuntime<F> {
     runtime: Arc<Mutex<WemmRuntime>>,
     inner: std::pin::Pin<Box<F>>,

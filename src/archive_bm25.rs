@@ -401,7 +401,7 @@ mod tests {
                 &frozen,
                 target,
                 &signer,
-                triblespace::core::collection::AttachmentLimit::SourceBytes(
+                triblespace::core::budget::Budget::SourceBytes(
                     crate::archive_collection::SEARCH_BUILD_BUDGET,
                 ),
             )
@@ -438,7 +438,7 @@ mod tests {
                 &reader,
                 target,
                 &signer,
-                triblespace::core::collection::AttachmentLimit::SourceBytes(
+                triblespace::core::budget::Budget::SourceBytes(
                     crate::archive_collection::SEARCH_BUILD_BUDGET,
                 ),
             )

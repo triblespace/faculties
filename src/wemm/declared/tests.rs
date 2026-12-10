@@ -124,8 +124,8 @@ impl Binder for TestBinder {
         target: Target,
         _backlog: usize,
         signer: &'a SigningKey,
-        stop: impl FnMut() -> bool + Send + 'a,
-    ) -> Maintenance<'a, S>
+        budget: Budget,
+    ) -> Derivation<'a, S>
     where
         S: Store + AsyncBlobStoreAcquire + Send,
     {
@@ -133,7 +133,7 @@ impl Binder for TestBinder {
         let (log, model) = (self.log.clone(), *model);
         let inner = WithBound {
             model,
-            inner: Box::pin(pile.maintain_until_with::<StandIn>(target, signer, stop)),
+            inner: Box::pin(pile.maintain_limited_with::<StandIn>(target, signer, budget)),
         };
         Box::pin(async move {
             let after = inner.await?;
@@ -454,7 +454,7 @@ fn an_index_is_not_derived_under_another_model() {
     fixture
         .storage
         .with_store(|store, signer, runtime| {
-            Ok(runtime.block_on(binder.maintain(&other, store, index, 2, signer, || false))?)
+            Ok(runtime.block_on(binder.maintain(&other, store, index, 2, signer, Budget::Full))?)
         })
         .unwrap();
     assert_eq!(fixture.missing(index), 2);
