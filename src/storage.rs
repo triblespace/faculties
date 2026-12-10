@@ -1458,8 +1458,7 @@ pub fn acquire_facts_read<R: StoreRead>(
 pub fn acquire_attached_facts_read<R: StoreRead>(
     attached: &AttachedSnapshot<R, Rank9AcceleratedSuccinctArchiveBlob>,
 ) -> Result<AttachedRead<FactArchive>> {
-    succinctarchive_union::read_attached_acquiring(attached)
-        .context("acquire the selected Rank9 facts")
+    Ok(succinctarchive_union::read_attached_acquiring(attached)?)
 }
 
 /// An answer read over what is here, with the notes of what the read could
@@ -1599,10 +1598,7 @@ pub fn unread_handles_note(
 pub fn acquire_attached_facts<R: StoreRead>(
     attached: &AttachedSnapshot<R, Rank9AcceleratedSuccinctArchiveBlob>,
 ) -> Result<FactArchive> {
-    require_complete_attached_read(
-        succinctarchive_union::read_attached_acquiring(attached)
-            .context("acquire the selected Rank9 facts")?,
-    )
+    require_complete_attached_read(succinctarchive_union::read_attached_acquiring(attached)?)
 }
 
 /// Extract an operational value only when every selected foundation was read.
@@ -1726,8 +1722,7 @@ pub fn attached_facts_read<R>(
 where
     R: StoreRead,
 {
-    succinctarchive_union::read_attached(attached)
-        .map_err(|error| anyhow!("read the attached Rank9 facts: {error}"))
+    Ok(succinctarchive_union::read_attached(attached)?)
 }
 
 /// Settle one read-path upkeep result: what upkeep could not do is the

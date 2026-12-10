@@ -8,7 +8,12 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use triblespace::core::collection::CollectionDescriptorError;
+use triblespace::core::blob::encodings::succinctarchive::SuccinctArchiveError;
+use triblespace::core::collection::lww_register::LwwRegisterError;
+use triblespace::core::collection::succinctarchive_union::{
+    Rank9AcceleratedViewError, ReadAttachedError,
+};
+use triblespace::core::collection::{CollectionDescriptorError, TryFromCoverError};
 use triblespace::core::repo::async_store::{AcquiringReadControl, AcquiringReadInterrupted};
 use triblespace::core::repo::ReadFailure;
 
@@ -103,12 +108,22 @@ pub(super) fn is_cancelled(error: &anyhow::Error) -> bool {
     } else if let Some(snapshot) = error.downcast_ref::<WaitSnapshotError>() {
         error = snapshot.0.as_ref();
     } else if let Some(resolution) = error.downcast_ref::<CollectionRealizationError>() {
+        if let CollectionRealizationError::Storage { source, .. } = resolution {
+            return is_read_failure_cancelled(source.as_ref());
+        }
         return descriptor_fetch_interruption(resolution).is_some_and(|interrupted| {
             matches!(
                 interrupted.downcast_ref::<AcquiringReadInterrupted>(),
                 Some(AcquiringReadInterrupted::Cancelled)
             )
         });
+    } else if let Some(attached) = error.downcast_ref::<ReadAttachedError>() {
+        return std::error::Error::source(attached).is_some_and(|cause| {
+            is_cover_fetch_cancelled::<Rank9AcceleratedViewError>(cause)
+                || is_cover_fetch_cancelled::<SuccinctArchiveError>(cause)
+        });
+    } else if is_cover_fetch_cancelled::<LwwRegisterError>(error) {
+        return true;
     }
     if let Some(borrow) = error.downcast_ref::<BorrowError>() {
         let Some(cause) = std::error::Error::source(borrow) else {
@@ -120,6 +135,30 @@ pub(super) fn is_cancelled(error: &anyhow::Error) -> bool {
         error.downcast_ref::<AcquiringReadInterrupted>(),
         Some(AcquiringReadInterrupted::Cancelled)
     )
+}
+
+fn is_read_failure_cancelled(error: &(dyn std::error::Error + 'static)) -> bool {
+    let Some(failure) = error.downcast_ref::<ReadFailure>() else {
+        return false;
+    };
+    matches!(
+        std::error::Error::source(failure)
+            .and_then(|cause| cause.downcast_ref::<AcquiringReadInterrupted>()),
+        Some(AcquiringReadInterrupted::Cancelled)
+    )
+}
+
+fn is_cover_fetch_cancelled<V: std::error::Error + 'static>(
+    error: &(dyn std::error::Error + 'static),
+) -> bool {
+    let Some(cover) = error.downcast_ref::<TryFromCoverError<ReadFailure, V>>() else {
+        return false;
+    };
+    match cover {
+        TryFromCoverError::DescriptorGet { source, .. }
+        | TryFromCoverError::MemberGet { source, .. } => is_read_failure_cancelled(source),
+        TryFromCoverError::InvalidDescriptor { .. } | TryFromCoverError::View(_) => false,
+    }
 }
 
 /// The nested selection's own descriptor fetch, interrupted by its control:
