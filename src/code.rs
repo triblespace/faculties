@@ -76,8 +76,8 @@ use triblespace::prelude::inlineencodings::LineLocation;
 use triblespace::prelude::*;
 
 use crate::schemas::code::{
-    attrs, ItemKind, Language, Visibility, EXTRACTOR_RUST_SYN_V1, EXTRACTOR_RUST_SYN_V1_LAW,
-    EXTRACTOR_RUST_SYN_V1_NAME, KIND_ITEM, KIND_PLACEMENT, KIND_REF_MARK, KIND_SCAN, KIND_UNIT,
+    attrs, ItemKind, Language, Visibility, EXTRACTOR_RUST_SYN_V2, EXTRACTOR_RUST_SYN_V2_LAW,
+    EXTRACTOR_RUST_SYN_V2_NAME, KIND_ITEM, KIND_PLACEMENT, KIND_REF_MARK, KIND_SCAN, KIND_UNIT,
 };
 
 pub use crate::schemas::code::DEFAULT_SCOPE_ID;
@@ -123,9 +123,9 @@ pub fn span_parts(span: SpanValue) -> (u64, u64, u64, u64) {
 /// every item identity in it.
 pub fn law_fragment() -> Fragment {
     let mut fragment = Fragment::empty();
-    let law = fragment.put::<blobencodings::UTF8String, _>(EXTRACTOR_RUST_SYN_V1_LAW.to_owned());
-    let name = fragment.put::<blobencodings::UTF8String, _>(EXTRACTOR_RUST_SYN_V1_NAME.to_owned());
-    fragment += entity! { ExclusiveId::force_ref(&EXTRACTOR_RUST_SYN_V1) @
+    let law = fragment.put::<blobencodings::UTF8String, _>(EXTRACTOR_RUST_SYN_V2_LAW.to_owned());
+    let name = fragment.put::<blobencodings::UTF8String, _>(EXTRACTOR_RUST_SYN_V2_NAME.to_owned());
+    fragment += entity! { ExclusiveId::force_ref(&EXTRACTOR_RUST_SYN_V2) @
         metadata::name: name,
         metadata::description: law,
     };
@@ -207,9 +207,27 @@ pub fn scan_annotation(scan: Id, observed_at: IntervalValue, mode: &str) -> Frag
     fragment += entity! { ExclusiveId::force_ref(&scan) @
         metadata::created_at: observed_at,
         metadata::description: mode,
-        attrs::extractor: &EXTRACTOR_RUST_SYN_V1,
+        attrs::extractor: &EXTRACTOR_RUST_SYN_V2,
     };
     fragment
+}
+
+/// Mark an existing scan as also covered by the current extraction law,
+/// without stamping a duplicate `created_at`.
+pub fn scan_extractor_mark(scan: Id) -> Fragment {
+    entity! { ExclusiveId::force_ref(&scan) @ attrs::extractor: &EXTRACTOR_RUST_SYN_V2 }
+}
+
+/// Extractor law name handles recorded on `scan`.
+pub fn scan_extractor_names<P: TriblePattern + ?Sized>(facts: &P, scan: Id) -> Vec<TextHandle> {
+    find!(
+        name: TextHandle,
+        pattern!(facts, [
+            { scan @ attrs::extractor: _?law },
+            { _?law @ metadata::name: ?name },
+        ])
+    )
+    .collect()
 }
 
 /// One unit, its items and their placements, as one independently derivable
@@ -261,6 +279,7 @@ pub fn unit_fragment(
         attrs::doc?: doc,
         attrs::parse_error?: parse_error,
         attrs::import_root*: import_roots,
+        attrs::extractor: &EXTRACTOR_RUST_SYN_V2,
     };
 
     // Placement ids, by item index, so a child can name its enclosing
@@ -291,6 +310,16 @@ pub fn unit_fragment(
             .iter()
             .map(|mention| text_handle(mention))
             .collect();
+        let field_types: Vec<TextHandle> = declaration
+            .field_types
+            .iter()
+            .map(|ty| fragment.put::<blobencodings::UTF8String, _>(ty.clone()))
+            .collect();
+        let alias_types: Vec<TextHandle> = declaration
+            .alias_types
+            .iter()
+            .map(|ty| fragment.put::<blobencodings::UTF8String, _>(ty.clone()))
+            .collect();
 
         fragment += entity! { ExclusiveId::force_ref(&item) @
             attrs::kind: declaration.kind.name(),
@@ -299,6 +328,8 @@ pub fn unit_fragment(
             attrs::doc?: doc,
             attrs::signature?: signature,
             attrs::mentions*: mentions,
+            attrs::field_type*: field_types,
+            attrs::alias_type*: alias_types,
         };
 
         let range: SpanValue = declaration.span.to_inline();

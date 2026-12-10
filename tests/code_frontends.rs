@@ -127,7 +127,7 @@ fn the_cli_and_the_rust_api_answer_the_same_question() {
     assert!(rendered.contains("src/lattice.rs"), "{rendered}");
     // Every read carries the revisions it was true at.
     assert!(rendered.contains("searched"), "{rendered}");
-    assert!(rendered.contains("extractor rust-syn-v1"), "{rendered}");
+    assert!(rendered.contains("extractor rust-syn-v2"), "{rendered}");
 }
 
 #[test]

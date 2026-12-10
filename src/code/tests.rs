@@ -22,6 +22,8 @@ fn fixture() -> (TribleSet, Id, Id, Id) {
             mentions: ["cubecl".to_owned(), "cubecl::wgpu".to_owned()]
                 .into_iter()
                 .collect(),
+            field_types: Default::default(),
+            alias_types: Default::default(),
             span: (380, 0, 402, 1),
             parent: None,
         }],
@@ -151,6 +153,8 @@ fn byte_identical_declarations_in_two_files_are_one_item_with_two_placements() {
         doc: None,
         visibility: crate::schemas::code::Visibility::Private,
         mentions: ["u8".to_owned()].into_iter().collect(),
+        field_types: Default::default(),
+        alias_types: Default::default(),
         span: (237, 0, 240, 1),
         parent: None,
     };
@@ -245,6 +249,8 @@ fn a_moved_file_is_a_different_unit_but_the_same_items() {
             doc: None,
             visibility: crate::schemas::code::Visibility::Private,
             mentions: Default::default(),
+            field_types: Default::default(),
+            alias_types: Default::default(),
             span: (1, 0, 1, 12),
             parent: None,
         }],
@@ -355,6 +361,8 @@ fn swapping_a_derived_id_for_a_fresh_one_breaks_only_idempotence() {
             doc: None,
             visibility: crate::schemas::code::Visibility::Private,
             mentions: Default::default(),
+            field_types: Default::default(),
+            alias_types: Default::default(),
             span: (1, 0, 1, 12),
             parent: None,
         }],
