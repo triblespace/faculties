@@ -12,8 +12,8 @@
 //!   paths absent) the selected scan satisfies;
 //! - references: the same `binds` relation, inverted, restricted the same way.
 //!
-//! Nothing here parses a file or runs the resolver; [`resolve::RESOLUTIONS`]
-//! is the counter the tests read to prove it. A scan that carries no
+//! Nothing here parses a file or runs the resolver; [`resolve::resolutions`]
+//! is the per-thread counter the tests read to prove it. A scan that carries no
 //! coverage mark for the resolution law is refused by name rather than
 //! answered as "no bindings".
 

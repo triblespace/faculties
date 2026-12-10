@@ -21,12 +21,11 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 
 #[path = "support/code_git.rs"]
 mod code_git;
 
-use faculties::code::navigate::resolve::{Resolver, RESOLUTIONS};
+use faculties::code::navigate::resolve::{resolutions, Resolver};
 use faculties::code::navigate::{Bound, Selection};
 use faculties::code::operations::{Code, Filter, IngestOptions, RepoIngest, Revision};
 use faculties::storage::initialize_signer;
@@ -462,7 +461,7 @@ fn incremental_equals_fresh_and_clean_at_every_revision() {
         let clean = Pile::new();
         clean.ingest(&checkout.repo, false);
 
-        let before = RESOLUTIONS.load(Ordering::SeqCst);
+        let before = resolutions();
         let seen_incremental = observations(&incremental, &files, &checkout.commit, None);
         let seen_fresh = observations(&fresh, &files, &checkout.commit, None);
         let names = declared(&files);
@@ -475,11 +474,7 @@ fn incremental_equals_fresh_and_clean_at_every_revision() {
         );
         let history_only = differences(&seen_incremental, &normalised).len();
         history_artifacts += history_only;
-        assert_eq!(
-            RESOLUTIONS.load(Ordering::SeqCst),
-            before,
-            "{label}: a query resolved"
-        );
+        assert_eq!(resolutions(), before, "{label}: a query resolved");
         assert!(!seen_incremental.is_empty());
         let against_fresh = differences(&seen_incremental, &seen_fresh);
         assert!(
@@ -680,7 +675,7 @@ fn real_tree_incremental_against_fresh() {
         repo: Some("faculties".to_owned()),
         revision: Revision::parse(Some(&format!("faculties@{last_commit}"))),
     };
-    let before = RESOLUTIONS.load(Ordering::SeqCst);
+    let before = resolutions();
     let started = std::time::Instant::now();
     let mut seen: Vec<BTreeMap<String, String>> = Vec::new();
     for (_, pile, _) in &piles {
@@ -695,11 +690,7 @@ fn real_tree_incremental_against_fresh() {
                 .collect(),
         );
     }
-    assert_eq!(
-        RESOLUTIONS.load(Ordering::SeqCst),
-        before,
-        "a query resolved"
-    );
+    assert_eq!(resolutions(), before, "a query resolved");
     let answered = seen[0]
         .values()
         .filter(|text| text.contains("\nanswer "))
@@ -1221,4 +1212,61 @@ fn multiple_occurrences_at_one_position_surface_both_answers_and_preserve_refs()
             "refs must include both distinct agreeing occurrences at the position"
         );
     }
+}
+
+#[test]
+fn parallel_thread_resolution_does_not_perturb_query_count() {
+    let files = base();
+    let checkout = checkout(0, &files);
+    let pile = Pile::new();
+    pile.ingest(&checkout.repo, false);
+
+    // Positive control: resolving on this thread moves this thread's count.
+    let mut local_sources: std::collections::HashMap<String, String> = files
+        .iter()
+        .map(|(path, text)| ((*path).to_owned(), text.clone()))
+        .collect();
+    let mut local_resolver = Resolver::new(&mut local_sources);
+    let local_occs = local_resolver.occurrences("src/caller.rs").unwrap();
+    assert!(!local_occs.is_empty());
+    let local_before = resolutions();
+    let _ = local_resolver.resolve(&local_occs[0]);
+    assert!(
+        resolutions() > local_before,
+        "local resolve must advance the counter"
+    );
+
+    // Regression: resolving on a sibling thread during our query must not move
+    // our thread's resolution count (goal 29f85bad).
+    let start_query = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let done_resolve = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let bg_start = std::sync::Arc::clone(&start_query);
+    let bg_done = std::sync::Arc::clone(&done_resolve);
+    let bg_files: std::collections::HashMap<String, String> = files
+        .iter()
+        .map(|(path, text)| ((*path).to_owned(), text.clone()))
+        .collect();
+    let handle = std::thread::spawn(move || {
+        let mut sources = bg_files;
+        let mut resolver = Resolver::new(&mut sources);
+        let occs = resolver.occurrences("src/caller.rs").unwrap();
+        bg_start.wait();
+        for occ in &occs {
+            let _ = resolver.resolve(occ);
+        }
+        bg_done.wait();
+    });
+
+    let before = resolutions();
+    start_query.wait();
+    let seen = observations(&pile, &files, &checkout.commit, None);
+    done_resolve.wait();
+    let after = resolutions();
+    handle.join().unwrap();
+
+    assert!(!seen.is_empty());
+    assert_eq!(
+        after, before,
+        "concurrent resolution on another thread perturbed this thread's query resolution count"
+    );
 }
