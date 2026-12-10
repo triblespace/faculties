@@ -21,12 +21,11 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 
 #[path = "support/code_git.rs"]
 mod code_git;
 
-use faculties::code::navigate::resolve::{Resolver, RESOLUTIONS};
+use faculties::code::navigate::resolve::{resolutions, Resolver};
 use faculties::code::navigate::{Bound, Selection};
 use faculties::code::operations::{Code, Filter, IngestOptions, RepoIngest, Revision};
 use faculties::storage::initialize_signer;
@@ -462,7 +461,7 @@ fn incremental_equals_fresh_and_clean_at_every_revision() {
         let clean = Pile::new();
         clean.ingest(&checkout.repo, false);
 
-        let before = RESOLUTIONS.load(Ordering::SeqCst);
+        let before = resolutions();
         let seen_incremental = observations(&incremental, &files, &checkout.commit, None);
         let seen_fresh = observations(&fresh, &files, &checkout.commit, None);
         let names = declared(&files);
@@ -475,11 +474,7 @@ fn incremental_equals_fresh_and_clean_at_every_revision() {
         );
         let history_only = differences(&seen_incremental, &normalised).len();
         history_artifacts += history_only;
-        assert_eq!(
-            RESOLUTIONS.load(Ordering::SeqCst),
-            before,
-            "{label}: a query resolved"
-        );
+        assert_eq!(resolutions(), before, "{label}: a query resolved");
         assert!(!seen_incremental.is_empty());
         let against_fresh = differences(&seen_incremental, &seen_fresh);
         assert!(
@@ -680,7 +675,7 @@ fn real_tree_incremental_against_fresh() {
         repo: Some("faculties".to_owned()),
         revision: Revision::parse(Some(&format!("faculties@{last_commit}"))),
     };
-    let before = RESOLUTIONS.load(Ordering::SeqCst);
+    let before = resolutions();
     let started = std::time::Instant::now();
     let mut seen: Vec<BTreeMap<String, String>> = Vec::new();
     for (_, pile, _) in &piles {
@@ -695,11 +690,7 @@ fn real_tree_incremental_against_fresh() {
                 .collect(),
         );
     }
-    assert_eq!(
-        RESOLUTIONS.load(Ordering::SeqCst),
-        before,
-        "a query resolved"
-    );
+    assert_eq!(resolutions(), before, "a query resolved");
     let answered = seen[0]
         .values()
         .filter(|text| text.contains("\nanswer "))
@@ -1238,10 +1229,10 @@ fn parallel_thread_resolution_does_not_perturb_query_count() {
     let mut local_resolver = Resolver::new(&mut local_sources);
     let local_occs = local_resolver.occurrences("src/caller.rs").unwrap();
     assert!(!local_occs.is_empty());
-    let local_before = RESOLUTIONS.load(Ordering::SeqCst);
+    let local_before = resolutions();
     let _ = local_resolver.resolve(&local_occs[0]);
     assert!(
-        RESOLUTIONS.load(Ordering::SeqCst) > local_before,
+        resolutions() > local_before,
         "local resolve must advance the counter"
     );
 
@@ -1266,11 +1257,11 @@ fn parallel_thread_resolution_does_not_perturb_query_count() {
         bg_done.wait();
     });
 
-    let before = RESOLUTIONS.load(Ordering::SeqCst);
+    let before = resolutions();
     start_query.wait();
     let seen = observations(&pile, &files, &checkout.commit, None);
     done_resolve.wait();
-    let after = RESOLUTIONS.load(Ordering::SeqCst);
+    let after = resolutions();
     handle.join().unwrap();
 
     assert!(!seen.is_empty());

@@ -77,9 +77,16 @@ impl Dep {
     }
 }
 
-/// Bindings computed, process-wide. Readers of stored bindings assert this
-/// does not move, which is how "no resolution at query time" is checked.
-pub static RESOLUTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+std::thread_local! {
+    static RESOLUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Bindings computed on the current thread. Readers of stored bindings assert
+/// this does not move during a query, which checks "no resolution at query
+/// time" without serializing parallel tests across threads.
+pub fn resolutions() -> usize {
+    RESOLUTIONS.with(std::cell::Cell::get)
+}
 
 impl Sources for HashMap<String, String> {
     fn source(&mut self, path: &str) -> Option<String> {
@@ -868,7 +875,7 @@ impl<'s> Resolver<'s> {
 
     /// What one occurrence binds to.
     pub fn resolve(&mut self, occurrence: &Occurrence) -> Binding {
-        RESOLUTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        RESOLUTIONS.with(|count| count.set(count.get() + 1));
         let unresolved = |reason: Reason, detail: String| Binding::Unresolved {
             reason,
             detail,
