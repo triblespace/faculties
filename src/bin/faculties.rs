@@ -74,7 +74,7 @@ enum Command {
         #[arg(long, value_name = "URL", requires = "http_listen")]
         http_origin: Vec<String>,
     },
-    /// Keep the WeMM indexes of Memory, Knowledge and Files derived: bind the model
+    /// Keep the WeMM indexes of Memory, Knowledge, Files and Mail derived: bind the model
     /// once, derive every commit that has no rows, and again whenever the pile
     /// grows. Prints a line for an index only when a pass derived something
     /// or left something missing. Exits 0 when a compaction replaces the

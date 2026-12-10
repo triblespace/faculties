@@ -110,21 +110,30 @@ fn attach_covers(store: &mut FacultyStore, source: Collection<SimpleArchive>) ->
     })
 }
 
-/// One frozen observation of the Mail collection and its covers.
+/// Which covers an observation reads: a meaning search reads none, a ranked
+/// search the two word covers, a literal search the two trigram covers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Need {
+    Facts,
+    Word,
+    Trigram,
+}
+
+/// One frozen observation of the Mail collection and the covers it needs.
 struct Observation {
     collection: Collection<SimpleArchive>,
     facts: FactArchive,
     reader: Reader,
-    /// Subject then body; empty when observed without the covers.
+    /// Subject then body; empty unless observed for [`Need::Word`].
     word: Vec<WordView>,
-    /// Subject then body; empty when observed without the covers.
+    /// Subject then body; empty unless observed for [`Need::Trigram`].
     trigram: Vec<TrigramView>,
     notes: Vec<String>,
 }
 
-/// With `covers`, the four BM25 covers too; a meaning search reads only the
-/// facts, so an index it does not use is not named in its notes.
-fn observe(storage: &crate::storage::Storage, covers: bool) -> Result<Observation> {
+/// Reads only the covers `need` names, so an index a search does not use is
+/// neither opened nor named in its notes.
+fn observe(storage: &crate::storage::Storage, need: Need) -> Result<Observation> {
     storage.with_store(|store, signer, runtime| {
         let collection = storage.open_collection_read(
             store,
@@ -133,7 +142,7 @@ fn observe(storage: &crate::storage::Storage, covers: bool) -> Result<Observatio
             runtime,
         )?;
         let (_, rank9) = crate::storage::attach_fact_indexes(store, collection)?;
-        let attached = covers
+        let attached = (need != Need::Facts)
             .then(|| attach_covers(store, collection))
             .transpose()?;
         let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
@@ -152,11 +161,15 @@ fn observe(storage: &crate::storage::Storage, covers: bool) -> Result<Observatio
         };
         let (mut word, mut trigram) = (Vec::new(), Vec::new());
         if let Some(covers) = attached {
-            for target in covers.word {
-                word.push(cover(target)?.view::<WordView>()?);
+            if need == Need::Word {
+                for target in covers.word {
+                    word.push(cover(target)?.view::<WordView>()?);
+                }
             }
-            for target in covers.trigram {
-                trigram.push(cover(target)?.view::<TrigramView>()?);
+            if need == Need::Trigram {
+                for target in covers.trigram {
+                    trigram.push(cover(target)?.view::<TrigramView>()?);
+                }
             }
         }
         notes.sort();
@@ -172,34 +185,38 @@ fn observe(storage: &crate::storage::Storage, covers: bool) -> Result<Observatio
     })
 }
 
-/// The parsed projections holding `text` as their subject or body.
-fn projections_holding(facts: &FactArchive, text: TextHandle) -> BTreeSet<Id> {
-    find!(
-        p: Id,
-        pattern!(facts, [{ ?p @ metadata::tag: &KIND_PARSED_PROJECTION, projection::subject: text }])
-    )
-    .chain(find!(
-        p: Id,
-        pattern!(facts, [{ ?p @ metadata::tag: &KIND_PARSED_PROJECTION, projection::body: text }])
-    ))
-    .collect()
+/// The parsed projections holding `text` as their subject (`subject`) or
+/// body: a cover's hit joins only through the attribute that cover maps.
+fn projections_holding(facts: &FactArchive, text: TextHandle, subject: bool) -> BTreeSet<Id> {
+    if subject {
+        find!(
+            p: Id,
+            pattern!(facts, [{ ?p @ metadata::tag: &KIND_PARSED_PROJECTION, projection::subject: text }])
+        )
+        .collect()
+    } else {
+        find!(
+            p: Id,
+            pattern!(facts, [{ ?p @ metadata::tag: &KIND_PARSED_PROJECTION, projection::body: text }])
+        )
+        .collect()
+    }
 }
 
-/// Every text a parsed projection holds as its subject (`subject`) or body.
-fn projected_texts(facts: &FactArchive, subject: bool) -> BTreeSet<TextHandle> {
+/// Every (projection, text) pair with the text as the projection's subject
+/// (`subject`) or body.
+fn projected(facts: &FactArchive, subject: bool) -> BTreeSet<(Id, TextHandle)> {
     if subject {
         find!(
             (p: Id, t: TextHandle),
             pattern!(facts, [{ ?p @ metadata::tag: &KIND_PARSED_PROJECTION, projection::subject: ?t }])
         )
-        .map(|(_, t)| t)
         .collect()
     } else {
         find!(
             (p: Id, t: TextHandle),
             pattern!(facts, [{ ?p @ metadata::tag: &KIND_PARSED_PROJECTION, projection::body: ?t }])
         )
-        .map(|(_, t)| t)
         .collect()
     }
 }
@@ -232,13 +249,18 @@ fn hit(
 fn ranked(observation: &Observation, query: &str) -> Result<Vec<SearchHit>> {
     let terms = hash_tokens(query);
     let mut scores: BTreeMap<Id, f32> = BTreeMap::new();
-    for (view, weight) in observation.word.iter().zip([SUBJECT_WEIGHT, BODY_WEIGHT]) {
+    for ((view, weight), subject) in observation
+        .word
+        .iter()
+        .zip([SUBJECT_WEIGHT, BODY_WEIGHT])
+        .zip([true, false])
+    {
         let query = view.query().context("prepare a Mail BM25 query")?;
         for (text, score) in query
             .query_multi(&terms)
             .context("score a Mail BM25 query")?
         {
-            for projection in projections_holding(&observation.facts, text) {
+            for projection in projections_holding(&observation.facts, text, subject) {
                 *scores.entry(projection).or_insert(0.0) += score * weight;
             }
         }
@@ -264,31 +286,39 @@ fn ranked(observation: &Observation, query: &str) -> Result<Vec<SearchHit>> {
 fn literal(observation: &Observation, query: &str) -> Result<Vec<SearchHit>> {
     let needle = query.to_lowercase();
     let grams = ngram_tokens(query, 3);
-    let mut candidates: BTreeSet<TextHandle> = BTreeSet::new();
+    // Candidate texts per attribute, subject then body.
+    let mut candidates: [BTreeSet<TextHandle>; 2] = Default::default();
     let mut prefiltered = true;
-    for view in &observation.trigram {
+    for (view, texts) in observation.trigram.iter().zip(candidates.iter_mut()) {
         let query = view.query().context("prepare a Mail trigram query")?;
         match query
             .docs_with_all(&grams)
             .context("read the Mail trigram postings")?
         {
-            Some(texts) => candidates.extend(texts),
+            Some(found) => texts.extend(found),
             None => prefiltered = false,
         }
     }
     if !prefiltered {
         // No trigram to select by: every projected text is a candidate.
-        candidates.extend(projected_texts(&observation.facts, true));
-        candidates.extend(projected_texts(&observation.facts, false));
+        for (subject, texts) in [true, false].into_iter().zip(candidates.iter_mut()) {
+            texts.extend(
+                projected(&observation.facts, subject)
+                    .into_iter()
+                    .map(|(_, t)| t),
+            );
+        }
     }
     let mut matched: BTreeSet<Id> = BTreeSet::new();
-    for text in candidates {
-        let content: View<str> = observation
-            .reader
-            .get(text)
-            .context("read a candidate Mail text")?;
-        if content.as_ref().to_lowercase().contains(&needle) {
-            matched.extend(projections_holding(&observation.facts, text));
+    for (subject, texts) in [true, false].into_iter().zip(candidates) {
+        for text in texts {
+            let content: View<str> = observation
+                .reader
+                .get(text)
+                .context("read a candidate Mail text")?;
+            if content.as_ref().to_lowercase().contains(&needle) {
+                matched.extend(projections_holding(&observation.facts, text, subject));
+            }
         }
     }
     matched
@@ -305,7 +335,14 @@ pub fn search(
     literal_match: bool,
 ) -> Result<Noted<Vec<SearchHit>>> {
     anyhow::ensure!(!query.trim().is_empty(), "mail search requires a query");
-    let observation = observe(storage, true)?;
+    let observation = observe(
+        storage,
+        if literal_match {
+            Need::Trigram
+        } else {
+            Need::Word
+        },
+    )?;
     let value = if literal_match {
         literal(&observation, query)?
     } else {
@@ -326,7 +363,7 @@ pub fn search_hits(
     query: &str,
 ) -> Result<crate::search::SourceRead<SearchHit>> {
     anyhow::ensure!(!query.trim().is_empty(), "mail search requires a query");
-    let observation = observe(storage, true)?;
+    let observation = observe(storage, Need::Word)?;
     anyhow::ensure!(
         observation.notes.is_empty(),
         "the Mail search is incomplete: {}",
@@ -387,7 +424,7 @@ pub fn similar(
     text: &str,
     limit: usize,
 ) -> Result<Noted<Vec<SearchHit>>> {
-    let observation = observe(storage, false)?;
+    let observation = observe(storage, Need::Facts)?;
     let scores = storage.with_store(|store, _, runtime| {
         scorer.cosines(
             store,
@@ -401,14 +438,12 @@ pub fn similar(
     let mut best: BTreeMap<Id, f64> = BTreeMap::new();
     let facts = &observation.facts;
     for subject in [true, false] {
-        for text in projected_texts(facts, subject) {
+        for (projection, text) in projected(facts, subject) {
             let Some(cosine) = scores.cosines.cosine(&text) else {
                 continue;
             };
-            for projection in projections_holding(facts, text) {
-                let entry = best.entry(projection).or_insert(f64::NEG_INFINITY);
-                *entry = entry.max(cosine);
-            }
+            let entry = best.entry(projection).or_insert(f64::NEG_INFINITY);
+            *entry = entry.max(cosine);
         }
     }
     let mut ranked: Vec<(Id, f64)> = best.into_iter().collect();

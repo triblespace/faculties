@@ -2992,6 +2992,45 @@ mod tests {
         facade.storage.close().unwrap();
     }
 
+    /// A text blob shared by one mail's subject and another mail's body is
+    /// one document in each cover, so each cover's hit joins only through
+    /// its own attribute: the subject mail gets the subject weight, the body
+    /// mail the body weight, never both.
+    #[test]
+    fn a_shared_text_is_weighted_by_the_attribute_that_holds_it() {
+        let fixture = Fixture::new();
+        let facade = Mail::new(fixture.pile.clone(), Some(fixture.key.clone()));
+        let as_subject = facade
+            .observe_synthetic(
+                1,
+                &plain("a@example.test", "Quarterly figures", "See below."),
+            )
+            .unwrap();
+        // Written by hand without plain()'s trailing CRLF, so the parsed
+        // body can be byte-identical to the other mail's subject.
+        let as_body = facade
+            .observe_synthetic(
+                2,
+                b"From: Sender <sender@example.test>\r\nTo: me@example.test\r\nMessage-ID: <b@example.test>\r\nDate: Sat, 8 Aug 2026 00:00:01 +0000\r\nSubject: Notes\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nQuarterly figures",
+            )
+            .unwrap();
+        facade.index().unwrap();
+
+        let found = facade.search("quarterly", false).unwrap();
+        assert_eq!(
+            messages(&found.value),
+            [format!("{as_subject:x}"), format!("{as_body:x}")],
+            "{:?}",
+            found.value
+        );
+        assert!(
+            found.value[0].score > found.value[1].score,
+            "the subject mail must outrank the body mail: {:?}",
+            found.value
+        );
+        facade.storage.close().unwrap();
+    }
+
     /// Literal search keeps the exact semantics word tokens lose: a fragment
     /// inside a compound word or an invoice number, case-insensitively, and
     /// nothing that does not contain it. Ranked word search finds neither.
