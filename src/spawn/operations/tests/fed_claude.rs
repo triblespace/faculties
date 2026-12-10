@@ -1,6 +1,6 @@
 //! A fed Claude zooid (`claude -p --input-format stream-json`), fed by its
 //! feeder as agy is. A fake `claude` speaks stream-json: it logs every line
-//! it reads, writes the session's transcript as the CLI does (a user line,
+//! as it arrives, mid-turn too, writes the session's transcript as the CLI does (a user line,
 //! then the reply), and holds a turn open while a `hold` file is there. No
 //! model runs.
 
@@ -24,7 +24,7 @@ impl LiveNews {
 }
 
 const FAKE_CLAUDE: &str = r#"
-import json, os, sys, time
+import json, os, queue, sys, threading, time
 d, t, s = os.environ["FAKE_DIR"], os.environ["FAKE_TRANSCRIPT"], os.environ["FAKE_SESSION"]
 def out(value):
     sys.stdout.write(json.dumps(value) + "\n")
@@ -35,15 +35,26 @@ def transcript(value):
         f.write(json.dumps(value) + "\n")
 def there(name):
     return os.path.exists(os.path.join(d, name))
+# Input is read as it arrives, during a turn too, as the CLI reads it: the
+# log shows every byte the feeder wrote when it wrote it.
+lines = queue.Queue()
+def read():
+    while True:
+        line = sys.stdin.readline()
+        if line:
+            with open(os.path.join(d, "stdin.log"), "a") as f:
+                f.write(line)
+        lines.put(line)
+        if not line:
+            return
+threading.Thread(target=read, daemon=True).start()
 out({"type": "system", "subtype": "init", "session_id": s, "model": "claude-opus-5-5"})
 n, parent = 0, None
 while True:
-    line = sys.stdin.readline()
+    line = lines.get()
     if not line:
         break
     n += 1
-    with open(os.path.join(d, "stdin.log"), "a") as f:
-        f.write(line)
     event = json.loads(line)
     assert event["type"] == "user", line
     if not there("blind"):
