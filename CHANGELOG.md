@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- `faculties maintain --declared` answers resident WeMM queries while a long
+  backlog is derived (goal 936ded41). A maintenance call now derives for at
+  most `DERIVE_BUDGET` (1 s) and stops at the next foundation, through
+  TribleSpace's `maintain_until_with`; the pass is then due again at once,
+  and queries are answered between passes. A WeMM foundation takes seconds,
+  so a query waits about one foundation instead of the whole backlog (on
+  10 Dec about 4,500 Discord foundations at 5 s each, and every `similar`
+  query timed out). Lagging indexes now take turns, one call each per pass.
+  A model waiting for the one slot does not take it while the bound model's
+  backlog is under way, so two models do not swap binds at every
+  foundation. Not one foundation per pass: a restart reads every foundation
+  of the source again. Over 2000 cheap foundations (debug build) one call
+  took 13.4 s, the 1 s budget 18 passes in 52 s, and one foundation per
+  pass had not finished after 26 min. The non-declared `maintain` path
+  still derives a whole backlog per call.
+
 - Mail is indexed like the other collections (goal dba27a9d). `mail search
   QUERY` now ranks by BM25 word tokens over parsed subjects (weight 1.0) and
   bodies (0.5), so "march invoice" finds "Invoice for March"; `--literal`

@@ -124,6 +124,7 @@ impl Binder for TestBinder {
         target: Target,
         _backlog: usize,
         signer: &'a SigningKey,
+        stop: impl FnMut() -> bool + Send + 'a,
     ) -> Maintenance<'a, S>
     where
         S: Store + AsyncBlobStoreAcquire + Send,
@@ -132,7 +133,7 @@ impl Binder for TestBinder {
         let (log, model) = (self.log.clone(), *model);
         let inner = WithBound {
             model,
-            inner: Box::pin(pile.maintain_with::<StandIn>(target, signer)),
+            inner: Box::pin(pile.maintain_until_with::<StandIn>(target, signer, stop)),
         };
         Box::pin(async move {
             let after = inner.await?;
@@ -214,6 +215,25 @@ impl Daemon {
             lines: std::mem::take(&mut *self.lines.lock().unwrap()),
             retry_at,
         })
+    }
+
+    /// Passes until the next one is not due at once: the daemon's loop
+    /// without its waits, so a backlog derived one foundation per call is
+    /// done. The lines of every pass, and when the last pass says to come
+    /// back.
+    fn settle(&mut self) -> Result<Pass> {
+        let mut lines = Vec::new();
+        for _ in 0..64 {
+            let pass = self.pass()?;
+            lines.extend(pass.lines);
+            if !pass.retry_at.is_some_and(|due| due <= Instant::now()) {
+                return Ok(Pass {
+                    lines,
+                    retry_at: pass.retry_at,
+                });
+            }
+        }
+        anyhow::bail!("still due at once after 64 passes: {lines:#?}")
     }
 
     fn bound(&self) -> Vec<WemmIdentity> {
@@ -343,6 +363,9 @@ fn config(max_bound: usize, models: &[WemmIdentity]) -> Config {
         max_bound,
         models: models.iter().map(listed).collect(),
         retry: Duration::from_secs(3600),
+        // One foundation per call, as a WeMM foundation takes longer than
+        // the budget.
+        derive_budget: Duration::ZERO,
     }
 }
 
@@ -354,9 +377,9 @@ fn listed(model: &WemmIdentity) -> Listed {
     }
 }
 
-/// Two indexes over different roots and profiles: one pass finds both,
-/// binds each one's own model once, and maintains each with it; the next
-/// pass reuses both models.
+/// Two indexes over different roots and profiles: the passes find both,
+/// bind each one's own model once, and maintain each with it, one
+/// foundation per index per pass; the next pass reuses both models.
 #[test]
 fn each_declared_index_is_maintained_with_the_model_its_descriptor_names() {
     let fixture = Fixture::new(3);
@@ -370,7 +393,11 @@ fn each_declared_index_is_maintained_with_the_model_its_descriptor_names() {
 
     let (mut maintainer, log) =
         fixture.maintainer(config(2, &[first_model, second_model]), Vec::new());
-    let lines = maintainer.pass().unwrap().lines;
+    let pass = maintainer.pass().unwrap();
+    assert_eq!((fixture.missing(first), fixture.missing(second)), (2, 2));
+    assert!(pass.retry_at.is_some_and(|due| due <= Instant::now()));
+    let mut lines = pass.lines;
+    lines.extend(maintainer.settle().unwrap().lines);
     assert_eq!((fixture.missing(first), fixture.missing(second)), (0, 0));
     // Bound in the order their indexes are maintained, each once.
     let mut binds = log.lock().unwrap().binds.clone();
@@ -383,11 +410,15 @@ fn each_declared_index_is_maintained_with_the_model_its_descriptor_names() {
         (second_model, second.handle()),
     ];
     expected.sort_by_key(|(_, index)| *index);
+    maintained.dedup();
     assert_eq!(maintained, expected, "{lines:#?}");
-    assert!(
+    // One foundation per index per call: three calls each.
+    assert_eq!(
         lines
             .iter()
-            .any(|line| line.contains("derived 3 foundation(s)")),
+            .filter(|line| line.contains("derived 1 foundation(s)"))
+            .count(),
+        6,
         "{lines:#?}"
     );
 
@@ -423,7 +454,7 @@ fn an_index_is_not_derived_under_another_model() {
     fixture
         .storage
         .with_store(|store, signer, runtime| {
-            Ok(runtime.block_on(binder.maintain(&other, store, index, 2, signer))?)
+            Ok(runtime.block_on(binder.maintain(&other, store, index, 2, signer, || false))?)
         })
         .unwrap();
     assert_eq!(fixture.missing(index), 2);
@@ -432,7 +463,7 @@ fn an_index_is_not_derived_under_another_model() {
 /// A model that cannot be bound is skipped with a line naming it and its
 /// index; the other model's index is maintained; the bind is tried again
 /// only after the retry interval. With one slot, whichever model's index
-/// comes second waits a pass, so this takes up to two passes.
+/// comes second waits, so this takes several passes.
 #[test]
 fn an_unbindable_model_is_skipped_with_a_line_and_the_others_are_maintained() {
     let fixture = Fixture::new(3);
@@ -447,8 +478,7 @@ fn an_unbindable_model_is_skipped_with_a_line_and_the_others_are_maintained() {
         config(1, &[good_model, bad_model]),
         vec![bad_model.model_root],
     );
-    let mut lines = maintainer.pass().unwrap().lines;
-    lines.extend(maintainer.pass().unwrap().lines);
+    let lines = maintainer.settle().unwrap().lines;
     assert_eq!((fixture.missing(good), fixture.missing(bad)), (0, 3));
     let skip = lines
         .iter()
@@ -491,7 +521,7 @@ fn an_index_named_after_start_is_maintained_on_the_next_pass() {
     fixture.name_by_a_record(first);
     let (mut maintainer, log) =
         fixture.maintainer(config(2, &[first_model, later_model]), Vec::new());
-    maintainer.pass().unwrap().lines;
+    maintainer.settle().unwrap();
     assert_eq!(fixture.missing(first), 0);
 
     let later = fixture.declare(later_model);
@@ -504,7 +534,7 @@ fn an_index_named_after_start_is_maintained_on_the_next_pass() {
     assert_eq!(log.lock().unwrap().binds, vec![first_model]);
 
     fixture.name_by_a_record(later);
-    let lines = maintainer.pass().unwrap().lines;
+    let lines = maintainer.settle().unwrap().lines;
     assert_eq!(fixture.missing(later), 0, "{lines:#?}");
     assert_eq!(log.lock().unwrap().binds, vec![first_model, later_model]);
     assert!(log
@@ -544,7 +574,7 @@ fn one_bound_model_at_a_time_serves_every_model_in_turn() {
             fixture.missing(served_index),
             fixture.missing(waiting_index)
         ),
-        (0, 2)
+        (1, 2)
     );
     assert!(
         pass.lines
@@ -554,10 +584,28 @@ fn one_bound_model_at_a_time_serves_every_model_in_turn() {
         pass.lines
     );
     assert!(pass.retry_at.is_some_and(|due| due <= Instant::now()));
+    // The waiting model does not take the slot while the bound one still
+    // has its backlog: the next pass finishes it, binding nothing.
+    let pass = maintainer.pass().unwrap();
+    assert_eq!(binds(&log), 1, "{:#?}", pass.lines);
+    assert_eq!(
+        (
+            fixture.missing(served_index),
+            fixture.missing(waiting_index)
+        ),
+        (0, 2)
+    );
+    assert!(pass.retry_at.is_some_and(|due| due <= Instant::now()));
     // The next pass releases the model with nothing left to derive.
     let pass = maintainer.pass().unwrap();
     assert_eq!(binds(&log), 2);
-    assert_eq!((fixture.missing(first), fixture.missing(second)), (0, 0));
+    assert_eq!(
+        (
+            fixture.missing(served_index),
+            fixture.missing(waiting_index)
+        ),
+        (0, 1)
+    );
     assert!(
         pass.lines
             .iter()
@@ -567,6 +615,9 @@ fn one_bound_model_at_a_time_serves_every_model_in_turn() {
     );
     let bound = maintainer.bound()[0];
     assert_ne!(bound, served);
+    maintainer.settle().unwrap();
+    assert_eq!(binds(&log), 2);
+    assert_eq!((fixture.missing(first), fixture.missing(second)), (0, 0));
 
     // Both have work again: the bound one is served first, the other
     // waits, and binds in the pass after; one bind per pass.
@@ -609,8 +660,8 @@ fn two_models_with_work_every_pass_never_alternate_binds_within_a_pass() {
         );
         previous = binds;
     }
-    // A last quiet pass catches up whoever waited.
-    maintainer.pass().unwrap();
+    // Quiet passes catch up whoever waited.
+    maintainer.settle().unwrap();
     assert_eq!((fixture.missing(first), fixture.missing(second)), (0, 0));
     let maintained = log.lock().unwrap().maintained.clone();
     assert!(maintained.contains(&(first_model, first.handle())));
@@ -640,7 +691,7 @@ fn only_a_listed_model_is_bound_and_maintained() {
     )
     .unwrap();
     let (mut maintainer, log) = fixture.maintainer(only, Vec::new());
-    let mut lines = maintainer.pass().unwrap().lines;
+    let mut lines = maintainer.settle().unwrap().lines;
     fixture.add_member();
     lines.extend(maintainer.pass().unwrap().lines);
     assert_eq!(log.lock().unwrap().binds, vec![kept_model]);
@@ -701,6 +752,7 @@ fn with_no_model_listed_or_configured_the_declared_mode_refuses() {
             max_bound: 1,
             models: vec![configured],
             retry: DEFAULT_BIND_RETRY,
+            derive_budget: DERIVE_BUDGET,
         }
     );
     let error = Config::from_env_values(None, None, None, || Ok(None))
@@ -923,7 +975,7 @@ fn an_aliasing_binder_binds_one_model_per_process() {
         binder,
         config(1, &[first_model, second_model]),
     );
-    let lines = maintainer.pass().unwrap().lines;
+    let lines = maintainer.settle().unwrap().lines;
     // Whichever index is maintained first binds its model; the other model
     // is refused.
     let bound = log.lock().unwrap().binds.clone();
@@ -1060,7 +1112,9 @@ fn a_bind_that_fails_slower_than_the_retry_interval_is_still_retried() {
 /// runs the next pass at once.
 #[test]
 fn a_retry_that_came_due_during_the_pass_is_still_named() {
-    let fixture = Fixture::new(2);
+    // One foundation: the slow call derives it all and does not stop, so
+    // only the failed bind can make the pass due.
+    let fixture = Fixture::new(1);
     let bad_model = identity(1, GB10_NATIVE_W4A4_VW4A16_PROFILE);
     let slow_model = identity(2, GB10_NATIVE_W4A4_VW4A16_PROFILE);
     let bad = fixture.declare(bad_model);
@@ -1196,26 +1250,138 @@ fn the_registration_finds_and_maintains_a_wemm_index_through_the_seam() {
                 registration.pending(&snapshot, index.handle(), WEMM_CONTENT_WINDOWS_TO_NVFP4)?,
                 3
             );
-            let after = runtime.block_on(registration.maintain(
-                store,
-                &snapshot,
-                index.handle(),
-                WEMM_CONTENT_WINDOWS_TO_NVFP4,
-                signer,
-            ))?;
-            assert_eq!(underived(&after, fixture.source, index)?, 0);
-            assert_eq!(registration.due(), None);
+            // One foundation per call, due again at once until none is owed.
+            let mut snapshot = snapshot;
+            let mut left = Vec::new();
+            loop {
+                let after = runtime.block_on(registration.maintain(
+                    store,
+                    &snapshot,
+                    index.handle(),
+                    WEMM_CONTENT_WINDOWS_TO_NVFP4,
+                    signer,
+                ))?;
+                left.push(underived(&after, fixture.source, index)?);
+                let Some(due) = registration.due() else {
+                    break;
+                };
+                assert!(due <= Instant::now(), "{due:?}");
+                assert!(left.len() < 3, "{left:?}");
+                snapshot = store.snapshot()?;
+                registration.begin_pass(&snapshot);
+            }
+            assert_eq!(left, vec![2, 1, 0]);
             Ok(())
         })
         .unwrap();
     assert_eq!(log.lock().unwrap().binds, vec![model]);
     let lines = std::mem::take(&mut *logged.lock().unwrap());
-    assert!(
+    assert_eq!(
         lines
             .iter()
-            .any(|line| line.contains("derived 3 foundation(s)")),
+            .filter(|line| line.contains("derived 1 foundation(s)"))
+            .count(),
+        3,
         "{lines:#?}"
     );
+}
+
+/// A query asked while an index has a long backlog waits for one
+/// foundation, not for the whole backlog: the daemon's loop, as
+/// `faculties maintain --declared` runs it, answers it after the first
+/// leaf of six.
+#[test]
+fn a_query_waits_for_one_foundation_not_for_the_whole_backlog() {
+    let fixture = Fixture::new(6);
+    let model = identity(1, GB10_NATIVE_BF16_PROFILE);
+    let index = fixture.declare(model);
+    fixture.name_by_a_record(index);
+    let (daemon, _) = fixture.maintainer(config(1, &[model]), vec![]);
+    let asked = crate::wemm::resident::with_wait(Duration::ZERO, || {
+        crate::wemm::resident::text_embedding(
+            &fixture.storage,
+            model,
+            "asked during a long derive",
+            Duration::ZERO,
+        )
+    });
+    assert!(asked.is_err(), "nothing answered yet");
+    let upkeep = std::cell::RefCell::new(daemon.upkeep);
+    let pile = fixture.storage.path().to_path_buf();
+    let bound = crate::pile_watch::BackingIdentity::of(&pile).unwrap();
+    let mut left_when_answered = None;
+    let ended = crate::pile_watch::run_until_replaced_serving(
+        &pile,
+        &bound,
+        Duration::from_millis(50),
+        Duration::from_millis(10),
+        || upkeep.borrow_mut().pass(&fixture.storage),
+        || {
+            let answered = fixture.storage.with_store(|store, signer, runtime| {
+                upkeep
+                    .borrow()
+                    .other()
+                    .serve_queries(store, signer, runtime)
+            })?;
+            if answered > 0 {
+                left_when_answered = Some(fixture.missing(index));
+                anyhow::bail!("answered");
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(ended.unwrap_err().to_string(), "answered");
+    assert_eq!(
+        left_when_answered,
+        Some(5),
+        "answered after one foundation of six"
+    );
+}
+
+/// A pass that stopped with work left is due again at once, so the daemon
+/// serves queries and passes again without waiting for the pile to grow;
+/// the pass that finishes the backlog is due at no particular time.
+#[test]
+fn a_pass_with_work_left_is_due_again_at_once_until_the_backlog_is_done() {
+    let fixture = Fixture::new(6);
+    let model = identity(1, GB10_NATIVE_BF16_PROFILE);
+    let index = fixture.declare(model);
+    fixture.name_by_a_record(index);
+    let (mut daemon, _) = fixture.maintainer(config(1, &[model]), vec![]);
+    for left in (0..6).rev() {
+        let pass = daemon.pass().unwrap();
+        assert_eq!(fixture.missing(index), left, "{:#?}", pass.lines);
+        if left > 0 {
+            assert!(
+                pass.retry_at.is_some_and(|at| at <= Instant::now()),
+                "{left} left and not due: {:?}",
+                pass.retry_at
+            );
+        } else {
+            assert_eq!(pass.retry_at, None, "the backlog is done");
+        }
+    }
+}
+
+/// A call derives until its budget has passed, not one foundation: cheap
+/// foundations that fit in the budget are derived in one pass, which is
+/// then not due, so a backlog of them is not paid for with a restart each.
+#[test]
+fn foundations_that_fit_in_the_budget_are_derived_in_one_pass() {
+    let fixture = Fixture::new(6);
+    let model = identity(1, GB10_NATIVE_BF16_PROFILE);
+    let index = fixture.declare(model);
+    fixture.name_by_a_record(index);
+    let (mut daemon, _) = fixture.maintainer(
+        Config {
+            derive_budget: Duration::from_secs(3600),
+            ..config(1, &[model])
+        },
+        vec![],
+    );
+    let pass = daemon.pass().unwrap();
+    assert_eq!(fixture.missing(index), 0, "{:#?}", pass.lines);
+    assert_eq!(pass.retry_at, None);
 }
 
 /// The daemon answers a text query of a listed model with that model,
@@ -1390,4 +1556,109 @@ fn an_unreadable_text_of_an_unserved_model_is_not_read_and_binds_nothing() {
     assert!(!crate::wemm::resident::reported_unread(other));
     assert!(daemon.bound().is_empty(), "{:?}", daemon.bound());
     assert!(log.lock().unwrap().embedded.is_empty());
+}
+
+/// What restarting maintenance calls costs: the daemon's passes over one
+/// index of `WEMM_RESTART_N` (default 2000) foundations under the budget
+/// (`WEMM_RESTART_BUDGET_MS`, default [`DERIVE_BUDGET`]; 0 is one
+/// foundation per pass), against one call deriving the same backlog at once
+/// on a twin pile. The stand-in maps every foundation to no rows, so what
+/// a pass costs beyond its leaves is the restart. Scratch piles, one index,
+/// no device: a lower bound for the live daemon, whose passes also read its
+/// other indexes. `--ignored --nocapture` prints the figures.
+#[test]
+#[ignore]
+fn measure_the_restart_cost_of_the_derive_budget() {
+    let n: usize = std::env::var("WEMM_RESTART_N")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(2000);
+    let model = identity(1, GB10_NATIVE_BF16_PROFILE);
+    let filled = |n: usize| {
+        let fixture = Fixture::new(0);
+        let started = Instant::now();
+        for member in 0..n {
+            let name = format!("member {member}");
+            fixture
+                .storage
+                .with_store(|store, signer, _| {
+                    store.commit(
+                        fixture.source,
+                        signer,
+                        entity! { _ @ metadata::name: name.as_str() },
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let index = fixture.declare(model);
+        fixture.name_by_a_record(index);
+        eprintln!(
+            "filled {n} foundations in {:.1} s",
+            started.elapsed().as_secs_f64()
+        );
+        (fixture, index)
+    };
+
+    // One call, the whole backlog.
+    let (twin, twin_index) = filled(n);
+    let started = Instant::now();
+    twin.storage
+        .with_store(|store, signer, runtime| {
+            BOUND.set(Some(model));
+            let result = runtime.block_on(store.maintain_with::<StandIn>(twin_index, signer));
+            BOUND.set(None);
+            result?;
+            Ok(())
+        })
+        .unwrap();
+    let whole = started.elapsed();
+    assert_eq!(twin.missing(twin_index), 0);
+    eprintln!(
+        "one call: {n} foundations in {:.2} s ({:.2} ms each)",
+        whole.as_secs_f64(),
+        whole.as_secs_f64() * 1e3 / n as f64
+    );
+
+    // The daemon's passes under the budget (WEMM_RESTART_BUDGET_MS, the
+    // default budget unless set; 0 is one foundation per pass).
+    let budget = std::env::var("WEMM_RESTART_BUDGET_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map_or(DERIVE_BUDGET, Duration::from_millis);
+    let (fixture, index) = filled(n);
+    let (mut daemon, _) = fixture.maintainer(
+        Config {
+            derive_budget: budget,
+            ..config(1, &[model])
+        },
+        vec![],
+    );
+    let mut passes = Vec::with_capacity(n);
+    loop {
+        let started = Instant::now();
+        let pass = daemon.pass().unwrap();
+        passes.push(started.elapsed());
+        if pass.retry_at.is_none() {
+            break;
+        }
+        assert!(passes.len() <= n + 1, "more passes than foundations");
+    }
+    assert_eq!(fixture.missing(index), 0);
+    let total: Duration = passes.iter().sum();
+    let mut sorted = passes.clone();
+    sorted.sort();
+    let at = |q: f64| sorted[((sorted.len() - 1) as f64 * q) as usize].as_secs_f64() * 1e3;
+    eprintln!(
+        "budget {:.3} s: {} passes in {:.2} s; per pass ms: first {:.1}, min {:.1}, median {:.1}, p90 {:.1}, max {:.1}, last {:.1}",
+        budget.as_secs_f64(),
+        passes.len(),
+        total.as_secs_f64(),
+        passes[0].as_secs_f64() * 1e3,
+        at(0.0),
+        at(0.5),
+        at(0.9),
+        at(1.0),
+        passes[passes.len() - 1].as_secs_f64() * 1e3
+    );
 }
