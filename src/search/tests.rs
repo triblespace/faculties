@@ -1239,3 +1239,55 @@ fn knowledge_bm25_ranks_titles_and_multiword_queries_before_and_after_indexing()
     };
     assert_eq!(first.revision, format!("{avalanche:x}"));
 }
+
+#[test]
+fn memory_bm25_uses_attached_word_and_trigram_covers_after_indexing() {
+    let fixture = Fixture::new();
+    let target = fixture.memory("Sol: traced Pile::open across 12 million records cleanly.");
+    let other = fixture.memory("Sol: quiet morning reading Rilke by the window.");
+    let _ = other;
+
+    let memory = crate::memory::Memory::with_storage(fixture.selected.clone());
+
+    let check_all = |label: &str| {
+        let hits = memory.search_hits("pile records").unwrap().hits;
+        assert_eq!(hits.len(), 1, "{label}: {hits:?}");
+        assert_eq!(hits[0].chunk, format!("{target:x}"), "{label}");
+        assert!(hits[0].score > 0.0, "{label}");
+
+        let lit = capture(|out| memory.search_with("Pile::open", true, out));
+        assert!(lit.contains(&format!("{target:x}")), "{label}: {lit}");
+        assert!(!lit.contains(&format!("{other:x}")), "{label}: {lit}");
+
+        // Short 2-char literal (no trigram) falls back cleanly.
+        let short_lit = capture(|out| memory.search_with("12", true, out));
+        assert!(
+            short_lit.contains(&format!("{target:x}")),
+            "{label}: {short_lit}"
+        );
+        assert!(
+            !short_lit.contains(&format!("{other:x}")),
+            "{label}: {short_lit}"
+        );
+    };
+
+    // Works before `memory index` (ephemeral BM25 / scan).
+    check_all("unindexed");
+
+    // Register & maintain the 2 attached covers, then verify identical results via covers.
+    let [word_docs, trigram_docs] = memory.index().unwrap();
+    assert!(
+        word_docs >= 2 && trigram_docs >= 2,
+        "{word_docs} {trigram_docs}"
+    );
+    check_all("indexed");
+
+    // Universal search agrees cleanly.
+    let report = fixture.query("pile records", DEFAULT_LIMIT);
+    let (hits, total, _) = answered(&report.sources[1]);
+    assert_eq!(total, 1);
+    let Hit::Memory(first) = &hits[0] else {
+        panic!("not Memory: {:?}", hits[0]);
+    };
+    assert_eq!(first.chunk, format!("{target:x}"));
+}

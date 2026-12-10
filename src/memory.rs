@@ -22,6 +22,7 @@
 
 pub mod cli;
 mod cli_cover;
+pub mod index;
 pub mod mcp;
 pub mod operations;
 #[cfg(test)]
