@@ -14,6 +14,7 @@
 //! that touches the pile, Relations, Message or systemd is in [`operations`].
 
 pub mod agy;
+pub mod claude_feed;
 pub mod cli;
 pub mod colony;
 pub mod continuation;
@@ -1106,6 +1107,9 @@ pub struct ScriptFacts<'a> {
     /// (the prompt, then news between turns) through a pipe instead of from
     /// the prompt file. The feeder runs with the real home.
     pub feed: bool,
+    /// Words the feeder is given after its run and agent (`--provider
+    /// claude`, its context's share), each quoted.
+    pub feed_args: &'a [String],
     /// The node that parents the run holds the agent's input
     /// ([`operations::LaunchConfig::parent_owned`]): a fed agent reads the
     /// script's own stdin, which the node drives, instead of a feeder the
@@ -1254,8 +1258,13 @@ pub fn unit_script(facts: &ScriptFacts<'_>) -> String {
         } else {
             String::new()
         };
+        let feed_args: String = facts
+            .feed_args
+            .iter()
+            .map(|word| format!(" {}", q(word)))
+            .collect();
         script.push_str(&format!(
-            "exec {agent} < <({home}exec {} feed {} --run {:x} --agent $$ 2>> {}){report}\n",
+            "exec {agent} < <({home}exec {} feed {} --run {:x} --agent $${feed_args} 2>> {}){report}\n",
             q(facts.spawn),
             q(facts.name),
             facts.run,
@@ -1829,6 +1838,7 @@ mod tests {
             faculties: "/b/faculties",
             home: None,
             feed: false,
+            feed_args: &[],
             parent_input: false,
             prompt_arg: None,
         });
@@ -1917,6 +1927,7 @@ mod tests {
             faculties: "/b/faculties",
             home: None,
             feed: false,
+            feed_args: &[],
             parent_input: false,
             prompt_arg: None,
         });
@@ -1973,6 +1984,7 @@ mod tests {
             faculties: "/b/faculties",
             home: None,
             feed: false,
+            feed_args: &[],
             parent_input: false,
             prompt_arg: None,
         });

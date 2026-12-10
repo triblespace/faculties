@@ -3,7 +3,7 @@ use std::io::Read as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use triblespace::prelude::Id;
 
@@ -355,6 +355,15 @@ enum Command {
         /// the agent is idle.
         #[arg(long)]
         claimed: bool,
+        /// The agent fed: `agy`, or `claude` (its stream-json; its turns
+        /// read from its report, its news delivered once its session's
+        /// transcript shows it).
+        #[arg(long, default_value = "agy")]
+        provider: String,
+        /// A fed Claude's context ends after a turn whose last call used
+        /// more than this percent of its window, or once Claude compacted it.
+        #[arg(long, default_value_t = super::claude_feed::DEFAULT_CONTEXT_PERCENT)]
+        context_percent: u8,
     },
     /// The unit's stop-post step: record the end, message the spawner as the
     /// zooid, then retire the persona. Safe to run again after a failure: an
@@ -887,8 +896,20 @@ pub fn run() -> Result<()> {
         interval,
         agent,
         claimed,
+        provider,
+        context_percent,
     } = &command
     {
+        let provider = Provider::parse(provider)?;
+        ensure!(
+            matches!(provider, Provider::Agy | Provider::Claude),
+            "zooid feed feeds agy or claude, not {}",
+            provider.name()
+        );
+        ensure!(
+            (1..=100).contains(context_percent),
+            "--context-percent {context_percent} is not from 1 to 100"
+        );
         // Like a wait it lasts a context: every read opens the pile afresh.
         let run = Id::from_hex(run.trim()).ok_or_else(|| anyhow!("invalid run id {run}"))?;
         let spawn = Spawn::new(storage, LaunchConfig::from_home_env()?);
@@ -899,11 +920,13 @@ pub fn run() -> Result<()> {
                 interval: Duration::from_secs((*interval).max(1)),
                 rounds: None,
                 claimed: *claimed,
+                provider,
+                context_percent: *context_percent,
             },
             &mut std::io::stdout().lock(),
         )?;
         eprintln!("zooid feed {name}: ended ({end:?})");
-        if let (FeedEnd::ContextOver, Some(agent)) = (end, *agent) {
+        if let (FeedEnd::ContextOver | FeedEnd::TurnFailed, Some(agent)) = (end, *agent) {
             // The agent sees its input end only once nothing holds the pipe:
             // this process stays to watch it, so its stdout goes elsewhere.
             close_stdout()?;

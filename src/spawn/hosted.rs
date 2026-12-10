@@ -17,7 +17,11 @@ pub(super) fn claude_context_limit(result: &[u8], launch_session: &str, exit: &E
     if !failed_provider_call(exit) {
         return false;
     }
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(result) else {
+    // A fed run's report is a stream of events: its last result is read.
+    let Some(value) = std::str::from_utf8(result)
+        .ok()
+        .and_then(super::claude_feed::last_result)
+    else {
         return false;
     };
     value["type"] == "result"
@@ -41,7 +45,7 @@ pub(super) fn claude_provider_error(
     if !failed_provider_call(exit) {
         return None;
     }
-    let value: serde_json::Value = serde_json::from_slice(result).ok()?;
+    let value = super::claude_feed::last_result(std::str::from_utf8(result).ok()?)?;
     if value["type"] != "result"
         || value["is_error"] != true
         || value["session_id"].as_str() != Some(launch_session)

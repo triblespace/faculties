@@ -497,13 +497,17 @@ pub mod spawn {
         /// `trible genid` on 2026-11-26. No longer written since 5 Dec 2026,
         /// when the forecast limit was removed (a context ends at its
         /// compaction, [`TAG_COMPACTED_RUN`], or when full,
-        /// [`TAG_CONTEXT_FULL_RUN`]); still read on older runs.
+        /// [`TAG_CONTEXT_FULL_RUN`]); still read on older runs. Written
+        /// again since 10 Dec 2026 by a fed Claude's feeder, when it closes
+        /// the agent's input after a turn whose last call was past the
+        /// declared share of its window (`spawn::claude_feed`).
         "1574FD9F4C9161477B59D8D0E43DB02B" as life_occupancy: inlineencodings::U256BE;
         /// The context limit that occupancy was past, in tokens: the window
         /// less the largest step and the room kept for the next call's
         /// output (a report reserve before 30 Nov 2026), as settlement
         /// computed it. Minted with `trible genid` on 2026-11-26. No longer
-        /// written since 5 Dec 2026, as [`life_occupancy`].
+        /// written since 5 Dec 2026, as [`life_occupancy`]; a fed Claude's
+        /// feeder writes that share of the window, in tokens.
         "01C54945F4EF9CDC1AAA1173A8D86E9B" as life_limit: inlineencodings::U256BE;
         /// The resident run whose end started this one by itself: it ended
         /// cleanly at its recorded context limit, not at rest, and this run is
