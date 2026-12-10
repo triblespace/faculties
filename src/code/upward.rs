@@ -624,17 +624,14 @@ pub fn compile_scan<P: TriblePattern + ?Sized>(
     env.extend(&rule_facts);
     env.extend(&scope_facts);
 
-    let mut total_firings = 0usize;
-    for (idx, stratum) in report.strata.iter().enumerate() {
-        env.select(stratum.rules.iter().copied());
-        let advance = env
-            .advance(10_000_000)
-            .map_err(|err| anyhow::anyhow!("upward stratum {idx} failed: {err:?}"))?;
-        if advance.progress != Progress::Quiescent {
-            bail!("upward stratum {idx} did not reach quiescence within firing budget");
-        }
-        total_firings += advance.firings.len();
+    env.select(rule_revs.iter().copied());
+    let advance = env
+        .advance(10_000_000)
+        .map_err(|err| anyhow::anyhow!("upward compiler failed: {err:?}"))?;
+    if advance.progress != Progress::Quiescent {
+        bail!("upward compiler did not reach quiescence within firing budget");
     }
+    let total_firings = advance.firings.len();
 
     Ok(CompiledScan {
         derived: env.facts().clone(),

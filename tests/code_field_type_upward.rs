@@ -687,7 +687,12 @@ fn triblespace_core_real_btree_upward_audit() {
         staged.facts.len(),
         t_stage.elapsed()
     );
+    let t_compile = std::time::Instant::now();
     let (derived, verdict) = run_btree_and_uml_upward_compiler(&staged.facts, staged.scan);
+    eprintln!(
+        "[triblespace-core upward single-advance wave] elapsed={:?}",
+        t_compile.elapsed()
+    );
     assert!(matches!(
         verdict,
         TerminationVerdict::WeaklyAcyclic {
@@ -811,16 +816,21 @@ fn triblespace_core_real_btree_upward_audit() {
         eprintln!("  [LEXICAL-ONLY FALSE POSITIVE ELIMINATED] {p} :: {n}");
     }
 
-    // Reactive runtime retained-state structs were migrated off direct BTree*
-    // fields onto PATCH/Vec (triblespace-rs 6637f937 + fb2683d1). (They still
-    // appear transitively via CachedRule -> Error::UnresolvedTerms(BTreeSet) and
-    // CollectionEnvironment -> Resolution::Fork(BTreeSet).)
-    for migrated in ["Environment", "CollectionEnvironment", "Batch"] {
+    // Core retained-state structs migrated off direct BTree* fields onto PATCH/Vec
+    // (triblespace-rs 6637f937, fb2683d1, 9d404bd5, 8982c3f9).
+    for (module, migrated) in [
+        ("reactive", "Environment"),
+        ("reactive", "CollectionEnvironment"),
+        ("reactive", "Batch"),
+        ("lww_register", "LwwQuery"),
+        ("objectstore", "ObjectStoreSnapshot"),
+        ("covered", "Memo"),
+    ] {
         assert!(
             !direct_fields
                 .iter()
-                .any(|(p, n, _)| p.contains("reactive") && n == migrated),
-            "expected reactive {migrated} to be absent from BTree* direct_fields; got {direct_fields:?}"
+                .any(|(p, n, _)| p.contains(module) && n == migrated),
+            "expected {module}::{migrated} to be absent from BTree* direct_fields; got {direct_fields:?}"
         );
     }
     assert!(
@@ -828,12 +838,6 @@ fn triblespace_core_real_btree_upward_audit() {
             .iter()
             .any(|(p, n, bt)| p.contains("generation") && n == "CommitContent" && bt == "BTreeSet"),
         "expected CommitContent -> BTreeSet alias to be surfaced in direct_aliases; got {direct_aliases:?}"
-    );
-    assert!(
-        direct_fields
-            .iter()
-            .any(|(p, n, _)| p.contains("covered") && n == "Memo"),
-        "expected covered::Memo to be surfaced in direct_fields; got {direct_fields:?}"
     );
 }
 
