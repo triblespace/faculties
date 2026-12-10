@@ -212,10 +212,11 @@ fn catalog_discovery_preserves_all_adapters_without_opening_configuration() {
     assert!(!response.contains("discovery-must-not-"));
     let response: Value = serde_json::from_str(&response).unwrap();
     let tools = response["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 302);
+    assert_eq!(tools.len(), 303);
     for name in [
         "code_candidates",
         "code_share",
+        "code_structure",
         "files_similar",
         "imagine_auth_set",
         "imagine_auth_status",
@@ -451,10 +452,11 @@ mod http_process {
             .json()
             .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 302);
+        assert_eq!(tools.len(), 303);
         for name in [
             "code_candidates",
             "code_share",
+            "code_structure",
             "files_similar",
             "imagine_auth_set",
             "imagine_auth_status",
