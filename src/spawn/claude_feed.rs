@@ -490,6 +490,21 @@ mod tests {
         );
         assert!(presented(&path, from, nonce).unwrap());
         assert!(!presented(&path, std::fs::metadata(&path).unwrap().len(), nonce).unwrap());
+        // A failed API call's synthetic assistant line is no answer.
+        let path = dir.path().join("e.jsonl");
+        append(
+            &path,
+            &line(serde_json::json!({"type":"user","message":{"content":[
+            {"type":"text","text": nonce}]}})),
+        );
+        append(
+            &path,
+            &line(
+                serde_json::json!({"type":"assistant","isApiErrorMessage":true,
+            "message":{"content":[{"type":"text","text":"API Error: overloaded"}]}}),
+            ),
+        );
+        assert!(!presented(&path, 0, nonce).unwrap());
         // Read mid-turn: a queued command, then the answer.
         let path = dir.path().join("q.jsonl");
         append(

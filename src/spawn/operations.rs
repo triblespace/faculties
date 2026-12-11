@@ -1833,6 +1833,10 @@ struct ClaudeOffer {
     nonce: String,
     /// Where the transcript stood when it was written.
     transcript_at: u64,
+    /// Its turn ended once with nothing in the transcript to show it. The
+    /// CLI can write stdout before the session's file, so the next read
+    /// decides whether it was seen.
+    ended: bool,
 }
 
 impl InboxState {
@@ -1874,6 +1878,7 @@ impl InboxState {
                         .ok_or_else(|| anyhow!("an offer has no nonce"))?
                         .to_owned(),
                     transcript_at: offer["transcript_at"].as_u64().unwrap_or(0),
+                    ended: offer["ended"].as_bool().unwrap_or(false),
                 }),
             },
             unseen: value["unseen"]
@@ -1893,6 +1898,7 @@ impl InboxState {
                 "ids": offer.ids.iter().map(|id| format!("{id:x}")).collect::<Vec<_>>(),
                 "nonce": offer.nonce,
                 "transcript_at": offer.transcript_at,
+                "ended": offer.ended,
             })),
             "unseen": self.unseen,
         });
@@ -6413,6 +6419,7 @@ impl Spawn {
                 ids,
                 nonce,
                 transcript_at,
+                ended: false,
             })
         })?;
         if !send_as(Provider::Claude, out, &text) {

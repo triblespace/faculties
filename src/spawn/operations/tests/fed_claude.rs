@@ -57,24 +57,47 @@ while True:
     n += 1
     event = json.loads(line)
     assert event["type"] == "user", line
-    if not there("blind"):
+    # An `error` file fails the turn with the reason it holds, as the CLI
+    # does: its transcript gets a synthetic assistant line, not an answer.
+    error = open(os.path.join(d, "error")).read().strip() if there("error") else None
+    # A `late` file writes the transcript only after the result, once a
+    # `flush` file is there: stdout can come before the session's file.
+    late = there("late")
+    def lines_of_turn():
+        global parent
+        if there("blind"):
+            return
         at = "2026-12-10T00:00:%02d.000Z" % n
         transcript({"type": "user", "sessionId": s, "uuid": "u%d" % n, "parentUuid": parent,
                     "timestamp": at, "message": event["message"]})
-        transcript({"type": "assistant", "sessionId": s, "uuid": "a%d" % n,
-                    "parentUuid": "u%d" % n, "timestamp": at,
-                    "message": {"role": "assistant", "model": "claude-opus-5-5",
-                                "content": [{"type": "text", "text": "turn %d" % n}],
-                                "usage": {"input_tokens": 2}}})
+        answer = {"type": "assistant", "sessionId": s, "uuid": "a%d" % n,
+                  "parentUuid": "u%d" % n, "timestamp": at,
+                  "message": {"role": "assistant", "model": "claude-opus-5-5",
+                              "content": [{"type": "text", "text": "turn %d" % n}],
+                              "usage": {"input_tokens": 2}}}
+        if error and there("partial"):
+            # The turn's first call answered; a later one failed.
+            transcript(dict(answer, uuid="p%d" % n))
+        if error:
+            answer["isApiErrorMessage"] = True
+            answer["message"]["content"] = [{"type": "text", "text": "API Error: " + error}]
+        transcript(answer)
         parent = "a%d" % n
+    if not late:
+        lines_of_turn()
     tokens = int(open(os.path.join(d, "tokens")).read()) if there("tokens") else 10
     out({"type": "assistant", "parent_tool_use_id": None,
          "message": {"usage": {"input_tokens": tokens, "output_tokens": 0}}})
     while there("hold"):
         time.sleep(0.02)
-    out({"type": "result", "subtype": "success", "is_error": there("error"), "result": "turn %d" % n,
+    out({"type": "result", "subtype": "success", "is_error": error is not None,
+         "terminal_reason": error, "result": "turn %d" % n,
          "session_id": s, "usage": {"input_tokens": 999999},
          "modelUsage": {"claude-opus-5-5": {"contextWindow": 1000}}})
+    if late:
+        while not there("flush"):
+            time.sleep(0.02)
+        lines_of_turn()
 "#;
 
 /// A fake `claude` on a fed run's report, and its feeder on a thread.
@@ -94,6 +117,25 @@ impl FakeClaude {
         launched: &Launched,
         news: &LiveNews,
         context_percent: u8,
+        setup: impl FnOnce(&Path),
+    ) -> Self {
+        Self::start_every(
+            f,
+            launched,
+            news,
+            context_percent,
+            Duration::from_millis(5),
+            setup,
+        )
+    }
+
+    /// [`Self::start`], its feeder reading every `interval`.
+    fn start_every(
+        f: &Fixture,
+        launched: &Launched,
+        news: &LiveNews,
+        context_percent: u8,
+        interval: Duration,
         setup: impl FnOnce(&Path),
     ) -> Self {
         let dir = f.directory.path().join(format!("{}.fake", launched.name));
@@ -123,7 +165,7 @@ impl FakeClaude {
         let request = FeedRequest {
             name: launched.name.clone(),
             run: launched.run,
-            interval: Duration::from_millis(5),
+            interval,
             rounds: None,
             claimed: false,
             provider: Provider::Claude,
@@ -405,17 +447,8 @@ fn a_fed_claude_below_its_share_is_not_at_its_limit() {
     assert!(f.launcher.waiters.lock().unwrap().is_empty());
 }
 
-/// A turn that ended in an error result ended an unfed Claude's run; a fed
-/// one still waits for input. Its feeder closes it, so it ends the same way.
-#[test]
-fn a_fed_claude_whose_turn_failed_has_its_input_closed() {
-    let f = fixture();
-    let launched = fed_claude(&f, "failed-test");
-    let news = LiveNews::default();
-    news.push(byte_id(51), "News: never fed");
-    let fake = FakeClaude::start(&f, &launched, &news, 100, |dir| {
-        std::fs::write(dir.join("error"), "").unwrap();
-    });
+/// Wait until the feeder has ended, or fail.
+fn until_ended(fake: &FakeClaude) {
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     while !fake.feeder_ended() {
         assert!(
@@ -424,10 +457,169 @@ fn a_fed_claude_whose_turn_failed_has_its_input_closed() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Wait until `check` holds of the run's inbox state, or fail.
+fn until_state(f: &Fixture, launched: &Launched, what: &str, check: impl Fn(&InboxState) -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let state = inbox_state(f, launched);
+        if check(&state) {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "{what}: {state:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The report's `result` lines so far.
+fn results(f: &Fixture, launched: &Launched) -> usize {
+    std::fs::read_to_string(f.spawn.launch.file(&launched.name, "report"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains(r#""type": "result""#))
+        .count()
+}
+
+/// A turn that ended in an error result ended an unfed Claude's run; a fed
+/// one still waits for input. Its feeder closes it, so it ends the same way,
+/// and settlement reads its terminal result, whatever its exit code: a
+/// prompt too long is its context's end, and its next context starts.
+#[test]
+fn a_fed_claude_whose_turn_failed_has_its_input_closed() {
+    let f = fixture();
+    let launched = fed_claude(&f, "failed-test");
+    let news = LiveNews::default();
+    news.push(byte_id(51), "News: never fed");
+    let fake = FakeClaude::start(&f, &launched, &news, 100, |dir| {
+        std::fs::write(dir.join("error"), "prompt_too_long").unwrap();
+    });
+    until_ended(&fake);
     assert_eq!(fake.texts().len(), 1);
     let (end, status) = fake.finish();
     assert_eq!(end, FeedEnd::TurnFailed);
+    assert!(
+        status.success(),
+        "stdin's end after an error result: exit 0"
+    );
+    set_unit(&f, "deactivating");
+    settle_as(&f, &launched, Exit::from_systemd("exited", "0", "success")).unwrap();
+    let run = newest_run(&f.spawn, &launched);
+    assert!(run.limit_ended, "{}", describe_end(&run));
+    assert!(!run.provider_error_ended);
+    assert_eq!(reached_its_limit(&run), Ok(()), "{:?}", run.archive_outcome);
+    assert!(ended_clean(&run, false), "{}", describe_end(&run));
+    assert_eq!(f.launcher.waiters.lock().unwrap().len(), 1);
+}
+
+/// A failed turn is no delivery, though the CLI writes the news, and an
+/// answer may come before the call that failed (its API error is an
+/// assistant line too); and a provider's error
+/// ends the run as one, whatever its exit code, so its next context goes
+/// to another provider.
+#[test]
+fn a_fed_claude_turn_that_failed_delivers_nothing_and_ends_as_a_provider_error() {
+    let f = fixture();
+    let launched = fed_claude(&f, "rate-test");
+    let news = LiveNews::default();
+    let fake = FakeClaude::start(&f, &launched, &news, 100, |_| {});
+    fake.wait_for(1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while results(&f, &launched) < 1 {
+        assert!(std::time::Instant::now() < deadline, "no first result");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::write(fake.dir.join("error"), "rate_limit").unwrap();
+    // Its first call answered, then a later call failed: the turn failed.
+    std::fs::write(fake.dir.join("partial"), "").unwrap();
+    let id = byte_id(52);
+    news.push(id, "News: in a failed turn");
+    until_ended(&fake);
+    let texts = fake.texts();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(texts[1].contains("in a failed turn"), "{}", texts[1]);
+    let state = inbox_state(&f, &launched);
+    assert!(!state.shown.contains(&id), "not delivered: {state:?}");
+    let (end, status) = fake.finish();
+    assert_eq!(end, FeedEnd::TurnFailed);
     assert!(status.success());
+    set_unit(&f, "deactivating");
+    settle_as(&f, &launched, Exit::from_systemd("exited", "0", "success")).unwrap();
+    let run = newest_run(&f.spawn, &launched);
+    assert!(run.provider_error_ended, "{}", describe_end(&run));
+    assert!(!run.limit_ended);
+    assert_eq!(f.launcher.waiters.lock().unwrap().len(), 1);
+}
+
+/// Stdout can come before the session's transcript: a turn whose result is
+/// there while its transcript is not yet is waited for one read before its
+/// news is offered again, so a late file does not bring the news twice.
+#[test]
+fn a_fed_claude_offer_waits_one_read_for_a_late_transcript() {
+    let f = fixture();
+    let launched = fed_claude(&f, "late-test");
+    let news = LiveNews::default();
+    let fake = FakeClaude::start_every(&f, &launched, &news, 100, Duration::from_secs(1), |_| {});
+    fake.wait_for(1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while results(&f, &launched) < 1 {
+        assert!(std::time::Instant::now() < deadline, "no first result");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::write(fake.dir.join("late"), "").unwrap();
+    let id = byte_id(53);
+    news.push(id, "News: written before its transcript");
+    fake.wait_for(2);
+    until_state(&f, &launched, "the turn ended unseen once", |state| {
+        state.offer.as_ref().is_some_and(|offer| offer.ended)
+    });
+    assert_eq!(fake.texts().len(), 2, "not offered again yet");
+    std::fs::write(fake.dir.join("flush"), "").unwrap();
+    until_state(&f, &launched, "delivered", |state| {
+        state.shown.contains(&id)
+    });
+    std::thread::sleep(Duration::from_millis(1_500));
+    let texts = fake.texts();
+    assert_eq!(texts.len(), 2, "offered once: {texts:?}");
+    let (end, _) = fake.finish();
+    assert_eq!(end, FeedEnd::Stopped);
+}
+
+/// A context's end that could not be recorded does not close the input:
+/// closed, its run would settle as a plain end, and a standing zooid would
+/// rest with no next context. The feeder tries again at its next read.
+#[test]
+fn a_fed_claude_end_not_recorded_keeps_its_input_open_and_is_tried_again() {
+    let f = fixture();
+    let launched = fed_claude(&f, "record-test");
+    let news = LiveNews::default();
+    let fake = FakeClaude::start(&f, &launched, &news, 90, |dir| {
+        std::fs::write(dir.join("tokens"), "950").unwrap();
+        std::fs::write(dir.join("hold"), "").unwrap();
+    });
+    fake.wait_for(1);
+    // The feeder has read its run's start; now its writes fail.
+    std::thread::sleep(Duration::from_millis(300));
+    let key = f.directory.path().join("spawn.key");
+    let away = f.directory.path().join("spawn.key.away");
+    std::fs::rename(&key, &away).unwrap();
+    fake.release();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while results(&f, &launched) < 1 {
+        assert!(std::time::Instant::now() < deadline, "no first result");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let open = !fake.feeder_ended();
+    std::fs::rename(&away, &key).unwrap();
+    assert!(open, "the input closed with nothing recorded");
+    until_ended(&fake);
+    let (end, status) = fake.finish();
+    assert_eq!(end, FeedEnd::ContextOver);
+    assert!(status.success());
+    let run = newest_run(&f.spawn, &launched);
+    assert_eq!(run.context_occupancy, [950]);
+    assert_eq!(run.context_limit, [900]);
 }
 
 /// A fed Claude reads stream-json from its feeder, writes it to its report,
@@ -454,6 +646,12 @@ fn a_fed_claude_streams_and_has_no_inbox_hooks_and_a_parented_one_keeps_them() {
         "{script}"
     );
     assert_eq!(std::fs::read_to_string(&settings).unwrap(), "{}\n");
+    // Its context ends at its share, after a turn: Claude does not compact
+    // it mid-turn first.
+    assert!(
+        script.contains("export DISABLE_AUTO_COMPACT='1'\n"),
+        "{script}"
+    );
     // A claimed Claude is not fed yet: its feeder refuses.
     let error = f
         .spawn
@@ -477,6 +675,7 @@ fn a_fed_claude_streams_and_has_no_inbox_hooks_and_a_parented_one_keeps_them() {
     let script = std::fs::read_to_string(node.launch.file(&parented.name, "sh")).unwrap();
     assert!(script.contains("--output-format json"), "{script}");
     assert!(!script.contains("stream-json"), "{script}");
+    assert!(!script.contains("DISABLE_AUTO_COMPACT"), "{script}");
     let settings = node.launch.file(&parented.name, "settings.json");
     assert!(std::fs::read_to_string(settings)
         .unwrap()
