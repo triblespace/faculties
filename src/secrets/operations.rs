@@ -1466,6 +1466,27 @@ pub(crate) fn add_raw_to_colony(
     .secret)
 }
 
+pub(crate) fn add_item_to_colony(
+    store: &mut crate::storage::FacultyStore,
+    signer: &SigningKey,
+    collection: secret_storage::SecretsCollection,
+    runtime: &std::sync::Arc<tokio::runtime::Runtime>,
+    public_label: &str,
+    input: secrets::item::ItemInput<'_>,
+) -> Result<Id> {
+    Ok(secret_storage::add_item_to_colony(
+        store,
+        signer,
+        collection,
+        |store| acquiring_snapshot(store, collection, signer, runtime, false),
+        public_label,
+        input,
+        clock::point_now()?,
+        clock::now()?,
+    )?
+    .secret)
+}
+
 /// Preserve the ordinary local-wrap possession contract. The selected
 /// encrypted facts and delivery proofs stay fixed while exact ciphertext,
 /// envelope and definition bytes are acquired; no plaintext crosses the wire.

@@ -9,14 +9,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use triblespace::core::collection::CollectionStoreExt;
+use triblespace::core::collection::{CollectionSnapshotExt, CollectionStoreExt};
 use triblespace::core::query::register::Resolution;
 use triblespace::core::reactive::driver::{Bounds, CollectionDriver};
-use triblespace::core::repo::StorageFlush;
+use triblespace::core::repo::{SnapshotSource, StorageFlush};
 use triblespace::prelude::*;
 
 use super::{
-    ask_quiet_since, eligible_goals, nudges_in, open_asks, program, quota_ok, read_ignited,
+    analyze_collection_facts, analyze_files, analyze_seed, ask_quiet_since, builtin_labels,
+    eligible_goals, nudges_in, open_asks, program, quota_ok, read_ignited, render_analysis,
     run_requests_in, settle, tick_fragment, Sensed,
 };
 use crate::goals::Goals;
@@ -32,9 +33,9 @@ use crate::storage::Storage;
     about = "The colony's rule environment: positive sensors, text rules, one driver"
 )]
 pub struct Cli {
-    /// Pile the sensors read Goals and Quota from.
+    /// Pile the sensors read Goals and Quota from (required for `tick` and pile-backed `analyze`).
     #[arg(long, env = "PILE")]
-    pile: PathBuf,
+    pile: Option<PathBuf>,
     /// Existing durable signing-key file. Reads and writes never create it.
     #[arg(long, env = "TRIBLESPACE_KEY")]
     key: Option<PathBuf>,
@@ -70,6 +71,21 @@ enum Command {
         /// Append one JSON line per tick here.
         #[arg(long)]
         log: Option<PathBuf>,
+    },
+    /// Reconstruct implicit structure, strata, FKMP termination verdict, and optional backward slice.
+    Analyze {
+        /// Analyze one or more self-contained `.rules` files instead of reading a pile.
+        #[arg(long = "file", value_name = "PATH")]
+        files: Vec<PathBuf>,
+        /// Analyze the built-in colony seed rules (`ignite.rules` + `ask_jp.rules`).
+        #[arg(long)]
+        seed: bool,
+        /// Pile holding the rules collection when analyzing a pile; defaults to --pile.
+        #[arg(long)]
+        rules_pile: Option<PathBuf>,
+        /// Compute a backward may-dependence slice from this attribute (alias, 32-hex id, or prefix).
+        #[arg(long)]
+        slice: Option<String>,
     },
 }
 
@@ -109,22 +125,87 @@ fn ignite_dry_run(script: &Path) -> Result<(Option<String>, String)> {
 }
 
 fn execute(cli: Cli, output: &mut Out<'_>) -> Result<()> {
-    let Command::Tick {
-        rules_pile,
-        owner,
-        ignite_state,
-        max_polls,
-        compare,
-        ignite_script,
-        ask_script,
-        log,
-    } = cli.command;
+    match cli.command {
+        Command::Analyze {
+            files,
+            seed,
+            rules_pile,
+            slice,
+        } => {
+            if seed && !files.is_empty() {
+                bail!("--seed and --file are mutually exclusive");
+            }
+            let (analysis, labels) = if seed {
+                analyze_seed()?
+            } else if !files.is_empty() {
+                analyze_files(&files)?
+            } else {
+                let pile = rules_pile.or(cli.pile).context(
+                    "rules analyze requires --file, --seed, or a pile (--rules-pile / --pile / PILE)",
+                )?;
+                let rules_storage = Storage::new(pile, cli.key);
+                let facts: TribleSet = rules_storage.with_store(|store, signer, runtime| {
+                    let root = rules_storage.open_collection_read(
+                        store,
+                        RULES_SCOPE_ID,
+                        signer.verifying_key(),
+                        runtime,
+                    )?;
+                    let snapshot = store.snapshot()?;
+                    Ok(snapshot.collection(root)?.view()?)
+                })?;
+                let mut labels = builtin_labels();
+                let analysis = analyze_collection_facts(&facts, &mut labels)?;
+                (analysis, labels)
+            };
+            let rendered = render_analysis(&analysis, &labels, slice.as_deref())?;
+            output.text(rendered)?;
+            Ok(())
+        }
+        Command::Tick {
+            rules_pile,
+            owner,
+            ignite_state,
+            max_polls,
+            compare,
+            ignite_script,
+            ask_script,
+            log,
+        } => execute_tick(
+            cli.pile.context("rules tick requires --pile or PILE")?,
+            cli.key,
+            rules_pile,
+            owner,
+            ignite_state,
+            max_polls,
+            compare,
+            ignite_script,
+            ask_script,
+            log,
+            output,
+        ),
+    }
+}
 
+#[allow(clippy::too_many_arguments)]
+fn execute_tick(
+    pile: PathBuf,
+    key: Option<PathBuf>,
+    rules_pile: Option<PathBuf>,
+    owner: String,
+    ignite_state: PathBuf,
+    max_polls: usize,
+    compare: bool,
+    ignite_script: Option<PathBuf>,
+    ask_script: Option<PathBuf>,
+    log: Option<PathBuf>,
+    output: &mut Out<'_>,
+) -> Result<()> {
     // Sense: one read of Goals and Quota, then the two local state files.
-    let states = Goals::with_storage(Storage::new(cli.pile.clone(), cli.key.clone()))
+    let states = Goals::with_storage(Storage::new(pile.clone(), key.clone()))
         .goal_states()
         .context("sense compass")?;
-    let view = Quota::with_storage(Storage::new(cli.pile.clone(), cli.key.clone()))
+    let view = Quota::with_storage(Storage::new(pile.clone(), key.clone()))
         .show()
         .context("sense quota")?;
     let now_unix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
@@ -154,7 +235,7 @@ fn execute(cli: Cli, output: &mut Out<'_>) -> Result<()> {
     let at = crate::clock::point_now()?;
     let tick = tick_fragment(at, &sensed)?;
     let tick_id = tick.root().expect("a tick exports one root");
-    let rules_storage = Storage::new(rules_pile.unwrap_or(cli.pile), cli.key);
+    let rules_storage = Storage::new(rules_pile.unwrap_or(pile), key);
     let (settled, seeded, requests, nudges) =
         rules_storage.with_store(|store, signer, runtime| {
             let root = rules_storage.open_collection_write(

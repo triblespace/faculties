@@ -165,6 +165,13 @@ impl<R> SecretsSnapshot<R> {
             .as_ref()
             .is_some_and(|facts| !secret_rows_for(facts, secret).is_empty())
     }
+
+    /// Whether one opaque immutable structured-item version id occurs in this collection.
+    pub fn contains_item(&self, item: Id) -> bool {
+        self.facts
+            .as_ref()
+            .is_some_and(|facts| !item::rows_for(facts, item).is_empty())
+    }
 }
 
 impl<R: BlobStoreGet> SecretsSnapshot<R> {

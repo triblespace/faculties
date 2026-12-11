@@ -61,6 +61,31 @@ pub fn rows<P: TriblePattern>(facts: &P) -> Vec<ItemRow> {
     .collect()
 }
 
+/// Project every complete, decodable metadata row for one exact opaque structured-item id.
+pub fn rows_for<P: TriblePattern>(facts: &P, item: Id) -> Vec<ItemRow> {
+    find!(
+        (name: TextHandle, created_at: IntervalValue, body: ItemBody),
+        pattern!(facts, [{
+            item @
+                metadata::tag: KIND_ITEM_VERSION,
+                metadata::name: ?name,
+                metadata::created_at: ?created_at,
+                structured_body: ?body,
+        }])
+    )
+    .filter_map(|(name, created_at, body)| {
+        point_value("item creation time", created_at)
+            .is_ok()
+            .then_some(ItemRow {
+                id: item,
+                name,
+                created_at,
+                body,
+            })
+    })
+    .collect()
+}
+
 /// Prepare all ciphertext, immutable authority and the initial holder envelope.
 /// The sole public label is explicit; private field labels/filenames are sealed.
 /// `delivery` selects the item's own descriptor or a vault.
