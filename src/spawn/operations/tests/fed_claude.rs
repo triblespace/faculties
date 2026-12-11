@@ -520,6 +520,8 @@ fn a_fed_claude_whose_turn_failed_has_its_input_closed() {
 #[test]
 fn a_fed_claude_turn_that_failed_delivers_nothing_and_ends_as_a_provider_error() {
     let f = fixture();
+    // Somewhere to go: the next context needs another provider with room.
+    super::hosted_rollover::record_fresh_quota(&f, crate::schemas::quota::PROVIDER_CODEX, 15.0);
     let launched = fed_claude(&f, "rate-test");
     let news = LiveNews::default();
     let fake = FakeClaude::start(&f, &launched, &news, 100, |_| {});
@@ -649,7 +651,7 @@ fn a_fed_claude_streams_and_has_no_inbox_hooks_and_a_parented_one_keeps_them() {
     // Its context ends at its share, after a turn: Claude does not compact
     // it mid-turn first.
     assert!(
-        script.contains("export DISABLE_AUTO_COMPACT='1'\n"),
+        script.contains("export DISABLE_AUTO_COMPACT=1\n"),
         "{script}"
     );
     // A claimed Claude is not fed yet: its feeder refuses.
