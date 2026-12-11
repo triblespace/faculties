@@ -455,6 +455,10 @@ pub struct LaunchConfig {
     /// The context window an agy zooid's context is measured against, in
     /// tokens ([`super::agy::DEFAULT_WINDOW`]). `SPAWN_AGY_WINDOW` overrides it.
     pub agy_window: u64,
+    /// The percent of its window past which a fed Claude's context ends
+    /// after its turn ([`super::claude_feed::DEFAULT_CONTEXT_PERCENT`]).
+    /// `SPAWN_CLAUDE_CONTEXT_PERCENT` overrides it.
+    pub claude_context_percent: u8,
     /// The home directory whose entries an agy zooid's own home links, so
     /// `~` still finds its tools.
     pub real_home: PathBuf,
@@ -607,6 +611,7 @@ impl LaunchConfig {
             agy_model: None,
             agy_token: Some(home.join(super::agy::TOKEN_FILE)),
             agy_window: super::agy::DEFAULT_WINDOW,
+            claude_context_percent: super::claude_feed::DEFAULT_CONTEXT_PERCENT,
             real_home: home.to_path_buf(),
             secrets: "secrets".to_owned(),
             colony_env: Some(home.join(".config/triblespace/faculty-collections.env")),
@@ -723,6 +728,14 @@ impl LaunchConfig {
             self.agy_window = match window.parse::<u64>() {
                 Ok(window) if window > 0 => window,
                 _ => bail!("SPAWN_AGY_WINDOW {window:?} is not a positive whole number of tokens"),
+            };
+        }
+        if let Some(percent) = set("SPAWN_CLAUDE_CONTEXT_PERCENT") {
+            self.claude_context_percent = match percent.parse::<u8>() {
+                Ok(percent) if (1..=100).contains(&percent) => percent,
+                _ => bail!(
+                    "SPAWN_CLAUDE_CONTEXT_PERCENT {percent:?} is not a whole percent from 1 to 100"
+                ),
             };
         }
         if let Some(template) = set("SPAWN_LOCAL_EXECUTOR") {
@@ -1797,6 +1810,33 @@ struct InboxState {
     /// A feeder has read this run's news once: what was there then is in
     /// `shown`, and everything after is news.
     fed: bool,
+    /// A fed Claude's news written and not yet seen presented in its
+    /// session's transcript ([`ClaudeOffer`]): at most one.
+    offer: Option<ClaudeOffer>,
+    /// News turns of a fed Claude in a row that ended with nothing in the
+    /// transcript showing their news presented ([`MAX_UNSEEN_OFFERS`]).
+    unseen: u32,
+}
+
+/// How many news turns in a row a fed Claude's feeder lets end with no
+/// evidence that the news was presented, offering it again after each,
+/// before it holds the last offer until the transcript shows it.
+const MAX_UNSEEN_OFFERS: u32 = 3;
+
+/// News written to a fed Claude, in flight until the session's transcript
+/// shows it presented ([`super::claude_feed::presented`]). Its items count
+/// as delivered only then; nothing more is written while it is in flight.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ClaudeOffer {
+    ids: Vec<Id>,
+    /// Written into the event's text, and found in the transcript.
+    nonce: String,
+    /// Where the transcript stood when it was written.
+    transcript_at: u64,
+    /// Its turn ended once with nothing in the transcript to show it. The
+    /// CLI can write stdout before the session's file, so the next read
+    /// decides whether it was seen.
+    ended: bool,
 }
 
 impl InboxState {
@@ -1820,6 +1860,31 @@ impl InboxState {
                 .transpose()?
                 .unwrap_or_default(),
             fed: value["fed"].as_bool().unwrap_or(false),
+            offer: match &value["offer"] {
+                serde_json::Value::Null => None,
+                offer => Some(ClaudeOffer {
+                    ids: offer["ids"]
+                        .as_array()
+                        .ok_or_else(|| anyhow!("an offer names no ids"))?
+                        .iter()
+                        .map(|text| {
+                            text.as_str()
+                                .ok_or_else(|| anyhow!("offer id is not a string"))
+                                .and_then(id)
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                    nonce: offer["nonce"]
+                        .as_str()
+                        .ok_or_else(|| anyhow!("an offer has no nonce"))?
+                        .to_owned(),
+                    transcript_at: offer["transcript_at"].as_u64().unwrap_or(0),
+                    ended: offer["ended"].as_bool().unwrap_or(false),
+                }),
+            },
+            unseen: value["unseen"]
+                .as_u64()
+                .and_then(|unseen| u32::try_from(unseen).ok())
+                .unwrap_or(0),
         })
     }
 
@@ -1829,6 +1894,13 @@ impl InboxState {
             "checked_at": self.checked_at,
             "shown": self.shown.iter().map(|id| format!("{id:x}")).collect::<Vec<_>>(),
             "fed": self.fed,
+            "offer": self.offer.as_ref().map(|offer| serde_json::json!({
+                "ids": offer.ids.iter().map(|id| format!("{id:x}")).collect::<Vec<_>>(),
+                "nonce": offer.nonce,
+                "transcript_at": offer.transcript_at,
+                "ended": offer.ended,
+            })),
+            "unseen": self.unseen,
         });
         format!("{value}\n")
     }
@@ -1950,6 +2022,14 @@ pub struct FeedRequest {
     /// reads none, holds the run's custody of the offer sidecar for its
     /// context, and writes a prepared offer only while the agent is idle.
     pub claimed: bool,
+    /// The agent fed: agy, or Claude ([`super::claude_feed`]). Claude's
+    /// events are its own stream-json, its turns are read from its report,
+    /// and its news counts as delivered only once its transcript shows it.
+    pub provider: Provider,
+    /// A fed Claude's context ends after the turn whose last call used more
+    /// than this percent of its window
+    /// ([`super::claude_feed::DEFAULT_CONTEXT_PERCENT`]).
+    pub context_percent: u8,
 }
 
 /// Why a feeder ended.
@@ -1964,6 +2044,10 @@ pub enum FeedEnd {
     Despawned,
     /// A write failed: the agent no longer reads.
     AgentGone,
+    /// A fed Claude's turn ended in an error result: its input is closed,
+    /// so it exits as an unfed one would have, and settlement reads the
+    /// error as it reads an unfed one's.
+    TurnFailed,
     /// The requested number of reads.
     Rounds,
     /// Its parent asked it to stop ([`Spawn::feed_until`]): the run's
@@ -2165,8 +2249,28 @@ pub enum AgentEnd {
 /// flushed. Anything less is doubt, and an event in doubt counts as not
 /// shown: showing news twice is cheap, losing it is not.
 fn send(out: &mut dyn std::io::Write, text: &str) -> bool {
-    let event = super::agy::user_event(text);
+    send_as(Provider::Agy, out, text)
+}
+
+/// [`send`] in the event format of `provider`'s stream-json input.
+fn send_as(provider: Provider, out: &mut dyn std::io::Write, text: &str) -> bool {
+    let event = match provider {
+        Provider::Claude => super::claude_feed::user_message(text),
+        _ => super::agy::user_event(text),
+    };
     out.write_all(event.as_bytes()).is_ok() && out.flush().is_ok()
+}
+
+/// A fed Claude's feeder's own reading of its run: its report, its
+/// session, and where its last write went in.
+struct ClaudeFeed {
+    report: super::claude_feed::ReportReader,
+    session: String,
+    /// The report's length when the last event was written: a turn that
+    /// event began has ended once a `result` starts at or after it.
+    written_at: u64,
+    /// The held offer's lack of evidence was told once.
+    told_held: Option<String>,
 }
 
 fn ids_text(items: &[NewsItem]) -> String {
@@ -2825,15 +2929,37 @@ impl Spawn {
                     text(&files.mcp_config),
                     "--settings".to_owned(),
                     text(&files.settings),
-                    // One result object on stdout: settlement records its
-                    // `result` text as the report, as the text format's
-                    // stdout was, and the window the CLI reports.
+                ]);
+                if files.fed {
+                    // A fed resident reads user events from its feeder, and
+                    // writes its events to the report, where the feeder reads
+                    // its turns ([`super::claude_feed`]). The CLI takes
+                    // stream-json output in print mode only with --verbose.
+                    argv.extend([
+                        "--input-format".to_owned(),
+                        "stream-json".to_owned(),
+                        "--verbose".to_owned(),
+                    ]);
+                }
+                argv.extend([
+                    // One result object on stdout, or a fed run's stream
+                    // ending in one: settlement records its last `result`
+                    // text as the report, as the text format's stdout was,
+                    // and the window the CLI reports.
                     "--output-format".to_owned(),
-                    "json".to_owned(),
+                    if files.fed { "stream-json" } else { "json" }.to_owned(),
                 ]);
                 AgentLine {
                     argv,
-                    env: Vec::new(),
+                    // A fed Claude's context ends at its share of the window,
+                    // after a turn ([`super::claude_feed::Turns::over`]), not
+                    // in a summary Claude writes mid-turn. A compaction still
+                    // ends it, should one come.
+                    env: if files.fed {
+                        vec![("DISABLE_AUTO_COMPACT".to_owned(), "1".to_owned())]
+                    } else {
+                        Vec::new()
+                    },
                     secrets: Vec::new(),
                     stdout_is_report: true,
                 }
@@ -3665,7 +3791,23 @@ impl Spawn {
             let preferred_author = context.next_context.then_some(persona);
             // Every agy zooid is fed: it hears colony news between its
             // turns, and its context's end is watched, so it can go on past it.
-            let fed = provider == Provider::Agy;
+            // So is a Claude zooid whose input no node holds: a node's
+            // delivery reads agy transcripts only, so a parented Claude
+            // keeps its inbox hooks.
+            let fed =
+                provider == Provider::Agy || (provider == Provider::Claude && !launch.parent_owned);
+            // A fed Claude's feeder is told whose events it writes, and
+            // where its context ends.
+            let feed_args = if provider == Provider::Claude {
+                vec![
+                    "--provider".to_owned(),
+                    Provider::Claude.name().to_owned(),
+                    "--context-percent".to_owned(),
+                    launch.claude_context_percent.to_string(),
+                ]
+            } else {
+                Vec::new()
+            };
             // Every agy run reads its wake by tools: agy cuts one user event
             // and non-fed agy takes its prompt as one `--print=` argument
             // (under Linux's per-arg limit), whereas a whole wake is several
@@ -3900,6 +4042,7 @@ impl Spawn {
                     .then(|| text(&launch.real_home))
                     .as_deref(),
                 feed: fed,
+                feed_args: &feed_args,
                 parent_input: launch.parent_owned,
                 prompt_arg: (provider == Provider::Agy && !fed).then_some("--print="),
             });
@@ -3918,7 +4061,14 @@ impl Spawn {
                 Provider::Claude => {
                     std::fs::write(&mcp_config, claude_mcp_config(&script_path))
                         .with_context(|| format!("write {}", mcp_config.display()))?;
-                    std::fs::write(&settings, claude_hook_settings(&script_path))
+                    // A fed Claude hears its news from its feeder, between
+                    // its turns: no inbox hooks hold up its turns.
+                    let settings_text = if fed {
+                        "{}\n".to_owned()
+                    } else {
+                        claude_hook_settings(&script_path)
+                    };
+                    std::fs::write(&settings, settings_text)
                         .with_context(|| format!("write {}", settings.display()))?;
                 }
                 Provider::Agy => {
@@ -5956,9 +6106,31 @@ impl Spawn {
         let prompt_path = self.launch.file(&request.name, "prompt");
         let prompt = std::fs::read_to_string(&prompt_path)
             .with_context(|| format!("read {}", prompt_path.display()))?;
-        if !send(out, &prompt) {
+        let claude = request.provider == Provider::Claude;
+        if claude && request.claimed {
+            // The node's delivery judges agy transcripts only: a claimed
+            // Claude is not fed until it reads Claude's.
+            bail!(
+                "zooid feed {}: claimed delivery to a Claude agent is not supported yet",
+                request.name
+            );
+        }
+        if !send_as(request.provider, out, &prompt) {
             return Ok(FeedEnd::AgentGone);
         }
+        // The prompt is the first write: its turn is the first to end.
+        let mut claude = claude.then(|| {
+            let session = claude_session_for(request.run);
+            ClaudeFeed {
+                report: super::claude_feed::ReportReader::new(
+                    self.launch.file(&request.name, "report"),
+                    session.clone(),
+                ),
+                session,
+                written_at: 0,
+                told_held: None,
+            }
+        });
         let home = self.launch.agy_home(&request.name);
         let handoff = request
             .claimed
@@ -6026,7 +6198,9 @@ impl Spawn {
                         }
                     }
                 };
-                if self.context_over(&home, continued.as_deref(), started, *from) {
+                if claude.is_none()
+                    && self.context_over(&home, continued.as_deref(), started, *from)
+                {
                     end_custody();
                     // Running out of context is no goodbye: the input
                     // closes and nothing is asked for. A turn under way is
@@ -6072,6 +6246,10 @@ impl Spawn {
                         end_custody();
                         return Ok(FeedEnd::AgentGone);
                     }
+                } else if let Some(claude) = claude.as_mut() {
+                    if let Some(end) = self.feed_claude(request, started, claude, out)? {
+                        return Ok(end);
+                    }
                 } else {
                     match self.news.news(&self.storage, &request.name) {
                         Ok(items) => {
@@ -6113,6 +6291,208 @@ impl Spawn {
                 std::thread::sleep((deadline - now).min(Duration::from_millis(100)));
             }
         }
+    }
+
+    /// One read of a fed Claude ([`super::claude_feed`]). Nothing is written
+    /// while a turn is under way: a turn has ended once a `result` follows
+    /// the last write. Then the offer in flight, if any, is delivered if the
+    /// session's transcript shows it presented, and held otherwise; a held
+    /// offer lets nothing more in. A context past its share of the window,
+    /// or compacted, ends here, between turns. Otherwise the news not yet
+    /// delivered goes in as one event, the offer in flight. `Some` is the
+    /// feeder's end.
+    fn feed_claude(
+        &self,
+        request: &FeedRequest,
+        started: Epoch,
+        claude: &mut ClaudeFeed,
+        out: &mut dyn std::io::Write,
+    ) -> Result<Option<FeedEnd>> {
+        let (name, run) = (&request.name, request.run);
+        let turns = match claude.report.advance() {
+            Ok(turns) => turns.clone(),
+            Err(error) => {
+                eprintln!("zooid feed {name}: reading the run's report failed: {error:#}");
+                return Ok(None);
+            }
+        };
+        if !turns.idle_since(claude.written_at) {
+            return Ok(None);
+        }
+        let transcript = self.claude_session_file(&claude.session);
+        let mut held = false;
+        if let Some(offer) = self.with_inbox_state(name, run, |state| state.offer.clone())? {
+            // A failed turn is no delivery: the CLI writes the news and an
+            // API error to the transcript, and no answer. Its offer stays
+            // undelivered, and the input closes below.
+            let shown = !turns.failed
+                && match &transcript {
+                    Some(path) => {
+                        super::claude_feed::presented(path, offer.transcript_at, &offer.nonce)
+                            .unwrap_or_else(|error| {
+                                eprintln!(
+                            "zooid feed {name}: reading the session's transcript failed: {error:#}"
+                        );
+                                false
+                            })
+                    }
+                    None => false,
+                };
+            if shown {
+                self.with_inbox_state(name, run, |state| {
+                    for id in &offer.ids {
+                        if !state.shown.contains(id) {
+                            state.shown.push(*id);
+                        }
+                    }
+                    state.offer = None;
+                    state.unseen = 0;
+                })?;
+                claude.told_held = None;
+            } else if turns.failed {
+                // Not delivered, and not offered again: the input closes
+                // below, and it stays undelivered.
+            } else if !offer.ended {
+                // The CLI can write its result to stdout before the turn's
+                // lines reach the session's transcript: the next read
+                // decides, so a late file does not bring the news twice.
+                self.with_inbox_state(name, run, |state| {
+                    if let Some(offer) = state.offer.as_mut() {
+                        offer.ended = true;
+                    }
+                })?;
+                return Ok(None);
+            } else {
+                // Its turn ended, and nothing shows it was read: it is not
+                // delivered. Offered again it may come twice, which is cheap;
+                // lost, it is not. After MAX_UNSEEN_OFFERS such turns in a
+                // row the feeder holds it: a transcript it cannot read must
+                // not turn news into turns without end.
+                let unseen = self.with_inbox_state(name, run, |state| {
+                    if state.unseen < MAX_UNSEEN_OFFERS {
+                        state.unseen += 1;
+                        if state.unseen < MAX_UNSEEN_OFFERS {
+                            state.offer = None;
+                        }
+                    }
+                    state.unseen
+                })?;
+                if unseen < MAX_UNSEEN_OFFERS {
+                    eprintln!(
+                        "zooid feed {name}: the turn after news {} ended, and session {}'s \
+                         transcript does not show it presented; its {} item(s) are offered again",
+                        offer.nonce,
+                        claude.session,
+                        offer.ids.len()
+                    );
+                } else {
+                    held = true;
+                    if claude.told_held.as_deref() != Some(offer.nonce.as_str()) {
+                        eprintln!(
+                            "zooid feed {name}: {unseen} news turns in a row ended with nothing \
+                             in session {}'s transcript showing them presented; news {} and its \
+                             {} item(s) stay held, not delivered, and nothing more is written \
+                             until the transcript shows it",
+                            claude.session,
+                            offer.nonce,
+                            offer.ids.len()
+                        );
+                        claude.told_held = Some(offer.nonce.clone());
+                    }
+                }
+            }
+        }
+        if turns.failed {
+            eprintln!(
+                "zooid feed {name}: its turn ended in an error result; its input closes, so it \
+                 ends as an unfed run does"
+            );
+            return Ok(Some(FeedEnd::TurnFailed));
+        }
+        if turns.over(request.context_percent) {
+            // Running out of context is no goodbye, as for agy: the input
+            // closes after a completed turn, and the next context starts by
+            // itself once settlement reads what is recorded here
+            // ([`reached_its_limit`]).
+            // Recorded first: closed with nothing recorded, its run would
+            // settle as a plain end, and a standing zooid would rest with no
+            // next context. Nothing more is written while it is not.
+            if let Err(error) = self.record_claude_end(run, &turns, request.context_percent) {
+                eprintln!(
+                    "zooid feed {name}: recording the context's end failed: {error:#}; its \
+                     input stays open, and the next read tries again"
+                );
+                return Ok(None);
+            }
+            return Ok(Some(FeedEnd::ContextOver));
+        }
+        if held {
+            return Ok(None);
+        }
+        let items = match self.news.news(&self.storage, name) {
+            Ok(items) => items,
+            Err(error) => {
+                eprintln!("zooid feed {name}: reading news failed: {error:#}");
+                return Ok(None);
+            }
+        };
+        let new = self.undelivered(name, run, started, items)?;
+        if new.is_empty() {
+            return Ok(None);
+        }
+        let (text, count) = feed_text(name, &new);
+        let ids: Vec<Id> = new[..count].iter().map(|item| item.id).collect();
+        let nonce = format!("news {:x}", *ufoid());
+        let text = format!("[{nonce}]\n{text}");
+        let written_at = claude.report.position();
+        let transcript_at = super::claude_feed::transcript_len(transcript.as_deref());
+        self.with_inbox_state(name, run, |state| {
+            state.offer = Some(ClaudeOffer {
+                ids,
+                nonce,
+                transcript_at,
+                ended: false,
+            })
+        })?;
+        if !send_as(Provider::Claude, out, &text) {
+            eprintln!(
+                "zooid feed {name}: an event was not written whole; its {} item(s) stay \
+                 undelivered",
+                ids_text(&new[..count])
+            );
+            return Ok(Some(FeedEnd::AgentGone));
+        }
+        claude.written_at = written_at;
+        Ok(None)
+    }
+
+    /// Record on `run` where a fed Claude's context ended: the last call's
+    /// context and the share of the window it was past
+    /// ([`attrs::life_occupancy`], [`attrs::life_limit`]), and a compaction
+    /// ([`TAG_COMPACTED_RUN`]). [`reached_its_limit`] reads them.
+    fn record_claude_end(
+        &self,
+        run: Id,
+        turns: &super::claude_feed::Turns,
+        percent: u8,
+    ) -> Result<()> {
+        let mut end = Fragment::empty();
+        if turns.compacted {
+            end += entity! { ExclusiveId::force_ref(&run) @
+                metadata::tag: TAG_COMPACTED_RUN,
+            };
+        }
+        if let Some(window) = turns.window {
+            let limit =
+                u64::try_from(u128::from(window) * u128::from(percent) / 100).unwrap_or(u64::MAX);
+            if turns.occupancy > limit {
+                end += entity! { ExclusiveId::force_ref(&run) @
+                    attrs::life_occupancy: turns.occupancy,
+                    attrs::life_limit: limit,
+                };
+            }
+        }
+        self.publish(end)
     }
 
     /// Read the run's report for agy's `init` while the run holds custody,
@@ -7405,7 +7785,7 @@ pub fn describe_end(run: &RunView) -> String {
     {
         return format!("{end}, {}", super::RUNTIME_LIMIT_NOTE);
     }
-    if run.limit_ended && has_hosted_capacity_adapter(run) && is_provider_failure(run) {
+    if run.limit_ended && has_hosted_capacity_adapter(run) && hosted_end_exit(run) {
         let archive = if reached_its_limit(run).is_ok() {
             "a clean end"
         } else {
@@ -7473,6 +7853,12 @@ fn lifecycle_text(local: bool, report: Option<TextHandle>, clean: bool, at_limit
 /// is judged by its recorded context alone ([`stopped_at_its_limit`]),
 /// whatever its exit: the exit is the stop's.
 pub fn ended_clean(run: &RunView, local: bool) -> bool {
+    // A provider's error is no clean end, whatever its exit code: a fed
+    // Claude exits 0 once its feeder closes its input after the error
+    // result. Its next context goes to another provider.
+    if run.provider_error_ended {
+        return false;
+    }
     if run.stopped_unexited {
         return stopped_at_its_limit(run);
     }
@@ -7507,7 +7893,28 @@ pub fn ended_by_its_limit(run: &RunView) -> bool {
 /// ([`super::agy::ended_by_limit`]); this reads only what the transcript
 /// measured.
 pub fn stopped_at_its_limit(run: &RunView) -> bool {
-    run.stopped_unexited && !has_hosted_capacity_adapter(run) && reached_its_limit(run).is_ok()
+    run.stopped_unexited
+        && (!has_hosted_capacity_adapter(run) || fed_claude_end(run))
+        && reached_its_limit(run).is_ok()
+}
+
+/// A fed Claude's feeder recorded its context's end before it closed the
+/// agent's input ([`Spawn::record_claude_end`]): its last call past the
+/// declared share of the window, or a compaction. Not a hosted end that
+/// settlement recorded from its terminal result (a limit or a provider's
+/// error): that end is the hosted one. The exit code plays no part.
+fn fed_claude_end(run: &RunView) -> bool {
+    is_claude(run)
+        && !run.limit_ended
+        && !run.provider_error_ended
+        && match (
+            run.context_occupancy.as_slice(),
+            run.context_limit.as_slice(),
+        ) {
+            ([occupancy], [limit]) => occupancy > limit,
+            ([], []) => run.compacted,
+            _ => false,
+        }
 }
 
 /// Whether settlement recorded the context's end. An agy context ends when
@@ -7516,10 +7923,11 @@ pub fn stopped_at_its_limit(run: &RunView) -> bool {
 /// carry an occupancy past the forecast limit then kept
 /// ([`attrs::life_occupancy`]). Claude and Codex report
 /// typed terminal errors and need an exact, nonempty predecessor archive
-/// before a successor can start.
+/// before a successor can start. A fed Claude's context ends as its feeder
+/// recorded ([`fed_claude_end`]), and needs the same archive.
 pub fn reached_its_limit(run: &RunView) -> std::result::Result<(), String> {
     if has_hosted_capacity_adapter(run) {
-        if !run.limit_ended || !is_provider_failure(run) {
+        if !fed_claude_end(run) && (!run.limit_ended || !hosted_end_exit(run)) {
             return Err("it recorded no hosted capacity end".to_owned());
         }
         return match (
@@ -7558,6 +7966,29 @@ fn has_hosted_capacity_adapter(run: &RunView) -> bool {
 
 fn is_provider_failure(run: &RunView) -> bool {
     run.exit_code == [1] && run.signal.is_empty() && run.result == ["exit-code"]
+}
+
+fn is_claude(run: &RunView) -> bool {
+    matches!(run.provider.as_slice(), [provider] if provider == Provider::Claude.name())
+}
+
+/// The exit that goes with a recorded hosted end. Codex exits 1 after a
+/// failed call ([`is_provider_failure`]). Claude's code is not evidence: its
+/// settlement read its bound terminal result, and a fed Claude exits when its
+/// feeder closes its input after that result, with the code the CLI chooses
+/// ([`hosted::ended_by_itself`]). For Claude any exit of its own counts; a
+/// signal or the runtime limit never does.
+fn hosted_end_exit(run: &RunView) -> bool {
+    if is_claude(run) {
+        run.exit_code.len() == 1
+            && run.signal.is_empty()
+            && !run
+                .result
+                .iter()
+                .any(|result| result == super::TIMEOUT_RESULT)
+    } else {
+        is_provider_failure(run)
+    }
 }
 
 /// The agy conversation a run lives in: the one it `continued`, or the one
@@ -8235,6 +8666,7 @@ pub mod parent;
 
 #[cfg(test)]
 mod tests {
+    mod fed_claude;
     mod hosted_rollover;
     mod occurrences;
     mod parented;
@@ -8401,6 +8833,7 @@ mod tests {
             agy_model: None,
             agy_token: Some(agy_token),
             agy_window: super::super::agy::DEFAULT_WINDOW,
+            claude_context_percent: super::super::claude_feed::DEFAULT_CONTEXT_PERCENT,
             real_home: real_home.clone(),
             secrets: "secrets".to_owned(),
             colony_env: Some(env),
@@ -10138,9 +10571,10 @@ mod tests {
         let f = fixture_rendering(renderer);
         let brief = "Plain brief.";
         let launched = f.spawn.run(&f.request(brief)).unwrap();
+        // A Claude zooid no node parents is fed: its news comes between turns.
         let expected = super::super::assemble_prompt(
             &format!("STUB-WAKE about {brief}"),
-            &super::super::preamble(&launched.name, "agent-cc", false, false, false, None),
+            &super::super::preamble(&launched.name, "agent-cc", false, true, false, None),
             brief,
         );
         assert_eq!(prompt_of(&f, 0), expected);
@@ -11227,7 +11661,7 @@ mod tests {
             "{script}"
         );
         assert!(script.contains("--strict-mcp-config"));
-        assert!(script.contains("--output-format json < "));
+        assert!(script.contains("--output-format stream-json < <("));
     }
 
     #[test]
@@ -11285,12 +11719,16 @@ mod tests {
         assert_eq!(launched.model.as_deref(), Some("claude-opus-5-5"));
     }
 
+    /// A Claude whose input a node holds is not fed: it hears its inbox
+    /// through hooks. A fed one has none
+    /// (`fed_claude::a_fed_claude_streams_and_has_no_inbox_hooks_and_a_parented_one_keeps_them`).
     #[test]
-    fn a_claude_zooid_gets_inbox_hooks_through_its_own_settings_file() {
+    fn a_parented_claude_zooid_gets_inbox_hooks_through_its_own_settings_file() {
         let f = fixture();
-        let launched = f.spawn.run(&f.request("Hooked task.")).unwrap();
-        let script = f.script(0);
-        let unit = f.launcher.started.lock().unwrap()[0].clone();
+        let node = f.relaunch(|launch| launch.parent_owned = true);
+        let launched = node.run(&f.request("Hooked task.")).unwrap();
+        let script_path = node.launch.file(&launched.name, "sh");
+        let script = std::fs::read_to_string(&script_path).unwrap();
         let settings = f
             .directory
             .path()
@@ -11313,7 +11751,7 @@ mod tests {
         let hook = |kind: &str, timeout: u64| {
             serde_json::json!([{"hooks": [{
                 "type": "command",
-                "command": format!("/bin/bash {} inbox {kind}", unit.script.display()),
+                "command": format!("/bin/bash {} inbox {kind}", script_path.display()),
                 "timeout": timeout,
             }]}])
         };
@@ -11331,7 +11769,7 @@ mod tests {
                 "if [ \"${{1:-}}\" = inbox ]; then exec zooid inbox {} --run {:x} --hook \"${{2:-}}\" 2>> {}; fi\n",
                 launched.name,
                 launched.run,
-                unit.log.display()
+                node.launch.file(&launched.name, "log").display()
             ))
             .unwrap_or_else(|| panic!("{script}"));
         assert!(script.find(&format!("PERSONA={}", launched.name)).unwrap() < inbox);
@@ -14983,6 +15421,8 @@ mod tests {
                     interval: Duration::from_millis(1),
                     rounds: Some(rounds),
                     claimed: false,
+                    provider: Provider::Agy,
+                    context_percent: super::super::claude_feed::DEFAULT_CONTEXT_PERCENT,
                 },
                 &mut out,
             )
@@ -15089,6 +15529,8 @@ mod tests {
                         interval: Duration::from_millis(1),
                         rounds: Some(rounds),
                         claimed: true,
+                        provider: Provider::Agy,
+                        context_percent: super::super::claude_feed::DEFAULT_CONTEXT_PERCENT,
                     },
                     &mut out,
                 )
@@ -15194,6 +15636,8 @@ mod tests {
                     interval: Duration::from_millis(1),
                     rounds: Some(rounds),
                     claimed: true,
+                    provider: Provider::Agy,
+                    context_percent: super::super::claude_feed::DEFAULT_CONTEXT_PERCENT,
                 },
                 &mut Vec::new(),
                 &stop,
@@ -15233,6 +15677,8 @@ mod tests {
                             interval: Duration::from_millis(5),
                             rounds: None,
                             claimed: true,
+                            provider: Provider::Agy,
+                            context_percent: super::super::claude_feed::DEFAULT_CONTEXT_PERCENT,
                         },
                         &mut Vec::new(),
                         &stopping,
@@ -15448,6 +15894,8 @@ mod tests {
             interval: Duration::from_millis(1),
             rounds: Some(2),
             claimed: true,
+            provider: Provider::Agy,
+            context_percent: super::super::claude_feed::DEFAULT_CONTEXT_PERCENT,
         };
         let mut out = Vec::new();
         assert_eq!(f.spawn.feed(&request, &mut out).unwrap(), FeedEnd::Rounds);
@@ -15559,6 +16007,8 @@ mod tests {
                     interval: Duration::from_millis(1),
                     rounds: None,
                     claimed: false,
+                    provider: Provider::Agy,
+                    context_percent: super::super::claude_feed::DEFAULT_CONTEXT_PERCENT,
                 },
                 &mut Closed,
             )
@@ -16017,6 +16467,8 @@ mod tests {
                     interval: Duration::from_millis(1),
                     rounds: Some(1),
                     claimed: false,
+                    provider: Provider::Agy,
+                    context_percent: super::super::claude_feed::DEFAULT_CONTEXT_PERCENT,
                 },
                 out,
             )
@@ -16190,6 +16642,8 @@ mod tests {
                     interval: Duration::from_millis(20),
                     rounds: Some(500),
                     claimed: false,
+                    provider: Provider::Agy,
+                    context_percent: super::super::claude_feed::DEFAULT_CONTEXT_PERCENT,
                 },
                 &mut out,
             )

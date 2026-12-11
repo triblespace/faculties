@@ -522,7 +522,7 @@ fn a_next_context_is_told_the_messages_its_predecessor_left_unacknowledged() {
     assert!(!section.contains("Then, read"), "{section}");
 }
 
-fn record_fresh_quota(f: &Fixture, provider: Id, used_percent: f64) {
+pub(super) fn record_fresh_quota(f: &Fixture, provider: Id, used_percent: f64) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()

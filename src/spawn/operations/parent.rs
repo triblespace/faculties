@@ -105,6 +105,9 @@ impl ChildSpec {
             interval,
             rounds: None,
             claimed: true,
+            // Only agy is fed under a node ([`Spawn::run`]).
+            provider: Provider::Agy,
+            context_percent: super::super::claude_feed::DEFAULT_CONTEXT_PERCENT,
         }
     }
 }
