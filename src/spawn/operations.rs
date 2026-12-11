@@ -2951,7 +2951,15 @@ impl Spawn {
                 ]);
                 AgentLine {
                     argv,
-                    env: Vec::new(),
+                    // A fed Claude's context ends at its share of the window,
+                    // after a turn ([`super::claude_feed::Turns::over`]), not
+                    // in a summary Claude writes mid-turn. A compaction still
+                    // ends it, should one come.
+                    env: if files.fed {
+                        vec![("DISABLE_AUTO_COMPACT".to_owned(), "1".to_owned())]
+                    } else {
+                        Vec::new()
+                    },
                     secrets: Vec::new(),
                     stdout_is_report: true,
                 }
@@ -6314,18 +6322,22 @@ impl Spawn {
         let transcript = self.claude_session_file(&claude.session);
         let mut held = false;
         if let Some(offer) = self.with_inbox_state(name, run, |state| state.offer.clone())? {
-            let shown = match &transcript {
-                Some(path) => {
-                    super::claude_feed::presented(path, offer.transcript_at, &offer.nonce)
-                        .unwrap_or_else(|error| {
-                            eprintln!(
+            // A failed turn is no delivery: the CLI writes the news and an
+            // API error to the transcript, and no answer. Its offer stays
+            // undelivered, and the input closes below.
+            let shown = !turns.failed
+                && match &transcript {
+                    Some(path) => {
+                        super::claude_feed::presented(path, offer.transcript_at, &offer.nonce)
+                            .unwrap_or_else(|error| {
+                                eprintln!(
                             "zooid feed {name}: reading the session's transcript failed: {error:#}"
                         );
-                            false
-                        })
-                }
-                None => false,
-            };
+                                false
+                            })
+                    }
+                    None => false,
+                };
             if shown {
                 self.with_inbox_state(name, run, |state| {
                     for id in &offer.ids {
@@ -6337,6 +6349,19 @@ impl Spawn {
                     state.unseen = 0;
                 })?;
                 claude.told_held = None;
+            } else if turns.failed {
+                // Not delivered, and not offered again: the input closes
+                // below, and it stays undelivered.
+            } else if !offer.ended {
+                // The CLI can write its result to stdout before the turn's
+                // lines reach the session's transcript: the next read
+                // decides, so a late file does not bring the news twice.
+                self.with_inbox_state(name, run, |state| {
+                    if let Some(offer) = state.offer.as_mut() {
+                        offer.ended = true;
+                    }
+                })?;
+                return Ok(None);
             } else {
                 // Its turn ended, and nothing shows it was read: it is not
                 // delivered. Offered again it may come twice, which is cheap;
@@ -6389,8 +6414,15 @@ impl Spawn {
             // closes after a completed turn, and the next context starts by
             // itself once settlement reads what is recorded here
             // ([`reached_its_limit`]).
+            // Recorded first: closed with nothing recorded, its run would
+            // settle as a plain end, and a standing zooid would rest with no
+            // next context. Nothing more is written while it is not.
             if let Err(error) = self.record_claude_end(run, &turns, request.context_percent) {
-                eprintln!("zooid feed {name}: recording the context's end failed: {error:#}");
+                eprintln!(
+                    "zooid feed {name}: recording the context's end failed: {error:#}; its \
+                     input stays open, and the next read tries again"
+                );
+                return Ok(None);
             }
             return Ok(Some(FeedEnd::ContextOver));
         }
@@ -7753,7 +7785,7 @@ pub fn describe_end(run: &RunView) -> String {
     {
         return format!("{end}, {}", super::RUNTIME_LIMIT_NOTE);
     }
-    if run.limit_ended && has_hosted_capacity_adapter(run) && is_provider_failure(run) {
+    if run.limit_ended && has_hosted_capacity_adapter(run) && hosted_end_exit(run) {
         let archive = if reached_its_limit(run).is_ok() {
             "a clean end"
         } else {
@@ -7862,11 +7894,13 @@ pub fn stopped_at_its_limit(run: &RunView) -> bool {
 
 /// A fed Claude's feeder recorded its context's end before it closed the
 /// agent's input ([`Spawn::record_claude_end`]): its last call past the
-/// declared share of the window, or a compaction. Not a provider failure:
-/// that end is the hosted one.
+/// declared share of the window, or a compaction. Not a hosted end that
+/// settlement recorded from its terminal result (a limit or a provider's
+/// error): that end is the hosted one. The exit code plays no part.
 fn fed_claude_end(run: &RunView) -> bool {
-    matches!(run.provider.as_slice(), [provider] if provider == Provider::Claude.name())
-        && !is_provider_failure(run)
+    is_claude(run)
+        && !run.limit_ended
+        && !run.provider_error_ended
         && match (
             run.context_occupancy.as_slice(),
             run.context_limit.as_slice(),
@@ -7887,7 +7921,7 @@ fn fed_claude_end(run: &RunView) -> bool {
 /// recorded ([`fed_claude_end`]), and needs the same archive.
 pub fn reached_its_limit(run: &RunView) -> std::result::Result<(), String> {
     if has_hosted_capacity_adapter(run) {
-        if !fed_claude_end(run) && (!run.limit_ended || !is_provider_failure(run)) {
+        if !fed_claude_end(run) && (!run.limit_ended || !hosted_end_exit(run)) {
             return Err("it recorded no hosted capacity end".to_owned());
         }
         return match (
@@ -7926,6 +7960,29 @@ fn has_hosted_capacity_adapter(run: &RunView) -> bool {
 
 fn is_provider_failure(run: &RunView) -> bool {
     run.exit_code == [1] && run.signal.is_empty() && run.result == ["exit-code"]
+}
+
+fn is_claude(run: &RunView) -> bool {
+    matches!(run.provider.as_slice(), [provider] if provider == Provider::Claude.name())
+}
+
+/// The exit that goes with a recorded hosted end. Codex exits 1 after a
+/// failed call ([`is_provider_failure`]). Claude's code is not evidence: its
+/// settlement read its bound terminal result, and a fed Claude exits when its
+/// feeder closes its input after that result, with the code the CLI chooses
+/// ([`hosted::ended_by_itself`]). For Claude any exit of its own counts; a
+/// signal or the runtime limit never does.
+fn hosted_end_exit(run: &RunView) -> bool {
+    if is_claude(run) {
+        run.exit_code.len() == 1
+            && run.signal.is_empty()
+            && !run
+                .result
+                .iter()
+                .any(|result| result == super::TIMEOUT_RESULT)
+    } else {
+        is_provider_failure(run)
+    }
 }
 
 /// The agy conversation a run lives in: the one it `continued`, or the one

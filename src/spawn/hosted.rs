@@ -13,8 +13,11 @@ use super::Exit;
 /// Claude Code 2.1.330 reports a hard input limit in its terminal result,
 /// even when the result subtype is "success". The rejected call need not
 /// have usage. A model reply, account quota, or a signal is not this event.
+/// The bound terminal result is the evidence, not the exit code: an unfed
+/// Claude exits 1 after it, and a fed one exits when its feeder closes its
+/// input after the error result, with whatever code the CLI then chooses.
 pub(super) fn claude_context_limit(result: &[u8], launch_session: &str, exit: &Exit) -> bool {
-    if !failed_provider_call(exit) {
+    if !ended_by_itself(exit) {
         return false;
     }
     // A fed run's report is a stream of events: its last result is read.
@@ -30,8 +33,12 @@ pub(super) fn claude_context_limit(result: &[u8], launch_session: &str, exit: &E
         && value["session_id"].as_str() == Some(launch_session)
 }
 
-pub(super) fn failed_provider_call(exit: &Exit) -> bool {
-    exit.code == Some(1) && exit.signal.is_none() && exit.result.as_deref() == Some("exit-code")
+/// The process exited of itself, with any code: no signal ended it, and not
+/// its runtime limit. Its last result then says how its last turn ended.
+pub(super) fn ended_by_itself(exit: &Exit) -> bool {
+    exit.code.is_some()
+        && exit.signal.is_none()
+        && exit.result.as_deref() != Some(super::TIMEOUT_RESULT)
 }
 
 /// Typed provider-level error from Claude Code's bound JSON terminal result
@@ -42,7 +49,7 @@ pub(super) fn claude_provider_error(
     launch_session: &str,
     exit: &Exit,
 ) -> Option<String> {
-    if !failed_provider_call(exit) {
+    if !ended_by_itself(exit) {
         return None;
     }
     let value = super::claude_feed::last_result(std::str::from_utf8(result).ok()?)?;
@@ -337,7 +344,7 @@ mod tests {
     const PEER: &str = "019c3438-070a-7070-9080-000000000003";
 
     #[test]
-    fn terminal_claude_capacity_requires_the_bound_result_and_provider_exit() {
+    fn terminal_claude_capacity_requires_the_bound_result_and_an_exit_of_its_own() {
         let mut result = json!({
             "type": "result", "subtype": "success", "is_error": true,
             "terminal_reason": "prompt_too_long", "session_id": SESSION,
@@ -356,7 +363,9 @@ mod tests {
             &result,
             &Exit::from_systemd("exited", "1", "timeout")
         ));
-        assert!(!qualifies(
+        // A fed Claude's exit after its feeder closed its input on the
+        // error result: the result is the evidence, not the code.
+        assert!(qualifies(
             &result,
             &Exit::from_systemd("exited", "0", "success")
         ));
@@ -489,6 +498,15 @@ mod tests {
         assert!(claude("completed", true).is_none());
         assert!(claude("hook_stopped", true).is_none());
         assert!(claude("rate_limit", false).is_none());
+        let v = json!({"type": "result", "is_error": true, "terminal_reason": "overloaded",
+            "session_id": SESSION});
+        let clean = Exit::from_systemd("exited", "0", "success");
+        assert_eq!(
+            claude_provider_error(v.to_string().as_bytes(), SESSION, &clean).as_deref(),
+            Some("claude overloaded")
+        );
+        let stopped = Exit::from_systemd("killed", "TERM", "signal");
+        assert!(claude_provider_error(v.to_string().as_bytes(), SESSION, &stopped).is_none());
 
         let event = |payload| format!("{}\n", json!({"type": "event_msg", "payload": payload}));
         let started = event(json!({"type": "task_started", "turn_id": ROLLOUT}));

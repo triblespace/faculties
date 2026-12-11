@@ -270,7 +270,9 @@ pub fn transcript_len(transcript: Option<&Path>) -> u64 {
 /// the model: a main-thread `user` line with it in its text, or a
 /// `queued_command` attachment holding it, and a main-thread `assistant` line
 /// after that. A `queue-operation` line is the CLI's receipt, not
-/// presentation, and a tool's result is not text the feeder wrote.
+/// presentation, and a tool's result is not text the feeder wrote. The
+/// assistant line a failed API call leaves (`isApiErrorMessage`) is no
+/// answer.
 pub fn presented(transcript: &Path, from: u64, nonce: &str) -> Result<bool> {
     let mut file = match std::fs::File::open(transcript) {
         Ok(file) => file,
@@ -296,7 +298,7 @@ pub fn presented(transcript: &Path, from: u64, nonce: &str) -> Result<bool> {
             continue;
         }
         if seen {
-            if value["type"] == "assistant" {
+            if value["type"] == "assistant" && value["isApiErrorMessage"] != true {
                 return Ok(true);
             }
         } else {
