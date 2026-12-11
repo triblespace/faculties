@@ -29,14 +29,20 @@ pub mod cli;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error as StdError;
+use std::fmt::Write as _;
+use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use triblespace::core::collection::observed_store::ObservedStore;
 use triblespace::core::collection::{Collection, CollectionStore};
 use triblespace::core::metadata;
+use triblespace::core::query::register::{sole, ObservationOrder, Resolution};
+use triblespace::core::reactive::analysis::{
+    analyze as analyze_rules, ProgramAnalysis, Role, TerminationVerdict,
+};
 use triblespace::core::reactive::collection::{schema as environment, AdvanceError};
 use triblespace::core::reactive::driver::{CollectionDriver, DriverError, Outcome};
-use triblespace::core::reactive::text;
+use triblespace::core::reactive::{schema as rule_schema, text};
 use triblespace::core::repo::{BlobStorePut, SnapshotSource, StorageFlush, StoreRead};
 use triblespace::prelude::*;
 
@@ -290,6 +296,330 @@ where
     Ok(settled)
 }
 
+/// Built-in readable labels for the colony's seed rule attributes and revisions.
+pub fn builtin_labels() -> BTreeMap<Id, String> {
+    BTreeMap::from([
+        (rules::eligible.id(), "eligible".to_owned()),
+        (rules::quota_ok.id(), "quota_ok".to_owned()),
+        (rules::ask_open.id(), "ask_open".to_owned()),
+        (rules::ask_quiet_since.id(), "ask_quiet_since".to_owned()),
+        (rules::run_for.id(), "run_for".to_owned()),
+        (rules::requested_in.id(), "requested_in".to_owned()),
+        (rules::nudge_after.id(), "nudge_after".to_owned()),
+        (rules::nudge_about.id(), "nudge_about".to_owned()),
+        (rules::nudge_in.id(), "nudge_in".to_owned()),
+        (IGNITE_REVISION, "ignite".to_owned()),
+        (ASK_JP_REVISION, "ask_jp".to_owned()),
+    ])
+}
+
+/// Extract `alias <name> = id"<32-hex>";` declarations from `.rules` text for display labels.
+pub fn parse_alias_labels(source: &str) -> BTreeMap<Id, String> {
+    let mut labels = BTreeMap::new();
+    for raw_line in source.lines() {
+        let line = raw_line.split("//").next().unwrap_or("").trim();
+        let Some(rest) = line.strip_prefix("alias ") else {
+            continue;
+        };
+        let Some((name, rhs)) = rest.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let rhs = rhs.trim().trim_end_matches(';').trim();
+        let Some(quoted) = rhs.strip_prefix("id\"") else {
+            continue;
+        };
+        let Some(hex) = quoted.strip_suffix('"') else {
+            continue;
+        };
+        if let Some(id) = Id::from_hex(hex) {
+            labels.entry(id).or_insert_with(|| name.to_owned());
+        }
+    }
+    labels
+}
+
+/// Analyze the built-in colony seed rules (`ignite.rules` + `ask_jp.rules`).
+pub fn analyze_seed() -> Result<(ProgramAnalysis, BTreeMap<Id, String>)> {
+    let fragment = program()?;
+    let facts = fragment.into_facts();
+    let mut labels = builtin_labels();
+    let analysis = analyze_collection_facts(&facts, &mut labels)?;
+    Ok((analysis, labels))
+}
+
+/// Parse one or more self-contained `.rules` files and run static Avalanche analysis
+/// over every rule revision they declare.
+pub fn analyze_files(paths: &[PathBuf]) -> Result<(ProgramAnalysis, BTreeMap<Id, String>)> {
+    if paths.is_empty() {
+        bail!("analyze_files requires at least one .rules file");
+    }
+    let mut facts = TribleSet::new();
+    let mut labels = BTreeMap::new();
+    for path in paths {
+        let source = std::fs::read_to_string(path)
+            .with_context(|| format!("read rules file {}", path.display()))?;
+        for (id, name) in parse_alias_labels(&source) {
+            labels.entry(id).or_insert(name);
+        }
+        let parsed = text::parse(source.into_bytes().into())
+            .with_context(|| format!("parse rules file {}", path.display()))?;
+        facts += parsed.into_facts();
+    }
+    let revisions: Vec<Id> = find!(
+        rev: Id,
+        pattern!(&facts, [{ ?rev @ rule_schema::operation: _?op }])
+    )
+    .collect();
+    if revisions.is_empty() {
+        bail!(
+            "no Avalanche rules (entities with reactive::schema::operation) found in input files"
+        );
+    }
+    let analysis = analyze_rules(&facts, revisions)
+        .map_err(|error| anyhow::anyhow!("analyze rules: {error:?}"))?;
+    Ok((analysis, labels))
+}
+
+/// Resolve the sole `ENVIRONMENT_ANCHOR` reading inside a Rules collection's fact set
+/// and run static Avalanche analysis over its selected rule revisions.
+pub fn analyze_collection_facts(
+    facts: &TribleSet,
+    labels: &mut BTreeMap<Id, String>,
+) -> Result<ProgramAnalysis> {
+    let candidates = find!(
+        reading: Id,
+        pattern!(facts, [{ ?reading @ environment::reading_of: ENVIRONMENT_ANCHOR }])
+    );
+    let reading = sole(
+        &ObservationOrder::new(facts, metadata::supersedes.id()),
+        candidates,
+    );
+    let selected_reading = match reading {
+        Resolution::Sole(id) => id,
+        Resolution::Empty => bail!("no selected reading for ENVIRONMENT_ANCHOR in rules facts"),
+        Resolution::Fork(heads) => {
+            let rendered: Vec<String> = heads.iter().map(|id| format!("{id:x}")).collect();
+            bail!(
+                "forked reading for ENVIRONMENT_ANCHOR ({} heads: {})",
+                heads.len(),
+                rendered.join(", ")
+            );
+        }
+    };
+    let revisions: Vec<Id> = find!(
+        rev: Id,
+        pattern!(facts, [{ selected_reading @ environment::selects: ?rev }])
+    )
+    .collect();
+    for (id, name) in builtin_labels() {
+        labels.entry(id).or_insert(name);
+    }
+    analyze_rules(facts, revisions).map_err(|error| anyhow::anyhow!("analyze rules: {error:?}"))
+}
+
+fn format_id(id: Id, labels: &BTreeMap<Id, String>) -> String {
+    let hex = format!("{id:x}");
+    match labels.get(&id) {
+        Some(name) => format!("{name} ({})", &hex[..8]),
+        None => hex,
+    }
+}
+
+fn format_id_list(ids: &BTreeSet<Id>, labels: &BTreeMap<Id, String>) -> String {
+    if ids.is_empty() {
+        return "none".to_owned();
+    }
+    ids.iter()
+        .map(|&id| format_id(id, labels))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn resolve_slice_target(
+    spec: &str,
+    analysis: &ProgramAnalysis,
+    labels: &BTreeMap<Id, String>,
+) -> Result<Id> {
+    let trimmed = spec.trim();
+    if let Some(id) = Id::from_hex(trimmed) {
+        return Ok(id);
+    }
+    let known: BTreeSet<Id> = analysis
+        .external_inputs
+        .iter()
+        .chain(analysis.derived_intermediates.iter())
+        .chain(analysis.terminal_outputs.iter())
+        .copied()
+        .collect();
+    let mut by_name: Vec<Id> = labels
+        .iter()
+        .filter(|(&id, name)| name.as_str() == trimmed && known.contains(&id))
+        .map(|(&id, _)| id)
+        .collect();
+    by_name.sort();
+    by_name.dedup();
+    match by_name.as_slice() {
+        [only] => return Ok(*only),
+        many if !many.is_empty() => {
+            bail!(
+                "ambiguous slice target label {:?} matches {} attributes",
+                trimmed,
+                many.len()
+            );
+        }
+        _ => {}
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let prefix_matches: Vec<Id> = known
+        .iter()
+        .copied()
+        .filter(|id| format!("{id:x}").starts_with(&lower))
+        .collect();
+    match prefix_matches.as_slice() {
+        [only] => Ok(*only),
+        [] => bail!("unknown slice target {trimmed:?} (expected a 32-hex attribute id, unambiguous prefix, or known alias)"),
+        many => bail!(
+            "ambiguous slice target prefix {trimmed:?} matches {} attributes",
+            many.len()
+        ),
+    }
+}
+
+/// Render a human-readable structural report for an analyzed Avalanche program.
+pub fn render_analysis(
+    analysis: &ProgramAnalysis,
+    labels: &BTreeMap<Id, String>,
+    slice_target: Option<&str>,
+) -> Result<String> {
+    let mut out = String::new();
+    match &analysis.termination {
+        TerminationVerdict::WeaklyAcyclic {
+            max_construct_rank,
+            cyclic_copy_sccs,
+        } => {
+            writeln!(
+                out,
+                "verdict: weakly-acyclic (max_construct_rank={max_construct_rank}, cyclic_copy_sccs={cyclic_copy_sccs})"
+            )?;
+        }
+        TerminationVerdict::DynamicProgram {
+            program_writing_rules,
+        } => {
+            writeln!(
+                out,
+                "verdict: dynamic-program ({} rule(s) write reactive::schema)",
+                program_writing_rules.len()
+            )?;
+            for (rule, attrs) in program_writing_rules {
+                writeln!(
+                    out,
+                    "  program_writer: {} -> {}",
+                    format_id(*rule, labels),
+                    format_id_list(attrs, labels)
+                )?;
+            }
+        }
+        TerminationVerdict::PotentialAvalanche { construct_cycles } => {
+            writeln!(
+                out,
+                "verdict: potential-avalanche ({} construct cycle(s))",
+                construct_cycles.len()
+            )?;
+            for (idx, cycle) in construct_cycles.iter().enumerate() {
+                let positions: Vec<String> = cycle
+                    .positions
+                    .iter()
+                    .map(|p| {
+                        let role = match p.role {
+                            Role::Subject => "Subject",
+                            Role::Object => "Object",
+                        };
+                        format!("({}, {role})", format_id(p.attribute, labels))
+                    })
+                    .collect();
+                writeln!(
+                    out,
+                    "  cycle[{idx}]: {} position(s), {} construct edge(s): {}",
+                    cycle.positions.len(),
+                    cycle.construct_edges.len(),
+                    positions.join(", ")
+                )?;
+            }
+        }
+    }
+
+    writeln!(
+        out,
+        "external_inputs ({}): {}",
+        analysis.external_inputs.len(),
+        format_id_list(&analysis.external_inputs, labels)
+    )?;
+    writeln!(
+        out,
+        "derived_intermediates ({}): {}",
+        analysis.derived_intermediates.len(),
+        format_id_list(&analysis.derived_intermediates, labels)
+    )?;
+    writeln!(
+        out,
+        "terminal_outputs ({}): {}",
+        analysis.terminal_outputs.len(),
+        format_id_list(&analysis.terminal_outputs, labels)
+    )?;
+
+    writeln!(out, "strata ({}):", analysis.strata.len())?;
+    for (idx, stratum) in analysis.strata.iter().enumerate() {
+        let tag = if stratum.cyclic { " [cyclic]" } else { "" };
+        writeln!(
+            out,
+            "  [{idx}]{tag}: {}",
+            format_id_list(&stratum.rules, labels)
+        )?;
+    }
+
+    writeln!(out, "rules ({}):", analysis.rules.len())?;
+    for &rule in &analysis.rules {
+        let empty = BTreeSet::new();
+        let reads = analysis.rule_inputs.get(&rule).unwrap_or(&empty);
+        let writes = analysis.rule_outputs.get(&rule).unwrap_or(&empty);
+        let activates = analysis.rule_activations.get(&rule).unwrap_or(&empty);
+        writeln!(
+            out,
+            "  {}: reads [{}] -> writes [{}] (activates: {})",
+            format_id(rule, labels),
+            format_id_list(reads, labels),
+            format_id_list(writes, labels),
+            format_id_list(activates, labels)
+        )?;
+    }
+
+    if let Some(spec) = slice_target {
+        let target = resolve_slice_target(spec, analysis, labels)?;
+        let slice = analysis.backward_slice(target);
+        writeln!(out, "backward_slice ({}):", format_id(slice.target, labels))?;
+        writeln!(
+            out,
+            "  rules ({}): {}",
+            slice.rules.len(),
+            format_id_list(&slice.rules, labels)
+        )?;
+        writeln!(
+            out,
+            "  attributes ({}): {}",
+            slice.attributes.len(),
+            format_id_list(&slice.attributes, labels)
+        )?;
+        writeln!(
+            out,
+            "  external_inputs ({}): {}",
+            slice.external_inputs.len(),
+            format_id_list(&slice.external_inputs, labels)
+        )?;
+    }
+    Ok(out)
+}
+
 /// The root collection type the driver observes.
 pub type Root = Collection<blobencodings::SimpleArchive>;
 
@@ -525,5 +855,162 @@ mod tests {
         );
         assert!(settle(&mut driver, &mut store, 8).unwrap().settled);
         assert!(run_requests(&held(&mut store, root)).is_empty());
+    }
+
+    #[test]
+    fn analyze_seed_certifies_colony_rules_and_slices_requested_in() {
+        let (analysis, labels) = analyze_seed().unwrap();
+        assert_eq!(
+            analysis.termination,
+            TerminationVerdict::WeaklyAcyclic {
+                max_construct_rank: 1,
+                cyclic_copy_sccs: 0,
+            }
+        );
+        assert_eq!(analysis.rules.len(), 2);
+        assert!(analysis.external_inputs.contains(&rules::eligible.id()));
+        assert!(analysis.external_inputs.contains(&rules::quota_ok.id()));
+        assert!(analysis
+            .terminal_outputs
+            .contains(&rules::requested_in.id()));
+        let rendered = render_analysis(&analysis, &labels, Some("requested_in")).unwrap();
+        assert!(
+            rendered.contains("verdict: weakly-acyclic (max_construct_rank=1, cyclic_copy_sccs=0)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("backward_slice (requested_in"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("ignite ("), "{rendered}");
+        assert!(rendered.contains("eligible ("), "{rendered}");
+        assert!(rendered.contains("quota_ok ("), "{rendered}");
+    }
+
+    #[test]
+    fn analyze_files_distinguishes_copy_cycle_avalanche_and_dynamic_program() {
+        let dir = tempfile::tempdir().unwrap();
+        // 1. Copy-only transitive closure: weakly acyclic with cyclic_copy_sccs=1.
+        let copy_path = dir.path().join("copy.rules");
+        std::fs::write(
+            &copy_path,
+            r#"
+alias r_trans = id"11111111111111111111111111111111";
+alias edge = id"22222222222222222222222222222222";
+alias reach = id"33333333333333333333333333333333";
+alias a = id"44444444444444444444444444444444";
+alias b = id"55555555555555555555555555555555";
+alias c = id"66666666666666666666666666666666";
+alias m1 = id"77777777777777777777777777777777";
+alias m2 = id"88888888888888888888888888888888";
+alias e1 = id"99999999999999999999999999999999";
+rule @r_trans {
+  operation POSITIVE;
+  matches @m1 (?a @reach ?b);
+  matches @m2 (?b @edge ?c);
+  emits @e1 (?a @reach ?c);
+}
+"#,
+        )
+        .unwrap();
+        let (copy_analysis, copy_labels) = analyze_files(&[copy_path]).unwrap();
+        assert_eq!(
+            copy_analysis.termination,
+            TerminationVerdict::WeaklyAcyclic {
+                max_construct_rank: 0,
+                cyclic_copy_sccs: 1,
+            }
+        );
+        let rendered = render_analysis(&copy_analysis, &copy_labels, Some("reach")).unwrap();
+        assert!(rendered.contains("cyclic_copy_sccs=1"), "{rendered}");
+        assert!(rendered.contains("[cyclic]"), "{rendered}");
+        assert!(rendered.contains("r_trans (11111111)"), "{rendered}");
+
+        // 2. Diverging BLAKE3 core cycle: PotentialAvalanche.
+        let av_path = dir.path().join("avalanche.rules");
+        std::fs::write(
+            &av_path,
+            r#"
+alias r_chain = id"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+alias step = id"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+alias prev = id"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
+alias x = id"DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD";
+alias y = id"EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE";
+alias z = id"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+alias m1 = id"12121212121212121212121212121212";
+alias c1 = id"34343434343434343434343434343434";
+alias e1 = id"56565656565656565656565656565656";
+rule @r_chain {
+  operation POSITIVE;
+  matches @m1 (?x @step ?y);
+  core @c1 (?z @prev ?y);
+  emits @e1 (?y @step ?z);
+}
+"#,
+        )
+        .unwrap();
+        let (av_analysis, av_labels) = analyze_files(&[av_path]).unwrap();
+        assert!(matches!(
+            av_analysis.termination,
+            TerminationVerdict::PotentialAvalanche { .. }
+        ));
+        let rendered = render_analysis(&av_analysis, &av_labels, None).unwrap();
+        assert!(
+            rendered.contains("verdict: potential-avalanche"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("step (bbbbbbbb)"), "{rendered}");
+
+        // 3. Dynamic program emitting reactive::schema::emits.
+        let dyn_path = dir.path().join("dynamic.rules");
+        let emits_hex = format!("{:x}", rule_schema::emits.id());
+        std::fs::write(
+            &dyn_path,
+            format!(
+                r#"
+alias r_dyn = id"01010101010101010101010101010101";
+alias seed = id"02020202020202020202020202020202";
+alias schema_emits = id"{emits_hex}";
+alias a = id"03030303030303030303030303030303";
+alias b = id"04040404040404040404040404040404";
+alias m1 = id"05050505050505050505050505050505";
+alias e1 = id"06060606060606060606060606060606";
+rule @r_dyn {{
+  operation POSITIVE;
+  matches @m1 (?a @seed ?b);
+  emits @e1 (?a @schema_emits ?b);
+}}
+"#
+            ),
+        )
+        .unwrap();
+        let (dyn_analysis, dyn_labels) = analyze_files(&[dyn_path]).unwrap();
+        assert!(matches!(
+            dyn_analysis.termination,
+            TerminationVerdict::DynamicProgram { .. }
+        ));
+        let rendered = render_analysis(&dyn_analysis, &dyn_labels, None).unwrap();
+        assert!(rendered.contains("verdict: dynamic-program"), "{rendered}");
+    }
+
+    #[test]
+    fn analyze_collection_facts_refuses_empty_and_forked_readings() {
+        let empty = TribleSet::new();
+        let mut labels = BTreeMap::new();
+        let err = analyze_collection_facts(&empty, &mut labels)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no selected reading"), "{err}");
+
+        let mut forked = program().unwrap().into_facts();
+        forked += entity! { _ @
+            environment::reading_of: ENVIRONMENT_ANCHOR,
+            environment::selects: IGNITE_REVISION,
+        }
+        .into_facts();
+        let err = analyze_collection_facts(&forked, &mut labels)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("forked reading"), "{err}");
     }
 }
