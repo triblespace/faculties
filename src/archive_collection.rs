@@ -983,7 +983,9 @@ pub fn ensure_search_local_with_storage(
 /// attached-bm25-20261112), per search, with no Archive commit attached
 /// (all 59,405 of them residual): 16 MiB is 68 commits, mapped in 0.9 s
 /// into 13 MB of images, against 0.4 s for the cover-only view and query.
-/// The largest commit is 7.4 MB and the median 82 KB.
+/// The largest commit is 7.4 MB and the median 82 KB. Those figures preceded
+/// referenced-text charging; BM25 now includes distinct payload bytes in the
+/// same allowance, so that measurement does not predict current batch sizes.
 pub const SEARCH_BUILD_BUDGET: u64 = 16 << 20;
 
 /// Publish bounded fact-pair and BM25 upkeep, then select fixed fact and index
@@ -994,16 +996,18 @@ pub const SEARCH_BUILD_BUDGET: u64 = 16 << 20;
 /// owns the store.
 ///
 /// Each of the three passes uses normal attachment upkeep with a
-/// [`SEARCH_BUILD_BUDGET`] successful-source-byte limit. Oversized existing
+/// [`SEARCH_BUILD_BUDGET`] successful-input-byte limit. BM25 includes distinct
+/// referenced text payloads in that price, before tokenizing. Oversized existing
 /// merges are descended; one initial oversized leaf can succeed.
-/// Missing dependencies stay pending;
-/// attempts and dependency/output sizes are not bounded by that input budget.
+/// Missing dependencies stay pending. Failed attempts, output sizes and heap
+/// allocation are not bounded by that input budget.
 /// Images and host-signed ATTACHes are
 /// persisted before the query. The query uses only the resulting stored
 /// cover; what the budget leaves out is reported as lag. This does not carry
 /// the source into a new merge, or force an oversized merged frontier through
 /// the mapper: on 2026-10-26 such a search grew to about 62 GB.
-/// `archive index` and background maintenance do full frontier upkeep.
+/// `archive index` can perform full frontier upkeep; the background driver
+/// advances each attached target with its own per-tick allowance.
 ///
 /// Keeping needs the store opened as the signing key, which every faculty
 /// store is; a key that is not the store's host publishes nothing, and the
