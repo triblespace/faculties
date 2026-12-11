@@ -550,6 +550,7 @@ fn a_fed_claude_turn_that_failed_delivers_nothing_and_ends_as_a_provider_error()
     let run = newest_run(&f.spawn, &launched);
     assert!(run.provider_error_ended, "{}", describe_end(&run));
     assert!(!run.limit_ended);
+    assert!(!ended_clean(&run, false), "{}", describe_end(&run));
     assert_eq!(f.launcher.waiters.lock().unwrap().len(), 1);
 }
 

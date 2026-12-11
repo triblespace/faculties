@@ -7853,6 +7853,12 @@ fn lifecycle_text(local: bool, report: Option<TextHandle>, clean: bool, at_limit
 /// is judged by its recorded context alone ([`stopped_at_its_limit`]),
 /// whatever its exit: the exit is the stop's.
 pub fn ended_clean(run: &RunView, local: bool) -> bool {
+    // A provider's error is no clean end, whatever its exit code: a fed
+    // Claude exits 0 once its feeder closes its input after the error
+    // result. Its next context goes to another provider.
+    if run.provider_error_ended {
+        return false;
+    }
     if run.stopped_unexited {
         return stopped_at_its_limit(run);
     }
