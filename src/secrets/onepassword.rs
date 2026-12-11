@@ -14,8 +14,8 @@ use std::io::{Cursor, Read};
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
 use triblespace::core::capability::policy::resource_handle;
 use triblespace::core::collection::{
-    prepare_attached, AttachmentLimit, Collection, CollectionHandle, CollectionRecord,
-    CollectionRecordSelector, CollectionStoreExt,
+    prepare_attached, Collection, CollectionHandle, CollectionRecord, CollectionRecordSelector,
+    CollectionStoreExt,
 };
 use triblespace::core::metadata;
 use triblespace::core::repo::{BlobStoreGet, Store, StoreRead};
@@ -481,14 +481,14 @@ impl<'a> OnePasswordArchive<'a> {
                 &store.snapshot()?,
                 collection.succinct(),
                 signer,
-                AttachmentLimit::Full,
+                triblespace::core::budget::Budget::Full,
             )?
             .publish(store, signer)?;
             prepare_attached(
                 &store.snapshot()?,
                 collection.rank9(),
                 signer,
-                AttachmentLimit::Full,
+                triblespace::core::budget::Budget::Full,
             )?
             .publish(store, signer)?;
             Ok(())

@@ -7,7 +7,7 @@ All notable changes to this project will be documented in this file.
 - `faculties maintain --declared` answers resident WeMM queries while a long
   backlog is derived (goal 936ded41). A maintenance call now derives for at
   most `DERIVE_BUDGET` (1 s) and stops at the next foundation, through
-  TribleSpace's `maintain_until_with`; the pass is then due again at once,
+  TribleSpace's `Budget::Time`; the pass is then due again at once,
   and queries are answered between passes. A WeMM foundation takes seconds,
   so a query waits about one foundation instead of the whole backlog (on
   10 Dec about 4,500 Discord foundations at 5 s each, and every `similar`

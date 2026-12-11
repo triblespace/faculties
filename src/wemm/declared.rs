@@ -49,7 +49,7 @@
 //! copies of its weights) and both derive its indexes (the same leaves,
 //! twice).
 
-use super::{Derived, Session, Target};
+use super::{Derivation, Derived, Session, Target};
 use crate::maintenance::Sink;
 use crate::storage::{underived, FacultyStore};
 use anyhow::{Context, Result};
@@ -58,6 +58,7 @@ use std::ffi::OsStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
+use triblespace::core::budget::{Budget, Progress};
 use triblespace::core::collection::{
     Collection, CollectionHandle, CollectionRealizationError, Maintenance, Mappings,
 };
@@ -324,9 +325,8 @@ pub trait Binder: Send {
         false
     }
     /// Maintain the index `target`, which lacks `backlog` foundations, with
-    /// `model`: the future derives them, asking `stop` after each one it
-    /// derives whether to end there and leave the rest owed
-    /// (`maintain_until_with`).
+    /// `model`: the future derives them within `budget` and says whether it
+    /// left some owed (`maintain_limited_with`).
     fn maintain<'a, S>(
         &self,
         model: &Self::Model,
@@ -334,8 +334,8 @@ pub trait Binder: Send {
         target: Target,
         backlog: usize,
         signer: &'a SigningKey,
-        stop: impl FnMut() -> bool + Send + 'a,
-    ) -> Maintenance<'a, S>
+        budget: Budget,
+    ) -> Derivation<'a, S>
     where
         S: Store + AsyncBlobStoreAcquire + Send;
     /// `text`'s embedding by `model`, for a query another process asked
@@ -405,12 +405,12 @@ impl Binder for SessionBinder {
         target: Target,
         backlog: usize,
         signer: &'a SigningKey,
-        stop: impl FnMut() -> bool + Send + 'a,
-    ) -> Maintenance<'a, S>
+        budget: Budget,
+    ) -> Derivation<'a, S>
     where
         S: Store + AsyncBlobStoreAcquire + Send,
     {
-        Session::maintain_in(model, pile, target, backlog, signer, stop)
+        Session::maintain_in(model, pile, target, backlog, signer, budget)
     }
 
     fn embed_text(
@@ -927,26 +927,14 @@ impl<B: Binder> Mappings for Registration<B> {
             };
             let started = Instant::now();
             let (source, target) = opened?;
-            // Asked only when another foundation is owed: true means the
-            // call stopped with work left.
-            let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let stop = {
-                let stopped = stopped.clone();
-                let budget = self.config.derive_budget;
-                move || {
-                    let stop = started.elapsed() >= budget;
-                    if stop {
-                        stopped.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    stop
-                }
-            };
+            let budget = Budget::Time(self.config.derive_budget);
             let future = self
                 .state()
                 .binder
-                .maintain(&model, &mut *pile, target, backlog, signer, stop);
+                .maintain(&model, &mut *pile, target, backlog, signer, budget);
             let result = future.await;
-            if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+            // The call stopped with foundations owed.
+            if matches!(result, Ok((_, Progress::Partial))) {
                 self.state().stopped = true;
             }
             let after = pile

@@ -7728,7 +7728,7 @@ async fn wake_selection(
                             &reader,
                             target,
                             &writer,
-                            triblespace::core::collection::AttachmentLimit::SourceBytes(
+                            triblespace::core::budget::Budget::SourceBytes(
                                 crate::archive_collection::SEARCH_BUILD_BUDGET,
                             ),
                         )

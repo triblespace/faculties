@@ -1046,7 +1046,7 @@ pub(crate) fn search_views_within(
         // mappings explicitly; ordinary fact reads must never build them.
         // Use the existing upkeep traversal with an explicit input limit;
         // never force a large merged frontier through the mapper.
-        let limit = triblespace::core::collection::AttachmentLimit::SourceBytes(budget);
+        let limit = triblespace::core::budget::Budget::SourceBytes(budget);
         runtime.block_on(async {
             crate::storage::tolerate_own_lag(
                 store.ensure_attached_limited(succinct, signer, limit).await,
