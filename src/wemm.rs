@@ -1452,8 +1452,6 @@ impl Drop for Session {
     }
 }
 
-/// A future polled with a WeMM runtime installed in this thread's slot for
-/// the duration of each poll, and removed between polls.
 /// A bounded derivation of a WeMM index: the snapshot after it, and whether
 /// its budget left foundations owed.
 pub type Derivation<'a, S> = std::pin::Pin<
@@ -1471,6 +1469,8 @@ pub type Derivation<'a, S> = std::pin::Pin<
     >,
 >;
 
+/// A future polled with a WeMM runtime installed in this thread's slot for
+/// the duration of each poll, and removed between polls.
 struct InRuntime<F> {
     runtime: Arc<Mutex<WemmRuntime>>,
     inner: std::pin::Pin<Box<F>>,
