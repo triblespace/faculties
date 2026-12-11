@@ -991,3 +991,65 @@ fn a_claimed_fed_claude_turn_that_failed_settles_nothing() {
     assert_eq!(node.lookup(false)["status"], "pending");
     assert_eq!(node.lookup(true)["status"], "held");
 }
+
+/// luzuv's open item: a fed Claude whose turn failed has its input closed;
+/// if it does not exit, its feeder has its unit stopped
+/// ([`Spawn::outlive_input`]), and it ends by a signal. The signal is the
+/// stop's: settlement reads the bound result before it. A provider's error
+/// ends it as one, and its next context goes to another provider; a prompt
+/// too long is its context's end, a clean one, and its next context starts.
+#[test]
+fn a_fed_claude_stopped_after_its_turn_failed_ends_as_its_result_says() {
+    for (reason, provider_error) in [("rate_limit", true), ("prompt_too_long", false)] {
+        let f = fixture();
+        super::hosted_rollover::record_fresh_quota(&f, crate::schemas::quota::PROVIDER_CODEX, 15.0);
+        let name = format!("stopped-{}", reason.replace('_', "-"));
+        let launched = fed_claude(&f, &name);
+        let news = LiveNews::default();
+        let fake = FakeClaude::start(&f, &launched, &news, 100, |dir| {
+            std::fs::write(dir.join("error"), reason).unwrap();
+        });
+        until_ended(&fake);
+        let (end, _) = fake.finish();
+        assert_eq!(end, FeedEnd::TurnFailed, "{reason}");
+        // Its agent did not exit: the feeder tags the run, then stops it.
+        let mut agent = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        set_unit(&f, "active");
+        let ended = f
+            .spawn
+            .outlive_input(&super::watch(
+                &name,
+                launched.run,
+                agent.id(),
+                Duration::from_millis(100),
+            ))
+            .unwrap();
+        assert_eq!(ended, AgentEnd::Stopped);
+        agent.kill().unwrap();
+        agent.wait().unwrap();
+        set_unit(&f, "deactivating");
+        settle_as(
+            &f,
+            &launched,
+            Exit::from_systemd("killed", "TERM", "signal"),
+        )
+        .unwrap();
+        let run = newest_run(&f.spawn, &launched);
+        let end = describe_end(&run);
+        assert!(run.stopped_unexited, "{reason}: {end}");
+        assert_eq!(run.provider_error_ended, provider_error, "{reason}: {end}");
+        assert_eq!(run.limit_ended, !provider_error, "{reason}: {end}");
+        assert_eq!(ended_clean(&run, false), !provider_error, "{reason}: {end}");
+        if !provider_error {
+            assert!(end.contains("its context ended (a clean end)"), "{end}");
+        }
+        assert_eq!(
+            f.launcher.waiters.lock().unwrap().len(),
+            1,
+            "{reason}: its next context is due: {end}"
+        );
+    }
+}

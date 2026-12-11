@@ -4339,8 +4339,15 @@ impl Spawn {
         };
         let claude_session = claude_session_for(run);
         let claude_locator = format!("session/{claude_session}");
-        let (already_ended, earlier_message, local, agent, resumed_at, bound_claude_session) =
-            self.observe(|facts, reader| {
+        let (
+            already_ended,
+            earlier_message,
+            local,
+            agent,
+            resumed_at,
+            bound_claude_session,
+            stopped_unexited,
+        ) = self.observe(|facts, reader| {
                 Ok((
                 find!(at: IntervalValue, pattern!(facts, [{ run @ metadata::finished_at: ?at }]))
                     .next()
@@ -4366,6 +4373,9 @@ impl Spawn {
                 exists!(pattern!(facts, [{ run @
                     crate::schemas::blockdag::source_projection::source_locator: claude_locator.as_str(),
                 }])),
+                // Its feeder had it stopped after its input closed: the
+                // tag comes before the stop.
+                exists!(pattern!(facts, [{ run @ metadata::tag: TAG_STOPPED_UNEXITED_RUN }])),
             ))
             })?;
         let (agent, agent_model) = agent;
@@ -4434,7 +4444,12 @@ impl Spawn {
                     Ok(bytes) => {
                         claude_capacity = agent.as_deref() == Some(Provider::Claude.name())
                             && bound_claude_session
-                            && hosted::claude_context_limit(&bytes, &claude_session, &request.exit);
+                            && hosted::claude_context_limit(
+                                &bytes,
+                                &claude_session,
+                                &request.exit,
+                                stopped_unexited,
+                            );
                         if !claude_capacity
                             && agent.as_deref() == Some(Provider::Claude.name())
                             && bound_claude_session
@@ -4443,6 +4458,7 @@ impl Spawn {
                                 &bytes,
                                 &claude_session,
                                 &request.exit,
+                                stopped_unexited,
                             );
                         }
                         let report = self.read_report(
@@ -7969,7 +7985,9 @@ pub fn ended_by_its_limit(run: &RunView) -> bool {
 /// measured.
 pub fn stopped_at_its_limit(run: &RunView) -> bool {
     run.stopped_unexited
-        && (!has_hosted_capacity_adapter(run) || fed_claude_end(run))
+        && (!has_hosted_capacity_adapter(run)
+            || fed_claude_end(run)
+            || (is_claude(run) && run.limit_ended))
         && reached_its_limit(run).is_ok()
 }
 
@@ -8051,12 +8069,13 @@ fn is_claude(run: &RunView) -> bool {
 /// failed call ([`is_provider_failure`]). Claude's code is not evidence: its
 /// settlement read its bound terminal result, and a fed Claude exits when its
 /// feeder closes its input after that result, with the code the CLI chooses
-/// ([`hosted::ended_by_itself`]). For Claude any exit of its own counts; a
-/// signal or the runtime limit never does.
+/// ([`hosted::ended_by_itself`]). For Claude any exit of its own counts, and
+/// so does its feeder's stop after its input closed, signal or not
+/// ([`hosted::its_result_stands`]); another signal or the runtime limit
+/// never does.
 fn hosted_end_exit(run: &RunView) -> bool {
     if is_claude(run) {
-        run.exit_code.len() == 1
-            && run.signal.is_empty()
+        (run.stopped_unexited || (run.exit_code.len() == 1 && run.signal.is_empty()))
             && !run
                 .result
                 .iter()
@@ -8118,8 +8137,11 @@ fn provider_error_rollover(
     at: usize,
 ) -> Option<(Provider, String, Vec<Provider>)> {
     let context = &view.runs[at];
+    // A Claude its feeder stopped after its error result ended by that
+    // error: the signal is the stop's ([`hosted::its_result_stands`]).
+    let stop_only = context.stopped_unexited && is_claude(context);
     if !context.provider_error_ended
-        || !context.signal.is_empty()
+        || (!context.signal.is_empty() && !stop_only)
         || context
             .result
             .iter()
