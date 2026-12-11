@@ -602,7 +602,7 @@ impl Storage {
         })
     }
 
-    fn add_secret(&self, name: &str, plaintext: &[u8]) -> Result<Id> {
+    fn add_login_item(&self, name: &str, username: &str, password: &str) -> Result<Id> {
         self.storage.with_store(|store, _, runtime| {
             let collection = self.storage.open_secrets_collection(
                 store,
@@ -610,16 +610,30 @@ impl Storage {
                 runtime,
                 true,
             )?;
-            let pile = store;
-            crate::secrets::add_raw_to_colony(
-                &mut *pile,
+            let fields = [
+                crate::secrets::item::FieldInput {
+                    role: crate::secrets::schema::ROLE_USERNAME,
+                    label: None,
+                    value: crate::secrets::item::FieldValue::Text(username),
+                },
+                crate::secrets::item::FieldInput {
+                    role: crate::secrets::schema::ROLE_PASSWORD,
+                    label: None,
+                    value: crate::secrets::item::FieldValue::Text(password),
+                },
+            ];
+            crate::secrets::add_item_to_colony(
+                store,
                 &self.signer,
                 collection,
                 runtime,
                 name,
-                plaintext,
+                crate::secrets::item::ItemInput {
+                    fields: &fields,
+                    attachments: &[],
+                },
             )
-            .context("publish mailbox credential to configured Secrets collection")
+            .context("publish mailbox Login item to configured Secrets collection")
         })
     }
 
@@ -764,7 +778,12 @@ fn account_set(
         };
 
     if let Some(id) = credential_version {
-        if !views.secrets.contains(id) {
+        if !views.secrets.contains_item(id) {
+            if views.secrets.contains(id) {
+                bail!(
+                    "Secrets credential {id:x} is a legacy raw secret; Mail requires a structured Secrets Login item"
+                );
+            }
             bail!("unknown Secrets credential version {id:x}");
         }
     }
@@ -796,13 +815,14 @@ fn account_set(
         }
         (None, Some(id), _) => id,
         (Some(value), None, _) => {
-            let id = storage.add_secret(&mailbox_secret_name(anchor), value.as_bytes())?;
+            let id =
+                storage.add_login_item(&mailbox_secret_name(anchor), &input.username, &value)?;
             storage.notices.borrow_mut().push(format!(
                 "Published mailbox credential {id:x}; if Mail publication is interrupted, retry with --credential-version {id:x}"
             ));
             views = storage.views()?;
-            if !views.secrets.contains(id) {
-                bail!("published mailbox secret {id:x} did not materialize");
+            if !views.secrets.contains_item(id) {
+                bail!("published mailbox Login item {id:x} did not materialize");
             }
             id
         }
@@ -1528,6 +1548,21 @@ where
 }
 
 fn cmd_fetch(storage: &Storage, request: FetchRequest) -> Result<Vec<AccountFetched>> {
+    cmd_fetch_with(storage, request, |account, host, port| {
+        mail_imap::connect_implicit_tls(host, port, &account.username, &account.password)
+            .with_context(|| format!("connect IMAP account {}", account.address))
+    })
+}
+
+fn cmd_fetch_with<S, F>(
+    storage: &Storage,
+    request: FetchRequest,
+    mut connect: F,
+) -> Result<Vec<AccountFetched>>
+where
+    S: mail::ImapSource,
+    F: FnMut(&mail::OpenAccount, &str, u16) -> Result<S>,
+{
     let views = storage.views()?;
     let mut accounts = Vec::new();
     for anchor in mail::account_anchors(&views.mail.facts) {
@@ -1567,9 +1602,7 @@ fn cmd_fetch(storage: &Storage, request: FetchRequest) -> Result<Vec<AccountFetc
             .clone()
             .expect("an account with an IMAP endpoint handle opens with its text");
         let (host, port) = endpoint(&endpoint_text, "IMAP")?;
-        let session =
-            mail_imap::connect_implicit_tls(host, port, &account.username, &account.password)
-                .with_context(|| format!("connect IMAP account {}", account.address))?;
+        let session = connect(&account, host, port)?;
         let mailboxes = mail::fetch_imap(
             session,
             account.anchor,
@@ -1638,7 +1671,8 @@ mod tests {
     use std::fs::File;
     use std::rc::Rc;
 
-    use crate::secrets::secret_rows;
+    use crate::secrets::item::{rows as item_rows, FieldInput, FieldValue, ItemInput};
+    use crate::secrets::schema::{ROLE_PASSWORD, ROLE_USERNAME};
     use crate::storage::open_secrets_collection;
     use crate::storage::{initialize_signer, publish_fragment};
     use triblespace::core::repo::StoreSnapshot;
@@ -1677,12 +1711,27 @@ mod tests {
             let signer = load_signer(&pile, Some(&key)).unwrap();
             let mut store = open_pile_strict_as(&pile, signer.verifying_key()).unwrap();
             let collection = open_secrets_collection(&mut store, signer.verifying_key()).unwrap();
-            let credential_id = secret_storage::add_secret(
+            let fields = [
+                FieldInput {
+                    role: ROLE_USERNAME,
+                    label: None,
+                    value: FieldValue::Text("me@example.test"),
+                },
+                FieldInput {
+                    role: ROLE_PASSWORD,
+                    label: None,
+                    value: FieldValue::Text("mailbox password"),
+                },
+            ];
+            let credential_id = secret_storage::add_item(
                 &mut store,
                 &signer,
                 collection,
                 &mailbox_secret_name(account),
-                b"mailbox password",
+                ItemInput {
+                    fields: &fields,
+                    attachments: &[],
+                },
                 point_now().unwrap(),
             )
             .unwrap();
@@ -1813,7 +1862,7 @@ mod tests {
         let fixture = Fixture::new();
         let storage = fixture.storage();
         let id = storage
-            .add_secret("mail/colony", b"colony credential")
+            .add_login_item("mail/colony", "me@example.test", "colony credential")
             .unwrap();
         storage.close().unwrap();
         let secrets = crate::secrets::Secrets::new(fixture.pile.clone(), Some(fixture.key.clone()));
@@ -1821,7 +1870,8 @@ mod tests {
         // The fixture's old credential is sealed signer-only on purpose.
         assert!(plan.adopted.iter().any(|a| a.secret == fixture.credential));
         assert!(!plan.adopted.iter().any(|a| a.secret == id));
-        assert_eq!(&*secrets.get(id).unwrap(), b"colony credential");
+        let opened = secrets.open_item(id).unwrap();
+        assert_eq!(opened.len(), 1);
     }
 
     #[test]
@@ -1833,7 +1883,7 @@ mod tests {
         // makes Secrets attachment advance the pile after the ordinary Mail
         // collections have been maintained and catches cross-watermark views.
         storage
-            .add_secret("snapshot-regression", b"new secret")
+            .add_login_item("snapshot-regression", "me@example.test", "new secret")
             .unwrap();
 
         let views = storage.views().unwrap();
@@ -1854,7 +1904,10 @@ mod tests {
         let fixture = Fixture::new();
         let storage = fixture.storage();
         let before = storage.views().unwrap();
-        let secrets_before = secret_rows(before.secrets.facts().unwrap());
+        let items_before: Vec<Id> = item_rows(before.secrets.facts().unwrap())
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
 
         account_set(
             &storage,
@@ -1872,7 +1925,11 @@ mod tests {
         .unwrap();
 
         let after = storage.views().unwrap();
-        assert_eq!(secret_rows(after.secrets.facts().unwrap()), secrets_before);
+        let items_after: Vec<Id> = item_rows(after.secrets.facts().unwrap())
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(items_after, items_before);
         let head = match mail::account_head(&after.mail.facts, fixture.account).unwrap() {
             Head::Unique(id) => id,
             other => panic!("expected unique account head, got {other:?}"),
@@ -1891,7 +1948,7 @@ mod tests {
         let fixture = Fixture::new();
         let storage = fixture.storage();
         let before = storage.views().unwrap();
-        let versions_before = secret_rows(before.secrets.facts().unwrap()).len();
+        let versions_before = item_rows(before.secrets.facts().unwrap()).len();
 
         account_set(
             &storage,
@@ -1910,7 +1967,7 @@ mod tests {
 
         let after = storage.views().unwrap();
         assert_eq!(
-            secret_rows(after.secrets.facts().unwrap()).len(),
+            item_rows(after.secrets.facts().unwrap()).len(),
             versions_before + 1
         );
         let head = match mail::account_head(&after.mail.facts, fixture.account).unwrap() {
@@ -1921,7 +1978,7 @@ mod tests {
             .unwrap()
             .credential;
         assert_ne!(credential, fixture.credential);
-        assert!(after.secrets.contains(credential));
+        assert!(after.secrets.contains_item(credential));
     }
 
     #[test]
@@ -1965,7 +2022,7 @@ mod tests {
             .unwrap();
         let secrets = secret_storage::snapshot(snapshot.clone(), secrets_collection).unwrap();
         assert!(secrets.lag().is_current());
-        assert!(secrets.contains(receipt.credential));
+        assert!(secrets.contains_item(receipt.credential));
         let facts = snapshot.read_facts(rank9).unwrap();
         let account =
             mail::open_account(&snapshot, &facts, &secrets, receipt.account, &signer).unwrap();
@@ -1989,13 +2046,14 @@ mod tests {
         let fixture = Fixture::new();
         let storage = fixture.storage();
         let credential = storage
-            .add_secret(
+            .add_login_item(
                 &mailbox_secret_name(fixture.account),
-                b"replacement password",
+                "me@example.test",
+                "replacement password",
             )
             .unwrap();
         let views = storage.views().unwrap();
-        let versions = secret_rows(views.secrets.facts().unwrap()).len();
+        let versions = item_rows(views.secrets.facts().unwrap()).len();
         drop(views);
 
         account_set(
@@ -2014,7 +2072,7 @@ mod tests {
         .unwrap();
 
         let after = storage.views().unwrap();
-        assert_eq!(secret_rows(after.secrets.facts().unwrap()).len(), versions);
+        assert_eq!(item_rows(after.secrets.facts().unwrap()).len(), versions);
         let head = match mail::account_head(&after.mail.facts, fixture.account).unwrap() {
             Head::Unique(id) => id,
             other => panic!("expected unique account head, got {other:?}"),
@@ -2058,7 +2116,10 @@ mod tests {
         let fixture = Fixture::new();
         let storage = fixture.storage();
         let views = storage.views().unwrap();
-        let secrets_before = secret_rows(views.secrets.facts().unwrap());
+        let items_before: Vec<Id> = item_rows(views.secrets.facts().unwrap())
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
         drop(views);
 
         let error = account_set(
@@ -2077,7 +2138,11 @@ mod tests {
         .unwrap_err();
         assert!(format!("{error:#}").contains("account address"));
         let after = storage.views().unwrap();
-        assert_eq!(secret_rows(after.secrets.facts().unwrap()), secrets_before);
+        let items_after: Vec<Id> = item_rows(after.secrets.facts().unwrap())
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(items_after, items_before);
     }
 
     #[test]
@@ -3076,5 +3141,286 @@ mod tests {
         assert!(facade.search("gutschrift", false).unwrap().value.is_empty());
         assert!(facade.search("kn829", false).unwrap().value.is_empty());
         facade.storage.close().unwrap();
+    }
+
+    #[test]
+    fn structured_login_binds_in_mail_account_set_and_fetches_over_imap_test_server() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::{Arc, Mutex};
+
+        use crate::secrets::item::{FieldInput, FieldValue, ItemInput};
+        use crate::secrets::schema::{ROLE_CUSTOM, ROLE_PASSWORD, ROLE_USERNAME};
+
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+
+        // Disable the fixture's default legacy account so cmd_fetch_with exercises
+        // only the newly bound structured-Login account against the local IMAP server.
+        account_set(
+            &storage,
+            Some(format!("{:x}", fixture.account)),
+            "me@example.test".into(),
+            "Legacy Disabled".into(),
+            "imap.example.test:993".into(),
+            "smtp.example.test:465".into(),
+            None,
+            None,
+            None,
+            true,
+            false,
+        )
+        .unwrap();
+
+        // Save a structured Login item via the exact same Secrets::add_item path as
+        // `secrets_enter_local(kind="login")`, including extra custom fields.
+        let secrets = crate::secrets::Secrets::new(fixture.pile.clone(), Some(fixture.key.clone()));
+        let login_version = secrets
+            .add_item(
+                "Alice - Mail-Login",
+                ItemInput {
+                    fields: &[
+                        FieldInput {
+                            role: ROLE_USERNAME,
+                            label: None,
+                            value: FieldValue::Text("login-user@example.test"),
+                        },
+                        FieldInput {
+                            role: ROLE_PASSWORD,
+                            label: None,
+                            value: FieldValue::Text("structured-secret-pass"),
+                        },
+                        FieldInput {
+                            role: ROLE_CUSTOM,
+                            label: Some("server"),
+                            value: FieldValue::Text("127.0.0.1"),
+                        },
+                        FieldInput {
+                            role: ROLE_CUSTOM,
+                            label: Some("port"),
+                            value: FieldValue::Text("993"),
+                        },
+                    ],
+                    attachments: &[],
+                },
+            )
+            .unwrap();
+
+        // Confirm the structured version is absent from legacy raw `contains` and
+        // present in `contains_item`.
+        let views = storage.views().unwrap();
+        assert!(!views.secrets.contains(login_version));
+        assert!(views.secrets.contains_item(login_version));
+        drop(views);
+
+        // Start a real loopback IMAP test server that records the LOGIN wire line
+        // and serves one RFC 5322 message read-only via EXAMINE / UID SEARCH / UID FETCH.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let raw_message = concat!(
+            "From: \"Sender\" <sender@example.test>\r\n",
+            "To: \"Alice\" <alice@example.test>\r\n",
+            "Subject: Structured Login IMAP Fetch\r\n",
+            "Date: Thu, 10 Dec 2026 20:30:00 +0000\r\n",
+            "Message-ID: <structured-login-1@example.test>\r\n",
+            "\r\n",
+            "Fetched over real IMAP using structured Login roles.\r\n",
+        )
+        .as_bytes()
+        .to_vec();
+        let seen_login = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_login_server = seen_login.clone();
+        let raw_for_server = raw_message.clone();
+
+        let server = std::thread::spawn(move || {
+            for _conn in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut writer = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+                writer.write_all(b"* OK Test IMAP4rev1 ready\r\n").unwrap();
+                writer.flush().unwrap();
+
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 0 {
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    let mut parts = trimmed.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("A0");
+                    let rest = parts.next().unwrap_or("");
+                    if rest.starts_with("LOGIN ") {
+                        seen_login_server.lock().unwrap().push(rest.to_owned());
+                        writer
+                            .write_all(format!("{tag} OK LOGIN completed\r\n").as_bytes())
+                            .unwrap();
+                    } else if rest.starts_with("LIST ") {
+                        writer
+                            .write_all(b"* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n")
+                            .unwrap();
+                        writer
+                            .write_all(format!("{tag} OK LIST completed\r\n").as_bytes())
+                            .unwrap();
+                    } else if rest.starts_with("EXAMINE ") {
+                        writer
+                            .write_all(b"* 1 EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\n")
+                            .unwrap();
+                        writer
+                            .write_all(
+                                format!("{tag} OK [READ-ONLY] EXAMINE completed\r\n").as_bytes(),
+                            )
+                            .unwrap();
+                    } else if rest.starts_with("UID SEARCH ") {
+                        writer.write_all(b"* SEARCH 101\r\n").unwrap();
+                        writer
+                            .write_all(format!("{tag} OK UID SEARCH completed\r\n").as_bytes())
+                            .unwrap();
+                    } else if rest.starts_with("UID FETCH ") && rest.contains("RFC822.SIZE") {
+                        writer
+                            .write_all(
+                                format!(
+                                    "* 1 FETCH (UID 101 RFC822.SIZE {})\r\n{tag} OK UID FETCH completed\r\n",
+                                    raw_for_server.len()
+                                )
+                                .as_bytes(),
+                            )
+                            .unwrap();
+                    } else if rest.starts_with("UID FETCH ") && rest.contains("BODY.PEEK[]") {
+                        writer
+                            .write_all(
+                                format!(
+                                    "* 1 FETCH (UID 101 BODY[] {{{}}}\r\n",
+                                    raw_for_server.len()
+                                )
+                                .as_bytes(),
+                            )
+                            .unwrap();
+                        writer.write_all(&raw_for_server).unwrap();
+                        writer
+                            .write_all(format!(")\r\n{tag} OK UID FETCH completed\r\n").as_bytes())
+                            .unwrap();
+                    } else if rest.starts_with("LOGOUT") {
+                        writer
+                            .write_all(
+                                format!("* BYE done\r\n{tag} OK LOGOUT completed\r\n").as_bytes(),
+                            )
+                            .unwrap();
+                        writer.flush().unwrap();
+                        break;
+                    } else {
+                        writer
+                            .write_all(
+                                format!("{tag} BAD unexpected command {rest}\r\n").as_bytes(),
+                            )
+                            .unwrap();
+                    }
+                    writer.flush().unwrap();
+                    line.clear();
+                }
+            }
+        });
+
+        // Bind the exact structured Login version in the same workspace via account_set.
+        let receipt = account_set(
+            &storage,
+            None,
+            "alice@example.test".into(),
+            "Alice".into(),
+            format!("127.0.0.1:{port}"),
+            "smtp.example.test:465".into(),
+            None,
+            None,
+            Some(login_version),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(receipt.credential, login_version);
+
+        // First fetch: connects to the test IMAP server using the Login item's typed
+        // ROLE_USERNAME and ROLE_PASSWORD, fetches UID 101, and stores it in Mail.
+        let connect_plain = |account: &mail::OpenAccount, host: &str, port: u16| {
+            let stream = TcpStream::connect((host, port))?;
+            let mut session = mail_imap::ImapSession::new(stream)?;
+            session.login(&account.username, &account.password)?;
+            Ok(session)
+        };
+        let first = cmd_fetch_with(&storage, FetchRequest::default(), connect_plain).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].fetched, 1);
+
+        // Second fetch: same structured Login account sees UID 101 already held.
+        let second = cmd_fetch_with(&storage, FetchRequest::default(), connect_plain).unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].fetched, 0);
+
+        server.join().unwrap();
+
+        let logins = seen_login.lock().unwrap();
+        assert_eq!(logins.len(), 2);
+        for cmd in logins.iter() {
+            assert!(
+                cmd.contains("login-user@example.test") && cmd.contains("structured-secret-pass"),
+                "expected structured Login username & password in IMAP LOGIN command, got: {cmd}"
+            );
+        }
+
+        // Verify the fetched message materialized cleanly in Mail.
+        let views = storage.views().unwrap();
+        let subjects: Vec<String> = find!(
+            id: Id,
+            pattern!(&views.mail.facts, [{ ?id @ metadata::tag: &mail_schema::KIND_PARSED_PROJECTION }])
+        )
+        .map(|projection| {
+            mail::projection_view(&views.mail.reader, &views.mail.facts, projection)
+                .unwrap()
+                .subject
+        })
+        .collect();
+        assert!(
+            subjects
+                .iter()
+                .any(|subject| subject == "Structured Login IMAP Fetch"),
+            "expected fetched message in Mail projections: {subjects:?}"
+        );
+
+        // Legacy raw secret is rejected clearly (no raw-secret dual path).
+        let raw_secret = secrets.add("legacy/raw", b"legacy-pass").unwrap();
+        let raw_err = account_set(
+            &storage,
+            None,
+            "legacy@example.test".into(),
+            "Legacy".into(),
+            "imap.example.test:993".into(),
+            "smtp.example.test:465".into(),
+            None,
+            None,
+            Some(raw_secret),
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{raw_err:#}").contains("legacy raw secret"),
+            "{raw_err:#}"
+        );
+
+        // Unknown credential version is still rejected loudly.
+        let bogus = Id::from_hex("ffffffffffffffffffffffffffffffff").unwrap();
+        let err = account_set(
+            &storage,
+            None,
+            "bogus@example.test".into(),
+            "Bogus".into(),
+            "imap.example.test:993".into(),
+            "smtp.example.test:465".into(),
+            None,
+            None,
+            Some(bogus),
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unknown Secrets credential version"),
+            "{err:#}"
+        );
     }
 }
