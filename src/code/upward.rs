@@ -128,6 +128,9 @@ pub struct ContainmentHit {
     pub item: String,
     pub kind: String,
     pub target_type: String,
+    /// Shortest deterministic containment chain from this item to a direct
+    /// holder (`[hop_1, ..., direct_holder]`); empty for direct hits.
+    pub witness: Vec<String>,
 }
 
 /// One derived UML edge between two catalogued items.
@@ -763,6 +766,11 @@ impl Code {
                 pattern!(&compiled.derived, [{ ?it @ attrs::holds_target: ?t }])
             )
             .collect();
+            let raw_structural_edges: Vec<(Id, Id)> = find!(
+                (src: Id, dst: Id),
+                pattern!(&compiled.derived, [{ ?src @ attrs::structural_type_edge: ?dst }])
+            )
+            .collect();
             let raw_composes: Vec<(Id, Id)> = find!(
                 (src: Id, dst: Id),
                 pattern!(&compiled.derived, [{ ?src @ attrs::uml_composes: ?dst }])
@@ -834,7 +842,26 @@ impl Code {
             let structural_set: BTreeSet<(Id, TextHandle)> =
                 raw_all_holds.iter().copied().collect();
 
-            let to_hit = |(it, th): (Id, TextHandle)| -> Option<ContainmentHit> {
+            let mut structural_adj: HashMap<Id, Vec<Id>> = HashMap::new();
+            for &(src, dst) in &raw_structural_edges {
+                structural_adj.entry(src).or_default().push(dst);
+            }
+            for neighbors in structural_adj.values_mut() {
+                neighbors.sort_by(|a, b| {
+                    let ka = info
+                        .get(a)
+                        .map(|(p, n, _)| (p.as_str(), n.as_str()))
+                        .unwrap_or(("", ""));
+                    let kb = info
+                        .get(b)
+                        .map(|(p, n, _)| (p.as_str(), n.as_str()))
+                        .unwrap_or(("", ""));
+                    ka.cmp(&kb).then_with(|| a.cmp(b))
+                });
+                neighbors.dedup();
+            }
+
+            let to_hit = |(it, th): (Id, TextHandle), witness: Vec<String>| -> Option<ContainmentHit> {
                 let (path, item, kind) = info.get(&it)?;
                 if !matches_prefix(path, prefix) {
                     return None;
@@ -848,16 +875,23 @@ impl Code {
                     item: item.clone(),
                     kind: kind.clone(),
                     target_type,
+                    witness,
                 })
             };
 
-            let mut direct_fields: Vec<ContainmentHit> =
-                direct_field_set.iter().copied().filter_map(&to_hit).collect();
+            let mut direct_fields: Vec<ContainmentHit> = direct_field_set
+                .iter()
+                .copied()
+                .filter_map(|pair| to_hit(pair, Vec::new()))
+                .collect();
             direct_fields.sort();
             direct_fields.dedup();
 
-            let mut direct_aliases: Vec<ContainmentHit> =
-                direct_alias_set.iter().copied().filter_map(&to_hit).collect();
+            let mut direct_aliases: Vec<ContainmentHit> = direct_alias_set
+                .iter()
+                .copied()
+                .filter_map(|pair| to_hit(pair, Vec::new()))
+                .collect();
             direct_aliases.sort();
             direct_aliases.dedup();
 
@@ -865,7 +899,17 @@ impl Code {
                 .iter()
                 .copied()
                 .filter(|pair| !direct_field_set.contains(pair) && !direct_alias_set.contains(pair))
-                .filter_map(&to_hit)
+                .filter_map(|pair| {
+                    let witness = shortest_witness(
+                        pair.0,
+                        pair.1,
+                        &structural_adj,
+                        &direct_field_set,
+                        &direct_alias_set,
+                        &info,
+                    );
+                    to_hit(pair, witness)
+                })
                 .collect();
             transitive_only.sort();
             transitive_only.dedup();
@@ -1029,10 +1073,21 @@ pub fn render_structure(report: &StructureReport, out: &mut Out<'_>) -> Result<(
         if !report.transitive_only.is_empty() {
             out.line("transitive-only:")?;
             for h in &report.transitive_only {
-                out.line(format!(
-                    "  {} :: {} ({}) -> {}",
-                    h.path, h.item, h.kind, h.target_type
-                ))?;
+                if h.witness.is_empty() {
+                    out.line(format!(
+                        "  {} :: {} ({}) -> {}",
+                        h.path, h.item, h.kind, h.target_type
+                    ))?;
+                } else {
+                    out.line(format!(
+                        "  {} :: {} ({}) -> {}  [via {}]",
+                        h.path,
+                        h.item,
+                        h.kind,
+                        h.target_type,
+                        h.witness.join(" -> ")
+                    ))?;
+                }
             }
         }
         if !report.lexical_only_eliminated.is_empty() {
@@ -1092,4 +1147,116 @@ pub fn render_structure(report: &StructureReport, out: &mut Out<'_>) -> Result<(
     }
 
     out.line(format!("boundary: {BOUNDARY}"))
+}
+
+/// Shortest deterministic containment chain from `start` through
+/// `structural_type_edge` to a direct field/alias holder of `target`.
+fn shortest_witness(
+    start: Id,
+    target: TextHandle,
+    adj: &HashMap<Id, Vec<Id>>,
+    direct_fields: &BTreeSet<(Id, TextHandle)>,
+    direct_aliases: &BTreeSet<(Id, TextHandle)>,
+    info: &BTreeMap<Id, (String, String, String)>,
+) -> Vec<String> {
+    use std::collections::VecDeque;
+
+    let mut visited: BTreeSet<Id> = BTreeSet::new();
+    let mut parent: HashMap<Id, Id> = HashMap::new();
+    let mut queue: VecDeque<Id> = VecDeque::new();
+    visited.insert(start);
+    queue.push_back(start);
+
+    let mut found = None;
+    'bfs: while let Some(node) = queue.pop_front() {
+        let Some(neighbors) = adj.get(&node) else {
+            continue;
+        };
+        for &next in neighbors {
+            if !visited.insert(next) {
+                continue;
+            }
+            parent.insert(next, node);
+            if direct_fields.contains(&(next, target)) || direct_aliases.contains(&(next, target)) {
+                found = Some(next);
+                break 'bfs;
+            }
+            queue.push_back(next);
+        }
+    }
+
+    let Some(mut cur) = found else {
+        return Vec::new();
+    };
+    let mut chain_ids = Vec::new();
+    while cur != start {
+        chain_ids.push(cur);
+        cur = parent[&cur];
+    }
+    chain_ids.reverse();
+
+    let mut prev_path = info.get(&start).map(|(p, _, _)| p.as_str()).unwrap_or("");
+    let mut labels = Vec::with_capacity(chain_ids.len());
+    for id in chain_ids {
+        if let Some((path, name, _)) = info.get(&id) {
+            if path.as_str() == prev_path {
+                labels.push(name.clone());
+            } else {
+                labels.push(format!("{path}::{name}"));
+                prev_path = path.as_str();
+            }
+        }
+    }
+    labels
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use triblespace::core::id::ufoid;
+
+    #[test]
+    fn shortest_witness_prefers_shorter_path_and_handles_cycles() {
+        let target = code::text_handle("BTreeMap");
+        let outer = *ufoid();
+        let cyc = *ufoid();
+        let mid_a = *ufoid();
+        let mid_b = *ufoid();
+        let direct = *ufoid();
+        let deep_leaf = *ufoid();
+
+        let mut info = BTreeMap::new();
+        info.insert(outer, ("src/a.rs".into(), "Outer".into(), "struct".into()));
+        info.insert(cyc, ("src/a.rs".into(), "Cycle".into(), "struct".into()));
+        info.insert(mid_a, ("src/a.rs".into(), "MidA".into(), "struct".into()));
+        info.insert(mid_b, ("src/b.rs".into(), "MidB".into(), "struct".into()));
+        info.insert(
+            direct,
+            ("src/b.rs".into(), "Direct".into(), "struct".into()),
+        );
+        info.insert(
+            deep_leaf,
+            ("src/b.rs".into(), "DeepLeaf".into(), "struct".into()),
+        );
+
+        let mut adj: HashMap<Id, Vec<Id>> = HashMap::new();
+        // Cycle outer <-> cyc, 3-hop path outer -> mid_a -> mid_b -> deep_leaf,
+        // and 2-hop path outer -> mid_a -> direct.
+        adj.insert(outer, vec![cyc, mid_a]);
+        adj.insert(cyc, vec![outer]);
+        adj.insert(mid_a, vec![direct, mid_b]);
+        adj.insert(mid_b, vec![deep_leaf]);
+
+        let direct_fields = BTreeSet::from([(direct, target), (deep_leaf, target)]);
+        let direct_aliases = BTreeSet::new();
+
+        let witness = shortest_witness(outer, target, &adj, &direct_fields, &direct_aliases, &info);
+        assert_eq!(witness, vec!["MidA", "src/b.rs::Direct"]);
+
+        // Without direct, finds the 3-hop path across files cleanly.
+        let deep_only = BTreeSet::from([(deep_leaf, target)]);
+        let deep_witness =
+            shortest_witness(outer, target, &adj, &deep_only, &direct_aliases, &info);
+        assert_eq!(deep_witness, vec!["MidA", "src/b.rs::MidB", "DeepLeaf"]);
+    }
 }
