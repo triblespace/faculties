@@ -1502,7 +1502,18 @@ impl HealthObservation {
         let people = self.relations.view.clone();
         tokio::task::spawn_blocking(move || {
             let reader = crate::storage::AcquiringReader::with_handle(snapshot.clone(), runtime);
-            let mut report = render_health(&facts, &latest, &reader, now, max_age, Detail::Full);
+            let mut report = trace_refresh_call("Swarm health", "render dashboard", || {
+                Ok::<_, std::convert::Infallible>(render_health(
+                    &facts,
+                    &latest,
+                    &snapshot,
+                    &reader,
+                    now,
+                    max_age,
+                    Detail::Full,
+                ))
+            })
+            .unwrap_or_else(|never| match never {});
             if let Some(facts) = service_events {
                 service_events::append_report(&mut report, &facts, &snapshot, true);
             }
@@ -1573,6 +1584,7 @@ impl HealthObservation {
             Ok::<_, std::convert::Infallible>(render_health(
                 self.facts.view(),
                 &self.latest,
+                &self.snapshot,
                 &self.snapshot,
                 self.evaluated_at,
                 self.max_age,
@@ -1924,10 +1936,20 @@ impl AttentionView {
     }
 }
 
-fn collection_label(
+const MAX_NAMED_COLLECTION_ITEMS: usize = 5;
+const MAX_NAMED_UNKNOWN_ITEMS: usize = 3;
+
+#[derive(Clone, Debug)]
+struct CollectionInfo {
+    label: String,
+    workspace: Option<String>,
+    leaf: String,
+}
+
+fn collection_info(
     snapshot: &impl BlobStoreGet,
     handle: Inline<inlineencodings::Handle<SimpleArchive>>,
-) -> String {
+) -> (CollectionInfo, bool) {
     let encoded = hex::encode(handle.raw);
     let prefix = &encoded[..12];
     let name = BlobStoreGet::get::<TribleSet, SimpleArchive>(snapshot, handle)
@@ -1937,8 +1959,175 @@ fn collection_label(
             BlobStoreGet::get::<View<str>, blobencodings::UTF8String>(snapshot, name).ok()
         });
     match name {
-        Some(name) => format!("{} [{prefix}]", &*name),
-        None => format!("[{prefix}]"),
+        Some(name) => {
+            let name_str = &*name;
+            let label = format!("{name_str} [{prefix}]");
+            if let Some((workspace, leaf)) = name_str.rsplit_once(" · ") {
+                if !workspace.is_empty() && !leaf.is_empty() {
+                    return (
+                        CollectionInfo {
+                            label,
+                            workspace: Some(workspace.to_owned()),
+                            leaf: format!("{leaf} [{prefix}]"),
+                        },
+                        true,
+                    );
+                }
+            }
+            (
+                CollectionInfo {
+                    label: label.clone(),
+                    workspace: None,
+                    leaf: label,
+                },
+                true,
+            )
+        }
+        None => {
+            let label = format!("[{prefix}]");
+            (
+                CollectionInfo {
+                    label: label.clone(),
+                    workspace: None,
+                    leaf: label,
+                },
+                false,
+            )
+        }
+    }
+}
+
+fn lookup_collection(
+    cache: &mut HashMap<[u8; 32], (CollectionInfo, bool)>,
+    resident: &impl BlobStoreGet,
+    acquiring: &impl BlobStoreGet,
+    allow_acquire: bool,
+    handle: Inline<inlineencodings::Handle<SimpleArchive>>,
+) -> CollectionInfo {
+    if let Some((info, settled)) = cache.get(&handle.raw) {
+        if !allow_acquire || *settled {
+            return info.clone();
+        }
+    }
+    let (info, named) = if allow_acquire {
+        collection_info(acquiring, handle)
+    } else {
+        collection_info(resident, handle)
+    };
+    cache.insert(handle.raw, (info.clone(), allow_acquire || named));
+    info
+}
+
+#[derive(Default)]
+struct CollectionSyncSummary {
+    converged: BTreeSet<String>,
+    catching_up: BTreeSet<String>,
+    stalled: BTreeSet<String>,
+    unknown: BTreeSet<String>,
+}
+
+impl CollectionSyncSummary {
+    fn record(&mut self, state: Id, leaf: String) {
+        match state {
+            schema::CURRENT => {
+                self.converged.insert(leaf);
+            }
+            schema::PROGRESSING => {
+                self.catching_up.insert(leaf);
+            }
+            schema::STALLED => {
+                self.stalled.insert(leaf);
+            }
+            _ => {
+                self.unknown.insert(leaf);
+            }
+        }
+    }
+
+    fn format_line(&self, workspace: Option<&str>, peer_scope: &str) -> Option<String> {
+        let total =
+            self.converged.len() + self.catching_up.len() + self.stalled.len() + self.unknown.len();
+        if total == 0 {
+            return None;
+        }
+        if total == 1 {
+            let (leaf, state) = if let Some(leaf) = self.converged.iter().next() {
+                (leaf, schema::CURRENT)
+            } else if let Some(leaf) = self.catching_up.iter().next() {
+                (leaf, schema::PROGRESSING)
+            } else if let Some(leaf) = self.stalled.iter().next() {
+                (leaf, schema::STALLED)
+            } else {
+                (self.unknown.iter().next()?, schema::UNKNOWN)
+            };
+            let full_label = match workspace {
+                Some(ws) => format!("{ws} · {leaf}"),
+                None => leaf.clone(),
+            };
+            return Some(format!(
+                "collection sync {full_label}{peer_scope}: {}",
+                state_name(schema::COLLECTION, state)
+            ));
+        }
+        let mut parts = Vec::new();
+        if !self.converged.is_empty() {
+            parts.push(format!(
+                "{} {}",
+                self.converged.len(),
+                state_name(schema::COLLECTION, schema::CURRENT)
+            ));
+        }
+        if !self.catching_up.is_empty() {
+            parts.push(format_named_count(
+                &self.catching_up,
+                state_name(schema::COLLECTION, schema::PROGRESSING),
+                MAX_NAMED_COLLECTION_ITEMS,
+            ));
+        }
+        if !self.stalled.is_empty() {
+            parts.push(format_named_count(
+                &self.stalled,
+                state_name(schema::COLLECTION, schema::STALLED),
+                MAX_NAMED_COLLECTION_ITEMS,
+            ));
+        }
+        if !self.unknown.is_empty() {
+            if self.unknown.len() <= MAX_NAMED_UNKNOWN_ITEMS && self.unknown.len() < total {
+                parts.push(format_named_count(
+                    &self.unknown,
+                    state_name(schema::COLLECTION, schema::UNKNOWN),
+                    MAX_NAMED_UNKNOWN_ITEMS,
+                ));
+            } else {
+                parts.push(format!(
+                    "{} {}",
+                    self.unknown.len(),
+                    state_name(schema::COLLECTION, schema::UNKNOWN)
+                ));
+            }
+        }
+        let ws_scope = match workspace {
+            Some(ws) => format!(" {ws}"),
+            None => String::new(),
+        };
+        Some(format!(
+            "collection sync{ws_scope}{peer_scope}: {}",
+            parts.join(", ")
+        ))
+    }
+}
+
+fn format_named_count(items: &BTreeSet<String>, label: &str, max_named: usize) -> String {
+    let shown: Vec<&str> = items.iter().take(max_named).map(String::as_str).collect();
+    let extra = items.len().saturating_sub(shown.len());
+    if extra > 0 {
+        format!(
+            "{} {label} ({}, +{extra} more)",
+            items.len(),
+            shown.join(", ")
+        )
+    } else {
+        format!("{} {label} ({})", items.len(), shown.join(", "))
     }
 }
 
@@ -1959,10 +2148,13 @@ enum Detail {
 
 /// Query the current report and its conditions directly from maintained facts.
 /// Missing/unknown rows do not invalidate other reports or invent a green bit.
+/// Fresh observer labels may use `acquiring`; stale observer labels read
+/// `resident` only so retired descriptors never trigger network acquisition.
 fn render_health(
     facts: &FactArchive,
     latest: &LwwQuery,
-    snapshot: &impl BlobStoreGet,
+    resident: &impl BlobStoreGet,
+    acquiring: &impl BlobStoreGet,
     now: Epoch,
     max_age: Duration,
     detail: Detail,
@@ -1975,6 +2167,7 @@ fn render_health(
     let mut next_change: Option<Epoch> = None;
     let mut fresh_observers = Vec::new();
     let mut observed = false;
+    let mut collection_cache: HashMap<[u8; 32], (CollectionInfo, bool)> = HashMap::new();
     for (report, node, session, endpoint, created) in find!(
         (report: Id, node: Id, session: Id, endpoint: ed25519_dalek::VerifyingKey,
          created: (Epoch, Epoch)),
@@ -2027,6 +2220,8 @@ fn render_health(
             continue;
         }
         let mut conditions = BTreeSet::new();
+        let mut collection_summaries: BTreeMap<(Option<String>, String), CollectionSyncSummary> =
+            BTreeMap::new();
         for (condition, component, state) in find!(
             (condition: Id, component: Id, state: Id),
             pattern!(facts, [
@@ -2039,26 +2234,44 @@ fn render_health(
             let Some(component_name) = component_name(component) else {
                 continue;
             };
-            let alert = exists!(pattern!(facts, [{
-                condition @ metadata::tag: &schema::KIND_ALERT
-            }]));
-            let recovered = exists!(pattern!(facts, [{
-                condition @ metadata::tag: &schema::KIND_RECOVERED
-            }]));
-            let wakes = fresh && (alert || recovered) && collection_sync_may_wake(component);
+            let may_wake = fresh && collection_sync_may_wake(component);
+            if detail == Detail::Attention && !may_wake {
+                continue;
+            }
+            let (alert, recovered) = if may_wake {
+                (
+                    exists!(pattern!(facts, [{
+                        condition @ metadata::tag: &schema::KIND_ALERT
+                    }])),
+                    exists!(pattern!(facts, [{
+                        condition @ metadata::tag: &schema::KIND_RECOVERED
+                    }])),
+                )
+            } else {
+                (false, false)
+            };
+            let wakes = may_wake && (alert || recovered);
             // Same rows, same order as the dashboard, so the first-inserted
             // detail of an event is the same in both renders; only the labels
             // nobody will read are skipped.
             if detail == Detail::Attention && !wakes {
                 continue;
             }
-            let mut collections: Vec<String> = find!(
+            let mut collections: Vec<CollectionInfo> = find!(
                 collection: Inline<inlineencodings::Handle<SimpleArchive>>,
                 pattern!(facts, [{ condition @ attrs::collection: ?collection }])
             )
-            .map(|collection| collection_label(snapshot, collection))
+            .map(|collection| {
+                lookup_collection(
+                    &mut collection_cache,
+                    resident,
+                    acquiring,
+                    fresh,
+                    collection,
+                )
+            })
             .collect();
-            collections.sort();
+            collections.sort_by(|a, b| a.label.cmp(&b.label));
             let mut peers: Vec<String> = find!(
                 peer: ed25519_dalek::VerifyingKey,
                 pattern!(facts, [{ condition @ attrs::peer: ?peer }])
@@ -2066,19 +2279,35 @@ fn render_health(
             .map(|peer| hex::encode(peer.to_bytes())[..12].to_owned())
             .collect();
             peers.sort();
-            let collection_scope = collections
-                .iter()
-                .map(|collection| format!(" {collection}"))
-                .collect::<String>();
             let peer_scope = peers
                 .iter()
                 .map(|peer| format!(" via [{peer}]"))
                 .collect::<String>();
-            let scope = format!("{collection_scope}{peer_scope}");
-            let condition_line =
-                format!("{component_name}{scope}: {}", state_name(component, state));
-            conditions.insert(condition_line);
+            if detail == Detail::Full {
+                if component == schema::COLLECTION && collections.len() == 1 {
+                    let info = &collections[0];
+                    collection_summaries
+                        .entry((info.workspace.clone(), peer_scope.clone()))
+                        .or_default()
+                        .record(state, info.leaf.clone());
+                } else {
+                    let collection_scope = collections
+                        .iter()
+                        .map(|collection| format!(" {}", collection.label))
+                        .collect::<String>();
+                    let condition_line = format!(
+                        "{component_name}{collection_scope}{peer_scope}: {}",
+                        state_name(component, state)
+                    );
+                    conditions.insert(condition_line);
+                }
+            }
             if wakes {
+                let collection_scope = collections
+                    .iter()
+                    .map(|collection| format!(" {}", collection.label))
+                    .collect::<String>();
+                let scope = format!("{collection_scope}{peer_scope}");
                 attention.insert(AttentionEvent::Health {
                     event: condition,
                     detail: format!(
@@ -2104,6 +2333,13 @@ fn render_health(
                         None
                     },
                 });
+            }
+        }
+        if detail == Detail::Full {
+            for ((workspace, peer_scope), summary) in collection_summaries {
+                if let Some(line) = summary.format_line(workspace.as_deref(), &peer_scope) {
+                    conditions.insert(line);
+                }
             }
         }
         if conditions.is_empty() {
@@ -5302,5 +5538,242 @@ mod tests {
             assert_eq!(until(Some(at(1.0)), at(2.0)), Some(Duration::ZERO));
             assert_eq!(until(None, at(2.0)), None);
         });
+    }
+
+    #[test]
+    fn collection_sync_summarizes_per_workspace_and_peer_naming_issues() {
+        use triblespace::core::collection::{AdmissionPolicy, CollectionPolicy};
+
+        let mut f = Fixture::new();
+        let policy = CollectionPolicy::new(
+            AdmissionPolicy::Open,
+            AdmissionPolicy::direct(f.signer.verifying_key()),
+        );
+        let mk = |store: &mut FacultyStore, name: &str| {
+            store.collection(name, policy.clone()).unwrap().handle()
+        };
+        let dw_wiki = mk(&mut f.store, "DESIGN WORKS · wiki");
+        let dw_goals = mk(&mut f.store, "DESIGN WORKS · goals");
+        let dw_files = mk(&mut f.store, "DESIGN WORKS · files");
+        let gf_alarm = mk(&mut f.store, "DESIGN WORKS · Geschäftsführung · alarm");
+        let gf_erp = mk(&mut f.store, "DESIGN WORKS · Geschäftsführung · erp");
+        let gf_mail = mk(&mut f.store, "DESIGN WORKS · Geschäftsführung · mail");
+        let gf_notes = mk(&mut f.store, "DESIGN WORKS · Geschäftsführung · notes");
+        let personal_wiki = mk(&mut f.store, "wiki");
+        let personal_msg = mk(&mut f.store, "message");
+        let solo_only = mk(&mut f.store, "Solo · only");
+
+        let peer_a = SigningKey::from_bytes(&[11; 32]).verifying_key();
+        let peer_b = SigningKey::from_bytes(&[22; 32]).verifying_key();
+        let peer_a_hex = &hex::encode(peer_a.to_bytes())[..12];
+        let peer_b_hex = &hex::encode(peer_b.to_bytes())[..12];
+        let cond = |collection, peer, state| Condition {
+            component: Component::Collection,
+            collection: Some(collection),
+            peer: Some(peer),
+            state,
+            alert: matches!(state, State::Stalled | State::Unknown),
+        };
+
+        let mut recorder = Recorder::new(f.signer.verifying_key());
+        f.publish(
+            recorder
+                .record(
+                    at(0.0),
+                    [
+                        // DESIGN WORKS via peer_a: 2 converged + 1 stalled (goals named)
+                        cond(dw_wiki, peer_a, State::Current),
+                        cond(dw_files, peer_a, State::Current),
+                        cond(dw_goals, peer_a, State::Stalled),
+                        // Nested workspace via peer_a: 1 converged + 1 catching up (erp named)
+                        cond(gf_alarm, peer_a, State::Current),
+                        cond(gf_erp, peer_a, State::Progressing),
+                        // Nested workspace via peer_b: all 4 unknown -> count only
+                        cond(gf_alarm, peer_b, State::Unknown),
+                        cond(gf_erp, peer_b, State::Unknown),
+                        cond(gf_mail, peer_b, State::Unknown),
+                        cond(gf_notes, peer_b, State::Unknown),
+                        // Personal unprefixed via peer_a: 2 converged
+                        cond(personal_wiki, peer_a, State::Current),
+                        cond(personal_msg, peer_a, State::Current),
+                        // Single-collection workspace stays exact single-item line
+                        cond(solo_only, peer_a, State::Current),
+                    ],
+                )
+                .unwrap(),
+        );
+
+        let obs = f.observe_at(at(10.0));
+        // Attention must remain invariant with Full (checked internally by attention()).
+        let attention = obs.attention();
+        assert!(attention.attention.is_empty());
+
+        let report = obs.report();
+        let goals_prefix = &hex::encode(dw_goals.raw)[..12];
+        let erp_prefix = &hex::encode(gf_erp.raw)[..12];
+        let solo_prefix = &hex::encode(solo_only.raw)[..12];
+
+        assert!(
+            report.text.contains(&format!(
+                "  collection sync DESIGN WORKS via [{peer_a_hex}]: 2 converged at observed pairwise roots, 1 stalled (goals [{goals_prefix}])\n"
+            )),
+            "unexpected DW summary:\n{}",
+            report.text
+        );
+        assert!(
+            report.text.contains(&format!(
+                "  collection sync DESIGN WORKS · Geschäftsführung via [{peer_a_hex}]: 1 converged at observed pairwise roots, 1 catching up (erp [{erp_prefix}])\n"
+            )),
+            "unexpected GF peer_a summary:\n{}",
+            report.text
+        );
+        assert!(
+            report.text.contains(&format!(
+                "  collection sync DESIGN WORKS · Geschäftsführung via [{peer_b_hex}]: 4 unknown\n"
+            )),
+            "unexpected GF peer_b all-unknown summary:\n{}",
+            report.text
+        );
+        assert!(
+            report.text.contains(&format!(
+                "  collection sync via [{peer_a_hex}]: 2 converged at observed pairwise roots\n"
+            )),
+            "unexpected personal summary:\n{}",
+            report.text
+        );
+        assert!(
+            report.text.contains(&format!(
+                "  collection sync Solo · only [{solo_prefix}] via [{peer_a_hex}]: converged at observed pairwise roots\n"
+            )),
+            "unexpected single-collection line:\n{}",
+            report.text
+        );
+        // Individual converged collections must not be spammed as separate lines.
+        assert!(!report.text.contains("DESIGN WORKS · wiki"));
+        assert!(!report.text.contains("DESIGN WORKS · files"));
+        assert_eq!(report.text.matches("  collection sync").count(), 5);
+    }
+
+    #[test]
+    fn stale_observer_labels_use_resident_only_and_cache_unique_descriptors() {
+        use std::cell::RefCell;
+        use triblespace::core::collection::{AdmissionPolicy, CollectionPolicy};
+
+        struct CountingReader<'a, S> {
+            inner: &'a S,
+            gets: RefCell<Vec<[u8; 32]>>,
+        }
+
+        impl<S: BlobStoreGet> BlobStoreGet for CountingReader<'_, S> {
+            type GetError<E: std::error::Error + Send + Sync + 'static> = S::GetError<E>;
+
+            fn get<T, Sch>(
+                &self,
+                handle: Inline<inlineencodings::Handle<Sch>>,
+            ) -> std::result::Result<
+                T,
+                Self::GetError<<T as triblespace::core::blob::TryFromBlob<Sch>>::Error>,
+            >
+            where
+                Sch: triblespace::core::blob::BlobEncoding + 'static,
+                T: triblespace::core::blob::TryFromBlob<Sch>,
+                inlineencodings::Handle<Sch>: triblespace::core::inline::InlineEncoding,
+            {
+                self.gets.borrow_mut().push(handle.raw);
+                self.inner.get(handle)
+            }
+        }
+
+        let mut f = Fixture::new();
+        let policy = CollectionPolicy::new(
+            AdmissionPolicy::Open,
+            AdmissionPolicy::direct(f.signer.verifying_key()),
+        );
+        let resident_handle = f
+            .store
+            .collection("DESIGN WORKS · wiki", policy)
+            .unwrap()
+            .handle();
+        let missing_a = Inline::new([0xaa; 32]);
+        let missing_b = Inline::new([0xbb; 32]);
+        let peer_a = SigningKey::from_bytes(&[31; 32]).verifying_key();
+        let peer_b = SigningKey::from_bytes(&[32; 32]).verifying_key();
+        let cond = |collection, peer, state| Condition {
+            component: Component::Collection,
+            collection: Some(collection),
+            peer: Some(peer),
+            state,
+            alert: false,
+        };
+
+        let mut recorder = Recorder::new(f.signer.verifying_key());
+        f.publish(
+            recorder
+                .record(
+                    at(0.0),
+                    [
+                        cond(resident_handle, peer_a, State::Current),
+                        cond(resident_handle, peer_b, State::Current),
+                        cond(missing_a, peer_a, State::Unknown),
+                        cond(missing_a, peer_b, State::Unknown),
+                        cond(missing_b, peer_a, State::Unknown),
+                        cond(missing_b, peer_b, State::Unknown),
+                    ],
+                )
+                .unwrap(),
+        );
+
+        // Stale observer (at(120.0) > max_age 60s): acquiring reader must never
+        // be called, and each unique handle is looked up once on resident.
+        let stale_obs = f.observe_at(at(120.0));
+        let resident = CountingReader {
+            inner: &stale_obs.snapshot,
+            gets: RefCell::new(Vec::new()),
+        };
+        let acquiring = CountingReader {
+            inner: &stale_obs.snapshot,
+            gets: RefCell::new(Vec::new()),
+        };
+        let stale_report = render_health(
+            stale_obs.facts.view(),
+            &stale_obs.latest,
+            &resident,
+            &acquiring,
+            at(120.0),
+            stale_obs.max_age,
+            Detail::Full,
+        );
+        assert!(
+            acquiring.gets.borrow().is_empty(),
+            "stale observer must not call acquiring reader: {:?}",
+            acquiring.gets.borrow()
+        );
+        // 3 unique collection descriptors (1 resident -> 2 gets: descriptor + name;
+        // 2 missing -> 1 get each) = 4 total gets instead of 8 without caching.
+        assert_eq!(resident.gets.borrow().len(), 4);
+        assert!(stale_report.text.contains("2 unknown (last sample only)"));
+
+        // Fresh observer (at(10.0)): acquiring reader is called once per unique
+        // descriptor (cached across both peers).
+        let fresh_obs = f.observe_at(at(10.0));
+        let resident = CountingReader {
+            inner: &fresh_obs.snapshot,
+            gets: RefCell::new(Vec::new()),
+        };
+        let acquiring = CountingReader {
+            inner: &fresh_obs.snapshot,
+            gets: RefCell::new(Vec::new()),
+        };
+        let _fresh_report = render_health(
+            fresh_obs.facts.view(),
+            &fresh_obs.latest,
+            &resident,
+            &acquiring,
+            at(10.0),
+            fresh_obs.max_age,
+            Detail::Full,
+        );
+        assert!(resident.gets.borrow().is_empty());
+        assert_eq!(acquiring.gets.borrow().len(), 4);
     }
 }
