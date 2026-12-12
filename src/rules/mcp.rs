@@ -25,8 +25,8 @@ use crate::storage::Storage;
 const TOOLS: &[Tool] = &[
     Tool {
         name: "rules_view_seed",
-        description: "Publish the built-in seed `quota-summary` v1 malleable Avalanche view into the workspace's `rules` collection and return its pinned `view_revision` ID.",
-        input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+        description: "Publish a built-in seed malleable Avalanche view (`quota-summary` default, or `habit-due`) into the workspace's `rules` collection and return its pinned `view_revision` ID.",
+        input_schema: r#"{"type":"object","properties":{"view":{"type":"string","enum":["quota-summary","habit-due"],"default":"quota-summary"}},"additionalProperties":false}"#,
     },
     Tool {
         name: "rules_view_list",
@@ -45,8 +45,8 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "rules_view_run",
-        description: "Evaluate a pinned malleable view revision ephemerally in a fresh in-memory reactive::Environment over frozen `rules` and `readings` collection snapshots plus explicit demand targets and `as_of` timestamp. Writes zero bytes to the pile and returns answers alongside the pinned `view_revision` ID. `collection` may be `quota` (default), `goals`, `habits`, `decisions`, `knowledge`, `rules`, `code`, `paper_review`, or any 32-hex scope ID.",
-        input_schema: r#"{"type":"object","properties":{"revision":{"type":"string","pattern":"^[0-9a-fA-F]{32}$"},"targets":{"type":"array","items":{"type":"string","pattern":"^[0-9a-fA-F]{32}$"},"minItems":1},"collection":{"type":"string","default":"quota"},"as_of":{"type":"integer"},"budget":{"type":"integer","minimum":1,"default":1024}},"required":["revision","targets"],"additionalProperties":false}"#,
+        description: "Evaluate a pinned malleable view revision ephemerally in a fresh in-memory reactive::Environment over frozen `rules` and `readings` collection snapshots plus explicit demand targets or a snapshot-boundary `seed` (`latest_quota`, `active_habits`, `open_decisions`) and `as_of` timestamp. Writes zero bytes to the pile and returns answers alongside the pinned `view_revision` ID. `collection` defaults to the seed's collection (or `quota`) and accepts `quota`, `goals`, `habits`, `decisions`, `knowledge`, `rules`, `code`, `paper_review`, or any 32-hex scope ID.",
+        input_schema: r#"{"type":"object","properties":{"revision":{"type":"string","pattern":"^[0-9a-fA-F]{32}$"},"targets":{"type":"array","items":{"type":"string","pattern":"^[0-9a-fA-F]{32}$"},"default":[]},"seed":{"type":"string","enum":["latest_quota","active_habits","open_decisions"]},"collection":{"type":"string"},"as_of":{"type":"integer"},"budget":{"type":"integer","minimum":1,"default":1024}},"required":["revision"],"additionalProperties":false}"#,
     },
 ];
 
@@ -70,6 +70,17 @@ pub fn resolve_collection_scope(spec: &str) -> Result<Id> {
     }
 }
 
+fn default_seed_view() -> String {
+    "quota-summary".to_owned()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeedArguments {
+    #[serde(default = "default_seed_view")]
+    view: String,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EmptyArguments {}
@@ -88,10 +99,6 @@ struct PublishArguments {
     supersedes: Option<String>,
 }
 
-fn default_collection() -> String {
-    "quota".to_owned()
-}
-
 fn default_budget() -> usize {
     1024
 }
@@ -100,9 +107,10 @@ fn default_budget() -> usize {
 #[serde(deny_unknown_fields)]
 struct RunArguments {
     revision: String,
+    #[serde(default)]
     targets: Vec<String>,
-    #[serde(default = "default_collection")]
-    collection: String,
+    seed: Option<String>,
+    collection: Option<String>,
     as_of: Option<i64>,
     #[serde(default = "default_budget")]
     budget: usize,
@@ -134,12 +142,15 @@ impl Faculty for Rules {
     fn call(&self, name: &str, arguments: Bytes, output: &mut Out<'_>) -> Result<()> {
         match name {
             "rules_view_seed" => {
-                let _args: EmptyArguments = decode_arguments(arguments)?;
-                let compiled = mv::compile_view_revision(
-                    "quota-summary",
-                    &mv::quota_summary_v1_source(),
-                    None,
-                )?;
+                let args: SeedArguments = decode_arguments(arguments)?;
+                let (view_name, source) = match args.view.as_str() {
+                    "quota-summary" => ("quota-summary", mv::quota_summary_v1_source()),
+                    "habit-due" => ("habit-due", mv::habit_due_v1_source()),
+                    other => {
+                        bail!("unknown seed view {other:?}; expected quota-summary or habit-due")
+                    }
+                };
+                let compiled = mv::compile_view_revision(view_name, &source, None)?;
                 self.storage.with_store(|store, signer, runtime| {
                     let root = self.storage.open_collection_write(
                         store,
@@ -152,7 +163,7 @@ impl Faculty for Rules {
                     Ok(())
                 })?;
                 output.line(format!(
-                    "seeded quota-summary view_revision={:x} ({} rule(s), WeaklyAcyclic)",
+                    "seeded {view_name} view_revision={:x} ({} rule(s), WeaklyAcyclic)",
                     compiled.view_revision,
                     compiled.rule_revisions.len()
                 ))
@@ -229,21 +240,30 @@ impl Faculty for Rules {
             }
             "rules_view_run" => {
                 let args: RunArguments = decode_arguments(arguments)?;
-                if args.targets.is_empty() {
-                    bail!("rules_view_run requires at least one target ID");
+                let parsed_seed = args
+                    .seed
+                    .as_deref()
+                    .map(mv::SnapshotSeed::parse)
+                    .transpose()?;
+                if args.targets.is_empty() && parsed_seed.is_none() {
+                    bail!("rules_view_run requires either non-empty targets or seed");
                 }
                 let rev = parse_id("view revision", &args.revision)?;
-                let target_ids: Vec<Id> = args
+                let mut target_ids: Vec<Id> = args
                     .targets
                     .iter()
                     .map(|raw| parse_id("target", raw))
                     .collect::<Result<_>>()?;
-                let readings_scope = resolve_collection_scope(&args.collection)?;
+                let collection_name = args
+                    .collection
+                    .as_deref()
+                    .unwrap_or_else(|| parsed_seed.map_or("quota", |s| s.default_collection()));
+                let readings_scope = resolve_collection_scope(collection_name)?;
                 let as_of = match args.as_of {
                     Some(secs) => crate::quota::unix_point(secs)?,
                     None => crate::clock::point_now()?,
                 };
-                let (rules_facts, readings_facts) =
+                let (rules_facts, readings_facts, extra_facts) =
                     self.storage.with_store(|store, signer, runtime| {
                         let rules_root = self.storage.open_collection_read(
                             store,
@@ -260,12 +280,20 @@ impl Faculty for Rules {
                         let snapshot = store.snapshot()?;
                         let rf: TribleSet = snapshot.collection(rules_root)?.view()?;
                         let df: TribleSet = snapshot.collection(readings_root)?.view()?;
-                        Ok((rf, df))
+                        let mut extra = TribleSet::new();
+                        if let Some(seed_kind) = parsed_seed {
+                            let seeded =
+                                mv::seed_snapshot_demands(seed_kind, &df, Some(&snapshot))?;
+                            target_ids.extend(seeded.targets);
+                            extra += seeded.extra_facts;
+                        }
+                        Ok((rf, df, extra))
                     })?;
-                let result = mv::evaluate_view(
+                let result = mv::evaluate_view_with_extra(
                     &rules_facts,
                     rev,
                     &readings_facts,
+                    &extra_facts,
                     &target_ids,
                     as_of,
                     args.budget,
@@ -479,6 +507,35 @@ rule @r_v2 {{
                 && cmp_v2.contains("elapsed=33.00%")
                 && cmp_v2.contains("pace_delta=+8.00pp"),
             "{cmp_v2}"
+        );
+
+        // 5b. Calling rules_view_run with seed="latest_quota" needs zero manual target IDs
+        //     and automatically picks the newer 72% reading!
+        let seeded_latest = invoke(
+            &rules,
+            "rules_view_run",
+            serde_json::json!({"revision": v2, "seed": "latest_quota", "as_of": t0 + 600}),
+        )
+        .unwrap();
+        assert!(
+            seeded_latest.contains("used=72.00%") && seeded_latest.contains("elapsed=60.00%"),
+            "{seeded_latest}"
+        );
+        assert_eq!(
+            std::fs::metadata(&pile_path).unwrap().len(),
+            bytes_after_cmp
+        );
+
+        // 5c. Seed habit-due view via MCP too.
+        let seeded_habit = invoke(
+            &rules,
+            "rules_view_seed",
+            serde_json::json!({"view": "habit-due"}),
+        )
+        .unwrap();
+        assert!(
+            seeded_habit.contains("seeded habit-due view_revision="),
+            "{seeded_habit}"
         );
 
         // 6. Cyclic runaway edit refused through MCP.
