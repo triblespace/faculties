@@ -3868,12 +3868,12 @@ impl Spawn {
             // parts hold beside it.
             //
             // Fed Claude and fed Codex receive their first input as one JSON
-            // line on stdin. Claude Code 2.1.346 fails to parse a single
-            // streaming input line over 64 KiB (SyntaxError at 65,381 chars),
-            // so any fed run whose inline prompt exceeds 32 KiB splits its wake
-            // into part files read by tools, just as agy always does.
+            // line on stdin. On 12 Dec 2026 a 1.5 MB single-line wake arrived
+            // truncated at 65,381 chars (one 64 KiB pipe buffer) while hooks
+            // delayed reading stdin. Splitting any fed wake past 32 KiB into
+            // part files keeps the initial stream-json event small, matching
+            // agy.
             const FED_INLINE_PROMPT_BYTES: usize = 32_768;
-            const CLAUDE_STREAM_LINE_BYTES: usize = 60_000;
             let wake_by_files = wake_by_files
                 || (fed
                     && agy_resume.conversation.is_none()
@@ -3901,16 +3901,6 @@ impl Spawn {
                 } else {
                     (prompt.clone(), Vec::new())
                 };
-            if provider == Provider::Claude && fed {
-                let line_bytes = super::claude_feed::user_message(&agent_input).len();
-                if line_bytes > CLAUDE_STREAM_LINE_BYTES {
-                    bail!(
-                        "{name}'s first stream-json line is {line_bytes} bytes, more than \
-                         Claude's {CLAUDE_STREAM_LINE_BYTES}-byte safe single-line limit: \
-                         nothing was started. A shorter brief fits"
-                    );
-                }
-            }
             if provider == Provider::Agy {
                 if agent_input.len() > super::wake_files::EVENT_BYTES {
                     bail!(
@@ -10723,12 +10713,13 @@ mod tests {
         assert!(cover.reduction.is_none());
         assert_eq!(cover.headroom, Some(cover::HEADROOM));
         assert_eq!(cover.calibration.as_ref().unwrap().n, Some(138));
-        let prompt = prompt_of(&f, 0);
-        assert!(prompt.contains(&"b".repeat(270_000)));
+        let wake_text = wake_of(&f, &launched.name);
+        assert!(wake_text.contains(&"b".repeat(270_000)));
         assert_eq!(
             cover.estimate,
             Some(cover::estimate_tokens(
-                prompt.chars().count(),
+                cover.cover_chars
+                    + super::super::assemble_prompt("", &super::super::preamble(&launched.name, "agent-cc", false, true, false, None), "Sized brief.").chars().count(),
                 2.423,
                 cover::CLAUDE_OVERHEAD_TOKENS
             ))
@@ -10742,6 +10733,22 @@ mod tests {
             "{}",
             cover.summary
         );
+    }
+
+    fn wake_of(f: &Fixture, name: &str) -> String {
+        let dir = f.spawn.launch.wake_dir(name);
+        if dir.is_dir() {
+            let mut entries: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            entries.sort();
+            return entries
+                .into_iter()
+                .map(|path| std::fs::read_to_string(path).unwrap())
+                .collect();
+        }
+        std::fs::read_to_string(f.spawn.launch.file(name, "prompt")).unwrap()
     }
 
     #[test]
@@ -10762,7 +10769,7 @@ mod tests {
             "{}",
             cover.summary
         );
-        assert!(prompt_of(&f, 0).contains(&"b".repeat(600_000)));
+        assert!(wake_of(&f, &launched.name).contains(&"b".repeat(600_000)));
     }
 
     #[test]
@@ -10785,9 +10792,9 @@ mod tests {
         assert!(reduction.contains("rendered once more"), "{reduction}");
         assert!(!reduction.contains("launched anyway"), "{reduction}");
         // One cover reaches the zooid: the second render's.
-        let prompt = prompt_of(&f, 0);
-        assert!(prompt.contains(&format!("{}b", "m".repeat(calls[2]))));
-        assert!(!prompt.contains(&"m".repeat(calls[2] + 1)));
+        let wake = wake_of(&f, &launched.name);
+        assert!(wake.contains(&format!("{}b", "m".repeat(calls[2]))));
+        assert!(!wake.contains(&"m".repeat(calls[2] + 1)));
         assert_eq!(f.launcher.started.lock().unwrap().len(), 1);
     }
 
