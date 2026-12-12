@@ -3792,8 +3792,12 @@ impl Spawn {
             // A fed Claude's feeder is told whose events it writes, and
             // where its context ends.
             let feed_args = if provider == Provider::Codex {
-                vec!["--provider".into(), "codex".into(), "--context-percent".into(),
-                    super::codex_feed::DEFAULT_CONTEXT_PERCENT.to_string()]
+                vec![
+                    "--provider".into(),
+                    "codex".into(),
+                    "--context-percent".into(),
+                    super::codex_feed::DEFAULT_CONTEXT_PERCENT.to_string(),
+                ]
             } else if provider == Provider::Claude {
                 vec![
                     "--provider".to_owned(),
@@ -4877,9 +4881,14 @@ impl Spawn {
         }
         if agent == Some(Provider::Codex.name()) {
             let text = raw();
-            if let Some(thread) = text.lines().find_map(|line| match super::codex_feed::stream_start(line.as_bytes()) {
-                super::agy::StreamStart::Init(thread) => Some(thread), _ => None,
-            }) {
+            if let Some(thread) =
+                text.lines().find_map(|line| {
+                    match super::codex_feed::stream_start(line.as_bytes()) {
+                        super::agy::StreamStart::Init(thread) => Some(thread),
+                        _ => None,
+                    }
+                })
+            {
                 reported.source_locator = Some(format!("session/{thread}"));
                 return super::codex_feed::last_reply(&text);
             }
@@ -5833,7 +5842,11 @@ impl Spawn {
             }
             let bound = match view.source_locator.as_slice() {
                 [] => None,
-                [locator] => Some(locator.strip_prefix("session/").context("invalid Codex source locator")?),
+                [locator] => Some(
+                    locator
+                        .strip_prefix("session/")
+                        .context("invalid Codex source locator")?,
+                ),
                 _ => bail!("the Codex run has several source locators"),
             };
             let Some(rollout) = hosted::codex_rollout_for(&home, bound)? else {
@@ -6591,7 +6604,14 @@ impl Spawn {
         self.record_context_end(run, turns.compacted, turns.occupancy, turns.window, percent)
     }
 
-    fn record_context_end(&self, run: Id, compacted: bool, occupancy: u64, window: Option<u64>, percent: u8) -> Result<()> {
+    fn record_context_end(
+        &self,
+        run: Id,
+        compacted: bool,
+        occupancy: u64,
+        window: Option<u64>,
+        percent: u8,
+    ) -> Result<()> {
         let mut end = Fragment::empty();
         if compacted {
             end += entity! { ExclusiveId::force_ref(&run) @
@@ -7972,7 +7992,9 @@ pub fn ended_clean(run: &RunView, local: bool) -> bool {
     // A provider's error is no clean end, whatever its exit code: a fed
     // Claude exits 0 once its feeder closes its input after the error
     // result. Its next context goes to another provider.
-    if run.provider_error_ended || (run.task_unfinished && run.provider == ["codex"] && !run.limit_ended) {
+    if run.provider_error_ended
+        || (run.task_unfinished && run.provider == ["codex"] && !run.limit_ended)
+    {
         return false;
     }
     if run.stopped_unexited {
@@ -8082,7 +8104,6 @@ fn has_hosted_capacity_adapter(run: &RunView) -> bool {
     matches!(run.provider.as_slice(), [provider] if provider == "claude" || provider == "codex")
 }
 
-
 /// A hosted terminal event remains evidence after the feeder closes stdin
 /// and, if necessary, stops the process. An unrelated signal or runtime
 /// timeout is not that end. The cause still comes from the bound result
@@ -8090,7 +8111,10 @@ fn has_hosted_capacity_adapter(run: &RunView) -> bool {
 fn hosted_end_exit(run: &RunView) -> bool {
     has_hosted_capacity_adapter(run)
         && (run.stopped_unexited || (run.exit_code.len() == 1 && run.signal.is_empty()))
-        && !run.result.iter().any(|result| result == super::TIMEOUT_RESULT)
+        && !run
+            .result
+            .iter()
+            .any(|result| result == super::TIMEOUT_RESULT)
 }
 
 /// The agy conversation a run lives in: the one it `continued`, or the one
@@ -8767,8 +8791,8 @@ fn show_run(out: &mut String, name: &str, run: &RunView, whole: bool) {
     }
 }
 
-pub mod parent;
 mod codex;
+pub mod parent;
 
 #[cfg(test)]
 mod tests {
@@ -10719,7 +10743,20 @@ mod tests {
             cover.estimate,
             Some(cover::estimate_tokens(
                 cover.cover_chars
-                    + super::super::assemble_prompt("", &super::super::preamble(&launched.name, "agent-cc", false, true, false, None), "Sized brief.").chars().count(),
+                    + super::super::assemble_prompt(
+                        "",
+                        &super::super::preamble(
+                            &launched.name,
+                            "agent-cc",
+                            false,
+                            true,
+                            false,
+                            None
+                        ),
+                        "Sized brief."
+                    )
+                    .chars()
+                    .count(),
                 2.423,
                 cover::CLAUDE_OVERHEAD_TOKENS
             ))
@@ -16846,6 +16883,69 @@ mod tests {
             "{:?}",
             run.archive_outcome
         );
+    }
+
+    /// The report of a fed Claude start (session 18cb98ae, 12 Dec 2026),
+    /// which died before its first turn: the two SessionStart hook
+    /// events, as its stream-json stdout held them.
+    fn hook_only_report(session: &str) -> String {
+        format!(
+            "{}\n{}\n",
+            format_args!(
+                r#"{{"type":"system","subtype":"hook_started","hook_id":"h1","hook_name":"SessionStart:startup","hook_event":"SessionStart","uuid":"e1","session_id":"{session}","written_at":"2026-12-12T13:42:10Z"}}"#
+            ),
+            format_args!(
+                r#"{{"type":"system","subtype":"hook_response","hook_id":"h1","hook_name":"SessionStart:startup","hook_event":"SessionStart","output":"","stdout":"","stderr":"","exit_code":0,"outcome":"success","uuid":"e2","session_id":"{session}","written_at":"2026-12-12T13:42:21Z"}}"#
+            ),
+        )
+    }
+
+    /// A fed Claude start (session 18cb98ae, 12 Dec 2026) died before
+    /// its first turn: its report held only hook events, and claude wrote no
+    /// transcript. System events are no reply, so the context is
+    /// affirmatively empty and the next one may start, instead of waiting
+    /// for a transcript that never existed.
+    #[test]
+    fn a_claude_report_of_only_hook_events_is_no_reply_and_an_empty_context() {
+        let f = fixture();
+        let launched = f.spawn.run(&f.request("Claude, hooks only.")).unwrap();
+        let session = claude_session_in_script(&f, &launched).unwrap();
+        std::fs::write(&launched.report, hook_only_report(&session)).unwrap();
+        let _ = f.settle(&launched.name, &launched);
+        let run = f.spawn.show(&launched.name).unwrap().runs[0].clone();
+        assert_eq!(run.report_text, None);
+        assert_eq!(run.archive_imported, [0], "{:?}", run.archive_outcome);
+        assert!(run.settle_failure.is_empty(), "{:?}", run.settle_failure);
+        let person = f.persona(&launched.name).unwrap().person;
+        assert_eq!(f.spawn.previous_context_archived(person), Ok(()));
+    }
+
+    /// 18cb98ae itself was settled before that: its hook lines are stored as
+    /// its report. Settling it again judges the stored text the same way,
+    /// so the run is recorded empty and the next context may start.
+    #[test]
+    fn a_stored_claude_report_of_only_hook_events_is_empty_when_settled_again() {
+        let f = fixture();
+        let launched = f.spawn.run(&f.request("Claude, hooks stored.")).unwrap();
+        let session = claude_session_in_script(&f, &launched).unwrap();
+        // The end an earlier settlement recorded, with the hook lines as the
+        // run's report.
+        let (fragment, _) = super::super::settlement_fragment(
+            launched.run,
+            crate::clock::point_now().unwrap(),
+            &Exit::from_systemd("exited", "0", "success"),
+            Some(&hook_only_report(&session)),
+            None,
+            &super::super::Reported::default(),
+        );
+        f.spawn.publish(fragment).unwrap();
+        let _ = f.settle(&launched.name, &launched);
+        let run = f.spawn.show(&launched.name).unwrap().runs[0].clone();
+        assert!(run.report_text.is_some());
+        assert_eq!(run.archive_imported, [0], "{:?}", run.archive_outcome);
+        assert!(run.settle_failure.is_empty(), "{:?}", run.settle_failure);
+        let person = f.persona(&launched.name).unwrap().person;
+        assert_eq!(f.spawn.previous_context_archived(person), Ok(()));
     }
 
     /// A run that recorded no session (one launched before spawn chose
