@@ -438,6 +438,54 @@ fn a_file_once_named_by_a_message_meets_its_observation() {
 }
 
 #[test]
+fn created_by_null_or_user_is_only_library_bookkeeping() {
+    let original = project(export(&library()).path()).unwrap();
+    for created_by in [Value::Null, json!({"actor_id": "user-new", "kind": "user"})] {
+        let mut records = library();
+        for record in records.as_array_mut().unwrap() {
+            record["created_by"] = created_by.clone();
+        }
+        let projected = project(export(&records).path()).unwrap();
+        assert_eq!(projected.identity, original.identity);
+        assert_eq!(projected.facts, original.facts);
+        let mut expected = original.summary.clone();
+        if !created_by.is_null() {
+            expected.dropped.insert("created_by.actor_id", 5);
+        }
+        assert_eq!(projected.summary, expected);
+    }
+}
+
+#[test]
+fn created_by_rejects_unknown_members_and_actor_kinds() {
+    for (created_by, diagnostic) in [
+        (
+            json!({"actor_id": "user-x", "kind": "user", "extra": null}),
+            "library created_by has an unknown member \"extra\"",
+        ),
+        (
+            json!({"actor_id": "user-x", "kind": "assistant"}),
+            "library created_by.kind is not \"user\"",
+        ),
+        (
+            json!({"actor_id": "user-x"}),
+            "library created_by has no member \"kind\"",
+        ),
+        (
+            json!({"kind": "user"}),
+            "library created_by has no member \"actor_id\"",
+        ),
+        (json!("user"), "library created_by is not an object"),
+    ] {
+        let mut records = library();
+        // Even a record for an unshipped file is checked before any emission.
+        records[3]["created_by"] = created_by;
+        let error = refused(records);
+        assert!(error.contains(diagnostic), "{error}");
+    }
+}
+
+#[test]
 fn an_unknown_missing_or_unexpected_member_fails_the_unit() {
     let plant = |edit: &dyn Fn(&mut Value)| {
         let mut planted = library();

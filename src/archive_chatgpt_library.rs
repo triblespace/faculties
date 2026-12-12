@@ -14,6 +14,8 @@
 //! are the same for uploads and for generated images, so they tell nothing
 //! apart, and any other value fails the unit: it would be a claim nobody has
 //! read yet. So would an upload origin on a file that is observed here.
+//! The optional `created_by` actor likewise must have kind `user`; its
+//! account id is provider list bookkeeping and says no more about direction.
 //!
 //! What the record states of its file's size and SHA-256 must hold of the
 //! bytes, or the unit fails. Every record is accounted for: observed, named by
@@ -80,6 +82,7 @@ const RECORD: Shape = Shape {
             Opt(&Drop("context_scopes_v2", "access scopes")),
         ),
         ("created_at", Opt(&Drop("created_at", CLOCK))),
+        ("created_by", Opt(&Read)),
         (
             "current_version_number",
             Opt(&Drop("current_version_number", STORE)),
@@ -172,6 +175,14 @@ const VERSION: Shape = Shape {
     ],
 };
 
+const CREATED_BY: Shape = Shape {
+    name: "library created_by",
+    members: &[
+        ("actor_id", Drop("created_by.actor_id", LIST)),
+        ("kind", Is("user")),
+    ],
+};
+
 const PRODUCER: Shape = Shape {
     name: "producer metadata",
     members: &[("upload_origin", Read)],
@@ -190,6 +201,9 @@ fn read_record(value: Bytes, summary: &mut ProjectionSummary) -> Result<Record> 
     let dropped = &mut summary.dropped;
     let mut record = archive_shape::open(&RECORD, value, dropped)?;
     archive_shape::open(&VERSION, record.take("version_provenance")?, dropped)?.finish()?;
+    if let Some(created_by) = record.optional("created_by") {
+        archive_shape::open(&CREATED_BY, created_by, dropped)?.finish()?;
+    }
     let upload_origin = match record.optional("producer_metadata") {
         Some(producer) => {
             let mut producer = archive_shape::open(&PRODUCER, producer, dropped)?;

@@ -80,12 +80,38 @@ enum Command {
         /// Analyze the built-in colony seed rules (`ignite.rules` + `ask_jp.rules`).
         #[arg(long)]
         seed: bool,
+        /// Analyze the built-in automated paper-review Avalanche rules (`paper_review.rules`).
+        #[arg(long)]
+        paper_review: bool,
         /// Pile holding the rules collection when analyzing a pile; defaults to --pile.
         #[arg(long)]
         rules_pile: Option<PathBuf>,
         /// Compute a backward may-dependence slice from this attribute (alias, 32-hex id, or prefix).
         #[arg(long)]
         slice: Option<String>,
+    },
+    /// Scan a paper's tabular source-data deposit (CSV/TSV) and/or GRIM mean checks,
+    /// run the automated paper-review Avalanche rules, and print the findings report.
+    PaperReview {
+        /// Path to a CSV or TSV source-data deposit to scan.
+        #[arg(long)]
+        csv: Option<PathBuf>,
+        /// One or more GRIM checks formatted as `LABEL=MEAN:N:DECIMALS` (or `MEAN:N:DECIMALS`).
+        #[arg(long = "grim", value_name = "SPEC")]
+        grim: Vec<String>,
+        /// Optional paper DOI metadata.
+        #[arg(long)]
+        doi: Option<String>,
+        /// Optional paper title metadata.
+        #[arg(long)]
+        title: Option<String>,
+        /// Publish observations (and install paper-review rules if needed) into a rules collection
+        /// and settle `CollectionDriver` instead of evaluating in memory.
+        #[arg(long)]
+        publish: bool,
+        /// Target pile when `--publish` is set; defaults to `--pile` / `PILE`.
+        #[arg(long)]
+        rules_pile: Option<PathBuf>,
     },
 }
 
@@ -129,19 +155,24 @@ fn execute(cli: Cli, output: &mut Out<'_>) -> Result<()> {
         Command::Analyze {
             files,
             seed,
+            paper_review,
             rules_pile,
             slice,
         } => {
-            if seed && !files.is_empty() {
-                bail!("--seed and --file are mutually exclusive");
+            let modes =
+                usize::from(seed) + usize::from(paper_review) + usize::from(!files.is_empty());
+            if modes > 1 {
+                bail!("--seed, --paper-review, and --file are mutually exclusive");
             }
             let (analysis, labels) = if seed {
                 analyze_seed()?
+            } else if paper_review {
+                crate::paper_review::analyze()?
             } else if !files.is_empty() {
                 analyze_files(&files)?
             } else {
                 let pile = rules_pile.or(cli.pile).context(
-                    "rules analyze requires --file, --seed, or a pile (--rules-pile / --pile / PILE)",
+                    "rules analyze requires --file, --seed, --paper-review, or a pile (--rules-pile / --pile / PILE)",
                 )?;
                 let rules_storage = Storage::new(pile, cli.key);
                 let facts: TribleSet = rules_storage.with_store(|store, signer, runtime| {
@@ -155,6 +186,7 @@ fn execute(cli: Cli, output: &mut Out<'_>) -> Result<()> {
                     Ok(snapshot.collection(root)?.view()?)
                 })?;
                 let mut labels = builtin_labels();
+                labels.extend(crate::paper_review::labels());
                 let analysis = analyze_collection_facts(&facts, &mut labels)?;
                 (analysis, labels)
             };
@@ -162,6 +194,23 @@ fn execute(cli: Cli, output: &mut Out<'_>) -> Result<()> {
             output.text(rendered)?;
             Ok(())
         }
+        Command::PaperReview {
+            csv,
+            grim,
+            doi,
+            title,
+            publish,
+            rules_pile,
+        } => execute_paper_review(
+            csv,
+            grim,
+            doi,
+            title,
+            publish,
+            rules_pile.or(cli.pile),
+            cli.key,
+            output,
+        ),
         Command::Tick {
             rules_pile,
             owner,
@@ -185,6 +234,122 @@ fn execute(cli: Cli, output: &mut Out<'_>) -> Result<()> {
             output,
         ),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_paper_review(
+    csv: Option<PathBuf>,
+    grim_specs: Vec<String>,
+    doi: Option<String>,
+    title: Option<String>,
+    publish: bool,
+    pile: Option<PathBuf>,
+    key: Option<PathBuf>,
+    output: &mut Out<'_>,
+) -> Result<()> {
+    use crate::paper_review::{
+        evaluate_in_memory, program as paper_program, query_outcomes, render_report,
+        rng::ScanConfig, scan_deposit_into_fragment, GrimInput,
+    };
+    use triblespace::core::blob::MemoryBlobStore;
+
+    if csv.is_none() && grim_specs.is_empty() {
+        bail!("rules paper-review requires at least --csv <PATH> or --grim <SPEC>");
+    }
+    let csv_text = match &csv {
+        Some(path) => Some(
+            std::fs::read_to_string(path)
+                .with_context(|| format!("read CSV/TSV deposit {}", path.display()))?,
+        ),
+        None => None,
+    };
+    let mut grim_inputs = Vec::with_capacity(grim_specs.len());
+    for (idx, spec) in grim_specs.iter().enumerate() {
+        let (label, rest) = match spec.split_once('=') {
+            Some((l, r)) => (l.trim().to_owned(), r.trim()),
+            None => (format!("grim_{}", idx + 1), spec.trim()),
+        };
+        let parts: Vec<&str> = rest.split(':').collect();
+        if parts.len() != 3 {
+            bail!("--grim {spec:?} must have format [LABEL=]MEAN:N:DECIMALS");
+        }
+        let reported_mean: f64 = parts[0]
+            .parse()
+            .with_context(|| format!("parse mean in --grim {spec:?}"))?;
+        let sample_size: u64 = parts[1]
+            .parse()
+            .with_context(|| format!("parse N in --grim {spec:?}"))?;
+        let decimals: u32 = parts[2]
+            .parse()
+            .with_context(|| format!("parse decimals in --grim {spec:?}"))?;
+        grim_inputs.push(GrimInput {
+            label,
+            reported_mean,
+            sample_size,
+            decimals,
+            items_per_score: 1,
+        });
+    }
+
+    let config = ScanConfig::default();
+    if !publish {
+        let mut blobs = MemoryBlobStore::new();
+        let (obs_frag, report) = scan_deposit_into_fragment(
+            &mut blobs,
+            None,
+            None,
+            doi.as_deref(),
+            title.as_deref(),
+            csv_text.as_deref(),
+            &grim_inputs,
+            &config,
+        )?;
+        let (_, outcomes) = evaluate_in_memory(&obs_frag.into_facts())?;
+        output.text(render_report(&report, &outcomes))?;
+        return Ok(());
+    }
+
+    let pile_path =
+        pile.context("rules paper-review --publish requires --rules-pile / --pile / PILE")?;
+    let storage = Storage::new(pile_path, key);
+    let rendered = storage.with_store(|store, signer, runtime| {
+        let root = storage.open_collection_write(
+            store,
+            RULES_SCOPE_ID,
+            signer.verifying_key(),
+            runtime,
+        )?;
+        let (obs_frag, report) = scan_deposit_into_fragment(
+            store,
+            None,
+            None,
+            doi.as_deref(),
+            title.as_deref(),
+            csv_text.as_deref(),
+            &grim_inputs,
+            &config,
+        )?;
+        store.commit(root, signer, paper_program()?)?;
+        store.commit(root, signer, obs_frag)?;
+        store.flush()?;
+        let mut driver = CollectionDriver::new(
+            root,
+            ENVIRONMENT_ANCHOR,
+            signer.clone(),
+            Bounds {
+                firings: 256,
+                chunk: 32,
+                time: Duration::from_secs(5),
+            },
+        );
+        let _ = settle(&mut driver, store, 16)?;
+        let snap = store.snapshot()?;
+        let facts: TribleSet = snap.collection(root)?.view()?;
+        let outcomes = query_outcomes(&facts);
+        Ok(render_report(&report, &outcomes))
+    })?;
+    output.text(rendered)?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

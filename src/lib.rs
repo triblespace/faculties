@@ -100,6 +100,7 @@ pub mod nomic;
 mod organ_client;
 pub mod orient;
 pub mod out;
+pub mod paper_review;
 pub mod patience;
 #[cfg(any(feature = "wemm", test))]
 pub mod pile_watch;
