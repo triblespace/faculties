@@ -1323,6 +1323,16 @@ fn lived(view: &RunView) -> Option<String> {
     match bound {
         Some(bytes) => Some(format!("a settlement bound {bytes} bytes of it")),
         None if view.limit_ended => Some("the provider recorded a capacity end".to_owned()),
+        // A Claude report settled before such reports were no reply may
+        // still be only init and SessionStart hook events (claude_feed::said_nothing).
+        None if view.provider.iter().any(|p| p == Provider::Claude.name())
+            && view
+                .report_text
+                .as_deref()
+                .is_some_and(super::claude_feed::said_nothing) =>
+        {
+            None
+        }
         None => (!view.report.is_empty()).then(|| "it replied".to_owned()),
     }
 }
@@ -4897,7 +4907,10 @@ impl Spawn {
             return Some(raw());
         }
         let Some(result) = cover::claude_result(bytes, model) else {
-            return Some(raw());
+            // Events that say nothing (it ended before its first turn) are
+            // no reply; anything else is kept as the evidence it is.
+            let text = raw();
+            return (!super::claude_feed::said_nothing(&text)).then_some(text);
         };
         reported.context_window = result.context_window;
         reported.first_call_input_tokens = result

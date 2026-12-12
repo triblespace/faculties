@@ -258,6 +258,33 @@ pub fn last_result(report: &str) -> Option<serde_json::Value> {
         .find(|value| value["type"] == "result")
 }
 
+/// The report is stream-json from a run that ended before its first turn:
+/// every line is a `system` event claude writes before any turn, its `init`
+/// or a SessionStart hook's start and response. A fed start
+/// (session 18cb98ae, 12 Dec 2026) left only its two SessionStart hook
+/// events. Anything else (plain text, a crash, a turn's event, a partial
+/// `stream_event`, an event of a type not named here) is not this: it is
+/// the evidence of what happened, and kept.
+pub fn said_nothing(report: &str) -> bool {
+    let mut events = 0;
+    for line in report.lines().filter(|line| !line.trim().is_empty()) {
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
+            return false;
+        };
+        let before_a_turn = event["type"] == "system"
+            && match event["subtype"].as_str() {
+                Some("init") => true,
+                Some("hook_started" | "hook_response") => event["hook_event"] == "SessionStart",
+                _ => false,
+            };
+        if !before_a_turn {
+            return false;
+        }
+        events += 1;
+    }
+    events > 0
+}
+
 /// The transcript's length now: where what is written after a write starts.
 /// 0 when there is none yet.
 pub fn transcript_len(transcript: Option<&Path>) -> u64 {
@@ -381,6 +408,42 @@ mod tests {
     use super::*;
 
     const SESSION: &str = "11111111-2222-4333-8444-555555555555";
+
+    #[test]
+    fn only_init_and_session_start_hooks_say_nothing() {
+        let hook = |subtype: &str, event: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"system","subtype":subtype,
+                    "hook_event":event,"session_id":SESSION})
+            )
+        };
+        let hooks = hook("hook_started", "SessionStart") + &hook("hook_response", "SessionStart");
+        assert!(said_nothing(&hooks));
+        assert!(said_nothing(&(hooks.clone() + &init())));
+        // Any of a turn, or its end, is something said.
+        assert!(!said_nothing(&(hooks.clone() + &assistant(5))));
+        assert!(!said_nothing(&(hooks.clone() + &result(100))));
+        let user = serde_json::json!({"type":"user","message":{"content":"x"}});
+        assert!(!said_nothing(&format!("{hooks}{user}\n")));
+        // A partial message, a hook inside a turn, another system event, an
+        // event of a type not named: evidence, kept (Astra's review).
+        let partial = serde_json::json!({"type":"stream_event","event":{"type":"content_block_delta",
+            "delta":{"type":"text_delta","text":"half a reply"}}});
+        assert!(!said_nothing(&format!("{hooks}{partial}\n")));
+        assert!(!said_nothing(
+            &(hooks.clone() + &hook("hook_started", "UserPromptSubmit"))
+        ));
+        let other = serde_json::json!({"type":"system","subtype":"compact_boundary"});
+        assert!(!said_nothing(&format!("{hooks}{other}\n")));
+        assert!(!said_nothing(&(hooks.clone() + "{\"type\":\"foo\"}\n")));
+        // Bytes that are not all events are evidence, kept as they are.
+        assert!(!said_nothing(&(hooks.clone() + "Error: crashed\n")));
+        assert!(!said_nothing(&(hooks + "{\"no_type\":1}\n")));
+        assert!(!said_nothing("plain words\n"));
+        assert!(!said_nothing(""));
+        assert!(!said_nothing("\n  \n"));
+    }
 
     fn init() -> String {
         format!(
