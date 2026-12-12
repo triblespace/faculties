@@ -16,8 +16,13 @@ use super::Exit;
 /// The bound terminal result is the evidence, not the exit code: an unfed
 /// Claude exits 1 after it, and a fed one exits when its feeder closes its
 /// input after the error result, with whatever code the CLI then chooses.
-pub(super) fn claude_context_limit(result: &[u8], launch_session: &str, exit: &Exit) -> bool {
-    if !ended_by_itself(exit) {
+pub(super) fn claude_context_limit(
+    result: &[u8],
+    launch_session: &str,
+    exit: &Exit,
+    stopped: bool,
+) -> bool {
+    if !its_result_stands(exit, stopped) {
         return false;
     }
     // A fed run's report is a stream of events: its last result is read.
@@ -41,6 +46,16 @@ pub(super) fn ended_by_itself(exit: &Exit) -> bool {
         && exit.result.as_deref() != Some(super::TIMEOUT_RESULT)
 }
 
+/// Its last result says how its last turn ended: it exited of itself
+/// ([`ended_by_itself`]), or its feeder had it stopped (`stopped`,
+/// [`super::TAG_STOPPED_UNEXITED_RUN`]) because it had not exited after its
+/// input closed. A feeder closes a Claude's input only after a turn's
+/// result, so that result came before the stop, and the stop's signal or
+/// code is the stop's, not the agent's. Never its runtime limit.
+pub(super) fn its_result_stands(exit: &Exit, stopped: bool) -> bool {
+    ended_by_itself(exit) || (stopped && exit.result.as_deref() != Some(super::TIMEOUT_RESULT))
+}
+
 /// Typed provider-level error from Claude Code's bound JSON terminal result
 /// (quota/rate limit, login/auth expired, API/service outage). Never matches
 /// `prompt_too_long` (context limit) or local/hook/task failures.
@@ -48,8 +63,9 @@ pub(super) fn claude_provider_error(
     result: &[u8],
     launch_session: &str,
     exit: &Exit,
+    stopped: bool,
 ) -> Option<String> {
-    if !ended_by_itself(exit) {
+    if !its_result_stands(exit, stopped) {
         return None;
     }
     let value = super::claude_feed::last_result(std::str::from_utf8(result).ok()?)?;
@@ -352,7 +368,7 @@ mod tests {
         });
         let exit = Exit::from_systemd("exited", "1", "exit-code");
         let qualifies = |value: &serde_json::Value, exit: &Exit| {
-            claude_context_limit(value.to_string().as_bytes(), SESSION, exit)
+            claude_context_limit(value.to_string().as_bytes(), SESSION, exit, false)
         };
         assert!(qualifies(&result, &exit));
         assert!(!qualifies(
@@ -387,7 +403,58 @@ mod tests {
         assert!(!qualifies(&result, &exit));
         result.as_object_mut().unwrap().remove("terminal_reason");
         assert!(!qualifies(&result, &exit));
-        assert!(!claude_context_limit(b"prompt is too long", SESSION, &exit));
+        assert!(!claude_context_limit(
+            b"prompt is too long",
+            SESSION,
+            &exit,
+            false
+        ));
+    }
+
+    /// luzuv's open item: a Claude whose feeder closed its input after an
+    /// error result, and had it stopped when it did not exit. The stop's
+    /// signal is not the agent's end; the bound result before it is. Its
+    /// runtime limit, or a signal no feeder asked for, still reads nothing.
+    #[test]
+    fn a_claude_its_feeder_stopped_is_judged_by_its_result() {
+        let result = |reason: &str| {
+            json!({"type": "result", "is_error": true, "terminal_reason": reason,
+                "session_id": SESSION})
+            .to_string()
+        };
+        let signal = Exit::from_systemd("killed", "TERM", "signal");
+        let timeout = Exit::from_systemd("killed", "TERM", "timeout");
+        let limit = result("prompt_too_long");
+        let rate = result("rate_limit");
+        assert!(claude_context_limit(
+            limit.as_bytes(),
+            SESSION,
+            &signal,
+            true
+        ));
+        assert!(!claude_context_limit(
+            limit.as_bytes(),
+            SESSION,
+            &signal,
+            false
+        ));
+        assert!(!claude_context_limit(
+            limit.as_bytes(),
+            SESSION,
+            &timeout,
+            true
+        ));
+        assert_eq!(
+            claude_provider_error(rate.as_bytes(), SESSION, &signal, true).as_deref(),
+            Some("claude rate_limit")
+        );
+        assert!(claude_provider_error(rate.as_bytes(), SESSION, &signal, false).is_none());
+        assert!(claude_provider_error(rate.as_bytes(), SESSION, &timeout, true).is_none());
+        // Still only its own session's result.
+        let peer = json!({"type": "result", "is_error": true, "terminal_reason": "rate_limit",
+            "session_id": PEER})
+        .to_string();
+        assert!(claude_provider_error(peer.as_bytes(), SESSION, &signal, true).is_none());
     }
 
     fn rollout(home: &Path, id: &str, session: &str, source: serde_json::Value) -> PathBuf {
@@ -480,7 +547,7 @@ mod tests {
                 "type": "result", "subtype": "success", "is_error": is_error,
                 "terminal_reason": reason, "session_id": SESSION
             });
-            claude_provider_error(v.to_string().as_bytes(), SESSION, &exit)
+            claude_provider_error(v.to_string().as_bytes(), SESSION, &exit, false)
         };
         assert_eq!(
             claude("rate_limit", true).as_deref(),
@@ -502,11 +569,13 @@ mod tests {
             "session_id": SESSION});
         let clean = Exit::from_systemd("exited", "0", "success");
         assert_eq!(
-            claude_provider_error(v.to_string().as_bytes(), SESSION, &clean).as_deref(),
+            claude_provider_error(v.to_string().as_bytes(), SESSION, &clean, false).as_deref(),
             Some("claude overloaded")
         );
         let stopped = Exit::from_systemd("killed", "TERM", "signal");
-        assert!(claude_provider_error(v.to_string().as_bytes(), SESSION, &stopped).is_none());
+        assert!(
+            claude_provider_error(v.to_string().as_bytes(), SESSION, &stopped, false).is_none()
+        );
 
         let event = |payload| format!("{}\n", json!({"type": "event_msg", "payload": payload}));
         let started = event(json!({"type": "task_started", "turn_id": ROLLOUT}));

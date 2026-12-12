@@ -274,9 +274,15 @@ pub fn transcript_len(transcript: Option<&Path>) -> u64 {
 /// assistant line a failed API call leaves (`isApiErrorMessage`) is no
 /// answer.
 pub fn presented(transcript: &Path, from: u64, nonce: &str) -> Result<bool> {
+    Ok(presented_at(transcript, from, nonce)?.is_some())
+}
+
+/// [`presented`], and where: the byte at which the line that presented
+/// `nonce` starts, once an answer follows it.
+pub fn presented_at(transcript: &Path, from: u64, nonce: &str) -> Result<Option<u64>> {
     let mut file = match std::fs::File::open(transcript) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("open {}", transcript.display())),
     };
     file.seek(std::io::SeekFrom::Start(from))?;
@@ -284,11 +290,14 @@ pub fn presented(transcript: &Path, from: u64, nonce: &str) -> Result<bool> {
     std::io::BufReader::new(file)
         .read_to_string(&mut text)
         .with_context(|| format!("read {}", transcript.display()))?;
-    let mut seen = false;
+    let mut seen = None;
     // Only whole lines: the last one may still be written.
     let whole = text.rfind('\n').map_or("", |end| &text[..end]);
-    for line in whole.lines() {
-        if !line.contains(if seen { "assistant" } else { nonce }) {
+    let mut at = from;
+    for line in whole.split('\n') {
+        let start = at;
+        at += line.len() as u64 + 1;
+        if !line.contains(if seen.is_some() { "assistant" } else { nonce }) {
             continue;
         }
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -297,12 +306,12 @@ pub fn presented(transcript: &Path, from: u64, nonce: &str) -> Result<bool> {
         if value["isSidechain"] == true {
             continue;
         }
-        if seen {
+        if seen.is_some() {
             if value["type"] == "assistant" && value["isApiErrorMessage"] != true {
-                return Ok(true);
+                return Ok(seen);
             }
         } else {
-            seen = match value["type"].as_str() {
+            let holds = match value["type"].as_str() {
                 Some("user") => texts_hold(&value["message"]["content"], nonce),
                 Some("attachment") => {
                     value["attachment"]["type"] == "queued_command"
@@ -313,9 +322,43 @@ pub fn presented(transcript: &Path, from: u64, nonce: &str) -> Result<bool> {
                 }
                 _ => false,
             };
+            seen = holds.then_some(start);
         }
     }
-    Ok(false)
+    Ok(None)
+}
+
+/// The transcript of Claude session `session` among `projects` (a
+/// `~/.claude/projects`): `<project>/<session>.jsonl`, in whichever project
+/// directory the CLI chose. None when there is none yet, or the session is
+/// not a plain name.
+pub fn session_file(projects: &Path, session: &str) -> Option<PathBuf> {
+    if !super::agy::plain_id(session) {
+        return None;
+    }
+    std::fs::read_dir(projects)
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path().join(format!("{session}.jsonl")))
+        .find(|path| path.is_file())
+}
+
+/// What one line of a fed Claude's report says of its start, in the terms
+/// an agy `init` is read in ([`super::agy::stream_start`]): its `system`
+/// `init` names its session, which is the conversation the node binds.
+pub(crate) fn stream_start(line: &[u8]) -> super::agy::StreamStart {
+    use super::agy::StreamStart;
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
+        return StreamStart::Other;
+    };
+    match value["type"].as_str() {
+        Some("system") if value["subtype"] == "init" => match value["session_id"].as_str() {
+            Some(session) if super::agy::plain_id(session) => StreamStart::Init(session.to_owned()),
+            _ => StreamStart::Unnamed,
+        },
+        Some("result") => StreamStart::Result,
+        _ => StreamStart::Other,
+    }
 }
 
 /// Whether message content (a string, or blocks) holds `nonce` in a text

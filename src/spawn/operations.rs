@@ -2093,6 +2093,9 @@ const INIT_READ_LIMIT: usize = 1 << 20;
 /// is read whole on a later read.
 struct InitReader {
     path: PathBuf,
+    /// Whose `init` it reads: agy's, or Claude's
+    /// ([`super::claude_feed::stream_start`]).
+    provider: Provider,
     /// The file opened, and its device and inode.
     file: Option<(std::fs::File, (u64, u64))>,
     buffer: Vec<u8>,
@@ -2102,9 +2105,10 @@ struct InitReader {
 }
 
 impl InitReader {
-    fn new(path: PathBuf) -> Self {
+    fn new(path: PathBuf, provider: Provider) -> Self {
         Self {
             path,
+            provider,
             file: None,
             buffer: Vec::new(),
             scanned: 0,
@@ -2165,15 +2169,23 @@ impl InitReader {
         {
             let line = &self.buffer[self.scanned..self.scanned + end];
             self.scanned += end + 1;
-            match super::agy::stream_start(line) {
+            let start = match self.provider {
+                Provider::Claude => super::claude_feed::stream_start(line),
+                _ => super::agy::stream_start(line),
+            };
+            match start {
                 super::agy::StreamStart::Init(conversation) => {
                     return InitRead::Named(conversation)
                 }
                 super::agy::StreamStart::Unnamed => {
-                    return InitRead::Never("agy's init event names no usable conversation".into())
+                    return InitRead::Never(
+                        "the agent's init event names no usable conversation".into(),
+                    )
                 }
                 super::agy::StreamStart::Result => {
-                    return InitRead::Never("a turn ended before agy named its conversation".into())
+                    return InitRead::Never(
+                        "a turn ended before the agent named its conversation".into(),
+                    )
                 }
                 super::agy::StreamStart::Other => {}
             }
@@ -4129,6 +4141,7 @@ impl Spawn {
                     workdir: workdir.clone(),
                     log: log_path.clone(),
                     fed,
+                    provider,
                     grace: INPUT_CLOSED_GRACE,
                     memory_max: launch.memory_max.clone(),
                 })
@@ -4326,8 +4339,15 @@ impl Spawn {
         };
         let claude_session = claude_session_for(run);
         let claude_locator = format!("session/{claude_session}");
-        let (already_ended, earlier_message, local, agent, resumed_at, bound_claude_session) =
-            self.observe(|facts, reader| {
+        let (
+            already_ended,
+            earlier_message,
+            local,
+            agent,
+            resumed_at,
+            bound_claude_session,
+            stopped_unexited,
+        ) = self.observe(|facts, reader| {
                 Ok((
                 find!(at: IntervalValue, pattern!(facts, [{ run @ metadata::finished_at: ?at }]))
                     .next()
@@ -4353,6 +4373,9 @@ impl Spawn {
                 exists!(pattern!(facts, [{ run @
                     crate::schemas::blockdag::source_projection::source_locator: claude_locator.as_str(),
                 }])),
+                // Its feeder had it stopped after its input closed: the
+                // tag comes before the stop.
+                exists!(pattern!(facts, [{ run @ metadata::tag: TAG_STOPPED_UNEXITED_RUN }])),
             ))
             })?;
         let (agent, agent_model) = agent;
@@ -4421,7 +4444,12 @@ impl Spawn {
                     Ok(bytes) => {
                         claude_capacity = agent.as_deref() == Some(Provider::Claude.name())
                             && bound_claude_session
-                            && hosted::claude_context_limit(&bytes, &claude_session, &request.exit);
+                            && hosted::claude_context_limit(
+                                &bytes,
+                                &claude_session,
+                                &request.exit,
+                                stopped_unexited,
+                            );
                         if !claude_capacity
                             && agent.as_deref() == Some(Provider::Claude.name())
                             && bound_claude_session
@@ -4430,6 +4458,7 @@ impl Spawn {
                                 &bytes,
                                 &claude_session,
                                 &request.exit,
+                                stopped_unexited,
                             );
                         }
                         let report = self.read_report(
@@ -4922,15 +4951,7 @@ impl Spawn {
 
     /// A claude session's transcript: `<projects>/<any project>/<session>.jsonl`.
     fn claude_session_file(&self, session: &str) -> Option<PathBuf> {
-        if session.is_empty() || session.contains(['/', '.']) {
-            return None;
-        }
-        let projects = self.launch.claude_projects.as_ref()?;
-        std::fs::read_dir(projects)
-            .ok()?
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path().join(format!("{session}.jsonl")))
-            .find(|path| path.is_file())
+        super::claude_feed::session_file(self.launch.claude_projects.as_ref()?, session)
     }
 
     /// Every spawn, by name, over every foundation or refused.
@@ -6107,14 +6128,6 @@ impl Spawn {
         let prompt = std::fs::read_to_string(&prompt_path)
             .with_context(|| format!("read {}", prompt_path.display()))?;
         let claude = request.provider == Provider::Claude;
-        if claude && request.claimed {
-            // The node's delivery judges agy transcripts only: a claimed
-            // Claude is not fed until it reads Claude's.
-            bail!(
-                "zooid feed {}: claimed delivery to a Claude agent is not supported yet",
-                request.name
-            );
-        }
         if !send_as(request.provider, out, &prompt) {
             return Ok(FeedEnd::AgentGone);
         }
@@ -6138,7 +6151,7 @@ impl Spawn {
         let mut in_custody = false;
         // Only a claimed feeder with an observer reads its run's report.
         let mut init = (handoff.is_some() && observe.is_some())
-            .then(|| InitReader::new(self.launch.file(&request.name, "report")));
+            .then(|| InitReader::new(self.launch.file(&request.name, "report"), request.provider));
         let mut started = None;
         let mut round = 0u64;
         loop {
@@ -6174,14 +6187,13 @@ impl Spawn {
                 if let (Some(handoff), true, Some(reader), Some(observe)) =
                     (&handoff, in_custody, init.as_mut(), observe.as_deref_mut())
                 {
-                    if !stopping()
-                        && self.observe_init(
-                            request,
-                            handoff,
-                            reader,
-                            continued.as_deref(),
-                            observe,
-                        )
+                    // A Claude run's conversation is its own session, which
+                    // its launch chose.
+                    let expected = match &claude {
+                        Some(claude) => Some(claude.session.as_str()),
+                        None => continued.as_deref(),
+                    };
+                    if !stopping() && self.observe_init(request, handoff, reader, expected, observe)
                     {
                         init = None;
                     }
@@ -6224,7 +6236,14 @@ impl Spawn {
                         request.name
                     ),
                 }
-                if let Some(handoff) = &handoff {
+                if let (Some(handoff), Some(claude)) = (&handoff, claude.as_mut()) {
+                    // The node delivers to a Claude, judged by its session's
+                    // transcript ([`super::handoff::claude_turn`]).
+                    if let Some(end) = self.feed_claimed_claude(request, handoff, claude, out) {
+                        end_custody();
+                        return Ok(end);
+                    }
+                } else if let Some(handoff) = &handoff {
                     // The node delivers: an offer goes in only between turns.
                     let mut gone = false;
                     if let Err(error) =
@@ -6466,6 +6485,78 @@ impl Spawn {
         Ok(None)
     }
 
+    /// One read of a claimed fed Claude: the node delivers, and its lookup
+    /// judges what was presented ([`super::handoff::claude_turn`]); this
+    /// feeder reads no news and settles nothing. Its turns are read from its
+    /// report, and the sidecar is stamped idle or not from them, since a fed
+    /// Claude has no Stop hook. Between turns, a failed turn or a context
+    /// past its share ends the feeder, as unclaimed. Otherwise the offer
+    /// prepared for the run, if any, goes in as one event, with where its
+    /// session's transcript stood just before: one in flight at a time, as
+    /// the sidecar holds one. `Some` is the feeder's end; the caller ends
+    /// the run's custody.
+    fn feed_claimed_claude(
+        &self,
+        request: &FeedRequest,
+        handoff: &super::handoff::Handoff,
+        claude: &mut ClaudeFeed,
+        out: &mut dyn std::io::Write,
+    ) -> Option<FeedEnd> {
+        let (name, run) = (&request.name, request.run);
+        let turns = match claude.report.advance() {
+            Ok(turns) => turns.clone(),
+            Err(error) => {
+                eprintln!("zooid feed {name}: reading the run's report failed: {error:#}");
+                return None;
+            }
+        };
+        let idle = turns.idle_since(claude.written_at);
+        if let Err(error) = handoff.stopped(run, idle) {
+            eprintln!("zooid feed {name}: stamping whether its agent is idle failed: {error:#}");
+            return None;
+        }
+        if !idle {
+            return None;
+        }
+        if turns.failed {
+            eprintln!(
+                "zooid feed {name}: its turn ended in an error result; its input closes, so it \
+                 ends as an unfed run does"
+            );
+            return Some(FeedEnd::TurnFailed);
+        }
+        if turns.over(request.context_percent) {
+            if let Err(error) = self.record_claude_end(run, &turns, request.context_percent) {
+                eprintln!(
+                    "zooid feed {name}: recording the context's end failed: {error:#}; its \
+                     input stays open, and the next read tries again"
+                );
+                return None;
+            }
+            return Some(FeedEnd::ContextOver);
+        }
+        let from = super::claude_feed::transcript_len(
+            self.claude_session_file(&claude.session).as_deref(),
+        );
+        let written_at = claude.report.position();
+        let mut gone = false;
+        match handoff.hand_off_from(run, from, |text| {
+            if send_as(Provider::Claude, out, text) {
+                Ok(())
+            } else {
+                gone = true;
+                bail!("the agent's input closed")
+            }
+        }) {
+            Ok(true) => claude.written_at = written_at,
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("zooid feed {name}: handing an offer to the agent failed: {error:#}")
+            }
+        }
+        gone.then_some(FeedEnd::AgentGone)
+    }
+
     /// Record on `run` where a fed Claude's context ended: the last call's
     /// context and the share of the window it was past
     /// ([`attrs::life_occupancy`], [`attrs::life_limit`]), and a compaction
@@ -6524,7 +6615,7 @@ impl Spawn {
             if conversation != expected {
                 eprintln!(
                     "zooid feed {name}: run {run:x} continues conversation {expected}, but its \
-                     agy named {conversation}; it is left unbound"
+                     agent named {conversation}; it is left unbound"
                 );
                 return true;
             }
@@ -7894,7 +7985,9 @@ pub fn ended_by_its_limit(run: &RunView) -> bool {
 /// measured.
 pub fn stopped_at_its_limit(run: &RunView) -> bool {
     run.stopped_unexited
-        && (!has_hosted_capacity_adapter(run) || fed_claude_end(run))
+        && (!has_hosted_capacity_adapter(run)
+            || fed_claude_end(run)
+            || (is_claude(run) && run.limit_ended))
         && reached_its_limit(run).is_ok()
 }
 
@@ -7976,12 +8069,13 @@ fn is_claude(run: &RunView) -> bool {
 /// failed call ([`is_provider_failure`]). Claude's code is not evidence: its
 /// settlement read its bound terminal result, and a fed Claude exits when its
 /// feeder closes its input after that result, with the code the CLI chooses
-/// ([`hosted::ended_by_itself`]). For Claude any exit of its own counts; a
-/// signal or the runtime limit never does.
+/// ([`hosted::ended_by_itself`]). For Claude any exit of its own counts, and
+/// so does its feeder's stop after its input closed, signal or not
+/// ([`hosted::its_result_stands`]); another signal or the runtime limit
+/// never does.
 fn hosted_end_exit(run: &RunView) -> bool {
     if is_claude(run) {
-        run.exit_code.len() == 1
-            && run.signal.is_empty()
+        (run.stopped_unexited || (run.exit_code.len() == 1 && run.signal.is_empty()))
             && !run
                 .result
                 .iter()
@@ -8043,8 +8137,11 @@ fn provider_error_rollover(
     at: usize,
 ) -> Option<(Provider, String, Vec<Provider>)> {
     let context = &view.runs[at];
+    // A Claude its feeder stopped after its error result ended by that
+    // error: the signal is the stop's ([`hosted::its_result_stands`]).
+    let stop_only = context.stopped_unexited && is_claude(context);
     if !context.provider_error_ended
-        || !context.signal.is_empty()
+        || (!context.signal.is_empty() && !stop_only)
         || context
             .result
             .iter()

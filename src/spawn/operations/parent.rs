@@ -65,6 +65,9 @@ pub struct ChildSpec {
     /// The node holds the child's input and drives the claimed feeder on it
     /// ([`Self::feed_request`]); otherwise its input is `/dev/null`.
     pub fed: bool,
+    /// The agent fed, which its claimed feeder writes for and judges
+    /// ([`Self::feed_request`]).
+    pub provider: Provider,
     /// How long the node waits for the child once the feeder has closed its
     /// input before it ends the child.
     pub grace: Duration,
@@ -105,8 +108,7 @@ impl ChildSpec {
             interval,
             rounds: None,
             claimed: true,
-            // Only agy is fed under a node ([`Spawn::run`]).
-            provider: Provider::Agy,
+            provider: self.provider,
             context_percent: super::super::claude_feed::DEFAULT_CONTEXT_PERCENT,
         }
     }
