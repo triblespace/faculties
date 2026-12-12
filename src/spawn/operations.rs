@@ -1177,7 +1177,7 @@ pub struct RunRequest {
 /// Who a launch makes the zooid: the name it is given instead of the one
 /// its brief hashes to, and whether it asked to be resident. The default
 /// asks neither.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ZooidWish {
     /// `--name`: the name of a zooid that has none stored yet. One that has
     /// a name keeps it; a different one refuses.

@@ -115,6 +115,15 @@ enum Command {
         /// ($ZOOID_WORKDIR_ROOT, else $HOME).
         #[arg(long, value_name = "RELATIVE")]
         relative_workdir: Option<String>,
+        /// The cover's wished share of the worker's context window, in
+        /// percent, on the declaration (e.g. 75). A realising host uses it
+        /// when `realise` names no cover of its own.
+        #[arg(long, value_name = "PERCENT")]
+        cover: Option<f64>,
+        /// The worker model's context window in tokens, on the declaration,
+        /// before any other source. Only used with --cover.
+        #[arg(long, value_name = "TOKENS", requires = "cover")]
+        window: Option<u64>,
         /// Submit one due turn under the declaration standing after this
         /// spawn: an occurrence for this slot (e.g.
         /// nightly-care/wiki/2026-12-02). The same slot again writes nothing
@@ -976,6 +985,8 @@ pub fn run() -> Result<()> {
                 provider,
                 effort,
                 relative_workdir,
+                cover,
+                window,
                 slot,
                 slot_workdir,
             } => {
@@ -996,6 +1007,10 @@ pub fn run() -> Result<()> {
                             provider: provider.as_deref().map(Provider::parse).transpose()?,
                             effort,
                             relative_workdir,
+                        },
+                        cover: CoverWish {
+                            percent: cover,
+                            window,
                         },
                     },
                     spawner: spawner_or_persona(spawner)?,
@@ -1066,6 +1081,7 @@ pub fn run() -> Result<()> {
                         model_label,
                         reason: why,
                         launch: Default::default(),
+                        cover: CoverWish::default(),
                     },
                     spawner: spawner_or_persona(spawner)?,
                 })?;

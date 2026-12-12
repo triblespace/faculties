@@ -97,6 +97,8 @@ pub struct DeclarationFacts {
     /// How its contexts start where a harness starts them: provider,
     /// effort, portable working directory. In its core.
     pub launch: LaunchWish,
+    /// The cover share and window its contexts ask for. In its core.
+    pub cover: super::CoverWish,
     /// Who recorded it. Like everything below, an annotation.
     pub author: Option<Id>,
     pub declared_at: Option<IntervalValue>,
@@ -127,6 +129,8 @@ pub fn declaration_fragment(declaration: &DeclarationFacts) -> (Fragment, Id) {
         attrs::provider?: handle(&provider),
         attrs::effort?: handle(&launch.effort),
         attrs::relative_workdir?: handle(&launch.relative_workdir),
+        attrs::cover_percent?: declaration.cover.percent,
+        attrs::window?: declaration.cover.window,
     };
     let id = core.root().expect("a declaration has one intrinsic root");
     let mut fragment = Fragment::empty();
@@ -220,7 +224,7 @@ pub(super) fn since_rest<P: TriblePattern>(facts: &P, head: Id) -> BTreeSet<Id> 
 
 /// One declaration as an observation holds it. Every field is a list, for a
 /// merge can hold several values and a partial replica none.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Declaration {
     pub id: Id,
     pub zooid: Vec<Id>,
@@ -234,6 +238,10 @@ pub struct Declaration {
     pub provider: Vec<String>,
     pub effort: Vec<String>,
     pub relative_workdir: Vec<String>,
+    /// The cover share and context window it asks for (from 2026-12-12;
+    /// older declarations ask none).
+    pub cover_percent: Vec<f64>,
+    pub window: Vec<u64>,
     pub author: Vec<Id>,
     pub declared_at: Vec<IntervalValue>,
     pub host_label: Vec<String>,
@@ -277,15 +285,51 @@ impl Declaration {
         }
     }
 
-    /// Whether this says exactly that place, that bound model and that
-    /// launch.
-    fn says(&self, place: Place, model_spec: Option<Id>, launch: &LaunchWish) -> bool {
+    /// Whether this says exactly that place, that bound model, that launch
+    /// and that cover wish.
+    fn says(
+        &self,
+        place: Place,
+        model_spec: Option<Id>,
+        launch: &LaunchWish,
+        cover: &super::CoverWish,
+    ) -> bool {
         let one = |value: &Option<String>| value.iter().cloned().collect::<Vec<_>>();
         self.single_place().is_ok_and(|own| own == place)
             && self.model_spec == model_spec.into_iter().collect::<Vec<_>>()
             && self.provider == one(&launch.provider.map(|p| p.name().to_owned()))
             && self.effort == one(&launch.effort)
             && self.relative_workdir == one(&launch.relative_workdir)
+            && self
+                .cover_percent
+                .iter()
+                .map(|percent| percent.to_bits())
+                .eq(cover.percent.iter().map(|percent| percent.to_bits()))
+            && self.window == cover.window.into_iter().collect::<Vec<_>>()
+    }
+
+    /// The cover wish it asks for, at most one value each: several values of
+    /// one field (a merge of two writers) are an error saying which.
+    pub fn cover(&self) -> Result<super::CoverWish> {
+        let percent = match self.cover_percent.as_slice() {
+            [] => None,
+            [percent] => Some(*percent),
+            several => bail!(
+                "declaration {:x} asks for {} cover percents",
+                self.id,
+                several.len()
+            ),
+        };
+        let window = match self.window.as_slice() {
+            [] => None,
+            [window] => Some(*window),
+            several => bail!(
+                "declaration {:x} asks for {} context windows",
+                self.id,
+                several.len()
+            ),
+        };
+        Ok(super::CoverWish { percent, window })
     }
 
     /// The launch it asks for, one value each: several values of one field
@@ -358,6 +402,12 @@ pub(super) fn declaration_view<R: BlobStoreGet + ?Sized>(
             find!(text: TextHandle, pattern!(facts, [{ id @ attrs::relative_workdir: ?text }]))
                 .collect(),
         ),
+        cover_percent: find!(
+            percent: f64,
+            pattern!(facts, [{ id @ attrs::cover_percent: ?percent }])
+        )
+        .collect(),
+        window: find!(window: u64, pattern!(facts, [{ id @ attrs::window: ?window }])).collect(),
         author: find!(who: Id, pattern!(facts, [{ id @ archive_attrs::author: ?who }])).collect(),
         declared_at: find!(
             at: IntervalValue,
@@ -381,7 +431,7 @@ pub(super) fn declaration_view<R: BlobStoreGet + ?Sized>(
 }
 
 /// A zooid's declarations as a view holds them.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Declared {
     /// What it declares now.
     pub heads: Vec<Declaration>,
@@ -453,6 +503,19 @@ impl Declared {
                 if !values.is_empty() {
                     writeln!(out, "  asks {what}: {}", join(values)).unwrap();
                 }
+            }
+            if !head.cover_percent.is_empty() {
+                let percents: Vec<String> = head
+                    .cover_percent
+                    .iter()
+                    .map(|percent| format!("{percent}%"))
+                    .collect();
+                writeln!(out, "  asks cover: {}", join(&percents)).unwrap();
+            }
+            if !head.window.is_empty() {
+                let windows: Vec<String> =
+                    head.window.iter().map(|window| window.to_string()).collect();
+                writeln!(out, "  asks window: {}", join(&windows)).unwrap();
             }
             for why in &head.reason {
                 writeln!(out, "  why: {why}").unwrap();
@@ -527,7 +590,7 @@ impl Placement {
 }
 
 /// One declared zooid, its heads, and what follows from them on a host.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DeclaredZooid {
     pub zooid: Id,
     /// Every stored name here, sorted.
@@ -870,13 +933,15 @@ impl Despawning {
 /// How a declaration says the zooid lives, beside its place: the model it
 /// binds, a label to show, and why. The default binds nothing and leaves
 /// the choice to the node.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct DeclareWish {
     pub model_spec: Option<Id>,
     pub model_label: Option<String>,
     pub reason: Option<String>,
     /// How its contexts start where a harness starts them.
     pub launch: LaunchWish,
+    /// The cover share and context window its contexts ask for.
+    pub cover: super::CoverWish,
 }
 
 /// How a declaration asks its contexts to start where a provider harness
@@ -935,6 +1000,7 @@ impl Spawn {
                 model_label: request.model_label.clone(),
                 reason: request.reason.clone(),
                 launch: LaunchWish::default(),
+                cover: super::CoverWish::default(),
             },
             author,
         )
@@ -979,6 +1045,18 @@ impl Spawn {
         if place == Place::Rest && !wish.launch.is_empty() {
             bail!("a zooid at rest asks for no provider, effort or working directory");
         }
+        if place == Place::Rest && (wish.cover.percent.is_some() || wish.cover.window.is_some()) {
+            bail!("a zooid at rest asks for no cover or window");
+        }
+        if wish.cover.window.is_some() && wish.cover.percent.is_none() {
+            bail!("--window requires --cover");
+        }
+        if let Some(percent) = wish.cover.percent {
+            super::cover::check_percent(percent)?;
+        }
+        if wish.cover.window == Some(0) {
+            bail!("--window 0 is not a context window");
+        }
         let launch = wish.launch.checked()?;
         let declared = observe_scope(
             self.storage(),
@@ -987,7 +1065,7 @@ impl Spawn {
             |facts, reader, _| Ok(declared_view(facts, reader, zooid)),
         )?;
         if let [head] = declared.heads.as_slice() {
-            if head.says(place, wish.model_spec, &launch) {
+            if head.says(place, wish.model_spec, &launch, &wish.cover) {
                 return Ok(Declaring {
                     declaration: head.id,
                     place,
@@ -1003,6 +1081,7 @@ impl Spawn {
             model_spec: wish.model_spec,
             follows: follows.clone(),
             launch,
+            cover: wish.cover,
             author: Some(author),
             declared_at: Some(crate::clock::point_now()?),
             host_label,
@@ -1061,7 +1140,12 @@ impl Spawn {
             if head.despawn == despawn
                 && report.is_none()
                 && reason.is_none()
-                && head.says(Place::Rest, None, &LaunchWish::default())
+                && head.says(
+                    Place::Rest,
+                    None,
+                    &LaunchWish::default(),
+                    &super::CoverWish::default(),
+                )
             {
                 return Ok(Despawning {
                     declaration: head.id,
@@ -1079,6 +1163,7 @@ impl Spawn {
             model_spec: None,
             follows: follows.clone(),
             launch: LaunchWish::default(),
+            cover: super::CoverWish::default(),
             author: Some(author),
             declared_at: Some(crate::clock::point_now()?),
             host_label: None,
@@ -1876,9 +1961,16 @@ impl Spawn {
             (None, None, Some(name)) => Provider::parse(&name)?,
             (None, None, None) => Provider::Claude,
         };
-        let cover = match (request.cover.percent, request.cover.window, latest) {
-            (None, None, Some(run)) => super::operations::inherited_cover(run)?,
-            _ => request.cover,
+        let declared_cover = head.cover()?;
+        let cover = match (
+            request.cover.percent.is_some() || request.cover.window.is_some(),
+            declared_cover.percent.is_some() || declared_cover.window.is_some(),
+            latest,
+        ) {
+            (true, _, _) => request.cover,
+            (false, true, _) => declared_cover,
+            (false, false, Some(run)) => super::operations::inherited_cover(run)?,
+            (false, false, None) => super::CoverWish::default(),
         };
         let relations = Relations::with_storage(self.storage().clone());
         let spawner = match (&request.spawner, latest.map(|run| run.spawner.as_slice())) {
@@ -2107,6 +2199,7 @@ mod tests {
             model_spec: spec,
             follows: follows.to_vec(),
             launch: LaunchWish::default(),
+            cover: super::CoverWish::default(),
             author: None,
             declared_at: None,
             host_label: None,
@@ -2289,6 +2382,7 @@ mod tests {
             model_spec: None,
             follows: vec![byte_id(9), byte_id(8)],
             launch: LaunchWish::default(),
+            cover: super::CoverWish::default(),
             author: None,
             declared_at: None,
             host_label: None,
