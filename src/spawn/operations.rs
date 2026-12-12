@@ -861,33 +861,6 @@ pub fn claude_mcp_config(script: &Path) -> String {
     format!("{config}\n")
 }
 
-/// How long the hook gives `zooid inbox` before the agent stops waiting:
-/// one cold pile read takes seconds, and a post hook may first wait for
-/// another's turn on the run's inbox state.
-pub const INBOX_STOP_TIMEOUT_SECS: u64 = 120;
-pub const INBOX_POST_TIMEOUT_SECS: u64 = 60;
-
-/// The hooks every claude zooid gets, as a `--settings` file: its unit
-/// script run as `inbox stop` on Stop and `inbox post` after every tool call
-/// (no matcher, so every tool). Both run inside the unit, in the CLI's
-/// environment, and read the zooid's unread messages with `zooid inbox`.
-pub fn claude_hook_settings(script: &Path) -> String {
-    let hook = |kind: &str, timeout: u64| {
-        serde_json::json!([{ "hooks": [{
-            "type": "command",
-            "command": format!("/bin/bash {} inbox {kind}", super::shell_word(&script.display().to_string())),
-            "timeout": timeout,
-        }]}])
-    };
-    let config = serde_json::json!({
-        "hooks": {
-            "Stop": hook("stop", INBOX_STOP_TIMEOUT_SECS),
-            "PostToolUse": hook("post", INBOX_POST_TIMEOUT_SECS),
-        }
-    });
-    format!("{config}\n")
-}
-
 /// The same server as codex `config.toml`, the whole of it: no model, hook
 /// trust or other server. `script` is unit-safe (no quotes or backslashes),
 /// so a basic TOML string holds it verbatim. codex's defaults would cut a
@@ -3801,13 +3774,12 @@ impl Spawn {
             };
             // A next context's wake prefers its own writing, for the whole context.
             let preferred_author = context.next_context.then_some(persona);
-            // Every agy zooid is fed: it hears colony news between its
-            // turns, and its context's end is watched, so it can go on past it.
-            // So is a Claude zooid whose input no node holds: a node's
-            // delivery reads agy transcripts only, so a parented Claude
-            // keeps its inbox hooks.
-            let fed =
-                provider == Provider::Agy || (provider == Provider::Claude && !launch.parent_owned);
+            // Every agy and every Claude zooid is fed: it hears colony news
+            // between its turns, and its context's end is watched, so it can
+            // go on past it. A node that parents the run holds its input and
+            // settles through handoff's provider-matched evidence; otherwise
+            // the run's own feeder writes it.
+            let fed = matches!(provider, Provider::Agy | Provider::Claude);
             // A fed Claude's feeder is told whose events it writes, and
             // where its context ends.
             let feed_args = if provider == Provider::Claude {
@@ -4073,14 +4045,9 @@ impl Spawn {
                 Provider::Claude => {
                     std::fs::write(&mcp_config, claude_mcp_config(&script_path))
                         .with_context(|| format!("write {}", mcp_config.display()))?;
-                    // A fed Claude hears its news from its feeder, between
+                    // Every Claude zooid is fed and hears its news between
                     // its turns: no inbox hooks hold up its turns.
-                    let settings_text = if fed {
-                        "{}\n".to_owned()
-                    } else {
-                        claude_hook_settings(&script_path)
-                    };
-                    std::fs::write(&settings, settings_text)
+                    std::fs::write(&settings, "{}\n")
                         .with_context(|| format!("write {}", settings.display()))?;
                 }
                 Provider::Agy => {
@@ -11814,63 +11781,6 @@ mod tests {
         assert_eq!(run.model, ["claude-opus-5-5"]);
         assert!(run.model_unset.is_empty());
         assert_eq!(launched.model.as_deref(), Some("claude-opus-5-5"));
-    }
-
-    /// A Claude whose input a node holds is not fed: it hears its inbox
-    /// through hooks. A fed one has none
-    /// (`fed_claude::a_fed_claude_streams_and_has_no_inbox_hooks_and_a_parented_one_keeps_them`).
-    #[test]
-    fn a_parented_claude_zooid_gets_inbox_hooks_through_its_own_settings_file() {
-        let f = fixture();
-        let node = f.relaunch(|launch| launch.parent_owned = true);
-        let launched = node.run(&f.request("Hooked task.")).unwrap();
-        let script_path = node.launch.file(&launched.name, "sh");
-        let script = std::fs::read_to_string(&script_path).unwrap();
-        let settings = f
-            .directory
-            .path()
-            .join("state")
-            .join(format!("{}.settings.json", launched.name));
-        assert!(
-            script.contains(&format!(
-                "--mcp-config {} --settings {} --output-format json",
-                f.directory
-                    .path()
-                    .join("state")
-                    .join(format!("{}.mcp.json", launched.name))
-                    .display(),
-                settings.display()
-            )),
-            "{script}"
-        );
-        let parsed: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
-        let hook = |kind: &str, timeout: u64| {
-            serde_json::json!([{"hooks": [{
-                "type": "command",
-                "command": format!("/bin/bash {} inbox {kind}", script_path.display()),
-                "timeout": timeout,
-            }]}])
-        };
-        assert_eq!(
-            parsed,
-            serde_json::json!({"hooks": {
-                "Stop": hook("stop", INBOX_STOP_TIMEOUT_SECS),
-                "PostToolUse": hook("post", INBOX_POST_TIMEOUT_SECS),
-            }})
-        );
-        // The script answers them through `zooid inbox`, for this run, in the
-        // CLI's environment and before the agent's own exports.
-        let inbox = script
-            .find(&format!(
-                "if [ \"${{1:-}}\" = inbox ]; then exec zooid inbox {} --run {:x} --hook \"${{2:-}}\" 2>> {}; fi\n",
-                launched.name,
-                launched.run,
-                node.launch.file(&launched.name, "log").display()
-            ))
-            .unwrap_or_else(|| panic!("{script}"));
-        assert!(script.find(&format!("PERSONA={}", launched.name)).unwrap() < inbox);
-        assert!(inbox < script.find("exec /fake/claude").unwrap());
     }
 
     fn hook(
