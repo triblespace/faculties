@@ -23,7 +23,6 @@ use super::{
 use crate::goals::Goals;
 use crate::out::Out;
 use crate::quota::operations::Quota;
-use crate::schemas::quota::DEFAULT_SCOPE_ID as QUOTA_SCOPE_ID;
 use crate::schemas::rules::{DEFAULT_SCOPE_ID as RULES_SCOPE_ID, ENVIRONMENT_ANCHOR};
 use crate::storage::Storage;
 
@@ -155,6 +154,10 @@ enum ViewCommand {
         /// One or more target entity IDs (e.g. saved Quota observation IDs).
         #[arg(long = "target", required = true)]
         targets: Vec<String>,
+        /// Collection holding the target readings (`quota`, `goals`, `habits`, `decisions`,
+        /// `knowledge`, `rules`, `code`, `paper_review`, or a 32-hex scope ID).
+        #[arg(long, default_value = "quota")]
+        collection: String,
         /// Explicit as-of evaluation time (Unix seconds; defaults to current wall clock).
         #[arg(long)]
         as_of: Option<i64>,
@@ -664,6 +667,7 @@ fn execute_view(
         ViewCommand::Run {
             revision,
             targets,
+            collection,
             as_of,
             budget,
         } => {
@@ -672,6 +676,7 @@ fn execute_view(
                 .iter()
                 .map(|t| parse_id_hex("target", t))
                 .collect::<Result<_>>()?;
+            let readings_scope = super::mcp::resolve_collection_scope(&collection)?;
             let as_of_val = match as_of {
                 Some(secs) => crate::quota::unix_point(secs)?,
                 None => crate::clock::point_now()?,
@@ -691,7 +696,7 @@ fn execute_view(
             let readings_facts: TribleSet = data_storage.with_store(|store, signer, runtime| {
                 let root = data_storage.open_collection_read(
                     store,
-                    QUOTA_SCOPE_ID,
+                    readings_scope,
                     signer.verifying_key(),
                     runtime,
                 )?;

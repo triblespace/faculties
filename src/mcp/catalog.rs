@@ -14,8 +14,8 @@ use crate::storage::Storage;
 use crate::{
     alarm, archive, body, bootstrap, care, code, cognition, decisions, diagnostics, discord,
     duplex, events, feed, files, goals, habits, hear, home, imagine, knowledge, linkedin, mail,
-    memory, message, orient, patience, posture, profiles, quota, reason, relations, schema_catalog,
-    search, secrets, spawn, teams, viewer, voice, web, world,
+    memory, message, orient, patience, posture, profiles, quota, reason, relations, rules,
+    schema_catalog, search, secrets, spawn, teams, viewer, voice, web, world,
 };
 
 /// Trusted launcher configuration, never supplied as MCP tool arguments.
@@ -141,6 +141,7 @@ impl Catalog {
             Box::new(quota::mcp::Quota::with_storage(storage.clone())),
             Box::new(reason::mcp::Reason::with_storage(storage.clone())),
             Box::new(relations::mcp::Relations::with_storage(storage.clone())),
+            Box::new(rules::mcp::Rules::with_storage(storage.clone())),
             Box::new(schema_catalog::mcp::Schemas::with_storage(storage.clone())),
             Box::new(search::mcp::Search::with_storage(storage.clone())),
             Box::new(secrets::mcp::Secrets::with_storage(storage.clone())),

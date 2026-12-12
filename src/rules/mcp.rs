@@ -1,0 +1,508 @@
+//! Rules MCP tools: malleable, FKMP-certified Avalanche views over frozen collection snapshots.
+//!
+//! Exposes `rules_view_seed`, `rules_view_list`, `rules_view_show`,
+//! `rules_view_publish`, and `rules_view_run` so any zooid can follow an MCP
+//! result back to its editable Avalanche definition, publish a superseding
+//! revision without rebuilding binaries, and compare pinned revisions against
+//! the same saved observation with zero intermediate pile writes.
+
+use std::path::PathBuf;
+
+use anybytes::Bytes;
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
+use triblespace::core::collection::{CollectionSnapshotExt, CollectionStoreExt};
+use triblespace::core::repo::{SnapshotSource, StorageFlush};
+use triblespace::prelude::*;
+
+use super::view as mv;
+use crate::mcp::{decode_arguments, Faculty, Tool};
+use crate::out::Out;
+use crate::schemas;
+use crate::schemas::rules::DEFAULT_SCOPE_ID as RULES_SCOPE_ID;
+use crate::storage::Storage;
+
+const TOOLS: &[Tool] = &[
+    Tool {
+        name: "rules_view_seed",
+        description: "Publish the built-in seed `quota-summary` v1 malleable Avalanche view into the workspace's `rules` collection and return its pinned `view_revision` ID.",
+        input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+    },
+    Tool {
+        name: "rules_view_list",
+        description: "List stored malleable Avalanche view revisions in the workspace's `rules` collection, marking current register heads (`[head]`).",
+        input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+    },
+    Tool {
+        name: "rules_view_show",
+        description: "Project one stored malleable view revision (`revision`, 32-hex ID) back into exact editable Avalanche `.rules` source text so it can be inspected and adapted.",
+        input_schema: r#"{"type":"object","properties":{"revision":{"type":"string","pattern":"^[0-9a-fA-F]{32}$"}},"required":["revision"],"additionalProperties":false}"#,
+    },
+    Tool {
+        name: "rules_view_publish",
+        description: "Parse editable Avalanche `.rules` source text, statically certify FKMP WeaklyAcyclic termination (refusing PotentialAvalanche and DynamicProgram), and publish a new malleable view revision (optionally superseding an earlier revision) without rebuilding any binary.",
+        input_schema: r#"{"type":"object","properties":{"name":{"type":"string","minLength":1},"source":{"type":"string","minLength":1},"supersedes":{"type":"string","pattern":"^[0-9a-fA-F]{32}$"}},"required":["name","source"],"additionalProperties":false}"#,
+    },
+    Tool {
+        name: "rules_view_run",
+        description: "Evaluate a pinned malleable view revision ephemerally in a fresh in-memory reactive::Environment over frozen `rules` and `readings` collection snapshots plus explicit demand targets and `as_of` timestamp. Writes zero bytes to the pile and returns answers alongside the pinned `view_revision` ID. `collection` may be `quota` (default), `goals`, `habits`, `decisions`, `knowledge`, `rules`, `code`, `paper_review`, or any 32-hex scope ID.",
+        input_schema: r#"{"type":"object","properties":{"revision":{"type":"string","pattern":"^[0-9a-fA-F]{32}$"},"targets":{"type":"array","items":{"type":"string","pattern":"^[0-9a-fA-F]{32}$"},"minItems":1},"collection":{"type":"string","default":"quota"},"as_of":{"type":"integer"},"budget":{"type":"integer","minimum":1,"default":1024}},"required":["revision","targets"],"additionalProperties":false}"#,
+    },
+];
+
+/// Resolve a named collection or explicit 32-hex scope ID for read-only view snapshots.
+pub fn resolve_collection_scope(spec: &str) -> Result<Id> {
+    let trimmed = spec.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "quota" => Ok(schemas::quota::DEFAULT_SCOPE_ID),
+        "goals" | "compass" => Ok(schemas::compass::DEFAULT_SCOPE_ID),
+        "habits" | "habit" => Ok(schemas::habit::DEFAULT_SCOPE_ID),
+        "decisions" | "decide" => Ok(schemas::decide::DEFAULT_SCOPE_ID),
+        "knowledge" | "wiki" => Ok(schemas::wiki::DEFAULT_SCOPE_ID),
+        "rules" => Ok(schemas::rules::DEFAULT_SCOPE_ID),
+        "code" => Ok(schemas::code::DEFAULT_SCOPE_ID),
+        "paper_review" | "paper-review" => Ok(schemas::paper_review::DEFAULT_SCOPE_ID),
+        _ => Id::from_hex(trimmed).with_context(|| {
+            format!(
+                "unknown collection {spec:?}; expected quota, goals, habits, decisions, knowledge, rules, code, paper_review, or a 32-hex scope ID"
+            )
+        }),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyArguments {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShowArguments {
+    revision: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublishArguments {
+    name: String,
+    source: String,
+    supersedes: Option<String>,
+}
+
+fn default_collection() -> String {
+    "quota".to_owned()
+}
+
+fn default_budget() -> usize {
+    1024
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunArguments {
+    revision: String,
+    targets: Vec<String>,
+    #[serde(default = "default_collection")]
+    collection: String,
+    as_of: Option<i64>,
+    #[serde(default = "default_budget")]
+    budget: usize,
+}
+
+pub struct Rules {
+    storage: Storage,
+}
+
+impl Rules {
+    pub fn new(pile: PathBuf, key: Option<PathBuf>) -> Self {
+        Self::with_storage(Storage::new(pile, key))
+    }
+
+    pub fn with_storage(storage: Storage) -> Self {
+        Self { storage }
+    }
+}
+
+fn parse_id(label: &str, raw: &str) -> Result<Id> {
+    Id::from_hex(raw.trim()).with_context(|| format!("invalid 32-hex {label} id {raw:?}"))
+}
+
+impl Faculty for Rules {
+    fn tools(&self) -> &[Tool] {
+        TOOLS
+    }
+
+    fn call(&self, name: &str, arguments: Bytes, output: &mut Out<'_>) -> Result<()> {
+        match name {
+            "rules_view_seed" => {
+                let _args: EmptyArguments = decode_arguments(arguments)?;
+                let compiled = mv::compile_view_revision(
+                    "quota-summary",
+                    &mv::quota_summary_v1_source(),
+                    None,
+                )?;
+                self.storage.with_store(|store, signer, runtime| {
+                    let root = self.storage.open_collection_write(
+                        store,
+                        RULES_SCOPE_ID,
+                        signer.verifying_key(),
+                        runtime,
+                    )?;
+                    store.commit(root, signer, compiled.fragment.clone())?;
+                    store.flush()?;
+                    Ok(())
+                })?;
+                output.line(format!(
+                    "seeded quota-summary view_revision={:x} ({} rule(s), WeaklyAcyclic)",
+                    compiled.view_revision,
+                    compiled.rule_revisions.len()
+                ))
+            }
+            "rules_view_list" => {
+                let _args: EmptyArguments = decode_arguments(arguments)?;
+                let views = self.storage.with_store(|store, signer, runtime| {
+                    let root = self.storage.open_collection_read(
+                        store,
+                        RULES_SCOPE_ID,
+                        signer.verifying_key(),
+                        runtime,
+                    )?;
+                    let snapshot = store.snapshot()?;
+                    let facts: TribleSet = snapshot.collection(root)?.view()?;
+                    Ok(mv::list_views(&facts, Some(&snapshot)))
+                })?;
+                if views.is_empty() {
+                    output.line("no malleable views stored")
+                } else {
+                    for v in views {
+                        let head = if v.is_head { " [head]" } else { "" };
+                        let label = v.name.as_deref().unwrap_or("<unnamed>");
+                        output.line(format!(
+                            "{:x}  {label}  ({} rule(s)){head}",
+                            v.view_revision,
+                            v.rule_revisions.len()
+                        ))?;
+                    }
+                    Ok(())
+                }
+            }
+            "rules_view_show" => {
+                let args: ShowArguments = decode_arguments(arguments)?;
+                let rev = parse_id("view revision", &args.revision)?;
+                let source = self.storage.with_store(|store, signer, runtime| {
+                    let root = self.storage.open_collection_read(
+                        store,
+                        RULES_SCOPE_ID,
+                        signer.verifying_key(),
+                        runtime,
+                    )?;
+                    let snapshot = store.snapshot()?;
+                    let facts: TribleSet = snapshot.collection(root)?.view()?;
+                    mv::render_view_source(&facts, rev)
+                })?;
+                output.text(source)
+            }
+            "rules_view_publish" => {
+                let args: PublishArguments = decode_arguments(arguments)?;
+                let supersedes = args
+                    .supersedes
+                    .as_deref()
+                    .map(|raw| parse_id("supersedes", raw))
+                    .transpose()?;
+                let compiled = mv::compile_view_revision(&args.name, &args.source, supersedes)?;
+                self.storage.with_store(|store, signer, runtime| {
+                    let root = self.storage.open_collection_write(
+                        store,
+                        RULES_SCOPE_ID,
+                        signer.verifying_key(),
+                        runtime,
+                    )?;
+                    store.commit(root, signer, compiled.fragment.clone())?;
+                    store.flush()?;
+                    Ok(())
+                })?;
+                output.line(format!(
+                    "published {:?} view_revision={:x} ({} rule(s), WeaklyAcyclic)",
+                    args.name,
+                    compiled.view_revision,
+                    compiled.rule_revisions.len()
+                ))
+            }
+            "rules_view_run" => {
+                let args: RunArguments = decode_arguments(arguments)?;
+                if args.targets.is_empty() {
+                    bail!("rules_view_run requires at least one target ID");
+                }
+                let rev = parse_id("view revision", &args.revision)?;
+                let target_ids: Vec<Id> = args
+                    .targets
+                    .iter()
+                    .map(|raw| parse_id("target", raw))
+                    .collect::<Result<_>>()?;
+                let readings_scope = resolve_collection_scope(&args.collection)?;
+                let as_of = match args.as_of {
+                    Some(secs) => crate::quota::unix_point(secs)?,
+                    None => crate::clock::point_now()?,
+                };
+                let (rules_facts, readings_facts) =
+                    self.storage.with_store(|store, signer, runtime| {
+                        let rules_root = self.storage.open_collection_read(
+                            store,
+                            RULES_SCOPE_ID,
+                            signer.verifying_key(),
+                            runtime,
+                        )?;
+                        let readings_root = self.storage.open_collection_read(
+                            store,
+                            readings_scope,
+                            signer.verifying_key(),
+                            runtime,
+                        )?;
+                        let snapshot = store.snapshot()?;
+                        let rf: TribleSet = snapshot.collection(rules_root)?.view()?;
+                        let df: TribleSet = snapshot.collection(readings_root)?.view()?;
+                        Ok((rf, df))
+                    })?;
+                let result = mv::evaluate_view(
+                    &rules_facts,
+                    rev,
+                    &readings_facts,
+                    &target_ids,
+                    as_of,
+                    args.budget,
+                )?;
+                output.text(mv::render_eval_result(&result))
+            }
+            other => bail!("Rules MCP has no tool {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quota::mcp::Quota as QuotaMcp;
+    use triblespace::core::repo::pile::Pile;
+
+    fn invoke(faculty: &dyn Faculty, tool: &str, args: serde_json::Value) -> Result<String> {
+        let mut text = String::new();
+        let mut collect = |part: crate::out::Part| -> Result<()> {
+            if let crate::out::Part::Text { text: chunk } = part {
+                text.push_str(&chunk);
+            }
+            Ok(())
+        };
+        let mut out = Out::new(&mut collect);
+        faculty.call(tool, Bytes::from(args.to_string().into_bytes()), &mut out)?;
+        Ok(text)
+    }
+
+    #[test]
+    fn mcp_two_zooid_malleable_quota_view_roundtrip_writes_zero_pile_bytes_on_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let pile_path = dir.path().join("malleable.pile");
+        let key_path = dir.path().join("malleable.key");
+        {
+            std::fs::File::create(&pile_path).unwrap();
+            let pile = Pile::open(&pile_path).unwrap();
+            pile.close().unwrap();
+        }
+        let _signing = triblespace::core::signing_key_file::init(&key_path).unwrap();
+        let storage = Storage::new(pile_path.clone(), Some(key_path));
+        let quota = QuotaMcp::with_storage(storage.clone());
+        let rules = Rules::with_storage(storage);
+
+        let t0 = 1_765_500_000i64;
+        let as_of = t0 + 330;
+        let resets = t0 + 1_000;
+
+        // 1. Record saved Quota reading #1 (41% used, 33% elapsed) through Quota MCP.
+        let rec1 = invoke(
+            &quota,
+            "quota_record",
+            serde_json::json!({
+                "provider": "claude",
+                "account": "digest-mcp",
+                "window_secs": 1000,
+                "used": 41.0,
+                "resets_at": resets,
+                "observed_at": as_of,
+                "host": "sky"
+            }),
+        )
+        .unwrap();
+        let obs1 = rec1
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .trim_end_matches(':')
+            .to_owned();
+        assert_eq!(obs1.len(), 32, "{rec1}");
+
+        // 2. Seed v1 via Rules MCP and run it ephemerally.
+        let seeded = invoke(&rules, "rules_view_seed", serde_json::json!({})).unwrap();
+        let v1 = seeded
+            .split("view_revision=")
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned();
+
+        let bytes_before = std::fs::metadata(&pile_path).unwrap().len();
+        let run_v1 = invoke(
+            &rules,
+            "rules_view_run",
+            serde_json::json!({
+                "revision": v1,
+                "targets": [obs1],
+                "as_of": as_of
+            }),
+        )
+        .unwrap();
+        let bytes_after = std::fs::metadata(&pile_path).unwrap().len();
+        assert_eq!(
+            bytes_before, bytes_after,
+            "ephemeral run must write 0 bytes"
+        );
+        assert!(run_v1.contains(&format!("view_revision: {v1}")), "{run_v1}");
+        assert!(run_v1.contains("used=41.00%"), "{run_v1}");
+        assert!(!run_v1.contains("elapsed="), "{run_v1}");
+
+        // 3. Second zooid follows view_revision from run_v1 to editable source via MCP.
+        let followed_rev = run_v1
+            .lines()
+            .find_map(|l| l.strip_prefix("view_revision: "))
+            .unwrap()
+            .trim();
+        let shown = invoke(
+            &rules,
+            "rules_view_show",
+            serde_json::json!({"revision": followed_rev}),
+        )
+        .unwrap();
+        assert!(shown.contains("operation POSITIVE;"), "{shown}");
+
+        // 4. Publish v2 adding elapsed_percent + pace_delta via MCP (no binary rebuild).
+        let [r_v2, c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13] =
+            std::array::from_fn(|_| *genid());
+        let [t_dem, t_obs, t_now, t_used, t_win, t_resets, t_rem, t_elapsed, t_frac, t_hundred, t_elapsed_pct, t_delta, t_ans] =
+            std::array::from_fn(|_| *genid());
+        let v2_src = format!(
+            r#"
+alias r_v2 = id"{r_v2:x}";
+alias c0 = id"{c0:x}"; alias c1 = id"{c1:x}"; alias c2 = id"{c2:x}"; alias c3 = id"{c3:x}";
+alias c4 = id"{c4:x}"; alias c5 = id"{c5:x}"; alias c6 = id"{c6:x}"; alias c7 = id"{c7:x}";
+alias c8 = id"{c8:x}"; alias c9 = id"{c9:x}"; alias c10 = id"{c10:x}"; alias c11 = id"{c11:x}";
+alias c12 = id"{c12:x}"; alias c13 = id"{c13:x}";
+alias t_dem = id"{t_dem:x}"; alias t_obs = id"{t_obs:x}"; alias t_now = id"{t_now:x}";
+alias t_used = id"{t_used:x}"; alias t_win = id"{t_win:x}"; alias t_resets = id"{t_resets:x}";
+alias t_rem = id"{t_rem:x}"; alias t_elapsed = id"{t_elapsed:x}"; alias t_frac = id"{t_frac:x}";
+alias t_hundred = id"{t_hundred:x}"; alias t_elapsed_pct = id"{t_elapsed_pct:x}";
+alias t_delta = id"{t_delta:x}"; alias t_ans = id"{t_ans:x}";
+rule @r_v2 {{
+  operation POSITIVE;
+  matches @c0 (?t_dem @demand_target ?t_obs);
+  matches @c1 (?t_dem @demand_as_of ?t_now);
+  matches @c2 (?t_obs @quota_used_percent ?t_used);
+  matches @c3 (?t_obs @quota_window ?t_win);
+  matches @c4 (?t_obs @quota_resets_at ?t_resets);
+  literal ?t_hundred f64(100.0);
+  compute @c5 NS_TAI_DIFF(?t_resets, ?t_now) -> ?t_rem;
+  compute @c6 NS_DURATION_SUB(?t_win, ?t_rem) -> ?t_elapsed;
+  compute @c7 NS_DURATION_RATIO_F64(?t_elapsed, ?t_win) -> ?t_frac;
+  compute @c8 F64_MUL(?t_frac, ?t_hundred) -> ?t_elapsed_pct;
+  compute @c9 F64_SUB(?t_used, ?t_elapsed_pct) -> ?t_delta;
+  core @c10 (?t_ans @answers ?t_dem);
+  emits @c11 (?t_ans @quota_used_percent ?t_used);
+  emits @c12 (?t_ans @elapsed_percent ?t_elapsed_pct);
+  emits @c13 (?t_ans @pace_delta ?t_delta);
+}}
+"#
+        );
+        let pub_v2 = invoke(
+            &rules,
+            "rules_view_publish",
+            serde_json::json!({
+                "name": "quota-summary",
+                "source": v2_src,
+                "supersedes": v1
+            }),
+        )
+        .unwrap();
+        let v2 = pub_v2
+            .split("view_revision=")
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned();
+
+        // 5. Live quota moves to 72%; run BOTH pinned v1 and v2 on original obs1.
+        let _ = invoke(
+            &quota,
+            "quota_record",
+            serde_json::json!({
+                "provider": "claude",
+                "account": "digest-mcp",
+                "window_secs": 1000,
+                "used": 72.0,
+                "resets_at": resets,
+                "observed_at": t0 + 600,
+                "host": "sky"
+            }),
+        )
+        .unwrap();
+
+        let bytes_before_cmp = std::fs::metadata(&pile_path).unwrap().len();
+        let cmp_v1 = invoke(
+            &rules,
+            "rules_view_run",
+            serde_json::json!({"revision": v1, "targets": [obs1], "as_of": as_of}),
+        )
+        .unwrap();
+        let cmp_v2 = invoke(
+            &rules,
+            "rules_view_run",
+            serde_json::json!({"revision": v2, "targets": [obs1], "as_of": as_of}),
+        )
+        .unwrap();
+        let bytes_after_cmp = std::fs::metadata(&pile_path).unwrap().len();
+        assert_eq!(bytes_before_cmp, bytes_after_cmp);
+        assert!(
+            cmp_v1.contains("used=41.00%") && !cmp_v1.contains("elapsed="),
+            "{cmp_v1}"
+        );
+        assert!(
+            cmp_v2.contains("used=41.00%")
+                && cmp_v2.contains("elapsed=33.00%")
+                && cmp_v2.contains("pace_delta=+8.00pp"),
+            "{cmp_v2}"
+        );
+
+        // 6. Cyclic runaway edit refused through MCP.
+        let [r_bad, b0, b1, b2, bx, bn, b1lit, bnext] = std::array::from_fn(|_| *genid());
+        let bad = format!(
+            r#"
+alias r = id"{r_bad:x}";
+alias c0 = id"{b0:x}"; alias c1 = id"{b1:x}"; alias c2 = id"{b2:x}";
+alias tx = id"{bx:x}"; alias tn = id"{bn:x}"; alias t1 = id"{b1lit:x}"; alias tnext = id"{bnext:x}";
+rule @r {{
+  operation POSITIVE;
+  matches @c0 (?tx @pace_delta ?tn);
+  literal ?t1 f64(1.0);
+  compute @c1 F64_ADD(?tn, ?t1) -> ?tnext;
+  emits @c2 (?tx @pace_delta ?tnext);
+}}
+"#
+        );
+        let err = invoke(
+            &rules,
+            "rules_view_publish",
+            serde_json::json!({"name": "runaway", "source": bad}),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("PotentialAvalanche"), "{err:#}");
+    }
+}

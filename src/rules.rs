@@ -26,6 +26,7 @@
 //! aggregate reminder per quiet period. Neither is fresh when it is read.
 
 pub mod cli;
+pub mod mcp;
 pub mod view;
 
 use std::collections::{BTreeMap, BTreeSet};
