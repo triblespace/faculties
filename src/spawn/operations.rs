@@ -3866,6 +3866,31 @@ impl Spawn {
             // is, its brief and the wake's parts. The run records that first
             // input as its prompt, exactly as it was given, and the wake the
             // parts hold beside it.
+            //
+            // Fed Claude and fed Codex receive their first input as one JSON
+            // line on stdin. Claude Code 2.1.346 fails to parse a single
+            // streaming input line over 64 KiB (SyntaxError at 65,381 chars),
+            // so any fed run whose inline prompt exceeds 32 KiB splits its wake
+            // into part files read by tools, just as agy always does.
+            const FED_INLINE_PROMPT_BYTES: usize = 32_768;
+            const CLAUDE_STREAM_LINE_BYTES: usize = 60_000;
+            let wake_by_files = wake_by_files
+                || (fed
+                    && agy_resume.conversation.is_none()
+                    && !wake.is_empty()
+                    && prompt.len() > FED_INLINE_PROMPT_BYTES);
+            let preamble = if wake_by_files && provider != Provider::Agy {
+                super::preamble(
+                    &name,
+                    spawner_label,
+                    provider == Provider::Local,
+                    fed,
+                    true,
+                    previous.as_ref(),
+                )
+            } else {
+                preamble
+            };
             let wake_dir = launch.wake_dir(&name);
             let (agent_input, wake_parts) =
                 if wake_by_files && agy_resume.conversation.is_none() && !wake.is_empty() {
@@ -3876,6 +3901,16 @@ impl Spawn {
                 } else {
                     (prompt.clone(), Vec::new())
                 };
+            if provider == Provider::Claude && fed {
+                let line_bytes = super::claude_feed::user_message(&agent_input).len();
+                if line_bytes > CLAUDE_STREAM_LINE_BYTES {
+                    bail!(
+                        "{name}'s first stream-json line is {line_bytes} bytes, more than \
+                         Claude's {CLAUDE_STREAM_LINE_BYTES}-byte safe single-line limit: \
+                         nothing was started. A shorter brief fits"
+                    );
+                }
+            }
             if provider == Provider::Agy {
                 if agent_input.len() > super::wake_files::EVENT_BYTES {
                     bail!(

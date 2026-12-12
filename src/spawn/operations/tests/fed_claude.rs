@@ -1058,3 +1058,39 @@ fn a_fed_claude_stopped_after_its_turn_failed_ends_as_its_result_says() {
         );
     }
 }
+
+/// Claude Code's stream-json stdin parser rejects a single input line past
+/// 64 KiB (SyntaxError at 65,381 chars on 2.1.346). A fed Claude run whose
+/// inline prompt exceeds 32 KiB splits its wake into part files under
+/// `<name>.wake/`, keeping the first stream-json line well under 60 KiB.
+#[test]
+fn a_fed_claude_with_a_large_wake_splits_it_into_part_files_under_64k() {
+    let f = fixture_rendering(StubRenderer {
+        fixed: "w".repeat(90_000),
+        ..Default::default()
+    });
+    let mut request = named(&f, "Large wake fed Claude.", "claude-large-wake", true);
+    request.provider = Provider::Claude;
+    let launched = f.spawn.run(&request).unwrap();
+    let prompt = std::fs::read_to_string(f.spawn.launch.file(&launched.name, "prompt")).unwrap();
+    let line = crate::spawn::claude_feed::user_message(&prompt);
+    assert!(
+        line.len() <= 60_000,
+        "first stream-json line {} bytes must stay under Claude's 64 KiB cap",
+        line.len()
+    );
+    assert!(
+        prompt.contains("Your wake is not in this message."),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("in the files named under # Wake below"),
+        "{prompt}"
+    );
+    let wake_dir = f.spawn.launch.wake_dir(&launched.name);
+    assert!(
+        wake_dir.join("part-1-of-3.md").is_file() || wake_dir.join("part-01-of-03.md").is_file(),
+        "wake part files must exist in {}",
+        wake_dir.display()
+    );
+}
