@@ -92,3 +92,33 @@ pub mod rules {
         "236E59B982AE1A38FC157AE60DB2073F" as effect_spawn_request: inlineencodings::GenId;
     }
 }
+
+/// Malleable Avalanche view and ephemeral demand vocabulary (minted with
+/// `trible genid` on 2026-12-12, goal `ea6605e9`).
+pub mod view {
+    use super::*;
+
+    /// Kind marker for a stored malleable view revision.
+    pub const KIND_VIEW_REVISION: Id = id_hex!("0CBAEAC91B819ED28CFC593E58B5E2C7");
+    /// Derived pace state: usage at or under elapsed window share.
+    pub const PACE_UNDER: Id = id_hex!("52B8F5D10679CAE4B74E022D9EB6B91B");
+    /// Derived pace state: usage strictly above elapsed window share.
+    pub const PACE_OVER: Id = id_hex!("15B69605B56E644B749211C20B154B5A");
+
+    attributes! {
+        /// Links a view revision entity to each Avalanche rule revision it runs.
+        "A06109789563040C7D62132B80F746F9" as view_rule: inlineencodings::GenId;
+        /// Ephemeral demand: target entity in the frozen reading snapshot.
+        "4361D2F7FFE63B6F16115BD3D2B67029" as demand_target: inlineencodings::GenId;
+        /// Ephemeral demand: explicit as-of evaluation time (never wall clock).
+        "59105BB21CD4905ABD55AC367B202219" as demand_as_of: inlineencodings::NsTAIInterval;
+        /// Answer entity's explicit link back to the ephemeral demand entity.
+        "7937BDB2B11F905D7104858B3E25D1FF" as answers: inlineencodings::GenId;
+        /// Derived elapsed share of a rate-limit window, in percent.
+        "CE105901D44FAB687D5966DB166D02F3" as elapsed_percent: inlineencodings::F64;
+        /// Derived pace delta: `used_percent - elapsed_percent`.
+        "64639BD3FC6BA3ABAE747B6885CE6171" as pace_delta: inlineencodings::F64;
+        /// Derived pace classification (`PACE_UNDER` or `PACE_OVER`).
+        "8672374EB8076CFDC0D4E69EC97531E9" as pace_state: inlineencodings::GenId;
+    }
+}

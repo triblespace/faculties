@@ -23,6 +23,7 @@ use super::{
 use crate::goals::Goals;
 use crate::out::Out;
 use crate::quota::operations::Quota;
+use crate::schemas::quota::DEFAULT_SCOPE_ID as QUOTA_SCOPE_ID;
 use crate::schemas::rules::{DEFAULT_SCOPE_ID as RULES_SCOPE_ID, ENVIRONMENT_ANCHOR};
 use crate::storage::Storage;
 
@@ -112,6 +113,54 @@ enum Command {
         /// Target pile when `--publish` is set; defaults to `--pile` / `PILE`.
         #[arg(long)]
         rules_pile: Option<PathBuf>,
+    },
+    /// Malleable Avalanche views: seed, list, inspect, publish edited revisions,
+    /// and run ephemerally over frozen readings with zero intermediate pile writes.
+    View {
+        /// Pile holding the rules collection; defaults to `--pile` / `PILE`.
+        #[arg(long)]
+        rules_pile: Option<PathBuf>,
+        #[command(subcommand)]
+        action: ViewCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ViewCommand {
+    /// Publish the built-in seed `quota-summary` v1 malleable view into the rules collection.
+    Seed,
+    /// List stored malleable view revisions and register heads.
+    List,
+    /// Render the editable Avalanche `.rules` source for one stored view revision.
+    Show {
+        /// 32-hex view revision ID.
+        revision: String,
+    },
+    /// Parse, FKMP-certify, and publish an edited malleable view `.rules` file without rebuilding.
+    Publish {
+        /// View name (`metadata::name`), e.g. `quota-summary`.
+        #[arg(long)]
+        name: String,
+        /// Path to the `.rules` source file.
+        #[arg(long)]
+        file: PathBuf,
+        /// Optional prior view revision ID this revision supersedes.
+        #[arg(long)]
+        supersedes: Option<String>,
+    },
+    /// Evaluate a pinned malleable view revision ephemerally against frozen Quota readings.
+    Run {
+        /// 32-hex view revision ID to run.
+        revision: String,
+        /// One or more target entity IDs (e.g. saved Quota observation IDs).
+        #[arg(long = "target", required = true)]
+        targets: Vec<String>,
+        /// Explicit as-of evaluation time (Unix seconds; defaults to current wall clock).
+        #[arg(long)]
+        as_of: Option<i64>,
+        /// Firing budget for ephemeral evaluation.
+        #[arg(long, default_value_t = 1024)]
+        budget: usize,
     },
 }
 
@@ -211,6 +260,9 @@ fn execute(cli: Cli, output: &mut Out<'_>) -> Result<()> {
             cli.key,
             output,
         ),
+        Command::View { rules_pile, action } => {
+            execute_view(cli.pile, rules_pile, cli.key, action, output)
+        }
         Command::Tick {
             rules_pile,
             owner,
@@ -494,6 +546,170 @@ fn chrono_now(unix: i64) -> String {
     chrono::DateTime::from_timestamp(unix, 0)
         .map(|t| t.format("%FT%TZ").to_string())
         .unwrap_or_else(|| unix.to_string())
+}
+
+fn parse_id_hex(label: &str, raw: &str) -> Result<Id> {
+    Id::from_hex(raw.trim()).with_context(|| format!("invalid 32-hex {label} id {raw:?}"))
+}
+
+fn execute_view(
+    data_pile: Option<PathBuf>,
+    rules_pile: Option<PathBuf>,
+    key: Option<PathBuf>,
+    action: ViewCommand,
+    output: &mut Out<'_>,
+) -> Result<()> {
+    use super::view as mv;
+
+    let rp = rules_pile
+        .or_else(|| data_pile.clone())
+        .context("rules view requires --rules-pile, --pile, or PILE")?;
+    let rules_storage = Storage::new(rp.clone(), key.clone());
+
+    match action {
+        ViewCommand::Seed => {
+            let compiled =
+                mv::compile_view_revision("quota-summary", &mv::quota_summary_v1_source(), None)?;
+            rules_storage.with_store(|store, signer, runtime| {
+                let root = rules_storage.open_collection_write(
+                    store,
+                    RULES_SCOPE_ID,
+                    signer.verifying_key(),
+                    runtime,
+                )?;
+                store.commit(root, signer, compiled.fragment.clone())?;
+                store.flush()?;
+                Ok(())
+            })?;
+            output.line(format!(
+                "seeded quota-summary view_revision={:x} ({} rule(s), WeaklyAcyclic)",
+                compiled.view_revision,
+                compiled.rule_revisions.len()
+            ))?;
+            Ok(())
+        }
+        ViewCommand::List => {
+            let views = rules_storage.with_store(|store, signer, runtime| {
+                let root = rules_storage.open_collection_read(
+                    store,
+                    RULES_SCOPE_ID,
+                    signer.verifying_key(),
+                    runtime,
+                )?;
+                let snapshot = store.snapshot()?;
+                let facts: TribleSet = snapshot.collection(root)?.view()?;
+                Ok(mv::list_views(&facts, Some(&snapshot)))
+            })?;
+            if views.is_empty() {
+                output.line("no malleable views stored")?;
+            } else {
+                for v in views {
+                    let head = if v.is_head { " [head]" } else { "" };
+                    let name = v.name.as_deref().unwrap_or("<unnamed>");
+                    output.line(format!(
+                        "{:x}  {name}  ({} rule(s)){head}",
+                        v.view_revision,
+                        v.rule_revisions.len()
+                    ))?;
+                }
+            }
+            Ok(())
+        }
+        ViewCommand::Show { revision } => {
+            let rev = parse_id_hex("view revision", &revision)?;
+            let source = rules_storage.with_store(|store, signer, runtime| {
+                let root = rules_storage.open_collection_read(
+                    store,
+                    RULES_SCOPE_ID,
+                    signer.verifying_key(),
+                    runtime,
+                )?;
+                let snapshot = store.snapshot()?;
+                let facts: TribleSet = snapshot.collection(root)?.view()?;
+                mv::render_view_source(&facts, rev)
+            })?;
+            output.text(source)?;
+            Ok(())
+        }
+        ViewCommand::Publish {
+            name,
+            file,
+            supersedes,
+        } => {
+            let source = std::fs::read_to_string(&file)
+                .with_context(|| format!("read view source {}", file.display()))?;
+            let prev = supersedes
+                .as_deref()
+                .map(|raw| parse_id_hex("supersedes", raw))
+                .transpose()?;
+            let compiled = mv::compile_view_revision(&name, &source, prev)?;
+            rules_storage.with_store(|store, signer, runtime| {
+                let root = rules_storage.open_collection_write(
+                    store,
+                    RULES_SCOPE_ID,
+                    signer.verifying_key(),
+                    runtime,
+                )?;
+                store.commit(root, signer, compiled.fragment.clone())?;
+                store.flush()?;
+                Ok(())
+            })?;
+            output.line(format!(
+                "published {name:?} view_revision={:x} ({} rule(s), WeaklyAcyclic)",
+                compiled.view_revision,
+                compiled.rule_revisions.len()
+            ))?;
+            Ok(())
+        }
+        ViewCommand::Run {
+            revision,
+            targets,
+            as_of,
+            budget,
+        } => {
+            let rev = parse_id_hex("view revision", &revision)?;
+            let target_ids: Vec<Id> = targets
+                .iter()
+                .map(|t| parse_id_hex("target", t))
+                .collect::<Result<_>>()?;
+            let as_of_val = match as_of {
+                Some(secs) => crate::quota::unix_point(secs)?,
+                None => crate::clock::point_now()?,
+            };
+            let rules_facts: TribleSet = rules_storage.with_store(|store, signer, runtime| {
+                let root = rules_storage.open_collection_read(
+                    store,
+                    RULES_SCOPE_ID,
+                    signer.verifying_key(),
+                    runtime,
+                )?;
+                let snapshot = store.snapshot()?;
+                Ok(snapshot.collection(root)?.view()?)
+            })?;
+            let dp = data_pile.unwrap_or(rp);
+            let data_storage = Storage::new(dp, key);
+            let readings_facts: TribleSet = data_storage.with_store(|store, signer, runtime| {
+                let root = data_storage.open_collection_read(
+                    store,
+                    QUOTA_SCOPE_ID,
+                    signer.verifying_key(),
+                    runtime,
+                )?;
+                let snapshot = store.snapshot()?;
+                Ok(snapshot.collection(root)?.view()?)
+            })?;
+            let result = mv::evaluate_view(
+                &rules_facts,
+                rev,
+                &readings_facts,
+                &target_ids,
+                as_of_val,
+                budget,
+            )?;
+            output.text(mv::render_eval_result(&result))?;
+            Ok(())
+        }
+    }
 }
 
 pub fn run() -> Result<()> {
