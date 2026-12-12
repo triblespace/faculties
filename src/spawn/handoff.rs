@@ -14,8 +14,8 @@
 //!   answers `refused_before_prepare`: this call prepared nothing, which is
 //!   not a claim that the delivery was never handed off.
 //! - `lookup`: `accepted` only on the provider's own record that the
-//!   presented text reached a model call: agy's ingress step right before a
-//!   model call ([`presented_step`]), or Claude's session transcript holding
+//!   presented text reached a model call: agy's input to a model call
+//!   ([`presented_step`]), or Claude's session transcript holding
 //!   the offer's delivery line and then an answer
 //!   ([`super::claude_feed::presented_at`]);
 //!   `pending` while the live binding may still hand it off; on a lookup for
@@ -196,11 +196,22 @@ fn step_index(step: &serde_json::Value) -> Option<u64> {
     }
 }
 
-/// The step at which agy recorded `text` as presented to a model call, in
-/// the lines of a `transcript_full.jsonl` part: a trusted ingress step
-/// holding exactly `text` ([`ingress_of`]) whose very next step is the
-/// model's call (`MODEL` `PLANNER_RESPONSE` with its input tokens). An
-/// ingress followed by anything else, or by nothing yet, proves nothing.
+/// Agy can append a background task's notification to the same input after
+/// the PreInvocation hook. Only a completed system notification can intervene.
+fn task_message(step: &serde_json::Value) -> bool {
+    step["source"] == "SYSTEM"
+        && step["type"] == "SYSTEM_MESSAGE"
+        && step["status"] == "DONE"
+        && step["content"]
+            .as_str()
+            .and_then(|content| content.split_once("<SYSTEM_MESSAGE>\n"))
+            .is_some_and(|(_, body)| {
+                body.starts_with("[Message] timestamp=") && body.ends_with(HOOK_TAIL)
+            })
+}
+
+/// Return the exact ingress step whose contiguous input reached a model
+/// call with recorded input tokens. Gaps and other steps break the chain.
 pub fn presented_step(transcript: &str, text: &str) -> Option<u64> {
     let mut steps: Vec<(u64, serde_json::Value)> = transcript
         .lines()
@@ -208,15 +219,27 @@ pub fn presented_step(transcript: &str, text: &str) -> Option<u64> {
         .filter_map(|step| Some((step_index(&step)?, step)))
         .collect();
     steps.sort_by_key(|(index, _)| *index);
-    steps.windows(2).find_map(|pair| {
+    let mut ingress = None;
+    for pair in steps.windows(2) {
         let ((index, step), (next_index, next)) = (&pair[0], &pair[1]);
-        (*next_index == index + 1
-            && ingress_of(step, text)
-            && next["source"] == "MODEL"
+        if ingress_of(step, text) {
+            ingress = Some(*index);
+        }
+        if ingress.is_none() || index.checked_add(1) != Some(*next_index) {
+            ingress = None;
+            continue;
+        }
+        if next["source"] == "MODEL"
             && next["type"] == "PLANNER_RESPONSE"
-            && next["input_tokens"].as_u64().is_some())
-        .then_some(*index)
-    })
+            && next["input_tokens"].as_u64().is_some()
+        {
+            return ingress;
+        }
+        if !task_message(next) {
+            ingress = None;
+        }
+    }
+    None
 }
 
 /// One zooid's sidecar.
@@ -488,7 +511,12 @@ impl Handoff {
 
     /// Codex can consume an input during its active turn. This uses the
     /// same durable Handing intent without claiming that the turn is idle.
-    pub(crate) fn steer_from(&self, run: Id, from: u64, write: impl FnOnce(&str) -> Result<()>) -> Result<bool> {
+    pub(crate) fn steer_from(
+        &self,
+        run: Id,
+        from: u64,
+        write: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<bool> {
         self.hand_off_recording(run, Path::Stdin, Some(from), false, write)
     }
 
@@ -496,13 +524,26 @@ impl Handoff {
     /// call this, after that exact turn completed. Ambiguous writes never
     /// return to Prepared. Recheck evidence under the sidecar lock, since
     /// a concurrent node lookup may already have accepted the offer.
-    pub(crate) fn retry_rejected(&self, run: Id, delivery: Id,
-        evidence: impl FnOnce(&Offer) -> Result<Option<String>>) -> Result<()> {
+    pub(crate) fn retry_rejected(
+        &self,
+        run: Id,
+        delivery: Id,
+        evidence: impl FnOnce(&Offer) -> Result<Option<String>>,
+    ) -> Result<()> {
         self.locked(|read| {
-            let Read::Found(sidecar) = read else { bail!("unreadable sidecar"); };
-            if sidecar.live != Some(run) { return Ok(((), false)); }
-            let Some(offer) = sidecar.offer.as_mut() else { return Ok(((), false)); };
-            if offer.run != run || offer.delivery != delivery || offer.state != OfferState::Handing(Path::Stdin) {
+            let Read::Found(sidecar) = read else {
+                bail!("unreadable sidecar");
+            };
+            if sidecar.live != Some(run) {
+                return Ok(((), false));
+            }
+            let Some(offer) = sidecar.offer.as_mut() else {
+                return Ok(((), false));
+            };
+            if offer.run != run
+                || offer.delivery != delivery
+                || offer.state != OfferState::Handing(Path::Stdin)
+            {
                 return Ok(((), false));
             }
             offer.state = match evidence(offer)? {
@@ -848,7 +889,8 @@ impl Recipient {
             other => bail!("the recipient's provider {other:?} is not fed"),
         };
         if let Some(key) = object.keys().find(|key| {
-            !matches!(key.as_str(), "zooid" | "state_dir" | "provider") && Some(key.as_str()) != locator
+            !matches!(key.as_str(), "zooid" | "state_dir" | "provider")
+                && Some(key.as_str()) != locator
         }) {
             bail!("the recipient names a field {key:?} its {provider} provider does not carry");
         }
@@ -873,8 +915,12 @@ impl Recipient {
             zooid: zooid.to_owned(),
             state_dir: path("state_dir")?,
             transcripts: match provider {
-                "agy" => Transcripts::Agy { home: path("agy_home")? },
-                "claude" => Transcripts::Claude { projects: path("claude_projects")? },
+                "agy" => Transcripts::Agy {
+                    home: path("agy_home")?,
+                },
+                "claude" => Transcripts::Claude {
+                    projects: path("claude_projects")?,
+                },
                 _ => Transcripts::Codex,
             },
         })
@@ -883,9 +929,15 @@ impl Recipient {
 
 /// Independent Codex evidence, addressed by the run as well as the thread.
 pub(crate) fn codex_turn(state_dir: &FsPath, zooid: &str, offer: &Offer) -> Result<Option<String>> {
-    let Some(path) = super::codex_feed::rollout_file(state_dir, zooid, offer.run, &offer.conversation) else { return Ok(None); };
-    Ok(super::codex_feed::presented_at(&path, offer.from, &delivery_line(offer.delivery))?
-        .map(|at| format!("{}:{at}", offer.conversation)))
+    let Some(path) =
+        super::codex_feed::rollout_file(state_dir, zooid, offer.run, &offer.conversation)
+    else {
+        return Ok(None);
+    };
+    Ok(
+        super::codex_feed::presented_at(&path, offer.from, &delivery_line(offer.delivery))?
+            .map(|at| format!("{}:{at}", offer.conversation)),
+    )
 }
 
 /// The node's two calls.
@@ -1019,6 +1071,43 @@ mod tests {
 
     fn lines(lines: &[String]) -> String {
         lines.iter().map(|line| format!("{line}\n")).collect()
+    }
+
+    // c61b6dd9, steps 154–156: a scheduled task woke agy in the same
+    // model input as the hook. The evidence still names the hook step.
+    #[test]
+    fn scheduled_message_shares_the_call_with_the_hook() {
+        let text = presented_text(*ufoid(), "News: hello");
+        let hook = hook_step(154, &text);
+        let body = "<SYSTEM_MESSAGE>\n[Message] timestamp=t sender=c/task-152 \
+                    priority=HIGH content=ready\n</SYSTEM_MESSAGE>";
+        let message = |index| step(index, "SYSTEM", "SYSTEM_MESSAGE", body);
+        let check = |tail: &[String]| presented_step(&format!("{hook}\n{}", lines(tail)), &text);
+        assert_eq!(check(&[message(155), model(156)]), Some(154));
+        assert_eq!(check(&[message(155), message(156), model(157)]), Some(154));
+        assert_eq!(check(&[message(155)]), None);
+        assert_eq!(check(&[message(155), model(157)]), None);
+        assert_eq!(check(&[message(156), model(157)]), None);
+        assert_eq!(
+            check(&[step(155, "MODEL", "SYSTEM_MESSAGE", body), model(156)]),
+            None
+        );
+        assert_eq!(
+            check(&[step(155, "SYSTEM", "ERROR_MESSAGE", body), model(156)]),
+            None
+        );
+        assert_eq!(
+            check(&[
+                message(155),
+                step(156, "MODEL", "GENERIC", "tool"),
+                model(157)
+            ]),
+            None
+        );
+        assert_eq!(
+            check(&[message(155), step(156, "MODEL", "PLANNER_RESPONSE", "")]),
+            None
+        );
     }
 
     /// The shapes are agy's own (conversation 4a9cc36d, steps 1-2 and
