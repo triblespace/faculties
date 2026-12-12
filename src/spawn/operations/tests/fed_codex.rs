@@ -53,7 +53,7 @@ for line in sys.stdin:
             user(text)
             response(q, turn=dict(id=t1, status='inProgress'))
             notify('turn/started', turn=dict(id=t1, status='inProgress'))
-            if mode not in ('race', 'race-before', 'steered', 'idle'):
+            if mode not in ('race', 'race-before', 'race-over', 'steered', 'idle'):
                 output()
                 if mode == 'record': key.rename(key.with_suffix('.away'))
                 if mode == 'compact': notify('thread/compacted', turnId=t1)
@@ -75,7 +75,7 @@ for line in sys.stdin:
             notify('thread/tokenUsage/updated', turnId=t2, tokenUsage=dict(last=dict(totalTokens=900), modelContextWindow=1000))
             complete(t2)
     elif method == 'turn/steer':
-        assert mode in ('race', 'race-before', 'steered')
+        assert mode in ('race', 'race-before', 'race-over', 'steered')
         assert q['params']['expectedTurnId'] == t1
         error = dict(id=q['id'], error=dict(code=-32600, message='no active turn to steer'))
         if mode == 'steered':
@@ -88,6 +88,11 @@ for line in sys.stdin:
             emit(error)
             time.sleep(0.1)
             complete(t1)
+        elif mode == 'race-over':
+            notify('thread/tokenUsage/updated', turnId=t1, tokenUsage=dict(last=dict(totalTokens=900), total=dict(totalTokens=99999), modelContextWindow=1000))
+            complete(t1)
+            time.sleep(0.1)
+            emit(error)
         else:
             complete(t1)
             emit(error)
@@ -141,7 +146,7 @@ fn scripted(
         &stop,
         &mut |run, conversation| {
             seen.push((run, conversation.to_owned()));
-            if matches!(mode, "race" | "race-before" | "steered" | "idle") {
+            if matches!(mode, "race" | "race-before" | "race-over" | "steered" | "idle") {
                 assert_eq!(
                     handoff.deliver(Offer {
                         delivery: byte_id(91),
@@ -355,4 +360,30 @@ fn codex_rollover_retries_recording_before_it_closes_input() {
     let run = newest_run(&f.spawn, &launched);
     assert_eq!(run.context_occupancy, [851]);
     assert!(f.directory.path().join("spawn.key").is_file());
+}
+
+#[test]
+fn codex_rejected_steer_on_context_over_turn_returns_to_prepared_before_closing() {
+    let (f, launched, end, _, calls) = scripted("race-over");
+    assert_eq!(end, FeedEnd::ContextOver);
+    assert_eq!(
+        calls.iter().filter(|q| q["method"] == "turn/steer").count(),
+        1
+    );
+    assert_eq!(
+        calls.iter().filter(|q| q["method"] == "turn/start").count(),
+        1,
+        "context is already over, so rejected steer returns to Prepared without starting turn 2"
+    );
+    let handoff = Handoff::new(&f.spawn.launch.state_dir, &launched.name);
+    let answer = handoff
+        .lookup_by(byte_id(92), byte_id(91), true, |offer| {
+            crate::spawn::handoff::codex_turn(&f.spawn.launch.state_dir, &launched.name, offer)
+        })
+        .unwrap();
+    assert_eq!(
+        answer,
+        Answer::NotSubmitted,
+        "rejected steer before close must not be fenced as Held"
+    );
 }

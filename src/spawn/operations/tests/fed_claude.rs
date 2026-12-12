@@ -666,10 +666,10 @@ fn a_fed_claude_end_not_recorded_keeps_its_input_open_and_is_tried_again() {
 
 /// A fed Claude reads stream-json from its feeder, writes it to its report,
 /// and has no inbox hooks; its feeder is told it feeds Claude, and feeds it
-/// claimed too. A Claude whose input a node holds is not fed, and keeps its
-/// hooks.
+/// claimed too. A Claude whose input a node holds is fed as well: it reads
+/// stream-json from its parent, the node's claimed feeder, and has no hooks.
 #[test]
-fn a_fed_claude_streams_and_has_no_inbox_hooks_and_a_parented_one_keeps_them() {
+fn a_fed_claude_streams_and_has_no_inbox_hooks_and_a_parented_one_is_fed_by_its_node() {
     let f = fixture();
     let launched = f.spawn.run(&f.request("Fed claude task.")).unwrap();
     let script = f.script(0);
@@ -721,13 +721,18 @@ fn a_fed_claude_streams_and_has_no_inbox_hooks_and_a_parented_one_keeps_them() {
     let node = f.relaunch(|launch| launch.parent_owned = true);
     let parented = node.run(&f.request("Parented claude task.")).unwrap();
     let script = std::fs::read_to_string(node.launch.file(&parented.name, "sh")).unwrap();
-    assert!(script.contains("--output-format json"), "{script}");
-    assert!(!script.contains("stream-json"), "{script}");
-    assert!(!script.contains("DISABLE_AUTO_COMPACT"), "{script}");
+    assert!(
+        script.contains("--input-format stream-json --verbose --output-format stream-json"),
+        "{script}"
+    );
+    assert!(
+        script.contains("export DISABLE_AUTO_COMPACT=1\n"),
+        "{script}"
+    );
+    // The node holds its input: no feeder of its own runs in the script.
+    assert!(!script.contains("< <("), "{script}");
     let settings = node.launch.file(&parented.name, "settings.json");
-    assert!(std::fs::read_to_string(settings)
-        .unwrap()
-        .contains("inbox post"));
+    assert_eq!(std::fs::read_to_string(settings).unwrap(), "{}\n");
 }
 
 /// The node's side of a claimed fed Claude: its adapter's recipient file

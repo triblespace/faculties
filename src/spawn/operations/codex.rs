@@ -138,7 +138,7 @@ impl Spawn {
                         })?;
                         pending = None;
                     }
-                    if idle && turns.failed() {
+                    if pending.is_none() && idle && turns.failed() {
                         // Record the failed turn before closing input. A missing
                         // signing key must not turn its process exit into success.
                         match self.publish(entity! { ExclusiveId::force_ref(&request.run) @
@@ -150,7 +150,7 @@ impl Spawn {
                                 request.name
                             ),
                         }
-                    } else if idle && turns.over(request.context_percent) {
+                    } else if pending.is_none() && idle && turns.over(request.context_percent) {
                         match self.record_context_end(
                             request.run,
                             turns.compacted,

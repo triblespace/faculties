@@ -144,15 +144,16 @@ impl ReportReader {
             self.responses.push(v.clone());
         }
         if let super::agy::StreamStart::Init(thread) = stream_start(line) {
-            if self
-                .turns
-                .thread_id
-                .as_ref()
-                .is_some_and(|old| old != &thread)
-            {
-                bail!("Codex report named another thread");
+            if let Some(old) = self.turns.thread_id.as_deref() {
+                if old != thread {
+                    if v.get("id").is_some() {
+                        bail!("Codex report named another thread");
+                    }
+                    return Ok(());
+                }
+            } else {
+                self.turns.thread_id = Some(thread);
             }
-            self.turns.thread_id = Some(thread);
             return Ok(());
         }
         let p = &v["params"];
@@ -522,5 +523,26 @@ mod tests {
             presented_at(&path, from, "nonce").unwrap(),
             Some(old.len() as u64)
         );
+    }
+    #[test]
+    fn secondary_thread_started_notification_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report");
+        let main = "11111111-2222-4333-8444-555555555555";
+        let sub = "22222222-2222-4333-8444-555555555555";
+        let turn = "11111111-2222-4333-8444-555555555551";
+        let mut reader = ReportReader::new(path.clone());
+        let events = format!(
+            "{}\n{}\n{}\n{}\n",
+            serde_json::json!({"id": THREAD_START, "result": {"thread": {"id": main}}}),
+            serde_json::json!({"method": "thread/started", "params": {"thread": {"id": sub}}}),
+            serde_json::json!({"method": "turn/started", "params": {"threadId": main, "turn": {"id": turn}}}),
+            serde_json::json!({"method": "turn/completed", "params": {"threadId": main, "turn": {"id": turn, "status": "completed"}}}),
+        );
+        std::fs::write(&path, events).unwrap();
+        reader.advance().unwrap();
+        assert_eq!(reader.turns.thread_id.as_deref(), Some(main));
+        assert_eq!(reader.turns.last_completed.as_deref(), Some(turn));
+        assert!(reader.turns.idle_since(0));
     }
 }
