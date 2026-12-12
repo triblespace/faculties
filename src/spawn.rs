@@ -697,6 +697,13 @@ pub fn previous_context_text(previous: &PreviousContext) -> String {
             switch.to_provider,
             switch.choice_reason
         ),
+        None if previous.host_stopped => format!(
+            "## Your previous context\n\nThis context follows your previous one, run {:x}, which \
+             did not end at its limit: your host stopped it when its node shut down, and you did \
+             not choose that end. Anything you had begun may be unfinished, and a tool call you \
+             made then may or may not have taken effect, so check before you repeat it. ",
+            previous.run
+        ),
         None => format!(
             "## Your previous context\n\nThis context follows your previous one, run {:x}, which \
              ended at its limit. ",
@@ -880,14 +887,27 @@ pub fn assemble_brief(preamble: &str, brief: &str) -> String {
 
 /// An agy zooid's first input when it continues its own conversation: the
 /// conversation already holds its wake, who it is and the brief, so only
-/// what is new is said. Nothing it did before is repeated for it.
-pub fn agy_resume_prompt(name: &str, spawner: &str, conversation: &str) -> String {
+/// what is new is said, including why its previous run ended when its own
+/// node stopped it ([`PreviousContext::host_stopped`]). Nothing it did
+/// before is repeated for it.
+pub fn agy_resume_prompt(
+    name: &str,
+    spawner: &str,
+    conversation: &str,
+    previous: Option<&PreviousContext>,
+) -> String {
+    let ended = if previous.is_some_and(|previous| previous.host_stopped) {
+        "Your previous run did not end by itself: your host stopped it when its node shut \
+         down, and you did not choose that end"
+    } else {
+        "Your previous run ended"
+    };
     format!(
         "You are {name} again, started once more by {spawner} with the same brief. This is \
          your own conversation {conversation}, continued: your wake, the brief and everything \
-         you did are above. Your previous run ended; anything you had begun may be unfinished, \
-         and a tool call you made then may or may not have taken effect, so check before you \
-         repeat it. `orient_poll` (persona {name}, peek true) reads your inbox.\n"
+         you did are above. {ended}; anything you had begun may be unfinished, and a tool call \
+         you made then may or may not have taken effect, so check before you repeat it. \
+         `orient_poll` (persona {name}, peek true) reads your inbox.\n"
     )
 }
 
@@ -1588,10 +1608,14 @@ mod tests {
         assert!(!text.contains("ended at its limit"), "{text}");
         let limit = previous_context_text(&PreviousContext {
             host_stopped: false,
-            ..stopped
+            ..stopped.clone()
         });
         assert!(limit.contains("ended at its limit"), "{limit}");
         assert!(!limit.contains("your host stopped it"), "{limit}");
+        let continued = agy_resume_prompt("lusab-babad", "tutor", "c-1", Some(&stopped));
+        assert!(continued.contains("your host stopped it"), "{continued}");
+        let ended = agy_resume_prompt("lusab-babad", "tutor", "c-1", None);
+        assert!(!ended.contains("your host stopped it"), "{ended}");
     }
 
     #[test]
@@ -1639,7 +1663,7 @@ mod tests {
                 }
             }
         }
-        texts.push(agy_resume_prompt("lusab-babad", "tutor", "c-1"));
+        texts.push(agy_resume_prompt("lusab-babad", "tutor", "c-1", None));
         for text in &texts {
             for instruction in instructions {
                 assert!(!text.contains(instruction), "{instruction}: {text}");
@@ -1665,7 +1689,7 @@ mod tests {
             unread.contains("`orient_poll` (persona lusab-babad, peek true) reads it"),
             "{unread}"
         );
-        let resumed = agy_resume_prompt("lusab-babad", "tutor", "c-1");
+        let resumed = agy_resume_prompt("lusab-babad", "tutor", "c-1", None);
         assert!(
             resumed.contains("`orient_poll` (persona lusab-babad, peek true) reads your inbox"),
             "{resumed}"

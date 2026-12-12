@@ -3876,7 +3876,7 @@ impl Spawn {
             // none, so nothing claims it received one.
             let (prompt, cover) = match &agy_resume.conversation {
                 Some(conversation) => (
-                    super::agy_resume_prompt(&name, spawner_label, conversation),
+                    super::agy_resume_prompt(&name, spawner_label, conversation, previous.as_ref()),
                     None,
                 ),
                 None => (prompt, cover),
@@ -7081,9 +7081,16 @@ impl Spawn {
             tail,
             lived,
             journal,
+            // Told only when that is why it ended: a stopped run that had
+            // already reached its limit, or ended on a provider error, is
+            // told that instead.
+            host_stopped: provider_switch.is_none()
+                && run.is_some_and(|context| {
+                    context.parent_stopped
+                        && !(ended_clean(context, local) && reached_its_limit(context).is_ok())
+                }),
             waiting,
             provider_switch,
-            host_stopped: false,
         })
     }
 
@@ -7900,6 +7907,16 @@ pub(super) fn ids(values: &[Id]) -> String {
 
 /// How a run ended, in a few words.
 pub fn describe_end(run: &RunView) -> String {
+    let end = own_end(run);
+    if run.parent_stopped && run.ended() {
+        format!("{end}; its node stopped it on its own way down")
+    } else {
+        end
+    }
+}
+
+/// How a run's process ended, without its node's record of stopping it.
+fn own_end(run: &RunView) -> String {
     if !run.ended() {
         return "not ended".to_owned();
     }
@@ -8261,16 +8278,28 @@ pub fn next_context_due_with_cause(
     }
     // A node-owned run's end is clean only as its parent reaped it: a run
     // finished as lost or never started has neither code nor signal, and
-    // no tag it carries makes that a clean end.
-    if context.parent_owned && context.exit_code.is_empty() && context.signal.is_empty() {
+    // no tag it carries makes that a clean end. Its node's record that it
+    // stopped the run on its own way down is the one exception: the node saw
+    // what ended it, so the run comes back, though how its process ended
+    // stays unknown ([`TAG_PARENT_STOPPED_RUN`]).
+    if context.parent_owned
+        && context.exit_code.is_empty()
+        && context.signal.is_empty()
+        && !context.parent_stopped
+    {
         return Err(format!(
             "its node never reaped it ({})",
             describe_end(context)
         ));
     }
     let is_local = context.provider.iter().any(|p| p == Provider::Local.name());
-    let cause = if ended_clean(context, is_local) {
-        reached_its_limit(context)?;
+    // The context's own end decides first: at its limit, or on a provider
+    // error. Only a run that ended neither way and whose node recorded
+    // stopping it comes back because its host stopped it; the exit is then
+    // the stop's (0 for an agent whose input closed, a signal past the
+    // grace, nothing for one lost mid-shutdown) and says nothing more.
+    let limit = ended_clean(context, is_local).then(|| reached_its_limit(context));
+    let cause = if let Some(Ok(())) = limit {
         NextContextCause::LimitReached
     } else if let Some((failed_provider, reason, excluded)) = provider_error_rollover(view, at) {
         if excluded.len() >= 3 {
@@ -8288,6 +8317,10 @@ pub fn next_context_due_with_cause(
             reason,
             excluded,
         }
+    } else if context.parent_stopped {
+        NextContextCause::HostStopped
+    } else if let Some(Err(why)) = limit {
+        return Err(why);
     } else {
         return Err(format!(
             "it did not end cleanly ({})",

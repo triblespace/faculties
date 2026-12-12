@@ -352,8 +352,25 @@ impl Spawn {
     /// back with the node. Only for a run this node parents that has no
     /// recorded end; a stop that follows a declaration is not this.
     pub fn parent_stopped(&self, name: &str, run: Id) -> Result<()> {
-        let _ = (name, run);
-        Ok(())
+        let host = self.local_host()?;
+        let view = self.show(name)?;
+        let context = view
+            .runs
+            .iter()
+            .find(|context| context.id == run)
+            .ok_or_else(|| anyhow!("run {run:x} is not one of {name}'s"))?;
+        ensure!(
+            context.parent_owned && context.parent_host == [host],
+            "run {run:x} of {name} is not parented by this host's node"
+        );
+        ensure!(
+            !context.ended(),
+            "run {run:x} of {name} has already ended ({}): its node did not stop it",
+            describe_end(context)
+        );
+        self.publish(entity! { ExclusiveId::force_ref(&run) @
+            metadata::tag: TAG_PARENT_STOPPED_RUN,
+        })
     }
 
     /// This host's node-owned runs with no recorded end: what a node

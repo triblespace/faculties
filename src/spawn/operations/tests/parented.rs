@@ -518,7 +518,8 @@ fn a_context_its_node_stopped_comes_back_with_the_node() {
             "{name}: agy goes on in its own conversation ({})",
             second.agy_resume.reason
         );
-        let brief = std::fs::read_to_string(second.report.with_extension("brief")).unwrap();
+        // A continued conversation is told why, in its first input.
+        let brief = std::fs::read_to_string(second.report.with_extension("prompt")).unwrap();
         assert!(brief.contains("your host stopped it"), "{name}: {brief}");
     }
 }
