@@ -469,7 +469,7 @@ impl Handoff {
         path: Path,
         write: impl FnOnce(&str) -> Result<()>,
     ) -> Result<bool> {
-        self.hand_off_recording(run, path, None, write)
+        self.hand_off_recording(run, path, None, true, write)
     }
 
     /// [`Self::hand_off`] by stdin for an agent whose record of the offer
@@ -483,7 +483,34 @@ impl Handoff {
         from: u64,
         write: impl FnOnce(&str) -> Result<()>,
     ) -> Result<bool> {
-        self.hand_off_recording(run, Path::Stdin, Some(from), write)
+        self.hand_off_recording(run, Path::Stdin, Some(from), true, write)
+    }
+
+    /// Codex can consume an input during its active turn. This uses the
+    /// same durable Handing intent without claiming that the turn is idle.
+    pub(crate) fn steer_from(&self, run: Id, from: u64, write: impl FnOnce(&str) -> Result<()>) -> Result<bool> {
+        self.hand_off_recording(run, Path::Stdin, Some(from), false, write)
+    }
+
+    /// Only the feeder that received an explicit stale-turn rejection may
+    /// call this, after that exact turn completed. Ambiguous writes never
+    /// return to Prepared. Recheck evidence under the sidecar lock, since
+    /// a concurrent node lookup may already have accepted the offer.
+    pub(crate) fn retry_rejected(&self, run: Id, delivery: Id,
+        evidence: impl FnOnce(&Offer) -> Result<Option<String>>) -> Result<()> {
+        self.locked(|read| {
+            let Read::Found(sidecar) = read else { bail!("unreadable sidecar"); };
+            if sidecar.live != Some(run) { return Ok(((), false)); }
+            let Some(offer) = sidecar.offer.as_mut() else { return Ok(((), false)); };
+            if offer.run != run || offer.delivery != delivery || offer.state != OfferState::Handing(Path::Stdin) {
+                return Ok(((), false));
+            }
+            offer.state = match evidence(offer)? {
+                Some(turn) => OfferState::Accepted(turn),
+                None => OfferState::Prepared,
+            };
+            Ok(((), true))
+        })
     }
 
     fn hand_off_recording(
@@ -491,6 +518,7 @@ impl Handoff {
         run: Id,
         path: Path,
         from: Option<u64>,
+        require_idle: bool,
         write: impl FnOnce(&str) -> Result<()>,
     ) -> Result<bool> {
         self.locked(|read| {
@@ -510,7 +538,7 @@ impl Handoff {
             if live != Some(run)
                 || offer.run != run
                 || offer.state != OfferState::Prepared
-                || (path == Path::Stdin && !idle)
+                || (path == Path::Stdin && require_idle && !idle)
             {
                 return Ok((None, changed));
             }
@@ -757,6 +785,8 @@ pub enum Transcripts {
     /// Claude: its `~/.claude/projects` (`"claude_projects"`); the node's
     /// conversation is the run's session.
     Claude { projects: PathBuf },
+    /// Per-run CODEX_HOME derives from the recipient and the offer run.
+    Codex,
 }
 
 impl Recipient {
@@ -771,6 +801,7 @@ impl Recipient {
                 Ok(agy_turn(offer, &whole))
             }
             Transcripts::Claude { projects } => claude_turn(projects, offer),
+            Transcripts::Codex => codex_turn(&self.state_dir, &self.zooid, offer),
         }
     }
 }
@@ -811,12 +842,13 @@ impl Recipient {
                 .context("the recipient's provider is not a name")?,
         };
         let locator = match provider {
-            "agy" => "agy_home",
-            "claude" => "claude_projects",
+            "agy" => Some("agy_home"),
+            "claude" => Some("claude_projects"),
+            "codex" => None,
             other => bail!("the recipient's provider {other:?} is not fed"),
         };
         if let Some(key) = object.keys().find(|key| {
-            !matches!(key.as_str(), "zooid" | "state_dir" | "provider") && *key != locator
+            !matches!(key.as_str(), "zooid" | "state_dir" | "provider") && Some(key.as_str()) != locator
         }) {
             bail!("the recipient names a field {key:?} its {provider} provider does not carry");
         }
@@ -837,16 +869,23 @@ impl Recipient {
             }
             Ok(path)
         };
-        let place = path(locator)?;
         Ok(Self {
             zooid: zooid.to_owned(),
             state_dir: path("state_dir")?,
             transcripts: match provider {
-                "agy" => Transcripts::Agy { home: place },
-                _ => Transcripts::Claude { projects: place },
+                "agy" => Transcripts::Agy { home: path("agy_home")? },
+                "claude" => Transcripts::Claude { projects: path("claude_projects")? },
+                _ => Transcripts::Codex,
             },
         })
     }
+}
+
+/// Independent Codex evidence, addressed by the run as well as the thread.
+pub(crate) fn codex_turn(state_dir: &FsPath, zooid: &str, offer: &Offer) -> Result<Option<String>> {
+    let Some(path) = super::codex_feed::rollout_file(state_dir, zooid, offer.run, &offer.conversation) else { return Ok(None); };
+    Ok(super::codex_feed::presented_at(&path, offer.from, &delivery_line(offer.delivery))?
+        .map(|at| format!("{}:{at}", offer.conversation)))
 }
 
 /// The node's two calls.

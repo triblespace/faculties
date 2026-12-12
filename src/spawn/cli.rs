@@ -351,19 +351,17 @@ enum Command {
         #[arg(long, value_name = "PID")]
         agent: Option<u32>,
         /// The node delivers this zooid's news: read none, hold the run's
-        /// custody of the offer sidecar, write a prepared offer only while
-        /// the agent is idle.
+        /// custody of the offer sidecar. Codex may also steer an active turn.
         #[arg(long)]
         claimed: bool,
-        /// The agent fed: `agy`, or `claude` (its stream-json; its turns
-        /// read from its report, its news delivered once its session's
-        /// transcript shows it).
+        /// The agent fed: `agy`, `claude` (stream-json), or `codex`
+        /// (app-server JSON-RPC, requires --claimed).
         #[arg(long, default_value = "agy")]
         provider: String,
-        /// A fed Claude's context ends after a turn whose last call used
-        /// more than this percent of its window, or once Claude compacted it.
-        #[arg(long, default_value_t = super::claude_feed::DEFAULT_CONTEXT_PERCENT)]
-        context_percent: u8,
+        /// End after a turn past this share of the window, or compaction.
+        /// Defaults to 90 for Claude, 85 for Codex.
+        #[arg(long)]
+        context_percent: Option<u8>,
     },
     /// The unit's stop-post step: record the end, message the spawner as the
     /// zooid, then retire the persona. Safe to run again after a failure: an
@@ -902,12 +900,16 @@ pub fn run() -> Result<()> {
     {
         let provider = Provider::parse(provider)?;
         ensure!(
-            matches!(provider, Provider::Agy | Provider::Claude),
-            "zooid feed feeds agy or claude, not {}",
+            matches!(provider, Provider::Agy | Provider::Claude | Provider::Codex),
+            "zooid feed feeds agy, claude or codex, not {}",
             provider.name()
         );
+        ensure!(provider != Provider::Codex || *claimed, "Codex app-server needs --claimed");
+        let context_percent = context_percent.unwrap_or(if provider == Provider::Codex {
+            super::codex_feed::DEFAULT_CONTEXT_PERCENT
+        } else {super::claude_feed::DEFAULT_CONTEXT_PERCENT});
         ensure!(
-            (1..=100).contains(context_percent),
+            (1..=100).contains(&context_percent),
             "--context-percent {context_percent} is not from 1 to 100"
         );
         // Like a wait it lasts a context: every read opens the pile afresh.
@@ -921,7 +923,7 @@ pub fn run() -> Result<()> {
                 rounds: None,
                 claimed: *claimed,
                 provider,
-                context_percent: *context_percent,
+                context_percent,
             },
             &mut std::io::stdout().lock(),
         )?;

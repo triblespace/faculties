@@ -2022,13 +2022,12 @@ pub struct FeedRequest {
     /// reads none, holds the run's custody of the offer sidecar for its
     /// context, and writes a prepared offer only while the agent is idle.
     pub claimed: bool,
-    /// The agent fed: agy, or Claude ([`super::claude_feed`]). Claude's
-    /// events are its own stream-json, its turns are read from its report,
-    /// and its news counts as delivered only once its transcript shows it.
+    /// The fed provider: agy, Claude stream-json, or claimed Codex
+    /// app-server JSON-RPC. Claimed news is accepted from the provider's
+    /// transcript, never from a transport acknowledgement.
     pub provider: Provider,
-    /// A fed Claude's context ends after the turn whose last call used more
-    /// than this percent of its window
-    /// ([`super::claude_feed::DEFAULT_CONTEXT_PERCENT`]).
+    /// Claude and Codex end after a completed turn past this share of the
+    /// window, or after compaction. Defaults: Claude 90%, Codex 85%.
     pub context_percent: u8,
 }
 
@@ -2044,7 +2043,7 @@ pub enum FeedEnd {
     Despawned,
     /// A write failed: the agent no longer reads.
     AgentGone,
-    /// A fed Claude's turn ended in an error result: its input is closed,
+    /// A hosted turn ended in an error result: its input is closed,
     /// so it exits as an unfed one would have, and settlement reads the
     /// error as it reads an unfed one's.
     TurnFailed,
@@ -2171,6 +2170,7 @@ impl InitReader {
             self.scanned += end + 1;
             let start = match self.provider {
                 Provider::Claude => super::claude_feed::stream_start(line),
+                Provider::Codex => super::codex_feed::stream_start(line),
                 _ => super::agy::stream_start(line),
             };
             match start {
@@ -2808,6 +2808,12 @@ impl Spawn {
     fn agent(&self, provider: Provider, effort: &str, files: &RunFiles) -> Result<AgentLine> {
         let text = |path: &Path| path.display().to_string();
         Ok(match provider {
+            Provider::Codex if files.fed => AgentLine {
+                argv: vec![text(&self.launch.codex), "app-server".to_owned()],
+                env: vec![("CODEX_HOME".to_owned(), text(&files.codex_home))],
+                secrets: Vec::new(),
+                stdout_is_report: true,
+            },
             Provider::Codex => {
                 // codex has no `max`; `xhigh` is its highest.
                 let effort = if effort == "max" { "xhigh" } else { effort };
@@ -3803,14 +3809,18 @@ impl Spawn {
             let preferred_author = context.next_context.then_some(persona);
             // Every agy zooid is fed: it hears colony news between its
             // turns, and its context's end is watched, so it can go on past it.
-            // So is a Claude zooid whose input no node holds: a node's
-            // delivery reads agy transcripts only, so a parented Claude
-            // keeps its inbox hooks.
+            // Standalone Claude uses its stream feeder. Node-parented
+            // Codex uses app-server and claimed rollout-verified delivery;
+            // standalone Codex retains its one-shot exec contract.
             let fed =
-                provider == Provider::Agy || (provider == Provider::Claude && !launch.parent_owned);
+                provider == Provider::Agy || (provider == Provider::Claude && !launch.parent_owned)
+                    || (provider == Provider::Codex && launch.parent_owned);
             // A fed Claude's feeder is told whose events it writes, and
             // where its context ends.
-            let feed_args = if provider == Provider::Claude {
+            let feed_args = if provider == Provider::Codex {
+                vec!["--provider".into(), "codex".into(), "--context-percent".into(),
+                    super::codex_feed::DEFAULT_CONTEXT_PERCENT.to_string()]
+            } else if provider == Provider::Claude {
                 vec![
                     "--provider".to_owned(),
                     Provider::Claude.name().to_owned(),
@@ -4871,6 +4881,15 @@ impl Spawn {
                 _ => None,
             };
         }
+        if agent == Some(Provider::Codex.name()) {
+            let text = raw();
+            if let Some(thread) = text.lines().find_map(|line| match super::codex_feed::stream_start(line.as_bytes()) {
+                super::agy::StreamStart::Init(thread) => Some(thread), _ => None,
+            }) {
+                reported.source_locator = Some(format!("session/{thread}"));
+                return super::codex_feed::last_reply(&text);
+            }
+        }
         if agent != Some(Provider::Claude.name()) {
             return Some(raw());
         }
@@ -5643,13 +5662,13 @@ impl Spawn {
         match imported {
             Ok(pieces) => {
                 let codex_capacity = found.source == crate::archive::ImportSource::Codex
-                    && is_provider_failure(view)
+                    && hosted_end_exit(view)
                     && pieces > 0
                     && withheld == 0
                     && hosted::codex_context_limit(&bytes.as_ref()[..end as usize]);
                 let codex_provider_err = if !codex_capacity
                     && found.source == crate::archive::ImportSource::Codex
-                    && is_provider_failure(view)
+                    && hosted_end_exit(view)
                     && withheld == 0
                 {
                     hosted::codex_provider_error(&bytes.as_ref()[..end as usize])
@@ -5818,7 +5837,12 @@ impl Spawn {
             if !home.try_exists().context("inspect this run's Codex home")? {
                 return Ok(Located::Outside);
             }
-            let Some(rollout) = hosted::codex_rollout(&home)? else {
+            let bound = match view.source_locator.as_slice() {
+                [] => None,
+                [locator] => Some(locator.strip_prefix("session/").context("invalid Codex source locator")?),
+                _ => bail!("the Codex run has several source locators"),
+            };
+            let Some(rollout) = hosted::codex_rollout_for(&home, bound)? else {
                 return Ok(if view.source_locator.is_empty() {
                     Located::Nothing("Its own Codex home contains no exec rollout.".to_owned())
                 } else {
@@ -6123,6 +6147,9 @@ impl Spawn {
         stop: Option<&std::sync::atomic::AtomicBool>,
         mut observe: Option<&mut ConversationObserver<'_>>,
     ) -> Result<FeedEnd> {
+        if request.provider == Provider::Codex {
+            return self.feed_claimed_codex(request, out, stop, observe);
+        }
         let stopping = || stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::SeqCst));
         let prompt_path = self.launch.file(&request.name, "prompt");
         let prompt = std::fs::read_to_string(&prompt_path)
@@ -6567,18 +6594,22 @@ impl Spawn {
         turns: &super::claude_feed::Turns,
         percent: u8,
     ) -> Result<()> {
+        self.record_context_end(run, turns.compacted, turns.occupancy, turns.window, percent)
+    }
+
+    fn record_context_end(&self, run: Id, compacted: bool, occupancy: u64, window: Option<u64>, percent: u8) -> Result<()> {
         let mut end = Fragment::empty();
-        if turns.compacted {
+        if compacted {
             end += entity! { ExclusiveId::force_ref(&run) @
                 metadata::tag: TAG_COMPACTED_RUN,
             };
         }
-        if let Some(window) = turns.window {
+        if let Some(window) = window {
             let limit =
                 u64::try_from(u128::from(window) * u128::from(percent) / 100).unwrap_or(u64::MAX);
-            if turns.occupancy > limit {
+            if occupancy > limit || compacted {
                 end += entity! { ExclusiveId::force_ref(&run) @
-                    attrs::life_occupancy: turns.occupancy,
+                    attrs::life_occupancy: occupancy,
                     attrs::life_limit: limit,
                 };
             }
@@ -7947,7 +7978,7 @@ pub fn ended_clean(run: &RunView, local: bool) -> bool {
     // A provider's error is no clean end, whatever its exit code: a fed
     // Claude exits 0 once its feeder closes its input after the error
     // result. Its next context goes to another provider.
-    if run.provider_error_ended {
+    if run.provider_error_ended || (run.task_unfinished && run.provider == ["codex"] && !run.limit_ended) {
         return false;
     }
     if run.stopped_unexited {
@@ -7986,25 +8017,25 @@ pub fn ended_by_its_limit(run: &RunView) -> bool {
 pub fn stopped_at_its_limit(run: &RunView) -> bool {
     run.stopped_unexited
         && (!has_hosted_capacity_adapter(run)
-            || fed_claude_end(run)
-            || (is_claude(run) && run.limit_ended))
+            || fed_hosted_end(run)
+            || (has_hosted_capacity_adapter(run) && run.limit_ended))
         && reached_its_limit(run).is_ok()
 }
 
-/// A fed Claude's feeder recorded its context's end before it closed the
+/// A hosted feeder recorded its context's end before it closed the
 /// agent's input ([`Spawn::record_claude_end`]): its last call past the
 /// declared share of the window, or a compaction. Not a hosted end that
 /// settlement recorded from its terminal result (a limit or a provider's
 /// error): that end is the hosted one. The exit code plays no part.
-fn fed_claude_end(run: &RunView) -> bool {
-    is_claude(run)
+fn fed_hosted_end(run: &RunView) -> bool {
+    has_hosted_capacity_adapter(run)
         && !run.limit_ended
         && !run.provider_error_ended
         && match (
             run.context_occupancy.as_slice(),
             run.context_limit.as_slice(),
         ) {
-            ([occupancy], [limit]) => occupancy > limit,
+            ([occupancy], [limit]) => run.compacted || occupancy > limit,
             ([], []) => run.compacted,
             _ => false,
         }
@@ -8017,10 +8048,10 @@ fn fed_claude_end(run: &RunView) -> bool {
 /// ([`attrs::life_occupancy`]). Claude and Codex report
 /// typed terminal errors and need an exact, nonempty predecessor archive
 /// before a successor can start. A fed Claude's context ends as its feeder
-/// recorded ([`fed_claude_end`]), and needs the same archive.
+/// recorded ([`fed_hosted_end`]), and needs the same archive.
 pub fn reached_its_limit(run: &RunView) -> std::result::Result<(), String> {
     if has_hosted_capacity_adapter(run) {
-        if !fed_claude_end(run) && (!run.limit_ended || !hosted_end_exit(run)) {
+        if !fed_hosted_end(run) && (!run.limit_ended || !hosted_end_exit(run)) {
             return Err("it recorded no hosted capacity end".to_owned());
         }
         return match (
@@ -8057,32 +8088,15 @@ fn has_hosted_capacity_adapter(run: &RunView) -> bool {
     matches!(run.provider.as_slice(), [provider] if provider == "claude" || provider == "codex")
 }
 
-fn is_provider_failure(run: &RunView) -> bool {
-    run.exit_code == [1] && run.signal.is_empty() && run.result == ["exit-code"]
-}
 
-fn is_claude(run: &RunView) -> bool {
-    matches!(run.provider.as_slice(), [provider] if provider == Provider::Claude.name())
-}
-
-/// The exit that goes with a recorded hosted end. Codex exits 1 after a
-/// failed call ([`is_provider_failure`]). Claude's code is not evidence: its
-/// settlement read its bound terminal result, and a fed Claude exits when its
-/// feeder closes its input after that result, with the code the CLI chooses
-/// ([`hosted::ended_by_itself`]). For Claude any exit of its own counts, and
-/// so does its feeder's stop after its input closed, signal or not
-/// ([`hosted::its_result_stands`]); another signal or the runtime limit
-/// never does.
+/// A hosted terminal event remains evidence after the feeder closes stdin
+/// and, if necessary, stops the process. An unrelated signal or runtime
+/// timeout is not that end. The cause still comes from the bound result
+/// (Claude) or the archived rollout (Codex), never the exit code alone.
 fn hosted_end_exit(run: &RunView) -> bool {
-    if is_claude(run) {
-        (run.stopped_unexited || (run.exit_code.len() == 1 && run.signal.is_empty()))
-            && !run
-                .result
-                .iter()
-                .any(|result| result == super::TIMEOUT_RESULT)
-    } else {
-        is_provider_failure(run)
-    }
+    has_hosted_capacity_adapter(run)
+        && (run.stopped_unexited || (run.exit_code.len() == 1 && run.signal.is_empty()))
+        && !run.result.iter().any(|result| result == super::TIMEOUT_RESULT)
 }
 
 /// The agy conversation a run lives in: the one it `continued`, or the one
@@ -8137,9 +8151,9 @@ fn provider_error_rollover(
     at: usize,
 ) -> Option<(Provider, String, Vec<Provider>)> {
     let context = &view.runs[at];
-    // A Claude its feeder stopped after its error result ended by that
+    // A hosted process its feeder stopped after its error result ended by that
     // error: the signal is the stop's ([`hosted::its_result_stands`]).
-    let stop_only = context.stopped_unexited && is_claude(context);
+    let stop_only = context.stopped_unexited && has_hosted_capacity_adapter(context);
     if !context.provider_error_ended
         || (!context.signal.is_empty() && !stop_only)
         || context
@@ -8760,10 +8774,12 @@ fn show_run(out: &mut String, name: &str, run: &RunView, whole: bool) {
 }
 
 pub mod parent;
+mod codex;
 
 #[cfg(test)]
 mod tests {
     mod fed_claude;
+    mod fed_codex;
     mod hosted_rollover;
     mod occurrences;
     mod parented;
