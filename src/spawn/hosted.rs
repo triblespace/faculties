@@ -147,9 +147,9 @@ pub(super) fn classify_provider_error_text(provider: &str, text: &str) -> Option
     None
 }
 
-/// Extract the typed terminal `error` object of a single-turn Codex exec
-/// rollout, or `None` if the rollout is incomplete, multi-turn, aborted, or
-/// has no typed error.
+/// Extract the last completed turn's typed error. Earlier failures do not
+/// survive a later turn; an unfinished, aborted or mismatched final turn
+/// supplies no terminal evidence. Works for exec and app-server rollouts.
 fn codex_terminal_error(rollout: &[u8]) -> Option<serde_json::Value> {
     if !rollout.ends_with(b"\n") {
         return None;
@@ -176,7 +176,8 @@ fn codex_terminal_error(rollout: &[u8]) -> Option<serde_json::Value> {
         }
         let payload = &value["payload"];
         match payload["type"].as_str() {
-            Some("task_started") if started.is_none() && ended.is_none() => {
+            Some("task_started") if started.is_none() || ended.is_some() => {
+                ended = None;
                 let turn = payload["turn_id"].as_str().filter(|id| is_uuid(id))?;
                 started = Some(turn.to_owned());
             }
@@ -201,7 +202,7 @@ pub(super) fn codex_context_limit(rollout: &[u8]) -> bool {
         .is_some_and(|err| err["codex_error_info"] == "context_window_exceeded")
 }
 
-/// Typed provider-level error from a single-turn Codex exec rollout
+/// Typed provider-level error from the last completed Codex rollout turn
 /// (`usage_limit_exceeded`, `unauthorized`, HTTP 401/403/429/5xx, transport
 /// or server failures). Never matches `context_window_exceeded` or `"other"`.
 pub(super) fn codex_provider_error(rollout: &[u8]) -> Option<String> {
@@ -267,6 +268,13 @@ struct CodexSession {
 /// newer. The archive uses the conversation ID and the filename uses the
 /// rollout ID. They are distinct when the provider writes both.
 pub(super) fn codex_rollout(home: &Path) -> Result<Option<CodexRollout>> {
+    codex_rollout_for(home, None)
+}
+
+/// app-server binds its exact conversation before settlement. Its client
+/// source label is analytics, not identity. Unbound legacy exec still uses
+/// the sole top-level exec rollout in its isolated home.
+pub(super) fn codex_rollout_for(home: &Path, bound: Option<&str>) -> Result<Option<CodexRollout>> {
     let sessions = home.join("sessions");
     let mut directories = vec![sessions.clone()];
     for _ in 0..3 {
@@ -323,10 +331,11 @@ pub(super) fn codex_rollout(home: &Path) -> Result<Option<CodexRollout>> {
                 bail!("a Codex rollout does not open with session metadata");
             }
             let payload = header.payload;
-            if payload.source != "exec" || payload.forked_from_id.is_some() {
+            if payload.forked_from_id.is_some() { continue; }
+            let session = payload.session_id.unwrap_or_else(|| payload.id.clone());
+            if match bound { Some(bound) => session != bound, None => payload.source != "exec" } {
                 continue;
             }
-            let session = payload.session_id.unwrap_or_else(|| payload.id.clone());
             if !is_uuid(&session)
                 || !is_uuid(&payload.id)
                 || !name.ends_with(&format!("-{}.jsonl", payload.id))

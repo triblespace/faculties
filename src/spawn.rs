@@ -15,6 +15,7 @@
 
 pub mod agy;
 pub mod claude_feed;
+pub mod codex_feed;
 pub mod cli;
 pub mod colony;
 pub mod continuation;

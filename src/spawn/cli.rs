@@ -115,6 +115,15 @@ enum Command {
         /// ($ZOOID_WORKDIR_ROOT, else $HOME).
         #[arg(long, value_name = "RELATIVE")]
         relative_workdir: Option<String>,
+        /// The cover's wished share of the worker's context window, in
+        /// percent, on the declaration (e.g. 75). A realising host uses it
+        /// when `realise` names no cover of its own.
+        #[arg(long, value_name = "PERCENT")]
+        cover: Option<f64>,
+        /// The worker model's context window in tokens, on the declaration,
+        /// before any other source. Only used with --cover.
+        #[arg(long, value_name = "TOKENS", requires = "cover")]
+        window: Option<u64>,
         /// Submit one due turn under the declaration standing after this
         /// spawn: an occurrence for this slot (e.g.
         /// nightly-care/wiki/2026-12-02). The same slot again writes nothing
@@ -351,19 +360,17 @@ enum Command {
         #[arg(long, value_name = "PID")]
         agent: Option<u32>,
         /// The node delivers this zooid's news: read none, hold the run's
-        /// custody of the offer sidecar, write a prepared offer only while
-        /// the agent is idle.
+        /// custody of the offer sidecar. Codex may also steer an active turn.
         #[arg(long)]
         claimed: bool,
-        /// The agent fed: `agy`, or `claude` (its stream-json; its turns
-        /// read from its report, its news delivered once its session's
-        /// transcript shows it).
+        /// The agent fed: `agy`, `claude` (stream-json), or `codex`
+        /// (app-server JSON-RPC, requires --claimed).
         #[arg(long, default_value = "agy")]
         provider: String,
-        /// A fed Claude's context ends after a turn whose last call used
-        /// more than this percent of its window, or once Claude compacted it.
-        #[arg(long, default_value_t = super::claude_feed::DEFAULT_CONTEXT_PERCENT)]
-        context_percent: u8,
+        /// End after a turn past this share of the window, or compaction.
+        /// Defaults to 90 for Claude, 85 for Codex.
+        #[arg(long)]
+        context_percent: Option<u8>,
     },
     /// The unit's stop-post step: record the end, message the spawner as the
     /// zooid, then retire the persona. Safe to run again after a failure: an
@@ -902,12 +909,16 @@ pub fn run() -> Result<()> {
     {
         let provider = Provider::parse(provider)?;
         ensure!(
-            matches!(provider, Provider::Agy | Provider::Claude),
-            "zooid feed feeds agy or claude, not {}",
+            matches!(provider, Provider::Agy | Provider::Claude | Provider::Codex),
+            "zooid feed feeds agy, claude or codex, not {}",
             provider.name()
         );
+        ensure!(provider != Provider::Codex || *claimed, "Codex app-server needs --claimed");
+        let context_percent = context_percent.unwrap_or(if provider == Provider::Codex {
+            super::codex_feed::DEFAULT_CONTEXT_PERCENT
+        } else {super::claude_feed::DEFAULT_CONTEXT_PERCENT});
         ensure!(
-            (1..=100).contains(context_percent),
+            (1..=100).contains(&context_percent),
             "--context-percent {context_percent} is not from 1 to 100"
         );
         // Like a wait it lasts a context: every read opens the pile afresh.
@@ -921,7 +932,7 @@ pub fn run() -> Result<()> {
                 rounds: None,
                 claimed: *claimed,
                 provider,
-                context_percent: *context_percent,
+                context_percent,
             },
             &mut std::io::stdout().lock(),
         )?;
@@ -974,6 +985,8 @@ pub fn run() -> Result<()> {
                 provider,
                 effort,
                 relative_workdir,
+                cover,
+                window,
                 slot,
                 slot_workdir,
             } => {
@@ -994,6 +1007,10 @@ pub fn run() -> Result<()> {
                             provider: provider.as_deref().map(Provider::parse).transpose()?,
                             effort,
                             relative_workdir,
+                        },
+                        cover: CoverWish {
+                            percent: cover,
+                            window,
                         },
                     },
                     spawner: spawner_or_persona(spawner)?,
@@ -1064,6 +1081,7 @@ pub fn run() -> Result<()> {
                         model_label,
                         reason: why,
                         launch: Default::default(),
+                        cover: CoverWish::default(),
                     },
                     spawner: spawner_or_persona(spawner)?,
                 })?;

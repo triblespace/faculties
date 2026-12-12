@@ -109,7 +109,9 @@ impl ChildSpec {
             rounds: None,
             claimed: true,
             provider: self.provider,
-            context_percent: super::super::claude_feed::DEFAULT_CONTEXT_PERCENT,
+            context_percent: if self.provider == Provider::Codex {
+                super::super::codex_feed::DEFAULT_CONTEXT_PERCENT
+            } else {super::super::claude_feed::DEFAULT_CONTEXT_PERCENT},
         }
     }
 }

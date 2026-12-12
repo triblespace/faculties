@@ -22,7 +22,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "zooid_spawn",
         description: "Spawn a zooid: declare its brief and where it lives. It starts nothing, here included, and leaves a running context alone. Spawning is declaring: the declaration (place, and the model it binds when it binds one) follows every one standing for the zooid, and when the one standing already says the same nothing is written. here (the default) is the MCP server's host's own key: the same placement as naming that key with host. A host that reads declarations starts a context for a zooid placed on it with zooid_realise, which can also be called by hand (no such host runs yet). Without name the brief names the zooid (its hash as two proquints). With name, an existing zooid keeps its brief when brief is omitted, and a different brief is recorded as a step in its lineage first, as zooid_brief records it. Moving a zooid is spawning it again with another place; zooid_despawn puts it at rest. Returns the zooid's name.",
-        input_schema: r#"{"type":"object","properties":{"brief":{"type":"string","minLength":1,"description":"The whole brief as text. Needed unless name names an existing zooid."},"name":{"type":"string","minLength":1,"description":"The zooid's name (lowercase letters, digits and dashes) instead of the brief's proquints; an existing zooid of that name is the one spawned."},"spawner":{"type":"string","minLength":1,"description":"The spawning persona (label or id): records the declaration."},"here":{"type":"boolean","description":"Live on the MCP server's host: its signing key, the same placement as naming that key with host. The default."},"host":{"type":"string","minLength":1,"description":"Live on the host with this node key (64 hex digits)."},"any_host":{"type":"boolean","description":"Live on whichever host takes it up."},"model_spec":{"type":"string","minLength":1,"description":"Bind this model (hex id): the immutable entity a native runtime names it by in the archive. Without it the node chooses."},"model_label":{"type":"string","minLength":1,"description":"A model label to show. It binds nothing."},"why":{"type":"string","minLength":1,"description":"Why, in words: recorded on the declaration and on a brief revision it records, and on the occurrence a slot submits."},"provider":{"type":"string","enum":["claude","codex","mistral","agy","auto","local"],"description":"The provider its contexts ask for, on the declaration (auto included): the realising host supplies the login. Default: the host's (the latest run's, else claude)."},"effort":{"type":"string","enum":["low","medium","high","xhigh","max"],"description":"The effort its contexts ask for, on the declaration."},"relative_workdir":{"type":"string","minLength":1,"description":"A portable working directory on the declaration: a relative path each realising host resolves under its own workdir root ($ZOOID_WORKDIR_ROOT, else $HOME)."},"slot":{"type":"string","minLength":1,"description":"Submit one due turn for this slot (e.g. nightly-care/wiki/2026-12-02) under the declaration standing after the spawn: an occurrence. The same slot again submits nothing; the next slot is a new occurrence, which the next context a host starts realises. Only the newest unstarted one is pending."},"slot_workdir":{"type":"string","minLength":1,"description":"With slot: an absolute directory on the MCP server's host for that occurrence's context only. Allowed only while the zooid is placed on this host."}},"required":["spawner"],"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"brief":{"type":"string","minLength":1,"description":"The whole brief as text. Needed unless name names an existing zooid."},"name":{"type":"string","minLength":1,"description":"The zooid's name (lowercase letters, digits and dashes) instead of the brief's proquints; an existing zooid of that name is the one spawned."},"spawner":{"type":"string","minLength":1,"description":"The spawning persona (label or id): records the declaration."},"here":{"type":"boolean","description":"Live on the MCP server's host: its signing key, the same placement as naming that key with host. The default."},"host":{"type":"string","minLength":1,"description":"Live on the host with this node key (64 hex digits)."},"any_host":{"type":"boolean","description":"Live on whichever host takes it up."},"model_spec":{"type":"string","minLength":1,"description":"Bind this model (hex id): the immutable entity a native runtime names it by in the archive. Without it the node chooses."},"model_label":{"type":"string","minLength":1,"description":"A model label to show. It binds nothing."},"why":{"type":"string","minLength":1,"description":"Why, in words: recorded on the declaration and on a brief revision it records, and on the occurrence a slot submits."},"provider":{"type":"string","enum":["claude","codex","mistral","agy","auto","local"],"description":"The provider its contexts ask for, on the declaration (auto included): the realising host supplies the login. Default: the host's (the latest run's, else claude)."},"effort":{"type":"string","enum":["low","medium","high","xhigh","max"],"description":"The effort its contexts ask for, on the declaration."},"relative_workdir":{"type":"string","minLength":1,"description":"A portable working directory on the declaration: a relative path each realising host resolves under its own workdir root ($ZOOID_WORKDIR_ROOT, else $HOME)."},"cover_percent":{"type":"number","exclusiveMinimum":0,"maximum":100,"description":"The cover's wished share of the worker's context window, in percent, on the declaration (e.g. 75). Used when a realising host names no cover of its own."},"window":{"type":"integer","minimum":1,"description":"The worker model's context window in tokens, on the declaration, before any other source. Only used with cover_percent."},"slot":{"type":"string","minLength":1,"description":"Submit one due turn for this slot (e.g. nightly-care/wiki/2026-12-02) under the declaration standing after the spawn: an occurrence. The same slot again submits nothing; the next slot is a new occurrence, which the next context a host starts realises. Only the newest unstarted one is pending."},"slot_workdir":{"type":"string","minLength":1,"description":"With slot: an absolute directory on the MCP server's host for that occurrence's context only. Allowed only while the zooid is placed on this host."}},"required":["spawner"],"additionalProperties":false}"#,
     },
     Tool {
         name: "zooid_realise",
@@ -105,6 +105,7 @@ impl Placing {
             model_label: self.model_label,
             reason: self.why,
             launch: Default::default(),
+            cover: CoverWish::default(),
         })
     }
 }
@@ -135,6 +136,10 @@ struct Run {
     effort: Option<String>,
     #[serde(default)]
     relative_workdir: Option<String>,
+    #[serde(default)]
+    cover_percent: Option<f64>,
+    #[serde(default)]
+    window: Option<u64>,
     #[serde(default)]
     slot: Option<String>,
     #[serde(default)]
@@ -344,6 +349,13 @@ impl Faculty for Spawn {
                     effort: args.effort,
                     relative_workdir: args.relative_workdir,
                 };
+                if args.window.is_some() && args.cover_percent.is_none() {
+                    return Err(invalid_arguments("window needs cover_percent"));
+                }
+                let cover = CoverWish {
+                    percent: args.cover_percent,
+                    window: args.window,
+                };
                 let occurrence = match (args.slot, args.slot_workdir) {
                     (Some(slot), workdir) => Some(super::OccurrenceWish {
                         slot,
@@ -359,6 +371,7 @@ impl Faculty for Spawn {
                 let place = placing.place()?;
                 let mut declare = placing.declare()?;
                 declare.launch = launch;
+                declare.cover = cover;
                 let spawned = self.operations()?.spawn(&SpawnRequest {
                     brief,
                     name,
