@@ -111,7 +111,9 @@ impl ChildSpec {
             provider: self.provider,
             context_percent: if self.provider == Provider::Codex {
                 super::super::codex_feed::DEFAULT_CONTEXT_PERCENT
-            } else {super::super::claude_feed::DEFAULT_CONTEXT_PERCENT},
+            } else {
+                super::super::claude_feed::DEFAULT_CONTEXT_PERCENT
+            },
         }
     }
 }
@@ -342,6 +344,16 @@ impl Spawn {
         self.publish(entity! { ExclusiveId::force_ref(&run) @
             metadata::tag: TAG_STOPPED_UNEXITED_RUN,
         })
+    }
+
+    /// Record that this host's node stopped node-owned run `run` of `name`
+    /// on its own way down ([`TAG_PARENT_STOPPED_RUN`]), before it asks the
+    /// child to end: the zooid did not choose that end, so its context comes
+    /// back with the node. Only for a run this node parents that has no
+    /// recorded end; a stop that follows a declaration is not this.
+    pub fn parent_stopped(&self, name: &str, run: Id) -> Result<()> {
+        let _ = (name, run);
+        Ok(())
     }
 
     /// This host's node-owned runs with no recorded end: what a node

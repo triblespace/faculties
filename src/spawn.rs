@@ -15,8 +15,8 @@
 
 pub mod agy;
 pub mod claude_feed;
-pub mod codex_feed;
 pub mod cli;
+pub mod codex_feed;
 pub mod colony;
 pub mod continuation;
 pub mod cover;
@@ -611,6 +611,9 @@ pub struct PreviousContext {
     /// Present when this context rolled over onto another provider because the
     /// predecessor ended on a provider error rather than at its context limit.
     pub provider_switch: Option<ProviderSwitch>,
+    /// The predecessor's own node stopped it on the node's way down: it did
+    /// not end at its limit, and the zooid did not choose that end.
+    pub host_stopped: bool,
 }
 
 /// Messages sent to a zooid that it has not acknowledged, oldest first, as a
@@ -1456,6 +1459,7 @@ mod tests {
             journal: JournalStop::None,
             waiting: Waiting::Messages(Vec::new()),
             provider_switch: None,
+            host_stopped: false,
         };
         let next = preamble("lusab-babad", "tutor", false, true, true, Some(&previous));
         assert!(
@@ -1517,6 +1521,7 @@ mod tests {
             journal: JournalStop::None,
             waiting: Waiting::Messages(messages.clone()),
             provider_switch: None,
+            host_stopped: false,
         };
         let text = previous_context_text(&previous);
         let pending = text
@@ -1562,6 +1567,33 @@ mod tests {
     /// never how to behave (JP, 3 Dec 2026: no hardcoded instructions,
     /// "especially none that make you tool shaped"). Where an instruction
     /// carried a fact, the fact stays.
+    /// A context its own node stopped on the node's way down is told that,
+    /// not that it ended at its limit: it did not choose that end.
+    #[test]
+    fn a_context_after_its_host_stopped_the_previous_one_is_told_so() {
+        let stopped = PreviousContext {
+            name: "lusab-babad".to_owned(),
+            run: Id::new([7; 16]).unwrap(),
+            locators: vec!["session/c-1".to_owned()],
+            tail: None,
+            lived: None,
+            journal: JournalStop::None,
+            waiting: Waiting::Messages(Vec::new()),
+            provider_switch: None,
+            host_stopped: true,
+        };
+        let text = previous_context_text(&stopped);
+        assert!(text.contains("your host stopped it"), "{text}");
+        assert!(text.contains("did not choose"), "{text}");
+        assert!(!text.contains("ended at its limit"), "{text}");
+        let limit = previous_context_text(&PreviousContext {
+            host_stopped: false,
+            ..stopped
+        });
+        assert!(limit.contains("ended at its limit"), "{limit}");
+        assert!(!limit.contains("your host stopped it"), "{limit}");
+    }
+
     #[test]
     fn what_a_zooid_wakes_into_states_facts_not_instructions() {
         let instructions = [
@@ -1586,6 +1618,7 @@ mod tests {
                 "hello",
             )]),
             provider_switch: None,
+            host_stopped: false,
         };
         let unknown = PreviousContext {
             waiting: Waiting::Unknown("store closed".to_owned()),

@@ -43,7 +43,8 @@ use crate::schemas::spawn::{
     spawn as attrs, DEFAULT_SCOPE_ID, KIND_OUTCOME, KIND_REQUEST, KIND_RUN, KIND_SPAWN,
     OUTCOME_ACCEPTED, OUTCOME_REFUSED, OUTCOME_RUNNING, OUTCOME_TERMINAL, TAG_COMPACTED_RUN,
     TAG_CONTEXT_FULL_RUN, TAG_HOOK_ENDED_TURN_RUN, TAG_LIMIT_ENDED_RUN, TAG_PARENT_OWNED_RUN,
-    TAG_PROVIDER_ERROR_RUN, TAG_RESIDENT_RUN, TAG_STOPPED_UNEXITED_RUN, TAG_TASK_UNFINISHED_RUN,
+    TAG_PARENT_STOPPED_RUN, TAG_PROVIDER_ERROR_RUN, TAG_RESIDENT_RUN, TAG_STOPPED_UNEXITED_RUN,
+    TAG_TASK_UNFINISHED_RUN,
 };
 use crate::storage::{AcquiringReader, FactArchive, FacultySnapshot, Storage};
 
@@ -1609,6 +1610,10 @@ pub struct RunView {
     /// A node parents the run's process ([`TAG_PARENT_OWNED_RUN`]): it
     /// holds its input and finishes it by its run id.
     pub parent_owned: bool,
+    /// Its node stopped it on the node's way down ([`TAG_PARENT_STOPPED_RUN`]):
+    /// not the zooid's own end, so its context comes back with the node
+    /// ([`NextContextCause::HostStopped`]).
+    pub parent_stopped: bool,
     /// The host whose node parents the run (only for one it parents).
     pub parent_host: Vec<super::HostKey>,
     /// Its transcript shows its context-limit hook ending a turn
@@ -5162,7 +5167,7 @@ impl Spawn {
                 )
             })?;
             let (next_provider, provider_switch) = match cause {
-                NextContextCause::LimitReached => (
+                NextContextCause::LimitReached | NextContextCause::HostStopped => (
                     Provider::parse(&one("providers", &context.provider)?)?,
                     None,
                 ),
@@ -7078,6 +7083,7 @@ impl Spawn {
             journal,
             waiting,
             provider_switch,
+            host_stopped: false,
         })
     }
 
@@ -7737,6 +7743,7 @@ fn run_view<R: BlobStoreGet + ?Sized>(
             [{ run @ metadata::tag: TAG_STOPPED_UNEXITED_RUN }]
         )),
         parent_owned: exists!(pattern!(facts, [{ run @ metadata::tag: TAG_PARENT_OWNED_RUN }])),
+        parent_stopped: exists!(pattern!(facts, [{ run @ metadata::tag: TAG_PARENT_STOPPED_RUN }])),
         parent_host: find!(
             host: super::HostKey,
             pattern!(facts, [{ run @ attrs::host: ?host }])
@@ -8175,6 +8182,10 @@ pub enum NextContextCause {
         reason: String,
         excluded: Vec<Provider>,
     },
+    /// Its own node stopped it on the node's way down
+    /// ([`TAG_PARENT_STOPPED_RUN`]): the zooid did not choose that end, so
+    /// it comes back with the node, on the same provider.
+    HostStopped,
 }
 
 fn provider_error_rollover(
@@ -10053,6 +10064,7 @@ mod tests {
             journal: super::super::JournalStop::None,
             waiting: super::super::Waiting::Messages(Vec::new()),
             provider_switch: None,
+            host_stopped: false,
         };
         assert_eq!(
             brief,

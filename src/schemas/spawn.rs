@@ -190,6 +190,21 @@ pub const TAG_TASK_UNFINISHED_RUN: Id = id_hex!("F752048ADB05F5064CEF345198C7434
 /// `7F6AC47E1F9B066AC6E0DD294C44A773`.
 pub const TAG_PARENT_OWNED_RUN: Id = id_hex!("7F6AC47E1F9B066AC6E0DD294C44A773");
 
+/// Tag on a node-parented run that its own node stopped on the node's way
+/// down (an owner shutdown), written by that node before it asks the child to
+/// end ([`crate::spawn::Spawn::parent_stopped`]). The zooid did not choose
+/// that end, so its context comes back with the node
+/// (`NextContextCause::HostStopped`), whatever exit the stop left: an idle
+/// agent whose input closes exits 0, one past the grace is signalled, and an
+/// owner killed mid-shutdown leaves the run lost. Never written for a stop
+/// that follows a declaration (rest, despawn, a move), for the zooid's own
+/// end or for an OOM kill. A lost run without it says nothing about who
+/// stopped it, and stays without a successor.
+///
+/// Minted with `trible genid` on 2026-12-12:
+/// `BCCDDB0D0BD4E4BC88E357FE6723E315`.
+pub const TAG_PARENT_STOPPED_RUN: Id = id_hex!("BCCDDB0D0BD4E4BC88E357FE6723E315");
+
 /// Tag of a declaration that is a despawn: the zooid at rest by its own
 /// word, or its spawner's, saying its purpose is fulfilled. An annotation
 /// beside the place at rest, outside the declaration's identity core; the
