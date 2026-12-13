@@ -25,6 +25,11 @@ const TOOLS: &[Tool] = &[
         description: "Read all stored quota observations in the half-open observed-time interval [since, until), as JSON. Both bounds are Unix seconds. Keeps provider, account, window and bucket separate, preserves repeated recorded values, and does not interpolate missing history or fetch provider data.",
         input_schema: r#"{"type":"object","properties":{"since":{"type":"integer"},"until":{"type":"integer"}},"required":["since","until"],"additionalProperties":false}"#,
     },
+    Tool {
+        name: "quota_provider_status",
+        description: "Sample each provider's own public status page (Anthropic, OpenAI, Google Cloud) and record each readable reading into the quota collection under the explicit observing host. Returns the rendered status lines and fails if any provider's status page could not be read (leaving readable providers recorded).",
+        input_schema: r#"{"type":"object","properties":{"host":{"type":"string","minLength":1}},"required":["host"],"additionalProperties":false}"#,
+    },
 ];
 
 #[derive(Deserialize)]
@@ -52,6 +57,12 @@ struct ShowArguments {
 struct HistoryArguments {
     since: i64,
     until: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderStatusArguments {
+    host: String,
 }
 
 pub struct Quota {
@@ -111,6 +122,30 @@ impl Faculty for Quota {
                     render::show(&view, output)
                 }
             }
+            "quota_provider_status" => {
+                let args: ProviderStatusArguments = decode_arguments(arguments)?;
+                if args.host.trim().is_empty() {
+                    bail!("host must not be empty");
+                }
+                let outcomes = self.operations.provider_status(
+                    quota::status::fetch_summary,
+                    || Ok(quota::tai_ns_to_unix(crate::clock::tai_nanoseconds_now()?)),
+                    &args.host,
+                )?;
+                render::provider_status(&outcomes, output)?;
+                let failed: Vec<&str> = outcomes
+                    .iter()
+                    .filter(|outcome| outcome.result.is_err())
+                    .map(|outcome| {
+                        quota::known_provider_name(outcome.provider).unwrap_or("unknown")
+                    })
+                    .collect();
+                if !failed.is_empty() {
+                    let failed = failed.join(", ");
+                    bail!("status page unreadable for {failed}; nothing recorded for {failed}");
+                }
+                Ok(())
+            }
             other => bail!("Quota MCP has no tool {other:?}"),
         }
     }
@@ -155,5 +190,29 @@ mod tests {
         assert!(providers.iter().any(|value| value == "claude"));
         assert!(providers.iter().any(|value| value == "codex"));
         assert!(providers.iter().any(|value| value == "gemini"));
+    }
+
+    #[test]
+    fn provider_status_tool_is_registered_and_rejects_empty_host_before_network() {
+        let adapter = Quota::new(PathBuf::from("unused.pile"), None);
+        let tool = adapter
+            .tools()
+            .iter()
+            .find(|tool| tool.name == "quota_provider_status")
+            .expect("quota_provider_status must be registered");
+        let schema: serde_json::Value = serde_json::from_str(tool.input_schema).unwrap();
+        assert_eq!(schema["required"], serde_json::json!(["host"]));
+        let error = adapter
+            .call(
+                "quota_provider_status",
+                Bytes::from(br#"{"host":"   "}"#.to_vec()),
+                &mut Out::new(&mut |_| Ok(())),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("host must not be empty"));
+        assert!(serde_json::from_str::<ProviderStatusArguments>(r#"{}"#).is_err());
+        assert!(
+            serde_json::from_str::<ProviderStatusArguments>(r#"{"host":"sky","extra":1}"#).is_err()
+        );
     }
 }
