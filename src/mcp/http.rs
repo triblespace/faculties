@@ -2127,7 +2127,7 @@ mod tests {
                 *self.auth.active.lock().unwrap() = false;
                 let finished = self.finished.clone();
                 Ok(Some(super::super::HostInput {
-                    path: self.path.clone(),
+                    path: self.path.to_string_lossy().into_owned(),
                     finish: Box::new(move |_bytes, out| {
                         finished.fetch_add(1, Ordering::SeqCst);
                         out.text("must-not-run")
