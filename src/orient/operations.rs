@@ -14,6 +14,9 @@ use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 mod next;
 #[path = "receipt_import.rs"]
 mod receipt_import;
+#[path = "receipt_transfer.rs"]
+mod receipt_transfer;
+pub use receipt_transfer::{ReceiptAdoption, ReceiptExport};
 #[path = "service_events.rs"]
 mod service_events;
 pub use next::{Next, NextCompletion, NextKind, PendingNext, PreparedReport};
