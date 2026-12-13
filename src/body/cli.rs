@@ -1,5 +1,5 @@
 //! Host CLI: device configuration, @ action chunks and filesystem exports.
-use super::device::{Action, Device, Gesture, DEFAULT_DAEMON, DEFAULT_PYTHON};
+use super::device::{Action, Device, Gesture, Motion, Slept, DEFAULT_DAEMON, DEFAULT_PYTHON};
 use super::{presentation, Body};
 use crate::out::Out;
 use anyhow::{Context, Result};
@@ -32,6 +32,14 @@ pub struct Cli {
     /// Python interpreter for the frame-grab shim (the reachy venv)
     #[arg(long, env = "REACHY_PYTHON", default_value = DEFAULT_PYTHON)]
     python: String,
+    /// Soma base URL: the camera and its calibration, and the motors when
+    /// Soma holds them.
+    #[arg(long, global = true, env = "SOMA_URL", default_value = soma_client::DEFAULT_BASE)]
+    soma: String,
+    /// Which head moves: auto takes Soma when its /api/daemon/status says
+    /// "live motors", and the daemon otherwise; soma or daemon force one.
+    #[arg(long, env = "REACHY_MOTION", value_enum, default_value_t = Motion::Auto)]
+    motion: Motion,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -104,9 +112,6 @@ enum Command {
         u: f64,
         /// Row of the pixel.
         v: f64,
-        /// Soma base URL: the camera and its calibration.
-        #[arg(long, env = "SOMA_URL", default_value = soma_client::DEFAULT_BASE)]
-        soma: String,
         /// Largest change of yaw and of pitch in one move, degrees (at most 34).
         #[arg(long, default_value_t = 0.3f64.to_degrees())]
         max_step_deg: f64,
@@ -132,9 +137,11 @@ enum Command {
         /// Output path. Omit for a default name, @- for stdout.
         output: Option<String>,
     },
-    /// Gentle wake-up motion (daemon-defined, bounded).
+    /// Gentle wake-up motion (the head's own, bounded). Under Soma: torque
+    /// on, then 2 s to the neutral pose.
     Wake,
-    /// Gentle go-to-sleep motion (daemon-defined, bounded).
+    /// Gentle go-to-sleep motion (the head's own, bounded); ends limp. Under
+    /// Soma a limp head already at the sleep pose is left as it is.
     Sleep,
     /// Emit a RAW observation for a VLA loop as JSON: a native-resolution
     /// frame + the 9-real state vector + the touch channel. No resize, no
@@ -148,10 +155,10 @@ enum Command {
         no_frame: bool,
     },
     /// Execute an ABSOLUTE pose target in raw SDK units — 9 reals
-    /// `x,y,z,roll,pitch,yaw,body_yaw,ant_l,ant_r` — as a single pose, or a
+    /// `x,y,z,roll,pitch,yaw,body_yaw,ant_right,ant_left` — as a single pose, or a
     /// chunk (JSON array of 9-real arrays via @file / @-) streamed as waypoints.
     Act {
-        /// "x,y,z,roll,pitch,yaw,body_yaw,ant_l,ant_r", or @file / @- for a chunk.
+        /// "x,y,z,roll,pitch,yaw,body_yaw,ant_right,ant_left", or @file / @- for a chunk.
         /// `allow_hyphen_values` so a negative-leading pose (e.g. "-0.01,...")
         /// isn't mis-parsed as a flag — the VLA emits negative values constantly.
         #[arg(allow_hyphen_values = true)]
@@ -199,7 +206,8 @@ pub fn execute(cli: Cli, out: &mut Out<'_>) -> Result<()> {
             "workspace selection applies only to stored Body captures and intents, not hardware-only commands; omit --workspace and unset FACULTIES_WORKSPACE for this command"
         );
     }
-    let device = Device::new(cli.daemon, cli.python);
+    let soma = cli.soma.clone();
+    let device = Device::new(cli.daemon, cli.python).with_soma(cli.soma, cli.motion);
     match cli.command {
         None => out.text(Cli::command().render_help().to_string()),
         Some(Command::Pose) => presentation::pose(&device.pose()?, out),
@@ -207,10 +215,10 @@ pub fn execute(cli: Cli, out: &mut Out<'_>) -> Result<()> {
             device.wake()?;
             out.line("waking up")
         }
-        Some(Command::Sleep) => {
-            device.sleep()?;
-            out.line("going to sleep")
-        }
+        Some(Command::Sleep) => match device.sleep()? {
+            Slept::Now => out.line("going to sleep"),
+            Slept::Already => out.line("already asleep: limp at the sleep pose"),
+        },
         Some(Command::Gesture { name }) => {
             device.gesture(Gesture::parse(&name)?)?;
             out.line(name.to_lowercase())
@@ -238,7 +246,6 @@ pub fn execute(cli: Cli, out: &mut Out<'_>) -> Result<()> {
         Some(Command::Gaze {
             u,
             v,
-            soma,
             max_step_deg,
             tolerance_deg,
             iterations,
@@ -350,6 +357,10 @@ pub fn execute(cli: Cli, out: &mut Out<'_>) -> Result<()> {
             } else {
                 (None, [0, 0])
             };
+            // The 8th and 9th reals are the right and the left antenna (the
+            // controller's order). The layout names below say l, r: they are
+            // kept as they are because readers key on them (Mary's
+            // mini_frankenmodel_realdesk), and renaming them is its own change.
             let value = serde_json::json!({
                 "t": presentation::format_time(observation.tai_ns), "frame": frame_path.map(|p|p.display().to_string()),
                 "frame_size": dimensions, "state": observation.state,
@@ -392,7 +403,9 @@ fn parse_pose(text: &str) -> Result<[f64; 9]> {
         .context("bad pose number")?;
     let len = values.len();
     values.try_into().map_err(|_| {
-        anyhow::anyhow!("pose needs 9 reals (x,y,z,roll,pitch,yaw,body_yaw,ant_l,ant_r), got {len}")
+        anyhow::anyhow!(
+            "pose needs 9 reals (x,y,z,roll,pitch,yaw,body_yaw,ant_right,ant_left), got {len}"
+        )
     })
 }
 fn feel(

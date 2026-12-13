@@ -15,6 +15,7 @@ pub mod gaze;
 pub mod mcp;
 mod operations;
 pub mod presentation;
+pub mod soma;
 pub use operations::*;
 
 use anyhow::{anyhow, bail, Context, Result};

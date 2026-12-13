@@ -1,8 +1,15 @@
 //! Explicit host/device operations. Construction never contacts hardware.
-//! The camera remains the original embedded Python/WebRTC island and connects
-//! to the same configured daemon as native REST motion and state access. These
-//! operations are not registered with MCP.
+//!
+//! Two heads serve the same verbs: Pollen's daemon (REST on :8000) and Soma
+//! ([`super::soma`], when Soma holds the motor bus). Which one is chosen once
+//! per process, at the first verb that needs it, by [`Motion`]: `auto` reads
+//! Soma's status and takes Soma only when it reports live motors, so the
+//! daemon path stays the default and the rollback. The camera for `look` and
+//! `observe` remains the original embedded Python/WebRTC island against the
+//! daemon; `feel` reads the daemon's audio direction. These operations are
+//! not registered with MCP.
 
+use super::soma::SomaHead;
 use super::{Body, CaptureInput, CaptureReceipt, Signal};
 use anybytes::Bytes;
 use anyhow::{bail, Context, Result};
@@ -14,10 +21,45 @@ pub const DEFAULT_DAEMON: &str = "http://localhost:8000";
 pub const DEFAULT_PYTHON: &str = "python3";
 const FRAME_SHIM: &str = include_str!("../bin/body_frame.py");
 
+/// Which head moves.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
+pub enum Motion {
+    /// Soma when its status says it holds live motors, the daemon otherwise.
+    Auto,
+    /// Soma, whatever its status says.
+    Soma,
+    /// Pollen's daemon.
+    #[default]
+    Daemon,
+}
+
 #[derive(Clone, Debug)]
 pub struct Device {
     daemon: String,
     python: String,
+    soma: String,
+    motion: Motion,
+    chosen: std::cell::OnceCell<Option<SomaHead>>,
+}
+
+/// How a sleep ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Slept {
+    /// The head was put to sleep and ends limp.
+    Now,
+    /// The head was already limp at the sleep pose; nothing was sent.
+    Already,
+}
+
+/// One step of a gesture: the channels it moves (`None` holds a channel
+/// where it is) and over how long. Head as x, y, z, roll, pitch, yaw;
+/// antennas as `[right, left]`.
+#[derive(Clone, Copy, Debug)]
+pub struct GestureStep {
+    pub head: Option<[f64; 6]>,
+    pub antennas: Option<[f64; 2]>,
+    pub body_yaw: Option<f64>,
+    pub duration: f64,
 }
 #[derive(Clone, Debug)]
 pub struct PoseObservation {
@@ -49,6 +91,50 @@ pub enum Gesture {
     Center,
 }
 impl Gesture {
+    /// The moves, the same for both heads.
+    pub fn steps(self) -> Vec<GestureStep> {
+        let head = |pitch: f64, yaw: f64, duration: f64| GestureStep {
+            head: Some([0.0, 0.0, 0.0, 0.0, pitch, yaw]),
+            antennas: None,
+            body_yaw: None,
+            duration,
+        };
+        let antennas = |right: f64, left: f64, duration: f64| GestureStep {
+            head: None,
+            antennas: Some([right, left]),
+            body_yaw: None,
+            duration,
+        };
+        match self {
+            Self::Nod => vec![
+                head(0.18, 0.0, 0.4),
+                head(-0.05, 0.0, 0.4),
+                head(0.0, 0.0, 0.4),
+            ],
+            Self::Shake => vec![
+                head(0.0, 0.3, 0.4),
+                head(0.0, -0.3, 0.5),
+                head(0.0, 0.0, 0.4),
+            ],
+            // A small happy antenna-wiggle: the body's way of answering a touch.
+            Self::Wiggle => vec![
+                antennas(0.5, -0.5, 0.22),
+                antennas(-0.5, 0.5, 0.22),
+                antennas(0.5, -0.5, 0.22),
+                antennas(-0.5, 0.5, 0.22),
+                antennas(0.0, 0.0, 0.22),
+            ],
+            Self::Perk => vec![antennas(0.7, 0.7, 0.4)],
+            Self::LookLeft => vec![head(0.0, 0.4, 0.6)],
+            Self::LookRight => vec![head(0.0, -0.4, 0.6)],
+            Self::Center => vec![GestureStep {
+                head: Some([0.0; 6]),
+                antennas: Some([0.0, 0.0]),
+                body_yaw: Some(0.0),
+                duration: 0.6,
+            }],
+        }
+    }
     pub fn parse(name: &str) -> Result<Self> {
         Ok(match name.to_ascii_lowercase().as_str() {
             "nod" | "yes" => Self::Nod, "shake" | "no" => Self::Shake,
@@ -115,10 +201,42 @@ pub enum ActionReceipt {
 }
 
 impl Device {
+    /// The daemon's head only; see [`Device::with_soma`].
     pub fn new(daemon: String, python: String) -> Self {
-        Self { daemon, python }
+        Self {
+            daemon,
+            python,
+            soma: soma_client::DEFAULT_BASE.to_owned(),
+            motion: Motion::Daemon,
+            chosen: std::cell::OnceCell::new(),
+        }
+    }
+    /// Reach Soma at `soma` and choose the head by `motion`.
+    pub fn with_soma(mut self, soma: String, motion: Motion) -> Self {
+        self.soma = soma;
+        self.motion = motion;
+        self
+    }
+    /// The Soma head when it is the one chosen; `None` for the daemon.
+    /// Chosen once, at the first call.
+    pub fn soma_head(&self) -> Result<Option<&SomaHead>> {
+        if let Some(chosen) = self.chosen.get() {
+            return Ok(chosen.as_ref());
+        }
+        let chosen = match self.motion {
+            Motion::Daemon => None,
+            Motion::Soma => Some(SomaHead::new(&self.soma)?),
+            Motion::Auto => {
+                let head = SomaHead::new(&self.soma)?;
+                head.holds_live_motors().then_some(head)
+            }
+        };
+        Ok(self.chosen.get_or_init(|| chosen).as_ref())
     }
     pub fn pose(&self) -> Result<PoseObservation> {
+        if let Some(soma) = self.soma_head()? {
+            return soma.pose();
+        }
         Ok(PoseObservation {
             state: daemon_get(&self.daemon, "/api/state/full")?,
             status: daemon_get(&self.daemon, "/api/daemon/status").ok(),
@@ -126,13 +244,34 @@ impl Device {
         })
     }
     pub fn wake(&self) -> Result<()> {
+        if let Some(soma) = self.soma_head()? {
+            return soma.wake();
+        }
         daemon_post(&self.daemon, "/api/move/play/wake_up")
     }
-    pub fn sleep(&self) -> Result<()> {
-        daemon_post(&self.daemon, "/api/move/play/goto_sleep")
+    pub fn sleep(&self) -> Result<Slept> {
+        if let Some(soma) = self.soma_head()? {
+            return soma.sleep();
+        }
+        daemon_post(&self.daemon, "/api/move/play/goto_sleep")?;
+        Ok(Slept::Now)
     }
     pub fn gesture(&self, gesture: Gesture) -> Result<()> {
-        perform_gesture(&self.daemon, gesture.name())
+        let steps = gesture.steps();
+        if let Some(soma) = self.soma_head()? {
+            return soma.gesture(&steps);
+        }
+        for step in steps {
+            goto(
+                &self.daemon,
+                step.head
+                    .map(|[x, y, z, roll, pitch, yaw]| (x, y, z, roll, pitch, yaw)),
+                step.antennas,
+                step.body_yaw,
+                step.duration,
+            )?;
+        }
+        Ok(())
     }
     pub fn feel(&self, duration: Duration) -> Result<Felt> {
         let felt = feel_window(&self.daemon, duration);
@@ -146,9 +285,11 @@ impl Device {
     }
     pub fn look(&self, body: &Body, note: Option<&str>) -> Result<CaptureReceipt> {
         let frame = self.frame()?;
-        let pose = daemon_get(&self.daemon, "/api/state/full")
-            .map(|value| value.to_string())
-            .unwrap_or_default();
+        let pose = match self.soma_head()? {
+            Some(soma) => soma.state().map(|state| state.raw.to_string()),
+            None => daemon_get(&self.daemon, "/api/state/full").map(|value| value.to_string()),
+        }
+        .unwrap_or_default();
         body.capture(&CaptureInput {
             signal: Signal::Vision {
                 bytes: frame.bytes,
@@ -161,8 +302,13 @@ impl Device {
         })
     }
     pub fn observe(&self, include_frame: bool) -> Result<Observation> {
-        let state = read_state(&self.daemon)?;
-        let touch = daemon_get(&self.daemon, "/api/state/doa").ok();
+        let (state, touch) = match self.soma_head()? {
+            Some(soma) => (soma.reals()?, soma.pose().ok().and_then(|p| p.touch)),
+            None => (
+                read_state(&self.daemon)?,
+                daemon_get(&self.daemon, "/api/state/doa").ok(),
+            ),
+        };
         let frame = include_frame.then(|| self.frame()).transpose()?;
         Ok(Observation {
             tai_ns: super::operations::interval_key(crate::clock::point_now()?),
@@ -172,6 +318,9 @@ impl Device {
         })
     }
     pub fn act(&self, action: &Action) -> Result<ActionReceipt> {
+        if let Some(soma) = self.soma_head()? {
+            return soma.act(action);
+        }
         action.validate()?;
         let target = |p: &[f64; 9]| {
             set_target(
@@ -308,7 +457,7 @@ fn goto(
 
 /// What the head may be left to settle after the daemon's goto returned
 /// (goto already waits the move's duration and 50 ms).
-const GAZE_SETTLE: Duration = Duration::from_millis(150);
+pub(crate) const GAZE_SETTLE: Duration = Duration::from_millis(150);
 
 /// The state the gaze reads and records around every move: the head pose and
 /// body yaw it steers by, and beside them the six leg angles the head sits
@@ -321,11 +470,15 @@ const GAZE_SETTLE: Duration = Duration::from_millis(150);
 pub(crate) const GAZE_STATE: &str = "/api/state/full?with_head_joints=true\
 &with_target_head_joints=true&with_target_head_pose=true&with_target_body_yaw=true";
 
-/// The gaze's seam to the head: the Pollen daemon's state and goto, today.
-/// When Soma owns the Wireless's motors this is the one implementation to
-/// replace, with Soma's `/motion/goto`.
+/// The gaze's seam to the head: the chosen head's. The daemon's state and
+/// goto here; Soma's `/state` and `/motion/goto` with the frame's basis in
+/// [`SomaHead`]. The daemon cannot order gotos by frame, so it ignores the
+/// basis.
 impl super::gaze::Head for Device {
     fn pose(&self) -> Result<super::gaze::HeadReading> {
+        if let Some(soma) = self.soma_head()? {
+            return super::gaze::Head::pose(soma);
+        }
         let state = daemon_get(&self.daemon, GAZE_STATE)?;
         let head = &state["head_pose"];
         let mut p = [0.0; 6];
@@ -341,7 +494,15 @@ impl super::gaze::Head for Device {
         })
     }
 
-    fn turn(&self, pose: &soma_client::gaze::Pose, duration_s: f64) -> Result<()> {
+    fn turn(
+        &self,
+        pose: &soma_client::gaze::Pose,
+        duration_s: f64,
+        basis: Option<soma_client::motion::GotoBasis>,
+    ) -> Result<()> {
+        if let Some(soma) = self.soma_head()? {
+            return super::gaze::Head::turn(soma, pose, duration_s, basis);
+        }
         let [x, y, z, roll, pitch, yaw] = soma_client::gaze::xyz_rpy(pose);
         if ![x, y, z, roll, pitch, yaw].iter().all(|v| v.is_finite()) {
             bail!("head pose values must be finite");
@@ -361,18 +522,10 @@ impl super::gaze::Head for Device {
     }
 }
 
-/// A small happy antenna-wiggle — the body's way of answering a touch.
-fn wiggle(daemon: &str) -> Result<()> {
-    for _ in 0..2 {
-        goto(daemon, None, Some([0.5, -0.5]), None, 0.22)?;
-        goto(daemon, None, Some([-0.5, 0.5]), None, 0.22)?;
-    }
-    goto(daemon, None, Some([0.0, 0.0]), None, 0.22)
-}
-
 /// Set an immediate absolute target (no interpolation) — the streaming
 /// primitive for a VLA action chunk. Head pose (x,y,z,roll,pitch,yaw),
-/// body yaw, antennas [l,r], all in raw SDK units. `None` leaves a channel.
+/// body yaw, antennas [right, left] (the controller's order, `ANTENNAS_IDS =
+/// [17, 18]`), all in raw SDK units. `None` leaves a channel.
 fn set_target(
     daemon: &str,
     head: Option<(f64, f64, f64, f64, f64, f64)>,
@@ -400,7 +553,7 @@ fn set_target(
 }
 
 /// Read the raw 9-real proprioceptive state vector
-/// [x,y,z,roll,pitch,yaw, body_yaw, ant_l, ant_r] in raw SDK units
+/// [x,y,z,roll,pitch,yaw, body_yaw, ant_right, ant_left] in raw SDK units
 /// (REST gives head xyz in metres, angles in radians).
 fn read_state(daemon: &str) -> Result<[f64; 9]> {
     let s = daemon_get(daemon, "/api/state/full")?;
@@ -421,33 +574,6 @@ fn read_state(daemon: &str) -> Result<[f64; 9]> {
         ant.first().and_then(|v| v.as_f64()).unwrap_or(0.0),
         ant.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0),
     ])
-}
-
-fn perform_gesture(daemon: &str, name: &str) -> Result<()> {
-    let n = name.to_lowercase();
-    match n.as_str() {
-        "nod" | "yes" => {
-            goto(daemon, Some((0., 0., 0., 0., 0.18, 0.)), None, None, 0.4)?;
-            goto(daemon, Some((0., 0., 0., 0., -0.05, 0.)), None, None, 0.4)?;
-            goto(daemon, Some((0., 0., 0., 0., 0., 0.)), None, None, 0.4)?;
-        }
-        "shake" | "no" => {
-            goto(daemon, Some((0., 0., 0., 0., 0., 0.3)), None, None, 0.4)?;
-            goto(daemon, Some((0., 0., 0., 0., 0., -0.3)), None, None, 0.5)?;
-            goto(daemon, Some((0., 0., 0., 0., 0., 0.)), None, None, 0.4)?;
-        }
-        "wiggle" | "happy" => wiggle(daemon)?,
-        "perk" => goto(daemon, None, Some([0.7, 0.7]), None, 0.4)?,
-        "look-left" => goto(daemon, Some((0., 0., 0., 0., 0., 0.4)), None, None, 0.6)?,
-        "look-right" => goto(daemon, Some((0., 0., 0., 0., 0., -0.4)), None, None, 0.6)?,
-        "center" | "rest" => {
-            goto(daemon, Some((0., 0., 0., 0., 0., 0.)), Some([0., 0.]), Some(0.), 0.6)?
-        }
-        _ => bail!(
-            "unknown gesture '{name}' — try: nod, shake, wiggle, perk, look-left, look-right, center"
-        ),
-    }
-    Ok(())
 }
 
 /// What a touch looked like over the felt window.

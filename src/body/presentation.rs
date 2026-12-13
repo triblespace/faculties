@@ -45,6 +45,12 @@ pub fn pose(value: &PoseObservation, out: &mut Out<'_>) -> Result<()> {
             .collect();
         out.line(format!("antennas:    [{}] rad", vals.join(", ")))?;
     }
+    if let Some(on) = state["torque"].as_bool() {
+        out.line(format!(
+            "torque:      {}",
+            if on { "on" } else { "off (limp)" }
+        ))?;
+    }
     // live mic-array direction-of-arrival (the touch/sound sense)
     if let Some(d) = value.touch.as_ref() {
         if let Some(a) = d["angle"].as_f64() {
@@ -58,6 +64,11 @@ pub fn pose(value: &PoseObservation, out: &mut Out<'_>) -> Result<()> {
     }
     if let Some(ts) = state["timestamp"].as_str() {
         out.line(format!("daemon time: {ts}"))?;
+    }
+    if status["backend"].as_str() == Some("soma") {
+        let motors = status["motors"].as_str().unwrap_or("?");
+        let cam = status["camera"].as_str().unwrap_or("?");
+        out.line(format!("body:        soma, {motors}, camera={cam}"))?;
     }
     if let Some(name) = status["robot_name"].as_str() {
         let st = status["state"].as_str().unwrap_or("?");
