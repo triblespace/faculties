@@ -796,6 +796,18 @@ impl Storage {
             &Arc<tokio::runtime::Runtime>,
         ) -> Result<T>,
     ) -> Result<Option<T>> {
+        self.try_with_workspace(&mut None, operation)
+    }
+
+    fn try_with_workspace<T>(
+        &self,
+        checked: &mut Option<borrowed::CheckedWorkspace>,
+        operation: impl FnOnce(
+            &mut FacultyStore,
+            &SigningKey,
+            &Arc<tokio::runtime::Runtime>,
+        ) -> Result<T>,
+    ) -> Result<Option<T>> {
         let shared = self
             .shared
             .as_ref()
@@ -809,10 +821,15 @@ impl Storage {
         };
         let signer = self.load_signer()?;
         self.with_session_guard(session, signer.verifying_key(), |session| {
-            self.validate_workspace_at(
-                session.store.as_mut().expect("open store"),
-                signer.verifying_key(),
-            )?;
+            if self.workspace.is_some() {
+                let snapshot = session.store.as_mut().expect("open store").snapshot()?;
+                borrowed::CheckedWorkspace::validate(
+                    checked,
+                    self,
+                    snapshot,
+                    signer.verifying_key(),
+                )?;
+            }
             operation(
                 session.store.as_mut().expect("open store"),
                 &signer,

@@ -305,6 +305,41 @@ pub enum OwnerStop {
 pub struct OwnerCancel {
     sender: std::sync::Arc<tokio::sync::watch::Sender<bool>>,
     flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    controls: std::sync::Arc<
+        std::sync::Mutex<(
+            u64,
+            Vec<(
+                u64,
+                triblespace::core::repo::async_store::AcquiringReadControl,
+            )>,
+        )>,
+    >,
+}
+
+/// Detaches an [`AcquiringReadControl`] from its [`OwnerCancel`] on drop.
+pub(crate) struct OwnerControlGuard {
+    controls: std::sync::Arc<
+        std::sync::Mutex<(
+            u64,
+            Vec<(
+                u64,
+                triblespace::core::repo::async_store::AcquiringReadControl,
+            )>,
+        )>,
+    >,
+    id: Option<u64>,
+}
+
+impl Drop for OwnerControlGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            let mut guard = self
+                .controls
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            guard.1.retain(|(entry, _)| *entry != id);
+        }
+    }
 }
 
 impl Default for OwnerCancel {
@@ -318,16 +353,57 @@ impl OwnerCancel {
         Self {
             sender: std::sync::Arc::new(tokio::sync::watch::channel(false).0),
             flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            controls: std::sync::Arc::new(std::sync::Mutex::new((0, Vec::new()))),
         }
     }
 
     pub fn cancel(&self) {
-        self.flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        let linked = {
+            let guard = self
+                .controls
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            self.flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            guard
+                .1
+                .iter()
+                .map(|(_, control)| control.clone())
+                .collect::<Vec<_>>()
+        };
         self.sender.send_replace(true);
+        for control in linked {
+            control.cancel();
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {
         self.flag.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Propagate this cancellation to a borrowed read control immediately,
+    /// including while a short store borrow is waiting on a busy mutex.
+    pub(crate) fn attach_control(
+        &self,
+        control: &triblespace::core::repo::async_store::AcquiringReadControl,
+    ) -> OwnerControlGuard {
+        let mut guard = self
+            .controls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if self.is_cancelled() {
+            control.cancel();
+            return OwnerControlGuard {
+                controls: self.controls.clone(),
+                id: None,
+            };
+        }
+        guard.0 = guard.0.wrapping_add(1);
+        let id = guard.0;
+        guard.1.push((id, control.clone()));
+        OwnerControlGuard {
+            controls: self.controls.clone(),
+            id: Some(id),
+        }
     }
 
     pub(crate) fn flag(&self) -> &std::sync::atomic::AtomicBool {

@@ -447,20 +447,31 @@ impl Orient {
     /// nothing is recorded. Receipts are intrinsic, so recording the same
     /// claim again adds no receipt.
     pub fn present(&self, claim: &PresentationClaim) -> Result<()> {
-        self.storage.with_store(|pile, signer, runtime| {
+        self.storage.scope(|storage| {
+            let (mut store, signer, runtime) = crate::storage::BorrowedStore::open(
+                storage.clone(),
+                triblespace::core::repo::async_store::AcquiringReadControl::new(None),
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )?;
             runtime.block_on(async {
-                let receipts = ReceiptSource::open(&self.storage, pile, signer).await?;
+                let receipts = ReceiptSource::open(storage, &mut store, &signer).await?;
                 if receipts.source.handle() != claim.collection {
                     return Err(ReceiptRouteWithdrawn.into());
                 }
                 save_presentations(
-                    pile,
-                    signer,
+                    &mut store,
+                    &signer,
                     receipts.source,
                     claim.observer,
                     claim.events.iter().copied(),
                 )?;
-                commit_habit_receipts(pile, signer, receipts.source, claim.observer, &claim.habits)
+                commit_habit_receipts(
+                    &mut store,
+                    &signer,
+                    receipts.source,
+                    claim.observer,
+                    &claim.habits,
+                )
             })
         })
     }
@@ -555,9 +566,40 @@ impl Orient {
         claim: Option<&mut dyn FnMut(&PresentationClaim) -> Result<()>>,
     ) -> Result<super::delivery::OwnerExit> {
         use super::delivery::{OwnerExit, OwnerStop};
-        self.storage.with_store(|pile, signer, runtime| {
+        self.storage.scope(|storage| {
+            let control = triblespace::core::repo::async_store::AcquiringReadControl::new(deadline);
+            let _cancel_guard = match stop {
+                OwnerStop::Cancel(cancel) => Some(cancel.attach_control(&control)),
+                OwnerStop::Signals => None,
+            };
+            let stopped_by_cancel =
+                || matches!(stop, OwnerStop::Cancel(cancel) if cancel.is_cancelled());
+            let map_interruption = |error: anyhow::Error| -> Result<OwnerExit> {
+                if stopped_by_cancel() && next::is_cancelled(&error) {
+                    return Ok(OwnerExit::Stopped);
+                }
+                if error.is::<super::delivery::DeliveryDeadline>() {
+                    eprintln!("{error}");
+                    return Ok(OwnerExit::Deadline);
+                }
+                if next::is_deadline(&error) {
+                    return Ok(OwnerExit::Deadline);
+                }
+                Err(error)
+            };
+            // Never set `prepared` in an unbounded daemon loop: every cycle
+            // keeps the same cancellation and optional `run_for` deadline.
+            let opened = crate::storage::BorrowedStore::open(
+                storage.clone(),
+                control.clone(),
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            );
+            let (mut store, signer, runtime) = match opened {
+                Ok(opened) => opened,
+                Err(error) => return map_interruption(error),
+            };
             runtime.block_on(async {
-                let stop = async {
+                let stop_fut = async {
                     match stop {
                         OwnerStop::Signals => {
                             #[cfg(unix)]
@@ -575,23 +617,21 @@ impl Orient {
                         }
                         OwnerStop::Cancel(cancel) => cancel.cancelled().await,
                     }
+                    control.cancel();
                     Ok::<(), anyhow::Error>(())
                 };
-                let place = habits::ConditionPlace::of(&self.storage);
+                let place = habits::ConditionPlace::of(storage);
                 let result = tokio::select! {
-                    result = stop => result.map(|()| OwnerExit::Stopped),
+                    result = stop_fut => result.map(|()| OwnerExit::Stopped),
                     result = cmd_observe(
-                        &self.storage, pile, signer, &place, Some(persona), options,
+                        storage, &mut store, &signer, &place, Some(persona), options,
                         self.health_max_age, self.service_events_collection, true, deadline, out,
                         claim,
                     ) => result.map(|()| OwnerExit::Deadline),
                 };
                 match result {
-                    Err(error) if error.is::<super::delivery::DeliveryDeadline>() => {
-                        eprintln!("{error}");
-                        Ok(OwnerExit::Deadline)
-                    }
-                    result => result,
+                    Ok(exit) => Ok(exit),
+                    Err(error) => map_interruption(error),
                 }
             })
         })

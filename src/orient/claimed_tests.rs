@@ -1152,3 +1152,559 @@ fn a_claimed_owner_evaluates_habits_only_from_its_trusted_root() {
     drop(accept);
     let _ = owner.thread.join();
 }
+
+fn start_on_storage(
+    f: &Fixture,
+    storage: crate::storage::Storage,
+    binding: &Binding,
+    options: OwnerOptions,
+) -> Owner {
+    let (offers, received) = mpsc::channel();
+    let cancel = OwnerCancel::new();
+    let admitted = Arc::new(Mutex::new(0));
+    let (pile, owners, binding, stop, count) = (
+        f.pile.clone(),
+        f.path("owners"),
+        binding.clone(),
+        cancel.clone(),
+        admitted.clone(),
+    );
+    let thread = std::thread::spawn(move || {
+        let orient = super::Orient::with_storage(storage);
+        let ledger = DeliveryLedger::open(&owners, &pile, binding.persona)?;
+        let mut transport = Recording {
+            ledger: ledger.dir().to_owned(),
+            offers,
+            admitted: count,
+            refuse: false,
+        };
+        run_claimed_owner(
+            &orient,
+            &binding,
+            &ledger,
+            &mut transport,
+            &options,
+            &owners,
+            OwnerStop::Cancel(stop),
+        )
+    });
+    Owner {
+        thread,
+        offers: received,
+        cancel,
+        admitted,
+    }
+}
+
+fn settle_on_storage(
+    f: &Fixture,
+    storage: &crate::storage::Storage,
+    binding: &Binding,
+    delivery: Id,
+) -> anyhow::Result<Settlement> {
+    let orient = super::Orient::with_storage(storage.clone());
+    ledger(f, binding.persona).settle(binding, delivery, |claim| orient.present(claim))
+}
+
+#[test]
+fn two_claimed_owners_on_shared_storage_progress_and_confirm_independently() {
+    let f = Fixture::new();
+    let shared = crate::storage::Storage::shared_local(f.pile.clone(), Some(f.key.clone()));
+    let habits = habit_root(&f);
+    let a = binding(f.ada);
+    let b = binding(f.bea);
+
+    let owner_a = start_on_storage(
+        &f,
+        shared.clone(),
+        &a,
+        OwnerOptions {
+            poll_interval: Duration::from_millis(10),
+            run_for: Some(Duration::from_secs(30)),
+            evaluate_habits: false,
+            habit_root: None,
+        },
+    );
+    let (offer_a, accept_a) = owner_a
+        .offers
+        .recv_timeout(Duration::from_secs(10))
+        .expect("ada's owner offers initial message");
+
+    // Hold ada's offer unaccepted while starting bea on the SAME shared Storage.
+    let owner_b = start_on_storage(
+        &f,
+        shared.clone(),
+        &b,
+        OwnerOptions {
+            poll_interval: Duration::from_millis(10),
+            run_for: Some(Duration::from_secs(30)),
+            evaluate_habits: true,
+            habit_root: Some(habits),
+        },
+    );
+    let (offer_b, accept_b) = owner_b
+        .offers
+        .recv_timeout(Duration::from_secs(5))
+        .expect("bea's owner progresses while ada holds an unaccepted offer");
+
+    // Confirm bea's delivery via present() on the SAME shared Storage while
+    // both daemons are alive and ada's offer is still held.
+    let (done_tx, done_rx) = mpsc::channel();
+    {
+        let pile = f.pile.clone();
+        let owners = f.path("owners");
+        let storage_b = shared.clone();
+        let binding_b = b.clone();
+        let delivery_b = offer_b.delivery;
+        std::thread::spawn(move || {
+            let orient = super::Orient::with_storage(storage_b);
+            let led = DeliveryLedger::open(&owners, &pile, binding_b.persona).unwrap();
+            let res = led.settle(&binding_b, delivery_b, |claim| orient.present(claim));
+            let _ = done_tx.send(res);
+        });
+    }
+    let settled_b = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("concurrent present() on shared Storage must not block")
+        .unwrap();
+    assert_eq!(settled_b, Settlement::Settled);
+    accept_b.send(()).unwrap();
+
+    // Continuous habit delivery still fires on bea while ada's offer stays held.
+    let habit_b = commit_cooling_habit(&f, f.bea);
+    let (offer_b2, accept_b2) = owner_b
+        .offers
+        .recv_timeout(Duration::from_secs(10))
+        .expect("bea receives due habit while ada still holds her offer");
+    assert!(
+        offer_b2.report.contains("stand up and stretch"),
+        "{}",
+        offer_b2.report
+    );
+    assert_eq!(
+        settle_on_storage(&f, &shared, &b, offer_b2.delivery).unwrap(),
+        Settlement::Settled
+    );
+    accept_b2.send(()).unwrap();
+
+    // Now settle ada's held offer on the same shared Storage.
+    assert_eq!(
+        settle_on_storage(&f, &shared, &a, offer_a.delivery).unwrap(),
+        Settlement::Settled
+    );
+    accept_a.send(()).unwrap();
+
+    owner_a.cancel.cancel();
+    owner_b.cancel.cancel();
+    assert_eq!(owner_a.thread.join().unwrap().unwrap(), OwnerExit::Stopped);
+    assert_eq!(owner_b.thread.join().unwrap().unwrap(), OwnerExit::Stopped);
+    shared.close().unwrap();
+
+    let mut receipts = f.receipts();
+    receipts.sort();
+    let mut expected = vec![Some(f.ada), Some(f.bea)];
+    expected.sort();
+    assert_eq!(receipts, expected);
+    assert_eq!(habit_receipts(&f, habit_b), 1);
+}
+
+#[test]
+fn daemon_cancel_stops_while_shared_storage_is_held() {
+    let f = Fixture::new();
+    let shared = crate::storage::Storage::shared_local(f.pile.clone(), Some(f.key.clone()));
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let holder = {
+        let shared = shared.clone();
+        std::thread::spawn(move || {
+            shared
+                .with_store(|_, _, _| {
+                    locked_tx.send(()).unwrap();
+                    let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                    Ok(())
+                })
+                .unwrap();
+        })
+    };
+    locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let a = binding(f.ada);
+    let owner = start_on_storage(
+        &f,
+        shared.clone(),
+        &a,
+        OwnerOptions {
+            poll_interval: Duration::from_millis(10),
+            run_for: Some(Duration::from_secs(30)),
+            evaluate_habits: false,
+            habit_root: None,
+        },
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    owner.cancel.cancel();
+
+    let (exited_tx, exited_rx) = mpsc::channel();
+    let joiner = std::thread::spawn(move || {
+        let res = owner.thread.join().unwrap();
+        let _ = exited_tx.send(res);
+    });
+    let exited = exited_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("OwnerCancel must stop daemon even while shared Storage lock is held");
+    let _ = release_tx.send(());
+    holder.join().unwrap();
+    joiner.join().unwrap();
+    assert_eq!(exited.unwrap(), OwnerExit::Stopped);
+    shared.close().unwrap();
+}
+
+fn settle_on_storage_bounded(
+    f: &Fixture,
+    storage: &crate::storage::Storage,
+    binding: &Binding,
+    delivery: Id,
+    timeout: Duration,
+) -> anyhow::Result<Settlement> {
+    let (tx, rx) = mpsc::channel();
+    let pile = f.pile.clone();
+    let owners = f.path("owners");
+    let storage = storage.clone();
+    let binding = binding.clone();
+    std::thread::spawn(move || {
+        let orient = super::Orient::with_storage(storage);
+        let led = DeliveryLedger::open(&owners, &pile, binding.persona).unwrap();
+        let _ = tx.send(led.settle(&binding, delivery, |claim| orient.present(claim)));
+    });
+    rx.recv_timeout(timeout)
+        .expect("settle/present on shared Storage timed out")
+}
+
+#[test]
+fn daemon_deadline_still_fires_after_delivering_a_report_on_shared_storage() {
+    let f = Fixture::new();
+    let shared = crate::storage::Storage::shared_local(f.pile.clone(), Some(f.key.clone()));
+    let a = binding(f.ada);
+    let owner = start_on_storage(
+        &f,
+        shared.clone(),
+        &a,
+        OwnerOptions {
+            poll_interval: Duration::from_millis(10),
+            run_for: Some(Duration::from_millis(800)),
+            evaluate_habits: false,
+            habit_root: None,
+        },
+    );
+    let (offer, accept) = owner
+        .offers
+        .recv_timeout(Duration::from_secs(5))
+        .expect("initial offer");
+    assert_eq!(
+        settle_on_storage_bounded(&f, &shared, &a, offer.delivery, Duration::from_secs(5)).unwrap(),
+        Settlement::Settled
+    );
+    accept.send(()).unwrap();
+
+    let (exited_tx, exited_rx) = mpsc::channel();
+    let joiner = std::thread::spawn(move || {
+        let _ = exited_tx.send(owner.thread.join().unwrap());
+    });
+    let exited = exited_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("run_for deadline must still fire after a delivered report");
+    joiner.join().unwrap();
+    assert_eq!(exited.unwrap(), OwnerExit::Deadline);
+    shared.close().unwrap();
+}
+
+#[test]
+fn concurrent_present_and_daemons_make_progress_under_contended_storage_lease() {
+    let f = Fixture::new();
+    let shared = crate::storage::Storage::shared_local(f.pile.clone(), Some(f.key.clone()));
+    let a = binding(f.ada);
+    let b = binding(f.bea);
+    let stop_contender = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let contender = {
+        let shared = shared.clone();
+        let stop = stop_contender.clone();
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = shared.with_store(|_, _, _| {
+                    std::thread::sleep(Duration::from_millis(15));
+                    Ok(())
+                });
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })
+    };
+
+    let owner_a = start_on_storage(
+        &f,
+        shared.clone(),
+        &a,
+        OwnerOptions {
+            poll_interval: Duration::from_millis(10),
+            run_for: Some(Duration::from_secs(30)),
+            evaluate_habits: false,
+            habit_root: None,
+        },
+    );
+    let owner_b = start_on_storage(
+        &f,
+        shared.clone(),
+        &b,
+        OwnerOptions {
+            poll_interval: Duration::from_millis(10),
+            run_for: Some(Duration::from_secs(30)),
+            evaluate_habits: false,
+            habit_root: None,
+        },
+    );
+
+    let (offer_a, accept_a) = owner_a
+        .offers
+        .recv_timeout(Duration::from_secs(10))
+        .expect("ada offer under contended lease");
+    let (offer_b, accept_b) = owner_b
+        .offers
+        .recv_timeout(Duration::from_secs(10))
+        .expect("bea offer under contended lease");
+
+    // Settle both concurrently while the contender keeps taking short leases.
+    let (ta_tx, ta_rx) = mpsc::channel();
+    let (tb_tx, tb_rx) = mpsc::channel();
+    for (tx, bnd, del) in [
+        (ta_tx, a.clone(), offer_a.delivery),
+        (tb_tx, b.clone(), offer_b.delivery),
+    ] {
+        let pile = f.pile.clone();
+        let owners = f.path("owners");
+        let storage = shared.clone();
+        std::thread::spawn(move || {
+            let orient = super::Orient::with_storage(storage);
+            let led = DeliveryLedger::open(&owners, &pile, bnd.persona).unwrap();
+            let _ = tx.send(led.settle(&bnd, del, |claim| orient.present(claim)));
+        });
+    }
+    assert_eq!(
+        ta_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("ada present under contention")
+            .unwrap(),
+        Settlement::Settled
+    );
+    assert_eq!(
+        tb_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("bea present under contention")
+            .unwrap(),
+        Settlement::Settled
+    );
+    accept_a.send(()).unwrap();
+    accept_b.send(()).unwrap();
+
+    owner_a.cancel.cancel();
+    owner_b.cancel.cancel();
+    stop_contender.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(owner_a.thread.join().unwrap().unwrap(), OwnerExit::Stopped);
+    assert_eq!(owner_b.thread.join().unwrap().unwrap(), OwnerExit::Stopped);
+    contender.join().unwrap();
+    shared.close().unwrap();
+}
+
+#[test]
+fn shared_storage_route_withdrawal_rejects_one_binding_without_blocking_peer() {
+    use std::collections::BTreeMap;
+
+    let f = Fixture::new();
+    let shared = crate::storage::Storage::shared_local(f.pile.clone(), Some(f.key.clone()));
+    let other_collection = habit_root(&f);
+    let a = binding(f.ada);
+    let b = binding(f.bea);
+
+    let owner_a = start_on_storage(
+        &f,
+        shared.clone(),
+        &a,
+        OwnerOptions {
+            poll_interval: Duration::from_millis(10),
+            run_for: Some(Duration::from_secs(30)),
+            evaluate_habits: false,
+            habit_root: None,
+        },
+    );
+    let (offer_a, accept_a) = owner_a
+        .offers
+        .recv_timeout(Duration::from_secs(10))
+        .expect("ada offer");
+
+    let owner_b = start_on_storage(
+        &f,
+        shared.clone(),
+        &b,
+        OwnerOptions {
+            poll_interval: Duration::from_millis(10),
+            run_for: Some(Duration::from_secs(30)),
+            evaluate_habits: false,
+            habit_root: None,
+        },
+    );
+    let (offer_b, accept_b) = owner_b
+        .offers
+        .recv_timeout(Duration::from_secs(5))
+        .expect("bea offer");
+
+    let withdrawn = shared.clone().with_collections(BTreeMap::from([(
+        crate::schemas::orient::RECEIPTS_SCOPE_ID,
+        other_collection,
+    )]));
+    let err =
+        settle_on_storage_bounded(&f, &withdrawn, &a, offer_a.delivery, Duration::from_secs(5))
+            .unwrap_err();
+    assert!(err.is::<ReceiptRouteWithdrawn>(), "{err:#}");
+
+    // Bea still settles cleanly on the same shared Storage.
+    assert_eq!(
+        settle_on_storage_bounded(&f, &shared, &b, offer_b.delivery, Duration::from_secs(5))
+            .unwrap(),
+        Settlement::Settled
+    );
+    accept_b.send(()).unwrap();
+
+    // Settle ada on her valid route and stop cleanly.
+    assert_eq!(
+        settle_on_storage_bounded(&f, &shared, &a, offer_a.delivery, Duration::from_secs(5))
+            .unwrap(),
+        Settlement::Settled
+    );
+    accept_a.send(()).unwrap();
+
+    owner_a.cancel.cancel();
+    owner_b.cancel.cancel();
+    assert_eq!(owner_a.thread.join().unwrap().unwrap(), OwnerExit::Stopped);
+    assert_eq!(owner_b.thread.join().unwrap().unwrap(), OwnerExit::Stopped);
+    shared.close().unwrap();
+}
+
+#[test]
+fn workspace_pinned_shared_storage_daemons_deliver_fast_and_stop_on_withdrawal() {
+    use crate::schemas::{config::config, workspace as ws_attrs};
+    use std::collections::BTreeMap;
+    use triblespace::core::metadata;
+    use triblespace::macros::entity;
+
+    let f = Fixture::new();
+    let signer = crate::storage::load_signer(&f.pile, Some(&f.key)).unwrap();
+    let vk = signer.verifying_key();
+    let mut store = crate::storage::open_pile_strict_as(&f.pile, vk).unwrap();
+    let mut routes = BTreeMap::new();
+    for (scope, _) in crate::collection_names::table() {
+        let col = crate::collection_names::open_configured(&mut store, scope, vk).unwrap();
+        routes.insert(scope, col.handle());
+    }
+    let config_col =
+        crate::collection_names::open(&mut store, crate::schemas::config::DEFAULT_SCOPE_ID, vk)
+            .unwrap();
+    let ws_rev = genid();
+    let ws_anchor = genid().id;
+    let mut frag = entity! { &ws_rev @
+        metadata::tag: ws_attrs::WORKSPACE,
+        config::anchor: ws_anchor,
+        ws_attrs::enrolled: true,
+        metadata::name: "SharedDeliveryTest",
+    };
+    for (&scope, &handle) in &routes {
+        let route = entity! { config::anchor: scope, config::selects: handle };
+        frag += entity! { &ws_rev @ ws_attrs::workspace_route*: route };
+    }
+    store.commit(config_col, &signer, frag).unwrap();
+    let resolved = crate::workspace::resolve_in(&store.snapshot().unwrap(), vk, ws_rev.id)
+        .unwrap()
+        .expect("workspace resolves");
+    store.close().unwrap();
+
+    let shared = crate::storage::Storage::shared_local(f.pile.clone(), Some(f.key.clone()));
+    let pinned = shared.clone().with_workspace(resolved, vk);
+    let a = binding(f.ada);
+    let b = binding(f.bea);
+
+    let owner_a = start_on_storage(
+        &f,
+        pinned.clone(),
+        &a,
+        OwnerOptions {
+            poll_interval: Duration::from_millis(10),
+            run_for: Some(Duration::from_secs(30)),
+            evaluate_habits: false,
+            habit_root: None,
+        },
+    );
+    let owner_b = start_on_storage(
+        &f,
+        pinned.clone(),
+        &b,
+        OwnerOptions {
+            poll_interval: Duration::from_millis(10),
+            run_for: Some(Duration::from_secs(30)),
+            evaluate_habits: false,
+            habit_root: None,
+        },
+    );
+
+    let (offer_a, accept_a) = owner_a
+        .offers
+        .recv_timeout(Duration::from_secs(10))
+        .expect("workspace-pinned ada delivers promptly");
+    let (offer_b, accept_b) = owner_b
+        .offers
+        .recv_timeout(Duration::from_secs(10))
+        .expect("workspace-pinned bea delivers promptly");
+
+    assert_eq!(
+        settle_on_storage_bounded(&f, &pinned, &a, offer_a.delivery, Duration::from_secs(5))
+            .unwrap(),
+        Settlement::Settled
+    );
+    assert_eq!(
+        settle_on_storage_bounded(&f, &pinned, &b, offer_b.delivery, Duration::from_secs(5))
+            .unwrap(),
+        Settlement::Settled
+    );
+    accept_a.send(()).unwrap();
+    accept_b.send(()).unwrap();
+
+    // Now withdraw the workspace in Config: both retained observers must fail
+    // at their next observation boundary instead of running on a stale pin.
+    shared
+        .with_pile(|pile, signer| {
+            let config_col = crate::collection_names::open(
+                pile,
+                crate::schemas::config::DEFAULT_SCOPE_ID,
+                signer.verifying_key(),
+            )?;
+            pile.commit(
+                config_col,
+                signer,
+                entity! {
+                    metadata::tag: ws_attrs::WORKSPACE,
+                    config::anchor: ws_anchor,
+                    ws_attrs::enrolled: false,
+                    metadata::supersedes: ws_rev.id,
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let err_a = owner_a.thread.join().unwrap().unwrap_err();
+    let err_b = owner_b.thread.join().unwrap().unwrap_err();
+    assert!(
+        format!("{err_a:#}").contains("changed or is unavailable"),
+        "{err_a:#}"
+    );
+    assert!(
+        format!("{err_b:#}").contains("changed or is unavailable"),
+        "{err_b:#}"
+    );
+    shared.close().unwrap();
+}

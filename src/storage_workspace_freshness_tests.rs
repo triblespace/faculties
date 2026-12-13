@@ -211,3 +211,34 @@ fn unpinned_storage_adds_no_snapshot_or_configuration_policy() {
         .validate_workspace_at(&mut Unobserved, signer)
         .unwrap();
 }
+
+#[test]
+fn borrowed_reads_recheck_a_pin_when_its_observed_config_changes() {
+    let fixture = Fixture::new();
+    let original = genid();
+    let anchor = genid().id;
+    fixture.publish(binding(&original, anchor));
+    let pin = fixture.pin(original.id).retained();
+    {
+        let (mut reader, _, _runtime) = BorrowedStore::open(
+            pin.clone(),
+            triblespace::core::repo::async_store::AcquiringReadControl::new(None),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .unwrap();
+        reader.snapshot().unwrap();
+        reader.snapshot().unwrap();
+        fixture.publish(entity! { &original @ metadata::description: "unchanged routes" });
+        reader.snapshot().unwrap();
+        let next = genid();
+        fixture.publish(
+            binding(&next, anchor) + entity! { &next @ metadata::supersedes: original.id },
+        );
+        let err = reader.snapshot().err().expect("obsolete pin was admitted");
+        assert!(
+            err.to_string().contains("changed or is unavailable"),
+            "{err}"
+        );
+    }
+    pin.close().unwrap();
+}
