@@ -1045,12 +1045,32 @@ impl<'a> Worker<'a> {
             Ok(frame) => frame,
             Err(_) => return error(StatusCode::BAD_REQUEST, "Invalid JSON-RPC message"),
         };
-        if frame
-            .method
-            .and_then(|method| decoded(method).ok())
-            .as_deref()
-            != Some("initialize")
-        {
+        let method = frame.method.and_then(|method| decoded(method).ok());
+        if matches!(
+            method.as_deref(),
+            Some("server/discover") | Some("notifications/roots/list_changed")
+        ) {
+            let mut rpc = match Server::with_limits(&[], self.limits) {
+                Ok(rpc) => rpc,
+                Err(_) => {
+                    return error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "MCP registry is unavailable",
+                    )
+                }
+            };
+            let response = match rpc.dispatch(bytes) {
+                Ok(response) => response,
+                Err(_) => {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "MCP request exceeded protocol limits",
+                    )
+                }
+            };
+            return rpc_response(response);
+        }
+        if method.as_deref() != Some("initialize") {
             return error(
                 StatusCode::BAD_REQUEST,
                 "Mcp-Session-Id is required after initialization",
@@ -1885,6 +1905,23 @@ mod tests {
             202
         );
 
+        // Agy can send both frames before initialization. Neither creates a session.
+        let discover = r#"{"jsonrpc":"2.0","id":10,"method":"server/discover","params":{}}"#;
+        let pre = |body: &str| raw_exchange("POST", addr, &[&host, &auth_a, JSON[0], JSON[1]], body);
+        let (status, head, body) = pre(discover);
+        assert_eq!(status, 200);
+        assert!(header_val(&head, "mcp-session-id").is_none());
+        let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(reply["id"], 10);
+        assert_eq!(reply["error"]["code"], -32601);
+        let (status, head, body) = pre(
+            r#"{"jsonrpc":"2.0","method":"notifications/roots/list_changed","params":{}}"#,
+        );
+        assert_eq!(status, 202);
+        assert!(header_val(&head, "mcp-session-id").is_none());
+        assert!(body.is_empty());
+        assert_eq!(pre(r#"{"jsonrpc":"2.0","id":11,"method":"tools/list"}"#).0, 400);
+
         // 2. Hosted A initializes WITH delivery capability requested -> NO delivery negotiated.
         let (status, head, body) = raw_exchange(
             "POST",
@@ -2022,6 +2059,8 @@ mod tests {
             1,
             "withdrawn queued call must never invoke ScopedFaculty::call"
         );
+
+        assert_eq!(pre(discover).0, 401);
 
         // 8. After withdrawal: tools/list, tools/call, DELETE, and re-initialize all fail closed (401).
         assert_eq!(
