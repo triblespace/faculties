@@ -46,7 +46,7 @@ pub use operations::parent::{
 };
 pub use operations::{
     choose_provider, context_span, inbox_failure, next_context_due, AgentEnd, AgentWatch,
-    CoverWish, FeedEnd, FeedRequest, GoalRequest, InboxAnswer, InboxHook, InboxRequest,
+    CoverWish, FeedEnd, FeedRequest, GoalRequest, HostedMcp, InboxAnswer, InboxHook, InboxRequest,
     LaunchConfig, Launched, Launcher, LibraryRenderer, NewsItem, NewsSource, NextContext,
     OrientNews, Provider, Renderer, RequestView, RunRequest, RunView, SettleRequest, Settled,
     Spawn, SpawnView, SystemdLauncher, UnitSpec, WaiterSpec, ZooidWish,
@@ -1143,6 +1143,9 @@ pub struct ScriptFacts<'a> {
     /// by this string (for agy's `--print=`), instead of redirecting it on
     /// stdin. Stdin is bound to `/dev/null`.
     pub prompt_arg: Option<&'a str>,
+    /// Hosted MCP bridge (`(erlkonig_program, per_run_credential_path, loopback_url)`).
+    /// When `Some`, `mcp` execs the bridge instead of standalone `faculties mcp`.
+    pub hosted_mcp: Option<(&'a str, &'a str, &'a str)>,
 }
 
 /// The unit's script. Run without arguments it is the zooid: the agent on
@@ -1230,11 +1233,20 @@ pub fn unit_script(facts: &ScriptFacts<'_>) -> String {
         facts.run,
         q(facts.log)
     ));
-    script.push_str(&format!(
-        "if [ \"${{1:-}}\" = mcp ]; then exec {} mcp 2>> {}; fi\n",
-        q(facts.faculties),
-        q(facts.log)
-    ));
+    match facts.hosted_mcp {
+        Some((program, credential, url)) => script.push_str(&format!(
+            "if [ \"${{1:-}}\" = mcp ]; then exec {} mcp-stdio --credential {} --url {} 2>> {}; fi\n",
+            q(program),
+            q(credential),
+            q(url),
+            q(facts.log)
+        )),
+        None => script.push_str(&format!(
+            "if [ \"${{1:-}}\" = mcp ]; then exec {} mcp 2>> {}; fi\n",
+            q(facts.faculties),
+            q(facts.log)
+        )),
+    }
     for (variable, value) in facts.agent_env {
         script.push_str(&format!("export {}={}\n", variable, q(value)));
     }
@@ -1899,6 +1911,7 @@ mod tests {
             feed_args: &[],
             parent_input: false,
             prompt_arg: None,
+            hosted_mcp: None,
         });
         assert!(script.contains("set -a; . /c/colony.env || exit 78; set +a\n"));
         assert!(script.contains("PERSONA=lusab-babad"));
@@ -1988,6 +2001,7 @@ mod tests {
             feed_args: &[],
             parent_input: false,
             prompt_arg: None,
+            hosted_mcp: None,
         });
         let script = dir.path().join("n.sh");
         std::fs::write(&script, script_text).unwrap();
@@ -2045,6 +2059,7 @@ mod tests {
             feed_args: &[],
             parent_input: false,
             prompt_arg: None,
+            hosted_mcp: None,
         });
         assert!(script.contains("exec codex exec - < /s/n.prompt\n"));
         assert!(!script.contains(". /"));

@@ -161,6 +161,17 @@ impl Call {
         Self::reply(self.limits, &self.id, self.budget, result)
     }
 
+    fn run_with(
+        self,
+        handler: impl FnOnce(&str, Bytes, &mut Out<'_>) -> Result<()>,
+        cancelled: &AtomicBool,
+    ) -> Result<String> {
+        let name = self.name;
+        let arguments = self.arguments;
+        let result = collect_native(self.budget, cancelled, |out| handler(&name, arguments, out));
+        Self::reply(self.limits, &self.id, self.budget, result)
+    }
+
     fn reply(limits: Limits, id: &str, budget: usize, result: Result<NativeResult>) -> Result<String> {
         match encode_native(result, budget) {
             Ok(result) => result_response(limits, id, &result),

@@ -408,6 +408,74 @@ impl Renderer for LibraryRenderer {
     }
 }
 
+/// Hosted MCP bridge configuration supplied by the Erlkönig node that parents
+/// a run. When present, the unit script's `mcp` branch execs this bridge with
+/// a per-run credential path (`<credential_dir>/<name>-<run:x>.mcp-token`)
+/// instead of starting a standalone `faculties mcp` process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostedMcp {
+    /// Absolute path to the `erlkonig` executable.
+    pub program: PathBuf,
+    /// Exact loopback HTTP root URL of the hosting owner (`http://127.0.0.1:PORT/`).
+    pub url: String,
+    /// Private directory where the hosting owner writes `<name>-<run:x>.mcp-token`.
+    pub credential_dir: PathBuf,
+}
+
+impl HostedMcp {
+    /// Exact credential file path bound to one committed run.
+    pub fn credential_path(&self, name: &str, run: Id) -> PathBuf {
+        self.credential_dir.join(format!("{name}-{run:x}.mcp-token"))
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        use std::net::SocketAddr;
+        use std::os::unix::fs::PermissionsExt as _;
+        if !self.program.is_absolute() {
+            bail!(
+                "hosted MCP bridge {} must be an absolute executable path",
+                self.program.display()
+            );
+        }
+        let ok_exec = std::fs::metadata(&self.program)
+            .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false);
+        if !ok_exec {
+            bail!(
+                "hosted MCP bridge {} is not an executable file; nothing was started",
+                self.program.display()
+            );
+        }
+        super::require_unit_safe("hosted MCP bridge", &self.program.display().to_string())?;
+        let loopback = self
+            .url
+            .strip_prefix("http://")
+            .and_then(|s| s.strip_suffix('/'))
+            .and_then(|s| s.parse::<SocketAddr>().ok())
+            .filter(|a| a.ip().is_loopback() && a.port() != 0)
+            .filter(|a| format!("http://{a}/") == self.url)
+            .is_some();
+        if !loopback {
+            bail!(
+                "hosted MCP URL {:?} must be an exact loopback HTTP root URL",
+                self.url
+            );
+        }
+        super::require_unit_safe("hosted MCP url", &self.url)?;
+        if !self.credential_dir.is_absolute() {
+            bail!(
+                "hosted MCP credential directory {} must be absolute",
+                self.credential_dir.display()
+            );
+        }
+        super::require_unit_safe(
+            "hosted MCP credential dir",
+            &self.credential_dir.display().to_string(),
+        )?;
+        Ok(())
+    }
+}
+
 /// Where a zooid's files live and what its unit runs.
 #[derive(Clone, Debug)]
 pub struct LaunchConfig {
@@ -487,6 +555,11 @@ pub struct LaunchConfig {
     /// name is resolved on `path` at launch, so the unit names an absolute
     /// file.
     pub faculties: PathBuf,
+    /// When `Some`, a hosted zooid routes MCP through the hosting Erlkönig
+    /// owner's loopback endpoint with a per-run credential instead of starting
+    /// a standalone `faculties mcp` process. Provisioning errors fail closed
+    /// without falling back to standalone `faculties mcp`.
+    pub hosted_mcp: Option<HostedMcp>,
     /// The local executor, for `--provider local`: an argv template whose
     /// words may hold [`LOCAL_PLACEHOLDERS`]. `None` means this host has
     /// none, and local is refused. `SPAWN_LOCAL_EXECUTOR` sets it.
@@ -622,6 +695,7 @@ impl LaunchConfig {
             memory_max: "24G".to_owned(),
             spawn: "zooid".to_owned(),
             faculties: PathBuf::from("faculties"),
+            hosted_mcp: None,
             local: None,
             local_max_runtime: None,
             local_memory_max: None,
@@ -3573,8 +3647,14 @@ impl Spawn {
                 }
             }
         }
-        let faculties = launch.faculties_binary()?;
-        super::require_unit_safe("faculties binary", &faculties.display().to_string())?;
+        let faculties = if let Some(hosted) = &launch.hosted_mcp {
+            hosted.validate()?;
+            PathBuf::new()
+        } else {
+            let faculties = launch.faculties_binary()?;
+            super::require_unit_safe("faculties binary", &faculties.display().to_string())?;
+            faculties
+        };
         let (model, model_unset) = launch.model_for(provider);
         if provider == Provider::Codex {
             if let Some(auth) = &launch.codex_auth {
@@ -4058,6 +4138,15 @@ impl Spawn {
                     ));
                 }
             }
+            let hosted_mcp_parts = match &launch.hosted_mcp {
+                Some(hosted) => {
+                    let cred = hosted.credential_path(&name, run);
+                    let cred_text = text(&cred);
+                    super::require_unit_safe("hosted MCP credential", &cred_text)?;
+                    Some((text(&hosted.program), cred_text, hosted.url.clone()))
+                }
+                None => None,
+            };
             let script = super::unit_script(&ScriptFacts {
                 name: &name,
                 run,
@@ -4085,6 +4174,9 @@ impl Spawn {
                 feed_args: &feed_args,
                 parent_input: launch.parent_owned,
                 prompt_arg: (provider == Provider::Agy && !fed).then_some("--print="),
+                hosted_mcp: hosted_mcp_parts
+                    .as_ref()
+                    .map(|(p, c, u)| (p.as_str(), c.as_str(), u.as_str())),
             });
             std::fs::create_dir_all(&launch.state_dir)
                 .with_context(|| format!("create {}", launch.state_dir.display()))?;
@@ -9031,6 +9123,7 @@ mod tests {
             memory_max: "24G".to_owned(),
             spawn: "zooid".to_owned(),
             faculties: PathBuf::from("faculties"),
+            hosted_mcp: None,
             local: None,
             local_max_runtime: None,
             local_memory_max: None,
@@ -17659,5 +17752,66 @@ mod tests {
             view.briefed.current_text.as_deref(),
             Some("Race task, joined.")
         );
+    }
+
+    #[test]
+    fn hosted_mcp_emits_per_run_bridge_and_refuses_invalid_config_without_fallback() {
+        let f = fixture();
+        let bridge = f.directory.path().join("bin").join("erlkonig-bridge");
+        std::fs::write(&bridge, "#!/bin/sh\nexit 0\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&bridge).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&bridge, perms).unwrap();
+        }
+        let cred_dir = f.directory.path().join("hosted-mcp");
+        let url = "http://127.0.0.1:41234/".to_owned();
+
+        // Invalid hosted MCP (non-loopback URL or non-executable bridge) fails closed
+        // before commit and NEVER falls back to standalone `faculties mcp`.
+        let bad_url = f.relaunch(|launch| {
+            launch.hosted_mcp = Some(HostedMcp {
+                program: bridge.clone(),
+                url: "http://10.0.0.1:41234/".to_owned(),
+                credential_dir: cred_dir.clone(),
+            });
+        });
+        assert!(bad_url.run(&f.request("Bad URL.")).is_err());
+        assert!(f.launcher.started.lock().unwrap().is_empty());
+
+        let bad_bin = f.relaunch(|launch| {
+            launch.hosted_mcp = Some(HostedMcp {
+                program: f.directory.path().join("no-such-erlkonig"),
+                url: url.clone(),
+                credential_dir: cred_dir.clone(),
+            });
+        });
+        assert!(bad_bin.run(&f.request("Bad bridge.")).is_err());
+        assert!(f.launcher.started.lock().unwrap().is_empty());
+
+        // Valid HostedMcp emits exact per-run credential path and zero standalone faculties mcp.
+        let hosted = f.relaunch(|launch| {
+            launch.faculties = PathBuf::from("/nonexistent/must-not-fallback");
+            launch.hosted_mcp = Some(HostedMcp {
+                program: bridge.clone(),
+                url: url.clone(),
+                credential_dir: cred_dir.clone(),
+            });
+        });
+        let launched = hosted.run(&f.request("Hosted MCP task.")).unwrap();
+        let script = f.script(0);
+        let unit = &f.launcher.started.lock().unwrap()[0];
+        let expected_cred = cred_dir.join(format!("{}-{:x}.mcp-token", launched.name, launched.run));
+        let expected_line = format!(
+            "if [ \"${{1:-}}\" = mcp ]; then exec {} mcp-stdio --credential {} --url {} 2>> {}; fi\n",
+            bridge.display(),
+            expected_cred.display(),
+            url,
+            unit.log.display(),
+        );
+        assert!(script.contains(&expected_line), "missing hosted mcp line:\n{script}");
+        assert!(!script.contains("faculties mcp"), "must not fall back to standalone faculties mcp:\n{script}");
+        assert!(!script.contains("--data-dir"), "hosted bridge must never pass --data-dir:\n{script}");
     }
 }
