@@ -110,7 +110,7 @@ const VOICE: &str = "voice";
 pub const UNSTORED_SPEECH: &str = "unstored-speech";
 
 pub struct Intake {
-    discord: Discord,
+    discord: super::live_bridge::LiveDiscord,
     source: Box<dyn Source + Send>,
     channels: Vec<NonZeroU64>,
     dms: bool,
@@ -214,7 +214,7 @@ impl Intake {
     /// `floor` is where a configured channel met for the first time begins:
     /// [`floor_at`] the moment `discord live` starts.
     pub fn new(
-        discord: Discord,
+        discord: impl Into<super::live_bridge::LiveDiscord>,
         source: Box<dyn Source + Send>,
         channels: Vec<NonZeroU64>,
         dms: bool,
@@ -222,7 +222,7 @@ impl Intake {
         floor: u64,
     ) -> Self {
         Self {
-            discord,
+            discord: discord.into(),
             source,
             channels,
             dms,
@@ -837,9 +837,9 @@ impl Intake {
                     Some(floor),
                     &mut *self.source,
                 ) {
-                    Ok(receipt) => {
-                        stored += receipt.observations;
-                        if !receipt.more {
+                    Ok((observations, has_more)) => {
+                        stored += observations;
+                        if !has_more {
                             break;
                         }
                         more |= pull == PULLS;
