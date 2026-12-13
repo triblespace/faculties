@@ -572,9 +572,8 @@ pub fn ensure_local_with_storage(
             signer.verifying_key(),
             runtime,
         )?;
-        let mut local = store.store();
-        let pile = &mut *local;
-        pollster::block_on(ensure_facts(pile, source, signer))
+        let shared = store.store().clone();
+        shared.with_pile(|pile| pollster::block_on(ensure_facts(pile, source, signer)))
     })
 }
 
@@ -937,37 +936,40 @@ pub fn ensure_search_local_with_storage(
             signer.verifying_key(),
             runtime,
         )?;
-        let mut local = store.store();
-        let pile = &mut *local;
-        pollster::block_on(async {
-            let target = bm25_target(pile, source)?;
-            let (succinct, rank9) = fact_views(pile, source)?;
-            drop(ensure_facts(pile, source, signer).await?);
-            crate::storage::tolerate_own_lag(
-                pile.maintain_attached_with::<archive_bm25::ArchiveTextBm25Mapping>(target, signer)
+        let shared = store.store().clone();
+        shared.with_pile(|pile| {
+            pollster::block_on(async {
+                let target = bm25_target(pile, source)?;
+                let (succinct, rank9) = fact_views(pile, source)?;
+                drop(ensure_facts(pile, source, signer).await?);
+                crate::storage::tolerate_own_lag(
+                    pile.maintain_attached_with::<archive_bm25::ArchiveTextBm25Mapping>(
+                        target, signer,
+                    )
                     .await,
-            )
-            .context("maintain Archive BM25 cover")?;
-            // One snapshot for both views: search maintenance may have
-            // acquired referenced text payloads, and the facts are read
-            // through that same reader.
-            let after = pile
-                .snapshot()
-                .context("freeze prepared Archive search snapshot")?;
-            let facts = after
-                .attached(rank9)
-                .context("attach Archive search facts")?;
-            let search = after
-                .attached(target)
-                .context("attach Archive BM25 cover")?;
-            let lag = ArchiveSearchLag {
-                facts: FactLag::of(&after, source, succinct, rank9)?,
-                index: search.residual().len(),
-            };
-            let index = search
-                .view::<archive_bm25::ArchiveBM25View>()
-                .context("read Archive BM25 cover")?;
-            Ok((facts, index, lag))
+                )
+                .context("maintain Archive BM25 cover")?;
+                // One snapshot for both views: search maintenance may have
+                // acquired referenced text payloads, and the facts are read
+                // through that same reader.
+                let after = pile
+                    .snapshot()
+                    .context("freeze prepared Archive search snapshot")?;
+                let facts = after
+                    .attached(rank9)
+                    .context("attach Archive search facts")?;
+                let search = after
+                    .attached(target)
+                    .context("attach Archive BM25 cover")?;
+                let lag = ArchiveSearchLag {
+                    facts: FactLag::of(&after, source, succinct, rank9)?,
+                    index: search.residual().len(),
+                };
+                let index = search
+                    .view::<archive_bm25::ArchiveBM25View>()
+                    .context("read Archive BM25 cover")?;
+                Ok((facts, index, lag))
+            })
         })
     })
 }

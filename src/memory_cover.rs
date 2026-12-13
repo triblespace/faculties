@@ -317,15 +317,19 @@ pub type Semantic<'a> = dyn FnMut(&str) -> Result<Option<HashMap<Id, f32>>> + 'a
 
 /// Rebuild the exact lexical view from the frozen maintained Memory facts.
 /// BM25 is query-time machinery, not durable journal state: there is no stale
-/// index entity to arbitrate and every text journal entry visible in `space`
-/// participates in this one scored postings walk.
+/// index entity to arbitrate and every text journal entry among `chunks`
+/// participates in this one scored postings walk. Each of `chunks` that has a
+/// summary must be readable: a caller that leaves out a memory whose text has
+/// not arrived passes the chunks it kept ([`render_cover_report`]), one that
+/// wants the miss to surface passes [`all_chunk_ids`] (`memory search`).
 pub fn lexical_relevance_scores<B: BlobStoreGet, P: TriblePattern>(
     space: &P,
     reader: &B,
     query: &str,
+    chunks: &[Id],
 ) -> Result<HashMap<Id, f32>> {
     let mut builder = BM25Builder::new();
-    for chunk in all_chunk_ids(space) {
+    for &chunk in chunks {
         let Some(handle) = chunk_summary_handle(space, chunk) else {
             continue;
         };
@@ -345,11 +349,13 @@ pub fn lexical_relevance_scores<B: BlobStoreGet, P: TriblePattern>(
 /// Per-chunk relevance scores for `memory context --about`: by meaning when the
 /// [`Semantic`] scorer answers, else exact lexical BM25. Both are non-negative.
 /// The scores choose between recollections with identical temporal coverage;
-/// they never participate in structural refinement.
+/// they never participate in structural refinement. `lexical` are the chunks
+/// BM25 reads, as in [`lexical_relevance_scores`].
 pub fn about_relevance_scores<B, P>(
     space: &P,
     reader: &B,
     query: &str,
+    lexical: &[Id],
     semantic: &mut Semantic<'_>,
 ) -> Result<HashMap<Id, f32>>
 where
@@ -358,7 +364,7 @@ where
 {
     match semantic(query)? {
         Some(scores) => Ok(scores),
-        None => lexical_relevance_scores(space, reader, query),
+        None => lexical_relevance_scores(space, reader, query, lexical),
     }
 }
 
@@ -397,12 +403,14 @@ pub fn about_scores_if_choice<P: TriblePattern>(
 /// `--remove` negates in the RETRIEVAL LOGIC (drop the high-match chunks), never
 /// by embedding a negated query. `universe` is the exact set of chunks that can
 /// appear in the cover, so the unscorable warning never lists chunks that could
-/// never surface anyway.
+/// never surface anyway. `lexical` are the chunks BM25 reads, as in
+/// [`lexical_relevance_scores`].
 pub fn eligibility_scores<B, P>(
     space: &P,
     reader: &B,
     query: &str,
     universe: &[Id],
+    lexical: &[Id],
     semantic: &mut Semantic<'_>,
 ) -> Result<(HashMap<Id, f32>, Vec<Id>)>
 where
@@ -410,7 +418,7 @@ where
     P: TriblePattern,
 {
     let semantic = semantic(query)?;
-    let lexical = lexical_relevance_scores(space, reader, query)?;
+    let lexical = lexical_relevance_scores(space, reader, query, lexical)?;
     let lexical_max = lexical.values().copied().fold(0.0_f32, f32::max).max(1e-6);
     let lexical_score = |chunk: &Id| lexical.get(chunk).map_or(0.0, |score| score / lexical_max);
     let Some(semantic) = semantic else {
@@ -982,31 +990,54 @@ where
     // records travel ahead of their member blobs, so a chunk written on another
     // machine is visible here while its summary is still in flight (the standing
     // belief on physical residency versus semantic validity). The open-world
-    // rule applies: skip what cannot be read, say so, and render the rest. The
+    // rule applies: skip what is not here yet, say so, and render the rest. The
     // chunk stays in the journal and answers by range once its bytes land;
-    // seven of them must not refuse a whole wake.
+    // seven of them must not refuse a whole wake. Only absence is skipped:
+    // bytes that are here and do not read are damage to my own history, and
+    // fail the wake (wiki "Damage to my own history fails loudly").
+    // Every chunk is asked, not only those with a span here: scoring by words
+    // reads them all, a respanned duplicate included.
     let handles = summary_handles(space);
-    let mut unreadable: Vec<String> = Vec::new();
-    raw_spans.retain(|&(start, end, id)| match handles.get(&id) {
-        Some(&handle) => match reader.get::<View<str>, UTF8String>(handle) {
-            Ok(_) => true,
-            Err(error) => {
-                unreadable.push(format!(
-                    "{} ({error})",
-                    format_time_range(key_to_epoch(start), key_to_epoch(end))
-                ));
-                false
+    let mut unresident: HashMap<Id, String> = HashMap::new();
+    for (&id, &handle) in &handles {
+        match reader.get::<View<str>, UTF8String>(handle) {
+            Ok(_) => {}
+            Err(error) if triblespace::core::repo::is_missing_blob(&error) => {
+                unresident.insert(id, error.to_string());
             }
-        },
+            Err(error) => {
+                return Err(
+                    anyhow::Error::new(error).context(format!("read Memory chunk {id:x} summary"))
+                );
+            }
+        }
+    }
+    // Named are the memories the cover could have shown.
+    let mut unreadable: Vec<String> = Vec::new();
+    raw_spans.retain(|&(start, end, id)| match unresident.get(&id) {
+        Some(error) => {
+            unreadable.push(format!(
+                "{} chunk {id:x} ({error})",
+                format_time_range(key_to_epoch(start), key_to_epoch(end))
+            ));
+            false
+        }
         None => true,
     });
     if !unreadable.is_empty() {
         diagnostics.push(format!(
-            "memory context — {} memory(ies) skipped, summary not readable in this snapshot (usually still replicating from the machine that wrote it): {}",
+            "memory context — {} memory(ies) skipped, text not resident in this snapshot (usually still replicating from the machine that wrote it): {}",
             unreadable.len(),
             unreadable.join(", ")
         ));
     }
+    // Scoring by words reads every journal text it is given, so it is given
+    // the journal less what was just left out: in a healthy snapshot that is
+    // every chunk, as before.
+    let lexical: Vec<Id> = all_chunk_ids(space)
+        .into_iter()
+        .filter(|id| !unresident.contains_key(id))
+        .collect();
     if raw_spans.is_empty() {
         writeln!(out, "no memory chunks")?;
         return Ok(CoverReport {
@@ -1077,11 +1108,15 @@ where
         .filter(|id| tag_eligible(id))
         .collect();
     let filter_elig = match filter_q {
-        Some(q) => Some(eligibility_scores(space, reader, q, &universe, semantic)?),
+        Some(q) => Some(eligibility_scores(
+            space, reader, q, &universe, &lexical, semantic,
+        )?),
         None => None,
     };
     let remove_elig = match remove_q {
-        Some(q) => Some(eligibility_scores(space, reader, q, &universe, semantic)?),
+        Some(q) => Some(eligibility_scores(
+            space, reader, q, &universe, &lexical, semantic,
+        )?),
         None => None,
     };
     // Fail-open honesty: unindexed, un-lexically-scorable chunks can't be
@@ -1127,7 +1162,7 @@ where
     // sampler still receives the same spans, costs and eligibility.
     let about_scores = if classes.iter().any(|class| class.len() > 1) {
         about
-            .map(|query| about_relevance_scores(space, reader, query, semantic))
+            .map(|query| about_relevance_scores(space, reader, query, &lexical, semantic))
             .transpose()?
     } else {
         // With no structural alternatives there is nothing context may choose.
@@ -1468,6 +1503,136 @@ mod recollection_tests {
             line.contains("1 memory(ies) skipped") && line.contains(&skipped)
         });
         assert!(named, "diagnostics: {:?}", report.diagnostics);
+    }
+
+    /// Two readable tellings of one span (so `--about` has a choice to make)
+    /// and a third memory whose summary is still in flight. Its commit can
+    /// reach a host a minute before its text does; on 13 Dec 2026 such a
+    /// memory, Sol's from Stars, refused Astra's next context on sky in the
+    /// lexical scorer.
+    fn tellings_and_one_in_flight() -> (Fragment, triblespace::core::blob::MemoryBlobStoreSnapshot)
+    {
+        use triblespace::core::blob::MemoryBlobStore;
+        use triblespace::core::repo::SnapshotSource;
+        let point = |seconds: f64| {
+            let epoch = Epoch::from_tai_seconds(seconds);
+            (epoch, epoch).try_to_inline().unwrap()
+        };
+        let mut blobs = MemoryBlobStore::new();
+        let lamps = blobs.insert("amber lamps in the hall".to_owned().to_blob());
+        let reading = blobs.insert("a quiet evening reading".to_owned().to_blob());
+        let in_flight = "amber lamps, written a minute ago on another machine"
+            .to_owned()
+            .to_blob()
+            .get_handle();
+        let mut facts = entity! {
+            ExclusiveId::force_ref(&A) @
+            metadata::tag: &KIND_CHUNK_ID,
+            ctx::summary: lamps,
+            ctx::start_at: point(0.0),
+            ctx::end_at: point(100.0),
+        };
+        facts += entity! {
+            ExclusiveId::force_ref(&B) @
+            metadata::tag: &KIND_CHUNK_ID,
+            ctx::summary: reading,
+            ctx::start_at: point(0.0),
+            ctx::end_at: point(100.0),
+        };
+        facts += entity! {
+            ExclusiveId::force_ref(&C) @
+            metadata::tag: &KIND_CHUNK_ID,
+            ctx::summary: in_flight,
+            ctx::start_at: point(200.0),
+            ctx::end_at: point(300.0),
+        };
+        (
+            facts,
+            blobs.snapshot().expect("in-memory snapshot is infallible"),
+        )
+    }
+
+    /// Scoring by words (`--about` without scores by meaning, `--filter`,
+    /// `--remove`) leaves out a memory whose text is not here yet, as the
+    /// render already does, and the wake names it by its chunk id.
+    #[test]
+    fn a_wake_scored_by_words_leaves_out_an_unresident_memory_and_names_it() {
+        let (facts, reader) = tellings_and_one_in_flight();
+        let chunk = format!("{C:x}");
+        for options in [
+            CoverOpts {
+                about: Some("amber lamps".to_owned()),
+                ..CoverOpts::plain(10_000)
+            },
+            CoverOpts {
+                filter: Some("amber lamps".to_owned()),
+                sim_threshold: 0.0,
+                ..CoverOpts::plain(10_000)
+            },
+            CoverOpts {
+                remove: Some("quiet evening".to_owned()),
+                ..CoverOpts::plain(10_000)
+            },
+        ] {
+            let report = render_cover_report(facts.facts(), &reader, &options, &mut |_| Ok(None))
+                .expect("a memory whose text has not arrived must not fail the wake");
+            assert!(
+                report.text.contains("amber lamps in the hall"),
+                "{}",
+                report.text
+            );
+            assert!(!report.text.contains("another machine"), "{}", report.text);
+            let named = report
+                .diagnostics
+                .iter()
+                .any(|line| line.contains("1 memory(ies) skipped") && line.contains(&chunk));
+            assert!(named, "diagnostics: {:?}", report.diagnostics);
+        }
+    }
+
+    /// Only "not here yet" is left out. A summary whose bytes are here and
+    /// damaged is my own history failing to read, and the wake says so by
+    /// failing (wiki "Damage to my own history fails loudly").
+    #[test]
+    fn a_damaged_summary_still_fails_the_wake() {
+        use triblespace::core::blob::{Blob, MemoryBlobStore};
+        use triblespace::core::repo::SnapshotSource;
+        let point = |seconds: f64| {
+            let epoch = Epoch::from_tai_seconds(seconds);
+            (epoch, epoch).try_to_inline().unwrap()
+        };
+        let mut blobs = MemoryBlobStore::new();
+        let whole = blobs.insert("the summary that reads".to_owned().to_blob());
+        // Not UTF-8: a byte that never starts a character.
+        let damaged = blobs.insert(Blob::<UTF8String>::new(anybytes::Bytes::from_source(
+            b"half a memory \xff".to_vec(),
+        )));
+        let mut facts = entity! {
+            ExclusiveId::force_ref(&A) @
+            metadata::tag: &KIND_CHUNK_ID,
+            ctx::summary: whole,
+            ctx::start_at: point(0.0),
+            ctx::end_at: point(100.0),
+        };
+        facts += entity! {
+            ExclusiveId::force_ref(&B) @
+            metadata::tag: &KIND_CHUNK_ID,
+            ctx::summary: damaged,
+            ctx::start_at: point(100.0),
+            ctx::end_at: point(200.0),
+        };
+        let reader = blobs.snapshot().expect("in-memory snapshot is infallible");
+        let rendered = render_cover_report(
+            facts.facts(),
+            &reader,
+            &CoverOpts::plain(10_000),
+            &mut |_| Ok(None),
+        );
+        assert!(
+            rendered.is_err(),
+            "a damaged summary must fail the wake, not be skipped: {:?}",
+            rendered.map(|report| report.diagnostics)
+        );
     }
 
     /// Scores by meaning reach `--about` and the eligibility gates through the

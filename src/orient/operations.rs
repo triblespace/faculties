@@ -12676,10 +12676,10 @@ mod tests {
         // transport identity and answers a miss at once, so the stall is the
         // wait's own: every acquisition it makes hangs, as one asked of a
         // pile owner that does not answer would.
-        let mut pile: FacultyStore = FacultyStore::local(
+        let mut pile: FacultyStore = FacultyStore::local(crate::storage::SharedPile::new(
             crate::storage::open_pile_strict_as(&fixture.path, fixture.signer.verifying_key())
                 .unwrap(),
-        );
+        ));
         let sources = test_block_on(OrientSources::open(
             &test_storage(),
             &mut pile,

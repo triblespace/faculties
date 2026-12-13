@@ -30,7 +30,7 @@
 //! request's words are already the Archive text fact Drive records for what
 //! she said, so both sides would name the same words.
 
-use super::Discord;
+use super::live_bridge::LiveDiscord;
 use crate::discord::{say_turn, PendingSay, SayOutcome};
 use crate::storage::FacultySnapshot;
 use anyhow::Result;
@@ -39,23 +39,33 @@ use triblespace::core::repo::{StoreChanges, StoreSnapshot};
 use triblespace::prelude::inlineencodings::NsTAIInterval;
 use triblespace::prelude::*;
 
+#[derive(Clone)]
+enum SaySeen {
+    Local(FacultySnapshot),
+    Owner(String),
+}
+
 /// The say requests of one voice channel, as one speaker plays them.
 /// A clone shares the store and starts from the same last look.
 #[derive(Clone)]
 pub struct SayQueue {
-    discord: Discord,
+    discord: LiveDiscord,
     channel: String,
     /// When the speaker started: what was begun or asked for before it is
     /// judged by [`say_turn`].
     started: Inline<NsTAIInterval>,
     /// The store as it was at the last look, if there was one.
-    seen: Option<FacultySnapshot>,
+    seen: Option<SaySeen>,
 }
 
 impl SayQueue {
-    pub fn new(discord: Discord, channel: NonZeroU64, started: Inline<NsTAIInterval>) -> Self {
+    pub fn new(
+        discord: impl Into<LiveDiscord>,
+        channel: NonZeroU64,
+        started: Inline<NsTAIInterval>,
+    ) -> Self {
         Self {
-            discord,
+            discord: discord.into(),
             channel: channel.to_string(),
             started,
             seen: None,
@@ -67,19 +77,36 @@ impl SayQueue {
     /// played are failed on the way, with their reason. A failed look is
     /// looked at again on the next call.
     pub fn next(&mut self) -> Result<Option<PendingSay>> {
-        let sampled = self.discord.store_snapshot()?;
-        if let Some(seen) = &self.seen {
-            let changes = sampled.changes_since(seen);
-            if !changes.contains(StoreChanges::COLLECTION_RECORDS)
-                && !changes.contains(StoreChanges::BLOBS)
-            {
-                return Ok(None);
+        let pending = match &self.discord {
+            LiveDiscord::Local(discord) => {
+                let sampled = discord.store_snapshot()?;
+                if let Some(SaySeen::Local(seen)) = &self.seen {
+                    let changes = sampled.changes_since(seen);
+                    if !changes.contains(StoreChanges::COLLECTION_RECORDS)
+                        && !changes.contains(StoreChanges::BLOBS)
+                    {
+                        return Ok(None);
+                    }
+                }
+                let pending = discord.unsettled_speech(&self.channel)?;
+                // Taken before the read: whatever arrives during or after it is a
+                // change from here.
+                self.seen = Some(SaySeen::Local(sampled));
+                pending
             }
-        }
-        let pending = self.discord.unsettled_speech(&self.channel)?;
-        // Taken before the read: whatever arrives during or after it is a
-        // change from here.
-        self.seen = Some(sampled);
+            LiveDiscord::Owner(client) => {
+                let since = match &self.seen {
+                    Some(SaySeen::Owner(stamp)) => Some(stamp.as_str()),
+                    _ => None,
+                };
+                let Some((stamp, pending)) = client.unsettled_speech_since(&self.channel, since)?
+                else {
+                    return Ok(None);
+                };
+                self.seen = Some(SaySeen::Owner(stamp));
+                pending
+            }
+        };
         for say in pending {
             match say_turn(&say, self.started) {
                 None => return Ok(Some(say)),
@@ -97,12 +124,13 @@ impl SayQueue {
 
     /// Record what became of a request.
     pub fn record(&self, request: Id, outcome: SayOutcome<'_>) -> Result<()> {
-        self.discord.record_speech(request, outcome).map(drop)
+        self.discord.record_speech(request, outcome)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::Discord;
     use super::*;
     use crate::discord::{moment, SAY_STALE};
     use crate::voice::options::SpeechOptions;
