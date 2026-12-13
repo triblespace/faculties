@@ -83,6 +83,8 @@ struct World {
     /// Changes under this on an axis do not happen at all.
     deadband: f64,
     commanded: RefCell<Vec<(Pose, Pose)>>,
+    /// The basis each turn named.
+    bases: RefCell<Vec<Option<GotoBasis>>>,
     /// Scene seed of the first frame, then of every later one.
     seeds: (u64, u64),
     flat: bool,
@@ -154,6 +156,7 @@ impl World {
             drag: 0.15,
             deadband: 0.012,
             commanded: RefCell::new(Vec::new()),
+            bases: RefCell::new(Vec::new()),
             seeds: (11, 11),
             flat: false,
             frame_size: (0, 0),
@@ -321,7 +324,8 @@ impl Head for World {
             .to_string(),
         })
     }
-    fn turn(&self, pose: &Pose, duration_s: f64) -> Result<()> {
+    fn turn(&self, pose: &Pose, duration_s: f64, basis: Option<GotoBasis>) -> Result<()> {
+        self.bases.borrow_mut().push(basis);
         if self.fail_turn_at == Some(self.turns() + 1) {
             bail!("daemon goto: timed out (test)");
         }
@@ -416,6 +420,39 @@ fn centres_a_target_despite_a_head_that_falls_short() {
         assert!(run.prediction_error_angle(m).unwrap() < 0.3f64.to_radians());
     }
     assert!(run.off_centre(run.moves.last().unwrap()).unwrap() < settings.tolerance);
+}
+
+/// Each move names the frame its bearing came from: the first the frame aimed
+/// in, every later one the fresh frame the target was last seen in. A basis
+/// repeated (or older) is what Soma refuses as stale_order.
+#[test]
+fn every_move_names_the_frame_it_was_aimed_from() {
+    let world = World::new(start());
+    let run = run(
+        &world,
+        &world,
+        pixel_off_axis(-0.2, -0.12),
+        GazeSettings::default(),
+    )
+    .unwrap();
+    assert!(run.moves.len() >= 2, "{}", describe(&run));
+    let stamp = |frame: &EyeFrame| {
+        let s = frame.stamp.expect("stamped");
+        Some(GotoBasis {
+            epoch: s.epoch,
+            capture_mono_ns: s.capture_mono_ns,
+        })
+    };
+    let mut expected = vec![stamp(&run.aimed_in)];
+    for m in &run.moves[..run.moves.len() - 1] {
+        expected.push(stamp(m.fresh.as_ref().expect("a fresh frame")));
+    }
+    assert_eq!(*world.bases.borrow(), expected);
+    let order: Vec<u64> = expected
+        .iter()
+        .map(|b| b.unwrap().capture_mono_ns)
+        .collect();
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
 }
 
 #[test]

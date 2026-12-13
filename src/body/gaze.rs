@@ -17,8 +17,10 @@
 //!
 //! The robot is reached through two seams. [`Eye`] gives the calibration and
 //! frames (Soma's held camera); [`Head`] reads and commands the head pose
-//! (today the Pollen daemon through Body's existing goto; Soma's `/motion/goto`
-//! once Soma owns the Wireless's motors, by implementing [`Head`] there).
+//! (the Pollen daemon's goto, or Soma's `/motion/goto` when Soma holds the
+//! Wireless's motors: [`super::soma::SomaHead`]). Every move names the frame
+//! its bearing came from, the one aimed in or the last move's fresh frame, so
+//! Soma can refuse a move derived from an older frame or one too old.
 //!
 //! Everything is recorded as Body facts: every frame as an ordinary vision
 //! capture with the body state read back when it was taken (the daemon's full
@@ -39,6 +41,7 @@ use anyhow::{bail, Context, Result};
 use soma_client::camera::{self, FrameStamp, Latest};
 use soma_client::camera_model::{self, CameraCalibration};
 use soma_client::gaze::{self as geometry, Gray, Pose};
+use soma_client::motion::GotoBasis;
 use std::time::{Duration, Instant};
 use triblespace::core::metadata;
 use triblespace::prelude::*;
@@ -90,6 +93,11 @@ pub trait Eye {
 /// well under this; an older one is a camera that stopped delivering.
 pub const AIMED_IN_MAX_AGE: Duration = Duration::from_secs(1);
 
+/// The oldest the frame a move was aimed from may be when Soma's control loop
+/// takes the move (`max_age_ms`): up to [`AIMED_IN_MAX_AGE`] until served,
+/// then a decode, a match and two state reads, over Wi-Fi.
+pub const BASIS_MAX_AGE: Duration = Duration::from_secs(2);
+
 /// The head pose read back, in the world (base) frame: Pollen's head pose is
 /// the platform in the world frame and body yaw turns the motor mounts under
 /// it, so the head's yaw is where it looks whatever the body's yaw.
@@ -127,8 +135,10 @@ pub trait Head {
     /// The head now.
     fn pose(&self) -> Result<HeadReading>;
     /// Move the head to `pose` (world frame) over `duration_s` and return once
-    /// it settled. Antennas and body yaw stay where they are.
-    fn turn(&self, pose: &Pose, duration_s: f64) -> Result<()>;
+    /// it settled. Antennas and body yaw stay where they are. `basis` names
+    /// the frame the move was aimed from; a head that can order moves by it
+    /// (Soma) refuses one from a frame not newer than the last it admitted.
+    fn turn(&self, pose: &Pose, duration_s: f64, basis: Option<GotoBasis>) -> Result<()>;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -461,6 +471,12 @@ pub fn run(
             AIMED_IN_MAX_AGE
         );
     }
+    // The frame each move is aimed from: this one first, then the fresh
+    // frame the target was last seen in.
+    let mut aimed_from = GotoBasis {
+        epoch: stamp.epoch,
+        capture_mono_ns: stamp.capture_mono_ns,
+    };
     let first = head.pose()?;
     let ray = geometry::head_ray(&calibration, pixel).ok_or_else(|| {
         anyhow::anyhow!(
@@ -537,7 +553,7 @@ pub fn run(
             predicted: None,
             search: None,
         };
-        if let Err(e) = head.turn(&m.step.pose, settings.duration_s) {
+        if let Err(e) = head.turn(&m.step.pose, settings.duration_s, Some(aimed_from)) {
             run.moves.push(m);
             return stop(
                 run,
@@ -647,6 +663,7 @@ pub fn run(
         }
         let commanded = m.commanded();
         let realised = m.realised().expect("read back");
+        let seen_in = m.fresh.as_ref().and_then(|f| f.stamp);
         run.moves.push(m);
         let seen = found.and_then(|f| geometry::head_ray(&calibration, f.at));
         if seen.is_some_and(|seen| geometry::angle(seen, [1.0, 0.0, 0.0]) < settings.tolerance) {
@@ -675,6 +692,11 @@ pub fn run(
         // The next iteration's neck check and step construction always re-read
         // `head.pose()` immediately before dispatch.
         target = geometry::bearing(&settled.pose, seen);
+        let seen_in = seen_in.expect("a fresh frame passed its stamp check");
+        aimed_from = GotoBasis {
+            epoch: seen_in.epoch,
+            capture_mono_ns: seen_in.capture_mono_ns,
+        };
     }
     run.outcome = Outcome::Cap;
     Ok(run)

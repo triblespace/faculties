@@ -15,6 +15,7 @@ pub mod gaze;
 pub mod mcp;
 mod operations;
 pub mod presentation;
+pub mod soma;
 pub use operations::*;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -362,6 +363,9 @@ pub(crate) fn carry_for_tests(pile: &mut Pile, signer: &SigningKey) {
     let target = intent_register_collection(pile, signer.verifying_key()).unwrap();
     drop(pollster::block_on(pile.maintain_attached(target, signer)).unwrap());
 }
+
+#[cfg(test)]
+mod soma_tests;
 
 #[cfg(test)]
 mod tests {

@@ -1,5 +1,5 @@
 //! Host CLI: device configuration, @ action chunks and filesystem exports.
-use super::device::{Action, Device, Gesture, DEFAULT_DAEMON, DEFAULT_PYTHON};
+use super::device::{Action, Device, Gesture, Motion, Slept, DEFAULT_DAEMON};
 use super::{presentation, Body};
 use crate::out::Out;
 use anyhow::{Context, Result};
@@ -29,9 +29,14 @@ pub struct Cli {
     /// Daemon base URL
     #[arg(long, env = "REACHY_DAEMON", default_value = DEFAULT_DAEMON)]
     daemon: String,
-    /// Python interpreter for the frame-grab shim (the reachy venv)
-    #[arg(long, env = "REACHY_PYTHON", default_value = DEFAULT_PYTHON)]
-    python: String,
+    /// Soma base URL: the camera and its calibration, and the motors when
+    /// Soma holds them.
+    #[arg(long, global = true, env = "SOMA_URL", default_value = soma_client::DEFAULT_BASE)]
+    soma: String,
+    /// Which head moves: auto takes Soma when its /api/daemon/status says
+    /// "live motors", and the daemon otherwise; soma or daemon force one.
+    #[arg(long, env = "REACHY_MOTION", value_enum, default_value_t = Motion::Auto)]
+    motion: Motion,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -79,7 +84,7 @@ enum Command {
         /// Omit to read the latest intent instead.
         text: Option<String>,
     },
-    /// Capture one camera frame into the pile and return a handle. Stores the
+    /// Capture one frame of Soma's held camera into the pile and return a handle. Stores the
     /// proprioceptive pose alongside the frame so it can be grounded later.
     Look {
         /// Why you chose to remember this moment (the deliberate note).
@@ -104,9 +109,6 @@ enum Command {
         u: f64,
         /// Row of the pixel.
         v: f64,
-        /// Soma base URL: the camera and its calibration.
-        #[arg(long, env = "SOMA_URL", default_value = soma_client::DEFAULT_BASE)]
-        soma: String,
         /// Largest change of yaw and of pitch in one move, degrees (at most 34).
         #[arg(long, default_value_t = 0.3f64.to_degrees())]
         max_step_deg: f64,
@@ -132,15 +134,18 @@ enum Command {
         /// Output path. Omit for a default name, @- for stdout.
         output: Option<String>,
     },
-    /// Gentle wake-up motion (daemon-defined, bounded).
+    /// Gentle wake-up motion (the head's own, bounded). Under Soma: torque
+    /// on, then 2 s to the neutral pose.
     Wake,
-    /// Gentle go-to-sleep motion (daemon-defined, bounded).
+    /// Gentle go-to-sleep motion (the head's own, bounded); ends limp. Under
+    /// Soma a limp head already at the sleep pose is left as it is.
     Sleep,
     /// Emit a RAW observation for a VLA loop as JSON: a native-resolution
     /// frame + the 9-real state vector + the touch channel. No resize, no
     /// normalize — the body stays dumb, the VLA owns preprocessing.
     Observe {
-        /// Where to write the frame PNG (default a temp path).
+        /// Where to write the frame, as Soma's camera encoded it (JPEG;
+        /// default a temp path).
         #[arg(long)]
         frame: Option<PathBuf>,
         /// Skip the camera frame (state + touch only — fast).
@@ -148,10 +153,10 @@ enum Command {
         no_frame: bool,
     },
     /// Execute an ABSOLUTE pose target in raw SDK units — 9 reals
-    /// `x,y,z,roll,pitch,yaw,body_yaw,ant_l,ant_r` — as a single pose, or a
+    /// `x,y,z,roll,pitch,yaw,body_yaw,ant_right,ant_left` — as a single pose, or a
     /// chunk (JSON array of 9-real arrays via @file / @-) streamed as waypoints.
     Act {
-        /// "x,y,z,roll,pitch,yaw,body_yaw,ant_l,ant_r", or @file / @- for a chunk.
+        /// "x,y,z,roll,pitch,yaw,body_yaw,ant_right,ant_left", or @file / @- for a chunk.
         /// `allow_hyphen_values` so a negative-leading pose (e.g. "-0.01,...")
         /// isn't mis-parsed as a flag — the VLA emits negative values constantly.
         #[arg(allow_hyphen_values = true)]
@@ -199,7 +204,8 @@ pub fn execute(cli: Cli, out: &mut Out<'_>) -> Result<()> {
             "workspace selection applies only to stored Body captures and intents, not hardware-only commands; omit --workspace and unset FACULTIES_WORKSPACE for this command"
         );
     }
-    let device = Device::new(cli.daemon, cli.python);
+    let soma = cli.soma.clone();
+    let device = Device::new(cli.daemon).with_soma(cli.soma, cli.motion);
     match cli.command {
         None => out.text(Cli::command().render_help().to_string()),
         Some(Command::Pose) => presentation::pose(&device.pose()?, out),
@@ -207,10 +213,10 @@ pub fn execute(cli: Cli, out: &mut Out<'_>) -> Result<()> {
             device.wake()?;
             out.line("waking up")
         }
-        Some(Command::Sleep) => {
-            device.sleep()?;
-            out.line("going to sleep")
-        }
+        Some(Command::Sleep) => match device.sleep()? {
+            Slept::Now => out.line("going to sleep"),
+            Slept::Already => out.line("already asleep: limp at the sleep pose"),
+        },
         Some(Command::Gesture { name }) => {
             device.gesture(Gesture::parse(&name)?)?;
             out.line(name.to_lowercase())
@@ -238,7 +244,6 @@ pub fn execute(cli: Cli, out: &mut Out<'_>) -> Result<()> {
         Some(Command::Gaze {
             u,
             v,
-            soma,
             max_step_deg,
             tolerance_deg,
             iterations,
@@ -342,17 +347,32 @@ pub fn execute(cli: Cli, out: &mut Out<'_>) -> Result<()> {
         }
         Some(Command::Observe { frame, no_frame }) => {
             let observation = device.observe(!no_frame)?;
-            let (frame_path, dimensions) = if let Some(captured) = observation.frame {
-                let path = frame.unwrap_or_else(|| std::env::temp_dir().join("body_observe.png"));
+            let (frame_path, dimensions, mime) = if let Some(captured) = observation.frame {
+                let extension = if captured.mime == "image/png" {
+                    "png"
+                } else {
+                    "jpg"
+                };
+                let path = frame.unwrap_or_else(|| {
+                    std::env::temp_dir().join(format!("body_observe.{extension}"))
+                });
                 std::fs::write(&path, captured.bytes.as_ref())
                     .with_context(|| format!("write {}", path.display()))?;
-                (Some(path), [captured.width, captured.height])
+                (
+                    Some(path),
+                    [captured.width, captured.height],
+                    Some(captured.mime),
+                )
             } else {
-                (None, [0, 0])
+                (None, [0, 0], None)
             };
+            // The 8th and 9th reals are the right and the left antenna (the
+            // controller's order). The layout names below say l, r: they are
+            // kept as they are because readers key on them (Mary's
+            // mini_frankenmodel_realdesk), and renaming them is its own change.
             let value = serde_json::json!({
                 "t": presentation::format_time(observation.tai_ns), "frame": frame_path.map(|p|p.display().to_string()),
-                "frame_size": dimensions, "state": observation.state,
+                "frame_size": dimensions, "frame_mime": mime, "state": observation.state,
                 "state_layout": ["head_x_m","head_y_m","head_z_m","head_roll_rad","head_pitch_rad","head_yaw_rad","body_yaw_rad","antenna_l_rad","antenna_r_rad"],
                 "touch": observation.touch.map(|d|serde_json::json!({"doa_angle_rad":d["angle"].as_f64(),"doa_speech":d["speech_detected"].as_bool()})),
                 "raw":true,"note":"no resize/normalize — VLA owns preprocessing"
@@ -392,7 +412,9 @@ fn parse_pose(text: &str) -> Result<[f64; 9]> {
         .context("bad pose number")?;
     let len = values.len();
     values.try_into().map_err(|_| {
-        anyhow::anyhow!("pose needs 9 reals (x,y,z,roll,pitch,yaw,body_yaw,ant_l,ant_r), got {len}")
+        anyhow::anyhow!(
+            "pose needs 9 reals (x,y,z,roll,pitch,yaw,body_yaw,ant_right,ant_left), got {len}"
+        )
     })
 }
 fn feel(
