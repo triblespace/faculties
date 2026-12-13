@@ -399,6 +399,59 @@ impl super::gaze::Head for SomaHead {
 mod tests {
     use super::*;
 
+    /// A whole gaze through a running Soma on MOCK motors: its held camera,
+    /// its calibration and its `/motion/goto` admission of each move's basis.
+    /// Wakes and moves the head it is pointed at, so it is ignored unless run
+    /// by name with `BODY_TEST_SOMA_MOCK` naming such a Soma; it refuses one
+    /// that reports live motors.
+    #[test]
+    #[ignore]
+    fn a_gaze_through_a_mock_soma() {
+        let base = std::env::var("BODY_TEST_SOMA_MOCK").expect("BODY_TEST_SOMA_MOCK");
+        let head = SomaHead::new(&base).unwrap();
+        let motors = head.status().unwrap()["motors"].clone();
+        assert_eq!(motors, "mock motors", "refusing to move {base}");
+        head.wake().unwrap();
+        let eye = super::super::gaze::SomaEye::new(&base).unwrap();
+        let settings = super::super::gaze::GazeSettings::default();
+        let calibration = super::super::gaze::Eye::calibration(&eye).unwrap();
+        let pixel = [
+            calibration.width as f64 * 0.7,
+            calibration.height as f64 * 0.4,
+        ];
+        let run = super::super::gaze::run(&eye, &head, pixel, settings).unwrap();
+        eprintln!(
+            "outcome {:?}, {} moves, stopped {:?}",
+            run.outcome,
+            run.moves.len(),
+            run.stopped
+        );
+        assert!(run.stopped.is_none(), "{:?}", run.stopped);
+        assert!(!run.moves.is_empty());
+        // Soma's admission, on its own route: a basis newer than the last
+        // admitted passes, the same one again is refused as stale_order,
+        // and the refusal reaches the caller as Soma wrote it.
+        use super::super::gaze::{Eye, Head};
+        let basis = |frame: &super::super::gaze::EyeFrame| {
+            let s = frame.stamp.unwrap();
+            Some(GotoBasis {
+                epoch: s.epoch,
+                capture_mono_ns: s.capture_mono_ns,
+            })
+        };
+        let pose = Head::pose(&head).unwrap().pose;
+        let first = eye.fresh_frame().unwrap().frame;
+        head.turn(&pose, 0.2, basis(&first)).unwrap();
+        let refused = format!("{:#}", head.turn(&pose, 0.2, basis(&first)).unwrap_err());
+        eprintln!("{refused}");
+        assert!(
+            refused.contains("409") && refused.contains("stale_order"),
+            "{refused}"
+        );
+        let second = eye.fresh_frame().unwrap().frame;
+        head.turn(&pose, 0.2, basis(&second)).unwrap();
+    }
+
     #[test]
     fn magic_matches_pollens_distance() {
         assert!(magic(&IDENTITY, &IDENTITY).abs() < 1e-9);
