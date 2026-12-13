@@ -36,6 +36,20 @@ impl Fake {
 /// A one-request-per-connection HTTP server answering every request with
 /// `route(method, path, body) -> (status, body)` and recording it.
 fn fake(route: impl Fn(&str, &str, &str) -> (u16, String) + Send + 'static) -> Fake {
+    fake_raw(move |method, path, body| {
+        let (status, answer) = route(method, path, body);
+        (
+            status,
+            vec![("content-type".to_owned(), "application/json".to_owned())],
+            answer.into_bytes(),
+        )
+    })
+}
+
+/// [`fake`] with headers and a binary body.
+fn fake_raw(
+    route: impl Fn(&str, &str, &str) -> (u16, Vec<(String, String)>, Vec<u8>) + Send + 'static,
+) -> Fake {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -66,14 +80,19 @@ fn fake(route: impl Fn(&str, &str, &str) -> (u16, String) + Send + 'static) -> F
             let mut parts = request.split_whitespace();
             let method = parts.next().unwrap_or_default().to_owned();
             let path = parts.next().unwrap_or_default().to_owned();
-            let (status, answer) = route(&method, &path, &body);
+            let (status, headers, answer) = route(&method, &path, &body);
             log.lock().unwrap().push(Seen { method, path, body });
             let mut stream = stream;
-            let _ = write!(
-                stream,
-                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+            let mut head = format!("HTTP/1.1 {status} X\r\n");
+            for (name, value) in headers {
+                head.push_str(&format!("{name}: {value}\r\n"));
+            }
+            head.push_str(&format!(
+                "content-length: {}\r\nconnection: close\r\n\r\n",
                 answer.len()
-            );
+            ));
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&answer);
         }
     });
     Fake { base, seen }
@@ -497,4 +516,97 @@ fn pose_reads_soma_state_and_says_which_head() {
     assert!(text.contains("body yaw:    +0.1000"), "{text}");
     assert!(text.contains("torque:      on"), "{text}");
     assert!(text.contains("live motors on /dev/ttyAMA3"), "{text}");
+}
+
+/// A 4x2 JPEG, as Soma's held camera serves it.
+fn jpeg() -> Vec<u8> {
+    let image = image::RgbImage::from_pixel(4, 2, image::Rgb([200, 120, 40]));
+    let mut bytes = Vec::new();
+    image::DynamicImage::ImageRgb8(image)
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+    bytes
+}
+
+/// A Soma serving one frame on /camera/frame, and nothing else.
+fn soma_camera(frame: Vec<u8>) -> Fake {
+    fake_raw(move |method, path, _| match (method, path) {
+        ("GET", "/camera/frame") => (
+            200,
+            vec![
+                ("content-type".to_owned(), "image/jpeg".to_owned()),
+                (
+                    "x-soma-camera-frame".to_owned(),
+                    "3,41,1765600000000000000,9000000000".to_owned(),
+                ),
+                ("x-soma-served-mono-ns".to_owned(), "9020000000".to_owned()),
+                ("x-soma-capture-bound".to_owned(), "lower-bound".to_owned()),
+            ],
+            frame.clone(),
+        ),
+        ("GET", "/api/daemon/status") => (200, vec![], MOCK.as_bytes().to_vec()),
+        _ => (404, vec![], b"{}".to_vec()),
+    })
+}
+
+/// The camera has been Soma's since it took it from the daemon, whichever
+/// head moves: `observe` takes its frame there even with the daemon's head.
+#[test]
+fn observe_takes_its_frame_from_somas_camera() {
+    let frame = jpeg();
+    let soma = soma_camera(frame.clone());
+    let daemon = pollen(true);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("seen.jpg");
+    let (result, text) = run(&[
+        "body",
+        "--daemon",
+        &daemon.base,
+        "--soma",
+        &soma.base,
+        "--motion",
+        "daemon",
+        "observe",
+        "--frame",
+        path.to_str().unwrap(),
+    ]);
+    result.unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), frame);
+    let printed: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(printed["frame_size"], json!([4, 2]), "{text}");
+    assert_eq!(printed["frame_mime"], "image/jpeg", "{text}");
+    let gets: Vec<String> = soma.seen().into_iter().map(|s| s.path).collect();
+    assert!(gets.contains(&"/camera/frame".to_owned()), "{gets:?}");
+}
+
+/// `feel` reads the daemon's audio direction and head, which Soma does not
+/// replace on the robot's build: under the Soma head it says so instead of
+/// reporting that it felt nothing.
+#[test]
+fn feel_under_soma_says_why_it_cannot() {
+    let soma = soma(
+        LIVE,
+        state(pose_from_xyz_rpy([0.0; 6]), 0.0, [0.0; 2], true),
+        (200, "{}"),
+    );
+    let daemon = pollen(false);
+    let (result, _) = run(&[
+        "body",
+        "--daemon",
+        &daemon.base,
+        "--soma",
+        &soma.base,
+        "feel",
+        "--secs",
+        "0.2",
+    ]);
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(
+        error.contains("Soma") && error.contains("audio direction"),
+        "{error}"
+    );
+    assert!(daemon.seen().is_empty(), "{:?}", daemon.seen());
 }
