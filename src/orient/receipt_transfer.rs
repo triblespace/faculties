@@ -498,16 +498,13 @@ mod tests {
             ))
         }
 
-        /// Adopting `facts` fails and the store does not change.
+        /// Adopting `facts` fails and the receipt root does not change. (A
+        /// first call on a scratch pile may register its Relations collection;
+        /// that is the fixture's standalone routing, not an adoption.)
         fn refuses(&mut self, persona: Id, facts: &TribleSet) -> String {
-            let before = self.store.snapshot().unwrap();
+            let before = self.source_facts();
             let error = self.adopt(persona, facts).unwrap_err();
-            assert!(self
-                .store
-                .snapshot()
-                .unwrap()
-                .changes_since(&before)
-                .is_empty());
+            assert_eq!(self.source_facts(), before);
             format!("{error:#}")
         }
     }
