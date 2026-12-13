@@ -342,8 +342,6 @@ fn native_actions_validate_the_whole_resident_chunk_before_device_access() {
         poses: vec![[0.0; 9], bad],
         interval: std::time::Duration::ZERO,
     };
-    let error = Device::new("not-a-daemon".into(), "not-python".into())
-        .act(&action)
-        .unwrap_err();
+    let error = Device::new("not-a-daemon".into()).act(&action).unwrap_err();
     assert!(format!("{error:#}").contains("waypoint 1"));
 }
