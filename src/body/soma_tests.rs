@@ -1,0 +1,500 @@
+//! The Soma head behind Body's verbs, driven through the CLI against fake
+//! Pollen and Soma servers. Nothing here reaches a robot.
+
+use super::cli::{execute, Cli};
+use crate::out::{Out, Part};
+use clap::Parser;
+use serde_json::{json, Value};
+use soma_client::gaze::{pose_from_xyz_rpy, Pose};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Debug)]
+struct Seen {
+    method: String,
+    path: String,
+    body: String,
+}
+
+struct Fake {
+    base: String,
+    seen: Arc<Mutex<Vec<Seen>>>,
+}
+
+impl Fake {
+    fn seen(&self) -> Vec<Seen> {
+        self.seen.lock().unwrap().clone()
+    }
+    fn posts(&self) -> Vec<Seen> {
+        self.seen()
+            .into_iter()
+            .filter(|s| s.method == "POST")
+            .collect()
+    }
+}
+
+/// A one-request-per-connection HTTP server answering every request with
+/// `route(method, path, body) -> (status, body)` and recording it.
+fn fake(route: impl Fn(&str, &str, &str) -> (u16, String) + Send + 'static) -> Fake {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            if reader.read_line(&mut request).is_err() {
+                continue;
+            }
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() || line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; length];
+            let _ = reader.read_exact(&mut body);
+            let body = String::from_utf8_lossy(&body).into_owned();
+            let mut parts = request.split_whitespace();
+            let method = parts.next().unwrap_or_default().to_owned();
+            let path = parts.next().unwrap_or_default().to_owned();
+            let (status, answer) = route(&method, &path, &body);
+            log.lock().unwrap().push(Seen { method, path, body });
+            let mut stream = stream;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                answer.len()
+            );
+        }
+    });
+    Fake { base, seen }
+}
+
+fn run(args: &[&str]) -> (anyhow::Result<()>, String) {
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(error) => return (Err(anyhow::anyhow!("{error}")), String::new()),
+    };
+    let mut text = String::new();
+    let result = {
+        let mut emit = |part: Part| {
+            if let Part::Text { text: t } = part {
+                text.push_str(&t);
+            }
+            Ok(())
+        };
+        execute(cli, &mut Out::new(&mut emit))
+    };
+    (result, text)
+}
+
+const LIVE: &str = r#"{"status":"running","backend":"soma","motors":"live motors on /dev/ttyAMA3","audio":"x","camera":"y"}"#;
+const MOCK: &str =
+    r#"{"status":"running","backend":"soma","motors":"mock motors","audio":"x","camera":"y"}"#;
+
+fn state(head: Pose, body_yaw: f64, antennas: [f64; 2], torque: bool) -> String {
+    json!({
+        "joints": {"body_yaw": body_yaw, "stewart": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "antennas": antennas, "t": 0.0},
+        "head_pose": head,
+        "current_ma": null,
+        "torque": torque,
+        "servo_limits": null,
+        "audio_active": false,
+        "motor_stream": {"held": false, "targets": {}},
+    })
+    .to_string()
+}
+
+/// A Soma reporting `status`, serving `state`, and answering every motion
+/// POST with `motion`.
+fn soma(status: &'static str, state: String, motion: (u16, &'static str)) -> Fake {
+    fake(move |method, path, _| match (method, path) {
+        ("GET", "/api/daemon/status") => (200, status.to_owned()),
+        ("GET", "/state") => (200, state.clone()),
+        ("POST", _) => (motion.0, motion.1.to_owned()),
+        _ => (404, r#"{"error":"no route"}"#.to_owned()),
+    })
+}
+
+/// A Pollen daemon whose backend answers nothing (stopped) unless `alive`.
+fn pollen(alive: bool) -> Fake {
+    fake(move |_, _, _| {
+        if alive {
+            (200, "{}".to_owned())
+        } else {
+            (503, r#"{"detail":"backend not running"}"#.to_owned())
+        }
+    })
+}
+
+fn body(seen: &Seen) -> Value {
+    serde_json::from_str(&seen.body).unwrap()
+}
+
+fn close(a: &Value, b: &[f64]) -> bool {
+    let a: Vec<f64> = a
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap())
+        .collect();
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9)
+}
+
+fn close_pose(a: &Value, b: &Pose) -> bool {
+    (0..4).all(|r| close(&a[r], &b[r]))
+}
+
+#[test]
+fn auto_wakes_through_soma_when_soma_holds_live_motors() {
+    let soma = soma(
+        LIVE,
+        state(pose_from_xyz_rpy([0.0; 6]), 0.0, [0.0; 2], false),
+        (200, r#"{"status":"awake"}"#),
+    );
+    let daemon = pollen(false);
+    let (result, _) = run(&[
+        "body",
+        "--daemon",
+        &daemon.base,
+        "--soma",
+        &soma.base,
+        "wake",
+    ]);
+    result.unwrap();
+    let posts = soma.posts();
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    assert_eq!(posts[0].path, "/motion/wake");
+    assert!(daemon.seen().is_empty(), "{:?}", daemon.seen());
+}
+
+#[test]
+fn auto_stays_with_pollen_when_soma_has_mock_motors() {
+    let soma = soma(
+        MOCK,
+        state(pose_from_xyz_rpy([0.0; 6]), 0.0, [0.0; 2], false),
+        (200, "{}"),
+    );
+    let daemon = pollen(true);
+    let (result, _) = run(&[
+        "body",
+        "--daemon",
+        &daemon.base,
+        "--soma",
+        &soma.base,
+        "wake",
+    ]);
+    result.unwrap();
+    assert!(soma.posts().is_empty(), "{:?}", soma.posts());
+    let paths: Vec<String> = daemon.posts().into_iter().map(|s| s.path).collect();
+    assert_eq!(paths, ["/api/move/play/wake_up"]);
+}
+
+#[test]
+fn an_explicit_motion_flag_forces_the_head() {
+    let soma = soma(
+        LIVE,
+        state(pose_from_xyz_rpy([0.0; 6]), 0.0, [0.0; 2], false),
+        (200, "{}"),
+    );
+    let daemon = pollen(true);
+    let (result, _) = run(&[
+        "body",
+        "--daemon",
+        &daemon.base,
+        "--soma",
+        &soma.base,
+        "--motion",
+        "daemon",
+        "wake",
+    ]);
+    result.unwrap();
+    assert!(soma.seen().is_empty(), "{:?}", soma.seen());
+    assert_eq!(daemon.posts().len(), 1);
+}
+
+#[test]
+fn sleep_far_from_init_lifts_to_init_then_sleeps_then_goes_limp() {
+    // 20 mm up and 0.3 rad of pitch: about 37 magic from INIT, over 30.
+    let head = pose_from_xyz_rpy([0.0, 0.0, 0.02, 0.0, 0.3, 0.0]);
+    let soma = soma(
+        LIVE,
+        state(head, 0.1, [0.2, -0.2], true),
+        (200, r#"{"status":"done"}"#),
+    );
+    let daemon = pollen(false);
+    let (result, _) = run(&[
+        "body",
+        "--daemon",
+        &daemon.base,
+        "--soma",
+        &soma.base,
+        "sleep",
+    ]);
+    result.unwrap();
+    let posts = soma.posts();
+    let paths: Vec<&str> = posts.iter().map(|s| s.path.as_str()).collect();
+    assert_eq!(paths, ["/motion/goto", "/motion/sleep", "/motors/torque"]);
+    let lift = body(&posts[0]);
+    assert!(
+        close_pose(&lift["target"]["head"], &pose_from_xyz_rpy([0.0; 6])),
+        "{lift}"
+    );
+    assert!(
+        close(&lift["target"]["antennas"], &[-0.1745, 0.1745]),
+        "{lift}"
+    );
+    assert_eq!(lift["target"]["body_yaw"], 0.0);
+    assert_eq!(lift["duration_s"], 1.0);
+    assert_eq!(body(&posts[2]), json!({"on": false}));
+}
+
+#[test]
+fn sleep_near_init_goes_straight_to_sleep() {
+    let soma = soma(
+        LIVE,
+        state(pose_from_xyz_rpy([0.0; 6]), 0.0, [0.0; 2], true),
+        (200, "{}"),
+    );
+    let daemon = pollen(false);
+    let (result, _) = run(&[
+        "body",
+        "--daemon",
+        &daemon.base,
+        "--soma",
+        &soma.base,
+        "sleep",
+    ]);
+    result.unwrap();
+    let paths: Vec<String> = soma.posts().into_iter().map(|s| s.path).collect();
+    assert_eq!(paths, ["/motion/sleep", "/motors/torque"]);
+}
+
+#[test]
+fn a_limp_head_at_the_sleep_pose_is_already_asleep() {
+    let sleeping = [
+        [0.911, 0.004, 0.413, -0.021],
+        [-0.004, 1.0, -0.001, 0.001],
+        [-0.413, -0.001, 0.911, -0.044],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let soma = soma(
+        LIVE,
+        state(sleeping, 0.0, [-3.05, 3.05], false),
+        (200, "{}"),
+    );
+    let daemon = pollen(false);
+    let (result, text) = run(&[
+        "body",
+        "--daemon",
+        &daemon.base,
+        "--soma",
+        &soma.base,
+        "sleep",
+    ]);
+    result.unwrap();
+    assert!(soma.posts().is_empty(), "{:?}", soma.posts());
+    assert!(text.contains("already asleep"), "{text}");
+}
+
+#[test]
+fn a_limp_head_away_from_the_sleep_pose_is_not_moved() {
+    let soma = soma(
+        LIVE,
+        state(pose_from_xyz_rpy([0.0; 6]), 0.0, [0.0; 2], false),
+        (200, "{}"),
+    );
+    let daemon = pollen(false);
+    let (result, _) = run(&[
+        "body",
+        "--daemon",
+        &daemon.base,
+        "--soma",
+        &soma.base,
+        "sleep",
+    ]);
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(error.contains("wake first"), "{error}");
+    assert!(soma.posts().is_empty(), "{:?}", soma.posts());
+}
+
+#[test]
+fn act_refuses_a_limp_body() {
+    let soma = soma(
+        LIVE,
+        state(pose_from_xyz_rpy([0.0; 6]), 0.0, [0.0; 2], false),
+        (200, r#"{"status":"done"}"#),
+    );
+    let daemon = pollen(false);
+    let (result, _) = run(&[
+        "body",
+        "--daemon",
+        &daemon.base,
+        "--soma",
+        &soma.base,
+        "act",
+        "0,0,0,0,0.1,0,0,0,0",
+    ]);
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(error.contains("wake first"), "{error}");
+    assert!(soma.posts().is_empty(), "{:?}", soma.posts());
+}
+
+#[test]
+fn act_sends_the_whole_target_in_soma_units() {
+    let soma = soma(
+        LIVE,
+        state(pose_from_xyz_rpy([0.0; 6]), 0.0, [0.0; 2], true),
+        (200, r#"{"status":"done"}"#),
+    );
+    let daemon = pollen(false);
+    let (result, _) = run(&[
+        "body",
+        "--daemon",
+        &daemon.base,
+        "--soma",
+        &soma.base,
+        "act",
+        "0.001,-0.002,0.003,0.04,0.05,0.06,0.07,0.3,-0.4",
+        "--duration",
+        "0.8",
+    ]);
+    result.unwrap();
+    let posts = soma.posts();
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    assert_eq!(posts[0].path, "/motion/goto");
+    let goto = body(&posts[0]);
+    let head = pose_from_xyz_rpy([0.001, -0.002, 0.003, 0.04, 0.05, 0.06]);
+    assert!(close_pose(&goto["target"]["head"], &head), "{goto}");
+    assert_eq!(goto["target"]["body_yaw"], 0.07);
+    // Body's 8th and 9th reals pass through in order: [right, left] in both stacks.
+    assert!(close(&goto["target"]["antennas"], &[0.3, -0.4]), "{goto}");
+    assert_eq!(goto["duration_s"], 0.8);
+    assert!(goto.get("basis").is_none_or(Value::is_null), "{goto}");
+}
+
+#[test]
+fn act_now_is_a_goto_of_no_duration() {
+    let soma = soma(
+        LIVE,
+        state(pose_from_xyz_rpy([0.0; 6]), 0.0, [0.0; 2], true),
+        (200, r#"{"status":"done"}"#),
+    );
+    let daemon = pollen(false);
+    let (result, _) = run(&[
+        "body",
+        "--daemon",
+        &daemon.base,
+        "--soma",
+        &soma.base,
+        "act",
+        "0,0,0,0,0,0.1,0,0,0",
+        "--now",
+    ]);
+    result.unwrap();
+    let posts = soma.posts();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(body(&posts[0])["duration_s"], 0.0);
+}
+
+#[test]
+fn soma_refusals_are_shown_as_soma_said_them() {
+    let refusal = r#"{"error":"safety: relative yaw 1.30 rad exceeds 1.13 rad"}"#;
+    let soma = soma(
+        LIVE,
+        state(pose_from_xyz_rpy([0.0; 6]), 0.0, [0.0; 2], true),
+        (422, refusal),
+    );
+    let daemon = pollen(false);
+    let (result, _) = run(&[
+        "body",
+        "--daemon",
+        &daemon.base,
+        "--soma",
+        &soma.base,
+        "act",
+        "0,0,0,0,0,1.3,0,0,0",
+    ]);
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(error.contains("422"), "{error}");
+    assert!(error.contains(refusal), "{error}");
+}
+
+#[test]
+fn a_gesture_fills_the_channels_it_does_not_move_from_the_state() {
+    let head = pose_from_xyz_rpy([0.0, 0.001, -0.004, 0.01, 0.02, 0.15]);
+    let soma = soma(
+        LIVE,
+        state(head, 0.2, [0.1, -0.1], true),
+        (200, r#"{"status":"done"}"#),
+    );
+    let daemon = pollen(false);
+    let (result, _) = run(&[
+        "body",
+        "--daemon",
+        &daemon.base,
+        "--soma",
+        &soma.base,
+        "gesture",
+        "perk",
+    ]);
+    result.unwrap();
+    let posts = soma.posts();
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    let goto = body(&posts[0]);
+    assert!(close_pose(&goto["target"]["head"], &head), "{goto}");
+    assert_eq!(goto["target"]["body_yaw"], 0.2);
+    assert!(close(&goto["target"]["antennas"], &[0.7, 0.7]), "{goto}");
+}
+
+#[test]
+fn a_gesture_refuses_a_limp_body() {
+    let soma = soma(
+        LIVE,
+        state(pose_from_xyz_rpy([0.0; 6]), 0.0, [0.0; 2], false),
+        (200, "{}"),
+    );
+    let daemon = pollen(false);
+    let (result, _) = run(&[
+        "body",
+        "--daemon",
+        &daemon.base,
+        "--soma",
+        &soma.base,
+        "gesture",
+        "nod",
+    ]);
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(error.contains("wake first"), "{error}");
+    assert!(soma.posts().is_empty());
+}
+
+#[test]
+fn pose_reads_soma_state_and_says_which_head() {
+    let head = pose_from_xyz_rpy([0.0, 0.0, -0.006, 0.0, 0.09, 0.25]);
+    let soma = soma(LIVE, state(head, 0.1, [-0.17, 0.17], true), (200, "{}"));
+    let daemon = pollen(false);
+    let (result, text) = run(&[
+        "body",
+        "--daemon",
+        &daemon.base,
+        "--soma",
+        &soma.base,
+        "pose",
+    ]);
+    result.unwrap();
+    assert!(text.contains("yaw=+0.2500"), "{text}");
+    assert!(text.contains("pitch=+0.0900"), "{text}");
+    assert!(text.contains("body yaw:    +0.1000"), "{text}");
+    assert!(text.contains("torque:      on"), "{text}");
+    assert!(text.contains("live motors on /dev/ttyAMA3"), "{text}");
+}

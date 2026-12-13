@@ -364,6 +364,9 @@ pub(crate) fn carry_for_tests(pile: &mut Pile, signer: &SigningKey) {
 }
 
 #[cfg(test)]
+mod soma_tests;
+
+#[cfg(test)]
 mod tests {
     use crate::storage::FactView;
     use hifitime::Epoch;
