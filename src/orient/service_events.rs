@@ -261,7 +261,9 @@ mod tests {
             .await
             .unwrap()
         });
-        let observation = selected.observe(&mut f.store, &f.signer).unwrap();
+        // The host's maintainer attaches the metrics; the reader only reads.
+        selected.maintain(&mut f.store, &f.signer).unwrap();
+        let observation = selected.observe(&mut f.store).unwrap();
         assert_eq!(
             observation
                 .report()

@@ -99,6 +99,8 @@ impl CheckedWorkspace {
 pub(crate) struct BorrowedStore {
     storage: Storage,
     checked: Option<CheckedWorkspace>,
+    /// The signer every borrow runs as, read once at [`Self::open`].
+    signer: SigningKey,
     control: AcquiringReadControl,
     prepared: Arc<AtomicBool>,
     runtime: Arc<tokio::runtime::Runtime>,
@@ -140,8 +142,10 @@ impl BorrowedStore {
         prepared: Arc<AtomicBool>,
     ) -> Result<(Self, SigningKey, Arc<tokio::runtime::Runtime>)> {
         let mut checked = None;
-        let (signer, remote) = borrow(&storage, &mut checked, &control, |store, signer, _| {
-            Ok((signer.clone(), store.acquires_remotely()))
+        // The signer is read once here and held: every later borrow uses it.
+        let signer = storage.load_signer()?;
+        let remote = borrow(&storage, &mut checked, &signer, &control, |store, _, _| {
+            Ok(store.acquires_remotely())
         })?;
         // Each borrowed observer drives its own current-thread Tokio runtime so
         // concurrent daemons, `orient next`, and `present()` sharing one
@@ -151,6 +155,7 @@ impl BorrowedStore {
             Self {
                 storage,
                 checked,
+                signer: signer.clone(),
                 control,
                 prepared,
                 runtime: runtime.clone(),
@@ -184,25 +189,32 @@ impl BorrowedStore {
             }
         }
         let control = self.control();
-        borrow(&self.storage, &mut self.checked, &control, |store, _, _| {
-            operation(store)
-        })
+        borrow(
+            &self.storage,
+            &mut self.checked,
+            &self.signer,
+            &control,
+            |store, _, _| operation(store),
+        )
     }
 }
 
 fn borrow<T>(
     storage: &Storage,
     checked: &mut Option<CheckedWorkspace>,
+    signer: &SigningKey,
     control: &AcquiringReadControl,
     operation: impl FnOnce(&mut FacultyStore, &SigningKey, &Arc<tokio::runtime::Runtime>) -> Result<T>,
 ) -> Result<T> {
     let mut operation = Some(operation);
     loop {
         control.check()?;
-        if let Some(value) = storage.try_with_workspace(checked, |store, signer, runtime| {
-            control.check()?;
-            operation.take().expect("a borrow executes at most once")(store, signer, runtime)
-        })? {
+        if let Some(value) =
+            storage.try_with_workspace(checked, signer, |store, signer, runtime| {
+                control.check()?;
+                operation.take().expect("a borrow executes at most once")(store, signer, runtime)
+            })?
+        {
             return Ok(value);
         }
         // Called only by the owned blocking worker. A busy shared owner does

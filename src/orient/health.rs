@@ -24,13 +24,6 @@ pub(super) struct HealthSources {
     service_events: Option<OrientSource>,
     pub(super) presentations: ReceiptSource,
     max_age: Duration,
-    // The prefix before successful health upkeep and an optional receipt
-    // attempt, not its final query snapshot: an append racing upkeep must
-    // remain changed on the next poll.
-    maintained_view: Option<(ed25519_dalek::VerifyingKey, FacultySnapshot)>,
-    // A failed receipt attempt is not a freshness claim. Retain its note with
-    // that input/signer so unchanged polls report it without repeating upkeep.
-    receipt_maintenance_note: Option<String>,
     // One process-local observation, not another persisted health model. The
     // cached views and watermark belong to exactly the same sampled prefix.
     poll_view: Option<(FacultySnapshot, HealthObservation)>,
@@ -38,8 +31,6 @@ pub(super) struct HealthSources {
     news_path: Option<NewsPathBeat>,
     #[cfg(test)]
     poll_observations: usize,
-    #[cfg(test)]
-    maintenance_passes: std::cell::Cell<usize>,
 }
 
 impl HealthSources {
@@ -73,14 +64,10 @@ impl HealthSources {
             service_events: None,
             presentations,
             max_age,
-            maintained_view: None,
-            receipt_maintenance_note: None,
             poll_view: None,
             news_path: None,
             #[cfg(test)]
             poll_observations: 0,
-            #[cfg(test)]
-            maintenance_passes: std::cell::Cell::new(0),
         })
     }
 
@@ -96,24 +83,21 @@ impl HealthSources {
         Ok(self)
     }
 
-    fn maintain(
+    /// The host maintainer's pass over the health inputs, for fixtures that
+    /// stand in for it. Health reads never maintain: the node's maintainer
+    /// attaches synced reports, and a news-path beat's writer ensures its own.
+    #[cfg(test)]
+    pub(super) fn maintain(
         &self,
         pile: &mut impl FacultyAccess,
         signer: &SigningKey,
-    ) -> Result<Option<String>> {
-        #[cfg(test)]
-        self.maintenance_passes
-            .set(self.maintenance_passes.get() + 1);
-        // Pile acquisition is immediately resident-only. Run these local
-        // mapping futures to completion without yielding a Peer store guard
-        // across network I/O or re-entering a Peer operation.
+    ) -> Result<()> {
         pile.with_local(|local| {
             pollster::block_on(async {
                 for source in [&self.health, &self.relations]
                     .into_iter()
                     .chain(self.service_events.as_ref())
                 {
-                    // A report left unattached stays pending in the stored view.
                     crate::storage::tolerate_own_lag(
                         local.maintain_attached(source.succinct, signer).await,
                     )?;
@@ -124,30 +108,12 @@ impl HealthSources {
                 crate::storage::tolerate_own_lag(
                     local.maintain_attached(self.latest, signer).await,
                 )?;
-                // As on the ordinary Orient path, receipt freshness avoids a
-                // repeat but is not a precondition of reporting resident health.
-                // Only this optional projection is best effort; health, Relations
-                // and latest-target failures above still propagate unchanged. It
-                // is the ordinary path's own upkeep on the resident-only store,
-                // so a receipt left unattached may allow an event to repeat.
-                let receipt_result = self.presentations.maintain(local, signer).await;
-                Ok(receipt_result.err().map(|error| {
-                    format!(
-                    "Orient receipt membership not refreshed ({error:#}); a recent event may repeat"
-                )
-                }))
+                self.presentations.maintain(local, signer).await
             })
         })
     }
 
-    pub(super) fn observe(
-        &self,
-        pile: &mut impl FacultyAccess,
-        signer: &SigningKey,
-    ) -> Result<HealthObservation> {
-        // Baseline/show select health, not presentation freshness. Poll has an
-        // Out through which it reports an optional receipt-attempt failure.
-        let _receipt_note = self.maintain(pile, signer)?;
+    pub(super) fn observe(&self, pile: &mut impl FacultyAccess) -> Result<HealthObservation> {
         let now = clock::now()?;
         self.at(pile.snapshot()?, now)
     }
@@ -158,9 +124,7 @@ impl HealthSources {
     pub(super) async fn observe_acquiring(
         &self,
         pile: &mut impl FacultyAccess,
-        signer: &SigningKey,
     ) -> Result<HealthObservation> {
-        let _receipt_note = self.maintain(pile, signer)?;
         let snapshot = pile.snapshot()?;
         let now = clock::now()?;
         let health = self.health;
@@ -247,31 +211,6 @@ impl HealthSources {
         .context("join frozen health input selection")?
     }
 
-    fn maintain_if_changed(
-        &mut self,
-        pile: &mut impl FacultyAccess,
-        signer: &SigningKey,
-    ) -> Result<bool> {
-        let before = pile.snapshot()?;
-        let subject = signer.verifying_key();
-        if self
-            .maintained_view
-            .as_ref()
-            .is_some_and(|(prior_subject, prior)| {
-                *prior_subject == subject && before.changes_since(prior).is_empty()
-            })
-        {
-            return Ok(false);
-        }
-        let receipt_note = self.maintain(pile, signer)?;
-        // Our own publications can cause one extra quiet upkeep. Advancing to
-        // a post-upkeep snapshot instead could silently cover a concurrent
-        // append to a source whose mapping has already run.
-        self.maintained_view = Some((subject, before));
-        self.receipt_maintenance_note = receipt_note;
-        Ok(true)
-    }
-
     /// Health is delivered before any ordinary source or payload acquisition.
     /// An unresolved resident persona leaves the normal resolution path intact.
     pub(super) async fn poll(
@@ -344,10 +283,6 @@ impl HealthSources {
         input: &str,
         output: &mut Out<'_>,
     ) -> Result<(News, Option<Epoch>)> {
-        self.maintain_if_changed(pile, signer)?;
-        if let Some(note) = &self.receipt_maintenance_note {
-            output.note(note.clone())?;
-        }
         let now = clock::now()?;
         let sampled = pile.snapshot()?;
         self.refresh_poll_view(sampled, now)?;
@@ -712,7 +647,15 @@ fn publish(
         }
         return Err(cause.context(format!("commit news-path record: {step}")));
     }
-    Ok(())
+    // As every writer does: ensure the record's derived views, so readers
+    // that do no upkeep read it through them. Resident only; another key
+    // than the store's host attaches nothing, and its maintainer does.
+    store
+        .with_local(|local| {
+            pollster::block_on(crate::storage::ensure_downstream(local, collection, signer))
+        })
+        .map(drop)
+        .context("news-path record committed, but ensuring its derived views failed")
 }
 
 impl HealthSources {
@@ -2495,18 +2438,30 @@ mod tests {
             }
         }
 
+        /// A report as it reaches a reader: committed by its observer and
+        /// attached by this host's maintainer.
         fn publish(&mut self, facts: Fragment) {
             self.store
                 .commit(self.sources.health.source, &self.signer, facts)
                 .unwrap();
+            self.maintain();
+        }
+
+        /// The host maintainer's pass, which a reader no longer does itself.
+        fn maintain(&mut self) {
+            self.sources
+                .maintain(&mut self.store, &self.signer)
+                .unwrap();
+        }
+
+        /// What a reader sees once the host's maintainer has caught up.
+        fn observe(&mut self) -> Result<HealthObservation> {
+            self.maintain();
+            self.sources.observe(&mut self.store)
         }
 
         fn observe_at(&mut self, at: Epoch) -> HealthObservation {
-            assert!(self
-                .sources
-                .maintain(&mut self.store, &self.signer)
-                .unwrap()
-                .is_none());
+            self.maintain();
             let observation = self.sources.at(self.store.snapshot().unwrap(), at).unwrap();
             // Every scenario also checks that the attention render agrees
             // with the dashboard on everything that can wake someone.
@@ -2848,7 +2803,7 @@ mod tests {
         f.sources
             .poll_test(&mut f.store, &f.signer, &input, false, &mut out)
             .unwrap();
-        let observed = f.sources.observe(&mut f.store, &f.signer).unwrap();
+        let observed = f.observe().unwrap();
         assert!(
             exists!(pattern!(observed.facts.view(), [{ _?first @
                 metadata::tag: &KIND_NEWS_PATH_BEAT,
@@ -2876,7 +2831,7 @@ mod tests {
         // Only an acceptance in the new session clears it.
         let path = f.sources.news_path_target().expect("persona resolved");
         on_delivery_notice(&mut f.store, &f.signer, &path, NewsPathNotice::Accepted).unwrap();
-        let observed = f.sources.observe(&mut f.store, &f.signer).unwrap();
+        let observed = f.observe().unwrap();
         let (text, _) = news_text(observed.news(*fucid(), &observed.attention()))
             .expect("acceptance in the new session is news");
         assert!(text.contains("callback accepting again"), "{text}");
@@ -2913,7 +2868,7 @@ mod tests {
                 .poll_test(&mut f.store, &f.signer, &input, false, &mut out)
                 .unwrap();
             let path = f.sources.news_path_target().expect("persona resolved");
-            let observed = f.sources.observe(&mut f.store, &f.signer).unwrap();
+            let observed = f.observe().unwrap();
             assert!(
                 exists!(pattern!(observed.facts.view(), [{ _?first @
                     metadata::tag: &KIND_NEWS_PATH_BEAT,
@@ -2945,7 +2900,7 @@ mod tests {
             .poll_test(&mut f.store, &f.signer, &input, false, &mut out)
             .unwrap();
         let next = f.sources.news_path_target().expect("persona resolved");
-        let observed = f.sources.observe(&mut f.store, &f.signer).unwrap();
+        let observed = f.observe().unwrap();
         assert!(
             !exists!(pattern!(observed.facts.view(), [{ _?first @
                 metadata::tag: &KIND_NEWS_PATH_BEAT,
@@ -2991,7 +2946,7 @@ mod tests {
             .poll_test(&mut f.store, &f.signer, &input, false, &mut out)
             .unwrap();
         let path = f.sources.news_path_target().expect("persona resolved");
-        let observed = f.sources.observe(&mut f.store, &f.signer).unwrap();
+        let observed = f.observe().unwrap();
         assert!(
             exists!(pattern!(observed.facts.view(), [{ _?first @
                 metadata::tag: &KIND_NEWS_PATH_BEAT,
@@ -3118,7 +3073,7 @@ mod tests {
         let retry = path_retry(window, old, since, since, 7, 60.0, reason);
         let first_id = retry.root().unwrap();
         f.publish(retry);
-        let observed = f.sources.observe(&mut f.store, &f.signer).unwrap();
+        let observed = f.observe().unwrap();
         let (_, events) =
             news_text(observed.news(reader, &observed.attention())).expect("the deferral is news");
         assert_eq!(events, vec![first_id]);
@@ -3137,7 +3092,7 @@ mod tests {
             f.sources
                 .poll_test(&mut f.store, &f.signer, &input, false, &mut out)
                 .unwrap();
-            let observed = f.sources.observe(&mut f.store, &f.signer).unwrap();
+            let observed = f.observe().unwrap();
             let (text, events) = news_text(observed.news(reader, &observed.attention()))
                 .expect("the restart itself is news");
             assert!(text.contains("polling resumed"), "{restart}: {text}");
@@ -3145,7 +3100,7 @@ mod tests {
             let path = f.sources.news_path_target().expect("persona resolved");
             for attempt in 1..=2 {
                 on_delivery_notice(&mut f.store, &f.signer, &path, deferred(attempt)).unwrap();
-                let observed = f.sources.observe(&mut f.store, &f.signer).unwrap();
+                let observed = f.observe().unwrap();
                 assert!(
                     matches!(observed.news(reader, &observed.attention()), News::Quiet),
                     "{restart} attempt {attempt}: a carried deferral is not a new episode"
@@ -3164,13 +3119,13 @@ mod tests {
         // An acceptance in C ends the stretch; the next deferral is new.
         let path = f.sources.news_path_target().expect("persona resolved");
         on_delivery_notice(&mut f.store, &f.signer, &path, NewsPathNotice::Accepted).unwrap();
-        let observed = f.sources.observe(&mut f.store, &f.signer).unwrap();
+        let observed = f.observe().unwrap();
         let (text, events) = news_text(observed.news(reader, &observed.attention()))
             .expect("the acceptance is news");
         assert!(text.contains("callback accepting again"), "{text}");
         present(&mut f, events);
         on_delivery_notice(&mut f.store, &f.signer, &path, deferred(1)).unwrap();
-        let observed = f.sources.observe(&mut f.store, &f.signer).unwrap();
+        let observed = f.observe().unwrap();
         let (text, events) = news_text(observed.news(reader, &observed.attention()))
             .expect("a deferral after an acceptance is a new episode");
         assert!(text.contains("attempt 1"), "{text}");
@@ -3734,7 +3689,7 @@ mod tests {
         .unwrap();
         on_delivery_notice(&mut f.store, &f.signer, &path, NewsPathNotice::Accepted).unwrap();
 
-        let observed = f.sources.observe(&mut f.store, &f.signer).unwrap();
+        let observed = f.observe().unwrap();
         let facts = observed.facts.view();
         let retries: Vec<(Id, u128, TextHandle)> = find!(
             (retry: Id, attempt: u128, reason: TextHandle),
@@ -3800,7 +3755,7 @@ mod tests {
             .beat_if_due(&mut f.store, &f.signer, &input, later, &mut out)
             .unwrap();
 
-        let observed = f.sources.observe(&mut f.store, &f.signer).unwrap();
+        let observed = f.observe().unwrap();
         let marked: Vec<Id> = find!(
             beat: Id,
             pattern!(observed.facts.view(), [{ ?beat @
@@ -3837,7 +3792,7 @@ mod tests {
         f.sources
             .poll_test(&mut f.store, &f.signer, &input, false, &mut out)
             .unwrap();
-        let observed = f.sources.observe(&mut f.store, &f.signer).unwrap();
+        let observed = f.observe().unwrap();
         let beats: Vec<(Id, Id)> = find!(
             (beat: Id, session: Id),
             pattern!(observed.facts.view(), [{ ?beat @
@@ -3856,7 +3811,7 @@ mod tests {
             &anyhow!("Orient delivery callback failed (exit status: 1)"),
             &mut out,
         );
-        let observed = f.sources.observe(&mut f.store, &f.signer).unwrap();
+        let observed = f.observe().unwrap();
         let exits: Vec<(Id, TextHandle)> = find!(
             (exit: Id, reason: TextHandle),
             pattern!(observed.facts.view(), [{ ?exit @
@@ -3885,7 +3840,7 @@ mod tests {
         next.start_beating();
         next.poll_test(&mut f.store, &f.signer, &input, false, &mut out)
             .unwrap();
-        let observed = next.observe(&mut f.store, &f.signer).unwrap();
+        let observed = next.observe(&mut f.store).unwrap();
         let recovered: Vec<Id> = find!(
             beat: Id,
             pattern!(observed.facts.view(), [{ ?beat @
@@ -3952,7 +3907,7 @@ mod tests {
         );
         assert!(observed.presentations.is_empty());
         assert!(observed.snapshot.wants().unwrap().next().is_none());
-        let ready = f.sources.observe(&mut f.store, &f.signer).unwrap();
+        let ready = f.observe().unwrap();
         assert!(exists!(pattern!(ready.facts.view(), [
             { second_id @ metadata::tag: &schema::KIND_REPORT }
         ])));
@@ -3977,7 +3932,7 @@ mod tests {
         f.publish(first);
 
         let before = f.store.snapshot().unwrap();
-        let ready = f.sources.observe(&mut f.store, &f.signer).unwrap();
+        let ready = f.observe().unwrap();
         assert!(exists!(pattern!(ready.facts.view(), [
             { first_id @ metadata::tag: &schema::KIND_REPORT }
         ])));
@@ -3996,7 +3951,7 @@ mod tests {
             .unwrap();
         let second_id = second.root().unwrap();
         f.publish(second);
-        let observed = f.sources.observe(&mut f.store, &f.signer).unwrap();
+        let observed = f.observe().unwrap();
         let reports: BTreeSet<_> = find!(
             report: Id,
             pattern!(observed.facts.view(), [{ ?report @ metadata::tag: &schema::KIND_REPORT }])
@@ -4031,7 +3986,7 @@ mod tests {
                 )
                 .unwrap(),
         );
-        let health = f.sources.observe(&mut f.store, &f.signer).unwrap();
+        let health = f.observe().unwrap();
         let events: Vec<_> = health.report().attention.ids().collect();
         assert!(!events.is_empty());
 
@@ -4110,19 +4065,18 @@ mod tests {
     fn foreground_dashboard_needs_no_historical_receipt_shards() {
         let mut f = Fixture::new();
         test_block_on(async {
-            let observation = f
-                .sources
-                .observe_acquiring(&mut f.store, &f.signer)
-                .await
-                .unwrap();
+            let observation = f.sources.observe_acquiring(&mut f.store).await.unwrap();
             let report = observation.report_acquiring().await.unwrap();
             assert!(report.text.contains("not observed / not configured"));
             assert!(report.attention.is_empty());
         });
     }
 
+    /// A malformed receipt foundation is the maintainer's failure to report,
+    /// not the reader's: a poll reads the stored projection, which leaves it
+    /// unread, and still delivers the health report beside it.
     #[test]
-    fn malformed_receipt_upkeep_is_reported_without_blocking_resident_health() {
+    fn malformed_receipt_is_unread_and_does_not_block_resident_health() {
         let mut f = Fixture::new();
         let persona = *fucid();
         let mut recorder = Recorder::new(f.signer.verifying_key());
@@ -4137,24 +4091,16 @@ mod tests {
         let receipts = f.sources.presentations.source;
         f.malformed_member(receipts);
         let before = f.store.snapshot().unwrap();
-        assert!(receipts
-            .writer_is_admitted(&before, f.signer.verifying_key())
-            .unwrap());
         let raw_receipts = before.collection(receipts).unwrap().cover().clone();
-        let failure = {
-            let mut local = f.store.store();
-            // The malformed member is in the SOURCE, so the hop that reads the
-            // source is where it surfaces. Maintaining the Rank9 tip alone
-            // would derive from the Succinct intermediate and never look.
-            pollster::block_on(local.maintain_attached(f.sources.presentations.succinct, &f.signer))
-                .err()
-                .expect("resident malformed admitted receipt must actually fail upkeep")
-        };
+        // The maintainer is where a malformed foundation surfaces, loudly.
+        let failure = f
+            .sources
+            .maintain(&mut f.store, &f.signer)
+            .err()
+            .expect("resident malformed admitted receipt must fail the maintainer");
         assert!(format!("{failure:#}").contains("malformed"));
 
-        // The baseline/show observation is still useful even though its
-        // optional private presentation projection could not catch up.
-        let observed = f.sources.observe(&mut f.store, &f.signer).unwrap();
+        let observed = f.sources.observe(&mut f.store).unwrap();
         assert!(!observed.report().attention.is_empty());
         assert!(observed.presentations.is_empty());
         let (mut text, mut notes) = (String::new(), Vec::new());
@@ -4177,104 +4123,50 @@ mod tests {
             )
             .unwrap();
         assert!(fired);
-        // The upkeep failure is a note beside the report, not a line of it.
-        assert_eq!(notes.len(), 1, "{notes:?}");
-        assert!(notes[0].starts_with("Orient receipt membership not refreshed"));
-        assert!(notes[0].contains("malformed"));
-        assert!(!text.contains("receipt membership"), "{text}");
+        assert!(notes.is_empty(), "{notes:?}");
         assert!(text.contains("News:"));
         let after = f.store.snapshot().unwrap();
         assert_eq!(after.collection(receipts).unwrap().cover(), &raw_receipts);
         assert!(after.wants().unwrap().next().is_none());
     }
 
+    /// A malformed health foundation fails the maintainer, which is where it
+    /// is investigated; a reader leaves it unread and stays quiet.
     #[test]
-    fn failed_receipt_attempt_remains_visible_on_unchanged_quiet_polls() {
-        let mut f = Fixture::new();
-        let receipts = f.sources.presentations.source;
-        f.malformed_member(receipts);
-        let before = f.store.snapshot().unwrap();
-        let records = before
-            .records()
-            .unwrap()
-            .map(Result::unwrap)
-            .collect::<Vec<_>>();
-        for _ in 0..2 {
-            let (mut text, mut notes) = (String::new(), Vec::new());
-            let mut emit = |part| {
-                match part {
-                    crate::out::Part::Text { text: part } => text.push_str(&part),
-                    crate::out::Part::Note { text } => notes.push(text),
-                    _ => bail!("expected health text or a note"),
-                }
-                Ok(())
-            };
-            let (fired, _) = f
-                .sources
-                .poll_test(
-                    &mut f.store,
-                    &f.signer,
-                    "unused-quiet-persona",
-                    true,
-                    &mut Out::new(&mut emit),
-                )
-                .unwrap();
-            assert!(!fired);
-            assert!(text.is_empty(), "a quiet poll has no report: {text}");
-            assert_eq!(notes.len(), 1, "{notes:?}");
-            assert!(notes[0].starts_with("Orient receipt membership not refreshed"));
-            assert!(notes[0].contains("malformed"));
-            assert_eq!(f.sources.maintenance_passes.get(), 1);
-        }
-        let after = f.store.snapshot().unwrap();
-        assert!(after.changes_since(&before).is_empty());
-        assert_eq!(
-            after
-                .records()
-                .unwrap()
-                .map(Result::unwrap)
-                .collect::<Vec<_>>(),
-            records
-        );
-        assert!(after.wants().unwrap().next().is_none());
-    }
-
-    #[test]
-    fn malformed_health_input_is_not_downgraded_to_a_receipt_warning() {
+    fn malformed_health_input_fails_the_maintainer_and_is_unread_by_readers() {
         let mut f = Fixture::new();
         let source = f.sources.health.source;
         f.malformed_member(source);
         let error = f
             .sources
-            .observe(&mut f.store, &f.signer)
+            .maintain(&mut f.store, &f.signer)
             .err()
-            .expect("malformed health data remains a real observation error");
+            .expect("malformed health data fails the maintainer loudly");
         assert!(format!("{error:#}").contains("malformed"));
+        let before = f.store.snapshot().unwrap();
+        let observed = f.sources.observe(&mut f.store).unwrap();
+        assert_eq!(observed.facts.collection.residual().len(), 1);
         let mut parts = Vec::new();
         let mut emit = |part| {
             parts.push(part);
             Ok(())
         };
-        assert!(f
-            .sources
-            .poll_test(
-                &mut f.store,
-                &f.signer,
-                "unused-error-persona",
-                true,
-                &mut Out::new(&mut emit),
-            )
-            .is_err());
-        assert!(parts.is_empty());
-        assert!(f.sources.maintained_view.is_none());
-        assert!(f
-            .store
-            .snapshot()
-            .unwrap()
-            .wants()
-            .unwrap()
-            .next()
-            .is_none());
+        assert!(
+            !f.sources
+                .poll_test(
+                    &mut f.store,
+                    &f.signer,
+                    "unused-error-persona",
+                    true,
+                    &mut Out::new(&mut emit),
+                )
+                .unwrap()
+                .0
+        );
+        assert!(parts.is_empty(), "{parts:?}");
+        let after = f.store.snapshot().unwrap();
+        assert!(after.changes_since(&before).is_empty());
+        assert!(after.wants().unwrap().next().is_none());
     }
 
     #[test]
@@ -4434,8 +4326,11 @@ mod tests {
         assert!(after.wants().unwrap().next().is_none());
     }
 
+    /// A health poll reads stored views only and selects them again only when
+    /// an input changed: time passing, a clock rollback and an append to an
+    /// unrelated collection reuse the selected view and publish nothing.
     #[test]
-    fn unchanged_health_poll_prefix_skips_upkeep_after_own_writes_settle() {
+    fn unchanged_health_inputs_reuse_the_poll_view_and_publish_nothing() {
         let mut f = Fixture::new();
         let mut recorder = Recorder::new(f.signer.verifying_key());
         f.publish(
@@ -4443,27 +4338,30 @@ mod tests {
                 .record(at(0.0), [condition(State::Current, false)])
                 .unwrap(),
         );
-        assert!(f
-            .sources
-            .maintain_if_changed(&mut f.store, &f.signer)
-            .unwrap());
-        assert_eq!(f.sources.maintenance_passes.get(), 1);
-        assert!(f
-            .sources
-            .maintain_if_changed(&mut f.store, &f.signer)
-            .unwrap());
-        assert_eq!(f.sources.maintenance_passes.get(), 2);
+        f.sources
+            .refresh_poll_view(f.store.snapshot().unwrap(), at(0.5))
+            .unwrap();
+        assert_eq!(f.sources.poll_observations, 1);
+        let unrelated = f
+            .store
+            .collection(
+                "unrelated-health-fixture",
+                crate::collection_names::private_policy(f.signer.verifying_key()),
+            )
+            .unwrap();
+        f.store
+            .commit(
+                unrelated,
+                &f.signer,
+                entity! { metadata::name: "elsewhere" },
+            )
+            .unwrap();
         let before = f.store.snapshot().unwrap();
         for instant in [1.0, 60.0, -1.0, 2.0] {
-            assert!(!f
-                .sources
-                .maintain_if_changed(&mut f.store, &f.signer)
-                .unwrap());
             f.sources
                 .refresh_poll_view(f.store.snapshot().unwrap(), at(instant))
                 .unwrap();
         }
-        assert_eq!(f.sources.maintenance_passes.get(), 2);
         assert_eq!(f.sources.poll_observations, 1);
         assert!(f
             .store
@@ -4482,9 +4380,7 @@ mod tests {
                 .record(at(0.0), [condition(State::Current, false)])
                 .unwrap(),
         );
-        f.sources
-            .maintain_if_changed(&mut f.store, &f.signer)
-            .unwrap();
+        f.maintain();
         let earlier = f.sources.at(f.store.snapshot().unwrap(), at(1.0)).unwrap();
 
         // Deterministic interleaving: a separately opened writer appends after
@@ -4520,10 +4416,7 @@ mod tests {
             1
         );
 
-        assert!(f
-            .sources
-            .maintain_if_changed(&mut f.store, &f.signer)
-            .unwrap());
+        f.maintain();
         f.sources
             .refresh_poll_view(f.store.snapshot().unwrap(), at(3.0))
             .unwrap();
@@ -4878,11 +4771,7 @@ mod tests {
         let report_id = report.root().unwrap();
         f.publish(report);
         // Complete local production before the counted polling observation.
-        assert!(f
-            .sources
-            .maintain(&mut f.store, &f.signer)
-            .unwrap()
-            .is_none());
+        f.maintain();
         let watermark = f.store.snapshot().unwrap();
         for (instant, stale, next) in [
             (59.0, false, Some(60.0)),
@@ -4913,11 +4802,7 @@ mod tests {
                 .record(at(0.0), [condition(State::Current, false)])
                 .unwrap(),
         );
-        assert!(f
-            .sources
-            .maintain(&mut f.store, &f.signer)
-            .unwrap()
-            .is_none());
+        f.maintain();
         let before = f.store.snapshot().unwrap();
         f.sources
             .refresh_poll_view(before.clone(), at(1.0))
@@ -4966,11 +4851,7 @@ mod tests {
                 .record(at(0.0), [store_condition(State::Stalled, true)])
                 .unwrap(),
         );
-        assert!(f
-            .sources
-            .maintain(&mut f.store, &f.signer)
-            .unwrap()
-            .is_none());
+        f.maintain();
         f.sources
             .refresh_poll_view(f.store.snapshot().unwrap(), at(1.0))
             .unwrap();
@@ -5051,11 +4932,7 @@ mod tests {
                 .record(at(0.0), [store_condition(State::Stalled, true)])
                 .unwrap(),
         );
-        assert!(f
-            .sources
-            .maintain(&mut f.store, &f.signer)
-            .unwrap()
-            .is_none());
+        f.maintain();
         f.sources
             .refresh_poll_view(f.store.snapshot().unwrap(), at(1.0))
             .unwrap();
