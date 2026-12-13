@@ -559,17 +559,16 @@ pub fn colony_view<R: BlobStoreGet>(
 fn register(
     spawn: &Spawn,
     pile: &mut crate::storage::FacultyStore,
-    signer: &ed25519_dalek::SigningKey,
+    node: &crate::storage::NodeId,
     runtime: &std::sync::Arc<tokio::runtime::Runtime>,
     scope: Id,
 ) -> Result<(
     Collection<triblespace::core::blob::encodings::simplearchive::SimpleArchive>,
     Collection<Rank9AcceleratedSuccinctArchiveBlob>,
 )> {
-    let source =
-        spawn
-            .storage()
-            .open_collection_read(pile, scope, signer.verifying_key(), runtime)?;
+    let source = spawn
+        .storage()
+        .open_collection_read_as(pile, scope, node, runtime)?;
     let succinct = pile.attach(source, simple_to_succinct())?;
     let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
     Ok((source, rank9))
@@ -581,7 +580,9 @@ impl Spawn {
     /// states from this host's launcher. Writes nothing.
     pub fn colony(&self, options: &ColonyOptions) -> Result<ColonyView> {
         let observed_at = crate::clock::point_now()?;
-        self.storage().with_store(|pile, signer, runtime| {
+        self.storage().with_authored(|authored, runtime| {
+            let node = authored.key().id();
+            let pile = authored.store();
             let scopes = [
                 crate::schemas::spawn::DEFAULT_SCOPE_ID,
                 crate::schemas::message::DEFAULT_SCOPE_ID,
@@ -591,7 +592,7 @@ impl Spawn {
             let registered: Vec<Result<_, String>> = scopes
                 .iter()
                 .map(|scope| {
-                    register(self, pile, signer, runtime, *scope).map_err(|e| format!("{e:#}"))
+                    register(self, pile, &node, runtime, *scope).map_err(|e| format!("{e:#}"))
                 })
                 .collect();
             let register_target = match &registered[3] {

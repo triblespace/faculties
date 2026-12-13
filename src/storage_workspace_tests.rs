@@ -205,8 +205,8 @@ fn clones_retained_scopes_and_different_bindings_keep_selection_and_owner_separa
     let retained = once.retained();
     assert!(retained.local_only);
     assert_eq!(
-        retained.expected_signer,
-        Some(fixture.signer.verifying_key())
+        retained.expected_node,
+        Some(super::NodeId::Legacy(fixture.signer.verifying_key()))
     );
     assert_eq!(retained.collection_routes(), once.collection_routes());
     once.scope(|scope_storage| {
@@ -529,7 +529,14 @@ fn worker_close_retires_session_while_ui_clones_keep_frozen_bytes() {
         .join()
         .unwrap()
         .unwrap();
-    assert!(ui_clone.shared.as_ref().unwrap().lock().unwrap().session.is_none());
+    assert!(ui_clone
+        .shared
+        .as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .session
+        .is_none());
     assert!(frozen.contains_blob(handle).unwrap());
     drop(ui_clone); // No Session remains for this thread to close.
     assert!(frozen.contains_blob(handle).unwrap());

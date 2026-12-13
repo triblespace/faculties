@@ -55,7 +55,7 @@ use std::sync::{Arc, Mutex};
 use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
 use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
@@ -63,6 +63,8 @@ use triblespace::core::blob::encodings::succinctarchive::{
     OrderedUniverse, Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob, UnionArchive,
 };
 use triblespace::core::blob::encodings::UnknownBlob;
+use triblespace::core::blob::Blob;
+use triblespace::core::capability::keyed::Principal;
 use triblespace::core::capability::{CapabilityResource, QuorumOutcome};
 use triblespace::core::collection::successor::{decide_authenticated_peer, AdmissionDependency};
 use triblespace::core::collection::ACTION_READ;
@@ -118,8 +120,10 @@ pub type FacultySnapshot = <FacultyStore as SnapshotSource>::Snapshot;
 
 pub use triblespace::core::repo::async_store::AcquiringReader;
 
+mod authored;
 mod borrowed;
 mod shared_pile;
+pub use authored::{Author, Authored, Commit, Host, KeyedNode, KeyedWriteRefused, NodeId, NodeKey};
 #[cfg(test)]
 pub(crate) use borrowed::registration_test;
 pub(crate) use borrowed::{BorrowedStore, FacultyAccess};
@@ -157,7 +161,9 @@ pub struct Storage {
     key: Option<PathBuf>,
     collections: Option<Arc<CollectionRoutes>>,
     workspace: Option<Arc<crate::workspace::Workspace>>,
-    expected_signer: Option<VerifyingKey>,
+    /// The node a pinned workspace was resolved for; every operation checks
+    /// that the key file still names it.
+    expected_node: Option<NodeId>,
     local_only: bool,
     /// Where the pile's owner listens, when not at
     /// [`triblespace_net::owner::socket_path`] of the pile.
@@ -174,7 +180,7 @@ pub type ProtectedResolver = dyn Fn(&crate::secrets::protected::ProtectedAccess)
 
 enum Backing {
     Owned,
-    Borrowed(Option<(SharedPile, VerifyingKey)>),
+    Borrowed(Option<(SharedPile, Host)>),
 }
 
 struct SharedState {
@@ -190,7 +196,7 @@ impl SharedState {
         }))
     }
 
-    fn borrowed(shared_pile: SharedPile, host: VerifyingKey) -> Arc<Mutex<Self>> {
+    fn borrowed(shared_pile: SharedPile, host: Host) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
             session: None,
             backing: Backing::Borrowed(Some((shared_pile, host))),
@@ -203,7 +209,7 @@ struct Session {
     runtime: Arc<tokio::runtime::Runtime>,
     /// The key the store was opened as. Constant for the session's life: the
     /// fold's host cannot change under an open store.
-    host: VerifyingKey,
+    host: Host,
     owns_pile: bool,
 }
 
@@ -273,7 +279,7 @@ impl std::fmt::Debug for Storage {
                 "workspace",
                 &self.workspace.as_ref().map(|workspace| workspace.id),
             )
-            .field("expected_signer", &self.expected_signer)
+            .field("expected_node", &self.expected_node)
             .field("local_only", &self.local_only)
             .field("shared", &self.shared.is_some())
             .finish()
@@ -300,7 +306,7 @@ impl Storage {
             key,
             collections: None,
             workspace: None,
-            expected_signer: None,
+            expected_node: None,
             local_only: false,
             owner_socket: None,
             shared: None,
@@ -317,7 +323,7 @@ impl Storage {
             key,
             collections: None,
             workspace: None,
-            expected_signer: None,
+            expected_node: None,
             local_only: false,
             owner_socket: None,
             shared: Some(SharedState::owned()),
@@ -335,17 +341,17 @@ impl Storage {
         pile: PathBuf,
         key: Option<PathBuf>,
         shared_pile: SharedPile,
-        host: VerifyingKey,
+        host: impl Into<Host>,
     ) -> Self {
         Self {
             pile,
             key,
             collections: None,
             workspace: None,
-            expected_signer: None,
+            expected_node: None,
             local_only: false,
             owner_socket: None,
-            shared: Some(SharedState::borrowed(shared_pile, host)),
+            shared: Some(SharedState::borrowed(shared_pile, host.into())),
             protected_access: None,
         }
     }
@@ -358,7 +364,7 @@ impl Storage {
         pile: PathBuf,
         key: Option<PathBuf>,
         shared_pile: SharedPile,
-        host: VerifyingKey,
+        host: impl Into<Host>,
     ) -> Self {
         let mut storage = Self::shared_from_pile(pile, key, shared_pile, host);
         storage.local_only = true;
@@ -402,8 +408,11 @@ impl Storage {
         storage
     }
 
-    fn open_owned_store(&self, host: VerifyingKey) -> Result<FacultyStore> {
-        let pile = open_pile_strict_as(&self.pile, host)?;
+    fn open_owned_store(&self, host: Host) -> Result<FacultyStore> {
+        let pile = match host {
+            Host::Legacy(key) => open_pile_strict_as(&self.pile, key)?,
+            Host::Keyed(handle) => open_pile_strict_as_keyed(&self.pile, handle)?,
+        };
         self.store_over(SharedPile::new(pile))
     }
 
@@ -442,11 +451,11 @@ impl Storage {
     pub fn with_workspace(
         mut self,
         workspace: crate::workspace::Workspace,
-        signer: VerifyingKey,
+        node: impl Into<NodeId>,
     ) -> Self {
         self.collections = Some(Arc::new(workspace.routes.clone()));
         self.workspace = Some(Arc::new(workspace));
-        self.expected_signer = Some(signer);
+        self.expected_node = Some(node.into());
         self
     }
 
@@ -458,20 +467,17 @@ impl Storage {
     /// reads only the supplied snapshot: no acquisition, relocking, or reopen.
     /// An admitted operation may finish against its frozen routes; retained
     /// observers call again before admitting their next observation cycle.
-    pub fn validate_workspace_in<S: StoreRead>(
-        &self,
-        snapshot: &S,
-        signer: VerifyingKey,
-    ) -> Result<()> {
+    pub fn validate_workspace_in<S: StoreRead>(&self, snapshot: &S) -> Result<()> {
         let Some(selected) = self.workspace.as_deref() else {
             return Ok(());
         };
-        anyhow::ensure!(
-            self.expected_signer == Some(signer),
-            "workspace node identity changed"
-        );
-        let current = crate::workspace::resolve_in(snapshot, signer, selected.id)
-            .with_context(|| format!("validate selected workspace {:X}", selected.id))?;
+        let node = self
+            .expected_node
+            .as_ref()
+            .ok_or_else(|| anyhow!("a pinned workspace names no node identity"))?;
+        let current =
+            crate::workspace::resolve_in_config(snapshot, node.config_handle()?, selected.id)
+                .with_context(|| format!("validate selected workspace {:X}", selected.id))?;
         anyhow::ensure!(
             current.as_ref() == Some(selected),
             "selected workspace {:X} changed or is unavailable; choose a current exact revision before continuing",
@@ -482,13 +488,13 @@ impl Storage {
 
     /// Freeze a boundary on an already-borrowed store. Legacy/unpinned storage
     /// does no work, including no extra snapshot. Never enters a Storage lease.
-    pub fn validate_workspace_at<S>(&self, store: &mut S, signer: VerifyingKey) -> Result<()>
+    pub fn validate_workspace_at<S>(&self, store: &mut S) -> Result<()>
     where
         S: SnapshotSource,
         S::Snapshot: StoreRead,
     {
         if self.workspace.is_some() {
-            self.validate_workspace_in(&store.snapshot()?, signer)?;
+            self.validate_workspace_in(&store.snapshot()?)?;
         }
         Ok(())
     }
@@ -509,29 +515,76 @@ impl Storage {
 
     /// Pin a saved workspace's signing identity even before its first open.
     /// A replacement key at the same path is never a workspace retarget.
-    pub fn with_expected_signer(mut self, signer: VerifyingKey) -> Self {
-        self.expected_signer = Some(signer);
+    pub fn with_expected_signer(mut self, node: impl Into<NodeId>) -> Self {
+        self.expected_node = Some(node.into());
         self
     }
 
-    fn load_signer(&self) -> Result<SigningKey> {
-        let signer = load_signer(&self.pile, self.key.as_deref())?;
-        self.check_expected_signer(&signer)?;
-        Ok(signer)
+    /// The node key, checked against the pinned node. Read from the key
+    /// directory on every entry, so a key replaced under a running process
+    /// is refused rather than served.
+    pub fn node_key(&self) -> Result<NodeKey> {
+        let key = NodeKey::load(&self.pile, self.key.as_deref())?;
+        self.check_expected_node(&key.id())?;
+        Ok(key)
     }
 
-    /// The workspace pin: a legacy signer must be the expected one.
-    fn check_expected_signer(&self, signer: &SigningKey) -> Result<()> {
-        if let Some(expected) = self.expected_signer {
+    /// The compatibility path's signer (goal 5924d7ad): the legacy key
+    /// itself, or on a switched node the retained `self.ed25519.key`, loaded
+    /// and signed with explicitly. A typed-only node has none and refuses.
+    fn compat_signer(&self, key: &NodeKey) -> Result<SigningKey> {
+        match key {
+            NodeKey::Legacy(legacy) => Ok(legacy.clone()),
+            NodeKey::Keyed(_) => {
+                let path = signer_path(&self.pile, self.key.as_deref())
+                    .with_file_name(triblespace::core::signing_key_file::switch::RETIRED_NAME);
+                let retained = signing_key_file::load_existing(&path).with_context(|| {
+                    format!(
+                        "this faculty has not moved to the keyed writer (goal 5924d7ad) and \
+                         signs with the retained legacy key {}",
+                        path.display()
+                    )
+                })?;
+                Ok(retained)
+            }
+        }
+    }
+
+    fn load_signer(&self) -> Result<SigningKey> {
+        self.compat_signer(&self.node_key()?)
+    }
+
+    /// The pin: the key file must still name the node the workspace was
+    /// resolved for.
+    fn check_expected_node(&self, found: &NodeId) -> Result<()> {
+        if let Some(expected) = &self.expected_node {
+            let same = match (expected, found) {
+                (NodeId::Legacy(a), NodeId::Legacy(b)) => a == b,
+                (
+                    NodeId::Keyed {
+                        public: a,
+                        place: ap,
+                    },
+                    NodeId::Keyed {
+                        public: b,
+                        place: bp,
+                    },
+                ) => a.get_handle() == b.get_handle() && (ap.is_none() || ap == bp),
+                _ => false,
+            };
             anyhow::ensure!(
-                signer.verifying_key() == expected,
-                "workspace signer changed at {}; expected {}, found {}",
+                same,
+                "workspace signer changed at {}; expected {:?}, found {:?}",
                 signer_path(&self.pile, self.key.as_deref()).display(),
-                hex::encode(expected.to_bytes()),
-                hex::encode(signer.verifying_key().to_bytes())
+                expected.author(),
+                found.author()
             );
         }
         Ok(())
+    }
+
+    fn check_expected_signer(&self, signer: &SigningKey) -> Result<()> {
+        self.check_expected_node(&NodeId::Legacy(signer.verifying_key()))
     }
 
     /// The durable node signer by its key file's validated format
@@ -577,7 +630,7 @@ impl Storage {
             "a shared storage owner does not open as a typed ML-DSA-44 key"
         );
         anyhow::ensure!(
-            self.workspace.is_none() && self.expected_signer.is_none(),
+            self.workspace.is_none() && self.expected_node.is_none(),
             "a pinned workspace does not open as a typed ML-DSA-44 key"
         );
         let runtime = Arc::new(runtime()?);
@@ -623,6 +676,99 @@ impl Storage {
         };
         decide_keyed_read(&*snapshot, collection, signer)?;
         Ok(collection)
+    }
+
+    /// The collection `scope` names for a keyed node: the explicit route, the
+    /// configured handle, or with neither the node's own keyed private
+    /// descriptor for the role, registered as the legacy default registers
+    /// its private one. Nothing is decided here: READ in
+    /// [`Self::open_collection_read_as`], WRITE in [`Authored::commit`].
+    fn keyed_destination(
+        &self,
+        store: &mut FacultyStore,
+        scope: Id,
+        public: &Blob<SigningPublicKey>,
+    ) -> Result<Collection<SimpleArchive>> {
+        if let Some(handle) = self.collection_handle(scope)? {
+            let snapshot = store
+                .snapshot()
+                .context("freeze the store for the keyed destination")?;
+            return if self.collections.is_some() {
+                crate::collection_names::open_workspace_in(&*snapshot, handle)
+            } else {
+                crate::collection_names::open_exact_in(&*snapshot, scope, handle)
+            };
+        }
+        let name = crate::collection_names::require_name(scope);
+        let descriptor =
+            triblespace::core::collection::successor::keyed_private_descriptor(name, public)
+                .map_err(|error| anyhow!("build the keyed {name} descriptor: {error}"))?;
+        store
+            .register_collection::<SimpleArchive>(descriptor)
+            .map_err(|error| anyhow!("register the keyed {name} collection: {error:?}"))
+    }
+
+    /// Open the exact selected root of `scope` for READ as `node`.
+    ///
+    /// A legacy node: [`Self::open_collection_read`]. A keyed node: on a
+    /// descriptor with ML-DSA-44 bindings READ is decided for H; on a legacy
+    /// descriptor it is the legacy READ of the node's retained public key, the
+    /// historical subject the node's own key directory binds to it, which
+    /// signs nothing. A typed-only node has no historical subject and cannot
+    /// read a legacy collection.
+    pub fn open_collection_read_as(
+        &self,
+        store: &mut FacultyStore,
+        scope: Id,
+        node: &NodeId,
+        runtime: &Arc<tokio::runtime::Runtime>,
+    ) -> Result<Collection<SimpleArchive>> {
+        let (public, place) = match node {
+            NodeId::Legacy(key) => return self.open_collection_read(store, scope, *key, runtime),
+            NodeId::Keyed { public, place } => (public, place),
+        };
+        let collection = self.keyed_destination(store, scope, public)?;
+        let snapshot = store
+            .snapshot()
+            .context("freeze the store for the READ decision")?;
+        let facts: TribleSet = BlobStoreGet::get(&*snapshot, collection.handle())
+            .map_err(|error| anyhow!("read the collection descriptor: {error:?}"))?;
+        if triblespace::core::collection::successor::ml_dsa_44_quorum_roots(&facts).is_empty() {
+            let Some(old) = place else {
+                bail!(
+                    "collection {} has a legacy policy, and this node has a typed key with no \
+                     retained legacy key to read it as",
+                    hex::encode(collection.handle().raw)
+                );
+            };
+            let reader = AcquiringReader::new(snapshot, runtime.clone());
+            if !collection.reader_is_admitted_acquiring(&reader, *old)? {
+                bail!(
+                    "the node's retained key is not admitted to READ legacy collection {}",
+                    hex::encode(collection.handle().raw)
+                );
+            }
+        } else {
+            decide_keyed_read_for(&*snapshot, collection, public.get_handle())?;
+        }
+        Ok(collection)
+    }
+
+    /// Open the exact selected root of `scope` as a publication destination
+    /// for `node`. A legacy node: [`Self::open_collection_write`]. A keyed
+    /// node: the destination only; [`Authored::commit`] decides WRITE for H
+    /// before it appends anything.
+    pub fn open_collection_write_as(
+        &self,
+        store: &mut FacultyStore,
+        scope: Id,
+        node: &NodeId,
+        runtime: &Arc<tokio::runtime::Runtime>,
+    ) -> Result<Collection<SimpleArchive>> {
+        match node {
+            NodeId::Legacy(key) => self.open_collection_write(store, scope, *key, runtime),
+            NodeId::Keyed { public, .. } => self.keyed_destination(store, scope, public),
+        }
     }
 
     /// Exact configured handle, or `None` for the standalone CLI default.
@@ -792,7 +938,7 @@ impl Storage {
     /// loudly broken. Restarting opens the store as the new key.
     fn with_session<T>(
         &self,
-        host: VerifyingKey,
+        host: Host,
         operation: impl FnOnce(&mut Session) -> Result<T>,
     ) -> Result<T> {
         let session = self
@@ -807,7 +953,7 @@ impl Storage {
     fn with_session_guard<T>(
         &self,
         mut state: std::sync::MutexGuard<'_, SharedState>,
-        host: VerifyingKey,
+        host: Host,
         operation: impl FnOnce(&mut Session) -> Result<T>,
     ) -> Result<T> {
         if state.session.is_none() {
@@ -817,9 +963,7 @@ impl Storage {
                 Backing::Borrowed(Some((shared_pile, expected_host))) => {
                     anyhow::ensure!(
                         *expected_host == host,
-                        "borrowed pile host key mismatch (opened as {}, requested {})",
-                        hex::encode(expected_host.as_bytes()),
-                        hex::encode(host.as_bytes()),
+                        "borrowed pile host key mismatch (opened as {expected_host}, requested {host})",
                     );
                     (self.store_over(shared_pile.clone())?, false)
                 }
@@ -838,9 +982,7 @@ impl Storage {
         if opened_as != host {
             anyhow::bail!(
                 "the durable signing key changed while the shared faculty store was open \
-                 (opened as {}, now {}); restart the process to open it as the new key",
-                hex::encode(opened_as.as_bytes()),
-                hex::encode(host.as_bytes())
+                 (opened as {opened_as}, now {host}); restart the process to open it as the new key",
             );
         }
         // MCP reports a handler panic and keeps serving. Drop the ownership
@@ -867,7 +1009,9 @@ impl Storage {
             &Arc<tokio::runtime::Runtime>,
         ) -> Result<T>,
     ) -> Result<T> {
-        self.with_store_as(self.load_signer()?, operation)
+        let key = self.node_key()?;
+        let signer = self.compat_signer(&key)?;
+        self.with_store_on(key.id().host(), signer, operation)
     }
 
     /// [`Self::with_store`] as a legacy signer already loaded and pin-checked
@@ -881,12 +1025,24 @@ impl Storage {
             &Arc<tokio::runtime::Runtime>,
         ) -> Result<T>,
     ) -> Result<T> {
+        self.with_store_on(Host::Legacy(signer.verifying_key()), signer, operation)
+    }
+
+    /// The compatibility path's body: a store whose fold is the node's
+    /// `host`, and `signer` handed to the faculty.
+    fn with_store_on<T>(
+        &self,
+        host: Host,
+        signer: SigningKey,
+        operation: impl FnOnce(
+            &mut FacultyStore,
+            &SigningKey,
+            &Arc<tokio::runtime::Runtime>,
+        ) -> Result<T>,
+    ) -> Result<T> {
         if self.shared.is_some() {
-            return self.with_session(signer.verifying_key(), |session| {
-                self.validate_workspace_at(
-                    session.store.as_mut().expect("open store"),
-                    signer.verifying_key(),
-                )?;
+            return self.with_session(host, |session| {
+                self.validate_workspace_at(session.store.as_mut().expect("open store"))?;
                 operation(
                     session.store.as_mut().expect("open store"),
                     &signer,
@@ -895,10 +1051,36 @@ impl Storage {
             });
         }
         let runtime = Arc::new(runtime()?);
-        let mut store = self.open_owned_store(signer.verifying_key())?;
+        let mut store = self.open_owned_store(host)?;
         let result = self
-            .validate_workspace_at(&mut store, signer.verifying_key())
+            .validate_workspace_at(&mut store)
             .and_then(|()| operation(&mut store, &signer, &runtime));
+        finish_close(result, store.close().context("close faculty store"))
+    }
+
+    /// The keyed writer's entry point. The operation gets the store and the
+    /// node key the Storage writes as, never a key of its own:
+    /// [`Authored::commit`] signs as the node, legacy or keyed. There is no
+    /// fallback to the compatibility path on any failure.
+    pub fn with_authored<T>(
+        &self,
+        operation: impl FnOnce(&mut Authored<'_>, &Arc<tokio::runtime::Runtime>) -> Result<T>,
+    ) -> Result<T> {
+        let key = self.node_key()?;
+        let host = key.id().host();
+        if self.shared.is_some() {
+            return self.with_session(host, |session| {
+                let store = session.store.as_mut().expect("open store");
+                self.validate_workspace_at(store)?;
+                let runtime = session.runtime.clone();
+                operation(&mut Authored::new(store, &key), &runtime)
+            });
+        }
+        let runtime = Arc::new(runtime()?);
+        let mut store = self.open_owned_store(host)?;
+        let result = self
+            .validate_workspace_at(&mut store)
+            .and_then(|()| operation(&mut Authored::new(&mut store, &key), &runtime));
         finish_close(result, store.close().context("close faculty store"))
     }
 
@@ -937,16 +1119,12 @@ impl Storage {
                 anyhow::bail!("shared faculty store is poisoned");
             }
         };
-        let signer = self.load_signer()?;
-        self.with_session_guard(session, signer.verifying_key(), |session| {
+        let key = self.node_key()?;
+        let signer = self.compat_signer(&key)?;
+        self.with_session_guard(session, key.id().host(), |session| {
             if self.workspace.is_some() {
                 let snapshot = session.store.as_mut().expect("open store").snapshot()?;
-                borrowed::CheckedWorkspace::validate(
-                    checked,
-                    self,
-                    snapshot,
-                    signer.verifying_key(),
-                )?;
+                borrowed::CheckedWorkspace::validate(checked, self, snapshot)?;
             }
             operation(
                 session.store.as_mut().expect("open store"),
@@ -965,14 +1143,16 @@ impl Storage {
         &self,
         operation: impl FnOnce(&mut Pile, &SigningKey) -> Result<T>,
     ) -> Result<T> {
-        let signer = self.load_signer()?;
+        let key = self.node_key()?;
+        let host = key.id().host();
+        let signer = self.compat_signer(&key)?;
         if self.shared.is_some() {
-            return self.with_session(signer.verifying_key(), |session| {
+            return self.with_session(host, |session| {
                 let shared = session.store.as_ref().expect("open store").store().clone();
                 shared.with_pile(|pile| {
                     pile.refresh()
                         .map_err(|error| pile_read_error(&self.pile, error))?;
-                    self.validate_workspace_at(pile, signer.verifying_key())?;
+                    self.validate_workspace_at(pile)?;
                     let result = catch_unwind(AssertUnwindSafe(|| operation(pile, &signer)));
                     match result {
                         Ok(result) => result,
@@ -981,9 +1161,12 @@ impl Storage {
                 })
             });
         }
-        let mut pile = open_pile_strict_as(&self.pile, signer.verifying_key())?;
+        let mut pile = match host {
+            Host::Legacy(legacy) => open_pile_strict_as(&self.pile, legacy)?,
+            Host::Keyed(handle) => open_pile_strict_as_keyed(&self.pile, handle)?,
+        };
         let result = self
-            .validate_workspace_at(&mut pile, signer.verifying_key())
+            .validate_workspace_at(&mut pile)
             .and_then(|()| operation(&mut pile, &signer));
         finish_pile(pile, result)
     }
@@ -1980,6 +2163,15 @@ pub fn open_pile_strict_as(path: &Path, host: VerifyingKey) -> Result<Pile> {
     refreshed(
         path,
         Pile::open_as(path, host).with_context(|| format!("open pile {}", path.display()))?,
+    )
+}
+
+/// [`open_pile_strict_as`] for a keyed host: the fold believes H's keyed
+/// ATTACHes only ([`Pile::open_as_keyed`]).
+pub fn open_pile_strict_as_keyed(path: &Path, host: Principal) -> Result<Pile> {
+    refreshed(
+        path,
+        Pile::open_as_keyed(path, host).with_context(|| format!("open pile {}", path.display()))?,
     )
 }
 
@@ -4601,7 +4793,18 @@ pub fn decide_keyed_read<R>(
 where
     R: BlobStoreGet + KeyedProofRead,
 {
-    let subject = signer.public_key().get_handle();
+    decide_keyed_read_for(snapshot, collection, signer.public_key().get_handle())
+}
+
+/// [`decide_keyed_read`] for the key handle `subject`.
+pub fn decide_keyed_read_for<R>(
+    snapshot: &R,
+    collection: Collection<SimpleArchive>,
+    subject: Principal,
+) -> Result<()>
+where
+    R: BlobStoreGet + KeyedProofRead,
+{
     let proofs = snapshot
         .keyed_proofs(CapabilityResource::from(collection.handle()))
         .map_err(|error| anyhow!("read the collection's keyed proofs: {error}"))?;

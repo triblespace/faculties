@@ -45,7 +45,13 @@ impl Workspace {
 /// Resident-only configuration from the supplied node observation. An absent
 /// descriptor means no configured workspaces, never permission to create it.
 pub fn config_in<S: StoreRead>(snapshot: &S, signer: VerifyingKey) -> Result<TribleSet> {
-    let handle = crate::config::handle(signer);
+    config_at(snapshot, crate::config::handle(signer))
+}
+
+/// [`config_in`] for the configuration collection at `handle`: the legacy one
+/// a key names, or a switched node's keyed successor
+/// ([`crate::storage::NodeId::config_handle`]).
+pub fn config_at<S: StoreRead>(snapshot: &S, handle: CollectionHandle) -> Result<TribleSet> {
     if !snapshot.contains_blob(handle)? {
         return Ok(TribleSet::new());
     }
@@ -65,7 +71,16 @@ pub fn resolve_in<S: StoreRead>(
     signer: VerifyingKey,
     revision: Id,
 ) -> Result<Option<Workspace>> {
-    let facts = config_in(snapshot, signer)?;
+    resolve_in_config(snapshot, crate::config::handle(signer), revision)
+}
+
+/// [`resolve_in`] in the configuration collection at `config`.
+pub fn resolve_in_config<S: StoreRead>(
+    snapshot: &S,
+    config: CollectionHandle,
+    revision: Id,
+) -> Result<Option<Workspace>> {
+    let facts = config_at(snapshot, config)?;
     resolve_revision(&facts, revision, |label| {
         let text: View<str> = snapshot.get(label)?;
         Ok(text.to_string())

@@ -1278,10 +1278,22 @@ impl Spawn {
         })
     }
 
-    /// This host's node key: the key this store signs with.
+    /// This host's placement name (`Place::Host`): the node's legacy key, or
+    /// on a switched node the public half of its retained `self.ed25519.key`.
+    /// It is a stable name for existing declarations and host-local paths,
+    /// bound to this node by its own key directory. No authority follows
+    /// from it: it is kept apart from the node's /38 identity, its status
+    /// and health, and every author check, and the typed handle is never
+    /// cast to it. A typed-only node has no placement name; naming hosts by
+    /// typed handle is goal 7df30368.
     pub fn local_host(&self) -> Result<HostKey> {
-        self.storage()
-            .with_store(|_, signer, _| Ok(signer.verifying_key().to_inline()))
+        let node = self.storage().node_key()?.id();
+        node.place().map(|key| key.to_inline()).ok_or_else(|| {
+            anyhow::anyhow!(
+                "this node has a typed key and no retained legacy key, so it has no placement \
+                 name; naming hosts by typed handle is goal 7df30368"
+            )
+        })
     }
 
     /// [`placed`], in this Spawn's own storage.

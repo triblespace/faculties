@@ -1,0 +1,291 @@
+//! The keyed writer on scratch piles with throwaway keys: what a switched
+//! node signs, what it refuses to append, what stays readable, and that an
+//! unswitched node writes exactly as before.
+
+use super::*;
+use crate::storage::Storage;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use tempfile::TempDir;
+use triblespace::core::collection::{
+    CollectionRecord, CollectionRecordSelector, CollectionSnapshotExt, CollectionStoreExt,
+};
+use triblespace::core::id::Id;
+use triblespace::core::metadata;
+use triblespace::core::repo::pile::Pile;
+use triblespace::core::repo::{KeyedCommitRead, SnapshotSource, StorageClose};
+use triblespace::core::signing::SCHEME_ML_DSA_44;
+use triblespace::core::signing_key_file;
+use triblespace::core::trible::TribleSet;
+use triblespace::prelude::*;
+
+const SPAWN: Id = crate::schemas::spawn::DEFAULT_SCOPE_ID;
+
+struct Node {
+    _dir: TempDir,
+    pile: PathBuf,
+    key: PathBuf,
+}
+
+/// An unswitched node: a scratch pile and an untyped legacy `self.key`.
+fn node() -> Node {
+    let dir = tempfile::tempdir().unwrap();
+    let pile = dir.path().join("self.pile");
+    std::fs::File::create(&pile).unwrap();
+    let key = dir.path().join("self.key");
+    signing_key_file::init(&key).unwrap();
+    Node {
+        _dir: dir,
+        pile,
+        key,
+    }
+}
+
+impl Node {
+    /// The finished switch: the legacy key retained, a typed key in its place.
+    fn switch(&self) {
+        std::fs::rename(&self.key, self.key.with_file_name(RETIRED_NAME)).unwrap();
+        signing_key_file::init_typed(&self.key, SCHEME_ML_DSA_44).unwrap();
+    }
+
+    fn storage(&self) -> Storage {
+        Storage::new(self.pile.clone(), Some(self.key.clone()))
+    }
+
+    fn id(&self) -> NodeId {
+        NodeKey::load(&self.pile, Some(&self.key)).unwrap().id()
+    }
+
+    /// The legacy and keyed claims the pile holds for `collection`.
+    fn claims(&self, collection: CollectionHandle) -> (usize, Vec<KeyedCommit>) {
+        let mut pile = Pile::open(&self.pile).unwrap();
+        let snapshot = pile.snapshot().unwrap();
+        let selection = [CollectionRecordSelector::Collection(collection)]
+            .into_iter()
+            .collect();
+        let legacy =
+            triblespace::core::collection::CollectionRead::select_records(&snapshot, &selection)
+                .unwrap()
+                .into_iter()
+                .filter(|record| matches!(record, CollectionRecord::Commit(_)))
+                .count();
+        let keyed = snapshot.keyed_commits(collection).unwrap();
+        drop(snapshot);
+        pile.close().unwrap();
+        (legacy, keyed)
+    }
+
+    /// What a cold reader of the pile admits in `collection`.
+    fn facts(&self, collection: CollectionHandle) -> TribleSet {
+        let mut pile = Pile::open(&self.pile).unwrap();
+        let snapshot = pile.snapshot().unwrap();
+        let source = Collection::<SimpleArchive>::open(&snapshot, collection).unwrap();
+        let facts = snapshot.collection(source).unwrap().view().unwrap();
+        drop(snapshot);
+        pile.close().unwrap();
+        facts
+    }
+}
+
+fn row(tag: u8) -> Fragment {
+    entity! { metadata::tag: Id::new([tag; 16]).unwrap() }
+}
+
+fn tags(facts: &TribleSet) -> BTreeSet<Id> {
+    find!(tag: Id, pattern!(facts, [{ metadata::tag: ?tag }])).collect()
+}
+
+/// One write through the keyed writer, to the collection `storage` names
+/// for Spawn.
+fn write(storage: &Storage, fragment: Fragment) -> Result<(CollectionHandle, Commit)> {
+    storage.with_authored(|authored, runtime| {
+        let node = authored.key().id();
+        let collection =
+            storage.open_collection_write_as(authored.store(), SPAWN, &node, runtime)?;
+        let commit = authored.commit(collection, fragment)?;
+        Ok((collection.handle(), commit))
+    })
+}
+
+fn routed(n: &Node, collection: CollectionHandle) -> Storage {
+    n.storage()
+        .with_collections([(SPAWN, collection)].into_iter().collect())
+}
+
+#[test]
+fn an_unswitched_node_writes_exactly_as_the_compatibility_path() {
+    let n = node();
+    let legacy = match NodeKey::load(&n.pile, Some(&n.key)).unwrap() {
+        NodeKey::Legacy(key) => key,
+        NodeKey::Keyed(_) => panic!("an untyped self.key is a legacy node"),
+    };
+    let (collection, commit) = write(&n.storage(), row(1)).unwrap();
+    let Commit::Legacy(record) = commit else {
+        panic!("an unswitched node signs legacy COMMITs");
+    };
+    assert_eq!(record.public_key(), legacy.verifying_key().to_inline());
+
+    // The same assertion through the compatibility path is the same record:
+    // Ed25519 signing is deterministic, so nothing new is appended.
+    n.storage()
+        .with_store(|store, signer, runtime| {
+            let destination =
+                n.storage()
+                    .open_collection_write(store, SPAWN, signer.verifying_key(), runtime)?;
+            assert_eq!(destination.handle(), collection);
+            store.commit(destination, signer, row(1))?;
+            Ok(())
+        })
+        .unwrap();
+    let (legacy_claims, keyed) = n.claims(collection);
+    assert_eq!(legacy_claims, 1);
+    assert!(keyed.is_empty());
+}
+
+#[test]
+fn a_switched_node_signs_only_keyed_commits_and_a_cold_reader_admits_them() {
+    let n = node();
+    n.switch();
+    let id = n.id();
+    let NodeId::Keyed { public, place } = &id else {
+        panic!("a typed self.key is a keyed node");
+    };
+    assert!(place.is_some(), "the retained key names the place");
+
+    let (collection, commit) = write(&n.storage(), row(2)).unwrap();
+    let Commit::Keyed(record) = commit else {
+        panic!("a switched node never signs a legacy COMMIT");
+    };
+    assert_eq!(record.public_key(), public.get_handle());
+    assert_eq!(
+        collection,
+        triblespace::core::collection::successor::keyed_private_handle("spawn", public).unwrap(),
+        "without routes the node writes its own keyed private collection"
+    );
+
+    let (legacy_claims, keyed) = n.claims(collection);
+    assert_eq!(legacy_claims, 0, "nothing new is signed with Ed25519");
+    assert_eq!(keyed.len(), 1);
+    assert!(tags(&n.facts(collection)).contains(&Id::new([2; 16]).unwrap()));
+
+    // A cold reopen reads it back through the keyed READ decision.
+    let storage = n.storage();
+    let read = storage
+        .with_authored(|authored, runtime| {
+            let node = authored.key().id();
+            let source =
+                storage.open_collection_read_as(authored.store(), SPAWN, &node, runtime)?;
+            Ok(source.handle())
+        })
+        .unwrap();
+    assert_eq!(read, collection);
+}
+
+#[test]
+fn a_keyed_write_to_a_legacy_collection_appends_nothing_and_legacy_content_stays_readable() {
+    let n = node();
+    let (legacy, _) = write(&n.storage(), row(3)).unwrap();
+    n.switch();
+
+    let refused = write(&routed(&n, legacy), row(4)).unwrap_err();
+    assert!(
+        refused.downcast_ref::<KeyedWriteRefused>().is_some(),
+        "{refused:#}"
+    );
+    let (legacy_claims, keyed) = n.claims(legacy);
+    assert_eq!((legacy_claims, keyed.len()), (1, 0), "nothing was appended");
+
+    // Read as the node's retained key, the historical subject.
+    let storage = routed(&n, legacy);
+    storage
+        .with_authored(|authored, runtime| {
+            let node = authored.key().id();
+            storage.open_collection_read_as(authored.store(), SPAWN, &node, runtime)?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(tags(&n.facts(legacy)).contains(&Id::new([3; 16]).unwrap()));
+}
+
+#[test]
+fn another_keys_keyed_collection_admits_no_write_from_this_node() {
+    let n = node();
+    n.switch();
+    let other = Signer::ml_dsa_44_from_seed(&[9; 32]).unwrap();
+    let foreign = {
+        let mut pile = Pile::open(&n.pile).unwrap();
+        let descriptor = triblespace::core::collection::successor::keyed_private_descriptor(
+            "spawn",
+            &other.public_key(),
+        )
+        .unwrap();
+        let handle = pile
+            .register_collection::<SimpleArchive>(descriptor)
+            .unwrap()
+            .handle();
+        pile.close().unwrap();
+        handle
+    };
+    let refused = write(&routed(&n, foreign), row(5)).unwrap_err();
+    assert!(
+        refused.downcast_ref::<KeyedWriteRefused>().is_some(),
+        "{refused:#}"
+    );
+    assert_eq!(n.claims(foreign), (0, Vec::new()), "nothing was appended");
+}
+
+#[test]
+fn a_swapped_key_under_the_same_alias_is_refused() {
+    let n = node();
+    n.switch();
+    let pinned = n.storage().with_expected_signer(n.id());
+    write(&pinned, row(6)).unwrap();
+
+    // Another typed key at the same path, beside the same retained key.
+    std::fs::remove_file(&n.key).unwrap();
+    signing_key_file::init_typed(&n.key, SCHEME_ML_DSA_44).unwrap();
+    let refused = write(&pinned, row(7)).unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("signer changed"),
+        "{refused:#}"
+    );
+}
+
+#[test]
+fn an_unfinished_switch_is_never_a_typed_only_node() {
+    // Legacy self.key beside the prepared next key.
+    let n = node();
+    signing_key_file::init_typed(&n.key.with_file_name(NEXT_NAME), SCHEME_ML_DSA_44).unwrap();
+    assert!(NodeKey::load(&n.pile, Some(&n.key)).is_err());
+
+    // Typed self.key with the next key still present.
+    let n = node();
+    n.switch();
+    signing_key_file::init_typed(&n.key.with_file_name(NEXT_NAME), SCHEME_ML_DSA_44).unwrap();
+    assert!(NodeKey::load(&n.pile, Some(&n.key)).is_err());
+
+    // Legacy self.key beside a retained key.
+    let n = node();
+    signing_key_file::init(&n.key.with_file_name(RETIRED_NAME)).unwrap();
+    assert!(NodeKey::load(&n.pile, Some(&n.key)).is_err());
+
+    // A typed-only node is its own state, with no placement name, and it
+    // cannot read a legacy collection.
+    let n = node();
+    let (legacy, _) = write(&n.storage(), row(8)).unwrap();
+    n.switch();
+    std::fs::remove_file(n.key.with_file_name(RETIRED_NAME)).unwrap();
+    let id = n.id();
+    assert_eq!(id.place(), None);
+    let storage = routed(&n, legacy);
+    let refused = storage
+        .with_authored(|authored, runtime| {
+            storage.open_collection_read_as(authored.store(), SPAWN, &id, runtime)?;
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("legacy policy"),
+        "{refused:#}"
+    );
+}

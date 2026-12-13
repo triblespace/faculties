@@ -107,7 +107,7 @@ fn an_admitted_operation_finishes_but_the_next_borrowed_boundary_refuses_withdra
     let pin = fixture.pin(revision.id).retained();
     pin.with_store(|store, signer, _| {
         let before = store.snapshot()?;
-        pin.validate_workspace_in(&before, signer.verifying_key())?;
+        pin.validate_workspace_in(&before)?;
         let config_collection = crate::collection_names::open(
             store,
             crate::schemas::config::DEFAULT_SCOPE_ID,
@@ -123,10 +123,8 @@ fn an_admitted_operation_finishes_but_the_next_borrowed_boundary_refuses_withdra
         )?;
         // A frozen observation remains valid in its own frame. Validating a
         // later frame uses this borrowed owner, not a nested Storage lease.
-        pin.validate_workspace_in(&before, signer.verifying_key())?;
-        assert!(pin
-            .validate_workspace_at(store, signer.verifying_key())
-            .is_err());
+        pin.validate_workspace_in(&before)?;
+        assert!(pin.validate_workspace_at(store).is_err());
         Ok(())
     })
     .unwrap();
@@ -178,9 +176,13 @@ fn unchanged_binding_and_irrelevant_annotations_keep_the_pin_and_identity() {
     let pin = fixture.pin(revision.id);
     fixture.publish(entity! { &revision @ metadata::description: "not part of routing" });
     pin.with_pile(|pile, signer| {
-        pin.validate_workspace_at(pile, signer.verifying_key())?;
+        pin.validate_workspace_at(pile)?;
+        // The pin is bound to the node identity: the same workspace pinned
+        // to another node resolves in that node's configuration, and fails.
         let wrong = SigningKey::from_bytes(&[86; 32]).verifying_key();
-        assert!(pin.validate_workspace_in(&pile.snapshot()?, wrong).is_err());
+        let elsewhere = pin.clone().with_expected_signer(wrong);
+        assert!(elsewhere.validate_workspace_in(&pile.snapshot()?).is_err());
+        let _ = signer;
         Ok(())
     })
     .unwrap();
@@ -202,13 +204,10 @@ fn unpinned_storage_adds_no_snapshot_or_configuration_policy() {
         }
     }
     let storage = Storage::new(PathBuf::new(), None);
-    let signer = SigningKey::from_bytes(&[87; 32]).verifying_key();
-    storage
-        .validate_workspace_at(&mut Unobserved, signer)
-        .unwrap();
+    storage.validate_workspace_at(&mut Unobserved).unwrap();
     storage
         .with_collections(BTreeMap::new())
-        .validate_workspace_at(&mut Unobserved, signer)
+        .validate_workspace_at(&mut Unobserved)
         .unwrap();
 }
 

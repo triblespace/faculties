@@ -7325,30 +7325,35 @@ impl Spawn {
             })
     }
 
+    /// Spawn writes through the keyed writer: as the node, legacy or keyed,
+    /// never with a key of its own.
     pub(super) fn publish(&self, fragment: Fragment) -> Result<()> {
-        self.storage.with_store(|pile, signer, runtime| {
-            let collection = self.storage.open_collection_write(
-                pile,
+        self.storage.with_authored(|authored, runtime| {
+            let node = authored.key().id();
+            let collection = self.storage.open_collection_write_as(
+                authored.store(),
                 DEFAULT_SCOPE_ID,
-                signer.verifying_key(),
+                &node,
                 runtime,
             )?;
-            crate::collection_names::require_command_write_admission_acquiring(
-                pile,
-                collection,
-                signer,
-                "Spawn",
-                "zooid list",
-                runtime,
-            )?;
-            pile.commit(collection, signer, fragment)
+            // A legacy node keeps its command-level WRITE check; a keyed
+            // node's WRITE is decided in `commit` itself.
+            if let crate::storage::NodeKey::Legacy(signer) = authored.key() {
+                crate::collection_names::require_command_write_admission_acquiring(
+                    authored.store(),
+                    collection,
+                    signer,
+                    "Spawn",
+                    "zooid list",
+                    runtime,
+                )?;
+            }
+            authored
+                .commit(collection, fragment)
                 .context("commit Spawn fragment")?;
-            drop(
-                pollster::block_on(crate::storage::ensure_downstream(pile, collection, signer))
-                    .context(
-                        "Spawn facts were committed, but ensuring their derived views failed",
-                    )?,
-            );
+            authored
+                .ensure_downstream(collection)
+                .context("Spawn facts were committed, but ensuring their derived views failed")?;
             Ok(())
         })
     }
@@ -7362,17 +7367,16 @@ pub(super) fn observe_scope<T>(
     label: &str,
     read: impl FnOnce(&FactArchive, &AcquiringReader<FacultySnapshot>, CollectionHandle) -> Result<T>,
 ) -> Result<T> {
-    storage.with_store(|pile, signer, runtime| {
-        let source = storage.open_collection_read(pile, scope, signer.verifying_key(), runtime)?;
-        let succinct = pile.attach(source, simple_to_succinct())?;
-        let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
-        runtime
-            .block_on(async {
-                crate::storage::tolerate_own_lag(pile.maintain_attached(succinct, signer).await)?;
-                crate::storage::tolerate_own_lag(pile.maintain_attached(rank9, signer).await)
-            })
+    storage.with_authored(|authored, runtime| {
+        let node = authored.key().id();
+        let source = storage.open_collection_read_as(authored.store(), scope, &node, runtime)?;
+        let succinct = authored.store().attach(source, simple_to_succinct())?;
+        let rank9 = authored.store().attach(source, raw_to_rank9(succinct))?;
+        authored
+            .maintain_attached(succinct, runtime)
+            .and_then(|()| authored.maintain_attached(rank9, runtime))
             .with_context(|| format!("maintain {label} fact collection"))?;
-        let snapshot = AcquiringReader::new(pile.snapshot()?, Arc::clone(runtime));
+        let snapshot = AcquiringReader::new(authored.store().snapshot()?, Arc::clone(runtime));
         let facts = crate::storage::acquire_facts(&snapshot, rank9)
             .with_context(|| format!("read {label} Rank9 collection"))?;
         read(&facts, &snapshot, source.handle())
@@ -7391,17 +7395,16 @@ pub(super) fn observe_scope_read<T>(
     label: &str,
     read: impl FnOnce(&FactArchive, &AcquiringReader<FacultySnapshot>, CollectionHandle) -> Result<T>,
 ) -> Result<crate::storage::Noted<T>> {
-    storage.with_store(|pile, signer, runtime| {
-        let source = storage.open_collection_read(pile, scope, signer.verifying_key(), runtime)?;
-        let succinct = pile.attach(source, simple_to_succinct())?;
-        let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
-        runtime
-            .block_on(async {
-                crate::storage::tolerate_own_lag(pile.maintain_attached(succinct, signer).await)?;
-                crate::storage::tolerate_own_lag(pile.maintain_attached(rank9, signer).await)
-            })
+    storage.with_authored(|authored, runtime| {
+        let node = authored.key().id();
+        let source = storage.open_collection_read_as(authored.store(), scope, &node, runtime)?;
+        let succinct = authored.store().attach(source, simple_to_succinct())?;
+        let rank9 = authored.store().attach(source, raw_to_rank9(succinct))?;
+        authored
+            .maintain_attached(succinct, runtime)
+            .and_then(|()| authored.maintain_attached(rank9, runtime))
             .with_context(|| format!("maintain {label} fact collection"))?;
-        let snapshot = AcquiringReader::new(pile.snapshot()?, Arc::clone(runtime));
+        let snapshot = AcquiringReader::new(authored.store().snapshot()?, Arc::clone(runtime));
         let (facts, unread) = crate::storage::acquire_facts_read(&snapshot, rank9)
             .with_context(|| format!("read {label} Rank9 collection"))?
             .into_parts();
@@ -17802,7 +17805,8 @@ mod tests {
         let launched = hosted.run(&f.request("Hosted MCP task.")).unwrap();
         let script = f.script(0);
         let unit = &f.launcher.started.lock().unwrap()[0];
-        let expected_cred = cred_dir.join(format!("{}-{:x}.mcp-token", launched.name, launched.run));
+        let expected_cred =
+            cred_dir.join(format!("{}-{:x}.mcp-token", launched.name, launched.run));
         let expected_line = format!(
             "if [ \"${{1:-}}\" = mcp ]; then exec {} mcp-stdio --credential {} --url {} 2>> {}; fi\n",
             bridge.display(),
@@ -17810,8 +17814,17 @@ mod tests {
             url,
             unit.log.display(),
         );
-        assert!(script.contains(&expected_line), "missing hosted mcp line:\n{script}");
-        assert!(!script.contains("faculties mcp"), "must not fall back to standalone faculties mcp:\n{script}");
-        assert!(!script.contains("--data-dir"), "hosted bridge must never pass --data-dir:\n{script}");
+        assert!(
+            script.contains(&expected_line),
+            "missing hosted mcp line:\n{script}"
+        );
+        assert!(
+            !script.contains("faculties mcp"),
+            "must not fall back to standalone faculties mcp:\n{script}"
+        );
+        assert!(
+            !script.contains("--data-dir"),
+            "hosted bridge must never pass --data-dir:\n{script}"
+        );
     }
 }

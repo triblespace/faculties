@@ -52,12 +52,11 @@ impl FacultyAccess for FacultyStore {
     }
 }
 
-/// A validation belongs to one exact revision, signer and frozen read set.
-/// A new borrow still checks the signer and takes a fresh snapshot. Reuse
+/// A validation belongs to one exact revision and frozen read set; the
+/// node key is checked on every entry. A new borrow takes a fresh snapshot. Reuse
 /// only when every store lookup behind the original validation is unchanged.
 pub(super) struct CheckedWorkspace {
     workspace: Arc<crate::workspace::Workspace>,
-    signer: VerifyingKey,
     snapshot: FacultySnapshot,
     dependencies: triblespace::core::repo::StoreDependencies,
 }
@@ -67,13 +66,11 @@ impl CheckedWorkspace {
         previous: &mut Option<Self>,
         storage: &Storage,
         snapshot: FacultySnapshot,
-        signer: VerifyingKey,
     ) -> Result<()> {
         use triblespace::core::{collection::observed_store::ObservedStore, repo::StoreSnapshot};
         let workspace = storage.workspace.as_ref().expect("selected workspace");
         if let Some(old) = previous.as_mut() {
             if Arc::ptr_eq(&old.workspace, workspace)
-                && old.signer == signer
                 && snapshot
                     .changes_for(&old.snapshot, &old.dependencies)
                     .is_empty()
@@ -83,10 +80,9 @@ impl CheckedWorkspace {
             }
         }
         let observed = ObservedStore::new(snapshot);
-        storage.validate_workspace_in(&observed, signer)?;
+        storage.validate_workspace_in(&observed)?;
         *previous = Some(Self {
             workspace: workspace.clone(),
-            signer,
             dependencies: observed.dependencies(),
             snapshot: observed.into_inner(),
         });
