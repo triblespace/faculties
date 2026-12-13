@@ -71,39 +71,297 @@ pub struct ReceiptAdoption {
     pub already: usize,
 }
 
+/// What one receipt says was presented.
+#[derive(Clone, Copy)]
+enum Shape {
+    Event(Id),
+    Due(Id, IntervalValue),
+}
+
+/// One receipt's shape, if it has exactly one: one event and no habit or
+/// instant, or one habit and one instant and no event. Several values would
+/// make a find a Cartesian product of claims nobody made together.
+fn shape<F: TriblePattern>(facts: &F, receipt: Id) -> Option<Shape> {
+    let events: Vec<Id> = find!(
+        event: Id,
+        pattern!(facts, [{ receipt @ presentation::event: ?event }])
+    )
+    .take(2)
+    .collect();
+    let habits: Vec<Id> = find!(
+        habit: Id,
+        pattern!(facts, [{ receipt @ presentation::habit: ?habit }])
+    )
+    .take(2)
+    .collect();
+    let instants: Vec<IntervalValue> = find!(
+        due_at: IntervalValue,
+        pattern!(facts, [{ receipt @ presentation::due_at: ?due_at }])
+    )
+    .take(2)
+    .collect();
+    match (events.as_slice(), habits.as_slice(), instants.as_slice()) {
+        ([event], [], []) => Some(Shape::Event(*event)),
+        ([], [habit], [due_at]) => Some(Shape::Due(*habit, *due_at)),
+        _ => None,
+    }
+}
+
+fn personas_of<F: TriblePattern>(facts: &F, receipt: Id) -> Vec<Id> {
+    find!(
+        named: Id,
+        pattern!(facts, [{ receipt @ presentation::persona: ?named }])
+    )
+    .collect()
+}
+
+/// The intrinsic receipt saying `shape` was presented to `persona`.
+fn receipt_entity(persona: Id, shape: Shape) -> Fragment {
+    match shape {
+        Shape::Event(event) => entity! {
+            metadata::tag: &KIND_PRESENTED,
+            presentation::persona: &persona,
+            presentation::event: &event,
+        },
+        Shape::Due(habit, due_at) => entity! {
+            metadata::tag: &KIND_PRESENTED,
+            presentation::persona: &persona,
+            presentation::habit: &habit,
+            presentation::due_at: &due_at,
+        },
+    }
+}
+
 pub(super) async fn export(
-    _routing: &Storage,
-    _pile: &mut FacultyStore,
-    _signer: &SigningKey,
+    routing: &Storage,
+    pile: &mut FacultyStore,
+    signer: &SigningKey,
     persona: &str,
-    _ledger: Option<(&Path, &Path)>,
+    ledger: Option<(&Path, &Path)>,
 ) -> Result<ReceiptExport> {
-    // Stub: carries nothing yet.
+    let persona = resolve(routing, pile, signer, persona).await?;
+    // Held for the export: no owner here delivers for this persona meanwhile.
+    let _owner = match ledger {
+        Some((owner_dir, pile_path)) => {
+            let owner = crate::orient::delivery::OwnerLock::acquire(owner_dir, pile_path, persona)
+                .context(
+                    "an owner on this host still delivers for this persona: stop it before exporting its receipts",
+                )?;
+            // An offered delivery may already be in the zooid's context with
+            // its receipts still unrecorded: exporting now would leave them.
+            crate::orient::ledger::DeliveryLedger::refuse_if_held(owner_dir, pile_path, persona)?;
+            Some(owner)
+        }
+        None => None,
+    };
+    let receipts = ReceiptSource::open(routing, pile, signer).await?;
+    // Read through the projection a selector reads, brought forward first. A
+    // receipt it cannot attach is left out: a duplicate later, never a
+    // suppression.
+    let lag = receipts
+        .maintain(pile, signer)
+        .await
+        .err()
+        .map(|error| format!("{error:#}"));
+    let snapshot = pile
+        .snapshot()
+        .context("freeze Orient receipts for export")?;
+    let observed = receipts.observe(&snapshot)?;
+    let facts = observed.view();
+
+    let mut out = Fragment::empty();
+    let mut events = BTreeSet::new();
+    let mut due = BTreeSet::new();
+    let (mut unscoped, mut ambiguous) = (0, 0);
+    for receipt in find!(
+        receipt: Id,
+        pattern!(facts, [{ ?receipt @ metadata::tag: &KIND_PRESENTED }])
+    ) {
+        let named = personas_of(facts, receipt);
+        if !(named.is_empty() || named.as_slice() == [persona]) {
+            continue;
+        }
+        let Some(shape) = shape(facts, receipt) else {
+            ambiguous += 1;
+            continue;
+        };
+        unscoped += usize::from(named.is_empty());
+        match shape {
+            Shape::Event(event) => events.insert(event),
+            Shape::Due(habit, due_at) => due.insert((habit, due_at)),
+        };
+        out += with_times(receipt_entity(persona, shape), observed_at(facts, receipt));
+    }
     Ok(ReceiptExport {
-        persona: Id::from_hex(persona).context("persona")?,
-        facts: TribleSet::new(),
-        events: 0,
-        due: 0,
-        unscoped: 0,
-        ambiguous: 0,
-        lag: None,
+        persona,
+        facts: out.facts().clone(),
+        events: events.len(),
+        due: due.len(),
+        unscoped,
+        ambiguous,
+        lag,
     })
 }
 
 pub(super) async fn adopt(
-    _routing: &Storage,
-    _pile: &mut FacultyStore,
-    _signer: &SigningKey,
-    _persona: &str,
-    _facts: &TribleSet,
+    routing: &Storage,
+    pile: &mut FacultyStore,
+    signer: &SigningKey,
+    persona: &str,
+    facts: &TribleSet,
 ) -> Result<ReceiptAdoption> {
-    // Stub: records nothing yet.
+    let persona = resolve(routing, pile, signer, persona).await?;
+    let receipts = check_export(facts, persona)?;
+
+    let source = ReceiptSource::open(routing, pile, signer).await?;
+    // Read what this root already holds through its projection, brought
+    // forward first; if that fails, a receipt it holds may be committed again,
+    // which changes nothing it says.
+    let _ = source.maintain(pile, signer).await;
+    let snapshot = pile
+        .snapshot()
+        .context("freeze Orient receipts for adoption")?;
+    let observed = source.observe(&snapshot)?;
+    let here = observed.view();
+
+    let mut out = Fragment::empty();
+    let mut events = BTreeSet::new();
+    let mut due = BTreeSet::new();
+    let (mut added, mut already) = (0, 0);
+    for (receipt, shape) in receipts {
+        match shape {
+            Shape::Event(event) => events.insert(event),
+            Shape::Due(habit, due_at) => due.insert((habit, due_at)),
+        };
+        let held = exists!(pattern!(here, [{ receipt @ metadata::tag: &KIND_PRESENTED }]));
+        let missing_times: Vec<IntervalValue> = observed_at(facts, receipt)
+            .into_iter()
+            .filter(|time| !exists!(pattern!(here, [{ receipt @ metadata::created_at: time }])))
+            .collect();
+        if held && missing_times.is_empty() {
+            already += 1;
+            continue;
+        }
+        added += 1;
+        if !held {
+            out += receipt_entity(persona, shape);
+        }
+        if !missing_times.is_empty() {
+            out +=
+                entity! { ExclusiveId::force_ref(&receipt) @ metadata::created_at*: missing_times };
+        }
+    }
+    if !out.facts().is_empty() {
+        require_presentation_write(&pile.snapshot()?, source.source, signer)?;
+        pile.commit(source.source, signer, out)
+            .context("commit adopted Orient receipts")?;
+        // The zooid starts here next: its selector reads the projection, so
+        // bring it forward now rather than at the maintainer's next pass.
+        source.maintain(pile, signer).await.context(
+            "adopted receipts are committed, but their projection was not brought forward",
+        )?;
+    }
     Ok(ReceiptAdoption {
-        events: 0,
-        due: 0,
-        added: 0,
-        already: 0,
+        events: events.len(),
+        due: due.len(),
+        added,
+        already,
     })
+}
+
+/// Every subject of an export is one intrinsic receipt for exactly
+/// `persona`, of exactly one shape, with only observation times beside it.
+/// Anything else means the archive is not this persona's export, and nothing
+/// of it is adopted.
+fn check_export(facts: &TribleSet, persona: Id) -> Result<Vec<(Id, Shape)>> {
+    let allowed: BTreeSet<Id> = [
+        metadata::tag.id(),
+        metadata::created_at.id(),
+        presentation::persona.id(),
+        presentation::event.id(),
+        presentation::habit.id(),
+        presentation::due_at.id(),
+    ]
+    .into();
+    let mut subjects = BTreeSet::new();
+    for trible in facts.iter() {
+        if !allowed.contains(trible.a()) {
+            bail!(
+                "{:x} carries attribute {:x}: not a receipt export",
+                trible.e(),
+                trible.a()
+            );
+        }
+        subjects.insert(*trible.e());
+    }
+    if subjects.is_empty() {
+        bail!("the archive holds no receipts");
+    }
+    let mut receipts = Vec::with_capacity(subjects.len());
+    for receipt in subjects {
+        let tags: Vec<Id> = find!(
+            tag: Id,
+            pattern!(facts, [{ receipt @ metadata::tag: ?tag }])
+        )
+        .collect();
+        if tags.as_slice() != [KIND_PRESENTED] {
+            bail!("{receipt:x} is not a receipt: it must carry exactly one presentation tag");
+        }
+        let named = personas_of(facts, receipt);
+        if named.as_slice() != [persona] {
+            bail!(
+                "receipt {receipt:x} names another persona ({}), not {persona:x}: this export is not for this persona",
+                if named.is_empty() {
+                    "none".to_owned()
+                } else {
+                    named.iter().map(|id| fmt_id(*id)).collect::<Vec<_>>().join(", ")
+                }
+            );
+        }
+        let Some(shape) = shape(facts, receipt) else {
+            bail!("receipt {receipt:x} is ambiguous: not exactly one event or one (habit, due_at)");
+        };
+        if receipt_entity(persona, shape).root() != Some(receipt) {
+            bail!("receipt {receipt:x} is not the intrinsic receipt of what it names");
+        }
+        receipts.push((receipt, shape));
+    }
+    Ok(receipts)
+}
+
+async fn resolve(
+    routing: &Storage,
+    pile: &mut FacultyStore,
+    signer: &SigningKey,
+    persona: &str,
+) -> Result<Id> {
+    let relations =
+        OrientSource::open(routing, pile, signer, RELATIONS_SCOPE_ID, "Relations").await?;
+    let snapshot = pile
+        .snapshot()
+        .context("freeze Relations for a receipt move")?;
+    let relations = relations.observe(&snapshot)?;
+    resolve_resident_persona(relations.view(), &snapshot, persona)
+        .context("resolve the moving persona from resident Relations")
+}
+
+/// Every observation time of a receipt: annotations of its identity.
+fn observed_at<F: TriblePattern>(facts: &F, receipt: Id) -> Vec<IntervalValue> {
+    find!(
+        created: IntervalValue,
+        pattern!(facts, [{ receipt @ metadata::created_at: ?created }])
+    )
+    .collect()
+}
+
+/// An intrinsic receipt with its observation times attached.
+fn with_times(receipt: Fragment, times: Vec<IntervalValue>) -> Fragment {
+    let id = receipt.root().expect("one receipt entity");
+    let mut fragment = receipt;
+    if !times.is_empty() {
+        fragment += entity! { ExclusiveId::force_ref(&id) @ metadata::created_at*: times };
+    }
+    fragment
 }
 
 #[cfg(test)]

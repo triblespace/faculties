@@ -280,6 +280,45 @@ enum Command {
         #[arg(long, value_name = "LEGACY_SELECTOR")]
         persona: String,
     },
+    /// When one persona's zooid moves to another host: write the receipts that
+    /// count for it here to FILE, each scoped to it, for `adopt-receipts` with
+    /// the other host's key, and print the file's digest for it. Run after the
+    /// moving run has ended: that is yours to check (`zooid show`). This only
+    /// refuses while an owner here holds the persona's owner lock, or its
+    /// delivery ledger here holds an offered delivery.
+    /// Receipts naming nobody counted for every persona here; in the export
+    /// they name only this one. Reads only: nothing here changes, and no
+    /// unseen event is marked. FILE is a SimpleArchive and must not exist.
+    ExportReceipts {
+        /// The moving persona (Relations label or 32-char hex ID). Required
+        /// explicitly; PERSONA and the top-level --persona do not supply it.
+        #[arg(long, value_name = "SELECTOR")]
+        persona: String,
+        /// Directory of this host's per-persona owner lock and delivery ledger
+        /// (default $XDG_STATE_HOME/orient, else ~/.local/state/orient).
+        #[arg(long, env = "TRIBLESPACE_ORIENT_OWNER_DIR", value_name = "DIR")]
+        owner_dir: Option<PathBuf>,
+        /// Where to write the export.
+        file: PathBuf,
+    },
+    /// Record an `export-receipts` FILE for the same persona in this key's
+    /// receipt root, so the moved zooid is not shown again what it was shown
+    /// on the old host. Refuses a file whose digest isn't the one the export
+    /// printed, and one holding anything but this persona's receipts. It never
+    /// baselines: an event that arrived after the export is still news.
+    /// Repeating it records nothing.
+    AdoptReceipts {
+        /// The moving persona (Relations label or 32-char hex ID), as exported.
+        #[arg(long, value_name = "SELECTOR")]
+        persona: String,
+        /// The digest `export-receipts` printed on the exporting host, carried
+        /// here separately (for example read over ssh). The file is adopted
+        /// only if its bytes have exactly this digest.
+        #[arg(long, value_name = "HEX")]
+        digest: String,
+        /// The export to adopt.
+        file: PathBuf,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -600,6 +639,65 @@ pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
                 "Imported {events} distinct resident legacy event(s) for {persona} into this key's receipt source. Projection maintenance remains separate."
             ))
         }
+        Command::ExportReceipts {
+            persona,
+            owner_dir,
+            file,
+        } => {
+            let owner_dir = match owner_dir {
+                Some(dir) => dir,
+                None => super::delivery::default_owner_dir()?,
+            };
+            let export = orient.export_receipts(&persona, &owner_dir)?;
+            let digest = write_new(&file, &export.facts)?;
+            if let Some(lag) = &export.lag {
+                out.line(format!(
+                    "Warning: the receipt projection could not be brought forward ({lag}). Receipts recorded since its last upkeep are not in this export, so their events may be shown again after the move."
+                ))?;
+            }
+            if export.ambiguous > 0 {
+                out.line(format!(
+                    "Warning: left out {} receipt(s) whose shape is ambiguous (several events, habits or instants on one receipt). Their events may be shown again after the move.",
+                    export.ambiguous
+                ))?;
+            }
+            if export.events + export.due == 0 {
+                out.line(format!(
+                    "Warning: this export holds no receipts for {:x}. Adopting it records nothing, and the persona will be shown its old news again on the new host.",
+                    export.persona
+                ))?;
+            }
+            out.line(format!(
+                "Exported {} event and {} due receipt(s) for {:x} to {}. {} of them named nobody here and now name only this persona.",
+                export.events,
+                export.due,
+                export.persona,
+                file.display(),
+                export.unscoped
+            ))?;
+            out.line(format!(
+                "Digest: {digest}. Carry it to the new host separately and pass it to adopt-receipts --digest."
+            ))?;
+            out.line(
+                "This checked offered deliveries and the owner lock on this host only; that the moving run has ended is for you to check.",
+            )
+        }
+        Command::AdoptReceipts {
+            persona,
+            digest,
+            file,
+        } => {
+            let facts = read_export(&file, &digest)?;
+            let adopted = orient.adopt_receipts(&persona, &facts)?;
+            out.line(format!(
+                "Adopted {} event and {} due receipt(s) for {persona} from {}: {} added to this key's receipt root, {} already there.",
+                adopted.events,
+                adopted.due,
+                file.display(),
+                adopted.added,
+                adopted.already
+            ))
+        }
         Command::Wait {
             target,
             poll_ms,
@@ -696,6 +794,43 @@ pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
             .map(drop)
         }
     }
+}
+
+/// Write a receipt export as SimpleArchive bytes, never over an existing
+/// file, and return its digest: the handle `adopt-receipts --digest` checks.
+fn write_new(file: &std::path::Path, facts: &triblespace::prelude::TribleSet) -> Result<String> {
+    use std::io::Write;
+    use triblespace::core::blob::{encodings::simplearchive::SimpleArchive, Blob, IntoBlob};
+    let blob: Blob<SimpleArchive> = facts.clone().to_blob();
+    let mut handle = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(file)
+        .with_context(|| format!("create receipt export {}", file.display()))?;
+    handle
+        .write_all(&blob.bytes)
+        .and_then(|()| handle.sync_all())
+        .with_context(|| format!("write receipt export {}", file.display()))?;
+    Ok(hex::encode(blob.get_handle().raw))
+}
+
+/// Read an export, but only if its bytes are exactly the ones the exporting
+/// host reported: a valid archive alone proves nothing about where it came
+/// from, and invented receipts would suppress real news.
+fn read_export(file: &std::path::Path, digest: &str) -> Result<triblespace::prelude::TribleSet> {
+    use triblespace::core::blob::{encodings::simplearchive::SimpleArchive, Blob, TryFromBlob};
+    let bytes = std::fs::read(file).with_context(|| format!("read {}", file.display()))?;
+    let blob: Blob<SimpleArchive> = Blob::new(anybytes::Bytes::from(bytes));
+    let found = hex::encode(blob.get_handle().raw);
+    if !found.eq_ignore_ascii_case(digest.trim()) {
+        bail!(
+            "{} has digest {found}, not the {} the export reported: not adopting it",
+            file.display(),
+            digest.trim()
+        );
+    }
+    triblespace::prelude::TribleSet::try_from_blob(blob)
+        .map_err(|error| anyhow!("{} is not a receipt export: {error:?}", file.display()))
 }
 
 pub fn run() -> Result<()> {
@@ -1105,6 +1240,82 @@ mod tests {
             missing.kind(),
             clap::error::ErrorKind::MissingRequiredArgument
         );
+    }
+
+    #[test]
+    fn receipt_moves_require_their_own_explicit_persona() {
+        for command in [
+            vec!["export-receipts", "moved.receipts"],
+            vec!["adopt-receipts", "--digest", "00", "moved.receipts"],
+        ] {
+            let mut args = vec![
+                "orient",
+                "--pile",
+                "unused.pile",
+                "--persona",
+                "ordinary-routing-selector",
+            ];
+            args.extend(command);
+            let missing = Cli::try_parse_from(args)
+                .err()
+                .expect("the routing selector cannot choose whose receipts move");
+            assert_eq!(
+                missing.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument
+            );
+        }
+        let cli = Cli::try_parse_from([
+            "orient",
+            "--pile",
+            "unused.pile",
+            "export-receipts",
+            "--persona",
+            "mover",
+            "--owner-dir",
+            "owners",
+            "moved.receipts",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::ExportReceipts { persona, owner_dir: Some(_), file })
+                if persona == "mover" && file == std::path::Path::new("moved.receipts")
+        ));
+    }
+
+    #[test]
+    fn a_receipt_export_is_adopted_only_with_its_digest_and_never_overwritten() {
+        use triblespace::core::metadata;
+        use triblespace::macros::entity;
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("moved.receipts");
+        let facts = triblespace::prelude::TribleSet::from(crate::orient::receipt_fragment(
+            Id::new([3; 16]).unwrap(),
+            [Id::new([4; 16]).unwrap()],
+            crate::clock::point_now().unwrap(),
+        ));
+        assert!(!facts.is_empty());
+        let digest = write_new(&file, &facts).unwrap();
+        assert_eq!(read_export(&file, &digest).unwrap(), facts);
+        assert_eq!(read_export(&file, &digest.to_uppercase()).unwrap(), facts);
+        let tag = Id::new([5; 16]).unwrap();
+        let other = triblespace::prelude::TribleSet::from(entity! { metadata::tag: &tag });
+        assert!(write_new(&file, &other).is_err());
+        assert_eq!(
+            read_export(&file, &digest).unwrap(),
+            facts,
+            "the first export stays"
+        );
+
+        // A changed file, even a valid archive, is refused by its digest.
+        let elsewhere = directory.path().join("other.receipts");
+        let other_digest = write_new(&elsewhere, &other).unwrap();
+        std::fs::copy(&elsewhere, &file).unwrap();
+        let error = read_export(&file, &digest).unwrap_err();
+        assert!(format!("{error:#}").contains("not adopting"), "{error:#}");
+        assert_eq!(read_export(&file, &other_digest).unwrap(), other);
+        std::fs::write(&file, b"not an archive").unwrap();
+        assert!(read_export(&file, &digest).is_err());
     }
 
     #[test]

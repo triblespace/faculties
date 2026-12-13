@@ -1307,6 +1307,25 @@ opaque IDs and existing timestamps without changing the old ledger. It does not
 mark unseen events as presented or fabricate a historical `seen at` time. A
 partial legacy projection gives a partial, safely repeatable import.
 
+When one persona's zooid moves to another host, its receipts move with it in
+two halves, because each host's receipt root is private to that host's key.
+After the moving run has ended (that is the operator's check), on the old
+host: `orient export-receipts --persona SELECTOR FILE`. It refuses while an
+owner on this host holds the persona's owner lock or its delivery ledger
+(`--owner-dir`) holds an offered delivery, and writes the receipts that count
+for that persona here, each scoped to it: receipts naming nobody counted for
+every persona of the old key, and in the export they name only the moving one.
+Event ids, exact habit/due pairs and observation times are kept; a receipt of
+ambiguous shape is left out and counted. It prints the file's digest. Then, on
+the new host: `orient adopt-receipts --persona SELECTOR --digest HEX FILE`,
+with the digest carried separately from the old host. It refuses a file with
+another digest, and one holding anything but that persona's intrinsic
+receipts, and commits only what the root does not already hold. Nothing is
+baselined, so an event that arrived between stop and start is still news; a
+receipt the export could not read means a duplicate, never suppressed news.
+Repeating either half records nothing, and the reverse move is the same two
+commands the other way. Delivery ledgers and owner locks stay local.
+
 `cargo run --example orient_receipt_targets -- PUBLIC_KEY_HEX` prints that
 key's source and membership-target handles using the same descriptor constructors
 in memory. It needs no private key and does not read or change a pile; use the

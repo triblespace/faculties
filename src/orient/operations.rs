@@ -514,6 +514,35 @@ impl Orient {
             ))
         })
     }
+    /// The receipts that count for one persona on this host, scoped to it,
+    /// for [`Self::adopt_receipts`] on the host its zooid moves to. Refuses
+    /// while this host's delivery ledger under `owner_dir` holds an offered
+    /// delivery for the persona. Reads only; see `receipt_transfer`.
+    pub fn export_receipts(&self, persona: &str, owner_dir: &Path) -> Result<ReceiptExport> {
+        let pile_path = self.pile_path().to_owned();
+        self.storage.with_store(|pile, signer, runtime| {
+            runtime.block_on(receipt_transfer::export(
+                &self.storage,
+                pile,
+                signer,
+                persona,
+                Some((owner_dir, &pile_path)),
+            ))
+        })
+    }
+    /// Record an export's receipts for that same persona in this key's
+    /// receipt root. Never baselines; a repeat records nothing new.
+    pub fn adopt_receipts(&self, persona: &str, facts: &TribleSet) -> Result<ReceiptAdoption> {
+        self.storage.with_store(|pile, signer, runtime| {
+            runtime.block_on(receipt_transfer::adopt(
+                &self.storage,
+                pile,
+                signer,
+                persona,
+                facts,
+            ))
+        })
+    }
     /// One-shot wait. It returns after the first complete news report or timeout.
     /// No permanent process or competing observer is started by constructing Orient.
     pub fn wait(&self, persona: &str, options: &WaitOptions, out: &mut Out<'_>) -> Result<()> {

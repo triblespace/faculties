@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- `orient export-receipts` and `orient adopt-receipts` carry one persona's
+  receipts from one host's receipt root to another's when its zooid moves
+  (goal ad12ea7f, Astra's note 266ded83). Export refuses while an owner or an
+  offered delivery holds the persona on that host, scopes receipts that named
+  nobody to the moving persona only, leaves out ambiguous ones, and prints the
+  file's digest; adopt requires that digest and refuses anything but the
+  persona's intrinsic receipts, committing only what is new. Event ids and
+  exact habit/due pairs are kept, nothing is baselined, and the reverse move
+  works the same way.
+
 - Archive BM25 attachment upkeep prices distinct referenced text blobs before
   tokenizing them. Bounded upkeep can descend a small fact node that refers to
   large texts, rather than building its entire index in one allocation-heavy
