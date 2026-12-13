@@ -91,6 +91,17 @@ pub trait ScopedFaculty {
         Ok(None)
     }
 
+    /// Optional non-blocking pre-admission wait for a validated scoped `tools/call`.
+    fn prepare_pending(
+        &self,
+        grant: Id,
+        name: &str,
+        arguments: super::Bytes,
+    ) -> Result<Option<super::PendingWork<'_>>> {
+        let _ = (grant, name, arguments);
+        Ok(None)
+    }
+
     /// Execute a validated scoped `tools/call`.
     fn call(
         &self,
@@ -639,10 +650,7 @@ async fn handle_discord_live(State(state): State<Arc<HttpState>>, request: Reque
     response
 }
 
-async fn handle_discord_live_request(
-    state: Arc<HttpState>,
-    request: Request,
-) -> Response {
+async fn handle_discord_live_request(state: Arc<HttpState>, request: Request) -> Response {
     let Some(handler) = state.discord_live.clone() else {
         return error(StatusCode::NOT_FOUND, "discord-live bridge is not enabled");
     };
@@ -682,12 +690,20 @@ async fn handle_discord_live_request(
     }
     let body = match tokio::time::timeout(
         state.body_timeout,
-        to_bytes(request.into_body(), crate::discord::live_bridge::MAX_FRAME_BYTES),
+        to_bytes(
+            request.into_body(),
+            crate::discord::live_bridge::MAX_FRAME_BYTES,
+        ),
     )
     .await
     {
         Ok(Ok(bytes)) => anybytes::Bytes::from(bytes.to_vec()),
-        Ok(Err(_)) => return error(StatusCode::PAYLOAD_TOO_LARGE, "discord-live frame too large"),
+        Ok(Err(_)) => {
+            return error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "discord-live frame too large",
+            )
+        }
         Err(_) => return error(StatusCode::REQUEST_TIMEOUT, "request body timed out"),
     };
     match tokio::task::spawn_blocking(move || handler(body)).await {
@@ -818,7 +834,8 @@ async fn handle_request(state: Arc<HttpState>, request: Request) -> Response {
     // shortcut, even if they supply a node session ID.
     if principal == Principal::Node {
         if let Some(delivery) = &state.delivery {
-            if method == Method::GET && session.as_deref().is_some_and(|id| delivery.negotiated(id)) {
+            if method == Method::GET && session.as_deref().is_some_and(|id| delivery.negotiated(id))
+            {
                 if !accepts(headers, "text/event-stream") {
                     return error(
                         StatusCode::NOT_ACCEPTABLE,
@@ -1056,7 +1073,7 @@ impl<'a> Worker<'a> {
         session_id: Option<String>,
         principal: Principal,
         negotiated: Option<super::delivery::Binding>,
-        pending: Option<(&str, &str)>,
+        is_pending: impl Fn(&str, &str) -> bool,
     ) -> Dispatch<'a> {
         // Recheck scoped grant and exact binding after queueing, before any
         // session lookup, tools/list, tools/call, notification, or DELETE.
@@ -1112,8 +1129,11 @@ impl<'a> Worker<'a> {
                         Ok(super::Routed::Reply(response)) => rpc_response(response),
                         Ok(super::Routed::Cancel(request)) => return Dispatch::Cancel(id, request),
                         Ok(super::Routed::Call(call)) => {
-                            if pending == Some((id.as_str(), call.id.as_str())) {
-                                return Dispatch::Reply(error(StatusCode::CONFLICT, "request ID already waiting for input"));
+                            if is_pending(id.as_str(), call.id.as_str()) {
+                                return Dispatch::Reply(error(
+                                    StatusCode::CONFLICT,
+                                    "request ID already waiting for input",
+                                ));
                             }
                             match principal {
                                 Principal::Node => {
@@ -1201,10 +1221,7 @@ impl<'a> Worker<'a> {
             },
             Principal::Scoped(_) => {
                 let Some(scoped) = self.scoped else {
-                    return error(
-                        StatusCode::UNAUTHORIZED,
-                        "Hosted MCP grant is unavailable",
-                    );
+                    return error(StatusCode::UNAUTHORIZED, "Hosted MCP grant is unavailable");
                 };
                 match Server::with_limits(&[scoped.catalog()], self.limits) {
                     Ok(rpc) => rpc,
@@ -1762,7 +1779,8 @@ mod tests {
             body: &str,
         ) -> (u16, String, String) {
             let deadline = Some(Duration::from_secs(10));
-            let mut stream = std::net::TcpStream::connect_timeout(&addr, deadline.unwrap()).unwrap();
+            let mut stream =
+                std::net::TcpStream::connect_timeout(&addr, deadline.unwrap()).unwrap();
             stream.set_read_timeout(deadline).unwrap();
             stream.set_write_timeout(deadline).unwrap();
             let mut req = format!("{method} / HTTP/1.1\r\n");
@@ -1809,7 +1827,12 @@ mod tests {
                     },
                 ]
             }
-            fn call(&self, name: &str, _: super::super::Bytes, out: &mut crate::out::Out<'_>) -> Result<()> {
+            fn call(
+                &self,
+                name: &str,
+                _: super::super::Bytes,
+                out: &mut crate::out::Out<'_>,
+            ) -> Result<()> {
                 if name == "node_block" {
                     if let Some(tx) = &self.entered {
                         let _ = tx.send(());
@@ -1831,7 +1854,12 @@ mod tests {
                     input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
                 }]
             }
-            fn call(&self, _: &str, _: super::super::Bytes, _: &mut crate::out::Out<'_>) -> Result<()> {
+            fn call(
+                &self,
+                _: &str,
+                _: super::super::Bytes,
+                _: &mut crate::out::Out<'_>,
+            ) -> Result<()> {
                 bail!("catalog must not be called directly")
             }
         }
@@ -1981,7 +2009,10 @@ mod tests {
         let node_auth = format!("Authorization: Bearer {node_token}");
         let auth_a = format!("Authorization: Bearer {hosted_a}");
         let auth_b = format!("Authorization: Bearer {hosted_b}");
-        let deliv_hdr = format!("{}: {deliv_cred}", super::super::delivery::CREDENTIAL_HEADER);
+        let deliv_hdr = format!(
+            "{}: {deliv_cred}",
+            super::super::delivery::CREDENTIAL_HEADER
+        );
         let init_with_deliv = format!(
             r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-06-18","capabilities":{{"experimental":{{"{}":{{}}}}}},"clientInfo":{{"name":"t","version":"1"}}}}}}"#,
             super::super::delivery::CAPABILITY
@@ -2014,20 +2045,23 @@ mod tests {
 
         // Agy can send both frames before initialization. Neither creates a session.
         let discover = r#"{"jsonrpc":"2.0","id":10,"method":"server/discover","params":{}}"#;
-        let pre = |body: &str| raw_exchange("POST", addr, &[&host, &auth_a, JSON[0], JSON[1]], body);
+        let pre =
+            |body: &str| raw_exchange("POST", addr, &[&host, &auth_a, JSON[0], JSON[1]], body);
         let (status, head, body) = pre(discover);
         assert_eq!(status, 200);
         assert!(header_val(&head, "mcp-session-id").is_none());
         let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(reply["id"], 10);
         assert_eq!(reply["error"]["code"], -32601);
-        let (status, head, body) = pre(
-            r#"{"jsonrpc":"2.0","method":"notifications/roots/list_changed","params":{}}"#,
-        );
+        let (status, head, body) =
+            pre(r#"{"jsonrpc":"2.0","method":"notifications/roots/list_changed","params":{}}"#);
         assert_eq!(status, 202);
         assert!(header_val(&head, "mcp-session-id").is_none());
         assert!(body.is_empty());
-        assert_eq!(pre(r#"{"jsonrpc":"2.0","id":11,"method":"tools/list"}"#).0, 400);
+        assert_eq!(
+            pre(r#"{"jsonrpc":"2.0","id":11,"method":"tools/list"}"#).0,
+            400
+        );
 
         // 2. Hosted A initializes WITH delivery capability requested -> NO delivery negotiated.
         let (status, head, body) = raw_exchange(
@@ -2073,17 +2107,29 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"scoped_ping","arguments":{}}}"#,
         );
         assert_eq!(status, 200);
-        assert!(body.contains(&format!("scoped:{grant_a:x}:scoped_ping")), "{body}");
+        assert!(
+            body.contains(&format!("scoped:{grant_a:x}:scoped_ping")),
+            "{body}"
+        );
         assert_eq!(scoped_calls.load(Ordering::SeqCst), 1);
 
         // 5. Hosted A CANNOT enter delivery GET stream or confirm shortcut even with node_session + delivery cred!
         let (status, _, _) = raw_exchange(
             "GET",
             addr,
-            &[&host, &auth_a, &deliv_hdr, &node_sess_hdr, "Accept: text/event-stream"],
+            &[
+                &host,
+                &auth_a,
+                &deliv_hdr,
+                &node_sess_hdr,
+                "Accept: text/event-stream",
+            ],
             "",
         );
-        assert_eq!(status, 403, "hosted GET with node delivery session must be refused");
+        assert_eq!(
+            status, 403,
+            "hosted GET with node delivery session must be refused"
+        );
         let confirm_body = format!(
             r#"{{"jsonrpc":"2.0","id":4,"method":"{}","params":{{"delivery":"{:x}"}}}}"#,
             super::super::delivery::CONFIRM_METHOD,
@@ -2095,7 +2141,10 @@ mod tests {
             &[&host, &auth_a, &deliv_hdr, &node_sess_hdr, JSON[0], JSON[1]],
             &confirm_body,
         );
-        assert_eq!(status, 403, "hosted delivery confirm with node session must be refused");
+        assert_eq!(
+            status, 403,
+            "hosted delivery confirm with node session must be refused"
+        );
         assert_eq!(opens.load(Ordering::SeqCst), 0);
 
         // 6. Cross-principal pairing refused on POST (list/notification) and DELETE.
@@ -2104,15 +2153,33 @@ mod tests {
             r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
         ] {
             assert_eq!(
-                raw_exchange("POST", addr, &[&host, &auth_a, &node_sess_hdr, JSON[0], JSON[1]], body).0,
+                raw_exchange(
+                    "POST",
+                    addr,
+                    &[&host, &auth_a, &node_sess_hdr, JSON[0], JSON[1]],
+                    body
+                )
+                .0,
                 403
             );
             assert_eq!(
-                raw_exchange("POST", addr, &[&host, &node_auth, &sess_a_hdr, JSON[0], JSON[1]], body).0,
+                raw_exchange(
+                    "POST",
+                    addr,
+                    &[&host, &node_auth, &sess_a_hdr, JSON[0], JSON[1]],
+                    body
+                )
+                .0,
                 403
             );
             assert_eq!(
-                raw_exchange("POST", addr, &[&host, &auth_b, &sess_a_hdr, JSON[0], JSON[1]], body).0,
+                raw_exchange(
+                    "POST",
+                    addr,
+                    &[&host, &auth_b, &sess_a_hdr, JSON[0], JSON[1]],
+                    body
+                )
+                .0,
                 403
             );
         }
@@ -2185,7 +2252,8 @@ mod tests {
             401
         );
         // Grant B remains unaffected by Grant A's withdrawal!
-        let (status, head_b, _) = raw_exchange("POST", addr, &[&host, &auth_b, JSON[0], JSON[1]], INIT);
+        let (status, head_b, _) =
+            raw_exchange("POST", addr, &[&host, &auth_b, JSON[0], JSON[1]], INIT);
         assert_eq!(status, 200);
         let sess_b = header_val(&head_b, "mcp-session-id").unwrap();
         let sess_b_hdr = format!("Mcp-Session-Id: {sess_b}");
@@ -2206,7 +2274,10 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"scoped_ping","arguments":{}}}"#,
         );
         assert_eq!(status, 200);
-        assert!(body.contains(&format!("scoped:{grant_b:x}:scoped_ping")), "{body}");
+        assert!(
+            body.contains(&format!("scoped:{grant_b:x}:scoped_ping")),
+            "{body}"
+        );
 
         drop(stop);
         worker.join().unwrap();
@@ -2228,7 +2299,12 @@ mod tests {
                     input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
                 }]
             }
-            fn call(&self, _: &str, _: super::super::Bytes, _: &mut crate::out::Out<'_>) -> Result<()> {
+            fn call(
+                &self,
+                _: &str,
+                _: super::super::Bytes,
+                _: &mut crate::out::Out<'_>,
+            ) -> Result<()> {
                 bail!("unused")
             }
         }
@@ -2280,7 +2356,13 @@ mod tests {
                     }),
                 }))
             }
-            fn call(&self, _: Id, _: &str, _: super::super::Bytes, _: &mut crate::out::Out<'_>) -> Result<()> {
+            fn call(
+                &self,
+                _: Id,
+                _: &str,
+                _: super::super::Bytes,
+                _: &mut crate::out::Out<'_>,
+            ) -> Result<()> {
                 bail!("must take host input path")
             }
         }
@@ -2325,7 +2407,9 @@ mod tests {
 
         let req = |headers: &[&str], body: &str| -> (u16, String) {
             let mut stream = std::net::TcpStream::connect(addr).unwrap();
-            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
             let mut head = String::from("POST / HTTP/1.1\r\n");
             for h in headers {
                 head.push_str(h);
@@ -2367,8 +2451,292 @@ mod tests {
             &[&host, &bearer, &sess_hdr, JSON[0], JSON[1]],
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_file_tool","arguments":{}}}"#,
         );
-        assert_eq!(status, 401, "withdrawal during host-input wait must fail closed");
-        assert_eq!(finished.load(Ordering::SeqCst), 0, "finish closure must never run");
+        assert_eq!(
+            status, 401,
+            "withdrawal during host-input wait must fail closed"
+        );
+        assert_eq!(
+            finished.load(Ordering::SeqCst),
+            0,
+            "finish closure must never run"
+        );
+
+        drop(stop);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn scoped_pending_work_does_not_block_node_review_and_completes_on_release() {
+        let grant_id = *triblespace::core::id::genid();
+        let node_token = "node-secret-token-0123456789abcdef0123456789abcdef";
+        let hosted_token = "hosted-secret-token-fedcba9876543210fedcba9876543210";
+
+        struct StaticScopedAuth {
+            token: String,
+            grant: Id,
+        }
+        impl ScopedAuth for StaticScopedAuth {
+            fn authenticate(&self, bearer: &str) -> Option<Id> {
+                (bearer == self.token).then_some(self.grant)
+            }
+        }
+
+        struct PendingReviewState {
+            paused_started: std::sync::mpsc::SyncSender<()>,
+            release_tx: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<Result<()>>>>,
+            release_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<Result<()>>>>,
+            executed: AtomicUsize,
+        }
+
+        struct ReviewNodeFaculty {
+            state: Arc<PendingReviewState>,
+        }
+        impl Faculty for ReviewNodeFaculty {
+            fn tools(&self) -> &[super::super::Tool] {
+                &[super::super::Tool {
+                    name: "review_release",
+                    description: "release paused scoped tool",
+                    input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+                }]
+            }
+            fn call(
+                &self,
+                name: &str,
+                _: super::super::Bytes,
+                out: &mut crate::out::Out<'_>,
+            ) -> Result<()> {
+                assert_eq!(name, "review_release");
+                let tx = self
+                    .state
+                    .release_tx
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("release sender present");
+                tx.send(Ok(())).unwrap();
+                out.text("released")
+            }
+        }
+
+        struct ScopedActionCatalog;
+        impl Faculty for ScopedActionCatalog {
+            fn tools(&self) -> &[super::super::Tool] {
+                &[super::super::Tool {
+                    name: "effectful_op",
+                    description: "effectful tool gated by pending review",
+                    input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+                }]
+            }
+            fn call(
+                &self,
+                _: &str,
+                _: super::super::Bytes,
+                _: &mut crate::out::Out<'_>,
+            ) -> Result<()> {
+                bail!("unused")
+            }
+        }
+
+        struct GatedScoped {
+            catalog: ScopedActionCatalog,
+            state: Arc<PendingReviewState>,
+        }
+        impl ScopedFaculty for GatedScoped {
+            fn catalog(&self) -> &dyn Faculty {
+                &self.catalog
+            }
+            fn check(&self, _grant: Id) -> Result<()> {
+                Ok(())
+            }
+            fn prepare_pending(
+                &self,
+                _grant: Id,
+                name: &str,
+                _arguments: super::super::Bytes,
+            ) -> Result<Option<super::super::PendingWork<'_>>> {
+                if name != "effectful_op" {
+                    return Ok(None);
+                }
+                let rx = self
+                    .state
+                    .release_rx
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("release receiver present");
+                let started = self.state.paused_started.clone();
+                let state = self.state.clone();
+                Ok(Some(super::super::PendingWork {
+                    wait: Box::new(move |_cancelled| {
+                        let _ = started.send(());
+                        rx.recv_timeout(Duration::from_secs(5))
+                            .map_err(|_| anyhow::anyhow!("timed out awaiting review_release"))?
+                    }),
+                    finish: Box::new(move |out| {
+                        state.executed.fetch_add(1, Ordering::SeqCst);
+                        out.text("effectful_committed")
+                    }),
+                }))
+            }
+            fn call(
+                &self,
+                _grant: Id,
+                _name: &str,
+                _arguments: super::super::Bytes,
+                _out: &mut crate::out::Out<'_>,
+            ) -> Result<()> {
+                bail!("must pause via prepare_pending")
+            }
+        }
+
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let shared_state = Arc::new(PendingReviewState {
+            paused_started: started_tx,
+            release_tx: std::sync::Mutex::new(Some(release_tx)),
+            release_rx: std::sync::Mutex::new(Some(release_rx)),
+            executed: AtomicUsize::new(0),
+        });
+
+        let auth = Arc::new(StaticScopedAuth {
+            token: hosted_token.to_owned(),
+            grant: grant_id,
+        });
+        let config = Config::new(
+            SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
+            BearerToken::new(node_token).unwrap(),
+        )
+        .with_scoped_auth(auth);
+        let endpoint = Endpoint::bind(config).unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        let (stop, mut stopping) = tokio::sync::watch::channel(false);
+        let state_w = shared_state.clone();
+        let worker = std::thread::spawn(move || {
+            let node_review = ReviewNodeFaculty {
+                state: state_w.clone(),
+            };
+            let scoped = GatedScoped {
+                catalog: ScopedActionCatalog,
+                state: state_w,
+            };
+            endpoint
+                .serve_until_scoped(&[&node_review], &scoped, async move {
+                    let _ = stopping.changed().await;
+                })
+                .unwrap();
+        });
+
+        let req = move |headers: &[&str], body: &str| -> (u16, String) {
+            use std::io::Write as _;
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut head = String::from("POST / HTTP/1.1\r\n");
+            for h in headers {
+                head.push_str(h);
+                head.push_str("\r\n");
+            }
+            head.push_str(&format!(
+                "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ));
+            stream.write_all(head.as_bytes()).unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).unwrap();
+            let status: u16 = resp[9..12].parse().unwrap();
+            (status, resp)
+        };
+
+        let host = format!("Host: {addr}");
+        let hosted_bearer = format!("Authorization: Bearer {hosted_token}");
+        let node_bearer = format!("Authorization: Bearer {node_token}");
+
+        // Initialize hosted session and start the gated effectful call on another thread.
+        let (status, resp) = req(&[&host, &hosted_bearer, JSON[0], JSON[1]], INIT);
+        assert_eq!(status, 200);
+        let hosted_sess = resp
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("mcp-session-id")
+                    .then(|| v.trim().to_owned())
+            })
+            .unwrap();
+        let hosted_sess_hdr = format!("Mcp-Session-Id: {hosted_sess}");
+        assert_eq!(
+            req(
+                &[&host, &hosted_bearer, &hosted_sess_hdr, JSON[0], JSON[1]],
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            )
+            .0,
+            202
+        );
+
+        let host_c = host.clone();
+        let hosted_bearer_c = hosted_bearer.clone();
+        let hosted_sess_hdr_c = hosted_sess_hdr.clone();
+        let caller = std::thread::spawn(move || {
+            req(
+                &[
+                    &host_c,
+                    &hosted_bearer_c,
+                    &hosted_sess_hdr_c,
+                    JSON[0],
+                    JSON[1],
+                ],
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"effectful_op","arguments":{}}}"#,
+            )
+        });
+
+        // Wait until the scoped call is genuinely paused off-worker.
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("scoped call entered pending wait");
+        assert_eq!(
+            shared_state.executed.load(Ordering::SeqCst),
+            0,
+            "finish must not run while paused"
+        );
+
+        // Node principal calls review_release on the SAME HTTP endpoint while
+        // the scoped call is paused — proving the worker thread is unblocked!
+        let (status, resp) = req(&[&host, &node_bearer, JSON[0], JSON[1]], INIT);
+        assert_eq!(status, 200);
+        let node_sess = resp
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("mcp-session-id")
+                    .then(|| v.trim().to_owned())
+            })
+            .unwrap();
+        let node_sess_hdr = format!("Mcp-Session-Id: {node_sess}");
+        assert_eq!(
+            req(
+                &[&host, &node_bearer, &node_sess_hdr, JSON[0], JSON[1]],
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            )
+            .0,
+            202
+        );
+        let (rev_status, rev_body) = req(
+            &[&host, &node_bearer, &node_sess_hdr, JSON[0], JSON[1]],
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"review_release","arguments":{}}}"#,
+        );
+        assert_eq!(rev_status, 200);
+        assert!(
+            rev_body.contains("released"),
+            "unexpected review response: {rev_body}"
+        );
+
+        let (call_status, call_body) = caller.join().unwrap();
+        assert_eq!(call_status, 200);
+        assert!(
+            call_body.contains("effectful_committed"),
+            "unexpected released call response: {call_body}"
+        );
+        assert_eq!(shared_state.executed.load(Ordering::SeqCst), 1);
 
         drop(stop);
         worker.join().unwrap();
