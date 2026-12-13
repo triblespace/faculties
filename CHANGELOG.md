@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- `knowledge create`, `edit`, `import` and plans write `#link("wiki:…")` as
+  `#link("knowledge:…")`. Labels, bare mentions and raw text keep their bytes,
+  stored pages are not touched, and `wiki:` links keep working. `knowledge lint`
+  counts the pages that still link the old way; it neither fixes them nor fails.
+
 - Archive BM25 attachment upkeep prices distinct referenced text blobs before
   tokenizing them. Bounded upkeep can descend a small fact node that refers to
   large texts, rather than building its entire index in one allocation-heavy

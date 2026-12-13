@@ -413,11 +413,11 @@ fn links_name_the_pages_and_files_as_they_stood_and_resolve_after_replay() {
         })
         .unwrap();
     assert!(
-        home.contains(&format!("wiki:{:x}", ids["c3:guide"])),
+        home.contains(&format!("knowledge:{:x}", ids["c3:guide"])),
         "{home}"
     );
     assert!(
-        home.contains(&format!("wiki:{:x}", ids["c1:office"])),
+        home.contains(&format!("knowledge:{:x}", ids["c1:office"])),
         "{home}"
     );
     let hash = blake3::hash(FLOOR_PNG).to_hex().to_string();
