@@ -1,5 +1,5 @@
 //! Host CLI: device configuration, @ action chunks and filesystem exports.
-use super::device::{Action, Device, Gesture, Motion, Slept, DEFAULT_DAEMON, DEFAULT_PYTHON};
+use super::device::{Action, Device, Gesture, Motion, Slept, DEFAULT_DAEMON};
 use super::{presentation, Body};
 use crate::out::Out;
 use anyhow::{Context, Result};
@@ -29,9 +29,6 @@ pub struct Cli {
     /// Daemon base URL
     #[arg(long, env = "REACHY_DAEMON", default_value = DEFAULT_DAEMON)]
     daemon: String,
-    /// Python interpreter for the frame-grab shim (the reachy venv)
-    #[arg(long, env = "REACHY_PYTHON", default_value = DEFAULT_PYTHON)]
-    python: String,
     /// Soma base URL: the camera and its calibration, and the motors when
     /// Soma holds them.
     #[arg(long, global = true, env = "SOMA_URL", default_value = soma_client::DEFAULT_BASE)]
@@ -87,7 +84,7 @@ enum Command {
         /// Omit to read the latest intent instead.
         text: Option<String>,
     },
-    /// Capture one camera frame into the pile and return a handle. Stores the
+    /// Capture one frame of Soma's held camera into the pile and return a handle. Stores the
     /// proprioceptive pose alongside the frame so it can be grounded later.
     Look {
         /// Why you chose to remember this moment (the deliberate note).
@@ -147,7 +144,8 @@ enum Command {
     /// frame + the 9-real state vector + the touch channel. No resize, no
     /// normalize — the body stays dumb, the VLA owns preprocessing.
     Observe {
-        /// Where to write the frame PNG (default a temp path).
+        /// Where to write the frame, as Soma's camera encoded it (JPEG;
+        /// default a temp path).
         #[arg(long)]
         frame: Option<PathBuf>,
         /// Skip the camera frame (state + touch only — fast).
@@ -207,7 +205,7 @@ pub fn execute(cli: Cli, out: &mut Out<'_>) -> Result<()> {
         );
     }
     let soma = cli.soma.clone();
-    let device = Device::new(cli.daemon, cli.python).with_soma(cli.soma, cli.motion);
+    let device = Device::new(cli.daemon).with_soma(cli.soma, cli.motion);
     match cli.command {
         None => out.text(Cli::command().render_help().to_string()),
         Some(Command::Pose) => presentation::pose(&device.pose()?, out),
@@ -349,13 +347,24 @@ pub fn execute(cli: Cli, out: &mut Out<'_>) -> Result<()> {
         }
         Some(Command::Observe { frame, no_frame }) => {
             let observation = device.observe(!no_frame)?;
-            let (frame_path, dimensions) = if let Some(captured) = observation.frame {
-                let path = frame.unwrap_or_else(|| std::env::temp_dir().join("body_observe.png"));
+            let (frame_path, dimensions, mime) = if let Some(captured) = observation.frame {
+                let extension = if captured.mime == "image/png" {
+                    "png"
+                } else {
+                    "jpg"
+                };
+                let path = frame.unwrap_or_else(|| {
+                    std::env::temp_dir().join(format!("body_observe.{extension}"))
+                });
                 std::fs::write(&path, captured.bytes.as_ref())
                     .with_context(|| format!("write {}", path.display()))?;
-                (Some(path), [captured.width, captured.height])
+                (
+                    Some(path),
+                    [captured.width, captured.height],
+                    Some(captured.mime),
+                )
             } else {
-                (None, [0, 0])
+                (None, [0, 0], None)
             };
             // The 8th and 9th reals are the right and the left antenna (the
             // controller's order). The layout names below say l, r: they are
@@ -363,7 +372,7 @@ pub fn execute(cli: Cli, out: &mut Out<'_>) -> Result<()> {
             // mini_frankenmodel_realdesk), and renaming them is its own change.
             let value = serde_json::json!({
                 "t": presentation::format_time(observation.tai_ns), "frame": frame_path.map(|p|p.display().to_string()),
-                "frame_size": dimensions, "state": observation.state,
+                "frame_size": dimensions, "frame_mime": mime, "state": observation.state,
                 "state_layout": ["head_x_m","head_y_m","head_z_m","head_roll_rad","head_pitch_rad","head_yaw_rad","body_yaw_rad","antenna_l_rad","antenna_r_rad"],
                 "touch": observation.touch.map(|d|serde_json::json!({"doa_angle_rad":d["angle"].as_f64(),"doa_speech":d["speech_detected"].as_bool()})),
                 "raw":true,"note":"no resize/normalize — VLA owns preprocessing"

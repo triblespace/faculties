@@ -4,22 +4,19 @@
 //! ([`super::soma`], when Soma holds the motor bus). Which one is chosen once
 //! per process, at the first verb that needs it, by [`Motion`]: `auto` reads
 //! Soma's status and takes Soma only when it reports live motors, so the
-//! daemon path stays the default and the rollback. The camera for `look` and
-//! `observe` remains the original embedded Python/WebRTC island against the
-//! daemon; `feel` reads the daemon's audio direction. These operations are
-//! not registered with MCP.
+//! daemon path stays the default and the rollback. Frames for `look` and
+//! `observe` come from Soma's held camera whichever head moves: Soma took the
+//! camera from the daemon (its media release) and keeps it in both. `feel`
+//! reads the daemon's audio direction and head, so it answers only with the
+//! daemon's head. These operations are not registered with MCP.
 
 use super::soma::SomaHead;
 use super::{Body, CaptureInput, CaptureReceipt, Signal};
 use anybytes::Bytes;
 use anyhow::{bail, Context, Result};
-use std::path::PathBuf;
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_DAEMON: &str = "http://localhost:8000";
-pub const DEFAULT_PYTHON: &str = "python3";
-const FRAME_SHIM: &str = include_str!("../bin/body_frame.py");
 
 /// Which head moves.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
@@ -36,7 +33,6 @@ pub enum Motion {
 #[derive(Clone, Debug)]
 pub struct Device {
     daemon: String,
-    python: String,
     soma: String,
     motion: Motion,
     chosen: std::cell::OnceCell<Option<SomaHead>>,
@@ -70,6 +66,8 @@ pub struct PoseObservation {
 #[derive(Clone, Debug)]
 pub struct Frame {
     pub bytes: Bytes,
+    /// As the camera encoded it (Soma's held camera serves JPEG).
+    pub mime: String,
     pub width: u64,
     pub height: u64,
 }
@@ -202,10 +200,9 @@ pub enum ActionReceipt {
 
 impl Device {
     /// The daemon's head only; see [`Device::with_soma`].
-    pub fn new(daemon: String, python: String) -> Self {
+    pub fn new(daemon: String) -> Self {
         Self {
             daemon,
-            python,
             soma: soma_client::DEFAULT_BASE.to_owned(),
             motion: Motion::Daemon,
             chosen: std::cell::OnceCell::new(),
@@ -274,14 +271,34 @@ impl Device {
         Ok(())
     }
     pub fn feel(&self, duration: Duration) -> Result<Felt> {
+        if self.soma_head()?.is_some() {
+            bail!(
+                "feel reads the daemon's audio direction and head, and Soma holds the motors: \
+                 the robot's Soma build serves no audio direction (no hw-audio-direction), \
+                 so there is nothing to feel with until the daemon has the head again"
+            );
+        }
         let felt = feel_window(&self.daemon, duration);
         if felt.samples == 0 {
             bail!("felt nothing back from the daemon — is the Reachy Mini running?");
         }
         Ok(felt)
     }
+    /// The latest frame of Soma's held camera.
     pub fn frame(&self) -> Result<Frame> {
-        grab_frame(&self.python, &self.daemon)
+        use super::gaze::Eye;
+        let frame = super::gaze::SomaEye::new(&self.soma)?.frame()?;
+        let (width, height) = image::ImageReader::new(std::io::Cursor::new(frame.bytes.as_ref()))
+            .with_guessed_format()
+            .context("read the frame's format")?
+            .into_dimensions()
+            .with_context(|| format!("read the size of the {} frame from Soma", frame.mime))?;
+        Ok(Frame {
+            bytes: frame.bytes,
+            mime: frame.mime,
+            width: width.into(),
+            height: height.into(),
+        })
     }
     pub fn look(&self, body: &Body, note: Option<&str>) -> Result<CaptureReceipt> {
         let frame = self.frame()?;
@@ -293,7 +310,7 @@ impl Device {
         body.capture(&CaptureInput {
             signal: Signal::Vision {
                 bytes: frame.bytes,
-                mime: "image/png".into(),
+                mime: frame.mime,
                 width: frame.width,
                 height: frame.height,
             },
@@ -721,98 +738,9 @@ fn feel_window(daemon: &str, duration: Duration) -> Felt {
     }
 }
 
-/// Reserve an owned output file. No common shim path is overwritten: Python
-/// receives the embedded source directly, and this one reserved frame is removed
-/// on success or failure after its bytes have become resident.
-struct TemporaryFrame(PathBuf);
-impl Drop for TemporaryFrame {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-fn grab_frame(python: &str, daemon: &str) -> Result<Frame> {
-    let stamp = crate::clock::tai_nanoseconds_now()?;
-    let path = std::env::temp_dir().join(format!("body-frame-{}-{stamp}.png", std::process::id()));
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .context("reserve camera output")?;
-    drop(file);
-    let output_path = TemporaryFrame(path);
-    let mut child = Command::new(python)
-        .arg("-c")
-        .arg(FRAME_SHIM)
-        .arg(&output_path.0)
-        .arg(daemon)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .with_context(|| format!("run frame shim with {python}"))?;
-    let deadline = Instant::now() + Duration::from_secs(45);
-    loop {
-        if child.try_wait().context("poll frame shim")?.is_some() {
-            break;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("frame grab timed out after 45s (cold WebRTC negotiation stalled)");
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let output = child
-        .wait_with_output()
-        .context("collect frame shim output")?;
-    if !output.status.success() {
-        bail!(
-            "frame grab failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    let dims = String::from_utf8_lossy(&output.stdout);
-    let (width, height) = dims
-        .trim()
-        .split_once('x')
-        .and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)))
-        .filter(|(w, h)| *w > 0 && *h > 0)
-        .context("frame shim returned invalid dimensions")?;
-    let bytes = std::fs::read(&output_path.0)
-        .context("read camera frame")?
-        .into();
-    Ok(Frame {
-        bytes,
-        width,
-        height,
-    })
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use super::Device;
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
-
-    #[test]
-    fn frame_forwards_the_configured_daemon_to_the_camera_shim() {
-        let directory = tempfile::tempdir().unwrap();
-        let shim = directory.path().join("fake-python");
-        fs::write(
-            &shim,
-            b"#!/bin/sh\nprintf '%s' \"$4\" > \"$3\"\nprintf '2x1\\n'\n",
-        )
-        .unwrap();
-        let mut permissions = fs::metadata(&shim).unwrap().permissions();
-        permissions.set_mode(0o700);
-        fs::set_permissions(&shim, permissions).unwrap();
-
-        let daemon = "http://reachy.example:8123";
-        let frame = Device::new(daemon.into(), shim.to_string_lossy().into_owned())
-            .frame()
-            .unwrap();
-        assert_eq!((frame.width, frame.height), (2, 1));
-        assert_eq!(frame.bytes.as_ref(), daemon.as_bytes());
-    }
 
     /// The pose the gaze reads asks the daemon for the legs and the targets,
     /// and keeps them in the recorded state.
@@ -844,7 +772,7 @@ mod tests {
             .unwrap();
             request
         });
-        let device = Device::new(format!("http://{address}"), String::new());
+        let device = Device::new(format!("http://{address}"));
         let reading = Head::pose(&device).unwrap();
         let request = server.join().unwrap();
         let path = request.split_whitespace().nth(1).unwrap();
