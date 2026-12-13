@@ -7471,9 +7471,11 @@ async fn observe_wait(
     };
     let result = finish_wait_selection(result, settlement);
     match &result {
-        // A run-for deadline reached with a report still unsent is a
-        // deliberate stop the daemon maps to Ok, not a failed exit.
+        // A normal daemon stop can happen at delivery or on any short borrow,
+        // including the first health poll after the final sleep. Writing an
+        // exit through that same expired control would itself emit a warning.
         Err(error) if error.is::<super::delivery::DeliveryDeadline>() => {}
+        Err(error) if continuous && daemon_read_stopped(error, pile.read_control()) => {}
         Err(error) => {
             // Best effort, beside the unchanged error: peers learn why this
             // news path ended. Whether and how the observer exits is not
@@ -7483,6 +7485,21 @@ async fn observe_wait(
         Ok(_) => {}
     }
     result
+}
+
+/// Match the read interruptions handled by daemon_until. A nested selection
+/// failure remains an error even when its cause was an interruption.
+fn daemon_read_stopped(
+    error: &anyhow::Error,
+    control: Option<triblespace::core::repo::async_store::AcquiringReadControl>,
+) -> bool {
+    use triblespace::core::repo::async_store::AcquiringReadInterrupted;
+    next::is_deadline(error)
+        || (next::is_cancelled(error)
+            && matches!(
+                control.map(|c| c.check()),
+                Some(Err(AcquiringReadInterrupted::Cancelled))
+            ))
 }
 
 /// Diagnostic context for exactly one snapshot failure, never a combined
@@ -7562,6 +7579,24 @@ fn finish_wait_selection<T>(result: Result<T>, settlement: Result<()>) -> Result
 mod settlement_tests {
     use super::*;
     use triblespace::core::repo::async_store::AcquiringReadInterrupted;
+
+    #[test]
+    fn daemon_read_stop_excludes_unrequested_cancellation_and_failed_settlement() {
+        use triblespace::core::repo::async_store::AcquiringReadControl;
+        let control = AcquiringReadControl::new(Some(Instant::now()));
+        let deadline = anyhow::Error::from(control.check().unwrap_err());
+        assert!(daemon_read_stopped(&deadline, Some(control.clone())));
+        let cancelled = anyhow::Error::from(AcquiringReadInterrupted::Cancelled);
+        assert!(!daemon_read_stopped(&cancelled, Some(control.clone())));
+        control.cancel();
+        assert!(daemon_read_stopped(&cancelled, Some(control.clone())));
+        let failed = finish_wait_selection(Ok(()), Err(deadline)).unwrap_err();
+        assert!(!daemon_read_stopped(&failed, Some(control.clone())));
+        assert!(!daemon_read_stopped(
+            &anyhow!("write failed"),
+            Some(control)
+        ));
+    }
 
     #[test]
     fn nested_failure_survives_outer_cancellation_after_exact_join() {

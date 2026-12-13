@@ -699,9 +699,19 @@ fn publish(
     {
         bail!("this key is not admitted to WRITE the swarm-health collection");
     }
-    store
-        .commit(collection, signer, record)
-        .map_err(|error| anyhow!("commit news-path record: {error}"))?;
+    if let Err(error) = store.commit(collection, signer, record) {
+        use triblespace::core::collection::api::CollectionCommitError;
+        // A short borrow can stop between admission and the signed insert.
+        // Preserve the typed interruption for the observer's stop decision.
+        let (step, cause) = match error {
+            CollectionCommitError::DependencyPut(e) => ("store dependency", anyhow::Error::new(e)),
+            CollectionCommitError::RecordInsert(e) => ("insert record", anyhow::Error::new(e)),
+        };
+        if daemon_read_stopped(&cause, store.read_control()) {
+            return Err(cause);
+        }
+        return Err(cause.context(format!("commit news-path record: {step}")));
+    }
     Ok(())
 }
 
@@ -850,6 +860,7 @@ impl HealthSources {
                     }
                 }
             }
+            Err(error) if daemon_read_stopped(&error, pile.read_control()) => return Err(error),
             Err(error) => output.note(format!("news-path beat not recorded ({error:#})"))?,
         }
         Ok(())

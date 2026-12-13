@@ -298,7 +298,7 @@ fn text(parts: &[Part]) -> String {
         .iter()
         .map(|p| match p {
             Part::Text { text } => text.as_str(),
-            _ => panic!("text expected"),
+            _ => panic!("text expected, got {p:?}"),
         })
         .collect()
 }
@@ -321,7 +321,7 @@ fn daemon_keeps_observing_after_delivery_and_records_only_accepted_reports() {
             },
             &mut Out::new(&mut |part| {
                 let Part::Text { text } = &part else {
-                    panic!("text expected")
+                    panic!("text expected, got {part:?}")
                 };
                 assert!(text.starts_with("News: "), "not a delivery: {text}");
                 if second.is_none() {
