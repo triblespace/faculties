@@ -756,5 +756,85 @@ class DisposablePileEndToEndTests(unittest.TestCase):
             self.assertIn("gemini 7d bucket gemini-weekly", show_text.stdout)
 
 
+class ErlkonigOwnerRecordingTests(unittest.TestCase):
+    def test_build_record_command_for_erlkonig_owner_matches_mcp_schema(self) -> None:
+        obs = quota_collect.Observation(
+            provider="gemini",
+            account="a" * 64,
+            window_secs=18_000,
+            used_percent=22.5,
+            resets_at=1_796_018_000,
+            observed_at=1_796_000_000,
+            host="sky",
+            bucket="gemini-5h",
+        )
+        cmd = quota_collect.build_record_command(
+            obs,
+            quota_bin="/unused/quota",
+            erlkonig_bin="/usr/local/bin/erlkonig",
+            erlkonig_url="http://127.0.0.1:41773/",
+            erlkonig_data_dir="/var/lib/erlkonig",
+            erlkonig_workspace="6D29E58B8574725A7463847725AE6969",
+        )
+        self.assertEqual(
+            cmd[:9],
+            [
+                "/usr/local/bin/erlkonig",
+                "call",
+                "quota_record",
+                "--data-dir",
+                "/var/lib/erlkonig",
+                "--url",
+                "http://127.0.0.1:41773/",
+                "--workspace",
+                "6D29E58B8574725A7463847725AE6969",
+            ],
+        )
+        self.assertEqual(cmd[9], "--json")
+        payload = json.loads(cmd[10])
+        self.assertEqual(
+            payload,
+            {
+                "account": "a" * 64,
+                "bucket": "gemini-5h",
+                "host": "sky",
+                "observed_at": 1_796_000_000,
+                "provider": "gemini",
+                "resets_at": 1_796_018_000,
+                "used": 22.5,
+                "window_secs": 18_000,
+            },
+        )
+
+    def test_build_record_command_omits_null_bucket_and_refuses_incomplete_owner_args(self) -> None:
+        obs = quota_collect.Observation(
+            provider="codex",
+            account="b" * 64,
+            window_secs=604_800,
+            used_percent=40.0,
+            resets_at=1_796_604_800,
+            observed_at=1_796_000_000,
+            host="sky",
+            bucket=None,
+        )
+        cmd = quota_collect.build_record_command(
+            obs,
+            quota_bin="/unused/quota",
+            erlkonig_bin="/usr/local/bin/erlkonig",
+            erlkonig_url="http://127.0.0.1:41773/",
+            erlkonig_data_dir="/var/lib/erlkonig",
+            erlkonig_workspace="6D29E58B8574725A7463847725AE6969",
+        )
+        payload = json.loads(cmd[10])
+        self.assertNotIn("bucket", payload)
+        with self.assertRaises(ValueError):
+            quota_collect.build_record_command(
+                obs,
+                quota_bin="/unused/quota",
+                erlkonig_url="http://127.0.0.1:41773/",
+                erlkonig_data_dir="/var/lib/erlkonig",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

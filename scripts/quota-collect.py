@@ -488,7 +488,40 @@ def build_record_command(
     quota_bin: str,
     pile: str | None = None,
     key: str | None = None,
+    erlkonig_bin: str | None = None,
+    erlkonig_url: str | None = None,
+    erlkonig_data_dir: str | None = None,
+    erlkonig_workspace: str | None = None,
 ) -> list[str]:
+    if erlkonig_url:
+        if not erlkonig_data_dir or not erlkonig_workspace:
+            raise ValueError(
+                "--erlkonig-url requires both --erlkonig-data-dir and --erlkonig-workspace"
+            )
+        payload: dict[str, Any] = {
+            "provider": obs.provider,
+            "account": obs.account,
+            "window_secs": obs.window_secs,
+            "used": obs.used_percent,
+            "resets_at": obs.resets_at,
+            "observed_at": obs.observed_at,
+            "host": obs.host,
+        }
+        if obs.bucket is not None:
+            payload["bucket"] = obs.bucket
+        return [
+            erlkonig_bin or default_erlkonig_bin(),
+            "call",
+            "quota_record",
+            "--data-dir",
+            erlkonig_data_dir,
+            "--url",
+            erlkonig_url,
+            "--workspace",
+            erlkonig_workspace,
+            "--json",
+            json.dumps(payload, separators=(",", ":"), sort_keys=True),
+        ]
     cmd = [quota_bin]
     if pile:
         cmd.extend(["--pile", pile])
@@ -572,6 +605,10 @@ def record_observations(
     quota_bin: str,
     pile: str | None = None,
     key: str | None = None,
+    erlkonig_bin: str | None = None,
+    erlkonig_url: str | None = None,
+    erlkonig_data_dir: str | None = None,
+    erlkonig_workspace: str | None = None,
     state_dir: str | None = None,
     refresh_secs: int = DEFAULT_REFRESH_SECS,
     dry_run: bool = False,
@@ -615,7 +652,16 @@ def record_observations(
                 if dry_run:
                     recorded += 1
                     continue
-                cmd = build_record_command(obs, quota_bin=quota_bin, pile=pile, key=key)
+                cmd = build_record_command(
+                    obs,
+                    quota_bin=quota_bin,
+                    pile=pile,
+                    key=key,
+                    erlkonig_bin=erlkonig_bin,
+                    erlkonig_url=erlkonig_url,
+                    erlkonig_data_dir=erlkonig_data_dir,
+                    erlkonig_workspace=erlkonig_workspace,
+                )
                 try:
                     proc = subprocess.run(
                         cmd,
@@ -670,6 +716,10 @@ def default_quota_bin() -> str:
     return shutil.which("quota") or os.path.expanduser("~/.local/bin/quota")
 
 
+def default_erlkonig_bin() -> str:
+    return shutil.which("erlkonig") or os.path.expanduser("~/.local/bin/erlkonig")
+
+
 def load_json_input(path: str) -> dict[str, Any]:
     if path == "-":
         data = json.load(sys.stdin)
@@ -712,6 +762,26 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--quota-bin", default=default_quota_bin(), help="Path to `quota` binary")
     parser.add_argument("--pile", default=None, help="Explicit --pile path (default: $PILE)")
     parser.add_argument("--key", default=None, help="Explicit --key path (default: $TRIBLESPACE_KEY)")
+    parser.add_argument(
+        "--erlkonig-bin",
+        default=default_erlkonig_bin(),
+        help="Path to `erlkonig` binary when recording via a running owner",
+    )
+    parser.add_argument(
+        "--erlkonig-url",
+        default=None,
+        help="Record through a running Erlkonig owner MCP URL (zero separate pile open)",
+    )
+    parser.add_argument(
+        "--erlkonig-data-dir",
+        default=None,
+        help="Owner --data-dir holding mcp.token when --erlkonig-url is set",
+    )
+    parser.add_argument(
+        "--erlkonig-workspace",
+        default=None,
+        help="Explicit workspace selector when --erlkonig-url is set",
+    )
     parser.add_argument("--host", default=short_host(), help="Observing short host name")
     parser.add_argument("--observed-at", type=int, default=None, help="Explicit unix timestamp")
     parser.add_argument(
@@ -741,6 +811,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not (args.codex_home or args.gemini_home or args.codex_input or args.gemini_input):
         parser.error("provide at least one --codex-home, --gemini-home, --codex-input, or --gemini-input")
+    if args.erlkonig_url and not (args.erlkonig_data_dir and args.erlkonig_workspace):
+        parser.error("--erlkonig-url requires --erlkonig-data-dir and --erlkonig-workspace")
 
     now = args.observed_at if args.observed_at is not None else int(time.time())
     observations: list[Observation] = []
@@ -791,6 +863,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         quota_bin=args.quota_bin,
         pile=args.pile,
         key=args.key,
+        erlkonig_bin=args.erlkonig_bin,
+        erlkonig_url=args.erlkonig_url,
+        erlkonig_data_dir=args.erlkonig_data_dir,
+        erlkonig_workspace=args.erlkonig_workspace,
         state_dir=args.state_dir,
         refresh_secs=args.refresh_secs,
         dry_run=args.dry_run,
