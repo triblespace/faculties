@@ -47,7 +47,8 @@ pub(crate) trait FacultyAccess:
 
 impl FacultyAccess for FacultyStore {
     fn with_local<T>(&mut self, operation: impl FnOnce(&mut Pile) -> Result<T>) -> Result<T> {
-        operation(&mut self.store())
+        let shared = self.store().clone();
+        shared.with_pile(operation)
     }
 }
 
@@ -272,7 +273,10 @@ impl AsyncBlobStoreAcquire for BorrowedStore {
 
 impl FacultyAccess for BorrowedStore {
     fn with_local<T>(&mut self, operation: impl FnOnce(&mut Pile) -> Result<T>) -> Result<T> {
-        self.local(|store| operation(&mut store.store()))
+        self.local(|store| {
+            let shared = store.store().clone();
+            shared.with_pile(operation)
+        })
     }
 
     fn read_control(&self) -> Option<AcquiringReadControl> {

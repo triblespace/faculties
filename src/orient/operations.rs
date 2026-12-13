@@ -12679,8 +12679,10 @@ mod tests {
         // refuses construction from a wired peer, so the stall comes from
         // having nowhere to ask rather than from a dead wire.
         let mut pile: FacultyStore = FacultyStore::lazy(
-            crate::storage::open_pile_strict_as(&fixture.path, fixture.signer.verifying_key())
-                .unwrap(),
+            crate::storage::SharedPile::new(
+                crate::storage::open_pile_strict_as(&fixture.path, fixture.signer.verifying_key())
+                    .unwrap(),
+            ),
             fixture.signer.clone(),
             PeerConfig {
                 daemon: None,

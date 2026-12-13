@@ -529,7 +529,7 @@ fn worker_close_retires_session_while_ui_clones_keep_frozen_bytes() {
         .join()
         .unwrap()
         .unwrap();
-    assert!(ui_clone.shared.as_ref().unwrap().lock().unwrap().is_none());
+    assert!(ui_clone.shared.as_ref().unwrap().lock().unwrap().session.is_none());
     assert!(frozen.contains_blob(handle).unwrap());
     drop(ui_clone); // No Session remains for this thread to close.
     assert!(frozen.contains_blob(handle).unwrap());

@@ -97,7 +97,7 @@ pub type FactArchive = UnionArchive<OrderedUniverse>;
 /// The network host starts only when an explicitly requested blob is missing.
 /// Local writes remain available; foreground operations never serve the pile's
 /// resident inventory or activate collection replication.
-pub type FacultyStore = triblespace_net::peer::Leech<Pile>;
+pub type FacultyStore = triblespace_net::peer::Leech<SharedPile>;
 
 /// The live store's frozen observation with an async exact-blob reader.
 pub type FacultySnapshot = <FacultyStore as SnapshotSource>::Snapshot;
@@ -105,9 +105,11 @@ pub type FacultySnapshot = <FacultyStore as SnapshotSource>::Snapshot;
 pub use triblespace::core::repo::async_store::AcquiringReader;
 
 mod borrowed;
+mod shared_pile;
 #[cfg(test)]
 pub(crate) use borrowed::registration_test;
 pub(crate) use borrowed::{BorrowedStore, FacultyAccess};
+pub use shared_pile::{SharedPile, SharedPileAcquireError, SharedPileCloseError};
 
 /// Explicit application bindings from a faculty role to one exact descriptor.
 /// Roles are the schema IDs in [`crate::collection_names::table`], not names
@@ -145,7 +147,7 @@ pub struct Storage {
     workspace: Option<Arc<crate::workspace::Workspace>>,
     expected_signer: Option<VerifyingKey>,
     local_only: bool,
-    shared: Option<Arc<Mutex<Option<Session>>>>,
+    shared: Option<Arc<Mutex<SharedState>>>,
     protected_access: Option<Arc<ProtectedResolver>>,
 }
 
@@ -155,12 +157,39 @@ pub type ProtectedResolver = dyn Fn(&crate::secrets::protected::ProtectedAccess)
     + Send
     + Sync;
 
+enum Backing {
+    Owned,
+    Borrowed(Option<(SharedPile, VerifyingKey)>),
+}
+
+struct SharedState {
+    session: Option<Session>,
+    backing: Backing,
+}
+
+impl SharedState {
+    fn owned() -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
+            session: None,
+            backing: Backing::Owned,
+        }))
+    }
+
+    fn borrowed(shared_pile: SharedPile, host: VerifyingKey) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
+            session: None,
+            backing: Backing::Borrowed(Some((shared_pile, host))),
+        }))
+    }
+}
+
 struct Session {
     store: Option<FacultyStore>,
     runtime: Arc<tokio::runtime::Runtime>,
     /// The key the store was opened as. Constant for the session's life: the
     /// fold's host cannot change under an open store.
     host: VerifyingKey,
+    owns_pile: bool,
 }
 
 impl Session {
@@ -169,10 +198,15 @@ impl Session {
         let shutdown = store
             .shutdown_and_join()
             .context("stop shared faculty acquisition host");
-        finish_close(
-            shutdown,
-            store.close().context("close shared faculty store"),
-        )
+        if self.owns_pile {
+            finish_close(
+                shutdown,
+                store.close().context("close shared faculty store"),
+            )
+        } else {
+            drop(store.into_store());
+            shutdown
+        }
     }
 
     /// [`Self::close`], abandoning the pile's memory to process exit once its
@@ -183,10 +217,17 @@ impl Session {
         let shutdown = store
             .shutdown_and_join()
             .context("stop shared faculty acquisition host");
+        if !self.owns_pile {
+            drop(store.into_store());
+            return shutdown;
+        }
         let close = if shutdown.is_ok() {
-            store.into_store().close_for_process_exit()
+            store
+                .into_store()
+                .close_for_process_exit()
+                .map_err(anyhow::Error::from)
         } else {
-            store.close()
+            store.close().map_err(anyhow::Error::from)
         };
         finish_close(shutdown, close.context("close shared faculty store"))
     }
@@ -194,9 +235,14 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if let Some(store) = self.store.take() {
-            if let Err(error) = store.close() {
-                eprintln!("closing shared faculty store failed: {error}");
+        if let Some(mut store) = self.store.take() {
+            if self.owns_pile {
+                if let Err(error) = store.close() {
+                    eprintln!("closing shared faculty store failed: {error}");
+                }
+            } else {
+                let _ = store.shutdown_and_join();
+                drop(store.into_store());
             }
         }
     }
@@ -228,7 +274,7 @@ impl Storage {
             self.clone()
         } else {
             let mut retained = self.clone();
-            retained.shared = Some(Arc::new(Mutex::new(None)));
+            retained.shared = Some(SharedState::owned());
             retained
         }
     }
@@ -259,7 +305,7 @@ impl Storage {
             workspace: None,
             expected_signer: None,
             local_only: false,
-            shared: Some(Arc::new(Mutex::new(None))),
+            shared: Some(SharedState::owned()),
             protected_access: None,
         }
     }
@@ -282,9 +328,48 @@ impl Storage {
             workspace: None,
             expected_signer: None,
             local_only: false,
-            shared: Some(Arc::new(Mutex::new(None))),
+            shared: Some(SharedState::owned()),
             protected_access: None,
         }
+    }
+
+    /// Share an already-opened [`SharedPile`] owned by the host application.
+    /// Closing this storage stops its lazy acquisition host and releases its
+    /// [`SharedPile`] clone without closing the underlying [`Pile`], and
+    /// refuses any subsequent reopen.
+    pub fn shared_from_pile(
+        pile: PathBuf,
+        key: Option<PathBuf>,
+        daemon: Option<VerifyingKey>,
+        shared_pile: SharedPile,
+        host: VerifyingKey,
+    ) -> Self {
+        Self {
+            pile,
+            key,
+            daemon: Some(daemon),
+            collections: None,
+            workspace: None,
+            expected_signer: None,
+            local_only: false,
+            shared: Some(SharedState::borrowed(shared_pile, host)),
+            protected_access: None,
+        }
+    }
+
+    /// Resident-only storage borrowing an already-opened [`SharedPile`]: never
+    /// opens a second pile FD, never starts a network host, and releases its
+    /// [`SharedPile`] clone on [`Self::close`] without closing the underlying
+    /// [`Pile`].
+    pub fn shared_local_from_pile(
+        pile: PathBuf,
+        key: Option<PathBuf>,
+        shared_pile: SharedPile,
+        host: VerifyingKey,
+    ) -> Self {
+        let mut storage = Self::shared_from_pile(pile, key, None, shared_pile, host);
+        storage.local_only = true;
+        storage
     }
 
     pub fn path(&self) -> &Path {
@@ -317,10 +402,15 @@ impl Storage {
 
     fn open_owned_store(&self, host: VerifyingKey) -> Result<FacultyStore> {
         if self.local_only {
-            return Ok(FacultyStore::local(open_pile_strict_as(&self.pile, host)?));
+            return Ok(FacultyStore::local(SharedPile::new(open_pile_strict_as(
+                &self.pile, host,
+            )?)));
         }
         match self.daemon {
-            Some(daemon) => lazy_store(|| open_pile_strict_as(&self.pile, host), daemon),
+            Some(daemon) => lazy_store(
+                || open_pile_strict_as(&self.pile, host).map(SharedPile::new),
+                daemon,
+            ),
             None => open_store_as(&self.pile, host),
         }
     }
@@ -490,7 +580,7 @@ impl Storage {
             Pile::open_as_keyed(&self.pile, host)
                 .with_context(|| format!("open pile {}", self.pile.display()))?,
         )?;
-        let mut store = FacultyStore::local(pile);
+        let mut store = FacultyStore::local(SharedPile::new(pile));
         let result = operation(&mut store, &signer, &runtime);
         finish_close(result, store.close().context("close keyed faculty store"))
     }
@@ -665,13 +755,19 @@ impl Storage {
         }
         let storage = self.retained();
         let result = operation(&storage);
-        let session = storage
-            .shared
-            .as_ref()
-            .expect("a retained owner is shared")
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
+        let session = {
+            let mut state = storage
+                .shared
+                .as_ref()
+                .expect("a retained owner is shared")
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let session = state.session.take();
+            if let Backing::Borrowed(slot) = &mut state.backing {
+                slot.take();
+            }
+            session
+        };
         let close = match session {
             Some(session) => session.close_for_process_exit(),
             None => Ok(()),
@@ -703,20 +799,40 @@ impl Storage {
 
     fn with_session_guard<T>(
         &self,
-        mut session: std::sync::MutexGuard<'_, Option<Session>>,
+        mut state: std::sync::MutexGuard<'_, SharedState>,
         host: VerifyingKey,
         operation: impl FnOnce(&mut Session) -> Result<T>,
     ) -> Result<T> {
-        if session.is_none() {
+        if state.session.is_none() {
             let runtime = Arc::new(runtime()?);
-            let store = self.open_owned_store(host)?;
-            *session = Some(Session {
+            let (store, owns_pile) = match &state.backing {
+                Backing::Owned => (self.open_owned_store(host)?, true),
+                Backing::Borrowed(Some((shared_pile, expected_host))) => {
+                    anyhow::ensure!(
+                        *expected_host == host,
+                        "borrowed pile host key mismatch (opened as {}, requested {})",
+                        hex::encode(expected_host.as_bytes()),
+                        hex::encode(host.as_bytes()),
+                    );
+                    let store = if self.local_only {
+                        FacultyStore::local(shared_pile.clone())
+                    } else {
+                        lazy_store(|| Ok(shared_pile.clone()), self.daemon.flatten())?
+                    };
+                    (store, false)
+                }
+                Backing::Borrowed(None) => {
+                    anyhow::bail!("borrowed shared pile storage has already been closed");
+                }
+            };
+            state.session = Some(Session {
                 store: Some(store),
                 runtime,
                 host,
+                owns_pile,
             });
         }
-        let opened_as = session.as_ref().expect("initialized above").host;
+        let opened_as = state.session.as_ref().expect("initialized above").host;
         if opened_as != host {
             anyhow::bail!(
                 "the durable signing key changed while the shared faculty store was open \
@@ -729,9 +845,9 @@ impl Storage {
         // guard normally before resuming that panic so a failed handler does
         // not poison the connection for every later tool call.
         let result = catch_unwind(AssertUnwindSafe(|| {
-            operation(session.as_mut().expect("initialized above"))
+            operation(state.session.as_mut().expect("initialized above"))
         }));
-        drop(session);
+        drop(state);
         match result {
             Ok(result) => result,
             Err(panic) => resume_unwind(panic),
@@ -850,16 +966,17 @@ impl Storage {
         let signer = self.load_signer()?;
         if self.shared.is_some() {
             return self.with_session(signer.verifying_key(), |session| {
-                let mut pile = session.store.as_ref().expect("open store").store();
-                pile.refresh()
-                    .map_err(|error| pile_read_error(&self.pile, error))?;
-                self.validate_workspace_at(&mut *pile, signer.verifying_key())?;
-                let result = catch_unwind(AssertUnwindSafe(|| operation(&mut pile, &signer)));
-                drop(pile);
-                match result {
-                    Ok(result) => result,
-                    Err(panic) => resume_unwind(panic),
-                }
+                let shared = session.store.as_ref().expect("open store").store().clone();
+                shared.with_pile(|pile| {
+                    pile.refresh()
+                        .map_err(|error| pile_read_error(&self.pile, error))?;
+                    self.validate_workspace_at(pile, signer.verifying_key())?;
+                    let result = catch_unwind(AssertUnwindSafe(|| operation(pile, &signer)));
+                    match result {
+                        Ok(result) => result,
+                        Err(panic) => resume_unwind(panic),
+                    }
+                })
             });
         }
         let mut pile = open_pile_strict_as(&self.pile, signer.verifying_key())?;
@@ -877,10 +994,14 @@ impl Storage {
         };
         // A failed/panicking handler must not prevent shutdown from attempting
         // to close the owned file and report a persistence error.
-        let session = shared
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
+        let session = {
+            let mut state = shared.lock().unwrap_or_else(|error| error.into_inner());
+            let session = state.session.take();
+            if let Backing::Borrowed(slot) = &mut state.backing {
+                slot.take();
+            }
+            session
+        };
         match session {
             Some(session) => session.close(),
             None => Ok(()),
@@ -1071,7 +1192,7 @@ pub fn open_store(path: &Path) -> Result<FacultyStore> {
     let daemon = signing_key_file::load_existing(&signing_key_file::resolve_path(None, path))
         .ok()
         .map(|key| key.verifying_key());
-    lazy_store(|| open_pile_strict(path), daemon)
+    lazy_store(|| open_pile_strict(path).map(SharedPile::new), daemon)
 }
 
 /// [`open_store`] as `host`, the durable key the caller signs with: the fold
@@ -1079,7 +1200,10 @@ pub fn open_store(path: &Path) -> Result<FacultyStore> {
 /// carries are believed and its reads attach its own merges. The leech's
 /// first contact is the sync daemon that runs as `host`.
 pub fn open_store_as(path: &Path, host: VerifyingKey) -> Result<FacultyStore> {
-    lazy_store(|| open_pile_strict_as(path, host), Some(host))
+    lazy_store(
+        || open_pile_strict_as(path, host).map(SharedPile::new),
+        Some(host),
+    )
 }
 
 /// Wrap the pile `open` returns in the foreground leech, whose one first
@@ -1090,7 +1214,7 @@ pub fn open_store_as(path: &Path, host: VerifyingKey) -> Result<FacultyStore> {
 /// announces no providers. Its transport identity is a fresh key per process,
 /// separate from both the durable author and the daemon's endpoint.
 fn lazy_store(
-    open: impl FnOnce() -> Result<Pile>,
+    open: impl FnOnce() -> Result<SharedPile>,
     daemon: Option<VerifyingKey>,
 ) -> Result<FacultyStore> {
     use rand_core::RngCore;
@@ -2375,7 +2499,7 @@ mod tests {
                 Ok(storage.clone())
             })
             .unwrap();
-        assert!(owner.shared.as_ref().unwrap().lock().unwrap().is_none());
+        assert!(owner.shared.as_ref().unwrap().lock().unwrap().session.is_none());
         assert!(cli.shared.is_none());
     }
 
@@ -2396,7 +2520,7 @@ mod tests {
                     Ok((storage.clone(), handle))
                 })
                 .unwrap();
-            assert!(owner.shared.as_ref().unwrap().lock().unwrap().is_none());
+            assert!(owner.shared.as_ref().unwrap().lock().unwrap().session.is_none());
             handles.push(handle);
         }
         assert!(cli.shared.is_none());
