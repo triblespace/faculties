@@ -960,10 +960,13 @@ fn scored_hits(
         if let Some(word) = super::index::open_word(&loaded.memory.reader, source)? {
             super::index::score_attached_word(&word, &loaded.memory.facts, query)?
         } else {
+            // Every chunk, strictly, as before: a summary not here yet fails
+            // the search with its MissingBlob rather than leaving a hit out.
             crate::memory_cover::lexical_relevance_scores(
                 &loaded.memory.facts,
                 &loaded.memory.reader,
                 query,
+                &crate::memory_cover::all_chunk_ids(&loaded.memory.facts),
             )?
             .into_iter()
             .collect()
@@ -4301,6 +4304,7 @@ mod tests {
             &loaded.memory.facts,
             &loaded.memory.reader,
             "cobalt narwhal",
+            &crate::memory_cover::all_chunk_ids(&loaded.memory.facts),
         )
         .unwrap();
         assert!(scores.get(&matching).copied().unwrap_or_default() > 0.0);
