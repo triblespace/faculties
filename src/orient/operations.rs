@@ -12026,6 +12026,184 @@ mod tests {
         pile.close().unwrap();
     }
 
+    /// A receipt is readable through the stored receipt projection as soon as
+    /// its writer has committed it: the writer ensures its own derived views,
+    /// so no observer has to attach receipts before deciding what is new.
+    #[test]
+    fn a_receipt_is_in_the_stored_projection_once_its_writer_commits_it() {
+        test_block_on(async {
+            let fixture = TestPile::new();
+            let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+                .await
+                .unwrap();
+            let persona = id(101);
+            let event = id(102);
+            let news = News::Report {
+                recipient: persona,
+                text: "News: one delivery\n".to_owned(),
+                stream: "News: one delivery\n".to_owned(),
+                events: vec![event],
+            };
+            let mut output = Vec::new();
+            apply_news_to_writer(
+                &mut pile,
+                &fixture.signer,
+                persona,
+                false,
+                &news,
+                "",
+                &mut output,
+            )
+            .unwrap();
+            assert_eq!(output, b"News: one delivery\n");
+            // No upkeep of any kind between the write and this read.
+            let observation = observe_current_sources(&mut pile, &sources).unwrap();
+            let mut attention = AttentionView::default();
+            attention.insert(AttentionEvent::Message(event));
+            assert!(
+                attention
+                    .pending(observation.facts.presentations.view(), persona)
+                    .is_empty(),
+                "a delivered event must not repeat for want of a reader's upkeep",
+            );
+            assert!(observation
+                .facts
+                .presentations
+                .collection
+                .residual()
+                .is_empty());
+            pile.close().unwrap();
+        });
+    }
+
+    /// A wait reads stored views and does no upkeep. A message its writer
+    /// committed and ensured is delivered; one whose foundation no attachment
+    /// reaches yet (it arrived without its writer's ensure, as synced records
+    /// do until the host's maintainer attaches them) is named as unread beside
+    /// the report, and stays unattached: the wait published nothing for it.
+    #[test]
+    fn a_wait_delivers_stored_news_names_unread_input_and_does_no_upkeep() {
+        let fixture = TestPile::new();
+        let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
+        let sources = test_block_on(OrientSources::open(
+            &test_storage(),
+            &mut pile,
+            &fixture.signer,
+            false,
+        ))
+        .unwrap();
+        let reader = id(103);
+        let sender = id(104);
+        for (person, label) in [(reader, "stored-reader"), (sender, "stored-sender")] {
+            let (fragment, _, _) = relations::person_fragment(
+                person,
+                crate::relations::ProfileInput {
+                    label: label.to_owned(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            pile.commit(sources.relations.source, &fixture.signer, fragment)
+                .unwrap();
+        }
+        test_block_on(crate::storage::ensure_downstream(
+            &mut pile,
+            sources.relations.source,
+            &fixture.signer,
+        ))
+        .unwrap();
+        // Written as a writer writes: commit, then ensure its derived views.
+        let (written, written_event) = message::message_fragment(
+            sender,
+            &message::Recipient::Person(reader),
+            "written and ensured by its writer",
+            clock::point_now().unwrap(),
+        );
+        pile.commit(sources.messages.source, &fixture.signer, written)
+            .unwrap();
+        test_block_on(crate::storage::ensure_downstream(
+            &mut pile,
+            sources.messages.source,
+            &fixture.signer,
+        ))
+        .unwrap();
+        // Committed after that ensure and never attached: what a host holds
+        // between a synced record's arrival and its maintainer's next pass.
+        let (lagging, lagging_event) = message::message_fragment(
+            sender,
+            &message::Recipient::Person(reader),
+            "arrived but not attached yet",
+            clock::point_now().unwrap(),
+        );
+        pile.commit(sources.messages.source, &fixture.signer, lagging)
+            .unwrap();
+        let unattached = |pile: &mut FacultyStore| {
+            pile.snapshot()
+                .unwrap()
+                .attached(sources.messages.rank9)
+                .unwrap()
+                .residual()
+                .len()
+        };
+        assert_eq!(unattached(&mut pile), 1);
+
+        let options = WaitOptions {
+            timeout: Some(Duration::from_secs(3)),
+            poll_interval: Duration::from_millis(50),
+            form: NewsForm::Report,
+            evaluate_habits: true,
+            habit_root: None,
+        };
+        let mut text = String::new();
+        let mut notes = Vec::new();
+        let mut emit = |part| {
+            match part {
+                crate::out::Part::Text { text: part } => text.push_str(&part),
+                crate::out::Part::Note { text } => notes.push(text),
+                other => bail!("unexpected part {other:?}"),
+            }
+            Ok(())
+        };
+        runtime().unwrap().block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                cmd_wait(
+                    &test_storage(),
+                    &mut pile,
+                    &fixture.signer,
+                    &habits::ConditionPlace::ambient(&fixture.path),
+                    Some("stored-reader"),
+                    &options,
+                    Duration::from_secs(180),
+                    None,
+                    &mut Out::new(&mut emit),
+                ),
+            )
+            .await
+            .expect("wait honors its timeout")
+            .unwrap();
+        });
+        assert!(
+            text.contains(&fmt_short_id(written_event)),
+            "the ensured message is delivered: {text}"
+        );
+        assert!(
+            !text.contains(&fmt_short_id(lagging_event)),
+            "an unattached message is not read from its raw bytes: {text}"
+        );
+        assert!(
+            notes.iter().any(|note| note.contains("Message")),
+            "the unread Message foundation is named beside the report: {notes:?}"
+        );
+        assert_eq!(
+            unattached(&mut pile),
+            1,
+            "the wait attached nothing: readers do no upkeep"
+        );
+        pile.close().unwrap();
+    }
+
     #[test]
     fn a_stream_item_is_exactly_one_line() {
         let mut out = String::new();
