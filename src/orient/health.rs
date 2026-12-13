@@ -3872,7 +3872,10 @@ mod tests {
             .record(at(2.0), [condition(State::Stalled, true)])
             .unwrap();
         let second_id = second.root().unwrap();
-        f.publish(second);
+        // Arrived, not yet attached by this host's maintainer.
+        f.store
+            .commit(f.sources.health.source, &f.signer, second)
+            .unwrap();
 
         let reader_key = SigningKey::from_bytes(&[73; 32]);
         // Keep receipt publication local while health and Relations are
@@ -3883,7 +3886,7 @@ mod tests {
         };
         let before = f.store.snapshot().unwrap();
         let records: Vec<_> = before.records().unwrap().map(Result::unwrap).collect();
-        let observed = f.sources.observe(&mut f.store, &reader_key).unwrap();
+        let observed = f.sources.observe(&mut f.store).unwrap();
         let reports = find!(
             report: Id,
             pattern!(observed.facts.view(), [{ ?report @ metadata::tag: &schema::KIND_REPORT }])
@@ -3922,7 +3925,7 @@ mod tests {
     }
 
     #[test]
-    fn health_reads_with_write_authority_maintain_before_observing() {
+    fn health_reads_see_reports_once_the_host_maintainer_attaches_them() {
         let mut f = Fixture::new();
         let mut recorder = Recorder::new(f.signer.verifying_key());
         let first = recorder
@@ -4013,8 +4016,8 @@ mod tests {
             .unwrap()
             .cover()
             .clone();
-        // A raw receipt does not yet suppress an event. Ordinary observation
-        // performs the host's admitted upkeep before deciding delivery.
+        // A raw receipt does not yet suppress an event. Once the host's
+        // maintainer has attached it, the read decides against it.
         let lagging = f.sources.at(before, clock::now().unwrap()).unwrap();
         assert!(events
             .iter()
@@ -4024,7 +4027,7 @@ mod tests {
             lagging.news(persona, &lagging.report()),
             News::Report { .. }
         ));
-        let ready = f.sources.observe(&mut f.store, &reader_key).unwrap();
+        let ready = f.observe().unwrap();
         assert!(events
             .iter()
             .all(|event| ready.presentations.contains(*event)));
