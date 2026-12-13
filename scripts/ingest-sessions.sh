@@ -37,10 +37,9 @@
 # whose sessions were already imported from a copy, re-reading all of them would
 # only cost hours, and that is a decision, not a default.
 #
-# On a GB10 it takes the box lock (mary/scripts/gb10-lock.sh beside this
-# checkout, or $GB10_LOCK) and exits 3 when
-# the box is busy; the habit then stays due. It needs PILE and the window's
-# usual collection environment, as every faculty call does.
+# It needs PILE and the window's usual collection environment, as every
+# faculty call does. It is a CPU import and takes no GB10 lock (13 Dec 2026,
+# goal e0eda1b2: it used to take the box lock and exit 3 while a GPU job held it).
 set -uo pipefail
 
 STATE=${XDG_STATE_HOME:-$HOME/.local/state}/faculties
@@ -59,7 +58,6 @@ for d in "$HOME"/.codex*/sessions ${CODEX_HOME:+"$CODEX_HOME/sessions"}; do
   [ -d "$d" ] || continue
   case " ${CODEX_ROOTS[*]-} " in *" $d "*) ;; *) CODEX_ROOTS+=("$d") ;; esac
 done
-LOCK=${GB10_LOCK:-$(cd "$(dirname "$0")/../.." 2>/dev/null && pwd)/mary/scripts/gb10-lock.sh}
 HOST=$(hostname -s)
 CHUNK=300
 CHUNK_BYTES=1000000000
@@ -100,11 +98,6 @@ fi
 [ -n "${PILE:-}" ] || { echo "ingest-sessions: PILE is not set" >&2; exit 2; }
 command -v archive >/dev/null || { echo "ingest-sessions: the archive faculty is not on PATH" >&2; exit 2; }
 
-if [ -x "$LOCK" ]; then
-  "$LOCK" take "$HOST" "ingest-sessions-$HOST" >/dev/null || { echo "ingest-sessions: $HOST is busy (box lock held); try later" >&2; exit 3; }
-  trap '"$LOCK" release "$HOST" "ingest-sessions-$HOST" >/dev/null' EXIT
-fi
-
 mkdir -p "$STATE"
 START=$STATE/ingest-sessions.start
 touch "$START"
@@ -112,7 +105,7 @@ t0=$(date +%s)
 pile0=$(size "$PILE")
 files=0 bytes=0 pieces=0 commits=0 recovered=0 unreadable=0
 OUT=$(mktemp) ERR=$(mktemp)
-trap 'rm -f "$OUT" "$ERR"; [ -x "$LOCK" ] && "$LOCK" release "$HOST" "ingest-sessions-$HOST" >/dev/null' EXIT
+trap 'rm -f "$OUT" "$ERR"' EXIT
 
 # One importer process per chunk of at most CHUNK paths and CHUNK_BYTES bytes.
 run_chunk() {

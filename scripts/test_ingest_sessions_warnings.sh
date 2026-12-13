@@ -24,7 +24,7 @@ run() {   # run DAMAGED(0|1) -> prints the wrapper's output, returns its status
     echo 'echo "Archive collection: 1 piece(s) in 2 COMMIT(s), 100 bytes appended to the pile"'
   } > "$T/bin/archive"
   chmod +x "$T/bin/archive"; : > "$T/pile"
-  env -i HOME="$T/home" PATH="$T/bin:/usr/bin:/bin" XDG_STATE_HOME="$T/state" PILE="$T/pile" GB10_LOCK=/nonexistent bash "$SCRIPT" 2>&1
+  env -i HOME="$T/home" PATH="$T/bin:/usr/bin:/bin" XDG_STATE_HOME="$T/state" PILE="$T/pile" bash "$SCRIPT" 2>&1
   local rc=$?; rm -rf "$T"; return $rc
 }
 check() { echo "$OUT" | grep -qE "$1" || { echo "FAIL ($2): $3"; fail=1; }; }
