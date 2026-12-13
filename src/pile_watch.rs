@@ -112,15 +112,42 @@ pub fn run_until_replaced_serving(
     bound: &BackingIdentity,
     poll: Duration,
     tick: Duration,
+    pass: impl FnMut() -> Result<Option<Instant>>,
+    between: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    run_until_stopped_or_replaced_serving(path, bound, poll, tick, pass, between, |duration| {
+        if !duration.is_zero() {
+            std::thread::sleep(duration);
+        }
+        false
+    })
+}
+
+/// [`run_until_replaced_serving`] with an explicit cooperative stop check.
+/// `wait_or_stop` sleeps up to the given duration and returns `true` when the
+/// caller asked the loop to stop; returning `true` exits cleanly (`Ok(())`)
+/// without running another pass or `between` step.
+pub fn run_until_stopped_or_replaced_serving(
+    path: &Path,
+    bound: &BackingIdentity,
+    poll: Duration,
+    tick: Duration,
     mut pass: impl FnMut() -> Result<Option<Instant>>,
     mut between: impl FnMut() -> Result<()>,
+    mut wait_or_stop: impl FnMut(Duration) -> bool,
 ) -> Result<()> {
     let tick = tick.min(poll);
     loop {
+        if wait_or_stop(Duration::ZERO) {
+            return Ok(());
+        }
         let Some(seen) = bound.observe(path)? else {
             return Ok(());
         };
         let due = pass()?;
+        if wait_or_stop(Duration::ZERO) {
+            return Ok(());
+        }
         let mut look = Instant::now() + poll;
         let Some(mut served) = bound.observe(path)? else {
             return Ok(());
@@ -132,7 +159,9 @@ pub fn run_until_replaced_serving(
             if let Some(due) = due {
                 until = until.min(due);
             }
-            std::thread::sleep(until.saturating_duration_since(now));
+            if wait_or_stop(until.saturating_duration_since(now)) {
+                return Ok(());
+            }
             let Some(bytes) = bound.observe(path)? else {
                 return Ok(());
             };

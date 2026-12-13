@@ -480,6 +480,7 @@ fn spawn_settles_an_adapter_refusal_as_a_failed_run_without_a_message() {
         local_memory_max: None,
         codex_models: None,
         claude_projects: None,
+        hosted_mcp: None,
     };
     let launcher = Arc::new(FakeLauncher::default());
     let spawn = Spawn::new(storage.clone(), launch)
@@ -1465,6 +1466,7 @@ impl LocalSpawn {
             local_memory_max: None,
             codex_models: None,
             claude_projects: None,
+            hosted_mcp: None,
         };
         let launcher = Arc::new(FakeLauncher::default());
         let spawn = Spawn::new(storage.clone(), launch)
