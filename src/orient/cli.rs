@@ -287,18 +287,27 @@ enum Command {
     /// refuses while an owner here holds the persona's owner lock, or its
     /// delivery ledger here holds an offered delivery.
     /// Receipts naming nobody counted for every persona here; in the export
-    /// they name only this one. Reads only: nothing here changes, and no
-    /// unseen event is marked. FILE is a SimpleArchive and must not exist.
+    /// they name only this one. No receipt here changes and no unseen event
+    /// is marked; it may bring the receipt projection forward and creates the
+    /// owner lock file if it was missing. FILE is a SimpleArchive and must
+    /// not exist.
     ExportReceipts {
         /// The moving persona (Relations label or 32-char hex ID). Required
         /// explicitly; PERSONA and the top-level --persona do not supply it.
         #[arg(long, value_name = "SELECTOR")]
         persona: String,
-        /// Directory of this host's per-persona owner lock and delivery ledger
-        /// (default $XDG_STATE_HOME/orient, else ~/.local/state/orient).
-        #[arg(long, env = "TRIBLESPACE_ORIENT_OWNER_DIR", value_name = "DIR")]
-        owner_dir: Option<PathBuf>,
-        /// Where to write the export.
+        /// The directory where this host's owner of the persona keeps its
+        /// owner lock and delivery ledger; it must exist. For an Erlkönig
+        /// node, `<data-dir>/orient` of that node. Required explicitly: a
+        /// default or mistyped directory holds no lock and no ledger.
+        #[arg(long, value_name = "DIR")]
+        owner_dir: PathBuf,
+        /// The persona has no delivery ledger in --owner-dir because no
+        /// claimed owner on this host ever delivered for it. Without this, a
+        /// missing ledger is refused.
+        #[arg(long)]
+        no_delivery_ledger: bool,
+        /// Where to write the export (created with mode 0600).
         file: PathBuf,
     },
     /// Record an `export-receipts` FILE for the same persona in this key's
@@ -642,13 +651,15 @@ pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
         Command::ExportReceipts {
             persona,
             owner_dir,
+            no_delivery_ledger,
             file,
         } => {
-            let owner_dir = match owner_dir {
-                Some(dir) => dir,
-                None => super::delivery::default_owner_dir()?,
-            };
-            let export = orient.export_receipts(&persona, &owner_dir)?;
+            out.line(format!(
+                "Checking the owner lock and delivery ledger in {} for pile {}.",
+                owner_dir.display(),
+                orient.pile_path().display()
+            ))?;
+            let export = orient.export_receipts(&persona, &owner_dir, !no_delivery_ledger)?;
             let digest = write_new(&file, &export.facts)?;
             if let Some(lag) = &export.lag {
                 out.line(format!(
@@ -689,6 +700,12 @@ pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
         } => {
             let facts = read_export(&file, &digest)?;
             let adopted = orient.adopt_receipts(&persona, &facts)?;
+            if adopted.events + adopted.due == 0 {
+                out.line(format!(
+                    "Warning: {} holds no receipts. Nothing was recorded, and {persona} will be shown its old news again here.",
+                    file.display()
+                ))?;
+            }
             out.line(format!(
                 "Adopted {} event and {} due receipt(s) for {persona} from {}: {} added to this key's receipt root, {} already there.",
                 adopted.events,
@@ -802,9 +819,12 @@ fn write_new(file: &std::path::Path, facts: &triblespace::prelude::TribleSet) ->
     use std::io::Write;
     use triblespace::core::blob::{encodings::simplearchive::SimpleArchive, Blob, IntoBlob};
     let blob: Blob<SimpleArchive> = facts.clone().to_blob();
-    let mut handle = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // Private from the start, whatever the caller's umask.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut handle = options
         .open(file)
         .with_context(|| format!("create receipt export {}", file.display()))?;
     handle
@@ -1245,7 +1265,7 @@ mod tests {
     #[test]
     fn receipt_moves_require_their_own_explicit_persona() {
         for command in [
-            vec!["export-receipts", "moved.receipts"],
+            vec!["export-receipts", "--owner-dir", "owners", "moved.receipts"],
             vec!["adopt-receipts", "--digest", "00", "moved.receipts"],
         ] {
             let mut args = vec![
@@ -1264,6 +1284,21 @@ mod tests {
                 clap::error::ErrorKind::MissingRequiredArgument
             );
         }
+        let no_owner_dir = Cli::try_parse_from([
+            "orient",
+            "--pile",
+            "unused.pile",
+            "export-receipts",
+            "--persona",
+            "mover",
+            "moved.receipts",
+        ])
+        .err()
+        .expect("the owner directory is never defaulted");
+        assert_eq!(
+            no_owner_dir.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
         let cli = Cli::try_parse_from([
             "orient",
             "--pile",
@@ -1278,8 +1313,10 @@ mod tests {
         .unwrap();
         assert!(matches!(
             cli.command,
-            Some(Command::ExportReceipts { persona, owner_dir: Some(_), file })
-                if persona == "mover" && file == std::path::Path::new("moved.receipts")
+            Some(Command::ExportReceipts { persona, owner_dir, no_delivery_ledger: false, file })
+                if persona == "mover"
+                    && owner_dir == std::path::Path::new("owners")
+                    && file == std::path::Path::new("moved.receipts")
         ));
     }
 
@@ -1296,6 +1333,14 @@ mod tests {
         ));
         assert!(!facts.is_empty());
         let digest = write_new(&file, &facts).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         assert_eq!(read_export(&file, &digest).unwrap(), facts);
         assert_eq!(read_export(&file, &digest.to_uppercase()).unwrap(), facts);
         let tag = Id::new([5; 16]).unwrap();

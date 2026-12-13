@@ -1310,11 +1310,19 @@ partial legacy projection gives a partial, safely repeatable import.
 When one persona's zooid moves to another host, its receipts move with it in
 two halves, because each host's receipt root is private to that host's key.
 After the moving run has ended (that is the operator's check), on the old
-host: `orient export-receipts --persona SELECTOR FILE`. It refuses while an
-owner on this host holds the persona's owner lock or its delivery ledger
-(`--owner-dir`) holds an offered delivery, and writes the receipts that count
-for that persona here, each scoped to it: receipts naming nobody counted for
+host: `orient export-receipts --persona SELECTOR --owner-dir DIR FILE`, where
+DIR is the existing directory in which that host's owner of the persona keeps
+its owner lock and delivery ledger (for an Erlkönig node, `<data-dir>/orient`;
+there is no default, because a wrong directory holds nothing and would pass),
+and `--pile` names the pile that owner keys them on (it prints both).
+It refuses while an owner there holds the persona's owner lock or its delivery
+ledger holds an offered delivery, and when the persona has no ledger there
+unless `--no-delivery-ledger` says no claimed owner on this host ever
+delivered for it. It writes the receipts that count for that persona here,
+each scoped to it, to FILE with mode 0600: receipts naming nobody counted for
 every persona of the old key, and in the export they name only the moving one.
+No receipt changes on the old host; the export may bring its receipt
+projection forward and creates the owner lock file if it was missing.
 Event ids, exact habit/due pairs and observation times are kept; a receipt of
 ambiguous shape is left out and counted. It prints the file's digest. Then, on
 the new host: `orient adopt-receipts --persona SELECTOR --digest HEX FILE`,

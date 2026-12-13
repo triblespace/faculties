@@ -21,8 +21,10 @@
 //!   scoped to the moving persona, so in the new root it speaks for nobody
 //!   else. Event ids and exact (habit, due_at) pairs are kept, with every
 //!   observation time. A receipt whose shape is ambiguous (several events,
-//!   several habits or instants, an event and a habit) is left out and
-//!   counted: it can only cost a duplicate.
+//!   several habits or instants, an event and a habit, or other personas
+//!   beside this one) is left out and counted: it can only cost a duplicate.
+//!   No receipt changes on this host; the export may bring the receipt
+//!   projection forward and creates the owner lock file if it was missing.
 //! - [`adopt`] on the new host. Every subject in the archive must be one
 //!   intrinsic receipt for exactly this persona, of exactly one shape, with
 //!   nothing but observation times beside it; otherwise nothing is adopted.
@@ -50,8 +52,9 @@ pub struct ReceiptExport {
     pub due: usize,
     /// Source receipts that named nobody and are now scoped to `persona`.
     pub unscoped: usize,
-    /// Receipts that counted for `persona` but whose shape was ambiguous, left
-    /// out: their events may be shown again after the move.
+    /// Receipts that counted for `persona` but were ambiguous (several events,
+    /// habits or instants, or several personas besides it), left out: their
+    /// events may be shown again after the move.
     pub ambiguous: usize,
     /// Why the receipt projection could not be brought forward, if it could
     /// not: receipts committed since its last upkeep are then left out, and
@@ -132,26 +135,32 @@ fn receipt_entity(persona: Id, shape: Shape) -> Fragment {
     }
 }
 
+/// Where this host's owner of a persona keeps its lock and delivery ledger,
+/// for [`export`] to check. Named explicitly: a default or mistyped directory
+/// holds no lock and no ledger, and would let an export pass beside an active
+/// delivery (Astra's review of 57747b1d).
+pub struct OwnerCheck<'a> {
+    /// The owner directory, which must exist. For an Erlkönig node it is
+    /// `<data-dir>/orient` of the node that delivered for the persona.
+    pub owner_dir: &'a Path,
+    /// The pile path the owner keys its lock and ledger on.
+    pub pile: &'a Path,
+    /// Refuse when the persona has no delivery ledger there. Only a persona
+    /// no claimed owner on this host ever delivered for has none.
+    pub ledger_required: bool,
+}
+
 pub(super) async fn export(
     routing: &Storage,
     pile: &mut FacultyStore,
     signer: &SigningKey,
     persona: &str,
-    ledger: Option<(&Path, &Path)>,
+    owner: Option<OwnerCheck<'_>>,
 ) -> Result<ReceiptExport> {
     let persona = resolve(routing, pile, signer, persona).await?;
     // Held for the export: no owner here delivers for this persona meanwhile.
-    let _owner = match ledger {
-        Some((owner_dir, pile_path)) => {
-            let owner = crate::orient::delivery::OwnerLock::acquire(owner_dir, pile_path, persona)
-                .context(
-                    "an owner on this host still delivers for this persona: stop it before exporting its receipts",
-                )?;
-            // An offered delivery may already be in the zooid's context with
-            // its receipts still unrecorded: exporting now would leave them.
-            crate::orient::ledger::DeliveryLedger::refuse_if_held(owner_dir, pile_path, persona)?;
-            Some(owner)
-        }
+    let _owner = match owner {
+        Some(check) => Some(check_owner(&check, persona)?),
         None => None,
     };
     let receipts = ReceiptSource::open(routing, pile, signer).await?;
@@ -178,7 +187,12 @@ pub(super) async fn export(
         pattern!(facts, [{ ?receipt @ metadata::tag: &KIND_PRESENTED }])
     ) {
         let named = personas_of(facts, receipt);
-        if !(named.is_empty() || named.as_slice() == [persona]) {
+        if !named.is_empty() && !named.contains(&persona) {
+            continue;
+        }
+        if named.len() > 1 {
+            // It names this persona and others: whom it speaks for is unclear.
+            ambiguous += 1;
             continue;
         }
         let Some(shape) = shape(facts, receipt) else {
@@ -294,9 +308,6 @@ fn check_export(facts: &TribleSet, persona: Id) -> Result<Vec<(Id, Shape)>> {
         }
         subjects.insert(*trible.e());
     }
-    if subjects.is_empty() {
-        bail!("the archive holds no receipts");
-    }
     let mut receipts = Vec::with_capacity(subjects.len());
     for receipt in subjects {
         let tags: Vec<Id> = find!(
@@ -327,6 +338,32 @@ fn check_export(facts: &TribleSet, persona: Id) -> Result<Vec<(Id, Shape)>> {
         receipts.push((receipt, shape));
     }
     Ok(receipts)
+}
+
+/// Take the persona's owner lock and refuse on an offered delivery, in the
+/// directory the operator named, which must exist.
+fn check_owner(check: &OwnerCheck<'_>, persona: Id) -> Result<crate::orient::delivery::OwnerLock> {
+    if !check.owner_dir.is_dir() {
+        bail!(
+            "owner directory {} does not exist: name the directory where this host's owner keeps its locks and ledgers (an Erlkönig node's <data-dir>/orient)",
+            check.owner_dir.display()
+        );
+    }
+    let ledger = crate::orient::ledger::DeliveryLedger::path(check.owner_dir, check.pile, persona)?;
+    if check.ledger_required && !ledger.is_dir() {
+        bail!(
+            "no delivery ledger for {persona:x} at {}: if no owner on this host ever delivered for this persona, say so explicitly with --no-delivery-ledger",
+            ledger.display()
+        );
+    }
+    let owner = crate::orient::delivery::OwnerLock::acquire(check.owner_dir, check.pile, persona)
+        .context(
+            "an owner on this host still delivers for this persona: stop it before exporting its receipts",
+        )?;
+    // An offered delivery may already be in the zooid's context with its
+    // receipts still unrecorded: exporting now would leave them behind.
+    crate::orient::ledger::DeliveryLedger::refuse_if_held(check.owner_dir, check.pile, persona)?;
+    Ok(owner)
 }
 
 async fn resolve(
@@ -431,14 +468,23 @@ mod tests {
             ))
         }
 
-        fn export_owned(&mut self, persona: Id, owners: &Path) -> Result<ReceiptExport> {
+        fn export_owned(
+            &mut self,
+            persona: Id,
+            owners: &Path,
+            ledger_required: bool,
+        ) -> Result<ReceiptExport> {
             let path = self.path.clone();
             test_block_on(export(
                 &test_storage(),
                 &mut self.store,
                 &self.signer,
                 &fmt_id(persona),
-                Some((owners, path.as_path())),
+                Some(OwnerCheck {
+                    owner_dir: owners,
+                    pile: &path,
+                    ledger_required,
+                }),
             ))
         }
 
@@ -680,19 +726,54 @@ mod tests {
                 withdrawal: None,
             })
             .unwrap();
-        let error = sky.export_owned(moving, owners.path()).unwrap_err();
+        let error = sky.export_owned(moving, owners.path(), true).unwrap_err();
         assert!(
             error.downcast_ref::<HeldDeliveries>().is_some(),
             "{error:#}"
         );
         ledger.release(&binding, delivery).unwrap();
-        assert_eq!(sky.export_owned(moving, owners.path()).unwrap().events, 1);
+        assert_eq!(
+            sky.export_owned(moving, owners.path(), true)
+                .unwrap()
+                .events,
+            1
+        );
+
+        // A mistyped or omitted owner directory holds no lock and no ledger:
+        // refused, never taken as "nothing held".
+        let typo = owners.path().join("orinet");
+        let error = sky.export_owned(moving, &typo, true).unwrap_err();
+        assert!(format!("{error:#}").contains("does not exist"), "{error:#}");
+        assert!(!typo.exists(), "a refused export creates no directory");
+        // A real directory without this persona's ledger: refused unless the
+        // operator says no owner here ever delivered for it.
+        let empty = tempfile::tempdir().unwrap();
+        let error = sky.export_owned(moving, empty.path(), true).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("no delivery ledger"),
+            "{error:#}"
+        );
+        assert_eq!(
+            sky.export_owned(moving, empty.path(), false)
+                .unwrap()
+                .events,
+            1
+        );
 
         let owner = OwnerLock::acquire(owners.path(), &sky.path, moving).unwrap();
-        let error = sky.export_owned(moving, owners.path()).unwrap_err();
-        assert!(error.downcast_ref::<OwnerBusy>().is_some(), "{error:#}");
+        for ledger_required in [true, false] {
+            let error = sky
+                .export_owned(moving, owners.path(), ledger_required)
+                .unwrap_err();
+            assert!(error.downcast_ref::<OwnerBusy>().is_some(), "{error:#}");
+        }
         drop(owner);
-        assert_eq!(sky.export_owned(moving, owners.path()).unwrap().events, 1);
+        assert_eq!(
+            sky.export_owned(moving, owners.path(), true)
+                .unwrap()
+                .events,
+            1
+        );
     }
 
     /// A receipt whose bytes are not here cannot be read, so it is not
@@ -750,8 +831,15 @@ mod tests {
             presentation::habit: &habit,
             presentation::due_at*: [&one, &two],
         });
+        let (shared_receipt, other) = (*fucid(), *fucid());
+        sky.record(entity! { ExclusiveId::force_ref(&shared_receipt) @
+            metadata::tag: &KIND_PRESENTED,
+            presentation::persona*: [&moving, &other],
+            presentation::event: &first,
+        });
         let moved = sky.export(moving).unwrap();
-        assert_eq!((moved.events, moved.due, moved.ambiguous), (1, 0, 2));
+        assert_eq!((moved.events, moved.due, moved.ambiguous), (1, 0, 3));
+        assert_eq!(sky.export(other).unwrap().ambiguous, 1);
         assert_eq!(
             moved.facts,
             orient_model::receipt_fragment(moving, [plain], at(1.0))
@@ -778,9 +866,24 @@ mod tests {
         let unrelated_tag = *fucid();
         let unrelated = TribleSet::from(entity! { metadata::tag: &unrelated_tag });
         assert!(stars.refuses(moving, &unrelated).contains("not a receipt"));
+        // An empty export (the persona was never shown anything) records
+        // nothing and commits nothing.
+        let before = stars.store.snapshot().unwrap();
+        assert_eq!(
+            stars.adopt(moving, &TribleSet::new()).unwrap(),
+            ReceiptAdoption {
+                events: 0,
+                due: 0,
+                added: 0,
+                already: 0
+            }
+        );
         assert!(stars
-            .refuses(moving, &TribleSet::new())
-            .contains("holds no receipts"));
+            .store
+            .snapshot()
+            .unwrap()
+            .changes_since(&before)
+            .is_empty());
         // One good receipt beside a bad one: nothing of it is adopted.
         let extra =
             good.facts().clone() + TribleSet::from(entity! { metadata::tag: &unrelated_tag });

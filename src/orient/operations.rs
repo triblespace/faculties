@@ -16,7 +16,7 @@ mod next;
 mod receipt_import;
 #[path = "receipt_transfer.rs"]
 mod receipt_transfer;
-pub use receipt_transfer::{ReceiptAdoption, ReceiptExport};
+pub use receipt_transfer::{OwnerCheck, ReceiptAdoption, ReceiptExport};
 #[path = "service_events.rs"]
 mod service_events;
 pub use next::{Next, NextCompletion, NextKind, PendingNext, PreparedReport};
@@ -516,9 +516,16 @@ impl Orient {
     }
     /// The receipts that count for one persona on this host, scoped to it,
     /// for [`Self::adopt_receipts`] on the host its zooid moves to. Refuses
-    /// while this host's delivery ledger under `owner_dir` holds an offered
-    /// delivery for the persona. Reads only; see `receipt_transfer`.
-    pub fn export_receipts(&self, persona: &str, owner_dir: &Path) -> Result<ReceiptExport> {
+    /// unless `owner_dir` exists, while an owner there holds the persona's
+    /// owner lock, and while its delivery ledger holds an offered delivery;
+    /// with `ledger_required`, also when it has no ledger. No receipt changes
+    /// here; see `receipt_transfer`.
+    pub fn export_receipts(
+        &self,
+        persona: &str,
+        owner_dir: &Path,
+        ledger_required: bool,
+    ) -> Result<ReceiptExport> {
         let pile_path = self.pile_path().to_owned();
         self.storage.with_store(|pile, signer, runtime| {
             runtime.block_on(receipt_transfer::export(
@@ -526,7 +533,11 @@ impl Orient {
                 pile,
                 signer,
                 persona,
-                Some((owner_dir, &pile_path)),
+                Some(OwnerCheck {
+                    owner_dir,
+                    pile: &pile_path,
+                    ledger_required,
+                }),
             ))
         })
     }
