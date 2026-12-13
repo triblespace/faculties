@@ -366,14 +366,15 @@ pub struct SessionBinder {
 }
 
 impl SessionBinder {
-    pub fn from_env(pile: &std::path::Path) -> Result<Self> {
+    pub fn from_values(
+        pile: &std::path::Path,
+        copy_weights: Option<&std::ffi::OsStr>,
+        copy_min_free: Option<&std::ffi::OsStr>,
+    ) -> Result<Self> {
         use mary::nn::cuda_bf16_alias::WeightResidence;
-        let residence =
-            super::residence_from_env_value(std::env::var_os(super::COPY_WEIGHTS_ENV).as_deref())?;
+        let residence = super::residence_from_env_value(copy_weights)?;
         let copy_min_free = match residence {
-            WeightResidence::DeviceCopy => super::copy_min_free_from_env_value(
-                std::env::var_os(super::COPY_MIN_FREE_ENV).as_deref(),
-            )?,
+            WeightResidence::DeviceCopy => super::copy_min_free_from_env_value(copy_min_free)?,
             WeightResidence::PileAliased => 0,
         };
         Ok(Self {
@@ -381,6 +382,14 @@ impl SessionBinder {
             residence,
             copy_min_free,
         })
+    }
+
+    pub fn from_env(pile: &std::path::Path) -> Result<Self> {
+        Self::from_values(
+            pile,
+            std::env::var_os(super::COPY_WEIGHTS_ENV).as_deref(),
+            std::env::var_os(super::COPY_MIN_FREE_ENV).as_deref(),
+        )
     }
 }
 
