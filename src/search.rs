@@ -1,4 +1,5 @@
-//! One lexical request over the caller's Knowledge, Memory and Files bindings.
+//! One lexical request over the caller's Knowledge, Memory, Files, Mail,
+//! Teams and Discord bindings.
 //!
 //! Results are request-local projections, not a second catalog. Each source
 //! observes its own frozen view; this is not an atomic cross-source snapshot.
@@ -90,6 +91,9 @@ pub enum Hit {
     Knowledge(crate::knowledge::operations::SearchHit),
     Memory(crate::memory::operations::SearchHit),
     Files(crate::files::operations::SearchHit),
+    Mail(crate::mail::index::SearchHit),
+    Teams(crate::teams::index::SearchHit),
+    Discord(crate::discord::index::SearchHit),
 }
 
 /// Native operation arguments, scoped by the enclosing collection/workspace.
@@ -106,6 +110,15 @@ pub enum OpenTarget {
     Memory { selector: String },
     #[serde(rename = "files_get")]
     Files { id: String },
+    #[serde(rename = "mail_show")]
+    Mail { message: String },
+    #[serde(rename = "teams_read")]
+    Teams { chat_id: String, message_id: String },
+    #[serde(rename = "discord_read")]
+    Discord {
+        channel_id: String,
+        message_id: String,
+    },
 }
 
 impl Search {
@@ -120,12 +133,15 @@ impl Search {
             let knowledge = crate::knowledge::Knowledge::with_storage(storage.clone());
             let memory = crate::memory::Memory::with_storage(storage.clone());
             let files = crate::files::Files::with_storage(storage.clone());
+            let mail = crate::mail::Mail::with_storage(storage.clone());
+            let teams = crate::teams::Teams::with_storage(storage.clone());
+            let discord = crate::discord::Discord::with_storage(storage.clone());
             let sources = vec![
                 source(
                     storage,
                     crate::schemas::wiki::DEFAULT_SCOPE_ID,
                     "knowledge",
-                    "ascii_substring_current_title_and_body",
+                    "bm25_word_title_and_body_current",
                     options.limit_per_source,
                     || knowledge.search_hits(options.query, false, false),
                     Hit::Knowledge,
@@ -147,6 +163,33 @@ impl Search {
                     options.limit_per_source,
                     || files.search_hits(options.query),
                     Hit::Files,
+                ),
+                source(
+                    storage,
+                    crate::schemas::mail::DEFAULT_SCOPE_ID,
+                    "mail",
+                    "bm25_word_subject_and_body_per_projection",
+                    options.limit_per_source,
+                    || mail.search_hits(options.query),
+                    Hit::Mail,
+                ),
+                source(
+                    storage,
+                    crate::schemas::teams::DEFAULT_SCOPE_ID,
+                    "teams",
+                    "bm25_word_message_content_live",
+                    options.limit_per_source,
+                    || teams.search_hits(options.query),
+                    Hit::Teams,
+                ),
+                source(
+                    storage,
+                    crate::schemas::discord::DEFAULT_SCOPE_ID,
+                    "discord",
+                    "bm25_word_message_content_live",
+                    options.limit_per_source,
+                    || discord.search_hits(options.query),
+                    Hit::Discord,
                 ),
             ];
             Ok(Report {

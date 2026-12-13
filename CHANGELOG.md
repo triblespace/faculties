@@ -4,6 +4,48 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- `knowledge create`, `edit`, `import` and plans write `#link("wiki:…")` as
+  `#link("knowledge:…")`. Labels, bare mentions and raw text keep their bytes,
+  stored pages are not touched, and `wiki:` links keep working. `knowledge lint`
+  counts the pages that still link the old way; it neither fixes them nor fails.
+
+- Archive BM25 attachment upkeep prices distinct referenced text blobs before
+  tokenizing them. Bounded upkeep can descend a small fact node that refers to
+  large texts, rather than building its entire index in one allocation-heavy
+  step. Missing text stays a dependency; oversized individual foundations retain
+  the core's forward-progress exception.
+
+- `faculties maintain --declared` answers resident WeMM queries while a long
+  backlog is derived (goal 936ded41). A maintenance call now derives for at
+  most `DERIVE_BUDGET` (1 s) and stops at the next foundation, through
+  TribleSpace's `Budget::Time`; the pass is then due again at once,
+  and queries are answered between passes. A WeMM foundation takes seconds,
+  so a query waits about one foundation instead of the whole backlog (on
+  10 Dec about 4,500 Discord foundations at 5 s each, and every `similar`
+  query timed out). Lagging indexes now take turns, one call each per pass.
+  A model waiting for the one slot does not take it while the bound model's
+  backlog is under way, so two models do not swap binds at every
+  foundation. Not one foundation per pass: a restart reads every foundation
+  of the source again. Over 2000 cheap foundations (debug build) one call
+  took 13.4 s, the 1 s budget 18 passes in 52 s, and one foundation per
+  pass had not finished after 26 min. The non-declared `maintain` path
+  still derives a whole backlog per call.
+
+- Mail is indexed like the other collections (goal dba27a9d). `mail search
+  QUERY` now ranks by BM25 word tokens over parsed subjects (weight 1.0) and
+  bodies (0.5), so "march invoice" finds "Invoice for March"; `--literal`
+  (MCP `literal: true`) keeps the old exact semantics, every message whose
+  subject or body holds the query as a case-insensitive substring (an
+  invoice number, part of an address or of a compound word), served from
+  trigram covers and confirmed on each candidate instead of a scan. The four
+  covers are attached collections of the generic `TextAttributeToBm25`
+  mapping (word and trigram tokenizers, subject and body): no new mapping or
+  id. `mail index` registers them and covers the mail already held, once;
+  each fetch keeps them current afterwards. `mail similar --text` and MCP
+  `mail_similar` rank by meaning over the same texts (WeMM, derived by
+  `faculties maintain`), and universal `search` gains Mail as a fourth
+  source, opening each reading with `mail_show`.
+
 - Codex import goes on past a damaged line (JP, 2026-12-07). A complete line
   that is not JSON (a torn write from a full disk, a run of NUL bytes) is left
   out and the import continues with the records and files after it. The receipt

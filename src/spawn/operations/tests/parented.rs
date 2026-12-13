@@ -429,3 +429,236 @@ fn an_outlived_run_whose_parent_was_lost_is_not_due_a_successor() {
         .is_err());
     assert_eq!(view.runs.len(), 1, "nothing started");
 }
+
+/// A parented agy run whose transcript holds a live conversation that did
+/// not end its context: what an owner stop leaves behind.
+fn living(node: &Spawn, f: &Fixture, name: &str) -> Launched {
+    let launched = committed(node, &LaunchRequest::Run(agy_request(f, name)));
+    let _ = std::fs::remove_file(&launched.report);
+    let path = agy_transcript(
+        &agy_home_of(f, name),
+        "c-1",
+        &[agy_line(0, 0), agy_line(1, 50_000)],
+        "",
+    );
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(std::time::SystemTime::now() + Duration::from_secs(1))
+        .unwrap();
+    launched
+}
+
+/// Goal 15b161d5's follow-up (12 Dec 2026): a context its own node stopped
+/// on the node's way down comes back with the node, whatever exit the stop
+/// left: an idle agent whose input closed exits 0, one past the grace is
+/// signalled TERM or KILL, and an owner killed mid-shutdown leaves the run
+/// lost. Lost still starts nothing from the finish itself (recovery's
+/// invariant); the node's next placement pass finds it due. An agy zooid
+/// goes on in its own conversation, and its brief says its host stopped it.
+#[test]
+fn a_context_its_node_stopped_comes_back_with_the_node() {
+    let f = fixture();
+    let (agy, _) = fake_agy(&f, "host-stop");
+    let node = node(&f, &agy);
+    let host = node.local_host().unwrap();
+    let exits = [
+        (
+            "idle-test",
+            ChildExit::Exited {
+                code: Some(0),
+                signal: None,
+            },
+        ),
+        (
+            "term-test",
+            ChildExit::Exited {
+                code: None,
+                signal: Some(15),
+            },
+        ),
+        (
+            "kill-test",
+            ChildExit::Exited {
+                code: None,
+                signal: Some(9),
+            },
+        ),
+        ("lost-test", ChildExit::Lost),
+    ];
+    for (name, exit) in exits {
+        let first = living(&node, &f, name);
+        node.parent_stopped(name, first.run).unwrap();
+        let finished = node.finish(name, first.run, exit.clone()).unwrap();
+        if exit == ChildExit::Lost {
+            assert!(
+                finished.next.is_none(),
+                "{name}: a lost finish starts nothing"
+            );
+        }
+        let view = node.show(name).unwrap();
+        let context = view.runs.iter().find(|run| run.id == first.run).unwrap();
+        assert!(context.parent_stopped, "{name}: the stop is recorded");
+        let (_, cause) = next_context_due_with_cause(&view, first.run, host)
+            .unwrap_or_else(|why| panic!("{name}: not due: {why}"));
+        assert_eq!(cause, NextContextCause::HostStopped, "{name}");
+        let second = committed(
+            &node,
+            &LaunchRequest::Next {
+                name: name.to_owned(),
+                after: first.run,
+            },
+        );
+        assert_eq!(
+            run_of(&node, name, second.run).previous_context,
+            [first.run],
+            "{name}"
+        );
+        assert_eq!(
+            second.agy_resume.conversation.as_deref(),
+            Some("c-1"),
+            "{name}: agy goes on in its own conversation ({})",
+            second.agy_resume.reason
+        );
+        // A continued conversation is told why, in its first input.
+        let brief = std::fs::read_to_string(second.report.with_extension("prompt")).unwrap();
+        assert!(brief.contains("your host stopped it"), "{name}: {brief}");
+    }
+}
+
+/// Without the node's record, an end the node did not say it caused keeps
+/// its meaning: a signal, an exit 0 short of the limit, and a lost run each
+/// leave the zooid down, as before.
+#[test]
+fn an_end_its_node_did_not_record_stopping_still_starts_nothing() {
+    let f = fixture();
+    let (agy, _) = fake_agy(&f, "unstopped");
+    let node = node(&f, &agy);
+    let host = node.local_host().unwrap();
+    for (name, exit) in [
+        (
+            "plain-idle-test",
+            ChildExit::Exited {
+                code: Some(0),
+                signal: None,
+            },
+        ),
+        (
+            "plain-term-test",
+            ChildExit::Exited {
+                code: None,
+                signal: Some(15),
+            },
+        ),
+        ("plain-lost-test", ChildExit::Lost),
+    ] {
+        let first = living(&node, &f, name);
+        let finished = node.finish(name, first.run, exit).unwrap();
+        assert!(finished.next.is_none(), "{name}");
+        let view = node.show(name).unwrap();
+        assert!(!view.runs[0].parent_stopped, "{name}");
+        assert!(
+            next_context_due(&view, first.run, host).is_err(),
+            "{name}: not due"
+        );
+    }
+}
+
+/// The zooid's own choices still win over its host's stop: a zooid put at
+/// rest (here by a despawn) stays at rest.
+#[test]
+fn a_host_stopped_zooid_that_was_put_at_rest_stays_at_rest() {
+    let f = fixture();
+    let (agy, _) = fake_agy(&f, "rested");
+    let node = node(&f, &agy);
+    let host = node.local_host().unwrap();
+    let first = living(&node, &f, "rested-test");
+    node.parent_stopped("rested-test", first.run).unwrap();
+    node.finish(
+        "rested-test",
+        first.run,
+        ChildExit::Exited {
+            code: None,
+            signal: Some(15),
+        },
+    )
+    .unwrap();
+    f.spawn
+        .despawn(&crate::spawn::DespawnRequest {
+            name: "rested-test".to_owned(),
+            persona: "agent-cc".to_owned(),
+            report: None,
+            reason: Some("done".to_owned()),
+        })
+        .unwrap();
+    let view = node.show("rested-test").unwrap();
+    let why = next_context_due(&view, first.run, host).unwrap_err();
+    assert!(why.contains("rest") || why.contains("despawn"), "{why}");
+    assert!(node
+        .commit(&LaunchRequest::Next {
+            name: "rested-test".to_owned(),
+            after: first.run,
+        })
+        .is_err());
+}
+
+/// The crash-loop guard stays: contexts its host keeps stopping within
+/// minutes come back twice, and the third does not start by itself.
+#[test]
+fn host_stopped_contexts_that_keep_ending_quickly_stop_at_the_guard() {
+    let f = fixture();
+    let (agy, _) = fake_agy(&f, "quick");
+    let node = node(&f, &agy);
+    let host = node.local_host().unwrap();
+    let name = "quick-test";
+    let mut run = living(&node, &f, name).run;
+    for round in 1..=QUICK_CONTEXTS {
+        node.parent_stopped(name, run).unwrap();
+        node.finish(
+            name,
+            run,
+            ChildExit::Exited {
+                code: None,
+                signal: Some(15),
+            },
+        )
+        .unwrap();
+        let view = node.show(name).unwrap();
+        let due = next_context_due(&view, run, host);
+        if round < QUICK_CONTEXTS {
+            assert!(due.is_ok(), "round {round}: {:?}", due.err());
+            run = committed(
+                &node,
+                &LaunchRequest::Next {
+                    name: name.to_owned(),
+                    after: run,
+                },
+            )
+            .run;
+        } else {
+            let why = due.unwrap_err();
+            assert!(why.contains("within"), "round {round}: {why}");
+        }
+    }
+}
+
+/// Only the node that parents a run, and only before its end is recorded,
+/// says it stopped it: a finished run, or one a unit launched, is refused.
+#[test]
+fn only_a_live_run_of_this_node_can_be_recorded_as_stopped_by_it() {
+    let f = fixture();
+    let (agy, _) = fake_agy(&f, "guarded");
+    let node = node(&f, &agy);
+    let first = living(&node, &f, "ended-test");
+    node.finish(
+        "ended-test",
+        first.run,
+        ChildExit::Exited {
+            code: Some(1),
+            signal: None,
+        },
+    )
+    .unwrap();
+    assert!(node.parent_stopped("ended-test", first.run).is_err());
+    assert!(!run_of(&node, "ended-test", first.run).parent_stopped);
+    let unit = f.spawn.run(&agy_request(&f, "unit-stopped-test")).unwrap();
+    assert!(node.parent_stopped("unit-stopped-test", unit.run).is_err());
+}

@@ -1,7 +1,8 @@
 //! Pre-admission for blocking regular-file inputs. A read owns only the path,
 //! a slot, and a weak return address. The owner alone can run the continuation.
-use super::{error, rpc_response, Work, Worker};
+use super::{error, rpc_response, Principal, ScopedFaculty, Work, Worker};
 use crate::mcp::{collect_native, error_response, input::InputBudget, Bytes, Call, Faculty, HostInput};
+use triblespace::core::id::Id;
 use anyhow::Result;
 use axum::{http::StatusCode, response::Response};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,7 +16,7 @@ pub(super) enum Inbox {
 
 pub(super) enum Dispatch<'a> {
     Reply(Response),
-    Input(String, Call, HostInput<'a>),
+    Input(String, Principal, Call, HostInput<'a>),
     Cancel(String, String),
 }
 
@@ -25,10 +26,35 @@ pub(super) fn route<'a>(session: String, call: Call, faculty: &'a dyn Faculty) -
         faculty.prepare_host_input(&call.name, call.arguments.clone())
     )).unwrap_or_else(|_| Err(anyhow::anyhow!("faculty input preparation panicked")));
     match plan {
-        Ok(Some(input)) => Dispatch::Input(session, call, input),
+        Ok(Some(input)) => Dispatch::Input(session, Principal::Node, call, input),
         Ok(None) => Dispatch::Reply(reply(call.run(faculty, &AtomicBool::new(false)))),
         Err(e) => Dispatch::Reply(reply(Call::reply(call.limits, &call.id, call.budget,
             collect_native(call.budget, &AtomicBool::new(false), |_| Err(e))))),
+    }
+}
+
+pub(super) fn route_scoped<'a>(
+    session: String,
+    grant: Id,
+    call: Call,
+    scoped: &'a dyn ScopedFaculty,
+) -> Dispatch<'a> {
+    let plan = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        scoped.prepare_host_input(grant, &call.name, call.arguments.clone())
+    }))
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("scoped faculty input preparation panicked")));
+    match plan {
+        Ok(Some(input)) => Dispatch::Input(session, Principal::Scoped(grant), call, input),
+        Ok(None) => Dispatch::Reply(reply(call.run_with(
+            |name, args, out| scoped.call(grant, name, args, out),
+            &AtomicBool::new(false),
+        ))),
+        Err(e) => Dispatch::Reply(reply(Call::reply(
+            call.limits,
+            &call.id,
+            call.budget,
+            collect_native(call.budget, &AtomicBool::new(false), |_| Err(e)),
+        ))),
     }
 }
 
@@ -56,6 +82,7 @@ type Reply = oneshot::Sender<(Response, OwnedSemaphorePermit)>;
 struct Waiting<'a> {
     serial: u64,
     session: String,
+    principal: Principal,
     call: Call,
     finish: Box<dyn FnOnce(Bytes, &mut crate::out::Out<'_>) -> Result<()> + 'a>,
     reply: Reply,
@@ -92,6 +119,14 @@ impl<'a> Inputs<'a> {
             Inbox::Ready(serial, bytes, _slot) => {
                 if self.waiting.as_ref().is_some_and(|w| w.serial == serial) {
                     let wait = self.waiting.take().unwrap();
+                    if !worker.verify_session(&wait.session, wait.principal) {
+                        let response = error(
+                            StatusCode::UNAUTHORIZED,
+                            "MCP grant withdrawn before native operation admission",
+                        );
+                        let _ = wait.reply.send((response, wait.admission));
+                        return;
+                    }
                     let result = collect_native(wait.call.budget, &AtomicBool::new(false), |out|
                         (wait.finish)(bytes?, out));
                     let response = reply(Call::reply(wait.call.limits, &wait.call.id, wait.call.budget, result));
@@ -100,7 +135,13 @@ impl<'a> Inputs<'a> {
             }
             Inbox::Request(work) => {
                 let pending = self.waiting.as_ref().map(|w| (w.session.as_str(), w.call.id.as_str()));
-                let outcome = worker.dispatch(work.command, work.session, work.negotiated, pending);
+                let outcome = worker.dispatch(
+                    work.command,
+                    work.session,
+                    work.principal,
+                    work.negotiated,
+                    pending,
+                );
                 let response = match outcome {
                     Dispatch::Reply(response) => response,
                     Dispatch::Cancel(session, request) => {
@@ -109,7 +150,7 @@ impl<'a> Inputs<'a> {
                         }
                         rpc_response(None)
                     }
-                    Dispatch::Input(session, call, input) => {
+                    Dispatch::Input(session, principal, call, input) => {
                         if self.stopping {
                             error(StatusCode::SERVICE_UNAVAILABLE, "endpoint stopping before host input")
                         } else if let Some(slot) = ReadSlot::take() {
@@ -125,7 +166,7 @@ impl<'a> Inputs<'a> {
                                 }
                             });
                             if started.is_ok() {
-                                self.waiting = Some(Waiting { serial, session, call, finish,
+                                self.waiting = Some(Waiting { serial, session, principal, call, finish,
                                     reply: work.reply, admission: work.admission });
                                 return;
                             }

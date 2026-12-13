@@ -21,12 +21,11 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 
 #[path = "support/code_git.rs"]
 mod code_git;
 
-use faculties::code::navigate::resolve::{Resolver, RESOLUTIONS};
+use faculties::code::navigate::resolve::{resolutions, Resolver};
 use faculties::code::navigate::{Bound, Selection};
 use faculties::code::operations::{Code, Filter, IngestOptions, RepoIngest, Revision};
 use faculties::storage::initialize_signer;
@@ -462,7 +461,7 @@ fn incremental_equals_fresh_and_clean_at_every_revision() {
         let clean = Pile::new();
         clean.ingest(&checkout.repo, false);
 
-        let before = RESOLUTIONS.load(Ordering::SeqCst);
+        let before = resolutions();
         let seen_incremental = observations(&incremental, &files, &checkout.commit, None);
         let seen_fresh = observations(&fresh, &files, &checkout.commit, None);
         let names = declared(&files);
@@ -475,11 +474,7 @@ fn incremental_equals_fresh_and_clean_at_every_revision() {
         );
         let history_only = differences(&seen_incremental, &normalised).len();
         history_artifacts += history_only;
-        assert_eq!(
-            RESOLUTIONS.load(Ordering::SeqCst),
-            before,
-            "{label}: a query resolved"
-        );
+        assert_eq!(resolutions(), before, "{label}: a query resolved");
         assert!(!seen_incremental.is_empty());
         let against_fresh = differences(&seen_incremental, &seen_fresh);
         assert!(
@@ -680,7 +675,7 @@ fn real_tree_incremental_against_fresh() {
         repo: Some("faculties".to_owned()),
         revision: Revision::parse(Some(&format!("faculties@{last_commit}"))),
     };
-    let before = RESOLUTIONS.load(Ordering::SeqCst);
+    let before = resolutions();
     let started = std::time::Instant::now();
     let mut seen: Vec<BTreeMap<String, String>> = Vec::new();
     for (_, pile, _) in &piles {
@@ -695,11 +690,7 @@ fn real_tree_incremental_against_fresh() {
                 .collect(),
         );
     }
-    assert_eq!(
-        RESOLUTIONS.load(Ordering::SeqCst),
-        before,
-        "a query resolved"
-    );
+    assert_eq!(resolutions(), before, "a query resolved");
     let answered = seen[0]
         .values()
         .filter(|text| text.contains("\nanswer "))
@@ -884,5 +875,398 @@ fn reuse_finds_stored_work_by_its_facts_not_by_rebuilt_ids() {
         "answers over the opaque catalogue differ at {} position(s):\n{}",
         differ.len(),
         differ.join("\n\n")
+    );
+}
+
+/// Re-ingesting a revision whose scan and ref mark live under opaque (non-derived)
+/// ids must find them by their facts, skip re-resolution, write nothing when the
+/// ref already points at that scan, and reuse the existing opaque ref mark when
+/// the ref later moves back to it.
+#[test]
+fn reingest_reuses_opaque_scan_and_ref_mark_by_their_facts() {
+    use faculties::code::{self as catalogue, extract, ingest::CodeImportWriter};
+    use faculties::schemas::code::{
+        attrs, Language, KIND_OCCURRENCE, KIND_REF_MARK, KIND_RESOLUTION, KIND_SCAN, KIND_UNIT,
+    };
+    use std::collections::HashMap;
+    use triblespace::core::metadata;
+    use triblespace::core::trible::Trible;
+    use triblespace::prelude::*;
+
+    let revisions = revisions();
+    let (_, base) = &revisions[0];
+    let (_, next) = &revisions[3];
+    let base_checkout = checkout(0, base);
+    let next_checkout = checkout(3, next);
+
+    let mut staged = Fragment::empty();
+    let repo_h = staged.put::<blobencodings::UTF8String, _>("nav-demo".to_owned());
+    let commit_h = staged.put::<blobencodings::UTF8String, _>(base_checkout.commit.clone());
+    let ref_h = staged.put::<blobencodings::UTF8String, _>("main".to_owned());
+    let scan_core = catalogue::scan_core(repo_h, commit_h);
+    let scan = scan_core.root().unwrap();
+    staged += scan_core;
+    staged += catalogue::scan_annotation(
+        scan,
+        faculties::clock::point(hifitime::Epoch::from_unix_seconds(1_700_000_000.0)).unwrap(),
+        "commit",
+    );
+    let mark_core = catalogue::ref_mark_core(scan, ref_h);
+    let mark = mark_core.root().unwrap();
+    staged += mark_core;
+    staged += catalogue::ref_mark_seen(
+        mark,
+        faculties::clock::point(hifitime::Epoch::from_unix_seconds(1_700_000_001.0)).unwrap(),
+    );
+
+    let mut sources: Vec<(String, Vec<u8>)> = base
+        .iter()
+        .map(|(path, text)| ((*path).to_owned(), text.clone().into_bytes()))
+        .collect();
+    sources.push(("STEP.txt".to_owned(), b"0\n".to_vec()));
+    sources.retain(|(path, _)| Language::of_path(path).is_some());
+    sources.sort();
+    let mut units = HashMap::new();
+    for (path, bytes) in &sources {
+        let language = Language::of_path(path).unwrap();
+        let extracted = extract::extract(&String::from_utf8_lossy(bytes), language);
+        let (fragment, unit) =
+            catalogue::unit_fragment("nav-demo", path, language, bytes, &extracted);
+        staged += fragment;
+        staged += catalogue::scan_holds(scan, unit);
+        units.insert(path.clone(), unit);
+    }
+    catalogue::navigate::store::stage_scan(
+        scan,
+        &sources,
+        &units,
+        &catalogue::navigate::store::Fresh,
+        |fragment| {
+            staged += fragment;
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    // Rename EVERY scan, ref mark, unit, occurrence, and resolution id to fresh genids.
+    let (_, facts, metafacts, blobs) = staged.into_parts();
+    let renamed: HashMap<[u8; 16], [u8; 16]> = [
+        KIND_SCAN,
+        KIND_REF_MARK,
+        KIND_UNIT,
+        KIND_OCCURRENCE,
+        KIND_RESOLUTION,
+    ]
+    .into_iter()
+    .flat_map(|kind| {
+        find!(entity: Id, pattern!(&facts, [{ ?entity @ metadata::tag: &kind }]))
+            .collect::<Vec<_>>()
+    })
+    .map(|entity| (*entity, **genid()))
+    .collect();
+    let opaque_scan = Id::new(renamed[&*scan]).unwrap();
+    let opaque_mark = Id::new(renamed[&*mark]).unwrap();
+
+    let mut opaque = TribleSet::new();
+    for trible in facts.iter() {
+        let mut raw = *trible.as_raw();
+        let entity: [u8; 16] = raw[0..16].try_into().unwrap();
+        if let Some(fresh) = renamed.get(&entity) {
+            raw[0..16].copy_from_slice(fresh);
+        }
+        let value: [u8; 16] = raw[48..64].try_into().unwrap();
+        if raw[32..48] == [0u8; 16] {
+            if let Some(fresh) = renamed.get(&value) {
+                raw[48..64].copy_from_slice(fresh);
+            }
+        }
+        opaque.insert(&Trible::force_raw(raw).unwrap());
+    }
+
+    let pile = crate::Pile::new();
+    let mut writer = CodeImportWriter::open(&pile.pile, Some(&pile.key)).unwrap();
+    writer
+        .stage_fragment(Fragment::from_parts(opaque, metafacts, blobs))
+        .unwrap();
+    writer.commit_unit().unwrap();
+    writer.close(Ok(())).unwrap();
+
+    let ingest_ref = |repo: &Path| -> RepoIngest {
+        pile.code()
+            .ingest(
+                &[repo.to_path_buf()],
+                &IngestOptions {
+                    refs: vec!["main".to_owned()],
+                    ..IngestOptions::default()
+                },
+            )
+            .unwrap()
+            .repos
+            .into_iter()
+            .next()
+            .unwrap()
+    };
+
+    // 1. Re-ingesting the identical revision on `main` must write nothing and skip resolution.
+    let re = ingest_ref(&base_checkout.repo);
+    assert_eq!(re.files_parsed, 0, "opaque scan units must be reused");
+    assert!(
+        re.binding_pass.is_none(),
+        "opaque scan resolution mark must be found by scan id, not rebuilt"
+    );
+    assert_eq!(
+        re.commits, 0,
+        "re-ingesting an already-marked opaque scan on main must write nothing"
+    );
+
+    let count_kind = |kind: Id| -> Vec<Id> {
+        let writer = CodeImportWriter::open(&pile.pile, Some(&pile.key)).unwrap();
+        let mut ids: Vec<Id> =
+            find!(e: Id, pattern!(writer.published(), [{ ?e @ metadata::tag: &kind }])).collect();
+        ids.sort();
+        ids.dedup();
+        writer.close(Ok(())).unwrap();
+        ids
+    };
+    assert_eq!(count_kind(KIND_SCAN), vec![opaque_scan]);
+    assert_eq!(count_kind(KIND_REF_MARK), vec![opaque_mark]);
+
+    // 2. Move `main` forward to a new commit, then reset `main` back to base:
+    //    must reuse BOTH the opaque scan and its existing opaque ref mark.
+    let forward = ingest_ref(&next_checkout.repo);
+    assert_eq!(forward.commits, 1);
+    assert_eq!(count_kind(KIND_SCAN).len(), 2);
+    assert_eq!(count_kind(KIND_REF_MARK).len(), 2);
+
+    let reset = ingest_ref(&base_checkout.repo);
+    assert_eq!(reset.files_parsed, 0);
+    assert!(reset.binding_pass.is_none());
+    assert_eq!(
+        reset.commits, 1,
+        "resetting main back to the opaque scan stamps one fresh seen time"
+    );
+    assert_eq!(
+        count_kind(KIND_SCAN).len(),
+        2,
+        "resetting main must not mint a duplicate scan"
+    );
+    assert_eq!(
+        count_kind(KIND_REF_MARK).len(),
+        2,
+        "resetting main must reuse the existing opaque ref mark"
+    );
+
+    // Default `--repo nav-demo` selects the newest `main`, now back on `base_checkout`.
+    let def = pile
+        .code()
+        .definition(
+            &Selection::parse("src/caller.rs:6:5").unwrap(),
+            &Filter {
+                repo: Some("nav-demo".to_owned()),
+                ..Filter::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(def.scan.id, opaque_scan);
+    assert_eq!(def.scan.commit, base_checkout.commit);
+    let _ = attrs::scan;
+}
+
+/// When two distinct stored occurrences cover the same source position in a unit:
+/// - conflicting bindings surface every answer and refuse a single declaration;
+/// - agreeing bindings keep one unambiguous declaration and deterministic refs.
+#[test]
+fn multiple_occurrences_at_one_position_surface_both_answers_and_preserve_refs() {
+    use faculties::code::{self as catalogue, ingest::CodeImportWriter};
+    use faculties::schemas::code::{attrs, KIND_OCCURRENCE};
+    use triblespace::core::metadata;
+    use triblespace::prelude::*;
+
+    let revisions = revisions();
+    let (_, base) = &revisions[0];
+    let base_checkout = checkout(0, base);
+    let sel_call = Selection::parse("src/caller.rs:6:5").unwrap();
+    let sel_beta_def = Selection::parse("src/beta.rs:1:8").unwrap();
+    let filter = at(&base_checkout.commit);
+
+    // Case A: conflicting second occurrence at src/caller.rs:6:5 pointing to beta::helper.
+    {
+        let pile = crate::Pile::new();
+        let _ = pile.ingest(&base_checkout.repo, false);
+        let original = pile.code().definition(&sel_call, &filter).unwrap();
+        let alpha_decl = original
+            .declaration()
+            .expect("original binds to alpha::helper")
+            .clone();
+        let beta_decl = pile
+            .code()
+            .definition(&sel_beta_def, &filter)
+            .unwrap()
+            .declaration()
+            .expect("beta::helper declaration")
+            .clone();
+        assert_ne!(alpha_decl.id, beta_decl.id);
+
+        let orig_occ = original.spot.expect("original spot").id;
+        let mut writer = CodeImportWriter::open(&pile.pile, Some(&pile.key)).unwrap();
+        let (unit, range, role, spelling) = find!(
+            (u: Id, r: catalogue::SpanValue, role: catalogue::TextHandle, s: catalogue::TextHandle),
+            pattern!(writer.published(), [{ orig_occ @
+                attrs::unit: ?u,
+                attrs::source_range: ?r,
+                attrs::role: ?role,
+                attrs::mentions: ?s,
+            }])
+        )
+        .next()
+        .expect("original occurrence facts");
+
+        let extra_occ = genid();
+        let extra = entity! { &extra_occ @
+            metadata::tag: &KIND_OCCURRENCE,
+            attrs::unit: &unit,
+            attrs::source_range: range,
+            attrs::role: role,
+            attrs::mentions: spelling,
+            attrs::binds: &beta_decl.id,
+        };
+        writer.stage_fragment(extra).unwrap();
+        writer.commit_unit().unwrap();
+        writer.close(Ok(())).unwrap();
+
+        let def = pile.code().definition(&sel_call, &filter).unwrap();
+        let decl_ids: std::collections::BTreeSet<Id> = def
+            .answers
+            .iter()
+            .filter_map(|a| match &a.bound {
+                Bound::Declaration(d) => Some(d.id),
+                Bound::Unresolved(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            decl_ids,
+            std::collections::BTreeSet::from([alpha_decl.id, beta_decl.id]),
+            "conflicting stored occurrences at one position must both appear in def answers"
+        );
+        assert!(
+            def.declaration().is_none(),
+            "conflicting declarations at one position must not silently pick one winner"
+        );
+
+        let refs = pile.code().references(&sel_call, &filter).unwrap();
+        assert!(
+            refs.references.is_empty(),
+            "refs must refuse to pick one declaration when occurrences at the position conflict"
+        );
+        assert_eq!(refs.definition.answers.len(), def.answers.len());
+    }
+
+    // Case B: agreeing second occurrence at src/caller.rs:6:5 pointing to alpha::helper.
+    {
+        let pile = crate::Pile::new();
+        let _ = pile.ingest(&base_checkout.repo, false);
+        let original = pile.code().definition(&sel_call, &filter).unwrap();
+        let alpha_decl = original
+            .declaration()
+            .expect("original binds to alpha::helper")
+            .clone();
+        let orig_occ = original.spot.expect("original spot").id;
+
+        let mut writer = CodeImportWriter::open(&pile.pile, Some(&pile.key)).unwrap();
+        let (unit, range, role, spelling) = find!(
+            (u: Id, r: catalogue::SpanValue, role: catalogue::TextHandle, s: catalogue::TextHandle),
+            pattern!(writer.published(), [{ orig_occ @
+                attrs::unit: ?u,
+                attrs::source_range: ?r,
+                attrs::role: ?role,
+                attrs::mentions: ?s,
+            }])
+        )
+        .next()
+        .expect("original occurrence facts");
+
+        let extra_occ = genid();
+        let extra = entity! { &extra_occ @
+            metadata::tag: &KIND_OCCURRENCE,
+            attrs::unit: &unit,
+            attrs::source_range: range,
+            attrs::role: role,
+            attrs::mentions: spelling,
+            attrs::binds: &alpha_decl.id,
+        };
+        writer.stage_fragment(extra).unwrap();
+        writer.commit_unit().unwrap();
+        writer.close(Ok(())).unwrap();
+
+        let def = pile.code().definition(&sel_call, &filter).unwrap();
+        assert_eq!(
+            def.declaration().map(|d| d.id),
+            Some(alpha_decl.id),
+            "agreeing occurrences at one position keep one unambiguous declaration"
+        );
+        let refs = pile.code().references(&sel_call, &filter).unwrap();
+        let ref_ids: std::collections::BTreeSet<Id> =
+            refs.references.iter().map(|r| r.spot.id).collect();
+        assert!(
+            ref_ids.contains(&orig_occ) && ref_ids.contains(&*extra_occ),
+            "refs must include both distinct agreeing occurrences at the position"
+        );
+    }
+}
+
+#[test]
+fn parallel_thread_resolution_does_not_perturb_query_count() {
+    let files = base();
+    let checkout = checkout(0, &files);
+    let pile = Pile::new();
+    pile.ingest(&checkout.repo, false);
+
+    // Positive control: resolving on this thread moves this thread's count.
+    let mut local_sources: std::collections::HashMap<String, String> = files
+        .iter()
+        .map(|(path, text)| ((*path).to_owned(), text.clone()))
+        .collect();
+    let mut local_resolver = Resolver::new(&mut local_sources);
+    let local_occs = local_resolver.occurrences("src/caller.rs").unwrap();
+    assert!(!local_occs.is_empty());
+    let local_before = resolutions();
+    let _ = local_resolver.resolve(&local_occs[0]);
+    assert!(
+        resolutions() > local_before,
+        "local resolve must advance the counter"
+    );
+
+    // Regression: resolving on a sibling thread during our query must not move
+    // our thread's resolution count (goal 29f85bad).
+    let start_query = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let done_resolve = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let bg_start = std::sync::Arc::clone(&start_query);
+    let bg_done = std::sync::Arc::clone(&done_resolve);
+    let bg_files: std::collections::HashMap<String, String> = files
+        .iter()
+        .map(|(path, text)| ((*path).to_owned(), text.clone()))
+        .collect();
+    let handle = std::thread::spawn(move || {
+        let mut sources = bg_files;
+        let mut resolver = Resolver::new(&mut sources);
+        let occs = resolver.occurrences("src/caller.rs").unwrap();
+        bg_start.wait();
+        for occ in &occs {
+            let _ = resolver.resolve(occ);
+        }
+        bg_done.wait();
+    });
+
+    let before = resolutions();
+    start_query.wait();
+    let seen = observations(&pile, &files, &checkout.commit, None);
+    done_resolve.wait();
+    let after = resolutions();
+    handle.join().unwrap();
+
+    assert!(!seen.is_empty());
+    assert_eq!(
+        after, before,
+        "concurrent resolution on another thread perturbed this thread's query resolution count"
     );
 }

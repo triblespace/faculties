@@ -169,7 +169,15 @@ enum Command {
         context: bool,
         #[arg(long)]
         all: bool,
+        /// Match the query as a literal case-insensitive substring (backed by
+        /// attached trigram covers when indexed) instead of ranked BM25 words.
+        #[arg(long)]
+        literal: bool,
     },
+    /// Register Knowledge's attached BM25 word and trigram covers over titles
+    /// and bodies and bring them up to date; later publications keep them
+    /// current via `ensure_downstream`.
+    Index,
     /// Rank current revisions by meaning against the WeMM index, whose rows
     /// `faculties maintain` derives in the background; a partial index says
     /// so. The query is embedded by that resident maintainer (this process
@@ -531,7 +539,17 @@ fn execute(cli: Cli, out: &mut Out<'_>) -> Result<()> {
             query,
             context,
             all,
-        } => super::operations::noted_text(knowledge.search(&query, context, all)?, out),
+            literal,
+        } => super::operations::noted_text(
+            knowledge.search_with(&query, context, all, literal)?,
+            out,
+        ),
+        Command::Index => {
+            let [tw, bw, tt, bt] = knowledge.index()?;
+            out.line(format!(
+                "Indexed Knowledge: {tw} title word, {bw} body word, {tt} title trigram, {bt} body trigram document(s)."
+            ))
+        }
         Command::Similar { query } => {
             super::operations::noted_text(knowledge.similar(&query)?, out)
         }

@@ -716,9 +716,19 @@ fn worker_text(out: &mut String, line: &WorkerLine, units_observed: bool) {
     .unwrap();
 }
 
-/// The view as text. `state:` lists only what a record supports, or says
-/// `unknown`; it never says idle.
+/// The default live-state view as text: running/open zooids, doing goals,
+/// open questions, and last-seen timestamps, with finished runs and
+/// unacknowledged historical reports behind [`render_colony_with`]`(view, true)`.
+/// `state:` lists only what a record supports, or says `unknown`; it never says idle.
 pub fn render_colony(view: &ColonyView) -> String {
+    render_colony_with(view, false)
+}
+
+/// The colony view as text. With `all == false` (the default for `zooid colony`),
+/// omits finished unread reports, ended-run tallies, ended helper-spawner zooids
+/// with no open runs, and finished unparented runs, naming what was omitted in a
+/// closing scope line. With `all == true` (`--all`), renders every historical row.
+pub fn render_colony_with(view: &ColonyView, all: bool) -> String {
     let mut out = String::new();
     writeln!(
         out,
@@ -738,12 +748,29 @@ pub fn render_colony(view: &ColonyView) -> String {
         writeln!(out, "unreadable: {source}").unwrap();
     }
     let messages = view.available(ColonyRole::Message);
-    let mut quiet_zooids = 0;
+    let mut quiet_zooids = 0usize;
+    let mut omitted_helper_spawners = 0usize;
+    let mut omitted_unread_reports = 0usize;
+    let mut omitted_ended_runs = 0usize;
+    let mut omitted_review_unknown = 0usize;
     for parent in &view.parents {
         // An ended zooid that spawned helpers: its persona is retired, and
-        // nothing of it is open. Counted, not shown.
+        // nothing of it is open. In `--all` mode, only those with unread
+        // reports show; in default live mode, any non-roster, non-asked ended
+        // zooid with no open runs is omitted and counted in the footer.
         if parent.zooid && parent.open.is_empty() && parent.unreviewed.is_empty() {
             quiet_zooids += 1;
+            continue;
+        }
+        let is_ended_helper_spawner = parent.zooid
+            && parent.open.is_empty()
+            && !parent.shown_because.contains(&ParentSource::Roster)
+            && !parent.shown_because.contains(&ParentSource::Asked);
+        if !all && is_ended_helper_spawner {
+            omitted_helper_spawners += 1;
+            omitted_unread_reports += parent.unreviewed.len();
+            omitted_ended_runs += parent.settled;
+            omitted_review_unknown += parent.review_unknown;
             continue;
         }
         let id = parent
@@ -752,14 +779,19 @@ pub fn render_colony(view: &ColonyView) -> String {
             .unwrap_or_default();
         let kind = if parent.zooid { " zooid" } else { "" };
         writeln!(out, "\n{}{}{}", parent.label, kind, id).unwrap();
-        if parent.evidence.is_empty() {
+        let shown_evidence: Vec<&Evidence> = parent
+            .evidence
+            .iter()
+            .filter(|e| all || !matches!(e, Evidence::ReviewOutstanding(_)))
+            .collect();
+        if shown_evidence.is_empty() {
             writeln!(
                 out,
                 "  state: unknown (no current record says what it is doing)"
             )
             .unwrap();
         }
-        for evidence in &parent.evidence {
+        for evidence in shown_evidence {
             writeln!(out, "  state: {}", evidence_text(evidence)).unwrap();
         }
         writeln!(
@@ -806,20 +838,26 @@ pub fn render_colony(view: &ColonyView) -> String {
                 worker_text(&mut out, line, view.units_observed);
             }
         }
-        if !parent.unreviewed.is_empty() {
-            writeln!(out, "  finished, report unread:").unwrap();
-            for line in &parent.unreviewed {
-                worker_text(&mut out, line, view.units_observed);
+        if all {
+            if !parent.unreviewed.is_empty() {
+                writeln!(out, "  finished, report unread:").unwrap();
+                for line in &parent.unreviewed {
+                    worker_text(&mut out, line, view.units_observed);
+                }
             }
-        }
-        writeln!(out, "  other ended runs: {}", parent.settled).unwrap();
-        if parent.review_unknown > 0 {
-            writeln!(
-                out,
-                "  ended runs whose review cannot be read here: {}",
-                parent.review_unknown
-            )
-            .unwrap();
+            writeln!(out, "  other ended runs: {}", parent.settled).unwrap();
+            if parent.review_unknown > 0 {
+                writeln!(
+                    out,
+                    "  ended runs whose review cannot be read here: {}",
+                    parent.review_unknown
+                )
+                .unwrap();
+            }
+        } else {
+            omitted_unread_reports += parent.unreviewed.len();
+            omitted_ended_runs += parent.settled;
+            omitted_review_unknown += parent.review_unknown;
         }
     }
     if quiet_zooids > 0 {
@@ -829,10 +867,47 @@ pub fn render_colony(view: &ColonyView) -> String {
         )
         .unwrap();
     }
-    if !view.unparented.is_empty() {
+    let shown_unparented: Vec<&WorkerLine> = view
+        .unparented
+        .iter()
+        .filter(|line| all || line.finished.is_none())
+        .collect();
+    if !all {
+        omitted_ended_runs += view.unparented.len() - shown_unparented.len();
+    }
+    if !shown_unparented.is_empty() {
         writeln!(out, "\nruns with no recorded spawner:").unwrap();
-        for line in &view.unparented {
+        for line in shown_unparented {
             worker_text(&mut out, line, view.units_observed);
+        }
+    }
+    if !all {
+        let mut parts = Vec::new();
+        if omitted_unread_reports > 0 {
+            parts.push(format!(
+                "{omitted_unread_reports} finished unread report(s)"
+            ));
+        }
+        if omitted_ended_runs > 0 {
+            parts.push(format!("{omitted_ended_runs} ended run(s)"));
+        }
+        if omitted_review_unknown > 0 {
+            parts.push(format!(
+                "{omitted_review_unknown} ended run(s) with unreadable review state"
+            ));
+        }
+        if omitted_helper_spawners > 0 {
+            parts.push(format!(
+                "{omitted_helper_spawners} ended zooid(s) with unread helper reports"
+            ));
+        }
+        if !parts.is_empty() {
+            writeln!(
+                out,
+                "\nomitted from live view: {} (pass --all to show)",
+                parts.join(", ")
+            )
+            .unwrap();
         }
     }
     out
@@ -1270,5 +1345,81 @@ mod tests {
             vec![ParentSource::Spawner, ParentSource::Roster]
         );
         assert_eq!(a.open.len(), 1);
+    }
+
+    #[test]
+    fn default_colony_render_shows_live_state_and_hides_finished_reports() {
+        let (mut fixture, a) = colony();
+        // Add an ended helper-spawner zooid whose only residue is an old unread
+        // report from its child helper (no open runs, not a resident on roster).
+        let (helper_parent_run, helper_parent) = fixture.run("helper parent", a, 15);
+        fixture.settle(helper_parent_run, helper_parent, a, 25);
+        let (child_run, child_zooid) = fixture.run("child helper", helper_parent, 16);
+        fixture.settle(child_run, child_zooid, helper_parent, 26);
+
+        let active = |_: &str| "active".to_owned();
+        let mut view = view(&mut fixture, Withhold::default(), Some(&active), &[]);
+        // Also add one open unparented run and one finished unparented run.
+        let open_orphan = WorkerLine {
+            name: "orphan-running".to_owned(),
+            run: Id::new([0x41; 16]).unwrap(),
+            started: Some(at(40)),
+            finished: None,
+            end: "running".to_owned(),
+            unit: Some("spawn-orphan-running".to_owned()),
+            unit_state_here: Some("active".to_owned()),
+            goal: vec![],
+        };
+        let done_orphan = WorkerLine {
+            name: "orphan-finished".to_owned(),
+            run: Id::new([0x42; 16]).unwrap(),
+            started: Some(at(30)),
+            finished: Some(at(35)),
+            end: "exit 0".to_owned(),
+            unit: Some("spawn-orphan-finished".to_owned()),
+            unit_state_here: None,
+            goal: vec![],
+        };
+        view.unparented.push(open_orphan);
+        view.unparented.push(done_orphan);
+
+        let live = render_colony(&view);
+        assert!(live.contains("parent-a"), "{live}");
+        assert!(live.contains("waiting on 1 running zooid(s)"), "{live}");
+        assert!(live.contains("a goal in doing"), "{live}");
+        assert!(live.contains("a question for JP"), "{live}");
+        assert!(live.contains("zooids with no end recorded:"), "{live}");
+        assert!(live.contains("orphan-running"), "{live}");
+        assert!(!live.to_lowercase().contains("idle"), "{live}");
+        assert!(
+            !live.contains("finished, report unread:"),
+            "default live view must hide finished unread reports:\n{live}"
+        );
+        assert!(
+            !live.contains("other ended runs:"),
+            "default live view must hide ended run counts:\n{live}"
+        );
+        assert!(
+            !live.contains("orphan-finished"),
+            "default live view must hide finished unparented runs:\n{live}"
+        );
+        assert!(
+            !live.contains("child helper"),
+            "default live view must hide finished child reports:\n{live}"
+        );
+        assert!(
+            live.contains("omitted from live view:") && live.contains("--all"),
+            "default live view must state what was omitted and how to show it:\n{live}"
+        );
+
+        let full = render_colony_with(&view, true);
+        assert!(full.contains("finished, report unread:"), "{full}");
+        assert!(full.contains("other ended runs: 1"), "{full}");
+        assert!(full.contains("orphan-running"), "{full}");
+        assert!(full.contains("orphan-finished"), "{full}");
+        assert!(
+            !full.contains("omitted from live view:"),
+            "--all must show everything without omission footer:\n{full}"
+        );
     }
 }

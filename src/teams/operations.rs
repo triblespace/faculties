@@ -488,6 +488,95 @@ impl Teams {
             )
         })
     }
+
+    /// Search live Teams messages by BM25 words, or case-insensitive literal
+    /// substring (`literal = true`) backed by trigram covers.
+    pub fn search(
+        &self,
+        query: &str,
+        literal: bool,
+        limit: usize,
+    ) -> Result<Noted<Vec<super::index::SearchHit>>> {
+        let tenant = self.config.tenant_selector.as_deref();
+        self.config
+            .storage
+            .scope(|storage| super::index::search(storage, tenant, query, literal, limit))
+    }
+
+    /// Ranked BM25 word search as one source of universal `search`.
+    pub fn search_hits(
+        &self,
+        query: &str,
+    ) -> Result<crate::search::SourceRead<super::index::SearchHit>> {
+        self.config
+            .storage
+            .scope(|storage| super::index::search_hits(storage, query))
+    }
+
+    /// Register and bring Teams' Word and Trigram BM25 covers up to date.
+    pub fn index(&self) -> Result<[usize; 2]> {
+        self.config.storage.scope(super::index::index)
+    }
+
+    /// Live Teams messages ranked by meaning to `text` (WeMM), embedded by the
+    /// resident `faculties maintain` without loading a model in this process.
+    #[cfg(feature = "wemm")]
+    pub fn similar(&self, text: &str, limit: usize) -> Result<Noted<Vec<super::index::SearchHit>>> {
+        anyhow::ensure!(!text.trim().is_empty(), "teams similar requires a query");
+        self.config
+            .storage
+            .require_ambient_models("teams similar")?;
+        let asked = crate::wemm::Asked::text(
+            &self.config.storage,
+            text,
+            crate::wemm::resident::SIMILAR_WAIT,
+        )?;
+        let tenant = self.config.tenant_selector.as_deref();
+        self.config.storage.scope(|storage| {
+            super::index::similar(
+                storage,
+                crate::wemm::Scorer::Asked(&asked),
+                tenant,
+                text,
+                limit,
+            )
+        })
+    }
+
+    #[cfg(feature = "wemm")]
+    pub fn similar_with(
+        &self,
+        session: &crate::wemm::Session,
+        text: &str,
+        limit: usize,
+    ) -> Result<Noted<Vec<super::index::SearchHit>>> {
+        let tenant = self.config.tenant_selector.as_deref();
+        self.config.storage.scope(|storage| {
+            super::index::similar(
+                storage,
+                crate::wemm::Scorer::Bound(session),
+                tenant,
+                text,
+                limit,
+            )
+        })
+    }
+
+    #[cfg(not(feature = "wemm"))]
+    pub fn similar(
+        &self,
+        _text: &str,
+        _limit: usize,
+    ) -> Result<Noted<Vec<super::index::SearchHit>>> {
+        crate::wemm_unavailable()
+    }
+
+    #[cfg(feature = "wemm")]
+    pub fn derive_wemm(&self, session: &crate::wemm::Session) -> Result<crate::wemm::Derived> {
+        self.config
+            .storage
+            .scope(|storage| super::index::derive_wemm(storage, session))
+    }
     /// Interactive host interface. The callback delivers the device-code instructions.
     /// Not exposed as MCP: it can wait for a person and accepts configured credentials.
     pub fn login(
@@ -864,7 +953,7 @@ fn source_fragment(tenant: &str) -> Fragment {
     teams_core::source_fragment(tenant)
 }
 
-fn source_id_for_tenant(tenant: &str) -> Result<Id> {
+pub(super) fn source_id_for_tenant(tenant: &str) -> Result<Id> {
     let tenant = tenant.trim();
     if tenant.is_empty() || is_generic_tenant(tenant) {
         bail!("Teams collection state requires one concrete tenant, got {tenant:?}");
@@ -2409,7 +2498,7 @@ impl ReadMessage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 struct ReadVersion {
     author_names: BTreeSet<Inline<Handle<UTF8String>>>,
     deleted: bool,
@@ -2418,6 +2507,21 @@ struct ReadVersion {
     created_at_key: i128,
     content: Option<Inline<Handle<UTF8String>>>,
     attachments: BTreeSet<Id>,
+    /// Preserved for read-side forwarded-message extraction; excluded from
+    /// version equality because raw Graph JSON includes the transport `etag`.
+    raw: Option<Inline<Handle<UTF8String>>>,
+}
+
+impl PartialEq for ReadVersion {
+    fn eq(&self, other: &Self) -> bool {
+        self.author_names == other.author_names
+            && self.deleted == other.deleted
+            && self.created_at == other.created_at
+            && self.modified_at == other.modified_at
+            && self.created_at_key == other.created_at_key
+            && self.content == other.content
+            && self.attachments == other.attachments
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2580,6 +2684,11 @@ where
         pattern!(catalog, [{ observation_id @ archive::attachment: ?attachment }])
     )
     .collect::<BTreeSet<_>>();
+    let raw = find!(
+        raw: Inline<Handle<UTF8String>>,
+        pattern!(catalog, [{ observation_id @ teams::message_raw: ?raw }])
+    )
+    .min();
     Ok(ReadVersion {
         author_names,
         deleted,
@@ -2588,6 +2697,7 @@ where
         created_at_key: interval_key(created_at),
         content,
         attachments,
+        raw,
     })
 }
 
@@ -2628,12 +2738,16 @@ fn read_messages(
             let content = version
                 .as_ref()
                 .filter(|version| !version.deleted)
-                .map(|version| {
-                    read_utf8string(
+                .map(|version| -> Result<String> {
+                    let body = read_utf8string(
                         &view.reader,
                         version.content.expect("present observation has content"),
                         "Teams message content",
-                    )
+                    )?;
+                    let raw_json = version.raw.and_then(|handle| {
+                        read_utf8string(&view.reader, handle, "Teams raw message").ok()
+                    });
+                    Ok(message_content_with_forwards(&body, raw_json.as_deref()))
                 })
                 .transpose()?;
             let mut author_names = version
@@ -3266,15 +3380,21 @@ fn parse_json_attachments(
             .get("name")
             .and_then(JsonValue::as_str)
             .map(str::to_owned);
-        let content_type = attachment
+        let mut content_type = attachment
             .get("contentType")
             .and_then(JsonValue::as_str)
             .map(str::to_owned);
-        let content_bytes = attachment
+        let mut content_bytes = attachment
             .get("contentBytes")
             .and_then(JsonValue::as_str)
             .map(decode_base64)
             .transpose()?;
+        if content_bytes.is_none() {
+            if let Some(forwarded) = extract_forwarded_message(attachment) {
+                content_bytes = Some(forwarded.text.into_bytes());
+                content_type = Some(forwarded.media_type.to_owned());
+            }
+        }
 
         attachments.push(AttachmentSource {
             source_kind: "attachment",
@@ -3289,6 +3409,145 @@ fn parse_json_attachments(
 
     let _ = (chat_external_id, message_external_id);
     Ok(attachments)
+}
+
+struct ForwardedAttachment {
+    id: Option<String>,
+    sender: Option<String>,
+    text: String,
+    media_type: &'static str,
+}
+
+fn extract_forwarded_message(attachment: &JsonValue) -> Option<ForwardedAttachment> {
+    let is_forwarded = attachment
+        .get("contentType")
+        .and_then(JsonValue::as_str)
+        .is_some_and(|ct| ct.trim().eq_ignore_ascii_case("forwardedMessageReference"));
+    if !is_forwarded {
+        return None;
+    }
+    let raw = attachment
+        .get("content")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let id = attachment
+        .get("id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    if let Ok(parsed) = serde_json::from_str::<JsonValue>(raw) {
+        if let Some(obj) = parsed.as_object() {
+            if let Some(text) = obj
+                .get("originalMessageContent")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let sender = obj
+                    .get("originalSender")
+                    .and_then(|s| {
+                        s.get("user")
+                            .and_then(|u| u.get("displayName"))
+                            .or_else(|| s.get("displayName"))
+                            .or(Some(s))
+                    })
+                    .or_else(|| {
+                        obj.get("originalMessageSender").and_then(|s| {
+                            s.get("user")
+                                .and_then(|u| u.get("displayName"))
+                                .or_else(|| s.get("displayName"))
+                                .or(Some(s))
+                        })
+                    })
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let is_html = obj
+                    .get("originalMessageContentType")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("html"))
+                    || (text.contains('<') && text.contains('>'));
+                let media_type = if is_html {
+                    "text/html; charset=utf-8"
+                } else {
+                    "text/plain; charset=utf-8"
+                };
+                return Some(ForwardedAttachment {
+                    id,
+                    sender,
+                    text: text.to_owned(),
+                    media_type,
+                });
+            }
+            return Some(ForwardedAttachment {
+                id,
+                sender: None,
+                text: raw.to_owned(),
+                media_type: "application/json; charset=utf-8",
+            });
+        }
+    }
+
+    Some(ForwardedAttachment {
+        id,
+        sender: None,
+        text: raw.to_owned(),
+        media_type: "text/plain; charset=utf-8",
+    })
+}
+
+/// Surface `forwardedMessageReference` attachment text alongside a Teams
+/// message body so both newly ingested and already-stored forwards remain
+/// readable without mutating `archive::content` identity.
+pub(crate) fn message_content_with_forwards(body: &str, raw_json: Option<&str>) -> String {
+    let Some(raw_json) = raw_json else {
+        return body.to_owned();
+    };
+    let Ok(parsed) = serde_json::from_str::<JsonValue>(raw_json) else {
+        return body.to_owned();
+    };
+    let Some(attachments) = parsed.get("attachments").and_then(JsonValue::as_array) else {
+        return body.to_owned();
+    };
+    let forwards: Vec<ForwardedAttachment> = attachments
+        .iter()
+        .filter_map(extract_forwarded_message)
+        .collect();
+    if forwards.is_empty() {
+        return body.to_owned();
+    }
+    let mut rendered = body.to_owned();
+    for fwd in forwards {
+        let label = match fwd.sender.as_deref() {
+            Some(sender) => format!("[forwarded from {sender}: {}]", fwd.text),
+            None => format!("[forwarded: {}]", fwd.text),
+        };
+        let mut replaced = false;
+        if let Some(id) = fwd.id.as_deref() {
+            for placeholder in [
+                format!("<attachment id=\"{id}\"></attachment>"),
+                format!("<attachment id=\"{id}\"/>"),
+                format!("<attachment id=\"{id}\" />"),
+            ] {
+                if rendered.contains(&placeholder) {
+                    rendered = rendered.replacen(&placeholder, &label, 1);
+                    replaced = true;
+                    break;
+                }
+            }
+        }
+        if !replaced && !rendered.contains(&fwd.text) {
+            if !rendered.trim().is_empty() {
+                rendered.push('\n');
+            }
+            rendered.push_str(&label);
+        }
+    }
+    rendered
 }
 
 fn parse_hosted_content_attachments(
@@ -5729,5 +5988,146 @@ mod tests {
                 .unwrap(),
         );
         storage.close().unwrap();
+    }
+
+    #[test]
+    fn forwarded_message_reference_materializes_attachment_and_renders_text() {
+        let fixture = Fixture::new();
+        let mut msg = graph_message(
+            "chat-fwd",
+            "msg-fwd-1",
+            "2026-11-24T14:00:00Z",
+            "2026-11-24T14:00:00Z",
+            "<attachment id=\"1732456800000\"></attachment>",
+        );
+        msg["attachments"] = json!([{
+            "id": "1732456800000",
+            "contentType": "forwardedMessageReference",
+            "contentUrl": null,
+            "content": "{\"originalMessageId\":\"1732450000000\",\"originalMessageContent\":\"<p>Bitte Rechnung pruefen</p>\",\"originalSender\":{\"user\":{\"displayName\":\"Alice\"}}}",
+            "name": null,
+        }]);
+
+        let (page, _) = page_fragment(
+            "tenant-a",
+            vec![msg.clone()],
+            1,
+            [],
+            "https://graph.example/delta-fwd-1",
+        );
+        fixture.publish(page);
+
+        let teams = Teams::new(fixture.pile.clone(), Some(fixture.key.clone()));
+        let read = teams
+            .read(ReadOptions::default(), ArchiveAccess::Resident)
+            .unwrap();
+        assert_eq!(read.value.len(), 1);
+        let body = read.value[0].content.as_deref().unwrap_or("");
+        assert!(
+            body.contains("Bitte Rechnung pruefen"),
+            "forwarded message text must be visible in teams read, got: {body:?}"
+        );
+        assert!(
+            body.contains("Alice"),
+            "forwarded sender should appear when present, got: {body:?}"
+        );
+        assert!(
+            !body.contains("<attachment id=\"1732456800000\"></attachment>"),
+            "placeholder tag should be replaced with forwarded text, got: {body:?}"
+        );
+
+        // Attachment must be materialized (non-empty file bytes) and exportable.
+        let listed = teams
+            .attachments_list(
+                AttachmentListOptions {
+                    chat_id: None,
+                    message_id: None,
+                    limit: 20,
+                    descending: false,
+                },
+                ArchiveAccess::Resident,
+            )
+            .unwrap();
+        assert_eq!(listed.value.len(), 1);
+        assert!(
+            listed.value[0].size.is_some_and(|s| s > 0),
+            "forwarded attachment must carry materialized bytes: {:?}",
+            listed.value[0]
+        );
+        let exported = teams
+            .attachment_get(
+                AttachmentGetOptions {
+                    source_id: "attachment:1732456800000".to_owned(),
+                    chat_id: None,
+                    message_id: None,
+                },
+                ArchiveAccess::Resident,
+            )
+            .unwrap();
+        let AttachmentLookup::Found(exported_data) = exported.value else {
+            panic!(
+                "expected materialized forwarded attachment, got {:?}",
+                exported.value
+            );
+        };
+        let exported_text = String::from_utf8(exported_data.bytes.as_ref().to_vec()).unwrap();
+        assert_eq!(exported_text, "<p>Bitte Rechnung pruefen</p>");
+
+        // Etag-only re-observation must NOT create a spurious conflict even though
+        // teams::message_raw differs by etag.
+        let mut msg_etag2 = msg;
+        msg_etag2["etag"] = json!("etag-second-observation");
+        let (page2, _) = page_fragment(
+            "tenant-a",
+            vec![msg_etag2],
+            2,
+            [],
+            "https://graph.example/delta-fwd-2",
+        );
+        fixture.publish(page2);
+        let read2 = teams
+            .read(ReadOptions::default(), ArchiveAccess::Resident)
+            .unwrap();
+        assert_eq!(read2.value.len(), 1, "etag-only repeat must not conflict");
+        assert_eq!(read2.value[0].version_count, 1);
+    }
+
+    #[test]
+    fn forwarded_message_with_malformed_or_comment_body_keeps_content() {
+        let fixture = Fixture::new();
+        let mut msg_comment = graph_message(
+            "chat-fwd-2",
+            "msg-fwd-2",
+            "2026-11-24T14:05:00Z",
+            "2026-11-24T14:05:00Z",
+            "<p>FYI</p><attachment id=\"fwd-raw\"></attachment>",
+        );
+        msg_comment["attachments"] = json!([{
+            "id": "fwd-raw",
+            "contentType": "forwardedMessageReference",
+            "contentUrl": null,
+            "content": "unparsed raw forward fallback",
+            "name": null,
+        }]);
+        let (page, _) = page_fragment(
+            "tenant-a",
+            vec![msg_comment],
+            1,
+            [],
+            "https://graph.example/delta-fwd-raw",
+        );
+        fixture.publish(page);
+
+        let teams = Teams::new(fixture.pile.clone(), Some(fixture.key.clone()));
+        let read = teams
+            .read(ReadOptions::default(), ArchiveAccess::Resident)
+            .unwrap();
+        assert_eq!(read.value.len(), 1);
+        let body = read.value[0].content.as_deref().unwrap_or("");
+        assert!(body.contains("<p>FYI</p>"), "got: {body:?}");
+        assert!(
+            body.contains("unparsed raw forward fallback"),
+            "non-JSON forward content must survive as fallback, got: {body:?}"
+        );
     }
 }

@@ -225,7 +225,7 @@ impl Code {
             top,
             lexical_items: lexical_order.len(),
             mention_items: mention_order.len(),
-            provenance: provenance(&facts, &scans, &notes),
+            provenance: provenance(&facts, &mut texts, &scans, &notes)?,
         };
         // Lexical candidates first, then additional mention candidates. No score
         // fusion: both independent ranks and each selection budget are reported.

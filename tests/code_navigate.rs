@@ -7,24 +7,20 @@
 //! own position and its file's imports can tell the two callers apart.
 //!
 //! Bindings are resolved at ingest and stored; the queries read them only.
-//! Tests are serialized because one of them reads the process-wide count of
-//! resolutions.
+//! Resolution counts are tracked per thread so tests run in parallel without
+//! serializing.
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
-use std::sync::Mutex;
 
 #[path = "support/code_git.rs"]
 mod code_git;
 
-use faculties::code::navigate::resolve::RESOLUTIONS;
+use faculties::code::navigate::resolve::resolutions;
 use faculties::code::navigate::{self, Bound, Selection};
 use faculties::code::operations::{Code, Filter, IngestOptions, Revision};
 use faculties::out::{Out, Part};
 use faculties::storage::initialize_signer;
-
-static SERIAL: Mutex<()> = Mutex::new(());
 
 const MANIFEST: &str = "[package]\nname = \"nav-demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
 const LIB: &str =
@@ -192,7 +188,6 @@ fn fresh_units(
 
 #[test]
 fn one_spelling_in_identical_bodies_binds_to_two_definitions_by_import() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let fixture = Fixture::new(demo());
     fixture.ingest();
     let filter = fixture.at_head();
@@ -236,7 +231,6 @@ fn one_spelling_in_identical_bodies_binds_to_two_definitions_by_import() {
 
 #[test]
 fn references_invert_the_stored_relation_and_count_what_did_not_bind() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let fixture = Fixture::new(demo());
     fixture.ingest();
     let filter = fixture.at_head();
@@ -305,7 +299,6 @@ fn references_invert_the_stored_relation_and_count_what_did_not_bind() {
 
 #[test]
 fn saved_work_rebinds_and_the_previous_revision_is_unchanged() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let fixture = Fixture::new(demo());
     fixture.ingest();
     let commit = fixture.head();
@@ -338,7 +331,6 @@ fn saved_work_rebinds_and_the_previous_revision_is_unchanged() {
 /// see the other's edge.
 #[test]
 fn a_binding_changed_only_by_another_file_does_not_leak_across_revisions() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let files = vec![
         ("Cargo.toml", MANIFEST.to_owned()),
         (
@@ -405,11 +397,10 @@ fn a_binding_changed_only_by_another_file_does_not_leak_across_revisions() {
 
 #[test]
 fn reads_after_reopening_resolve_nothing() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let fixture = Fixture::new(demo());
     fixture.ingest();
     let filter = fixture.at_head();
-    let resolved_at_ingest = RESOLUTIONS.load(Ordering::SeqCst);
+    let resolved_at_ingest = resolutions();
     assert!(resolved_at_ingest > 0);
 
     // A fresh store open, as a separate process would make.
@@ -423,7 +414,7 @@ fn reads_after_reopening_resolve_nothing() {
     assert_eq!(bound(&def), "src/alpha.rs:2:8-2:14");
     assert_eq!(refs.references.len(), 6);
     assert_eq!(
-        RESOLUTIONS.load(Ordering::SeqCst),
+        resolutions(),
         resolved_at_ingest,
         "a query ran the resolver"
     );
@@ -431,7 +422,6 @@ fn reads_after_reopening_resolve_nothing() {
 
 #[test]
 fn unresolved_negative_and_wrong_inputs_say_so() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let fixture = Fixture::new(demo());
     fixture.ingest();
     let filter = fixture.at_head();
@@ -478,7 +468,6 @@ fn unresolved_negative_and_wrong_inputs_say_so() {
 
 #[test]
 fn a_scan_catalogued_before_bindings_existed_is_refused_until_re_ingested() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let fixture = Fixture::new(demo());
     // Catalogue the commit the way a pre-binding ingest did: scan, units,
     // items, and no resolution.
@@ -537,7 +526,6 @@ fn a_scan_catalogued_before_bindings_existed_is_refused_until_re_ingested() {
 #[test]
 #[ignore = "real-tree measurement; reads the package's own sources"]
 fn real_tree_cost_and_two_real_callers() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let source = PathBuf::from(std::env::var("NAV_REAL_DIR").unwrap_or_else(|_| ".".to_owned()));
     let directory = tempfile::tempdir().unwrap();
     let repo = directory.path().join("faculties");
@@ -693,7 +681,7 @@ fn real_tree_cost_and_two_real_callers() {
         repo: Some("faculties".to_owned()),
         revision: Revision::parse(Some(&format!("faculties@{}", &commit[..8]))),
     };
-    let resolved = RESOLUTIONS.load(Ordering::SeqCst);
+    let resolved = resolutions();
     let fresh = Code::new(pile.clone(), Some(key.clone()));
     for position in ["src/code/cli.rs:291:21", "src/code/cli.rs:317:38"] {
         let started = std::time::Instant::now();
@@ -710,11 +698,7 @@ fn real_tree_cost_and_two_real_callers() {
         "--- code refs src/code/cli.rs:291:21 ({:?})\n{text}",
         started.elapsed()
     );
-    assert_eq!(
-        RESOLUTIONS.load(Ordering::SeqCst),
-        resolved,
-        "a query resolved"
-    );
+    assert_eq!(resolutions(), resolved, "a query resolved");
 }
 
 /// What each ingest scenario adds, by record type: the facts and blob bytes
@@ -730,7 +714,6 @@ fn attribute_growth_by_record_type() {
     use triblespace::prelude::blobencodings::UTF8String;
     use triblespace::prelude::{Id, TribleSet};
 
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let source = PathBuf::from(std::env::var("NAV_REAL_DIR").unwrap_or_else(|_| ".".to_owned()));
     let mut base: Vec<(String, Vec<u8>)> = Vec::new();
     let mut stack = vec![source.clone()];
@@ -824,7 +807,7 @@ fn attribute_growth_by_record_type() {
         .unwrap();
         let mut bindings = TribleSet::new();
         let mut blobs = HashMap::new();
-        let before = RESOLUTIONS.load(Ordering::SeqCst);
+        let before = resolutions();
         navigate::store::stage_scan(
             scan,
             files,
@@ -842,7 +825,7 @@ fn attribute_growth_by_record_type() {
             },
         )
         .unwrap();
-        let resolved = RESOLUTIONS.load(Ordering::SeqCst) - before;
+        let resolved = resolutions() - before;
         let mut catalogue_facts = TribleSet::new();
         for (path, bytes) in files {
             let Some(language) = Language::of_path(path) else {

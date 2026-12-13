@@ -80,8 +80,8 @@ static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "memory_search",
-        description: "Exact lexical retrieval rebuilt from one frozen maintained Memory view.",
-        input_schema: r#"{"type":"object","properties":{"query":{"type":"string","minLength":1,"description":"Literal query; @ has no host-file meaning."}},"required":["query"],"additionalProperties":false}"#,
+        description: "Ranked BM25 word retrieval (or case-insensitive substring when literal is true) over one frozen maintained Memory view. Uses attached BM25/trigram covers when indexed.",
+        input_schema: r#"{"type":"object","properties":{"query":{"type":"string","minLength":1,"description":"Literal query; @ has no host-file meaning."},"literal":{"type":"boolean","default":false,"description":"Match query as a case-insensitive substring instead of BM25 word tokens."}},"required":["query"],"additionalProperties":false}"#,
     },
     Tool {
         name: "memory_similar",
@@ -172,6 +172,10 @@ arguments!(Respan {
 });
 arguments!(Repair { dry_run: Option<bool> });
 arguments!(ContextArgs { budget_chars: Option<usize>, chunk_overhead: Option<usize>, about: Option<String>, filter: Option<String>, remove: Option<String>, sim_threshold: Option<f32>, tags: Option<Vec<String>>, without_tags: Option<Vec<String>> });
+arguments!(SearchQuery {
+    query: String,
+    literal: Option<bool>
+});
 arguments!(Tag { tag: Option<String> });
 arguments!(Grain { grain: String });
 arguments!(OptionalGrain { grain: Option<String> });
@@ -273,8 +277,8 @@ impl Faculty for Memory {
                 memory.respan_seams(args.dry_run.unwrap_or(false), out)
             }
             "memory_search" => {
-                let args: Query = decode_arguments(arguments)?;
-                memory.search(&args.query, out)
+                let args: SearchQuery = decode_arguments(arguments)?;
+                memory.search_with(&args.query, args.literal.unwrap_or(false), out)
             }
             "memory_similar" => {
                 let args: Query = decode_arguments(arguments)?;

@@ -9,14 +9,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use triblespace::core::collection::CollectionStoreExt;
+use triblespace::core::collection::{CollectionSnapshotExt, CollectionStoreExt};
 use triblespace::core::query::register::Resolution;
 use triblespace::core::reactive::driver::{Bounds, CollectionDriver};
-use triblespace::core::repo::StorageFlush;
+use triblespace::core::repo::{SnapshotSource, StorageFlush};
 use triblespace::prelude::*;
 
 use super::{
-    ask_quiet_since, eligible_goals, nudges_in, open_asks, program, quota_ok, read_ignited,
+    analyze_collection_facts, analyze_files, analyze_seed, ask_quiet_since, builtin_labels,
+    eligible_goals, nudges_in, open_asks, program, quota_ok, read_ignited, render_analysis,
     run_requests_in, settle, tick_fragment, Sensed,
 };
 use crate::goals::Goals;
@@ -32,9 +33,9 @@ use crate::storage::Storage;
     about = "The colony's rule environment: positive sensors, text rules, one driver"
 )]
 pub struct Cli {
-    /// Pile the sensors read Goals and Quota from.
+    /// Pile the sensors read Goals and Quota from (required for `tick` and pile-backed `analyze`).
     #[arg(long, env = "PILE")]
-    pile: PathBuf,
+    pile: Option<PathBuf>,
     /// Existing durable signing-key file. Reads and writes never create it.
     #[arg(long, env = "TRIBLESPACE_KEY")]
     key: Option<PathBuf>,
@@ -70,6 +71,106 @@ enum Command {
         /// Append one JSON line per tick here.
         #[arg(long)]
         log: Option<PathBuf>,
+    },
+    /// Reconstruct implicit structure, strata, FKMP termination verdict, and optional backward slice.
+    Analyze {
+        /// Analyze one or more self-contained `.rules` files instead of reading a pile.
+        #[arg(long = "file", value_name = "PATH")]
+        files: Vec<PathBuf>,
+        /// Analyze the built-in colony seed rules (`ignite.rules` + `ask_jp.rules`).
+        #[arg(long)]
+        seed: bool,
+        /// Analyze the built-in automated paper-review Avalanche rules (`paper_review.rules`).
+        #[arg(long)]
+        paper_review: bool,
+        /// Pile holding the rules collection when analyzing a pile; defaults to --pile.
+        #[arg(long)]
+        rules_pile: Option<PathBuf>,
+        /// Compute a backward may-dependence slice from this attribute (alias, 32-hex id, or prefix).
+        #[arg(long)]
+        slice: Option<String>,
+    },
+    /// Scan a paper's tabular source-data deposit (CSV/TSV) and/or GRIM mean checks,
+    /// run the automated paper-review Avalanche rules, and print the findings report.
+    PaperReview {
+        /// Path to a CSV or TSV source-data deposit to scan.
+        #[arg(long)]
+        csv: Option<PathBuf>,
+        /// One or more GRIM checks formatted as `LABEL=MEAN:N:DECIMALS` (or `MEAN:N:DECIMALS`).
+        #[arg(long = "grim", value_name = "SPEC")]
+        grim: Vec<String>,
+        /// Optional paper DOI metadata.
+        #[arg(long)]
+        doi: Option<String>,
+        /// Optional paper title metadata.
+        #[arg(long)]
+        title: Option<String>,
+        /// Publish observations (and install paper-review rules if needed) into a rules collection
+        /// and settle `CollectionDriver` instead of evaluating in memory.
+        #[arg(long)]
+        publish: bool,
+        /// Target pile when `--publish` is set; defaults to `--pile` / `PILE`.
+        #[arg(long)]
+        rules_pile: Option<PathBuf>,
+    },
+    /// Malleable Avalanche views: seed, list, inspect, publish edited revisions,
+    /// and run ephemerally over frozen readings with zero intermediate pile writes.
+    View {
+        /// Pile holding the rules collection; defaults to `--pile` / `PILE`.
+        #[arg(long)]
+        rules_pile: Option<PathBuf>,
+        #[command(subcommand)]
+        action: ViewCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ViewCommand {
+    /// Publish a built-in seed malleable view (`quota-summary` or `habit-due`) into the rules collection.
+    Seed {
+        /// Which seed view to publish (`quota-summary` or `habit-due`).
+        #[arg(long, default_value = "quota-summary")]
+        view: String,
+    },
+    /// List stored malleable view revisions and register heads.
+    List,
+    /// Render the editable Avalanche `.rules` source for one stored view revision.
+    Show {
+        /// 32-hex view revision ID.
+        revision: String,
+    },
+    /// Parse, FKMP-certify, and publish an edited malleable view `.rules` file without rebuilding.
+    Publish {
+        /// View name (`metadata::name`), e.g. `quota-summary`.
+        #[arg(long)]
+        name: String,
+        /// Path to the `.rules` source file.
+        #[arg(long)]
+        file: PathBuf,
+        /// Optional prior view revision ID this revision supersedes.
+        #[arg(long)]
+        supersedes: Option<String>,
+    },
+    /// Evaluate a pinned malleable view revision ephemerally against frozen readings.
+    Run {
+        /// 32-hex view revision ID to run.
+        revision: String,
+        /// One or more target entity IDs (optional when `--seed` is set).
+        #[arg(long = "target")]
+        targets: Vec<String>,
+        /// Optional snapshot-boundary seed (`latest_quota`, `active_habits`, `open_decisions`).
+        #[arg(long)]
+        seed: Option<String>,
+        /// Collection holding the target readings (`quota`, `goals`, `habits`, `decisions`,
+        /// `knowledge`, `rules`, `code`, `paper_review`, or a 32-hex scope ID).
+        #[arg(long)]
+        collection: Option<String>,
+        /// Explicit as-of evaluation time (Unix seconds; defaults to current wall clock).
+        #[arg(long)]
+        as_of: Option<i64>,
+        /// Firing budget for ephemeral evaluation.
+        #[arg(long, default_value_t = 1024)]
+        budget: usize,
     },
 }
 
@@ -109,22 +210,229 @@ fn ignite_dry_run(script: &Path) -> Result<(Option<String>, String)> {
 }
 
 fn execute(cli: Cli, output: &mut Out<'_>) -> Result<()> {
-    let Command::Tick {
-        rules_pile,
-        owner,
-        ignite_state,
-        max_polls,
-        compare,
-        ignite_script,
-        ask_script,
-        log,
-    } = cli.command;
+    match cli.command {
+        Command::Analyze {
+            files,
+            seed,
+            paper_review,
+            rules_pile,
+            slice,
+        } => {
+            let modes =
+                usize::from(seed) + usize::from(paper_review) + usize::from(!files.is_empty());
+            if modes > 1 {
+                bail!("--seed, --paper-review, and --file are mutually exclusive");
+            }
+            let (analysis, labels) = if seed {
+                analyze_seed()?
+            } else if paper_review {
+                crate::paper_review::analyze()?
+            } else if !files.is_empty() {
+                analyze_files(&files)?
+            } else {
+                let pile = rules_pile.or(cli.pile).context(
+                    "rules analyze requires --file, --seed, --paper-review, or a pile (--rules-pile / --pile / PILE)",
+                )?;
+                let rules_storage = Storage::new(pile, cli.key);
+                let facts: TribleSet = rules_storage.with_store(|store, signer, runtime| {
+                    let root = rules_storage.open_collection_read(
+                        store,
+                        RULES_SCOPE_ID,
+                        signer.verifying_key(),
+                        runtime,
+                    )?;
+                    let snapshot = store.snapshot()?;
+                    Ok(snapshot.collection(root)?.view()?)
+                })?;
+                let mut labels = builtin_labels();
+                labels.extend(crate::paper_review::labels());
+                let analysis = analyze_collection_facts(&facts, &mut labels)?;
+                (analysis, labels)
+            };
+            let rendered = render_analysis(&analysis, &labels, slice.as_deref())?;
+            output.text(rendered)?;
+            Ok(())
+        }
+        Command::PaperReview {
+            csv,
+            grim,
+            doi,
+            title,
+            publish,
+            rules_pile,
+        } => execute_paper_review(
+            csv,
+            grim,
+            doi,
+            title,
+            publish,
+            rules_pile.or(cli.pile),
+            cli.key,
+            output,
+        ),
+        Command::View { rules_pile, action } => {
+            execute_view(cli.pile, rules_pile, cli.key, action, output)
+        }
+        Command::Tick {
+            rules_pile,
+            owner,
+            ignite_state,
+            max_polls,
+            compare,
+            ignite_script,
+            ask_script,
+            log,
+        } => execute_tick(
+            cli.pile.context("rules tick requires --pile or PILE")?,
+            cli.key,
+            rules_pile,
+            owner,
+            ignite_state,
+            max_polls,
+            compare,
+            ignite_script,
+            ask_script,
+            log,
+            output,
+        ),
+    }
+}
 
+#[allow(clippy::too_many_arguments)]
+fn execute_paper_review(
+    csv: Option<PathBuf>,
+    grim_specs: Vec<String>,
+    doi: Option<String>,
+    title: Option<String>,
+    publish: bool,
+    pile: Option<PathBuf>,
+    key: Option<PathBuf>,
+    output: &mut Out<'_>,
+) -> Result<()> {
+    use crate::paper_review::{
+        evaluate_in_memory, program as paper_program, query_outcomes, render_report,
+        rng::ScanConfig, scan_deposit_into_fragment, GrimInput,
+    };
+    use triblespace::core::blob::MemoryBlobStore;
+
+    if csv.is_none() && grim_specs.is_empty() {
+        bail!("rules paper-review requires at least --csv <PATH> or --grim <SPEC>");
+    }
+    let csv_text = match &csv {
+        Some(path) => Some(
+            std::fs::read_to_string(path)
+                .with_context(|| format!("read CSV/TSV deposit {}", path.display()))?,
+        ),
+        None => None,
+    };
+    let mut grim_inputs = Vec::with_capacity(grim_specs.len());
+    for (idx, spec) in grim_specs.iter().enumerate() {
+        let (label, rest) = match spec.split_once('=') {
+            Some((l, r)) => (l.trim().to_owned(), r.trim()),
+            None => (format!("grim_{}", idx + 1), spec.trim()),
+        };
+        let parts: Vec<&str> = rest.split(':').collect();
+        if parts.len() != 3 {
+            bail!("--grim {spec:?} must have format [LABEL=]MEAN:N:DECIMALS");
+        }
+        let reported_mean: f64 = parts[0]
+            .parse()
+            .with_context(|| format!("parse mean in --grim {spec:?}"))?;
+        let sample_size: u64 = parts[1]
+            .parse()
+            .with_context(|| format!("parse N in --grim {spec:?}"))?;
+        let decimals: u32 = parts[2]
+            .parse()
+            .with_context(|| format!("parse decimals in --grim {spec:?}"))?;
+        grim_inputs.push(GrimInput {
+            label,
+            reported_mean,
+            sample_size,
+            decimals,
+            items_per_score: 1,
+        });
+    }
+
+    let config = ScanConfig::default();
+    if !publish {
+        let mut blobs = MemoryBlobStore::new();
+        let (obs_frag, report) = scan_deposit_into_fragment(
+            &mut blobs,
+            None,
+            None,
+            doi.as_deref(),
+            title.as_deref(),
+            csv_text.as_deref(),
+            &grim_inputs,
+            &config,
+        )?;
+        let (_, outcomes) = evaluate_in_memory(&obs_frag.into_facts())?;
+        output.text(render_report(&report, &outcomes))?;
+        return Ok(());
+    }
+
+    let pile_path =
+        pile.context("rules paper-review --publish requires --rules-pile / --pile / PILE")?;
+    let storage = Storage::new(pile_path, key);
+    let rendered = storage.with_store(|store, signer, runtime| {
+        let root = storage.open_collection_write(
+            store,
+            RULES_SCOPE_ID,
+            signer.verifying_key(),
+            runtime,
+        )?;
+        let (obs_frag, report) = scan_deposit_into_fragment(
+            store,
+            None,
+            None,
+            doi.as_deref(),
+            title.as_deref(),
+            csv_text.as_deref(),
+            &grim_inputs,
+            &config,
+        )?;
+        store.commit(root, signer, paper_program()?)?;
+        store.commit(root, signer, obs_frag)?;
+        store.flush()?;
+        let mut driver = CollectionDriver::new(
+            root,
+            ENVIRONMENT_ANCHOR,
+            signer.clone(),
+            Bounds {
+                firings: 256,
+                chunk: 32,
+                time: Duration::from_secs(5),
+            },
+        );
+        let _ = settle(&mut driver, store, 16)?;
+        let snap = store.snapshot()?;
+        let facts: TribleSet = snap.collection(root)?.view()?;
+        let outcomes = query_outcomes(&facts);
+        Ok(render_report(&report, &outcomes))
+    })?;
+    output.text(rendered)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_tick(
+    pile: PathBuf,
+    key: Option<PathBuf>,
+    rules_pile: Option<PathBuf>,
+    owner: String,
+    ignite_state: PathBuf,
+    max_polls: usize,
+    compare: bool,
+    ignite_script: Option<PathBuf>,
+    ask_script: Option<PathBuf>,
+    log: Option<PathBuf>,
+    output: &mut Out<'_>,
+) -> Result<()> {
     // Sense: one read of Goals and Quota, then the two local state files.
-    let states = Goals::with_storage(Storage::new(cli.pile.clone(), cli.key.clone()))
+    let states = Goals::with_storage(Storage::new(pile.clone(), key.clone()))
         .goal_states()
         .context("sense compass")?;
-    let view = Quota::with_storage(Storage::new(cli.pile.clone(), cli.key.clone()))
+    let view = Quota::with_storage(Storage::new(pile.clone(), key.clone()))
         .show()
         .context("sense quota")?;
     let now_unix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
@@ -154,7 +462,7 @@ fn execute(cli: Cli, output: &mut Out<'_>) -> Result<()> {
     let at = crate::clock::point_now()?;
     let tick = tick_fragment(at, &sensed)?;
     let tick_id = tick.root().expect("a tick exports one root");
-    let rules_storage = Storage::new(rules_pile.unwrap_or(cli.pile), cli.key);
+    let rules_storage = Storage::new(rules_pile.unwrap_or(pile), key);
     let (settled, seeded, requests, nudges) =
         rules_storage.with_store(|store, signer, runtime| {
             let root = rules_storage.open_collection_write(
@@ -248,6 +556,193 @@ fn chrono_now(unix: i64) -> String {
     chrono::DateTime::from_timestamp(unix, 0)
         .map(|t| t.format("%FT%TZ").to_string())
         .unwrap_or_else(|| unix.to_string())
+}
+
+fn parse_id_hex(label: &str, raw: &str) -> Result<Id> {
+    Id::from_hex(raw.trim()).with_context(|| format!("invalid 32-hex {label} id {raw:?}"))
+}
+
+fn execute_view(
+    data_pile: Option<PathBuf>,
+    rules_pile: Option<PathBuf>,
+    key: Option<PathBuf>,
+    action: ViewCommand,
+    output: &mut Out<'_>,
+) -> Result<()> {
+    use super::view as mv;
+
+    let rp = rules_pile
+        .or_else(|| data_pile.clone())
+        .context("rules view requires --rules-pile, --pile, or PILE")?;
+    let rules_storage = Storage::new(rp.clone(), key.clone());
+
+    match action {
+        ViewCommand::Seed { view } => {
+            let (view_name, source) = match view.as_str() {
+                "quota-summary" => ("quota-summary", mv::quota_summary_v1_source()),
+                "habit-due" => ("habit-due", mv::habit_due_v1_source()),
+                other => bail!("unknown seed view {other:?}; expected quota-summary or habit-due"),
+            };
+            let compiled = mv::compile_view_revision(view_name, &source, None)?;
+            rules_storage.with_store(|store, signer, runtime| {
+                let root = rules_storage.open_collection_write(
+                    store,
+                    RULES_SCOPE_ID,
+                    signer.verifying_key(),
+                    runtime,
+                )?;
+                store.commit(root, signer, compiled.fragment.clone())?;
+                store.flush()?;
+                Ok(())
+            })?;
+            output.line(format!(
+                "seeded {view_name} view_revision={:x} ({} rule(s), WeaklyAcyclic)",
+                compiled.view_revision,
+                compiled.rule_revisions.len()
+            ))?;
+            Ok(())
+        }
+        ViewCommand::List => {
+            let views = rules_storage.with_store(|store, signer, runtime| {
+                let root = rules_storage.open_collection_read(
+                    store,
+                    RULES_SCOPE_ID,
+                    signer.verifying_key(),
+                    runtime,
+                )?;
+                let snapshot = store.snapshot()?;
+                let facts: TribleSet = snapshot.collection(root)?.view()?;
+                Ok(mv::list_views(&facts, Some(&snapshot)))
+            })?;
+            if views.is_empty() {
+                output.line("no malleable views stored")?;
+            } else {
+                for v in views {
+                    let head = if v.is_head { " [head]" } else { "" };
+                    let name = v.name.as_deref().unwrap_or("<unnamed>");
+                    output.line(format!(
+                        "{:x}  {name}  ({} rule(s)){head}",
+                        v.view_revision,
+                        v.rule_revisions.len()
+                    ))?;
+                }
+            }
+            Ok(())
+        }
+        ViewCommand::Show { revision } => {
+            let rev = parse_id_hex("view revision", &revision)?;
+            let source = rules_storage.with_store(|store, signer, runtime| {
+                let root = rules_storage.open_collection_read(
+                    store,
+                    RULES_SCOPE_ID,
+                    signer.verifying_key(),
+                    runtime,
+                )?;
+                let snapshot = store.snapshot()?;
+                let facts: TribleSet = snapshot.collection(root)?.view()?;
+                mv::render_view_source(&facts, rev)
+            })?;
+            output.text(source)?;
+            Ok(())
+        }
+        ViewCommand::Publish {
+            name,
+            file,
+            supersedes,
+        } => {
+            let source = std::fs::read_to_string(&file)
+                .with_context(|| format!("read view source {}", file.display()))?;
+            let prev = supersedes
+                .as_deref()
+                .map(|raw| parse_id_hex("supersedes", raw))
+                .transpose()?;
+            let compiled = mv::compile_view_revision(&name, &source, prev)?;
+            rules_storage.with_store(|store, signer, runtime| {
+                let root = rules_storage.open_collection_write(
+                    store,
+                    RULES_SCOPE_ID,
+                    signer.verifying_key(),
+                    runtime,
+                )?;
+                store.commit(root, signer, compiled.fragment.clone())?;
+                store.flush()?;
+                Ok(())
+            })?;
+            output.line(format!(
+                "published {name:?} view_revision={:x} ({} rule(s), WeaklyAcyclic)",
+                compiled.view_revision,
+                compiled.rule_revisions.len()
+            ))?;
+            Ok(())
+        }
+        ViewCommand::Run {
+            revision,
+            targets,
+            seed,
+            collection,
+            as_of,
+            budget,
+        } => {
+            let parsed_seed = seed.as_deref().map(mv::SnapshotSeed::parse).transpose()?;
+            if targets.is_empty() && parsed_seed.is_none() {
+                bail!("rules view run requires either --target <ID> or --seed <KIND>");
+            }
+            let rev = parse_id_hex("view revision", &revision)?;
+            let mut target_ids: Vec<Id> = targets
+                .iter()
+                .map(|t| parse_id_hex("target", t))
+                .collect::<Result<_>>()?;
+            let collection_name = collection
+                .as_deref()
+                .unwrap_or_else(|| parsed_seed.map_or("quota", |s| s.default_collection()));
+            let readings_scope = super::mcp::resolve_collection_scope(collection_name)?;
+            let as_of_val = match as_of {
+                Some(secs) => crate::quota::unix_point(secs)?,
+                None => crate::clock::point_now()?,
+            };
+            let rules_facts: TribleSet = rules_storage.with_store(|store, signer, runtime| {
+                let root = rules_storage.open_collection_read(
+                    store,
+                    RULES_SCOPE_ID,
+                    signer.verifying_key(),
+                    runtime,
+                )?;
+                let snapshot = store.snapshot()?;
+                Ok(snapshot.collection(root)?.view()?)
+            })?;
+            let dp = data_pile.unwrap_or(rp);
+            let data_storage = Storage::new(dp, key);
+            let (readings_facts, extra_facts) =
+                data_storage.with_store(|store, signer, runtime| {
+                    let root = data_storage.open_collection_read(
+                        store,
+                        readings_scope,
+                        signer.verifying_key(),
+                        runtime,
+                    )?;
+                    let snapshot = store.snapshot()?;
+                    let df: TribleSet = snapshot.collection(root)?.view()?;
+                    let mut extra = TribleSet::new();
+                    if let Some(seed_kind) = parsed_seed {
+                        let seeded = mv::seed_snapshot_demands(seed_kind, &df, Some(&snapshot))?;
+                        target_ids.extend(seeded.targets);
+                        extra += seeded.extra_facts;
+                    }
+                    Ok((df, extra))
+                })?;
+            let result = mv::evaluate_view_with_extra(
+                &rules_facts,
+                rev,
+                &readings_facts,
+                &extra_facts,
+                &target_ids,
+                as_of_val,
+                budget,
+            )?;
+            output.text(mv::render_eval_result(&result))?;
+            Ok(())
+        }
+    }
 }
 
 pub fn run() -> Result<()> {

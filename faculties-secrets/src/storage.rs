@@ -678,6 +678,73 @@ where
     })
 }
 
+/// Save one request as a user-protected structured item (no node wrap, no
+/// colony recipient delivery), with the fact that it fulfils the request in
+/// the same commit. Enforces the same idempotency, freshness, destination,
+/// workspace, field-set, and required-value checks as
+/// [`fulfil_request_in_colony`]. No secret or passphrase is echoed in errors.
+#[allow(clippy::too_many_arguments)]
+pub fn fulfil_request_protected<S, R>(
+    store: &mut S,
+    signing_key: &SigningKey,
+    collection: SecretsCollection,
+    mut observe: impl FnMut(&mut S) -> Result<SecretsSnapshot<R>>,
+    request: triblespace::core::id::Id,
+    workspace: Option<triblespace::core::id::Id>,
+    expected_fields: &[triblespace::core::id::Id],
+    values: &[super::request::ProvidedValue<'_>],
+    added: &[super::request::AddedField<'_>],
+    by: Option<triblespace::core::id::Id>,
+    created_at: IntervalValue,
+    protection: super::protected::Protection<'_>,
+) -> Result<Fulfilment>
+where
+    S: Store + CollectionStoreExt,
+    R: BlobStoreGet + CapabilityProofRead,
+{
+    let view = observe(store)?;
+    if !view.lag().is_current() {
+        bail!(
+            "the Secrets view lags its source ({}); retry once it is current",
+            view.lag()
+        );
+    }
+    let facts = view
+        .facts()
+        .ok_or_else(|| anyhow!("request {request:X} is not in this collection's view"))?;
+    let existing = super::request::fulfilments(facts, request);
+    if !existing.is_empty() {
+        return Ok(Fulfilment {
+            items: existing,
+            reused: true,
+            delivered: 0,
+        });
+    }
+    let mut names = Vec::new();
+    let (label, laid) = super::request::layout(
+        facts,
+        view.store_snapshot(),
+        collection.handle(),
+        request,
+        workspace,
+        expected_fields,
+        values,
+        added,
+        &mut names,
+    )?;
+    drop(view);
+    let mut sealed = super::protected::prepare_laid_out(&label, &laid, created_at, protection)?;
+    sealed.fragment += super::request::fulfils_fragment(sealed.secret, request, by);
+    store
+        .commit(collection.source, signing_key, sealed.fragment)
+        .map_err(|error| anyhow!("publish protected secret request fulfilment: {error}"))?;
+    Ok(Fulfilment {
+        items: vec![sealed.secret],
+        reused: false,
+        delivered: 0,
+    })
+}
+
 /// Durably decline one request. Refuses a fulfilled one; declining twice
 /// writes the same intrinsic facts again.
 pub fn decline_request<S, R>(

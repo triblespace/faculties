@@ -53,7 +53,7 @@ const TOOLS: &[Tool] = &[
     Tool { name: "knowledge_tag_remove", description: "Remove a tag by publishing a successor when necessary.", input_schema: TAG },
     Tool { name: "knowledge_tag_list", description: "List known tags and revision counts.", input_schema: EMPTY },
     Tool { name: "knowledge_tag_mint", description: "Create or find a content-derived named tag and return its ID.", input_schema: r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"# },
-    Tool { name: "knowledge_search", description: "Search current revision titles/content with optional matching-line context.", input_schema: r#"{"type":"object","properties":{"query":{"type":"string"},"context":{"type":"boolean","default":false},"all":{"type":"boolean","default":false}},"required":["query"],"additionalProperties":false}"# },
+    Tool { name: "knowledge_search", description: "Search current revision titles and bodies by ranked BM25 word tokens (title weighted 1.0, body 0.5), or case-insensitive substring when literal is true, with optional matching-line context. Uses attached BM25/trigram covers when indexed.", input_schema: r#"{"type":"object","properties":{"query":{"type":"string"},"context":{"type":"boolean","default":false},"all":{"type":"boolean","default":false},"literal":{"type":"boolean","default":false}},"required":["query"],"additionalProperties":false}"# },
     Tool { name: "knowledge_similar", description: "Rank current revisions by meaning in the one WeMM space. Requires the wemm build and the resident `faculties maintain`, which embeds the query (this process loads no model and waits at most 30 s for it). It derives the rows in the background; a partial index says so.", input_schema: r#"{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}"# },
     Tool { name: "knowledge_check", description: "Report live-frontier link integrity without requesting optional whole-corpus Typst compilation.", input_schema: EMPTY },
     Tool { name: "knowledge_lint", description: "Report markup/reference normalization; fix publishes successors, check returns an error if changes are needed. Exact revision citations remain pinned.", input_schema: r#"{"type":"object","properties":{"fix":{"type":"boolean","default":false},"check":{"type":"boolean","default":false}},"additionalProperties":false}"# },
@@ -159,6 +159,8 @@ struct Search {
     context: bool,
     #[serde(default)]
     all: bool,
+    #[serde(default)]
+    literal: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -320,7 +322,7 @@ impl Faculty for Knowledge {
             "knowledge_search" => {
                 let args: Search = decode_arguments(arguments)?;
                 super::operations::noted_text(
-                    knowledge.search(&args.query, args.context, args.all)?,
+                    knowledge.search_with(&args.query, args.context, args.all, args.literal)?,
                     out,
                 )
             }

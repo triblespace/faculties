@@ -1,7 +1,8 @@
 //! Spawn's side of a node delivery binding: the transport adapter between
-//! the node's claimed delivery and an agy conversation that can take input
-//! only between its turns (the feeder, on its stdin) or before its next model
-//! call (the PreInvocation hook).
+//! the node's claimed delivery and a fed agent that can take input only
+//! between its turns (the feeder, on its stdin) or, for agy, before its next
+//! model call (the PreInvocation hook). The agent is agy or Claude
+//! ([`Transcripts`]); each is judged by its own record only.
 //!
 //! The node owns the queue and the claims. This adapter holds at most one
 //! offer per zooid in a private sidecar beside the zooid's other state, and
@@ -12,8 +13,11 @@
 //!   delivery for a run whose custody was fenced is not written at all and
 //!   answers `refused_before_prepare`: this call prepared nothing, which is
 //!   not a claim that the delivery was never handed off.
-//! - `lookup`: `accepted` only on the provider's own record that the exact
-//!   presented text was on the input path of a model call ([`presented_step`]);
+//! - `lookup`: `accepted` only on the provider's own record that the
+//!   presented text reached a model call: agy's input to a model call
+//!   ([`presented_step`]), or Claude's session transcript holding
+//!   the offer's delivery line and then an answer
+//!   ([`super::claude_feed::presented_at`]);
 //!   `pending` while the live binding may still hand it off; on a lookup for
 //!   the explicitly replaced predecessor, `not_submitted` only from a durable
 //!   `prepared` record (which this call turns `withdrawn` under the lock, so no
@@ -79,8 +83,10 @@ pub struct Offer {
     pub binding: Id,
     pub run: Id,
     pub conversation: String,
-    /// The byte the run's own part of the conversation's transcript starts
-    /// at (0 for a fresh conversation).
+    /// The byte the provider's record of this offer starts at: for agy,
+    /// where the run's own part of the conversation's transcript starts (0
+    /// for a fresh conversation); for Claude, the session transcript's
+    /// length when the offer was handed off ([`Handoff::hand_off_from`]).
     pub from: u64,
     pub report: String,
     pub state: OfferState,
@@ -116,9 +122,16 @@ impl Answer {
 /// id on a line of its own, so two equal reports never prove each other.
 pub fn presented_text(delivery: Id, report: &str) -> String {
     format!(
-        "{}\n\nOrient delivery {delivery:x}\n",
-        report.trim_end_matches('\n')
+        "{}\n\n{}\n",
+        report.trim_end_matches('\n'),
+        delivery_line(delivery)
     )
+}
+
+/// The line that ends an offer's presented text ([`presented_text`]): a
+/// nonce no other delivery's text holds.
+pub fn delivery_line(delivery: Id) -> String {
+    format!("Orient delivery {delivery:x}")
 }
 
 /// How agy records a PreInvocation hook's injected system message: this,
@@ -183,11 +196,22 @@ fn step_index(step: &serde_json::Value) -> Option<u64> {
     }
 }
 
-/// The step at which agy recorded `text` as presented to a model call, in
-/// the lines of a `transcript_full.jsonl` part: a trusted ingress step
-/// holding exactly `text` ([`ingress_of`]) whose very next step is the
-/// model's call (`MODEL` `PLANNER_RESPONSE` with its input tokens). An
-/// ingress followed by anything else, or by nothing yet, proves nothing.
+/// Agy can append a background task's notification to the same input after
+/// the PreInvocation hook. Only a completed system notification can intervene.
+fn task_message(step: &serde_json::Value) -> bool {
+    step["source"] == "SYSTEM"
+        && step["type"] == "SYSTEM_MESSAGE"
+        && step["status"] == "DONE"
+        && step["content"]
+            .as_str()
+            .and_then(|content| content.split_once("<SYSTEM_MESSAGE>\n"))
+            .is_some_and(|(_, body)| {
+                body.starts_with("[Message] timestamp=") && body.ends_with(HOOK_TAIL)
+            })
+}
+
+/// Return the exact ingress step whose contiguous input reached a model
+/// call with recorded input tokens. Gaps and other steps break the chain.
 pub fn presented_step(transcript: &str, text: &str) -> Option<u64> {
     let mut steps: Vec<(u64, serde_json::Value)> = transcript
         .lines()
@@ -195,15 +219,27 @@ pub fn presented_step(transcript: &str, text: &str) -> Option<u64> {
         .filter_map(|step| Some((step_index(&step)?, step)))
         .collect();
     steps.sort_by_key(|(index, _)| *index);
-    steps.windows(2).find_map(|pair| {
+    let mut ingress = None;
+    for pair in steps.windows(2) {
         let ((index, step), (next_index, next)) = (&pair[0], &pair[1]);
-        (*next_index == index + 1
-            && ingress_of(step, text)
-            && next["source"] == "MODEL"
+        if ingress_of(step, text) {
+            ingress = Some(*index);
+        }
+        if ingress.is_none() || index.checked_add(1) != Some(*next_index) {
+            ingress = None;
+            continue;
+        }
+        if next["source"] == "MODEL"
             && next["type"] == "PLANNER_RESPONSE"
-            && next["input_tokens"].as_u64().is_some())
-        .then_some(*index)
-    })
+            && next["input_tokens"].as_u64().is_some()
+        {
+            return ingress;
+        }
+        if !task_message(next) {
+            ingress = None;
+        }
+    }
+    None
 }
 
 /// One zooid's sidecar.
@@ -456,6 +492,76 @@ impl Handoff {
         path: Path,
         write: impl FnOnce(&str) -> Result<()>,
     ) -> Result<bool> {
+        self.hand_off_recording(run, path, None, true, write)
+    }
+
+    /// [`Self::hand_off`] by stdin for an agent whose record of the offer
+    /// starts at `from`, which the offer keeps: a fed Claude's session
+    /// transcript, read just before the write, so whatever the write brings
+    /// is after it. Claude has no Stop hook: its feeder stamps it idle
+    /// ([`Self::stopped`]) from its report's turns.
+    pub fn hand_off_from(
+        &self,
+        run: Id,
+        from: u64,
+        write: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<bool> {
+        self.hand_off_recording(run, Path::Stdin, Some(from), true, write)
+    }
+
+    /// Codex can consume an input during its active turn. This uses the
+    /// same durable Handing intent without claiming that the turn is idle.
+    pub(crate) fn steer_from(
+        &self,
+        run: Id,
+        from: u64,
+        write: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<bool> {
+        self.hand_off_recording(run, Path::Stdin, Some(from), false, write)
+    }
+
+    /// Only the feeder that received an explicit stale-turn rejection may
+    /// call this, after that exact turn completed. Ambiguous writes never
+    /// return to Prepared. Recheck evidence under the sidecar lock, since
+    /// a concurrent node lookup may already have accepted the offer.
+    pub(crate) fn retry_rejected(
+        &self,
+        run: Id,
+        delivery: Id,
+        evidence: impl FnOnce(&Offer) -> Result<Option<String>>,
+    ) -> Result<()> {
+        self.locked(|read| {
+            let Read::Found(sidecar) = read else {
+                bail!("unreadable sidecar");
+            };
+            if sidecar.live != Some(run) {
+                return Ok(((), false));
+            }
+            let Some(offer) = sidecar.offer.as_mut() else {
+                return Ok(((), false));
+            };
+            if offer.run != run
+                || offer.delivery != delivery
+                || offer.state != OfferState::Handing(Path::Stdin)
+            {
+                return Ok(((), false));
+            }
+            offer.state = match evidence(offer)? {
+                Some(turn) => OfferState::Accepted(turn),
+                None => OfferState::Prepared,
+            };
+            Ok(((), true))
+        })
+    }
+
+    fn hand_off_recording(
+        &self,
+        run: Id,
+        path: Path,
+        from: Option<u64>,
+        require_idle: bool,
+        write: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<bool> {
         self.locked(|read| {
             let Read::Found(sidecar) = read else {
                 return Ok((None, false));
@@ -473,11 +579,14 @@ impl Handoff {
             if live != Some(run)
                 || offer.run != run
                 || offer.state != OfferState::Prepared
-                || (path == Path::Stdin && !idle)
+                || (path == Path::Stdin && require_idle && !idle)
             {
                 return Ok((None, changed));
             }
             offer.state = OfferState::Handing(path);
+            if let Some(from) = from {
+                offer.from = from;
+            }
             let text = presented_text(offer.delivery, &offer.report);
             Ok((Some(text), true))
         })
@@ -548,16 +657,32 @@ impl Handoff {
         })
     }
 
-    /// The node's `lookup` of `delivery` for `binding`. `transcript` reads
-    /// the offer's conversation's whole `transcript_full.jsonl`; only the
-    /// run's own part (from the offer's `from`) is judged. `predecessor`
-    /// is the node's lookup for the binding its current grant replaced.
+    /// The node's `lookup` of `delivery` for `binding`, for agy.
+    /// `transcript` reads the offer's conversation's whole
+    /// `transcript_full.jsonl`; only the run's own part (from the offer's
+    /// `from`) is judged ([`agy_turn`]). `predecessor` is the node's lookup
+    /// for the binding its current grant replaced.
     pub fn lookup(
         &self,
         binding: Id,
         delivery: Id,
         predecessor: bool,
         transcript: impl FnOnce(&Offer) -> Result<String>,
+    ) -> Result<Answer> {
+        self.lookup_by(binding, delivery, predecessor, |offer| {
+            Ok(agy_turn(offer, &transcript(offer)?))
+        })
+    }
+
+    /// The node's `lookup`, judged by `evidence`: the turn at which the
+    /// provider's own record shows a handed-off offer presented, or `None`
+    /// while it shows nothing. An error is no evidence either.
+    pub fn lookup_by(
+        &self,
+        binding: Id,
+        delivery: Id,
+        predecessor: bool,
+        evidence: impl FnOnce(&Offer) -> Result<Option<String>>,
     ) -> Result<Answer> {
         self.locked(|read| {
             let Read::Found(sidecar) = read else {
@@ -578,17 +703,9 @@ impl Handoff {
                 OfferState::Prepared | OfferState::Handing(_) => {}
             }
             if matches!(offer.state, OfferState::Handing(_)) {
-                let text = presented_text(offer.delivery, &offer.report);
-                if let Ok(whole) = transcript(offer) {
-                    let part = usize::try_from(offer.from)
-                        .ok()
-                        .and_then(|from| whole.get(from..))
-                        .unwrap_or("");
-                    if let Some(step) = presented_step(part, &text) {
-                        let turn = format!("{}:{step}", offer.conversation);
-                        offer.state = OfferState::Accepted(turn.clone());
-                        return Ok((Answer::Accepted { turn }, true));
-                    }
+                if let Ok(Some(turn)) = evidence(offer) {
+                    offer.state = OfferState::Accepted(turn.clone());
+                    return Ok((Answer::Accepted { turn }, true));
                 }
             }
             Ok(match (&offer.state, predecessor) {
@@ -652,6 +769,32 @@ impl Handoff {
     }
 }
 
+/// agy's evidence: in the run's own part of the conversation's `whole`
+/// transcript (from the offer's `from`), the step at which the offer's exact
+/// text was presented ([`presented_step`]), as `<conversation>:<step>`.
+pub fn agy_turn(offer: &Offer, whole: &str) -> Option<String> {
+    let part = usize::try_from(offer.from)
+        .ok()
+        .and_then(|from| whole.get(from..))
+        .unwrap_or("");
+    presented_step(part, &presented_text(offer.delivery, &offer.report))
+        .map(|step| format!("{}:{step}", offer.conversation))
+}
+
+/// Claude's evidence: in the session's transcript among `projects` (the
+/// offer's conversation is the session), from the offer's `from` (its length
+/// at hand-off), a line that presented the offer's delivery line and then an
+/// answer ([`super::claude_feed::presented_at`]), as `<session>:<byte>`.
+pub fn claude_turn(projects: &FsPath, offer: &Offer) -> Result<Option<String>> {
+    let Some(path) = super::claude_feed::session_file(projects, &offer.conversation) else {
+        return Ok(None);
+    };
+    Ok(
+        super::claude_feed::presented_at(&path, offer.from, &delivery_line(offer.delivery))?
+            .map(|at| format!("{}:{at}", offer.conversation)),
+    )
+}
+
 /// What a repeated `deliver` answers for the offer already there.
 fn standing(offer: &Offer) -> Answer {
     match &offer.state {
@@ -666,12 +809,42 @@ fn standing(offer: &Offer) -> Answer {
 pub const RECIPIENT_FILE: &str = "spawn-recipient.json";
 
 /// Whom a node delivery profile delivers to: the zooid, the Spawn state
-/// directory its sidecar lives in, and the agy home its transcripts are in.
+/// directory its sidecar lives in, and where its agent's transcripts are.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Recipient {
     pub zooid: String,
     pub state_dir: PathBuf,
-    pub agy_home: PathBuf,
+    pub transcripts: Transcripts,
+}
+
+/// The fed agent a recipient is, and where its own record of its turns is.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Transcripts {
+    /// agy: the zooid's agy home (`"agy_home"`). A recipient file that names
+    /// no provider is agy's, as every one was before Claude was fed.
+    Agy { home: PathBuf },
+    /// Claude: its `~/.claude/projects` (`"claude_projects"`); the node's
+    /// conversation is the run's session.
+    Claude { projects: PathBuf },
+    /// Per-run CODEX_HOME derives from the recipient and the offer run.
+    Codex,
+}
+
+impl Recipient {
+    /// The provider's own record, read for `offer` ([`agy_turn`],
+    /// [`claude_turn`]).
+    fn evidence(&self, offer: &Offer) -> Result<Option<String>> {
+        match &self.transcripts {
+            Transcripts::Agy { home } => {
+                let path = super::agy::transcript(home, &offer.conversation)?;
+                let whole = std::fs::read_to_string(&path)
+                    .with_context(|| format!("read {}", path.display()))?;
+                Ok(agy_turn(offer, &whole))
+            }
+            Transcripts::Claude { projects } => claude_turn(projects, offer),
+            Transcripts::Codex => codex_turn(&self.state_dir, &self.zooid, offer),
+        }
+    }
 }
 
 impl Recipient {
@@ -703,11 +876,23 @@ impl Recipient {
         let object = value
             .as_object()
             .context("the recipient is not an object")?;
-        if let Some(key) = object
-            .keys()
-            .find(|key| !matches!(key.as_str(), "zooid" | "state_dir" | "agy_home"))
-        {
-            bail!("the recipient names an unknown field {key:?}");
+        let provider = match object.get("provider") {
+            None => "agy",
+            Some(value) => value
+                .as_str()
+                .context("the recipient's provider is not a name")?,
+        };
+        let locator = match provider {
+            "agy" => Some("agy_home"),
+            "claude" => Some("claude_projects"),
+            "codex" => None,
+            other => bail!("the recipient's provider {other:?} is not fed"),
+        };
+        if let Some(key) = object.keys().find(|key| {
+            !matches!(key.as_str(), "zooid" | "state_dir" | "provider")
+                && Some(key.as_str()) != locator
+        }) {
+            bail!("the recipient names a field {key:?} its {provider} provider does not carry");
         }
         let text = |key: &str| -> Result<&str> {
             object
@@ -729,9 +914,30 @@ impl Recipient {
         Ok(Self {
             zooid: zooid.to_owned(),
             state_dir: path("state_dir")?,
-            agy_home: path("agy_home")?,
+            transcripts: match provider {
+                "agy" => Transcripts::Agy {
+                    home: path("agy_home")?,
+                },
+                "claude" => Transcripts::Claude {
+                    projects: path("claude_projects")?,
+                },
+                _ => Transcripts::Codex,
+            },
         })
     }
+}
+
+/// Independent Codex evidence, addressed by the run as well as the thread.
+pub(crate) fn codex_turn(state_dir: &FsPath, zooid: &str, offer: &Offer) -> Result<Option<String>> {
+    let Some(path) =
+        super::codex_feed::rollout_file(state_dir, zooid, offer.run, &offer.conversation)
+    else {
+        return Ok(None);
+    };
+    Ok(
+        super::codex_feed::presented_at(&path, offer.from, &delivery_line(offer.delivery))?
+            .map(|at| format!("{}:{at}", offer.conversation)),
+    )
 }
 
 /// The node's two calls.
@@ -800,9 +1006,8 @@ pub fn answer(recipient: &Recipient, call: Call, request: &[u8]) -> Result<serde
                 None => false,
                 Some(value) => value.as_bool().context("predecessor is not a boolean")?,
             };
-            handoff.lookup(binding, delivery, predecessor, |offer| {
-                let path = super::agy::transcript(&recipient.agy_home, &offer.conversation)?;
-                std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))
+            handoff.lookup_by(binding, delivery, predecessor, |offer| {
+                recipient.evidence(offer)
             })?
         }
     };
@@ -866,6 +1071,43 @@ mod tests {
 
     fn lines(lines: &[String]) -> String {
         lines.iter().map(|line| format!("{line}\n")).collect()
+    }
+
+    // c61b6dd9, steps 154–156: a scheduled task woke agy in the same
+    // model input as the hook. The evidence still names the hook step.
+    #[test]
+    fn scheduled_message_shares_the_call_with_the_hook() {
+        let text = presented_text(*ufoid(), "News: hello");
+        let hook = hook_step(154, &text);
+        let body = "<SYSTEM_MESSAGE>\n[Message] timestamp=t sender=c/task-152 \
+                    priority=HIGH content=ready\n</SYSTEM_MESSAGE>";
+        let message = |index| step(index, "SYSTEM", "SYSTEM_MESSAGE", body);
+        let check = |tail: &[String]| presented_step(&format!("{hook}\n{}", lines(tail)), &text);
+        assert_eq!(check(&[message(155), model(156)]), Some(154));
+        assert_eq!(check(&[message(155), message(156), model(157)]), Some(154));
+        assert_eq!(check(&[message(155)]), None);
+        assert_eq!(check(&[message(155), model(157)]), None);
+        assert_eq!(check(&[message(156), model(157)]), None);
+        assert_eq!(
+            check(&[step(155, "MODEL", "SYSTEM_MESSAGE", body), model(156)]),
+            None
+        );
+        assert_eq!(
+            check(&[step(155, "SYSTEM", "ERROR_MESSAGE", body), model(156)]),
+            None
+        );
+        assert_eq!(
+            check(&[
+                message(155),
+                step(156, "MODEL", "GENERIC", "tool"),
+                model(157)
+            ]),
+            None
+        );
+        assert_eq!(
+            check(&[message(155), step(156, "MODEL", "PLANNER_RESPONSE", "")]),
+            None
+        );
     }
 
     /// The shapes are agy's own (conversation 4a9cc36d, steps 1-2 and
@@ -1591,5 +1833,167 @@ mod tests {
         )
         .unwrap();
         assert!(Recipient::load(&data).is_err());
+    }
+
+    /// A Claude recipient's profile, its projects in `dir/projects`.
+    fn claude_recipient(dir: &FsPath, extra: serde_json::Value) -> Result<Recipient> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let data = dir.join("claude-profile");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut value = serde_json::json!({
+            "zooid": "zooid",
+            "state_dir": dir,
+            "provider": "claude",
+            "claude_projects": dir.join("projects"),
+        });
+        for (key, field) in extra.as_object().unwrap() {
+            value[key] = field.clone();
+        }
+        let file = data.join(RECIPIENT_FILE);
+        std::fs::write(&file, value.to_string()).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        Recipient::load(&data)
+    }
+
+    /// The node's wire for a Claude recipient: the conversation is the
+    /// session, and a handed-off offer is accepted only once the session's
+    /// transcript, from where it stood at the hand-off, holds the offer's
+    /// delivery line in a user text and then a real answer. A failed call's
+    /// synthetic answer, a receipt, a tool's result or an earlier mention
+    /// count for nothing; once accepted, it stays so.
+    #[test]
+    fn a_claude_recipient_accepts_only_its_sessions_own_evidence() {
+        let c = case(0);
+        let dir = c.handoff.lock.parent().unwrap().to_owned();
+        let recipient = claude_recipient(&dir, serde_json::json!({})).unwrap();
+        assert_eq!(
+            recipient.transcripts,
+            Transcripts::Claude {
+                projects: dir.join("projects")
+            }
+        );
+        let session = "11111111-2222-4333-8444-555555555555";
+        let offer = Offer {
+            conversation: session.to_owned(),
+            ..c.offer.clone()
+        };
+        let status = |predecessor| {
+            answer(
+                &recipient,
+                Call::Lookup,
+                &request(&offer, None, Some(predecessor)),
+            )
+            .unwrap()
+        };
+        let run = offer.run;
+        c.handoff.open(run, 0).unwrap();
+        answer(
+            &recipient,
+            Call::Deliver,
+            &request(&offer, Some(&offer.report), None),
+        )
+        .unwrap();
+        let transcript = dir.join("projects/-lane").join(format!("{session}.jsonl"));
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        let line = |value: serde_json::Value| format!("{value}\n");
+        let user = |text: &str| {
+            line(serde_json::json!({"type":"user","message":{"role":"user",
+                "content":[{"type":"text","text": text}]}}))
+        };
+        let answered = line(serde_json::json!({"type":"assistant","message":{"content":[]}}));
+        let nonce = delivery_line(offer.delivery);
+        // Before the hand-off: a mention of it, and an answer.
+        std::fs::write(&transcript, format!("{}{answered}", user(&nonce))).unwrap();
+        let from = std::fs::metadata(&transcript).unwrap().len();
+        // Its turn ended: its feeder stamps it idle.
+        c.handoff.stopped(run, true).unwrap();
+        let mut written = None;
+        assert!(c
+            .handoff
+            .hand_off_from(run, from, |text| {
+                written = Some(text.to_owned());
+                Ok(())
+            })
+            .unwrap());
+        let written = written.unwrap();
+        assert_eq!(written, presented_text(offer.delivery, &offer.report));
+        assert_eq!(c.handoff.offer().unwrap().unwrap().from, from);
+        assert_eq!(
+            status(false)["status"],
+            "pending",
+            "nothing after the hand-off"
+        );
+        let append = |text: String| {
+            use std::io::Write as _;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript)
+                .unwrap()
+                .write_all(text.as_bytes())
+                .unwrap();
+        };
+        // A receipt, a tool's result, a failed call's answer: no evidence.
+        append(line(
+            serde_json::json!({"type":"queue-operation","content": written}),
+        ));
+        append(line(
+            serde_json::json!({"type":"user","message":{"content":[
+            {"type":"tool_result","content": written}]}}),
+        ));
+        let presented_at = std::fs::metadata(&transcript).unwrap().len();
+        append(user(&written));
+        append(line(
+            serde_json::json!({"type":"assistant","isApiErrorMessage":true,
+            "message":{"content":[{"type":"text","text":"API Error: overloaded"}]}}),
+        ));
+        assert_eq!(status(false)["status"], "pending");
+        assert_eq!(
+            status(true)["status"],
+            "held",
+            "handed off: never not_submitted"
+        );
+        append(answered.clone());
+        let accepted = status(false);
+        assert_eq!(accepted["status"], "accepted", "{accepted}");
+        assert_eq!(accepted["turn"], format!("{session}:{presented_at}"));
+        // Accepted once; it stays so, whatever the file does afterwards.
+        std::fs::remove_file(&transcript).unwrap();
+        assert_eq!(status(false), accepted);
+        assert_eq!(
+            answer(
+                &recipient,
+                Call::Deliver,
+                &request(&offer, Some(&offer.report), None)
+            )
+            .unwrap(),
+            accepted
+        );
+    }
+
+    /// A recipient file names its provider's locator and no other's; one
+    /// that names no provider is agy's, as every one was before.
+    #[test]
+    fn a_recipient_names_its_providers_locator_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (agy, _) = recipient(dir.path());
+        assert_eq!(
+            agy.transcripts,
+            Transcripts::Agy {
+                home: dir.path().join("home")
+            }
+        );
+        for extra in [
+            serde_json::json!({"agy_home": dir.path().join("home")}),
+            serde_json::json!({"provider": "codex"}),
+            serde_json::json!({"provider": 1}),
+            serde_json::json!({"claude_projects": "relative"}),
+        ] {
+            assert!(
+                claude_recipient(dir.path(), extra.clone()).is_err(),
+                "{extra}"
+            );
+        }
+        assert!(claude_recipient(dir.path(), serde_json::json!({"provider": "agy"})).is_err());
     }
 }

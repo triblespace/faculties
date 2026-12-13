@@ -49,8 +49,60 @@ use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use zeroize::Zeroizing;
 
 use super::{decoded, envelope, Faculty, Limits, Server, PROTOCOL_VERSION};
+use triblespace::core::id::Id;
 mod host_input;
 use host_input::{Dispatch, Inbox, Inputs};
+
+/// Server-side authenticator for scoped (non-node) bearer credentials.
+///
+/// Scoped principals are isolated from the node bearer, never enter delivery
+/// negotiation/stream/confirmation shortcuts, and may only access sessions
+/// bound to their own grant identity.
+pub trait ScopedAuth: Send + Sync {
+    fn authenticate(&self, bearer: &str) -> Option<Id>;
+}
+
+/// Server-side faculty surface for a scoped principal.
+///
+/// Re-validated on the worker thread after queueing on every operation
+/// (`initialize`, notifications, `tools/list`, `tools/call`, `ping`, `DELETE`,
+/// and before completing a queued host-input read).
+pub trait ScopedFaculty {
+    /// Tool catalog advertised to scoped sessions (`tools/list` and tool lookup).
+    /// Must never include node-wide configuration or workspace-selection tools.
+    fn catalog(&self) -> &dyn Faculty;
+
+    /// Verify the grant is still active and its exact underlying binding and
+    /// signing identity still hold. Returning `Err` fails closed and evicts
+    /// every session bound to that grant.
+    fn check(&self, grant: Id) -> Result<()>;
+
+    /// Optional host-input preparation for a validated scoped `tools/call`.
+    fn prepare_host_input(
+        &self,
+        grant: Id,
+        name: &str,
+        arguments: super::Bytes,
+    ) -> Result<Option<super::HostInput<'_>>> {
+        let _ = (grant, name, arguments);
+        Ok(None)
+    }
+
+    /// Execute a validated scoped `tools/call`.
+    fn call(
+        &self,
+        grant: Id,
+        name: &str,
+        arguments: super::Bytes,
+        out: &mut crate::out::Out<'_>,
+    ) -> Result<()>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Principal {
+    Node,
+    Scoped(Id),
+}
 
 const SESSION_HEADER: &str = "mcp-session-id";
 const VERSION_HEADER: &str = "mcp-protocol-version";
@@ -121,6 +173,8 @@ pub struct Config {
     /// Opt-in Orient news delivery to bound conversations
     /// ([`super::delivery`]). `None` keeps the endpoint tools-only.
     delivery: Option<super::delivery::Delivery>,
+    /// Optional server-side authenticator for scoped (non-node) bearers.
+    scoped_auth: Option<Arc<dyn ScopedAuth>>,
 }
 
 impl Config {
@@ -143,9 +197,17 @@ impl Config {
         self
     }
 
+    /// Accept scoped bearer credentials resolved by `auth` into restricted
+    /// server-side sessions (requires bearer authentication on the endpoint).
+    pub fn with_scoped_auth(mut self, auth: Arc<dyn ScopedAuth>) -> Self {
+        self.scoped_auth = Some(auth);
+        self
+    }
+
     fn with_access(bind: SocketAddr, access: Access) -> Self {
         Self {
             delivery: None,
+            scoped_auth: None,
             bind,
             access,
             allowed_origins: Vec::new(),
@@ -170,9 +232,11 @@ impl Config {
             bail!("MCP HTTP connection/session/admission limits and timeouts must be positive and supported");
         }
         if matches!(self.access, Access::AppLoopback)
-            && (!self.bind.ip().is_loopback() || !self.allowed_origins.is_empty())
+            && (!self.bind.ip().is_loopback()
+                || !self.allowed_origins.is_empty()
+                || self.scoped_auth.is_some())
         {
-            bail!("app loopback MCP HTTP requires a loopback IP bind and no allowed origins");
+            bail!("app loopback MCP HTTP requires a loopback IP bind, no allowed origins, and no scoped auth");
         }
         Server::with_limits(&[], self.limits)?;
         for origin in &self.allowed_origins {
@@ -350,6 +414,31 @@ impl Endpoint {
         faculties: &[&dyn Faculty],
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> Result<()> {
+        if self.config.scoped_auth.is_some() {
+            bail!("MCP HTTP endpoint with scoped_auth requires serve_until_scoped");
+        }
+        self.serve_until_inner(faculties, None, shutdown)
+    }
+
+    pub fn serve_until_scoped(
+        self,
+        faculties: &[&dyn Faculty],
+        scoped: &dyn ScopedFaculty,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<()> {
+        if self.config.scoped_auth.is_none() {
+            bail!("serve_until_scoped requires Config::with_scoped_auth");
+        }
+        Server::with_limits(&[scoped.catalog()], self.config.limits)?;
+        self.serve_until_inner(faculties, Some(scoped), shutdown)
+    }
+
+    fn serve_until_inner(
+        self,
+        faculties: &[&dyn Faculty],
+        scoped: Option<&dyn ScopedFaculty>,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<()> {
         Server::with_limits(faculties, self.config.limits)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -392,6 +481,7 @@ impl Endpoint {
             admission: Arc::new(Semaphore::new(self.config.max_requests)),
             tx,
             delivery: self.config.delivery.clone(),
+            scoped_auth: self.config.scoped_auth.clone(),
         });
         let app = Router::new()
             .route("/", any(handle))
@@ -399,6 +489,7 @@ impl Endpoint {
             .with_state(state);
         let mut worker = Worker {
             faculties: faculties.to_vec(),
+            scoped,
             limits: self.config.limits,
             sessions: HashMap::new(),
             max_sessions: self.config.max_sessions,
@@ -485,6 +576,7 @@ struct HttpState {
     admission: Arc<Semaphore>,
     tx: mpsc::Sender<Inbox>,
     delivery: Option<super::delivery::Delivery>,
+    scoped_auth: Option<Arc<dyn ScopedAuth>>,
 }
 
 enum Command {
@@ -496,6 +588,7 @@ enum Command {
 struct Work {
     command: Command,
     session: Option<String>,
+    principal: Principal,
     reply: oneshot::Sender<(Response, OwnedSemaphorePermit)>,
     admission: OwnedSemaphorePermit,
     /// For an `initialize` asking for delivery: the binding its credential
@@ -513,30 +606,48 @@ async fn handle(State(state): State<Arc<HttpState>>, request: Request) -> Respon
 
 async fn handle_request(state: Arc<HttpState>, request: Request) -> Response {
     let headers = request.headers();
-    match &state.access {
+    let principal = match &state.access {
         RequestAccess::Bearer(token) => {
             match single_header(headers, header::ORIGIN.as_str()) {
                 Ok(None) => {}
                 Ok(Some(origin)) if state.origins.iter().any(|allowed| allowed == origin) => {}
                 _ => return error(StatusCode::FORBIDDEN, "Origin is not allowed"),
             }
-            let authorized = single_header(headers, header::AUTHORIZATION.as_str())
+            let bearer = single_header(headers, header::AUTHORIZATION.as_str())
                 .ok()
                 .flatten()
                 .and_then(|value| value.split_once(' '))
-                .is_some_and(|(scheme, value)| {
-                    scheme.eq_ignore_ascii_case("Bearer")
-                        && token.accepts(value.trim_start_matches(' '))
-                });
-            if !authorized {
-                let mut response = error(
-                    StatusCode::UNAUTHORIZED,
-                    "MCP HTTP bearer authentication required",
-                );
-                response
-                    .headers_mut()
-                    .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-                return response;
+                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
+                .map(|(_, value)| value.trim_start_matches(' '));
+            match bearer {
+                Some(value) if token.accepts(value) => Principal::Node,
+                Some(value) => match state
+                    .scoped_auth
+                    .as_ref()
+                    .and_then(|auth| auth.authenticate(value))
+                {
+                    Some(grant) => Principal::Scoped(grant),
+                    None => {
+                        let mut response = error(
+                            StatusCode::UNAUTHORIZED,
+                            "MCP HTTP bearer authentication required",
+                        );
+                        response
+                            .headers_mut()
+                            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+                        return response;
+                    }
+                },
+                None => {
+                    let mut response = error(
+                        StatusCode::UNAUTHORIZED,
+                        "MCP HTTP bearer authentication required",
+                    );
+                    response
+                        .headers_mut()
+                        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+                    return response;
+                }
             }
         }
         RequestAccess::AppLoopback { authorities } => {
@@ -548,8 +659,9 @@ async fn handle_request(state: Arc<HttpState>, request: Request) -> Response {
             if headers.contains_key(header::ORIGIN) {
                 return error(StatusCode::FORBIDDEN, "Origin is not allowed");
             }
+            Principal::Node
         }
-    }
+    };
     match single_header(headers, VERSION_HEADER) {
         Ok(None) | Ok(Some(PROTOCOL_VERSION)) => {}
         _ => return error(StatusCode::BAD_REQUEST, "Unsupported MCP-Protocol-Version"),
@@ -595,19 +707,24 @@ async fn handle_request(state: Arc<HttpState>, request: Request) -> Response {
     }
     // A delivery stream is long-lived and one per binding; it holds no
     // request admission. Confirmations are answered here too, never queued
-    // behind a running tool call.
-    if let Some(delivery) = &state.delivery {
-        if method == Method::GET && session.as_deref().is_some_and(|id| delivery.negotiated(id)) {
-            if !accepts(headers, "text/event-stream") {
-                return error(
-                    StatusCode::NOT_ACCEPTABLE,
-                    "GET Accept must include text/event-stream",
-                );
+    // behind a running tool call. Scoped principals never enter any delivery
+    // shortcut, even if they supply a node session ID.
+    if principal == Principal::Node {
+        if let Some(delivery) = &state.delivery {
+            if method == Method::GET && session.as_deref().is_some_and(|id| delivery.negotiated(id)) {
+                if !accepts(headers, "text/event-stream") {
+                    return error(
+                        StatusCode::NOT_ACCEPTABLE,
+                        "GET Accept must include text/event-stream",
+                    );
+                }
+                return delivery.open_stream(headers, session.as_deref(), state.response_bytes);
             }
-            return delivery.open_stream(headers, session.as_deref(), state.response_bytes);
         }
     }
-    let delivery_headers = state.delivery.as_ref().map(|_| headers.clone());
+    let delivery_headers = (principal == Principal::Node)
+        .then(|| state.delivery.as_ref().map(|_| headers.clone()))
+        .flatten();
     let admission = match state.admission.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
@@ -669,6 +786,7 @@ async fn handle_request(state: Arc<HttpState>, request: Request) -> Response {
         .try_send(Inbox::Request(Work {
             command,
             session,
+            principal,
             reply,
             admission,
             negotiated,
@@ -771,11 +889,13 @@ fn accepts(headers: &HeaderMap, expected: &str) -> bool {
 
 struct Session<'a> {
     rpc: Server<'a>,
+    principal: Principal,
     touched: Instant,
 }
 
 struct Worker<'a> {
     faculties: Vec<&'a dyn Faculty>,
+    scoped: Option<&'a dyn ScopedFaculty>,
     limits: Limits,
     sessions: HashMap<String, Session<'a>>,
     max_sessions: usize,
@@ -799,19 +919,67 @@ impl<'a> Worker<'a> {
         });
     }
 
+    fn evict_scoped(&mut self, grant: Id) {
+        self.sessions
+            .retain(|_, session| session.principal != Principal::Scoped(grant));
+    }
+
+    pub(super) fn verify_session(&mut self, session_id: &str, principal: Principal) -> bool {
+        let Some(session) = self.sessions.get(session_id) else {
+            return false;
+        };
+        if session.principal != principal {
+            return false;
+        }
+        if let Principal::Scoped(grant) = principal {
+            let valid = self
+                .scoped
+                .is_some_and(|scoped| scoped.check(grant).is_ok());
+            if !valid {
+                self.evict_scoped(grant);
+                return false;
+            }
+        }
+        true
+    }
+
     fn dispatch(
         &mut self,
         command: Command,
         session_id: Option<String>,
+        principal: Principal,
         negotiated: Option<super::delivery::Binding>,
         pending: Option<(&str, &str)>,
     ) -> Dispatch<'a> {
-        if let Some(id) = &session_id {
-            if !self.sessions.contains_key(id) {
+        // Recheck scoped grant and exact binding after queueing, before any
+        // session lookup, tools/list, tools/call, notification, or DELETE.
+        if let Principal::Scoped(grant) = principal {
+            let valid = self
+                .scoped
+                .is_some_and(|scoped| scoped.check(grant).is_ok());
+            if !valid {
+                self.evict_scoped(grant);
                 return Dispatch::Reply(error(
-                    StatusCode::NOT_FOUND,
-                    "MCP session is unknown or expired; initialize a new session",
+                    StatusCode::UNAUTHORIZED,
+                    "Hosted MCP grant is withdrawn or its workspace binding changed",
                 ));
+            }
+        }
+        if let Some(id) = &session_id {
+            match self.sessions.get(id) {
+                None => {
+                    return Dispatch::Reply(error(
+                        StatusCode::NOT_FOUND,
+                        "MCP session is unknown or expired; initialize a new session",
+                    ));
+                }
+                Some(session) if session.principal != principal => {
+                    return Dispatch::Reply(error(
+                        StatusCode::FORBIDDEN,
+                        "MCP session belongs to a different principal",
+                    ));
+                }
+                Some(_) => {}
             }
         }
         let response = match command {
@@ -819,8 +987,10 @@ impl<'a> Worker<'a> {
             Command::Delete => match session_id {
                 Some(id) => {
                     self.sessions.remove(&id);
-                    if let Some(delivery) = &self.delivery {
-                        delivery.end_session(&id);
+                    if principal == Principal::Node {
+                        if let Some(delivery) = &self.delivery {
+                            delivery.end_session(&id);
+                        }
                     }
                     StatusCode::NO_CONTENT.into_response()
                 }
@@ -838,8 +1008,16 @@ impl<'a> Worker<'a> {
                             if pending == Some((id.as_str(), call.id.as_str())) {
                                 return Dispatch::Reply(error(StatusCode::CONFLICT, "request ID already waiting for input"));
                             }
-                            let faculty = session.rpc.tools[call.tool].faculty;
-                            return host_input::route(id, call, faculty);
+                            match principal {
+                                Principal::Node => {
+                                    let faculty = session.rpc.tools[call.tool].faculty;
+                                    return host_input::route(id, call, faculty);
+                                }
+                                Principal::Scoped(grant) => {
+                                    let scoped = self.scoped.expect("checked above");
+                                    return host_input::route_scoped(id, grant, call, scoped);
+                                }
+                            }
                         }
                         Err(_) => {
                             self.sessions.remove(&id);
@@ -850,7 +1028,7 @@ impl<'a> Worker<'a> {
                         }
                     }
                 } else {
-                    self.initialize(bytes, negotiated)
+                    self.initialize(bytes, principal, negotiated)
                 }
             }
         };
@@ -860,18 +1038,39 @@ impl<'a> Worker<'a> {
     fn initialize(
         &mut self,
         bytes: anybytes::Bytes,
+        principal: Principal,
         negotiated: Option<super::delivery::Binding>,
     ) -> Response {
         let frame = match envelope(bytes.clone(), self.limits.json_depth) {
             Ok(frame) => frame,
             Err(_) => return error(StatusCode::BAD_REQUEST, "Invalid JSON-RPC message"),
         };
-        if frame
-            .method
-            .and_then(|method| decoded(method).ok())
-            .as_deref()
-            != Some("initialize")
-        {
+        let method = frame.method.and_then(|method| decoded(method).ok());
+        if matches!(
+            method.as_deref(),
+            Some("server/discover") | Some("notifications/roots/list_changed")
+        ) {
+            let mut rpc = match Server::with_limits(&[], self.limits) {
+                Ok(rpc) => rpc,
+                Err(_) => {
+                    return error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "MCP registry is unavailable",
+                    )
+                }
+            };
+            let response = match rpc.dispatch(bytes) {
+                Ok(response) => response,
+                Err(_) => {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "MCP request exceeded protocol limits",
+                    )
+                }
+            };
+            return rpc_response(response);
+        }
+        if method.as_deref() != Some("initialize") {
             return error(
                 StatusCode::BAD_REQUEST,
                 "Mcp-Session-Id is required after initialization",
@@ -883,13 +1082,32 @@ impl<'a> Worker<'a> {
                 "MCP session limit reached; close or expire an existing session",
             );
         }
-        let mut rpc = match Server::with_limits(&self.faculties, self.limits) {
-            Ok(rpc) => rpc,
-            Err(_) => {
-                return error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "MCP registry is unavailable",
-                )
+        let mut rpc = match principal {
+            Principal::Node => match Server::with_limits(&self.faculties, self.limits) {
+                Ok(rpc) => rpc,
+                Err(_) => {
+                    return error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "MCP registry is unavailable",
+                    )
+                }
+            },
+            Principal::Scoped(_) => {
+                let Some(scoped) = self.scoped else {
+                    return error(
+                        StatusCode::UNAUTHORIZED,
+                        "Hosted MCP grant is unavailable",
+                    );
+                };
+                match Server::with_limits(&[scoped.catalog()], self.limits) {
+                    Ok(rpc) => rpc,
+                    Err(_) => {
+                        return error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "MCP registry is unavailable",
+                        )
+                    }
+                }
             }
         };
         let response = match rpc.dispatch(bytes) {
@@ -901,7 +1119,9 @@ impl<'a> Worker<'a> {
                 )
             }
         };
-        let negotiated = negotiated
+        let negotiated = (principal == Principal::Node)
+            .then_some(negotiated)
+            .flatten()
             .filter(|_| self.delivery.is_some() && rpc.state == super::State::AwaitingInitialized);
         let response = match (&negotiated, response) {
             (Some(_), Some(body)) => super::delivery::echo_capability(&body).or(Some(body)),
@@ -934,6 +1154,7 @@ impl<'a> Worker<'a> {
                 id,
                 Session {
                     rpc,
+                    principal,
                     touched: Instant::now(),
                 },
             );
@@ -1417,5 +1638,632 @@ mod tests {
         let input = std::io::Cursor::new(b"{\r\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n");
         assert!(super::super::serve(&[], Limits::default(), input, &mut output).is_err());
         assert!(output.is_empty());
+    }
+
+    #[test]
+    fn scoped_session_isolates_tools_blocks_delivery_shortcuts_and_fails_closed_on_withdrawal() {
+        use std::collections::HashMap;
+        use std::io::Write;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{mpsc, Mutex};
+        use triblespace::core::id::genid;
+
+        fn raw_exchange(
+            method: &str,
+            addr: SocketAddr,
+            headers: &[&str],
+            body: &str,
+        ) -> (u16, String, String) {
+            let deadline = Some(Duration::from_secs(10));
+            let mut stream = std::net::TcpStream::connect_timeout(&addr, deadline.unwrap()).unwrap();
+            stream.set_read_timeout(deadline).unwrap();
+            stream.set_write_timeout(deadline).unwrap();
+            let mut req = format!("{method} / HTTP/1.1\r\n");
+            for header in headers {
+                req.push_str(header);
+                req.push_str("\r\n");
+            }
+            if !body.is_empty() || method == "POST" {
+                req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+            }
+            req.push_str(&format!("Connection: close\r\n\r\n{body}"));
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            let status: u16 = response[9..12].parse().unwrap();
+            let (head, body) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
+            (status, head.to_owned(), body.to_owned())
+        }
+
+        fn header_val(head: &str, name: &str) -> Option<String> {
+            let want = name.to_ascii_lowercase();
+            head.lines().find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                (k.trim().to_ascii_lowercase() == want).then(|| v.trim().to_owned())
+            })
+        }
+
+        struct NodeTool {
+            entered: Option<mpsc::Sender<()>>,
+            release: Option<Mutex<mpsc::Receiver<()>>>,
+        }
+        impl Faculty for NodeTool {
+            fn tools(&self) -> &[super::super::Tool] {
+                &[
+                    super::super::Tool {
+                        name: "config_edit_workspace",
+                        description: "node-only admin tool",
+                        input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+                    },
+                    super::super::Tool {
+                        name: "node_block",
+                        description: "blocks sequential worker to test queued withdrawal",
+                        input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+                    },
+                ]
+            }
+            fn call(&self, name: &str, _: super::super::Bytes, out: &mut crate::out::Out<'_>) -> Result<()> {
+                if name == "node_block" {
+                    if let Some(tx) = &self.entered {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = &self.release {
+                        let _ = rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                    }
+                }
+                out.text(format!("node:{name}"))
+            }
+        }
+
+        struct ScopedCatalog;
+        impl Faculty for ScopedCatalog {
+            fn tools(&self) -> &[super::super::Tool] {
+                &[super::super::Tool {
+                    name: "scoped_ping",
+                    description: "scoped-only tool",
+                    input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+                }]
+            }
+            fn call(&self, _: &str, _: super::super::Bytes, _: &mut crate::out::Out<'_>) -> Result<()> {
+                bail!("catalog must not be called directly")
+            }
+        }
+
+        struct TestScopedAuth {
+            grants: Mutex<HashMap<blake3::Hash, Id>>,
+            active: Mutex<std::collections::HashSet<Id>>,
+        }
+        impl TestScopedAuth {
+            fn new() -> Self {
+                Self {
+                    grants: Mutex::new(HashMap::new()),
+                    active: Mutex::new(std::collections::HashSet::new()),
+                }
+            }
+            fn issue(&self, token: &str) -> Id {
+                let id = *genid();
+                self.grants
+                    .lock()
+                    .unwrap()
+                    .insert(blake3::hash(token.as_bytes()), id);
+                self.active.lock().unwrap().insert(id);
+                id
+            }
+            fn withdraw(&self, id: Id) {
+                self.active.lock().unwrap().remove(&id);
+            }
+        }
+        impl ScopedAuth for TestScopedAuth {
+            fn authenticate(&self, bearer: &str) -> Option<Id> {
+                let hash = blake3::hash(bearer.as_bytes());
+                let id = *self.grants.lock().unwrap().get(&hash)?;
+                self.active.lock().unwrap().contains(&id).then_some(id)
+            }
+        }
+
+        struct TestScopedFaculty {
+            catalog: ScopedCatalog,
+            auth: Arc<TestScopedAuth>,
+            calls: Arc<AtomicUsize>,
+        }
+        impl ScopedFaculty for TestScopedFaculty {
+            fn catalog(&self) -> &dyn Faculty {
+                &self.catalog
+            }
+            fn check(&self, grant: Id) -> Result<()> {
+                if self.auth.active.lock().unwrap().contains(&grant) {
+                    Ok(())
+                } else {
+                    bail!("grant withdrawn")
+                }
+            }
+            fn call(
+                &self,
+                grant: Id,
+                name: &str,
+                _: super::super::Bytes,
+                out: &mut crate::out::Out<'_>,
+            ) -> Result<()> {
+                self.check(grant)?;
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                out.text(format!("scoped:{grant:x}:{name}"))
+            }
+        }
+
+        struct TestDeliveryAuth {
+            binding: super::super::delivery::Binding,
+            cred: String,
+            opens: Arc<AtomicUsize>,
+        }
+        impl super::super::delivery::DeliveryAuthority for TestDeliveryAuth {
+            fn resolve(
+                &self,
+                credential: &str,
+            ) -> std::result::Result<
+                super::super::delivery::Binding,
+                super::super::delivery::DeliveryRefused,
+            > {
+                if credential == self.cred {
+                    Ok(self.binding.clone())
+                } else {
+                    Err(super::super::delivery::DeliveryRefused::Unknown)
+                }
+            }
+            fn open(&self, _: &super::super::delivery::Binding) -> Result<crate::orient::Orient> {
+                self.opens.fetch_add(1, Ordering::SeqCst);
+                bail!("unused in shortcut gate test")
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let node_token = "node-bearer-token-for-scoped-http-boundary-test";
+        let hosted_a = "hosted-bearer-a-token-for-scoped-http-boundary-test";
+        let hosted_b = "hosted-bearer-b-token-for-scoped-http-boundary-test";
+        let deliv_cred = "delivery-cred-token-for-scoped-http-boundary-test";
+        let auth = Arc::new(TestScopedAuth::new());
+        let grant_a = auth.issue(hosted_a);
+        let grant_b = auth.issue(hosted_b);
+        let opens = Arc::new(AtomicUsize::new(0));
+        let delivery = super::super::delivery::Delivery::new(
+            Arc::new(TestDeliveryAuth {
+                binding: super::super::delivery::Binding {
+                    id: *genid(),
+                    workspace: *genid(),
+                    persona: *genid(),
+                    run: Some(*genid()),
+                    conversation: "conv-1".to_owned(),
+                },
+                cred: deliv_cred.to_owned(),
+                opens: opens.clone(),
+            }),
+            dir.path().join("ledger"),
+        );
+
+        let config = Config::new(
+            SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
+            BearerToken::new(node_token).unwrap(),
+        )
+        .with_delivery(delivery)
+        .with_scoped_auth(auth.clone());
+        let endpoint = Endpoint::bind(config).unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        let (stop, mut stopping) = tokio::sync::watch::channel(false);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let scoped_calls = Arc::new(AtomicUsize::new(0));
+        let auth_worker = auth.clone();
+        let calls_worker = scoped_calls.clone();
+        let worker = std::thread::spawn(move || {
+            let node = NodeTool {
+                entered: Some(entered_tx),
+                release: Some(Mutex::new(release_rx)),
+            };
+            let scoped = TestScopedFaculty {
+                catalog: ScopedCatalog,
+                auth: auth_worker,
+                calls: calls_worker,
+            };
+            endpoint
+                .serve_until_scoped(&[&node], &scoped, async move {
+                    let _ = stopping.changed().await;
+                })
+                .unwrap();
+        });
+
+        let host = format!("Host: {addr}");
+        let node_auth = format!("Authorization: Bearer {node_token}");
+        let auth_a = format!("Authorization: Bearer {hosted_a}");
+        let auth_b = format!("Authorization: Bearer {hosted_b}");
+        let deliv_hdr = format!("{}: {deliv_cred}", super::super::delivery::CREDENTIAL_HEADER);
+        let init_with_deliv = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-06-18","capabilities":{{"experimental":{{"{}":{{}}}}}},"clientInfo":{{"name":"t","version":"1"}}}}}}"#,
+            super::super::delivery::CAPABILITY
+        );
+
+        // 1. Node initializes WITH delivery capability negotiated.
+        let (status, head, body) = raw_exchange(
+            "POST",
+            addr,
+            &[&host, &node_auth, &deliv_hdr, JSON[0], JSON[1]],
+            &init_with_deliv,
+        );
+        assert_eq!(status, 200);
+        assert!(
+            body.contains(super::super::delivery::CAPABILITY),
+            "node negotiated delivery: {body}"
+        );
+        let node_session = header_val(&head, "mcp-session-id").unwrap();
+        let node_sess_hdr = format!("Mcp-Session-Id: {node_session}");
+        assert_eq!(
+            raw_exchange(
+                "POST",
+                addr,
+                &[&host, &node_auth, &node_sess_hdr, JSON[0], JSON[1]],
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            )
+            .0,
+            202
+        );
+
+        // Agy can send both frames before initialization. Neither creates a session.
+        let discover = r#"{"jsonrpc":"2.0","id":10,"method":"server/discover","params":{}}"#;
+        let pre = |body: &str| raw_exchange("POST", addr, &[&host, &auth_a, JSON[0], JSON[1]], body);
+        let (status, head, body) = pre(discover);
+        assert_eq!(status, 200);
+        assert!(header_val(&head, "mcp-session-id").is_none());
+        let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(reply["id"], 10);
+        assert_eq!(reply["error"]["code"], -32601);
+        let (status, head, body) = pre(
+            r#"{"jsonrpc":"2.0","method":"notifications/roots/list_changed","params":{}}"#,
+        );
+        assert_eq!(status, 202);
+        assert!(header_val(&head, "mcp-session-id").is_none());
+        assert!(body.is_empty());
+        assert_eq!(pre(r#"{"jsonrpc":"2.0","id":11,"method":"tools/list"}"#).0, 400);
+
+        // 2. Hosted A initializes WITH delivery capability requested -> NO delivery negotiated.
+        let (status, head, body) = raw_exchange(
+            "POST",
+            addr,
+            &[&host, &auth_a, &deliv_hdr, JSON[0], JSON[1]],
+            &init_with_deliv,
+        );
+        assert_eq!(status, 200);
+        assert!(
+            !body.contains(super::super::delivery::CAPABILITY),
+            "hosted principal must never negotiate delivery: {body}"
+        );
+        let sess_a = header_val(&head, "mcp-session-id").unwrap();
+        let sess_a_hdr = format!("Mcp-Session-Id: {sess_a}");
+        assert_eq!(
+            raw_exchange(
+                "POST",
+                addr,
+                &[&host, &auth_a, &sess_a_hdr, JSON[0], JSON[1]],
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            )
+            .0,
+            202
+        );
+
+        // 3. Hosted A tools/list sees ONLY scoped_ping, never config_edit_workspace.
+        let (status, _, body) = raw_exchange(
+            "POST",
+            addr,
+            &[&host, &auth_a, &sess_a_hdr, JSON[0], JSON[1]],
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+        );
+        assert_eq!(status, 200);
+        assert!(body.contains("scoped_ping"), "{body}");
+        assert!(!body.contains("config_edit_workspace"), "{body}");
+
+        // 4. Hosted A tools/call succeeds on scoped_ping.
+        let (status, _, body) = raw_exchange(
+            "POST",
+            addr,
+            &[&host, &auth_a, &sess_a_hdr, JSON[0], JSON[1]],
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"scoped_ping","arguments":{}}}"#,
+        );
+        assert_eq!(status, 200);
+        assert!(body.contains(&format!("scoped:{grant_a:x}:scoped_ping")), "{body}");
+        assert_eq!(scoped_calls.load(Ordering::SeqCst), 1);
+
+        // 5. Hosted A CANNOT enter delivery GET stream or confirm shortcut even with node_session + delivery cred!
+        let (status, _, _) = raw_exchange(
+            "GET",
+            addr,
+            &[&host, &auth_a, &deliv_hdr, &node_sess_hdr, "Accept: text/event-stream"],
+            "",
+        );
+        assert_eq!(status, 403, "hosted GET with node delivery session must be refused");
+        let confirm_body = format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"{}","params":{{"delivery":"{:x}"}}}}"#,
+            super::super::delivery::CONFIRM_METHOD,
+            *genid()
+        );
+        let (status, _, _) = raw_exchange(
+            "POST",
+            addr,
+            &[&host, &auth_a, &deliv_hdr, &node_sess_hdr, JSON[0], JSON[1]],
+            &confirm_body,
+        );
+        assert_eq!(status, 403, "hosted delivery confirm with node session must be refused");
+        assert_eq!(opens.load(Ordering::SeqCst), 0);
+
+        // 6. Cross-principal pairing refused on POST (list/notification) and DELETE.
+        for body in [
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/list","params":{}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        ] {
+            assert_eq!(
+                raw_exchange("POST", addr, &[&host, &auth_a, &node_sess_hdr, JSON[0], JSON[1]], body).0,
+                403
+            );
+            assert_eq!(
+                raw_exchange("POST", addr, &[&host, &node_auth, &sess_a_hdr, JSON[0], JSON[1]], body).0,
+                403
+            );
+            assert_eq!(
+                raw_exchange("POST", addr, &[&host, &auth_b, &sess_a_hdr, JSON[0], JSON[1]], body).0,
+                403
+            );
+        }
+        assert_eq!(
+            raw_exchange("DELETE", addr, &[&host, &auth_b, &sess_a_hdr], "").0,
+            403
+        );
+        assert_eq!(
+            raw_exchange("DELETE", addr, &[&host, &auth_a, &node_sess_hdr], "").0,
+            403
+        );
+
+        // 7. Withdrawal WHILE QUEUED: block worker with node_block, queue hosted_a call,
+        //    withdraw grant_a while queued, release node_block -> queued call fails closed (401)!
+        let host_c = host.clone();
+        let node_auth_c = node_auth.clone();
+        let node_sess_c = node_sess_hdr.clone();
+        let blocker = std::thread::spawn(move || {
+            raw_exchange(
+                "POST",
+                addr,
+                &[&host_c, &node_auth_c, &node_sess_c, JSON[0], JSON[1]],
+                r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"node_block","arguments":{}}}"#,
+            )
+            .0
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let host_q = host.clone();
+        let auth_a_q = auth_a.clone();
+        let sess_a_q = sess_a_hdr.clone();
+        let queued = std::thread::spawn(move || {
+            raw_exchange(
+                "POST",
+                addr,
+                &[&host_q, &auth_a_q, &sess_a_q, JSON[0], JSON[1]],
+                r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"scoped_ping","arguments":{}}}"#,
+            )
+            .0
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        auth.withdraw(grant_a);
+        release_tx.send(()).unwrap();
+        assert_eq!(blocker.join().unwrap(), 200);
+        assert_eq!(
+            queued.join().unwrap(),
+            401,
+            "withdrawal while queued must fail closed"
+        );
+        assert_eq!(
+            scoped_calls.load(Ordering::SeqCst),
+            1,
+            "withdrawn queued call must never invoke ScopedFaculty::call"
+        );
+
+        assert_eq!(pre(discover).0, 401);
+
+        // 8. After withdrawal: tools/list, tools/call, DELETE, and re-initialize all fail closed (401).
+        assert_eq!(
+            raw_exchange(
+                "POST",
+                addr,
+                &[&host, &auth_a, &sess_a_hdr, JSON[0], JSON[1]],
+                r#"{"jsonrpc":"2.0","id":8,"method":"tools/list","params":{}}"#,
+            )
+            .0,
+            401
+        );
+        assert_eq!(
+            raw_exchange("POST", addr, &[&host, &auth_a, JSON[0], JSON[1]], INIT).0,
+            401
+        );
+        // Grant B remains unaffected by Grant A's withdrawal!
+        let (status, head_b, _) = raw_exchange("POST", addr, &[&host, &auth_b, JSON[0], JSON[1]], INIT);
+        assert_eq!(status, 200);
+        let sess_b = header_val(&head_b, "mcp-session-id").unwrap();
+        let sess_b_hdr = format!("Mcp-Session-Id: {sess_b}");
+        assert_eq!(
+            raw_exchange(
+                "POST",
+                addr,
+                &[&host, &auth_b, &sess_b_hdr, JSON[0], JSON[1]],
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            )
+            .0,
+            202
+        );
+        let (status, _, body) = raw_exchange(
+            "POST",
+            addr,
+            &[&host, &auth_b, &sess_b_hdr, JSON[0], JSON[1]],
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"scoped_ping","arguments":{}}}"#,
+        );
+        assert_eq!(status, 200);
+        assert!(body.contains(&format!("scoped:{grant_b:x}:scoped_ping")), "{body}");
+
+        drop(stop);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn scoped_host_input_withdrawal_while_reading_fails_closed_before_finish() {
+        use std::io::Write;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Mutex;
+        use triblespace::core::id::genid;
+
+        struct ScopedFileCatalog;
+        impl Faculty for ScopedFileCatalog {
+            fn tools(&self) -> &[super::super::Tool] {
+                &[super::super::Tool {
+                    name: "read_file_tool",
+                    description: "test host input tool",
+                    input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+                }]
+            }
+            fn call(&self, _: &str, _: super::super::Bytes, _: &mut crate::out::Out<'_>) -> Result<()> {
+                bail!("unused")
+            }
+        }
+
+        struct ToggleAuth {
+            grant: Id,
+            hash: blake3::Hash,
+            active: Mutex<bool>,
+        }
+        impl ScopedAuth for ToggleAuth {
+            fn authenticate(&self, bearer: &str) -> Option<Id> {
+                (*self.active.lock().unwrap() && blake3::hash(bearer.as_bytes()) == self.hash)
+                    .then_some(self.grant)
+            }
+        }
+
+        struct HostInputScoped {
+            catalog: ScopedFileCatalog,
+            auth: Arc<ToggleAuth>,
+            path: std::path::PathBuf,
+            finished: Arc<AtomicUsize>,
+        }
+        impl ScopedFaculty for HostInputScoped {
+            fn catalog(&self) -> &dyn Faculty {
+                &self.catalog
+            }
+            fn check(&self, grant: Id) -> Result<()> {
+                if grant == self.auth.grant && *self.auth.active.lock().unwrap() {
+                    Ok(())
+                } else {
+                    bail!("grant withdrawn")
+                }
+            }
+            fn prepare_host_input(
+                &self,
+                grant: Id,
+                _: &str,
+                _: super::super::Bytes,
+            ) -> Result<Option<super::super::HostInput<'_>>> {
+                self.check(grant)?;
+                // Withdraw the grant right after prepare_host_input hands off to the reader thread!
+                *self.auth.active.lock().unwrap() = false;
+                let finished = self.finished.clone();
+                Ok(Some(super::super::HostInput {
+                    path: self.path.to_string_lossy().into_owned(),
+                    finish: Box::new(move |_bytes, out| {
+                        finished.fetch_add(1, Ordering::SeqCst);
+                        out.text("must-not-run")
+                    }),
+                }))
+            }
+            fn call(&self, _: Id, _: &str, _: super::super::Bytes, _: &mut crate::out::Out<'_>) -> Result<()> {
+                bail!("must take host input path")
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("input.txt");
+        std::fs::write(&file, b"hello host input").unwrap();
+        let node_token = "node-token-for-scoped-host-input-withdrawal-test";
+        let hosted_token = "hosted-token-for-scoped-host-input-withdrawal-test";
+        let auth = Arc::new(ToggleAuth {
+            grant: *genid(),
+            hash: blake3::hash(hosted_token.as_bytes()),
+            active: Mutex::new(true),
+        });
+        let finished = Arc::new(AtomicUsize::new(0));
+        let endpoint = Endpoint::bind(
+            Config::new(
+                SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
+                BearerToken::new(node_token).unwrap(),
+            )
+            .with_scoped_auth(auth.clone()),
+        )
+        .unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        let (stop, mut stopping) = tokio::sync::watch::channel(false);
+        let auth_w = auth.clone();
+        let fin_w = finished.clone();
+        let file_w = file.clone();
+        let worker = std::thread::spawn(move || {
+            let scoped = HostInputScoped {
+                catalog: ScopedFileCatalog,
+                auth: auth_w,
+                path: file_w,
+                finished: fin_w,
+            };
+            endpoint
+                .serve_until_scoped(&[], &scoped, async move {
+                    let _ = stopping.changed().await;
+                })
+                .unwrap();
+        });
+
+        let req = |headers: &[&str], body: &str| -> (u16, String) {
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut head = String::from("POST / HTTP/1.1\r\n");
+            for h in headers {
+                head.push_str(h);
+                head.push_str("\r\n");
+            }
+            head.push_str(&format!(
+                "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ));
+            stream.write_all(head.as_bytes()).unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).unwrap();
+            let status: u16 = resp[9..12].parse().unwrap();
+            (status, resp)
+        };
+
+        let host = format!("Host: {addr}");
+        let bearer = format!("Authorization: Bearer {hosted_token}");
+        let (status, resp) = req(&[&host, &bearer, JSON[0], JSON[1]], INIT);
+        assert_eq!(status, 200);
+        let sess = resp
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("mcp-session-id")
+                    .then(|| v.trim().to_owned())
+            })
+            .unwrap();
+        let sess_hdr = format!("Mcp-Session-Id: {sess}");
+        assert_eq!(
+            req(
+                &[&host, &bearer, &sess_hdr, JSON[0], JSON[1]],
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            )
+            .0,
+            202
+        );
+        let (status, _) = req(
+            &[&host, &bearer, &sess_hdr, JSON[0], JSON[1]],
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_file_tool","arguments":{}}}"#,
+        );
+        assert_eq!(status, 401, "withdrawal during host-input wait must fail closed");
+        assert_eq!(finished.load(Ordering::SeqCst), 0, "finish closure must never run");
+
+        drop(stop);
+        worker.join().unwrap();
     }
 }

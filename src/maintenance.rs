@@ -144,3 +144,73 @@ where
 fn short(handle: CollectionHandle) -> String {
     hex::encode(&handle.raw[..8])
 }
+
+pub mod workspace;
+
+// The CPU owner also needs the canonical representations the generic driver
+// supports. Keep them distinct from mappings(): the GPU daemon's registrations
+// must not silently take over CPU work when its binary is updated.
+use triblespace::core::blob::encodings::entity_id_set::{
+    EntityIdSetBlob, GENID_ATTRIBUTE_VALUES_MAPPING_V1,
+};
+use triblespace::core::blob::encodings::succinctarchive::{
+    Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
+};
+use triblespace::core::collection::{
+    latest, lww_register, succinctarchive_union, CanonicalAttachment,
+};
+use triblespace_paths::{PathSummaryBlob, REGULAR_PATH_MAPPING_V1};
+use triblespace_search::text_bm25::{TextAttributeToBm25, TEXT_ATTRIBUTE_TO_BM25};
+
+pub type CpuMappings = (
+    Mappings,
+    (
+        AttachedMapping<CanonicalAttachment<SuccinctArchiveBlob>>,
+        (
+            AttachedMapping<CanonicalAttachment<Rank9AcceleratedSuccinctArchiveBlob>>,
+            (
+                AttachedMapping<CanonicalAttachment<latest::LatestBlob>>,
+                (
+                    AttachedMapping<CanonicalAttachment<lww_register::LwwRegisterBlob>>,
+                    (
+                        AttachedMapping<TextAttributeToBm25>,
+                        (
+                            AttachedMapping<CanonicalAttachment<EntityIdSetBlob>>,
+                            AttachedMapping<CanonicalAttachment<PathSummaryBlob>>,
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    ),
+);
+
+/// Executable registrations for the CPU workspace owner, used for both
+/// discovery and dispatch. Unknown/retired algorithm IDs are never selected
+/// merely because their representation resembles a supported one.
+pub fn cpu_mappings() -> CpuMappings {
+    (
+        mappings(),
+        (
+            AttachedMapping::new(succinctarchive_union::SIMPLE_TO_SUCCINCT_MAPPING_V1),
+            (
+                AttachedMapping::new(
+                    succinctarchive_union::current_rank9_accelerated_mapping_algorithm(),
+                ),
+                (
+                    AttachedMapping::new(latest::LATEST_STATES_MAPPING_V1),
+                    (
+                        AttachedMapping::new(lww_register::REGISTER_COORDINATES_MAPPING_V1),
+                        (
+                            AttachedMapping::new(TEXT_ATTRIBUTE_TO_BM25),
+                            (
+                                AttachedMapping::new(GENID_ATTRIBUTE_VALUES_MAPPING_V1),
+                                AttachedMapping::new(REGULAR_PATH_MAPPING_V1),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+}

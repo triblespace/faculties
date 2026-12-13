@@ -447,20 +447,31 @@ impl Orient {
     /// nothing is recorded. Receipts are intrinsic, so recording the same
     /// claim again adds no receipt.
     pub fn present(&self, claim: &PresentationClaim) -> Result<()> {
-        self.storage.with_store(|pile, signer, runtime| {
+        self.storage.scope(|storage| {
+            let (mut store, signer, runtime) = crate::storage::BorrowedStore::open(
+                storage.clone(),
+                triblespace::core::repo::async_store::AcquiringReadControl::new(None),
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )?;
             runtime.block_on(async {
-                let receipts = ReceiptSource::open(&self.storage, pile, signer).await?;
+                let receipts = ReceiptSource::open(storage, &mut store, &signer).await?;
                 if receipts.source.handle() != claim.collection {
                     return Err(ReceiptRouteWithdrawn.into());
                 }
                 save_presentations(
-                    pile,
-                    signer,
+                    &mut store,
+                    &signer,
                     receipts.source,
                     claim.observer,
                     claim.events.iter().copied(),
                 )?;
-                commit_habit_receipts(pile, signer, receipts.source, claim.observer, &claim.habits)
+                commit_habit_receipts(
+                    &mut store,
+                    &signer,
+                    receipts.source,
+                    claim.observer,
+                    &claim.habits,
+                )
             })
         })
     }
@@ -555,9 +566,40 @@ impl Orient {
         claim: Option<&mut dyn FnMut(&PresentationClaim) -> Result<()>>,
     ) -> Result<super::delivery::OwnerExit> {
         use super::delivery::{OwnerExit, OwnerStop};
-        self.storage.with_store(|pile, signer, runtime| {
+        self.storage.scope(|storage| {
+            let control = triblespace::core::repo::async_store::AcquiringReadControl::new(deadline);
+            let _cancel_guard = match stop {
+                OwnerStop::Cancel(cancel) => Some(cancel.attach_control(&control)),
+                OwnerStop::Signals => None,
+            };
+            let stopped_by_cancel =
+                || matches!(stop, OwnerStop::Cancel(cancel) if cancel.is_cancelled());
+            let map_interruption = |error: anyhow::Error| -> Result<OwnerExit> {
+                if stopped_by_cancel() && next::is_cancelled(&error) {
+                    return Ok(OwnerExit::Stopped);
+                }
+                if error.is::<super::delivery::DeliveryDeadline>() {
+                    eprintln!("{error}");
+                    return Ok(OwnerExit::Deadline);
+                }
+                if next::is_deadline(&error) {
+                    return Ok(OwnerExit::Deadline);
+                }
+                Err(error)
+            };
+            // Never set `prepared` in an unbounded daemon loop: every cycle
+            // keeps the same cancellation and optional `run_for` deadline.
+            let opened = crate::storage::BorrowedStore::open(
+                storage.clone(),
+                control.clone(),
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            );
+            let (mut store, signer, runtime) = match opened {
+                Ok(opened) => opened,
+                Err(error) => return map_interruption(error),
+            };
             runtime.block_on(async {
-                let stop = async {
+                let stop_fut = async {
                     match stop {
                         OwnerStop::Signals => {
                             #[cfg(unix)]
@@ -575,23 +617,21 @@ impl Orient {
                         }
                         OwnerStop::Cancel(cancel) => cancel.cancelled().await,
                     }
+                    control.cancel();
                     Ok::<(), anyhow::Error>(())
                 };
-                let place = habits::ConditionPlace::of(&self.storage);
+                let place = habits::ConditionPlace::of(storage);
                 let result = tokio::select! {
-                    result = stop => result.map(|()| OwnerExit::Stopped),
+                    result = stop_fut => result.map(|()| OwnerExit::Stopped),
                     result = cmd_observe(
-                        &self.storage, pile, signer, &place, Some(persona), options,
+                        storage, &mut store, &signer, &place, Some(persona), options,
                         self.health_max_age, self.service_events_collection, true, deadline, out,
                         claim,
                     ) => result.map(|()| OwnerExit::Deadline),
                 };
                 match result {
-                    Err(error) if error.is::<super::delivery::DeliveryDeadline>() => {
-                        eprintln!("{error}");
-                        Ok(OwnerExit::Deadline)
-                    }
-                    result => result,
+                    Ok(exit) => Ok(exit),
+                    Err(error) => map_interruption(error),
                 }
             })
         })
@@ -2690,6 +2730,7 @@ fn native_teams_messages(query: &OrientQuery<'_>) -> Result<BTreeSet<Id>> {
 struct TeamsMessageDetailHandles {
     author: Option<teams_model::TextHandle>,
     content: Option<teams_model::TextHandle>,
+    raw: Option<teams_model::TextHandle>,
 }
 
 fn teams_message_detail_handles(
@@ -2714,6 +2755,7 @@ fn teams_message_detail_handles(
         return Ok(TeamsMessageDetailHandles {
             author: None,
             content: None,
+            raw: None,
         });
     };
     let author = find!(
@@ -2726,7 +2768,16 @@ fn teams_message_detail_handles(
         pattern!(query.teams, [{ observation @ archive::content: ?handle }])
     )
     .next();
-    Ok(TeamsMessageDetailHandles { author, content })
+    let raw = find!(
+        handle: teams_model::TextHandle,
+        pattern!(query.teams, [{ observation @ teams::message_raw: ?handle }])
+    )
+    .next();
+    Ok(TeamsMessageDetailHandles {
+        author,
+        content,
+        raw,
+    })
 }
 
 fn teams_message_detail(query: &OrientQuery<'_>, message: Id) -> Result<(String, String)> {
@@ -2740,6 +2791,12 @@ fn teams_message_detail(query: &OrientQuery<'_>, message: Id) -> Result<(String,
         .content
         .map(|handle| read_utf8(&query.payloads, handle, "Teams message content"))
         .transpose()?
+        .map(|body| {
+            let raw = handles
+                .raw
+                .and_then(|handle| read_utf8(&query.payloads, handle, "Teams raw message").ok());
+            crate::teams::operations::message_content_with_forwards(&body, raw.as_deref())
+        })
         .unwrap_or_else(|| "(no content)".to_owned());
     Ok((author, content))
 }
@@ -7414,9 +7471,11 @@ async fn observe_wait(
     };
     let result = finish_wait_selection(result, settlement);
     match &result {
-        // A run-for deadline reached with a report still unsent is a
-        // deliberate stop the daemon maps to Ok, not a failed exit.
+        // A normal daemon stop can happen at delivery or on any short borrow,
+        // including the first health poll after the final sleep. Writing an
+        // exit through that same expired control would itself emit a warning.
         Err(error) if error.is::<super::delivery::DeliveryDeadline>() => {}
+        Err(error) if continuous && daemon_read_stopped(error, pile.read_control()) => {}
         Err(error) => {
             // Best effort, beside the unchanged error: peers learn why this
             // news path ended. Whether and how the observer exits is not
@@ -7426,6 +7485,21 @@ async fn observe_wait(
         Ok(_) => {}
     }
     result
+}
+
+/// Match the read interruptions handled by daemon_until. A nested selection
+/// failure remains an error even when its cause was an interruption.
+fn daemon_read_stopped(
+    error: &anyhow::Error,
+    control: Option<triblespace::core::repo::async_store::AcquiringReadControl>,
+) -> bool {
+    use triblespace::core::repo::async_store::AcquiringReadInterrupted;
+    next::is_deadline(error)
+        || (next::is_cancelled(error)
+            && matches!(
+                control.map(|c| c.check()),
+                Some(Err(AcquiringReadInterrupted::Cancelled))
+            ))
 }
 
 /// Diagnostic context for exactly one snapshot failure, never a combined
@@ -7505,6 +7579,24 @@ fn finish_wait_selection<T>(result: Result<T>, settlement: Result<()>) -> Result
 mod settlement_tests {
     use super::*;
     use triblespace::core::repo::async_store::AcquiringReadInterrupted;
+
+    #[test]
+    fn daemon_read_stop_excludes_unrequested_cancellation_and_failed_settlement() {
+        use triblespace::core::repo::async_store::AcquiringReadControl;
+        let control = AcquiringReadControl::new(Some(Instant::now()));
+        let deadline = anyhow::Error::from(control.check().unwrap_err());
+        assert!(daemon_read_stopped(&deadline, Some(control.clone())));
+        let cancelled = anyhow::Error::from(AcquiringReadInterrupted::Cancelled);
+        assert!(!daemon_read_stopped(&cancelled, Some(control.clone())));
+        control.cancel();
+        assert!(daemon_read_stopped(&cancelled, Some(control.clone())));
+        let failed = finish_wait_selection(Ok(()), Err(deadline)).unwrap_err();
+        assert!(!daemon_read_stopped(&failed, Some(control.clone())));
+        assert!(!daemon_read_stopped(
+            &anyhow!("write failed"),
+            Some(control)
+        ));
+    }
 
     #[test]
     fn nested_failure_survives_outer_cancellation_after_exact_join() {
@@ -7711,7 +7803,7 @@ async fn wake_selection(
                             &reader,
                             target,
                             &writer,
-                            triblespace::core::collection::AttachmentLimit::SourceBytes(
+                            triblespace::core::budget::Budget::SourceBytes(
                                 crate::archive_collection::SEARCH_BUILD_BUDGET,
                             ),
                         )
@@ -10567,6 +10659,88 @@ mod tests {
             .unwrap_err();
         assert!(!next::is_cancelled(&error));
         assert!(format!("{error:#}").contains("operation failed"));
+    }
+
+    #[test]
+    fn nested_cover_view_cancellation_is_recognised_by_type() {
+        use crate::storage::FactView;
+        use triblespace::core::repo::async_store::{
+            AcquiringReadControl, AcquiringReadInterrupted,
+        };
+
+        let fixture = TestPile::new();
+        let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
+        let receipts = ReceiptSource::register(&mut pile, &fixture.signer).unwrap();
+        let status = goals::status_register_for_source(&mut pile, receipts.source).unwrap();
+        let snapshot = pile.snapshot().unwrap();
+        let rt = std::sync::Arc::new(crate::storage::runtime().unwrap());
+
+        for interruption in [
+            AcquiringReadInterrupted::Cancelled,
+            AcquiringReadInterrupted::DeadlineExceeded,
+        ] {
+            let expected_cancelled = matches!(interruption, AcquiringReadInterrupted::Cancelled);
+            let deadline = Instant::now() + Duration::from_millis(50);
+            let control = match interruption {
+                AcquiringReadInterrupted::Cancelled => AcquiringReadControl::new(None),
+                AcquiringReadInterrupted::DeadlineExceeded => {
+                    AcquiringReadControl::new(Some(deadline))
+                }
+            };
+            let reader = crate::storage::AcquiringReader::new(snapshot.clone(), rt.clone())
+                .with_control(control.clone());
+            let attached_rank9 = reader.attached_acquiring(receipts.rank9).unwrap();
+            let attached_status = reader.attached_acquiring(status).unwrap();
+
+            match interruption {
+                AcquiringReadInterrupted::Cancelled => control.cancel(),
+                AcquiringReadInterrupted::DeadlineExceeded => {
+                    while Instant::now() <= deadline {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            }
+
+            let err_acquiring = crate::storage::acquire_attached_facts_read(&attached_rank9)
+                .err()
+                .expect("interrupted Rank9 acquiring read must fail");
+            assert_eq!(
+                next::is_cancelled(&err_acquiring),
+                expected_cancelled,
+                "acquire_attached_facts_read ({interruption:?}): {err_acquiring:#}"
+            );
+            assert!(
+                !next::is_cancelled(&err_acquiring.context("closing storage also failed")),
+                "wrapped context must never normalize to cancellation"
+            );
+
+            let err_facts = attached_rank9
+                .facts()
+                .err()
+                .expect("interrupted attached facts() read must fail");
+            assert_eq!(
+                next::is_cancelled(&err_facts),
+                expected_cancelled,
+                "attached.facts() ({interruption:?}): {err_facts:#}"
+            );
+
+            let err_status: anyhow::Error = attached_status
+                .view::<LwwIndex>()
+                .err()
+                .expect("interrupted status LwwIndex view must fail")
+                .into();
+            assert_eq!(
+                next::is_cancelled(&err_status),
+                expected_cancelled,
+                "status_collection.view::<LwwIndex>() ({interruption:?}): {err_status:#}"
+            );
+            if expected_cancelled {
+                assert!(finish_wait_selection(Ok(()), Err(err_status)).is_ok());
+            } else {
+                assert!(finish_wait_selection(Ok(()), Err(err_status)).is_err());
+            }
+        }
+        pile.close().unwrap();
     }
 
     #[test]

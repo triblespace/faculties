@@ -156,10 +156,19 @@ impl Memory {
         self.with_operation(|storage| provenance(storage, id, out))
     }
     pub fn search(&self, query: &str, out: &mut Out<'_>) -> Result<()> {
-        self.with_operation(|storage| search(storage, query, out))
+        self.search_with(query, false, out)
+    }
+    pub fn search_with(&self, query: &str, literal: bool, out: &mut Out<'_>) -> Result<()> {
+        self.with_operation(|storage| search(storage, query, literal, out))
     }
     pub fn search_hits(&self, query: &str) -> Result<crate::search::SourceRead<SearchHit>> {
         self.with_operation(|storage| search_hits(storage, query))
+    }
+    /// Register Memory's Word and Trigram BM25 covers over `ctx::summary` and
+    /// bring them up to date over what the pile holds; later Memory commits
+    /// keep them current via `ensure_downstream`.
+    pub fn index(&self) -> Result<[usize; 2]> {
+        self.storage.scope(super::index::index)
     }
     /// Rank chunks by meaning (see [`similar`]), binding the WeMM model the
     /// environment names, as the resident maintainer embeds the query
@@ -930,24 +939,35 @@ fn search_hits(
     if query.is_empty() {
         bail!("memory search requires a query");
     }
-    let (loaded, (), collection) = storage.load_with(|source, snapshot, label| {
-        MemoryStorage::attach_collection(source, snapshot, label).map(|view| (view, ()))
+    let (loaded, source, collection) = storage.load_with(|source, snapshot, label| {
+        MemoryStorage::attach_collection(source, snapshot, label).map(|view| (view, source))
     })?;
     Ok(crate::search::SourceRead {
         collection,
-        hits: scored_hits(&loaded, query)?,
+        hits: scored_hits(&loaded, source, query)?,
     })
 }
 
-/// The BM25 hits for `query` over one frozen Memory view, best first.
-fn scored_hits(loaded: &LoadedMemory, query: &str) -> Result<Vec<SearchHit>> {
-    let mut rows: Vec<(Id, f32)> = crate::memory_cover::lexical_relevance_scores(
-        &loaded.memory.facts,
-        &loaded.memory.reader,
-        query,
-    )?
-    .into_iter()
-    .collect();
+/// The BM25 hits for `query` over one frozen Memory view, best first. Uses the
+/// stored attached Word BM25 cover when complete; otherwise rebuilds exact
+/// lexical BM25 over the frozen view.
+fn scored_hits(
+    loaded: &LoadedMemory,
+    source: Collection<blobencodings::SimpleArchive>,
+    query: &str,
+) -> Result<Vec<SearchHit>> {
+    let mut rows: Vec<(Id, f32)> =
+        if let Some(word) = super::index::open_word(&loaded.memory.reader, source)? {
+            super::index::score_attached_word(&word, &loaded.memory.facts, query)?
+        } else {
+            crate::memory_cover::lexical_relevance_scores(
+                &loaded.memory.facts,
+                &loaded.memory.reader,
+                query,
+            )?
+            .into_iter()
+            .collect()
+        };
     rows.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     let mut hits = Vec::new();
     for (chunk, score) in rows {
@@ -980,13 +1000,40 @@ fn scored_hits(loaded: &LoadedMemory, query: &str) -> Result<Vec<SearchHit>> {
     Ok(hits)
 }
 
-fn search(storage: MemoryStorage<'_>, query: &str, out: &mut Out<'_>) -> Result<()> {
+fn search(storage: MemoryStorage<'_>, query: &str, literal: bool, out: &mut Out<'_>) -> Result<()> {
     if query.is_empty() {
         bail!("memory search requires a query");
     }
-    let (loaded, unread) = storage.load_read()?;
+    let (loaded, (unread, source), _) = storage.load_with(|source, snapshot, label| {
+        MemoryStorage::attach_collection_read(source, snapshot, label)
+            .map(|(view, unread)| (view, (unread, source)))
+    })?;
     note_unread(out, &unread)?;
-    let hits = scored_hits(&loaded, query)?;
+    if literal {
+        let trigram = super::index::open_trigram(&loaded.memory.reader, source)?;
+        let chunks = super::index::literal_chunks(
+            &loaded.memory.facts,
+            &loaded.memory.reader,
+            trigram.as_ref(),
+            query,
+        )?;
+        if chunks.is_empty() {
+            return out.line("no matches.");
+        }
+        for chunk in chunks.into_iter().take(10) {
+            let handle = chunk_summary_handle(&loaded.memory.facts, chunk)
+                .context("a matched Memory chunk has no summary")?;
+            let text: View<str> = loaded
+                .memory
+                .reader
+                .get(handle)
+                .context("read matched Memory summary")?;
+            let first = text.as_ref().lines().next().unwrap_or("");
+            out.line(format!("{chunk:x}  {first}"))?;
+        }
+        return Ok(());
+    }
+    let hits = scored_hits(&loaded, source, query)?;
     if hits.is_empty() {
         return out.line("no matches.");
     }

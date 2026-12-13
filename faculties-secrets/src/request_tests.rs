@@ -3,9 +3,10 @@
 //! refuse another destination, and keep every value out of plaintext bytes.
 
 use super::*;
+use crate::protected::{self, Protection, Purpose};
 use crate::storage::{
-    declare_request, decline_request, ensure_and_snapshot, fulfil_request_in_colony, Fulfilment,
-    SecretsCollection,
+    declare_request, decline_request, ensure_and_snapshot, fulfil_request_in_colony,
+    fulfil_request_protected, Fulfilment, SecretsCollection,
 };
 use crate::SecretsSnapshot;
 use triblespace::core::blob::encodings::UnknownBlob;
@@ -526,4 +527,397 @@ fn a_request_for_another_workspace_is_refused_and_one_naming_none_is_not() {
     let values = full_values(&rows);
     save_in(&mut colony, Some(THERE), unbound, &shown, &values, &[]).unwrap();
     assert_eq!(item_count(&mut colony), 2);
+}
+
+#[test]
+fn saving_protected_creates_one_user_protected_item_preserves_layout_and_reuses_on_retry() {
+    const PASSPHRASE: &str = "SYNTHETIC-PRIVATE-request-passphrase";
+    let mut colony = colony();
+    let request = declare_in(&mut colony, 1);
+    let rows = field_ids(&mut colony, request);
+    let shown: Vec<Id> = rows.iter().map(|f| f.id).collect();
+    let values = full_values(&rows);
+    let added = [AddedField {
+        name: "Project id",
+        kind: FieldKind::CustomText,
+        value: EXTRA,
+    }];
+    let collection = colony.collection;
+    let first = fulfil_request_protected(
+        &mut colony.store,
+        &colony.a,
+        collection,
+        observe(collection, &colony.a),
+        request,
+        None,
+        &shown,
+        &values,
+        &added,
+        Some(RECIPIENT),
+        at(5),
+        Protection {
+            password: PASSPHRASE.as_bytes(),
+            device: None,
+        },
+    )
+    .unwrap();
+    assert!(!first.reused);
+    assert_eq!(first.delivered, 0);
+    assert_eq!(first.items.len(), 1);
+    let item = first.items[0];
+    assert!(pending_ids(&mut colony, RECIPIENT).is_empty());
+    assert_eq!(item_count(&mut colony), 1);
+
+    // No colony node key can open the item; only the passphrase unlocks it.
+    let view = view(&mut colony);
+    let facts = view.facts().unwrap();
+    assert_eq!(fulfilments(facts, request), vec![item]);
+    assert!(
+        crate::item::open(view.store_snapshot().clone(), facts, item, &colony.a).is_err(),
+        "protected request fulfilment must not create a node-key envelope"
+    );
+    let access = protected::prepare_access(
+        view.store_snapshot(),
+        facts,
+        collection.handle(),
+        item,
+        None,
+        Purpose::OpenFacts,
+    )
+    .unwrap()
+    .expect("protected envelope present");
+    assert!(access.unlock_password(b"wrong passphrase").is_err());
+    let unlocked = access.unlock_password(PASSPHRASE.as_bytes()).unwrap();
+    let opened = unlocked
+        .open_item(view.store_snapshot().clone(), &access)
+        .unwrap();
+    let mut seen: Vec<(u64, Id, bool, String, String)> = find!(
+        (ordinal: u64, role: Id, concealed: bool, name: crate::item::PrivateText,
+            value: crate::item::PrivateText),
+        pattern!(opened.facts(), [{ field_role: ?role, field_ordinal: ?ordinal,
+            field_concealed: ?concealed, private_name: ?name, field_text: ?value }]))
+    .map(|(ordinal, role, concealed, name, value)| {
+        let name = String::from_utf8(opened.open_child(name).unwrap().bytes.to_vec()).unwrap();
+        let value = String::from_utf8(opened.open_child(value).unwrap().bytes.to_vec()).unwrap();
+        (ordinal, role, concealed, name, value)
+    })
+    .collect();
+    seen.sort();
+    assert_eq!(
+        seen,
+        vec![
+            (0, ROLE_USERNAME, false, "Account".into(), ACCOUNT.into()),
+            (1, ROLE_CUSTOM, true, "API token".into(), TOKEN.into()),
+            (2, ROLE_CUSTOM, false, "Project id".into(), EXTRA.into()),
+        ]
+    );
+    drop(view);
+
+    // Neither entered values nor the passphrase appear in plaintext in any blob.
+    let snapshot = colony.store.snapshot().unwrap();
+    for info in snapshot.blobs() {
+        let bytes: anybytes::Bytes = snapshot
+            .get::<anybytes::Bytes, UnknownBlob>(info.unwrap().handle)
+            .unwrap();
+        for secret in [TOKEN, ACCOUNT, EXTRA, PASSPHRASE] {
+            assert!(
+                !bytes
+                    .windows(secret.len())
+                    .any(|window| window == secret.as_bytes()),
+                "protected request fulfilment leaked plaintext into a stored blob"
+            );
+        }
+    }
+
+    // Retry reuses the existing item without writing a second one.
+    let again = fulfil_request_protected(
+        &mut colony.store,
+        &colony.a,
+        collection,
+        observe(collection, &colony.a),
+        request,
+        None,
+        &shown,
+        &values,
+        &[],
+        Some(RECIPIENT),
+        at(6),
+        Protection {
+            password: b"other passphrase",
+            device: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        again,
+        Fulfilment {
+            items: vec![item],
+            reused: true,
+            delivered: 0,
+        }
+    );
+    assert_eq!(item_count(&mut colony), 1);
+}
+
+#[test]
+fn protected_save_enforces_workspace_stale_fields_declined_and_password_bounds_without_writing() {
+    const HERE: Id = id_hex!("44444444444444444444444444444444");
+    const THERE: Id = id_hex!("55555555555555555555555555555555");
+    let mut colony = colony();
+    let request = declare_for(&mut colony, 1, Some(HERE));
+    let rows = field_ids(&mut colony, request);
+    let shown: Vec<Id> = rows.iter().map(|f| f.id).collect();
+    let values = full_values(&rows);
+    let collection = colony.collection;
+    let valid_protection = Protection {
+        password: b"SYNTHETIC-PRIVATE-pass",
+        device: None,
+    };
+
+    // Wrong workspace refused.
+    assert!(fulfil_request_protected(
+        &mut colony.store,
+        &colony.a,
+        collection,
+        observe(collection, &colony.a),
+        request,
+        Some(THERE),
+        &shown,
+        &values,
+        &[],
+        Some(RECIPIENT),
+        at(5),
+        valid_protection,
+    )
+    .is_err());
+
+    // Stale field list refused.
+    assert!(fulfil_request_protected(
+        &mut colony.store,
+        &colony.a,
+        collection,
+        observe(collection, &colony.a),
+        request,
+        Some(HERE),
+        &shown[..1],
+        &values,
+        &[],
+        Some(RECIPIENT),
+        at(5),
+        Protection {
+            password: b"SYNTHETIC-PRIVATE-pass",
+            device: None,
+        },
+    )
+    .is_err());
+
+    // Empty password refused without writing anything.
+    assert!(fulfil_request_protected(
+        &mut colony.store,
+        &colony.a,
+        collection,
+        observe(collection, &colony.a),
+        request,
+        Some(HERE),
+        &shown,
+        &values,
+        &[],
+        Some(RECIPIENT),
+        at(5),
+        Protection {
+            password: b"",
+            device: None,
+        },
+    )
+    .is_err());
+    assert_eq!(item_count(&mut colony), 0);
+    assert_eq!(pending_ids(&mut colony, RECIPIENT), vec![request]);
+
+    // Declined request refused.
+    decline(&mut colony, request).unwrap();
+    assert!(fulfil_request_protected(
+        &mut colony.store,
+        &colony.a,
+        collection,
+        observe(collection, &colony.a),
+        request,
+        Some(HERE),
+        &shown,
+        &values,
+        &[],
+        Some(RECIPIENT),
+        at(6),
+        Protection {
+            password: b"SYNTHETIC-PRIVATE-pass",
+            device: None,
+        },
+    )
+    .is_err());
+    assert_eq!(item_count(&mut colony), 0);
+}
+
+#[test]
+fn concurrent_saves_on_two_hosts_keep_both_fulfilling_items_visible() {
+    use triblespace::core::blob::Blob;
+    use triblespace::core::collection::{CollectionRead, CollectionStore};
+    use triblespace::core::repo::BlobStorePut;
+
+    const PASSPHRASE: &str = "SYNTHETIC-PRIVATE-host-b-passphrase";
+    let host_a = SigningKey::from_bytes(&[131; 32]);
+    let host_b = SigningKey::from_bytes(&[132; 32]);
+    let quorum =
+        AdmissionPolicy::quorum([host_a.verifying_key(), host_b.verifying_key()], 1, None).unwrap();
+    let policy = CollectionPolicy::new(quorum.clone(), quorum);
+
+    let mut store_a = MemoryRepo::for_host(host_a.verifying_key());
+    let collection = SecretsCollection::register(&mut store_a, "two-host fixture", policy).unwrap();
+    let request = declare_request(
+        &mut store_a,
+        &host_a,
+        collection,
+        RequestInput {
+            label: "Synthetic shared request",
+            reason: "Two hosts answer before syncing.",
+            requester: REQUESTER,
+            recipient: RECIPIENT,
+            workspace: None,
+            fields: &FIELDS,
+            created_at: at(1),
+        },
+    )
+    .unwrap();
+
+    // Sync the declared request from Host A to Host B before either host saves.
+    let copy_all = |from: &mut MemoryRepo, to: &mut MemoryRepo| {
+        let snap = from.snapshot().unwrap();
+        for info in snap.blobs() {
+            let handle = info.unwrap().handle;
+            let blob = snap.get::<Blob<UnknownBlob>, UnknownBlob>(handle).unwrap();
+            to.put::<UnknownBlob, _>(blob).unwrap();
+        }
+        for record in snap.records().unwrap() {
+            to.insert(record.unwrap()).unwrap();
+        }
+    };
+    let mut store_b = MemoryRepo::for_host(host_b.verifying_key());
+    copy_all(&mut store_a, &mut store_b);
+
+    let rows = {
+        let snap = observe(collection, &host_a)(&mut store_a).unwrap();
+        fields(snap.facts().unwrap(), request)
+    };
+    let shown: Vec<Id> = rows.iter().map(|f| f.id).collect();
+    let values_a = full_values(&rows);
+    let values_b = [ProvidedValue {
+        field: rows[1].id,
+        value: "SYNTHETIC-PRIVATE-host-b-token",
+    }];
+
+    // Host A saves in colony; Host B independently saves user-protected.
+    let saved_a = fulfil_request_in_colony(
+        &mut store_a,
+        &host_a,
+        collection,
+        observe(collection, &host_a),
+        request,
+        None,
+        &shown,
+        &values_a,
+        &[],
+        Some(RECIPIENT),
+        at(5),
+        now(),
+    )
+    .unwrap();
+    let saved_b = fulfil_request_protected(
+        &mut store_b,
+        &host_b,
+        collection,
+        observe(collection, &host_b),
+        request,
+        None,
+        &shown,
+        &values_b,
+        &[],
+        Some(RECIPIENT),
+        at(6),
+        Protection {
+            password: PASSPHRASE.as_bytes(),
+            device: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(saved_a.items.len(), 1);
+    assert_eq!(saved_b.items.len(), 1);
+    let item_a = saved_a.items[0];
+    let item_b = saved_b.items[0];
+    assert_ne!(item_a, item_b);
+
+    // Bidirectional sync: both hosts now see both fulfilling items.
+    copy_all(&mut store_b, &mut store_a);
+    copy_all(&mut store_a, &mut store_b);
+    let mut expected = vec![item_a, item_b];
+    expected.sort();
+
+    let view_a = observe(collection, &host_a)(&mut store_a).unwrap();
+    let facts_a = view_a.facts().unwrap();
+    assert_eq!(fulfilments(facts_a, request), expected);
+    assert!(pending(facts_a, collection.handle(), RECIPIENT).is_empty());
+
+    // Host A can open its colony item directly, and Host B's item only via passphrase.
+    assert!(crate::item::open(view_a.store_snapshot().clone(), facts_a, item_a, &host_a).is_ok());
+    assert!(crate::item::open(view_a.store_snapshot().clone(), facts_a, item_b, &host_a).is_err());
+    let access_b = protected::prepare_access(
+        view_a.store_snapshot(),
+        facts_a,
+        collection.handle(),
+        item_b,
+        None,
+        Purpose::OpenFacts,
+    )
+    .unwrap()
+    .expect("host B protected envelope synced");
+    let unlocked_b = access_b.unlock_password(PASSPHRASE.as_bytes()).unwrap();
+    let opened_b = unlocked_b
+        .open_item(view_a.store_snapshot().clone(), &access_b)
+        .unwrap();
+    let recovered_b: Vec<String> = find!(
+        value: crate::item::PrivateText,
+        pattern!(opened_b.facts(), [{ field_text: ?value }])
+    )
+    .map(|v| String::from_utf8(opened_b.open_child(v).unwrap().bytes.to_vec()).unwrap())
+    .collect();
+    assert_eq!(
+        recovered_b,
+        vec!["SYNTHETIC-PRIVATE-host-b-token".to_owned()]
+    );
+    drop(view_a);
+
+    // Retrying on the merged store writes nothing and reports both items.
+    let retry = fulfil_request_protected(
+        &mut store_a,
+        &host_a,
+        collection,
+        observe(collection, &host_a),
+        request,
+        None,
+        &shown,
+        &values_a,
+        &[],
+        Some(RECIPIENT),
+        at(7),
+        Protection {
+            password: b"unused",
+            device: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        retry,
+        Fulfilment {
+            items: expected,
+            reused: true,
+            delivered: 0,
+        }
+    );
 }

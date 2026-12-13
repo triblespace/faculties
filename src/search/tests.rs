@@ -14,6 +14,9 @@ use triblespace::prelude::*;
 const KNOWLEDGE: Id = crate::schemas::wiki::DEFAULT_SCOPE_ID;
 const MEMORY: Id = crate::schemas::memory::DEFAULT_SCOPE_ID;
 const FILES: Id = crate::schemas::files::DEFAULT_SCOPE_ID;
+const MAIL: Id = crate::schemas::mail::DEFAULT_SCOPE_ID;
+const TEAMS: Id = crate::schemas::teams::DEFAULT_SCOPE_ID;
+const DISCORD: Id = crate::schemas::discord::DEFAULT_SCOPE_ID;
 
 struct Fixture {
     directory: tempfile::TempDir,
@@ -32,7 +35,7 @@ impl Fixture {
         let owner = Storage::shared_local(pile, Some(key));
         let routes = owner
             .with_store(|store, signer, _| {
-                [KNOWLEDGE, MEMORY, FILES]
+                [KNOWLEDGE, MEMORY, FILES, MAIL, TEAMS, DISCORD]
                     .into_iter()
                     .map(|scope| {
                         let collection = store.collection(
@@ -95,6 +98,24 @@ impl Fixture {
         let holder = fragment.root().unwrap();
         self.publish(FILES, fragment);
         holder
+    }
+
+    /// One synthetic message observed as IMAP UID `uid`; its wire id.
+    fn mail(&self, uid: u32, subject: &str, body: &str) -> Id {
+        let raw = format!(
+            "From: Sender <sender@example.test>\r\nTo: me@example.test\r\nMessage-ID: <{uid}@example.test>\r\nSubject: {subject}\r\nContent-Type: text/plain\r\n\r\n{body}\r\n"
+        );
+        let publication = crate::mail::imap_publication(
+            Id::new([0x5a; 16]).unwrap(),
+            Id::new([0x5b; 16]).unwrap(),
+            "INBOX",
+            1,
+            uid,
+            raw.as_bytes(),
+        )
+        .unwrap();
+        self.publish(MAIL, publication.mail);
+        publication.wire
     }
 
     fn pin(&self) -> Storage {
@@ -194,7 +215,7 @@ fn exact_workspace_routes_and_method_labels_need_no_models() {
         .unwrap();
     let storage = fixture.pin();
     let workspace = storage.selected_workspace().unwrap().id;
-    assert_eq!(storage.collection_routes().unwrap().len(), 3);
+    assert_eq!(storage.collection_routes().unwrap().len(), 6);
     let report = Search::with_storage(storage)
         .query(Options {
             query: "needle",
@@ -209,10 +230,7 @@ fn exact_workspace_routes_and_method_labels_need_no_models() {
         );
         assert_eq!(answered(source).1, 1);
     }
-    assert_eq!(
-        report.sources[0].method,
-        "ascii_substring_current_title_and_body"
-    );
+    assert_eq!(report.sources[0].method, "bm25_word_title_and_body_current");
     assert_eq!(
         report.sources[1].method,
         "bm25_least_summary_handle_per_chunk"
@@ -686,4 +704,590 @@ fn stranded_files_foundation(storage: Storage) {
         found.notes
     );
     storage.close().unwrap();
+}
+
+/// Mail answers the universal search by BM25 words over subjects and bodies,
+/// so "march invoice" finds "Invoice for March", and its reading opens the
+/// message with `mail_show`. Before `mail index` has covered what is held,
+/// the source says so instead of answering empty, and the others answer.
+#[test]
+fn mail_answers_by_words_and_opens_the_message() {
+    let fixture = Fixture::new();
+    fixture.memory("march invoice memory");
+    let wire = fixture.mail(1, "Invoice for March", "Please find it attached.");
+    fixture.mail(2, "Weekly report", "Nothing new this week.");
+
+    let report = fixture.query("march invoice", DEFAULT_LIMIT);
+    assert_eq!(report.sources.len(), 6);
+    let mail = &report.sources[3];
+    assert_eq!(mail.role, "mail");
+    assert!(
+        matches!(&mail.outcome,
+            Outcome::Unavailable { message } if message.contains("Mail search index")),
+        "{:?}",
+        mail.outcome
+    );
+    assert_eq!(answered(&report.sources[1]).1, 1);
+
+    crate::mail::index::index(&fixture.selected).unwrap();
+    let report = fixture.query("march invoice", DEFAULT_LIMIT);
+    let mail = &report.sources[3];
+    assert_eq!(mail.method, "bm25_word_subject_and_body_per_projection");
+    assert_eq!(
+        mail.collection,
+        Some(hex::encode(fixture.routes[&MAIL].raw))
+    );
+    let (hits, total, truncated) = answered(mail);
+    assert_eq!((total, truncated), (1, false));
+    let Hit::Mail(hit) = &hits[0] else {
+        panic!("not a Mail reading: {:?}", hits[0]);
+    };
+    assert_eq!(hit.message, format!("{wire:x}"));
+    assert_eq!(hit.subject, "Invoice for March");
+    assert_eq!(
+        hit.open,
+        OpenTarget::Mail {
+            message: format!("{wire:x}")
+        }
+    );
+    let json = report.json().unwrap();
+    assert!(json.contains(r#""operation": "mail_show""#), "{json}");
+    assert!(json.contains(r#""kind": "mail""#), "{json}");
+}
+
+/// Teams answers universal search by BM25 words over currently live Present
+/// message bodies, excluding deleted messages and superseded pre-edit bodies.
+#[test]
+fn teams_answers_by_words_and_excludes_deleted_and_superseded_bodies() {
+    use crate::teams::{
+        coverage_fragment, observation_fragment, source_fragment, MessageObservationInput,
+    };
+    use triblespace::prelude::inlineencodings::NsTAIInterval;
+    use triblespace::prelude::TryToInline;
+
+    let fixture = Fixture::new();
+    fixture.memory("quarterly invoice memory");
+
+    let tenant = "tenant.example";
+    let source = source_fragment(tenant).root().unwrap();
+    let point = |secs: f64| -> Inline<NsTAIInterval> {
+        let ep = hifitime::Epoch::from_unix_seconds(1_700_000_000.0 + secs);
+        (ep, ep).try_to_inline().unwrap()
+    };
+
+    // Message 1: live, matches "quarterly invoice".
+    let (mut frag1, obs1) = observation_fragment(
+        tenant,
+        source,
+        MessageObservationInput {
+            chat_id: "chat-finance".to_owned(),
+            message_id: "msg-live".to_owned(),
+            raw: std::collections::BTreeSet::from(["{\"id\":\"msg-live\"}".to_owned()]),
+            author_user_id: None,
+            author_name: Some("Alice".to_owned()),
+            content: Some("Quarterly invoice ready for review".to_owned()),
+            created_at: Some(point(1.0)),
+            modified_at: point(1.0),
+            deleted_at: None,
+            etag: "e1".to_owned(),
+            attachments: Vec::new(),
+        },
+    )
+    .unwrap();
+    // Message 2: initially mentions "quarterly invoice", then edited to "weekly sync".
+    let (frag2a, obs2a) = observation_fragment(
+        tenant,
+        source,
+        MessageObservationInput {
+            chat_id: "chat-finance".to_owned(),
+            message_id: "msg-edited".to_owned(),
+            raw: std::collections::BTreeSet::from(["{\"id\":\"msg-edited\"}".to_owned()]),
+            author_user_id: None,
+            author_name: Some("Bob".to_owned()),
+            content: Some("Quarterly invoice draft superseded".to_owned()),
+            created_at: Some(point(2.0)),
+            modified_at: point(2.0),
+            deleted_at: None,
+            etag: "e2a".to_owned(),
+            attachments: Vec::new(),
+        },
+    )
+    .unwrap();
+    // Message 3: mentions "quarterly invoice", then deleted.
+    let (frag3a, obs3a) = observation_fragment(
+        tenant,
+        source,
+        MessageObservationInput {
+            chat_id: "chat-finance".to_owned(),
+            message_id: "msg-deleted".to_owned(),
+            raw: std::collections::BTreeSet::from(["{\"id\":\"msg-deleted\"}".to_owned()]),
+            author_user_id: None,
+            author_name: Some("Carol".to_owned()),
+            content: Some("Quarterly invoice mistake".to_owned()),
+            created_at: Some(point(3.0)),
+            modified_at: point(3.0),
+            deleted_at: None,
+            etag: "e3a".to_owned(),
+            attachments: Vec::new(),
+        },
+    )
+    .unwrap();
+    frag1 += frag2a;
+    frag1 += frag3a;
+    let receipt1 = coverage_fragment(
+        source,
+        1,
+        [],
+        "https://graph.example/delta-1",
+        "https://graph.example/delta-1",
+        "delta",
+        [obs1, obs2a, obs3a],
+    )
+    .unwrap();
+    let receipt1_id = receipt1.root().unwrap();
+    frag1 += receipt1;
+    fixture.publish(TEAMS, frag1);
+
+    // Page 2: edit msg-edited and delete msg-deleted.
+    let (mut frag2, obs2b) = observation_fragment(
+        tenant,
+        source,
+        MessageObservationInput {
+            chat_id: "chat-finance".to_owned(),
+            message_id: "msg-edited".to_owned(),
+            raw: std::collections::BTreeSet::from(["{\"id\":\"msg-edited\"}".to_owned()]),
+            author_user_id: None,
+            author_name: Some("Bob".to_owned()),
+            content: Some("Weekly sync moved to Thursday".to_owned()),
+            created_at: Some(point(2.0)),
+            modified_at: point(10.0),
+            deleted_at: None,
+            etag: "e2b".to_owned(),
+            attachments: Vec::new(),
+        },
+    )
+    .unwrap();
+    let (frag3b, obs3b) = observation_fragment(
+        tenant,
+        source,
+        MessageObservationInput {
+            chat_id: "chat-finance".to_owned(),
+            message_id: "msg-deleted".to_owned(),
+            raw: std::collections::BTreeSet::from(["{\"id\":\"msg-deleted\"}".to_owned()]),
+            author_user_id: None,
+            author_name: Some("Carol".to_owned()),
+            content: None,
+            created_at: Some(point(3.0)),
+            modified_at: point(11.0),
+            deleted_at: Some(point(11.0)),
+            etag: "e3b".to_owned(),
+            attachments: Vec::new(),
+        },
+    )
+    .unwrap();
+    frag2 += frag3b;
+    frag2 += coverage_fragment(
+        source,
+        2,
+        [receipt1_id],
+        "https://graph.example/delta-2",
+        "https://graph.example/delta-2",
+        "delta",
+        [obs2b, obs3b],
+    )
+    .unwrap();
+    fixture.publish(TEAMS, frag2);
+
+    // Before `teams index`, universal search reports Teams unavailable while Memory answers.
+    let before = fixture.query("quarterly invoice", DEFAULT_LIMIT);
+    assert_eq!(before.sources.len(), 6);
+    let teams_before = &before.sources[4];
+    assert_eq!(teams_before.role, "teams");
+    assert!(
+        matches!(&teams_before.outcome,
+            Outcome::Unavailable { message } if message.contains("Teams search index")),
+        "{:?}",
+        teams_before.outcome
+    );
+    assert_eq!(answered(&before.sources[1]).1, 1);
+
+    // Index Teams and re-query: ONLY live msg-live must match!
+    let [word_docs, trigram_docs] = crate::teams::index::index(&fixture.selected).unwrap();
+    assert!(word_docs >= 3 && trigram_docs >= 3);
+
+    let after = fixture.query("quarterly invoice", DEFAULT_LIMIT);
+    let teams_after = &after.sources[4];
+    assert_eq!(teams_after.method, "bm25_word_message_content_live");
+    assert_eq!(
+        teams_after.collection,
+        Some(hex::encode(fixture.routes[&TEAMS].raw))
+    );
+    let (hits, total, truncated) = answered(teams_after);
+    assert_eq!((total, truncated), (1, false));
+    let Hit::Teams(hit) = &hits[0] else {
+        panic!("not a Teams reading: {:?}", hits[0]);
+    };
+    assert_eq!(hit.chat, "chat-finance");
+    assert_eq!(hit.message, "msg-live");
+    assert_eq!(hit.author, "Alice");
+    assert_eq!(
+        hit.open,
+        OpenTarget::Teams {
+            chat_id: "chat-finance".to_owned(),
+            message_id: "msg-live".to_owned(),
+        }
+    );
+    let json = after.json().unwrap();
+    assert!(json.contains(r#""operation": "teams_read""#), "{json}");
+    assert!(json.contains(r#""kind": "teams""#), "{json}");
+
+    // Literal trigram search + short-query fallback + edit visibility.
+    let teams_ops = crate::teams::Teams::with_storage(fixture.selected.clone());
+    let lit = teams_ops.search("thursday", true, 10).unwrap();
+    assert!(lit.notes.is_empty(), "{:?}", lit.notes);
+    assert_eq!(lit.value.len(), 1);
+    assert_eq!(lit.value[0].message, "msg-edited");
+    assert!(lit.value[0].score.is_none());
+
+    // Short 2-char literal (no trigram) falls back cleanly and still excludes deleted/superseded.
+    let short_lit = teams_ops.search("to", true, 10).unwrap();
+    assert!(short_lit.notes.is_empty(), "{:?}", short_lit.notes);
+    assert_eq!(short_lit.value.len(), 1);
+    assert_eq!(short_lit.value[0].message, "msg-edited");
+}
+
+#[test]
+fn discord_answers_by_words_and_excludes_superseded_edits_and_presence() {
+    use crate::schemas::archive::archive;
+    use crate::schemas::discord::discord as schema;
+    use triblespace::prelude::inlineencodings::NsTAIInterval;
+    use triblespace::prelude::TryToInline;
+
+    let fixture = Fixture::new();
+    fixture.memory("quarterly invoice reminder in memory");
+
+    let point = |secs: f64| -> Inline<NsTAIInterval> {
+        let ep = hifitime::Epoch::from_unix_seconds(1_700_000_000.0 + secs);
+        (ep, ep).try_to_inline().unwrap()
+    };
+    let channel_a = "100000000000000010";
+    let channel_b = "100000000000000020";
+    let user_a = "100000000000000001";
+    let user_b = "100000000000000002";
+
+    let build_msg = |ch: &str,
+                     msg: &str,
+                     user: &str,
+                     name: &str,
+                     body: &str,
+                     created: f64,
+                     edited: Option<f64>| {
+        let mut f = crate::discord::message_anchor_fragment(msg).unwrap();
+        let anchor = f.root().unwrap();
+        let ch_f = crate::discord::channel_fragment(ch).unwrap();
+        let ch_id = ch_f.root().unwrap();
+        f += ch_f;
+        let u_f = crate::discord::user_fragment(user).unwrap();
+        let u_id = u_f.root().unwrap();
+        f += u_f;
+        f += entity! { _ @
+            metadata::tag: schema::kind_user_profile,
+            schema::user: u_id,
+            archive::author_name: name.to_owned(),
+        };
+        f += entity! { _ @
+            metadata::tag: archive::kind_message,
+            schema::message: anchor,
+            schema::channel: ch_id,
+            archive::author: u_id,
+            archive::content: body.to_owned(),
+            metadata::created_at: point(created),
+            archive::edited_at?: edited.map(point),
+        };
+        f
+    };
+
+    // Message 1: live message matching "quarterly invoice" in channel_a.
+    let mut frag = build_msg(
+        channel_a,
+        "200000000000000001",
+        user_a,
+        "Alice",
+        "Quarterly invoice approved for December",
+        1.0,
+        None,
+    );
+    // Message 2: originally mentions "quarterly invoice", then edited to unrelated text.
+    frag += build_msg(
+        channel_a,
+        "200000000000000002",
+        user_b,
+        "Bob",
+        "Quarterly invoice draft superseded",
+        2.0,
+        None,
+    );
+    frag += build_msg(
+        channel_a,
+        "200000000000000002",
+        user_b,
+        "Bob",
+        "Weekly sync moved to Thursday",
+        2.0,
+        Some(10.0),
+    );
+    // Message 3: voice utterance transcript in channel_b (no Discord snowflake).
+    frag += crate::discord::utterance_fragment(
+        channel_b,
+        user_a,
+        point(3.0),
+        "Quarterly invoice spoken transcript",
+        None,
+        None,
+    )
+    .unwrap();
+    // Message 4: voice presence notice (empty content, must never surface).
+    frag += crate::discord::presence_fragment(
+        channel_b,
+        user_b,
+        Some("Bob"),
+        crate::discord::Presence::Joined,
+        point(4.0),
+    )
+    .unwrap();
+    fixture.publish(DISCORD, frag);
+
+    // Before `discord index`, universal search reports Discord unavailable while Memory answers.
+    let before = fixture.query("quarterly invoice", DEFAULT_LIMIT);
+    assert_eq!(before.sources.len(), 6);
+    let discord_before = &before.sources[5];
+    assert_eq!(discord_before.role, "discord");
+    assert!(
+        matches!(&discord_before.outcome,
+            Outcome::Unavailable { message } if message.contains("Discord search index")),
+        "{:?}",
+        discord_before.outcome
+    );
+    assert_eq!(answered(&before.sources[1]).1, 1);
+
+    // Index Discord and re-query: live text message + voice utterance match; superseded pre-edit does not!
+    let [word_docs, trigram_docs] = crate::discord::index::index(&fixture.selected).unwrap();
+    assert!(word_docs >= 4 && trigram_docs >= 4);
+
+    let after = fixture.query("quarterly invoice", DEFAULT_LIMIT);
+    let discord_after = &after.sources[5];
+    assert_eq!(discord_after.method, "bm25_word_message_content_live");
+    assert_eq!(
+        discord_after.collection,
+        Some(hex::encode(fixture.routes[&DISCORD].raw))
+    );
+    let (hits, total, truncated) = answered(discord_after);
+    assert_eq!((total, truncated), (2, false));
+    let mut channels_seen: BTreeSet<&str> = BTreeSet::new();
+    let mut saw_snowflake = false;
+    let mut saw_utterance = false;
+    for h in hits {
+        let Hit::Discord(hit) = h else {
+            panic!("not a Discord reading: {h:?}");
+        };
+        assert!(!hit.content.contains("superseded"), "{hit:?}");
+        channels_seen.insert(hit.channel.as_str());
+        if hit.message == "200000000000000001" {
+            saw_snowflake = true;
+            assert_eq!(hit.author, "Alice");
+            assert_eq!(
+                hit.open,
+                OpenTarget::Discord {
+                    channel_id: channel_a.to_owned(),
+                    message_id: "200000000000000001".to_owned(),
+                }
+            );
+        } else {
+            saw_utterance = true;
+            assert_eq!(hit.channel, channel_b);
+            assert_eq!(hit.message.len(), 32);
+        }
+    }
+    assert!(saw_snowflake && saw_utterance);
+    assert_eq!(channels_seen, BTreeSet::from([channel_a, channel_b]));
+    let json = after.json().unwrap();
+    assert!(json.contains(r#""operation": "discord_read""#), "{json}");
+    assert!(json.contains(r#""kind": "discord""#), "{json}");
+
+    // Channel filter restricts ranked hits to one channel.
+    let discord_ops = crate::discord::Discord::with_storage(fixture.selected.clone());
+    let ch_only = discord_ops
+        .search(Some(channel_a), "quarterly invoice", false, 10)
+        .unwrap();
+    assert!(ch_only.notes.is_empty(), "{:?}", ch_only.notes);
+    assert_eq!(ch_only.value.len(), 1);
+    assert_eq!(ch_only.value[0].message, "200000000000000001");
+
+    // Literal trigram search + short 2-char literal fallback (excludes superseded & presence).
+    let lit = discord_ops.search(None, "thursday", true, 10).unwrap();
+    assert!(lit.notes.is_empty(), "{:?}", lit.notes);
+    assert_eq!(lit.value.len(), 1);
+    assert_eq!(lit.value[0].message, "200000000000000002");
+    assert!(lit.value[0].score.is_none());
+
+    let short_lit = discord_ops.search(None, "to", true, 10).unwrap();
+    assert!(short_lit.notes.is_empty(), "{:?}", short_lit.notes);
+    assert_eq!(short_lit.value.len(), 1);
+    assert_eq!(short_lit.value[0].message, "200000000000000002");
+}
+
+#[test]
+fn knowledge_bm25_ranks_titles_and_multiword_queries_before_and_after_indexing() {
+    let fixture = Fixture::new();
+    // Superseded revision mentioning avalanche must never surface.
+    let old_avalanche = fixture.knowledge(
+        "Avalanche old draft",
+        "Superseded draft about avalanche rules.",
+        &[],
+    );
+    let current_unrelated = fixture.knowledge(
+        "Retired topic",
+        "Now completely about carpentry and wood.",
+        &[old_avalanche],
+    );
+    // Body-only passing mention of avalanche.
+    let passing = fixture.knowledge(
+        "Peak Experiences",
+        "One passing mention of avalanche inside a long essay about flow and awe.",
+        &[],
+    );
+    // Title-only match for avalanche (with non-adjacent words "pile" ... "open" ... "replay" and "Pile::open" in body).
+    let avalanche = fixture.knowledge(
+        "Avalanche: our positive rules language",
+        "Compiles upward rules cleanly.\nSee Pile::open and record replay notes.",
+        &[],
+    );
+    let _ = current_unrelated;
+
+    let knowledge = crate::knowledge::Knowledge::with_storage(fixture.selected.clone());
+
+    let check_all = |label: &str| {
+        // 1. Single word ranks title hit above body-only passing mention and excludes superseded.
+        let hits = knowledge
+            .search_hits("avalanche", false, false)
+            .unwrap()
+            .hits;
+        assert_eq!(hits.len(), 2, "{label}: {hits:?}");
+        assert_eq!(
+            hits[0].revision,
+            format!("{avalanche:x}"),
+            "{label}: title match must rank #1"
+        );
+        assert_eq!(
+            hits[1].revision,
+            format!("{passing:x}"),
+            "{label}: passing mention #2"
+        );
+        assert!(
+            hits[0].score.unwrap() > hits[1].score.unwrap(),
+            "{label}: {hits:?}"
+        );
+
+        // 2. Non-adjacent multi-word query matches cleanly and collects token-matching context lines.
+        let multi = knowledge
+            .search_hits("pile open replay", true, false)
+            .unwrap()
+            .hits;
+        assert_eq!(multi.len(), 1, "{label}: {multi:?}");
+        assert_eq!(multi[0].revision, format!("{avalanche:x}"), "{label}");
+        assert_eq!(
+            multi[0].matching_lines.as_deref(),
+            Some(["See Pile::open and record replay notes.".to_owned()].as_slice()),
+            "{label}"
+        );
+
+        // 3. Literal substring matches exact punctuation ("Pile::open") and short 2-char ("to" -> none, "aw" -> passing).
+        let lit = knowledge
+            .search_hits_with("Pile::open", false, false, true)
+            .unwrap()
+            .hits;
+        assert_eq!(lit.len(), 1, "{label}: {lit:?}");
+        assert_eq!(lit[0].revision, format!("{avalanche:x}"), "{label}");
+        assert!(lit[0].score.is_none(), "{label}");
+
+        let short_lit = knowledge
+            .search_hits_with("aw", false, false, true)
+            .unwrap()
+            .hits;
+        assert_eq!(short_lit.len(), 1, "{label}: {short_lit:?}");
+        assert_eq!(short_lit[0].revision, format!("{passing:x}"), "{label}");
+    };
+
+    // Works before `knowledge index` (ephemeral BM25 / scan over current frontier).
+    check_all("unindexed");
+
+    // Register & maintain the 4 attached BM25/trigram covers, then verify identical results.
+    let [tw, bw, tt, bt] = knowledge.index().unwrap();
+    assert!(
+        tw >= 4 && bw >= 4 && tt >= 4 && bt >= 4,
+        "{tw} {bw} {tt} {bt}"
+    );
+    check_all("indexed");
+
+    // Universal search reports the new method label and ranks the title hit #1.
+    let report = fixture.query("avalanche", DEFAULT_LIMIT);
+    assert_eq!(report.sources[0].method, "bm25_word_title_and_body_current");
+    let (hits, total, _) = answered(&report.sources[0]);
+    assert_eq!(total, 2);
+    let Hit::Knowledge(first) = &hits[0] else {
+        panic!("not Knowledge: {:?}", hits[0]);
+    };
+    assert_eq!(first.revision, format!("{avalanche:x}"));
+}
+
+#[test]
+fn memory_bm25_uses_attached_word_and_trigram_covers_after_indexing() {
+    let fixture = Fixture::new();
+    let target = fixture.memory("Sol: traced Pile::open across 12 million records cleanly.");
+    let other = fixture.memory("Sol: quiet morning reading Rilke by the window.");
+    let _ = other;
+
+    let memory = crate::memory::Memory::with_storage(fixture.selected.clone());
+
+    let check_all = |label: &str| {
+        let hits = memory.search_hits("pile records").unwrap().hits;
+        assert_eq!(hits.len(), 1, "{label}: {hits:?}");
+        assert_eq!(hits[0].chunk, format!("{target:x}"), "{label}");
+        assert!(hits[0].score > 0.0, "{label}");
+
+        let lit = capture(|out| memory.search_with("Pile::open", true, out));
+        assert!(lit.contains(&format!("{target:x}")), "{label}: {lit}");
+        assert!(!lit.contains(&format!("{other:x}")), "{label}: {lit}");
+
+        // Short 2-char literal (no trigram) falls back cleanly.
+        let short_lit = capture(|out| memory.search_with("12", true, out));
+        assert!(
+            short_lit.contains(&format!("{target:x}")),
+            "{label}: {short_lit}"
+        );
+        assert!(
+            !short_lit.contains(&format!("{other:x}")),
+            "{label}: {short_lit}"
+        );
+    };
+
+    // Works before `memory index` (ephemeral BM25 / scan).
+    check_all("unindexed");
+
+    // Register & maintain the 2 attached covers, then verify identical results via covers.
+    let [word_docs, trigram_docs] = memory.index().unwrap();
+    assert!(
+        word_docs >= 2 && trigram_docs >= 2,
+        "{word_docs} {trigram_docs}"
+    );
+    check_all("indexed");
+
+    // Universal search agrees cleanly.
+    let report = fixture.query("pile records", DEFAULT_LIMIT);
+    let (hits, total, _) = answered(&report.sources[1]);
+    assert_eq!(total, 1);
+    let Hit::Memory(first) = &hits[0] else {
+        panic!("not Memory: {:?}", hits[0]);
+    };
+    assert_eq!(first.chunk, format!("{target:x}"));
 }

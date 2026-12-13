@@ -110,6 +110,16 @@ pub const TAG_RESIDENT_RUN: Id = id_hex!("19F3B0C6CB649C6EBB17C9D3517700C3");
 /// `E94708BFD665E0BE05542D0F93727815`.
 pub const TAG_LIMIT_ENDED_RUN: Id = id_hex!("E94708BFD665E0BE05542D0F93727815");
 
+/// Tag of a hosted run whose provider ended it with a provider-level error
+/// (quota/rate limit, login/auth expired, or service unavailable), distinct
+/// from a context limit ([`TAG_LIMIT_ENDED_RUN`]) and from a task-level crash.
+/// Written only by settlement; read by `next_context_due` to roll the zooid's
+/// next context onto another eligible provider.
+///
+/// Minted with `trible genid` on 2026-12-09:
+/// `66A55BA6CA04269F8526CEB0E34E8CF8`.
+pub const TAG_PROVIDER_ERROR_RUN: Id = id_hex!("66A55BA6CA04269F8526CEB0E34E8CF8");
+
 /// Tag of an agy run whose provider summarised its conversation: settlement
 /// found agy's CHECKPOINT record in the run's own part of its transcript, or
 /// a model call that read less context than the call before it
@@ -179,6 +189,21 @@ pub const TAG_TASK_UNFINISHED_RUN: Id = id_hex!("F752048ADB05F5064CEF345198C7434
 /// Minted with `trible genid` on 2026-12-05:
 /// `7F6AC47E1F9B066AC6E0DD294C44A773`.
 pub const TAG_PARENT_OWNED_RUN: Id = id_hex!("7F6AC47E1F9B066AC6E0DD294C44A773");
+
+/// Tag on a node-parented run that its own node stopped on the node's way
+/// down (an owner shutdown), written by that node before it asks the child to
+/// end ([`crate::spawn::Spawn::parent_stopped`]). The zooid did not choose
+/// that end, so its context comes back with the node
+/// (`NextContextCause::HostStopped`), whatever exit the stop left: an idle
+/// agent whose input closes exits 0, one past the grace is signalled, and an
+/// owner killed mid-shutdown leaves the run lost. Never written for a stop
+/// that follows a declaration (rest, despawn, a move), for the zooid's own
+/// end or for an OOM kill. A lost run without it says nothing about who
+/// stopped it, and stays without a successor.
+///
+/// Minted with `trible genid` on 2026-12-12:
+/// `BCCDDB0D0BD4E4BC88E357FE6723E315`.
+pub const TAG_PARENT_STOPPED_RUN: Id = id_hex!("BCCDDB0D0BD4E4BC88E357FE6723E315");
 
 /// Tag of a declaration that is a despawn: the zooid at rest by its own
 /// word, or its spawner's, saying its purpose is fulfilled. An annotation
@@ -315,6 +340,11 @@ pub mod spawn {
         /// Why that provider was chosen: the quota readings that decided an
         /// `auto` choice, or that it was asked for. Minted 2026-11-16.
         "055AE3D781937D52DAA5E9EF2E1B3770" as provider_reason: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Concise provider-level error recorded at settlement when a hosted
+        /// provider ended the run on quota, auth, or outage
+        /// ([`super::TAG_PROVIDER_ERROR_RUN`]). Minted with `trible genid` on
+        /// 2026-12-09.
+        "4DF9428244F77819E3722C16A2A9AB0F" as provider_error: inlineencodings::Handle<blobencodings::UTF8String>;
         /// The model the agent was told to use (`claude --model`, `codex -m`).
         /// On a declaration, a label to show: a wish, never what binds a
         /// model ([`model_spec`]). Minted 2026-11-17.
@@ -482,13 +512,17 @@ pub mod spawn {
         /// `trible genid` on 2026-11-26. No longer written since 5 Dec 2026,
         /// when the forecast limit was removed (a context ends at its
         /// compaction, [`TAG_COMPACTED_RUN`], or when full,
-        /// [`TAG_CONTEXT_FULL_RUN`]); still read on older runs.
+        /// [`TAG_CONTEXT_FULL_RUN`]); still read on older runs. Written
+        /// again since 10 Dec 2026 by a fed Claude's feeder, when it closes
+        /// the agent's input after a turn whose last call was past the
+        /// declared share of its window (`spawn::claude_feed`).
         "1574FD9F4C9161477B59D8D0E43DB02B" as life_occupancy: inlineencodings::U256BE;
         /// The context limit that occupancy was past, in tokens: the window
         /// less the largest step and the room kept for the next call's
         /// output (a report reserve before 30 Nov 2026), as settlement
         /// computed it. Minted with `trible genid` on 2026-11-26. No longer
-        /// written since 5 Dec 2026, as [`life_occupancy`].
+        /// written since 5 Dec 2026, as [`life_occupancy`]; a fed Claude's
+        /// feeder writes that share of the window, in tokens.
         "01C54945F4EF9CDC1AAA1173A8D86E9B" as life_limit: inlineencodings::U256BE;
         /// The resident run whose end started this one by itself: it ended
         /// cleanly at its recorded context limit, not at rest, and this run is

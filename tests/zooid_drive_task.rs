@@ -465,6 +465,7 @@ fn spawn_settles_an_adapter_refusal_as_a_failed_run_without_a_message() {
         agy_model: None,
         agy_token: None,
         agy_window: faculties::spawn::agy::DEFAULT_WINDOW,
+        claude_context_percent: faculties::spawn::claude_feed::DEFAULT_CONTEXT_PERCENT,
         real_home: base.to_path_buf(),
         secrets: "secrets".to_owned(),
         colony_env: Some(base.join("colony.env")),
@@ -1449,6 +1450,7 @@ impl LocalSpawn {
             agy_model: None,
             agy_token: None,
             agy_window: faculties::spawn::agy::DEFAULT_WINDOW,
+            claude_context_percent: faculties::spawn::claude_feed::DEFAULT_CONTEXT_PERCENT,
             real_home: base.to_path_buf(),
             secrets: "secrets".to_owned(),
             colony_env: Some(base.join("colony.env")),
@@ -1566,6 +1568,7 @@ impl LocalSpawn {
                     realising: None,
                     first_only: false,
                     occurrence: None,
+                    provider_switch: None,
                 },
             ))
             .unwrap()
@@ -1713,6 +1716,8 @@ fn spawn_launches_a_nemotron_first_life_and_its_next_context_through_drive_task(
         lived: faculties::spawn::context_span(&shown, first.run),
         journal: faculties::spawn::JournalStop::None,
         waiting: faculties::spawn::Waiting::Messages(Vec::new()),
+        provider_switch: None,
+        host_stopped: false,
     };
     let next_brief = std::fs::read_to_string(setup.out.join("brief-seen")).unwrap();
     assert_eq!(

@@ -24,8 +24,8 @@ use triblespace::prelude::*;
 
 use crate::code::{self, extract, git, ingest, TextHandle};
 use crate::schemas::code::{
-    attrs, ItemKind, Language, EXTRACTOR_RUST_SYN_V1_NAME, KIND_RESOLUTION, KIND_UNIT,
-    RESOLVER_RUST_NAV_V1,
+    attrs, ItemKind, Language, EXTRACTOR_RUST_SYN_V2, EXTRACTOR_RUST_SYN_V2_NAME, KIND_REF_MARK,
+    KIND_RESOLUTION, KIND_SCAN, KIND_UNIT, RESOLVER_RUST_NAV_V1,
 };
 use crate::storage::{FactArchive, Storage};
 use triblespace::core::metadata;
@@ -417,7 +417,7 @@ impl Code {
         let reader = observed.snapshot();
         let mut texts = Texts::new(reader);
         let scans = select_scans(&facts, &mut texts, filter)?;
-        let provenance = provenance(&facts, &scans, &notes);
+        let provenance = provenance(&facts, &mut texts, &scans, &notes)?;
 
         let handle = code::text_handle(name);
         let mut hits = Vec::new();
@@ -471,7 +471,7 @@ impl Code {
         let reader = observed.snapshot();
         let mut texts = Texts::new(reader);
         let scans = select_scans(&facts, &mut texts, filter)?;
-        let provenance = provenance(&facts, &scans, &notes);
+        let provenance = provenance(&facts, &mut texts, &scans, &notes)?;
 
         let handle = code::text_handle(identifier);
         let mut hits = Vec::new();
@@ -510,7 +510,7 @@ impl Code {
         let reader = observed.snapshot();
         let mut texts = Texts::new(reader);
         let scans = select_scans(&facts, &mut texts, filter)?;
-        let provenance = provenance(&facts, &scans, &notes);
+        let provenance = provenance(&facts, &mut texts, &scans, &notes)?;
         let count = code::import_root_frequency(&facts, code::text_handle(root));
         Ok((count, provenance))
     }
@@ -528,7 +528,7 @@ impl Code {
         let mut texts = Texts::new(reader);
         let filter = Filter::default();
         let scans = select_scans(&facts, &mut texts, &filter)?;
-        let provenance = provenance(&facts, &scans, &notes);
+        let provenance = provenance(&facts, &mut texts, &scans, &notes)?;
 
         let item = resolve_item(&facts, &mut texts, &scans, selector)
             .map_err(|error| crate::storage::with_unread_notes(error, &notes))?;
@@ -589,7 +589,7 @@ impl Code {
         let reader = observed.snapshot();
         let mut texts = Texts::new(reader);
         let scans = select_scans(&facts, &mut texts, filter)?;
-        let provenance = provenance(&facts, &scans, &notes);
+        let provenance = provenance(&facts, &mut texts, &scans, &notes)?;
 
         let mut pairs: BTreeSet<(Id, Id, Id)> = BTreeSet::new();
         for (index, left_scan) in scans.iter().enumerate() {
@@ -723,13 +723,14 @@ impl Code {
                 kinds,
             });
         }
+        let extractor = scan_extractor_label(&facts, &mut texts, &scans)?;
         Ok(StatsReport {
             rows,
             provenance: Provenance {
                 scans,
                 units: total_units,
                 placements: total_placements,
-                extractor: EXTRACTOR_RUST_SYN_V1_NAME.to_owned(),
+                extractor,
                 notes,
             },
         })
@@ -922,46 +923,109 @@ where
 {
     let repo_handle = code::text_handle(&plan.repo);
     let commit_handle = code::text_handle(&plan.commit);
-    let scan_core = code::scan_core(repo_handle, commit_handle);
-    let scan = scan_core.root().expect("scan core has one intrinsic root");
 
-    // A re-observation of an IDENTICAL revision must write nothing at all, so
-    // the observation time is recorded once, when this `(repo, commit)` first
-    // becomes known. The clock deliberately never enters the core — two
-    // machines scanning one commit produce the same scan entity — and stamping
-    // a fresh `created_at` on every run would be the one fact that made an
-    // otherwise no-op re-ingest grow the pile forever.
-    let known = writer.holds_entity(scan);
-    let mut scan_fragment = Fragment::empty();
-    // The blobs behind both identity values still have to reach the pile.
-    let mut carrier = Fragment::empty();
-    let _ = carrier.put::<blobencodings::UTF8String, _>(plan.repo.clone());
-    let _ = carrier.put::<blobencodings::UTF8String, _>(plan.commit.clone());
-    scan_fragment += carrier;
-    scan_fragment += scan_core;
-    if !known {
-        scan_fragment += code::scan_annotation(scan, crate::clock::point_now()?, &plan.mode);
+    // Find an already-catalogued scan for `(repo, commit)` by what it says,
+    // never by rebuilding an intrinsic id and checking whether that id exists:
+    // whatever opaque id a scan was stored under, it is the same revision.
+    // One row is a hit (reusing its id, observation time, and resolution
+    // marks so an identical re-ingest writes nothing); none or several (which
+    // one would be a guess) stages a fresh scan from its core.
+    let mut stored_scans: Vec<Id> = find!(
+        scan: Id,
+        pattern!(writer.published(), [{ ?scan @
+            metadata::tag: &KIND_SCAN,
+            attrs::repo: repo_handle,
+            attrs::commit: commit_handle,
+        }])
+    )
+    .chain(find!(
+        scan: Id,
+        pattern!(writer.staged(), [{ ?scan @
+            metadata::tag: &KIND_SCAN,
+            attrs::repo: repo_handle,
+            attrs::commit: commit_handle,
+        }])
+    ))
+    .collect();
+    stored_scans.sort();
+    stored_scans.dedup();
+    let scan = if let [existing] = stored_scans[..] {
+        existing
+    } else {
+        let scan_core = code::scan_core(repo_handle, commit_handle);
+        let scan = scan_core.root().expect("scan core has one intrinsic root");
+        let already_annotated = exists!(
+            (at: code::IntervalValue),
+            pattern!(writer.published(), [{ scan @ metadata::created_at: ?at }])
+        ) || exists!(
+            (at: code::IntervalValue),
+            pattern!(writer.staged(), [{ scan @ metadata::created_at: ?at }])
+        );
+        let mut scan_fragment = Fragment::empty();
+        // The blobs behind both identity values still have to reach the pile.
+        let mut carrier = Fragment::empty();
+        let _ = carrier.put::<blobencodings::UTF8String, _>(plan.repo.clone());
+        let _ = carrier.put::<blobencodings::UTF8String, _>(plan.commit.clone());
+        scan_fragment += carrier;
+        scan_fragment += scan_core;
+        if !already_annotated {
+            scan_fragment += code::scan_annotation(scan, crate::clock::point_now()?, &plan.mode);
+        }
+        writer.stage_fragment(scan_fragment)?;
+        scan
+    };
+    if !exists!(
+        (),
+        pattern!(writer.published(), [{ scan @ attrs::extractor: &EXTRACTOR_RUST_SYN_V2 }])
+    ) && !exists!(
+        (),
+        pattern!(writer.staged(), [{ scan @ attrs::extractor: &EXTRACTOR_RUST_SYN_V2 }])
+    ) {
+        writer.stage_fragment(code::scan_extractor_mark(scan))?;
     }
-    writer.stage_fragment(scan_fragment)?;
 
     // A ref is stamped onto its mark only when this scan is not already the
-    // newest one marked with it, so an unchanged `main` re-ingested every
-    // fifteen minutes writes nothing, while a fast-forward onto a commit first
-    // seen under a lane, or a reset back to an older commit, makes that scan
-    // the newest `main` again. The mark's core is `{scan, ref}`; the scan's
-    // own core never sees the ref.
+    // newest one marked with it, asked by scan id rather than a rebuilt mark
+    // id, so an unchanged `main` re-ingested every fifteen minutes writes
+    // nothing even when the scan or ref mark lives under an opaque id. When a
+    // fresh seen time is needed, reuse the sole stored mark for `(scan, ref)`
+    // if one exists; otherwise mint one from its core.
     for name in &plan.refs {
         let ref_handle = code::text_handle(name);
-        let mark_core = code::ref_mark_core(scan, ref_handle);
-        let mark = mark_core
-            .root()
-            .expect("ref mark core has one intrinsic root");
-        if writer.newest_ref_mark(repo_handle, ref_handle) == Some(mark) {
+        if writer.newest_ref_scan(repo_handle, ref_handle) == Some(scan) {
             continue;
         }
+        let mut stored_marks: Vec<Id> = find!(
+            mark: Id,
+            pattern!(writer.published(), [{ ?mark @
+                metadata::tag: &KIND_REF_MARK,
+                attrs::scan: scan,
+                attrs::ref_name: ref_handle,
+            }])
+        )
+        .chain(find!(
+            mark: Id,
+            pattern!(writer.staged(), [{ ?mark @
+                metadata::tag: &KIND_REF_MARK,
+                attrs::scan: scan,
+                attrs::ref_name: ref_handle,
+            }])
+        ))
+        .collect();
+        stored_marks.sort();
+        stored_marks.dedup();
         let mut mark_fragment = Fragment::empty();
-        let _ = mark_fragment.put::<blobencodings::UTF8String, _>(name.clone());
-        mark_fragment += mark_core;
+        let mark = if let [existing_mark] = stored_marks[..] {
+            existing_mark
+        } else {
+            let mark_core = code::ref_mark_core(scan, ref_handle);
+            let mark = mark_core
+                .root()
+                .expect("ref mark core has one intrinsic root");
+            let _ = mark_fragment.put::<blobencodings::UTF8String, _>(name.clone());
+            mark_fragment += mark_core;
+            mark
+        };
         mark_fragment += code::ref_mark_seen(mark, crate::clock::point_now()?);
         writer.stage_fragment(mark_fragment)?;
     }
@@ -1002,6 +1066,7 @@ where
                 attrs::repo: repo_handle,
                 attrs::path: path_handle,
                 crate::schemas::files::file::content: content_handle,
+                attrs::extractor: &EXTRACTOR_RUST_SYN_V2,
             }])
         )
         .chain(find!(
@@ -1011,6 +1076,7 @@ where
                 attrs::repo: repo_handle,
                 attrs::path: path_handle,
                 crate::schemas::files::file::content: content_handle,
+                attrs::extractor: &EXTRACTOR_RUST_SYN_V2,
             }])
         ))
         .collect();
@@ -1312,24 +1378,44 @@ pub(crate) fn read_notes(unread: &Support, indexes: &[Support]) -> Vec<String> {
     notes
 }
 
+fn scan_extractor_label(
+    facts: &FactArchive,
+    texts: &mut Texts<'_>,
+    scans: &[ScanSummary],
+) -> Result<String> {
+    let mut names = BTreeSet::new();
+    for scan in scans {
+        for handle in code::scan_extractor_names(facts, scan.id) {
+            names.insert(texts.get(handle)?);
+        }
+    }
+    if names.is_empty() {
+        Ok(EXTRACTOR_RUST_SYN_V2_NAME.to_owned())
+    } else {
+        Ok(names.into_iter().collect::<Vec<_>>().join(", "))
+    }
+}
+
 pub(crate) fn provenance(
     facts: &FactArchive,
+    texts: &mut Texts<'_>,
     scans: &[ScanSummary],
     notes: &[String],
-) -> Provenance {
+) -> Result<Provenance> {
     let mut units = 0;
     let mut placements = 0;
     for scan in scans {
         units += code::units_in_scan(facts, scan.id).len();
         placements += code::placement_count_in_scan(facts, scan.id);
     }
-    Provenance {
+    let extractor = scan_extractor_label(facts, texts, scans)?;
+    Ok(Provenance {
         scans: scans.to_vec(),
         units,
         placements,
-        extractor: EXTRACTOR_RUST_SYN_V1_NAME.to_owned(),
+        extractor,
         notes: notes.to_vec(),
-    }
+    })
 }
 
 /// Assemble one display row for one surviving result.

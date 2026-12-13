@@ -392,6 +392,24 @@ impl Goals {
     /// writes no priority and no status; [`goals::unclear_goals`] reads it
     /// until a note on the goal supersedes it.
     pub fn mark_unclear(&self, id: &str, persona: Option<&str>) -> Result<AddedNote> {
+        self.mark_tagged_review(id, goals::UNCLEAR_NOTE, goals::UNCLEAR_TAG, persona)
+    }
+
+    /// Flag the goal for recheck by `persona`: an ordinary attributed note
+    /// tagged [`goals::RECHECK_TAG`] asking whether the goal still applies.
+    /// It writes no priority and moves no status; [`goals::recheck_goals`]
+    /// reads it until a note on the goal supersedes it.
+    pub fn mark_recheck(&self, id: &str, persona: Option<&str>) -> Result<AddedNote> {
+        self.mark_tagged_review(id, goals::RECHECK_NOTE, goals::RECHECK_TAG, persona)
+    }
+
+    fn mark_tagged_review(
+        &self,
+        id: &str,
+        body: &'static str,
+        tag: &'static str,
+        persona: Option<&str>,
+    ) -> Result<AddedNote> {
         let id = id.to_owned();
         let (mut added, notes) = self.storage().update_with(
             GoalsRead::Resident,
@@ -399,7 +417,8 @@ impl Goals {
             &[],
             |space, _reader, by_id, _mentions| Ok((resolve_task_id(&id, space)?, by_id)),
             |(goal, by_id)| {
-                author_unclear_note(goal, by_id).map(|(fragment, note)| (Some(fragment), note))
+                author_tagged_review_note(goal, body, tag, by_id)
+                    .map(|(fragment, note)| (Some(fragment), note))
             },
         )?;
         added.notes = notes;
@@ -2004,14 +2023,19 @@ pub async fn prioritize_in(
     Ok(value)
 }
 
-/// The note [`Goals::mark_unclear`] and [`mark_unclear_in`] both write: the
-/// fixed request body, tagged [`goals::UNCLEAR_TAG`], attributed to `by`.
-fn author_unclear_note(goal: Id, by: Option<Id>) -> Result<(Fragment, AddedNote)> {
+/// The note [`Goals::mark_unclear`], [`mark_unclear_in`], [`Goals::mark_recheck`]
+/// and [`mark_recheck_in`] write: a fixed request body with one tag, attributed to `by`.
+fn author_tagged_review_note(
+    goal: Id,
+    body: &str,
+    tag: &str,
+    by: Option<Id>,
+) -> Result<(Fragment, AddedNote)> {
     let mut change = goals::kind_catalog_fragment();
     let (record, note) = goals::note_fragment(
         goal,
-        goals::UNCLEAR_NOTE,
-        vec![goals::UNCLEAR_TAG.to_owned()],
+        body,
+        vec![tag.to_owned()],
         Vec::new(),
         Vec::new(),
         by,
@@ -2029,17 +2053,13 @@ fn author_unclear_note(goal: Id, by: Option<Id>) -> Result<(Fragment, AddedNote)
     ))
 }
 
-/// [`Goals::mark_unclear`] over a host's borrowed native pile and exact
-/// route, as [`prioritize_in`] is for a priority. No storage is opened and no
-/// persona is inferred: `by` is the Relations person the host already knows to
-/// be acting, or `None`, leaving the commit's signer as the only authorship.
-/// The host revalidates its workspace before entry and cancels stale intent at
-/// the final publication gate.
-pub async fn mark_unclear_in(
+async fn publish_tagged_review_note_in(
     pile: &mut triblespace::core::repo::pile::Pile,
     signer: &ed25519_dalek::SigningKey,
     collection: triblespace::core::collection::CollectionHandle,
     goal: Id,
+    body: &str,
+    tag: &str,
     by: Option<Id>,
     before_commit: impl FnOnce() -> Result<()>,
 ) -> Result<AddedNote> {
@@ -2054,7 +2074,7 @@ pub async fn mark_unclear_in(
     let reader = pile.snapshot()?;
     let facts = storage::acquire_facts(&reader, rank9)?;
     let goal = resolve_task_id(&fmt_id(goal), &facts)?;
-    let (fragment, note) = author_unclear_note(goal, by)?;
+    let (fragment, note) = author_tagged_review_note(goal, body, tag, by)?;
     crate::collection_names::open_workspace_write_in(
         &pile.snapshot()?,
         signer.verifying_key(),
@@ -2063,6 +2083,57 @@ pub async fn mark_unclear_in(
     before_commit()?;
     publish_goals(pile, source, signer, fragment).await?;
     Ok(note)
+}
+
+/// [`Goals::mark_unclear`] over a host's borrowed native pile and exact
+/// route, as [`prioritize_in`] is for a priority. No storage is opened and no
+/// persona is inferred: `by` is the Relations person the host already knows to
+/// be acting, or `None`, leaving the commit's signer as the only authorship.
+/// The host revalidates its workspace before entry and cancels stale intent at
+/// the final publication gate.
+pub async fn mark_unclear_in(
+    pile: &mut triblespace::core::repo::pile::Pile,
+    signer: &ed25519_dalek::SigningKey,
+    collection: triblespace::core::collection::CollectionHandle,
+    goal: Id,
+    by: Option<Id>,
+    before_commit: impl FnOnce() -> Result<()>,
+) -> Result<AddedNote> {
+    publish_tagged_review_note_in(
+        pile,
+        signer,
+        collection,
+        goal,
+        goals::UNCLEAR_NOTE,
+        goals::UNCLEAR_TAG,
+        by,
+        before_commit,
+    )
+    .await
+}
+
+/// [`Goals::mark_recheck`] over a host's borrowed native pile and exact route.
+/// Writes an attributed [`goals::RECHECK_TAG`] note with no priority edge and
+/// no status change.
+pub async fn mark_recheck_in(
+    pile: &mut triblespace::core::repo::pile::Pile,
+    signer: &ed25519_dalek::SigningKey,
+    collection: triblespace::core::collection::CollectionHandle,
+    goal: Id,
+    by: Option<Id>,
+    before_commit: impl FnOnce() -> Result<()>,
+) -> Result<AddedNote> {
+    publish_tagged_review_note_in(
+        pile,
+        signer,
+        collection,
+        goal,
+        goals::RECHECK_NOTE,
+        goals::RECHECK_TAG,
+        by,
+        before_commit,
+    )
+    .await
 }
 
 async fn publish_goals<S>(
@@ -2467,6 +2538,78 @@ mod tests {
             goals::unclear_goals(&facts(&mut pile)),
             BTreeSet::from([other])
         );
+        pile.close().unwrap();
+    }
+
+    #[test]
+    fn mark_recheck_in_writes_attributed_note_without_changing_status_or_priority() {
+        use triblespace::core::collection::{AdmissionPolicy, CollectionPolicy};
+        use triblespace::core::repo::pile::Pile;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let signer = SigningKey::from_bytes(&[26; 32]);
+        let mut pile = Pile::open_as(file.path(), signer.verifying_key()).unwrap();
+        let source = pile
+            .collection(
+                "recheck fixture",
+                CollectionPolicy::new(
+                    AdmissionPolicy::Open,
+                    AdmissionPolicy::direct(signer.verifying_key()),
+                ),
+            )
+            .unwrap();
+        let mut fragment = Fragment::empty();
+        let goal = plain_goal(&mut fragment, "maybe obsolete goal", 1.0);
+        pile.commit(source, &signer, fragment).unwrap();
+        storage::carry_facts(&mut pile, source, &signer);
+
+        let facts = |pile: &mut Pile| {
+            let snapshot = pile.snapshot().unwrap();
+            let read = crate::collection_names::open_workspace_read_in(
+                &snapshot,
+                signer.verifying_key(),
+                source.handle(),
+            )
+            .unwrap();
+            let succinct = pile.attach(read, simple_to_succinct()).unwrap();
+            let rank9 = pile.attach(read, raw_to_rank9(succinct)).unwrap();
+            storage::acquire_facts(&pile.snapshot().unwrap(), rank9).unwrap()
+        };
+
+        assert!(goals::recheck_goals(&facts(&mut pile)).is_empty());
+        let person = *genid();
+        let added = pollster::block_on(mark_recheck_in(
+            &mut pile,
+            &signer,
+            source.handle(),
+            goal,
+            Some(person),
+            || Ok(()),
+        ))
+        .unwrap();
+
+        let read = facts(&mut pile);
+        assert_eq!(goals::recheck_goals(&read), BTreeSet::from([goal]));
+        assert!(goals::unclear_goals(&read).is_empty());
+        assert!(goals::active_priority_edges(&read).is_empty());
+        assert!(find!(
+            ev: Id,
+            pattern!(&read, [{ ?ev @ board::task: &goal, board::status: _?s }])
+        )
+        .next()
+        .is_none());
+
+        let (review, _) = goals::note_fragment(
+            goal,
+            "Checked: still needed.",
+            vec![],
+            vec![],
+            vec![added.note],
+            None,
+            point(2e9),
+        )
+        .unwrap();
+        pollster::block_on(publish_goals(&mut pile, source, &signer, review)).unwrap();
+        assert!(goals::recheck_goals(&facts(&mut pile)).is_empty());
         pile.close().unwrap();
     }
 

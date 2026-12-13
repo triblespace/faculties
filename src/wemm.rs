@@ -79,7 +79,7 @@ use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
 use triblespace::core::blob::Blob;
 use triblespace::core::collection::{
     Collection, CollectionHandle, CollectionOperationError, CollectionRealizationError,
-    CollectionSnapshotExt, CollectionStoreExt, DeriveMapping, Maintenance,
+    CollectionSnapshotExt, CollectionStoreExt, DeriveMapping,
 };
 use triblespace::core::inline::encodings::UnknownInline;
 use triblespace::core::repo::async_store::AsyncBlobStoreAcquire;
@@ -1146,7 +1146,13 @@ impl Session {
         let started = std::time::Instant::now();
         let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
         let backlog = crate::storage::underived(&reader, source, target)?;
-        let maintained = runtime.block_on(self.maintain_in(store, target, backlog, signer));
+        let maintained = runtime.block_on(self.maintain_in(
+            store,
+            target,
+            backlog,
+            signer,
+            triblespace::core::budget::Budget::Full,
+        ));
         let after = AcquiringReader::new(store.snapshot()?, runtime.clone());
         let derived = Derived::observe(&after, source, target, backlog, started)?;
         maintained.with_context(|| format!("derive the WeMM index ({derived})"))?;
@@ -1157,15 +1163,19 @@ impl Session {
     /// `backlog` foundations derived with this session's model, the runtime
     /// installed around each poll (so whichever thread polls it computes
     /// with this model), and nothing counted or logged beyond the per
-    /// foundation progress lines. What [`Self::maintain`] and a maintenance
-    /// registration ([`declared::Registration`]) run.
+    /// foundation progress lines. `budget` bounds the call
+    /// (`maintain_limited_with`): the rest is left owed and the call
+    /// reports `Partial`; `Full` derives the whole backlog. What
+    /// [`Self::maintain`] and a maintenance registration
+    /// ([`declared::Registration`]) run.
     pub fn maintain_in<'a, S>(
         &self,
         pile: &'a mut S,
         target: Target,
         backlog: usize,
         signer: &'a SigningKey,
-    ) -> Maintenance<'a, S>
+        budget: triblespace::core::budget::Budget,
+    ) -> Derivation<'a, S>
     where
         S: Store + AsyncBlobStoreAcquire + Send,
     {
@@ -1176,7 +1186,7 @@ impl Session {
         PROGRESS.with(|progress| progress.set((0, backlog)));
         Box::pin(InRuntime {
             runtime: Arc::clone(&self.runtime),
-            inner: Box::pin(pile.maintain_with::<Progress>(target, signer)),
+            inner: Box::pin(pile.maintain_limited_with::<Progress>(target, signer, budget)),
         })
     }
 
@@ -1441,6 +1451,23 @@ impl Drop for Session {
         let _ = PROBE.try_with(|slot| release_probe(slot, &self.runtime));
     }
 }
+
+/// A bounded derivation of a WeMM index: the snapshot after it, and whether
+/// its budget left foundations owed.
+pub type Derivation<'a, S> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = std::result::Result<
+                    (
+                        <S as triblespace::core::repo::SnapshotSource>::Snapshot,
+                        triblespace::core::budget::Progress,
+                    ),
+                    CollectionRealizationError,
+                >,
+            > + Send
+            + 'a,
+    >,
+>;
 
 /// A future polled with a WeMM runtime installed in this thread's slot for
 /// the duration of each poll, and removed between polls.
@@ -3064,14 +3091,26 @@ mod tests {
 
     fn seed_synthetic_wemm_indexes(storage: &crate::storage::Storage, identity: WemmIdentity) {
         use crate::schemas::{files, memory, wiki};
-        let specs: [(Id, Vec<Id>); 3] = [
-            (
-                memory::DEFAULT_SCOPE_ID,
-                crate::memory::operations::content_attributes().to_vec(),
-            ),
-            (wiki::DEFAULT_SCOPE_ID, vec![wiki::attrs::content.id()]),
-            (files::DEFAULT_SCOPE_ID, vec![files::file::content.id()]),
-        ];
+        seed_synthetic_wemm(
+            storage,
+            identity,
+            vec![
+                (
+                    memory::DEFAULT_SCOPE_ID,
+                    crate::memory::operations::content_attributes().to_vec(),
+                ),
+                (wiki::DEFAULT_SCOPE_ID, vec![wiki::attrs::content.id()]),
+                (files::DEFAULT_SCOPE_ID, vec![files::file::content.id()]),
+            ],
+        );
+    }
+
+    /// Synthetic WeMM rows for each (scope, attributes) of `specs`.
+    fn seed_synthetic_wemm(
+        storage: &crate::storage::Storage,
+        identity: WemmIdentity,
+        specs: Vec<(Id, Vec<Id>)>,
+    ) {
         storage
             .with_store(|store, signer, runtime| {
                 for (scope, attrs) in specs {
@@ -3110,6 +3149,12 @@ mod tests {
     const TAXES: &[u8] = b"Quarterly tax receipts";
     /// The content of the file a file query asks about.
     const NOTE: &[u8] = b"Receipts to file before the deadline";
+    /// The subject and body of the synthetic mail a meaning query finds,
+    /// sharing no word with the query.
+    const PARCEL_SUBJECT: &str = "Your order has shipped";
+    const PARCEL_BODY: &str = "Tracking number 0042, arriving Thursday.";
+    const TEAMS_SHIP_BODY: &str = "Shipment 0042 left the depot";
+    const DISCORD_SHIP_BODY: &str = "Courier dropped box 0099 at reception";
 
     /// The axis a synthetic row of `content` lies on.
     fn axis(content: &[u8]) -> usize {
@@ -3144,6 +3189,9 @@ mod tests {
             "baking bread" => Ok(unit(axis(SOURDOUGH.as_bytes()))),
             "ownership" => Ok(unit(axis(BORROWING.as_bytes()))),
             "tax receipts" => Ok(unit(axis(TAXES))),
+            "where is my package" => Ok(unit(axis(PARCEL_SUBJECT.as_bytes()))),
+            "did the delivery leave" => Ok(unit(axis(TEAMS_SHIP_BODY.as_bytes()))),
+            "did the courier arrive" => Ok(unit(axis(DISCORD_SHIP_BODY.as_bytes()))),
             text if text.starts_with("too long") => Err("the text exceeds the token limit".into()),
             text => Ok(unit(text.len() % 4096)),
         }
@@ -3468,6 +3516,331 @@ mod tests {
             fixture.pile_len(),
             before,
             "an answered query writes nothing"
+        );
+        fixture.storage.close().unwrap();
+    }
+
+    /// `mail similar --text` finds a mail by meaning, sharing no word with
+    /// the query, through the resident maintainer and binding nothing: the
+    /// stand-in embeds "where is my package" on the axis of the parcel
+    /// mail's subject, so that mail ranks first at cosine 1 over its subject
+    /// and body. The query's own process loads no model.
+    #[test]
+    fn a_mail_is_found_by_meaning_through_the_resident() {
+        if !isolated("a_mail_is_found_by_meaning_through_the_resident") {
+            return;
+        }
+        let fixture = fixture();
+        let _env = fixture.env();
+        let mail = crate::mail::Mail::with_storage(fixture.storage.clone());
+        let message = |id: &str, subject: &str, body: &str| {
+            format!(
+                "From: Sender <sender@example.test>\r\nTo: me@example.test\r\nMessage-ID: <{id}>\r\nSubject: {subject}\r\nContent-Type: text/plain\r\n\r\n{body}"
+            )
+            .into_bytes()
+        };
+        let parcel = mail
+            .observe_synthetic(
+                1,
+                &message("parcel@example.test", PARCEL_SUBJECT, PARCEL_BODY),
+            )
+            .unwrap();
+        mail.observe_synthetic(
+            2,
+            &message(
+                "lunch@example.test",
+                "Lunch on Friday",
+                "Shall we meet at noon?",
+            ),
+        )
+        .unwrap();
+        for other in [&b"Lunch on Friday"[..], b"Shall we meet at noon?"] {
+            assert_ne!(axis(PARCEL_SUBJECT.as_bytes()), axis(other));
+        }
+        seed_synthetic_wemm(
+            &fixture.storage,
+            fixture.identity,
+            vec![(
+                crate::schemas::mail::DEFAULT_SCOPE_ID,
+                crate::mail::index::text_attributes().to_vec(),
+            )],
+        );
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let maintainer = {
+            let (storage, stop) = (fixture.storage.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    serve_once(&storage);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+        };
+        let found = forbid_in_process_load(|| {
+            resident::with_wait(Duration::from_secs(20), || {
+                mail.similar("where is my package", 5)
+            })
+        })
+        .unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        maintainer.join().unwrap();
+        assert!(found.notes.is_empty(), "{:?}", found.notes);
+        assert_eq!(found.value[0].message, format!("{parcel:x}"));
+        assert_eq!(found.value[0].subject, PARCEL_SUBJECT);
+        assert!(
+            (found.value[0].score.unwrap() - 1.0).abs() < 0.01,
+            "{:?}",
+            found.value
+        );
+        assert!(
+            found.value[1..].iter().all(|hit| hit.score.unwrap() < 0.5),
+            "{:?}",
+            found.value
+        );
+        fixture.storage.close().unwrap();
+    }
+
+    /// `teams similar --text` finds a live Teams message by meaning, sharing
+    /// no word with the query, through the resident maintainer and binding
+    /// nothing.
+    #[test]
+    fn teams_similar_ranks_live_messages_by_meaning_without_loading_a_model() {
+        if !isolated("teams_similar_ranks_live_messages_by_meaning_without_loading_a_model") {
+            return;
+        }
+        use crate::teams::{
+            coverage_fragment, observation_fragment, source_fragment, MessageObservationInput,
+            Teams,
+        };
+        use triblespace::prelude::inlineencodings::NsTAIInterval;
+        use triblespace::prelude::TryToInline;
+
+        let fixture = fixture();
+        let _env = fixture.env();
+        let tenant = "tenant.example";
+        let source = source_fragment(tenant).root().unwrap();
+        let point = |secs: f64| -> Inline<NsTAIInterval> {
+            let ep = hifitime::Epoch::from_unix_seconds(1_700_000_000.0 + secs);
+            (ep, ep).try_to_inline().unwrap()
+        };
+        let (mut frag, obs1) = observation_fragment(
+            tenant,
+            source,
+            MessageObservationInput {
+                chat_id: "chat-ops".to_owned(),
+                message_id: "msg-ship".to_owned(),
+                raw: std::collections::BTreeSet::from(["{\"id\":\"msg-ship\"}".to_owned()]),
+                author_user_id: None,
+                author_name: Some("Alice".to_owned()),
+                content: Some(TEAMS_SHIP_BODY.to_owned()),
+                created_at: Some(point(1.0)),
+                modified_at: point(1.0),
+                deleted_at: None,
+                etag: "e1".to_owned(),
+                attachments: Vec::new(),
+            },
+        )
+        .unwrap();
+        let (frag2, obs2) = observation_fragment(
+            tenant,
+            source,
+            MessageObservationInput {
+                chat_id: "chat-ops".to_owned(),
+                message_id: "msg-lunch".to_owned(),
+                raw: std::collections::BTreeSet::from(["{\"id\":\"msg-lunch\"}".to_owned()]),
+                author_user_id: None,
+                author_name: Some("Bob".to_owned()),
+                content: Some("Shall we meet for coffee at noon?".to_owned()),
+                created_at: Some(point(2.0)),
+                modified_at: point(2.0),
+                deleted_at: None,
+                etag: "e2".to_owned(),
+                attachments: Vec::new(),
+            },
+        )
+        .unwrap();
+        frag += frag2;
+        frag += coverage_fragment(
+            source,
+            1,
+            [],
+            "https://graph.example/delta-1",
+            "https://graph.example/delta-1",
+            "delta",
+            [obs1, obs2],
+        )
+        .unwrap();
+        fixture
+            .storage
+            .with_store(|store, signer, runtime| {
+                let col = fixture.storage.open_collection_write(
+                    store,
+                    crate::schemas::teams::DEFAULT_SCOPE_ID,
+                    signer.verifying_key(),
+                    runtime,
+                )?;
+                store.commit(col, signer, frag)?;
+                runtime.block_on(crate::storage::ensure_downstream(store, col, signer))?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .unwrap();
+        assert_ne!(
+            axis(TEAMS_SHIP_BODY.as_bytes()),
+            axis(b"Shall we meet for coffee at noon?")
+        );
+        seed_synthetic_wemm(
+            &fixture.storage,
+            fixture.identity,
+            vec![(
+                crate::schemas::teams::DEFAULT_SCOPE_ID,
+                crate::teams::index::text_attributes().to_vec(),
+            )],
+        );
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let maintainer = {
+            let (storage, stop) = (fixture.storage.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    serve_once(&storage);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+        };
+        let teams = Teams::with_storage(fixture.storage.clone());
+        let found = forbid_in_process_load(|| {
+            resident::with_wait(Duration::from_secs(20), || {
+                teams.similar("did the delivery leave", 5)
+            })
+        })
+        .unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        maintainer.join().unwrap();
+        assert!(found.notes.is_empty(), "{:?}", found.notes);
+        assert_eq!(found.value[0].message, "msg-ship");
+        assert!(
+            (found.value[0].score.unwrap() - 1.0).abs() < 0.01,
+            "{:?}",
+            found.value
+        );
+        assert!(
+            found.value[1..].iter().all(|hit| hit.score.unwrap() < 0.5),
+            "{:?}",
+            found.value
+        );
+        fixture.storage.close().unwrap();
+    }
+
+    /// `discord similar --text` finds a live Discord message by meaning,
+    /// excluding superseded pre-edit bodies, through the resident maintainer
+    /// without loading a model in this process.
+    #[test]
+    fn discord_similar_ranks_live_messages_by_meaning_without_loading_a_model() {
+        if !isolated("discord_similar_ranks_live_messages_by_meaning_without_loading_a_model") {
+            return;
+        }
+        use crate::discord::{channel_fragment, message_anchor_fragment, user_fragment, Discord};
+        use crate::schemas::archive::archive;
+        use crate::schemas::discord::discord as schema;
+        use triblespace::core::metadata;
+        use triblespace::prelude::inlineencodings::NsTAIInterval;
+        use triblespace::prelude::TryToInline;
+
+        let fixture = fixture();
+        let _env = fixture.env();
+        let point = |secs: f64| -> Inline<NsTAIInterval> {
+            let ep = hifitime::Epoch::from_unix_seconds(1_700_000_000.0 + secs);
+            (ep, ep).try_to_inline().unwrap()
+        };
+        let make = |msg: &str, body: &str, created: f64, edited: Option<f64>| {
+            let mut f = message_anchor_fragment(msg).unwrap();
+            let anchor = f.root().unwrap();
+            let ch = channel_fragment("100000000000000010").unwrap();
+            let ch_id = ch.root().unwrap();
+            f += ch;
+            let u = user_fragment("100000000000000001").unwrap();
+            let u_id = u.root().unwrap();
+            f += u;
+            f += entity! { _ @
+                metadata::tag: schema::kind_user_profile,
+                schema::user: u_id,
+                archive::author_name: "Alice".to_owned(),
+            };
+            f += entity! { _ @
+                metadata::tag: archive::kind_message,
+                schema::message: anchor,
+                schema::channel: ch_id,
+                archive::author: u_id,
+                archive::content: body.to_owned(),
+                metadata::created_at: point(created),
+                archive::edited_at?: edited.map(point),
+            };
+            f
+        };
+
+        let mut frag = make("300000000000000001", DISCORD_SHIP_BODY, 1.0, None);
+        // Superseded pre-edit body that shares the target text must NOT match after edit.
+        frag += make("300000000000000002", DISCORD_SHIP_BODY, 2.0, None);
+        frag += make(
+            "300000000000000002",
+            "Shall we meet for lunch on Friday?",
+            2.0,
+            Some(9.0),
+        );
+        fixture
+            .storage
+            .with_store(|store, signer, runtime| {
+                let col = fixture.storage.open_collection_write(
+                    store,
+                    crate::schemas::discord::DEFAULT_SCOPE_ID,
+                    signer.verifying_key(),
+                    runtime,
+                )?;
+                store.commit(col, signer, frag)?;
+                runtime.block_on(crate::storage::ensure_downstream(store, col, signer))?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .unwrap();
+        assert_ne!(
+            axis(DISCORD_SHIP_BODY.as_bytes()),
+            axis(b"Shall we meet for lunch on Friday?")
+        );
+        seed_synthetic_wemm(
+            &fixture.storage,
+            fixture.identity,
+            vec![(
+                crate::schemas::discord::DEFAULT_SCOPE_ID,
+                crate::discord::index::text_attributes().to_vec(),
+            )],
+        );
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let maintainer = {
+            let (storage, stop) = (fixture.storage.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    serve_once(&storage);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+        };
+        let discord = Discord::with_storage(fixture.storage.clone());
+        let found = forbid_in_process_load(|| {
+            resident::with_wait(Duration::from_secs(20), || {
+                discord.similar(None, "did the courier arrive", 5)
+            })
+        })
+        .unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        maintainer.join().unwrap();
+        assert!(found.notes.is_empty(), "{:?}", found.notes);
+        assert_eq!(found.value[0].message, "300000000000000001");
+        assert!(
+            (found.value[0].score.unwrap() - 1.0).abs() < 0.01,
+            "{:?}",
+            found.value
+        );
+        assert!(
+            found.value[1..].iter().all(|hit| hit.score.unwrap() < 0.5),
+            "{:?}",
+            found.value
         );
         fixture.storage.close().unwrap();
     }

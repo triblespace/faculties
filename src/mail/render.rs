@@ -165,18 +165,29 @@ pub fn show(read: &Noted<Vec<super::ProjectionView>>, out: &mut Out<'_>) -> Resu
     }
     Ok(())
 }
-pub fn search(read: &Noted<Vec<super::ProjectionView>>, out: &mut Out<'_>) -> Result<()> {
+pub fn search(read: &Noted<Vec<super::index::SearchHit>>, out: &mut Out<'_>) -> Result<()> {
     out.notes(&read.notes)?;
-    let values = &read.value;
-    for view in values {
+    for hit in &read.value {
+        let score = hit
+            .score
+            .map(|score| format!("{score:.3}  "))
+            .unwrap_or_default();
         out.line(format!(
-            "{:x}  {}  {}",
-            view.wire,
-            view.from.as_deref().unwrap_or_default(),
-            view.subject
+            "{}{}  {}  {}",
+            score,
+            hit.message,
+            hit.from.as_deref().unwrap_or_default(),
+            hit.subject
         ))?;
     }
     Ok(())
+}
+pub fn indexed(documents: [usize; 4], out: &mut Out<'_>) -> Result<()> {
+    let [subject_words, body_words, subject_trigrams, body_trigrams] = documents;
+    out.line(format!(
+        "indexed words: {subject_words} subjects, {body_words} bodies; \
+         trigrams: {subject_trigrams} subjects, {body_trigrams} bodies"
+    ))
 }
 pub fn attachments(
     read: &Noted<Vec<AttachmentListing>>,

@@ -1,0 +1,104 @@
+// Declarative positive Avalanche rules for automated paper review on ingest.
+// Attribute aliases (data_deposit, observed_series, rng_strong_match,
+// grim_impossible, duplicate_of, scan_request_for, scan_request_paper,
+// finding_for, finding_evidence, finding_kind, review_escalation_for,
+// escalation_finding) and kind constants (kind_duplicate_series) are bound by
+// `faculties::paper_review::program()`.
+// All ids minted with `trible genid` on 2026-12-11.
+
+alias r_request_scan = id"880779290E17165829C959CB2F850FD0";
+alias r_flag_rng = id"EA18C511A7FDF78EE78A984F96B59F68";
+alias r_flag_grim = id"8969BCA9A9D4B01C94194C6D7CB17D4F";
+alias r_flag_duplicate = id"F0A67C003EBA61444BBA8DE2DA5275D7";
+alias r_escalate = id"CF8757A6F19BAA47CFA253F09915CDEA";
+
+// Shared pattern variables
+alias v_paper = id"4799DEF64F6E5B33A9FE31B44815EDCD";
+alias v_deposit = id"7DF3211CD198B565F110158E74D6404E";
+alias v_scan_req = id"D6377838F7099FEF7D90AA6003CFF120";
+alias v_series = id"8CA28E137004BB23CA76281847598A76";
+alias v_other = id"1F9030253354342E154BD69B65D43127";
+alias v_kind = id"7083CDC6C9D6DF32ADE1A41667A3D10E";
+alias v_finding = id"7EA18AB25D5633C0560F145075EA7CF7";
+alias v_escalation = id"0D44A2FD0E258F490711FE2A23752B86";
+
+// Rule 1: paper_request_scan — any ingested paper with a tabular data deposit
+// derives one intrinsic scan request keyed by the deposit.
+alias m1_deposit = id"11842511D0A4D2F34B20E101C6E58294";
+alias c1_req = id"72FB5FC2FB7EFD465A1F644DA97558DD";
+alias e1_paper = id"431F9D93E95F57D8F60D16B6F6B12031";
+
+rule @r_request_scan {
+  operation POSITIVE;
+  matches @m1_deposit (?v_paper @data_deposit ?v_deposit);
+  core @c1_req (?v_scan_req @scan_request_for ?v_deposit);
+  emits @e1_paper (?v_scan_req @scan_request_paper ?v_paper);
+}
+
+// Rule 2: paper_flag_rng — a strong PRNG-seed match on an observed series
+// derives an intrinsic finding for the paper.
+alias m2_series = id"5FD0FE7BC3F9E89AF3493A264A1D7708";
+alias m2_rng = id"34877935F201DA7A997DCD420D8B92C2";
+alias c2_paper = id"E2FF7C532AB0640DF605BE77F9B082A5";
+alias c2_ev = id"FA4E0150D1759C8C3AE07B28E60671E1";
+alias c2_kind = id"4F39769F6D06749BB0904C713244B39C";
+
+rule @r_flag_rng {
+  operation POSITIVE;
+  matches @m2_series (?v_paper @observed_series ?v_series);
+  matches @m2_rng (?v_series @rng_strong_match ?v_kind);
+  core @c2_paper (?v_finding @finding_for ?v_paper);
+  core @c2_ev (?v_finding @finding_evidence ?v_series);
+  core @c2_kind (?v_finding @finding_kind ?v_kind);
+}
+
+// Rule 3: paper_flag_grim — an impossible integer-scale mean (GRIM failure)
+// derives an intrinsic finding for the paper.
+alias m3_series = id"BE35748F6491082D2AFDE71A97C22AEF";
+alias m3_grim = id"B592CBEF217B8761CC5CA98E8B075EB2";
+alias c3_paper = id"C33963230703AAF567DA807961DCD4AC";
+alias c3_ev = id"A1B601668C28E7474CD2FBD4A4C692D0";
+alias c3_kind = id"270CD3C903A1267878E1894136DEBC8D";
+
+rule @r_flag_grim {
+  operation POSITIVE;
+  matches @m3_series (?v_paper @observed_series ?v_series);
+  matches @m3_grim (?v_series @grim_impossible ?v_kind);
+  core @c3_paper (?v_finding @finding_for ?v_paper);
+  core @c3_ev (?v_finding @finding_evidence ?v_series);
+  core @c3_kind (?v_finding @finding_kind ?v_kind);
+}
+
+// Rule 4: paper_flag_duplicate — a series detected as an exact or affine clone
+// of another series derives an intrinsic duplicate-series finding.
+alias v_dup_kind = id"5167AAB6002A16F784A8C62AE6D08D32";
+alias m4_series = id"06ADB9DAC7956EF4480662DD09BC9398";
+alias m4_dup = id"8AD4ED45074516F67BCA155DAB0C6520";
+alias c4_paper = id"46C3C7052538124CAF8B38074DA2F689";
+alias c4_ev = id"7A1E65D2F6906266590F0674A64E8331";
+alias c4_kind = id"5BD5B0EAB553841DAD4D0813B9CD94EF";
+
+rule @r_flag_duplicate {
+  operation POSITIVE;
+  matches @m4_series (?v_paper @observed_series ?v_series);
+  matches @m4_dup (?v_series @duplicate_of ?v_other);
+  literal ?v_dup_kind genid(@kind_duplicate_series);
+  core @c4_paper (?v_finding @finding_for ?v_paper);
+  core @c4_ev (?v_finding @finding_evidence ?v_series);
+  core @c4_kind (?v_finding @finding_kind ?v_dup_kind);
+}
+
+// Rule 5: paper_escalate_finding — any derived finding on a paper produces one
+// canonical escalation entity keyed by the paper, collecting every finding.
+alias m5_paper = id"2368D930C2F5A416027118E34215EAD2";
+alias m5_ev = id"E405061379DCC8A2679785AB6E381FC7";
+alias c5_esc = id"C6F439E747564C657861BFFBF291A7A8";
+alias e5_finding = id"DA2099BF548F27583B9E0B874543B598";
+
+rule @r_escalate {
+  operation POSITIVE;
+  matches @m5_paper (?v_finding @finding_for ?v_paper);
+  matches @m5_ev (?v_finding @finding_evidence ?v_series);
+  core @c5_esc (?v_escalation @review_escalation_for ?v_paper);
+  emits @e5_finding (?v_escalation @escalation_finding ?v_finding);
+}

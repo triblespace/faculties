@@ -43,7 +43,8 @@ use crate::schemas::spawn::{
     spawn as attrs, DEFAULT_SCOPE_ID, KIND_OUTCOME, KIND_REQUEST, KIND_RUN, KIND_SPAWN,
     OUTCOME_ACCEPTED, OUTCOME_REFUSED, OUTCOME_RUNNING, OUTCOME_TERMINAL, TAG_COMPACTED_RUN,
     TAG_CONTEXT_FULL_RUN, TAG_HOOK_ENDED_TURN_RUN, TAG_LIMIT_ENDED_RUN, TAG_PARENT_OWNED_RUN,
-    TAG_RESIDENT_RUN, TAG_STOPPED_UNEXITED_RUN, TAG_TASK_UNFINISHED_RUN,
+    TAG_PARENT_STOPPED_RUN, TAG_PROVIDER_ERROR_RUN, TAG_RESIDENT_RUN, TAG_STOPPED_UNEXITED_RUN,
+    TAG_TASK_UNFINISHED_RUN,
 };
 use crate::storage::{AcquiringReader, FactArchive, FacultySnapshot, Storage};
 
@@ -407,6 +408,74 @@ impl Renderer for LibraryRenderer {
     }
 }
 
+/// Hosted MCP bridge configuration supplied by the Erlkönig node that parents
+/// a run. When present, the unit script's `mcp` branch execs this bridge with
+/// a per-run credential path (`<credential_dir>/<name>-<run:x>.mcp-token`)
+/// instead of starting a standalone `faculties mcp` process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostedMcp {
+    /// Absolute path to the `erlkonig` executable.
+    pub program: PathBuf,
+    /// Exact loopback HTTP root URL of the hosting owner (`http://127.0.0.1:PORT/`).
+    pub url: String,
+    /// Private directory where the hosting owner writes `<name>-<run:x>.mcp-token`.
+    pub credential_dir: PathBuf,
+}
+
+impl HostedMcp {
+    /// Exact credential file path bound to one committed run.
+    pub fn credential_path(&self, name: &str, run: Id) -> PathBuf {
+        self.credential_dir.join(format!("{name}-{run:x}.mcp-token"))
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        use std::net::SocketAddr;
+        use std::os::unix::fs::PermissionsExt as _;
+        if !self.program.is_absolute() {
+            bail!(
+                "hosted MCP bridge {} must be an absolute executable path",
+                self.program.display()
+            );
+        }
+        let ok_exec = std::fs::metadata(&self.program)
+            .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false);
+        if !ok_exec {
+            bail!(
+                "hosted MCP bridge {} is not an executable file; nothing was started",
+                self.program.display()
+            );
+        }
+        super::require_unit_safe("hosted MCP bridge", &self.program.display().to_string())?;
+        let loopback = self
+            .url
+            .strip_prefix("http://")
+            .and_then(|s| s.strip_suffix('/'))
+            .and_then(|s| s.parse::<SocketAddr>().ok())
+            .filter(|a| a.ip().is_loopback() && a.port() != 0)
+            .filter(|a| format!("http://{a}/") == self.url)
+            .is_some();
+        if !loopback {
+            bail!(
+                "hosted MCP URL {:?} must be an exact loopback HTTP root URL",
+                self.url
+            );
+        }
+        super::require_unit_safe("hosted MCP url", &self.url)?;
+        if !self.credential_dir.is_absolute() {
+            bail!(
+                "hosted MCP credential directory {} must be absolute",
+                self.credential_dir.display()
+            );
+        }
+        super::require_unit_safe(
+            "hosted MCP credential dir",
+            &self.credential_dir.display().to_string(),
+        )?;
+        Ok(())
+    }
+}
+
 /// Where a zooid's files live and what its unit runs.
 #[derive(Clone, Debug)]
 pub struct LaunchConfig {
@@ -455,6 +524,10 @@ pub struct LaunchConfig {
     /// The context window an agy zooid's context is measured against, in
     /// tokens ([`super::agy::DEFAULT_WINDOW`]). `SPAWN_AGY_WINDOW` overrides it.
     pub agy_window: u64,
+    /// The percent of its window past which a fed Claude's context ends
+    /// after its turn ([`super::claude_feed::DEFAULT_CONTEXT_PERCENT`]).
+    /// `SPAWN_CLAUDE_CONTEXT_PERCENT` overrides it.
+    pub claude_context_percent: u8,
     /// The home directory whose entries an agy zooid's own home links, so
     /// `~` still finds its tools.
     pub real_home: PathBuf,
@@ -482,6 +555,11 @@ pub struct LaunchConfig {
     /// name is resolved on `path` at launch, so the unit names an absolute
     /// file.
     pub faculties: PathBuf,
+    /// When `Some`, a hosted zooid routes MCP through the hosting Erlkönig
+    /// owner's loopback endpoint with a per-run credential instead of starting
+    /// a standalone `faculties mcp` process. Provisioning errors fail closed
+    /// without falling back to standalone `faculties mcp`.
+    pub hosted_mcp: Option<HostedMcp>,
     /// The local executor, for `--provider local`: an argv template whose
     /// words may hold [`LOCAL_PLACEHOLDERS`]. `None` means this host has
     /// none, and local is refused. `SPAWN_LOCAL_EXECUTOR` sets it.
@@ -607,6 +685,7 @@ impl LaunchConfig {
             agy_model: None,
             agy_token: Some(home.join(super::agy::TOKEN_FILE)),
             agy_window: super::agy::DEFAULT_WINDOW,
+            claude_context_percent: super::claude_feed::DEFAULT_CONTEXT_PERCENT,
             real_home: home.to_path_buf(),
             secrets: "secrets".to_owned(),
             colony_env: Some(home.join(".config/triblespace/faculty-collections.env")),
@@ -616,6 +695,7 @@ impl LaunchConfig {
             memory_max: "24G".to_owned(),
             spawn: "zooid".to_owned(),
             faculties: PathBuf::from("faculties"),
+            hosted_mcp: None,
             local: None,
             local_max_runtime: None,
             local_memory_max: None,
@@ -723,6 +803,14 @@ impl LaunchConfig {
             self.agy_window = match window.parse::<u64>() {
                 Ok(window) if window > 0 => window,
                 _ => bail!("SPAWN_AGY_WINDOW {window:?} is not a positive whole number of tokens"),
+            };
+        }
+        if let Some(percent) = set("SPAWN_CLAUDE_CONTEXT_PERCENT") {
+            self.claude_context_percent = match percent.parse::<u8>() {
+                Ok(percent) if (1..=100).contains(&percent) => percent,
+                _ => bail!(
+                    "SPAWN_CLAUDE_CONTEXT_PERCENT {percent:?} is not a whole percent from 1 to 100"
+                ),
             };
         }
         if let Some(template) = set("SPAWN_LOCAL_EXECUTOR") {
@@ -843,33 +931,6 @@ pub fn claude_mcp_config(script: &Path) -> String {
                 "command": "/bin/bash",
                 "args": [script.display().to_string(), "mcp"],
             }
-        }
-    });
-    format!("{config}\n")
-}
-
-/// How long the hook gives `zooid inbox` before the agent stops waiting:
-/// one cold pile read takes seconds, and a post hook may first wait for
-/// another's turn on the run's inbox state.
-pub const INBOX_STOP_TIMEOUT_SECS: u64 = 120;
-pub const INBOX_POST_TIMEOUT_SECS: u64 = 60;
-
-/// The hooks every claude zooid gets, as a `--settings` file: its unit
-/// script run as `inbox stop` on Stop and `inbox post` after every tool call
-/// (no matcher, so every tool). Both run inside the unit, in the CLI's
-/// environment, and read the zooid's unread messages with `zooid inbox`.
-pub fn claude_hook_settings(script: &Path) -> String {
-    let hook = |kind: &str, timeout: u64| {
-        serde_json::json!([{ "hooks": [{
-            "type": "command",
-            "command": format!("/bin/bash {} inbox {kind}", super::shell_word(&script.display().to_string())),
-            "timeout": timeout,
-        }]}])
-    };
-    let config = serde_json::json!({
-        "hooks": {
-            "Stop": hook("stop", INBOX_STOP_TIMEOUT_SECS),
-            "PostToolUse": hook("post", INBOX_POST_TIMEOUT_SECS),
         }
     });
     format!("{config}\n")
@@ -1099,6 +1160,82 @@ pub fn choose_provider(view: &crate::quota::operations::QuotaView) -> Result<(Pr
     }
 }
 
+/// Choose another eligible hosted provider after a provider-level error,
+/// excluding `excluded` (the provider that just errored plus any providers that
+/// already failed in the current consecutive provider-error chain).
+///
+/// Eligible rollover targets are `claude`, `codex`, and `agy` (Mistral bills
+/// money and is only run when explicitly named; `local` is a separate runtime).
+/// Preference order:
+/// 1. Eligible candidate with the highest fresh Quota headroom (`> 0.0%`).
+/// 2. Eligible candidate with no fresh Quota reading (neither exhausted nor
+///    excluded — e.g. `agy` when Claude and Codex are both at 100%).
+/// Never picks an excluded provider or one whose fresh reading reports `<= 0%`.
+pub fn choose_fallback_provider(
+    view: &crate::quota::operations::QuotaView,
+    excluded: &[Provider],
+) -> Result<(Provider, String)> {
+    use crate::schemas::quota::{PROVIDER_CLAUDE, PROVIDER_CODEX, PROVIDER_GEMINI};
+
+    let stale_after = i128::from(crate::quota::STALE_AFTER_SECONDS) * 1_000_000_000;
+    let mut positive = Vec::new();
+    let mut unread = Vec::new();
+    let mut said = Vec::new();
+
+    for (provider, id) in [
+        (Provider::Claude, PROVIDER_CLAUDE),
+        (Provider::Codex, PROVIDER_CODEX),
+        (Provider::Agy, PROVIDER_GEMINI),
+    ] {
+        if excluded.contains(&provider) {
+            said.push(format!("{} excluded (failed)", provider.name()));
+            continue;
+        }
+        let tightest = view
+            .groups
+            .iter()
+            .filter(|group| group.provider == id)
+            .filter(|group| view.now - group.observed <= stale_after)
+            .filter(|group| group.resets_at.iter().any(|at| *at > view.now))
+            .filter_map(|group| {
+                let used = group.used_percent.iter().copied().fold(f64::NAN, f64::max);
+                (!used.is_nan()).then_some((100.0 - used, group))
+            })
+            .min_by(|(a, _), (b, _)| a.total_cmp(b));
+        match tightest {
+            Some((headroom, group)) => {
+                said.push(format!(
+                    "{} {headroom:.1}% left (reading {:x}, {} s window{})",
+                    provider.name(),
+                    group.event,
+                    group.window_secs,
+                    group
+                        .bucket
+                        .as_deref()
+                        .map(|bucket| format!(", bucket {bucket}"))
+                        .unwrap_or_default()
+                ));
+                if headroom > 0.0 {
+                    positive.push((headroom, provider));
+                }
+            }
+            None => {
+                said.push(format!("{} (no fresh quota reading)", provider.name()));
+                unread.push(provider);
+            }
+        }
+    }
+
+    let readings = said.join("; ");
+    if let Some((_, provider)) = positive.into_iter().max_by(|(a, _), (b, _)| a.total_cmp(b)) {
+        return Ok((provider, format!("fallback: {readings}")));
+    }
+    if let Some(provider) = unread.into_iter().next() {
+        return Ok((provider, format!("fallback: {readings}")));
+    }
+    bail!("no eligible fallback provider remains ({readings})")
+}
+
 #[derive(Clone, Debug)]
 pub struct RunRequest {
     /// The brief, verbatim.
@@ -1115,7 +1252,7 @@ pub struct RunRequest {
 /// Who a launch makes the zooid: the name it is given instead of the one
 /// its brief hashes to, and whether it asked to be resident. The default
 /// asks neither.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ZooidWish {
     /// `--name`: the name of a zooid that has none stored yet. One that has
     /// a name keeps it; a different one refuses.
@@ -1149,6 +1286,9 @@ pub struct ZooidWish {
     /// lock: when a run names it already or a later one superseded it,
     /// nothing starts. Recorded on the run ([`attrs::occurrence`]).
     pub occurrence: Option<Id>,
+    /// Set only by [`Spawn::next_context`] when rolling a predecessor over
+    /// onto another provider after a provider-level error.
+    pub provider_switch: Option<super::ProviderSwitch>,
 }
 
 /// What a launch asks of its cover's size: `percent` of the worker's
@@ -1258,6 +1398,16 @@ fn lived(view: &RunView) -> Option<String> {
     match bound {
         Some(bytes) => Some(format!("a settlement bound {bytes} bytes of it")),
         None if view.limit_ended => Some("the provider recorded a capacity end".to_owned()),
+        // A Claude report settled before such reports were no reply may
+        // still be only init and SessionStart hook events (claude_feed::said_nothing).
+        None if view.provider.iter().any(|p| p == Provider::Claude.name())
+            && view
+                .report_text
+                .as_deref()
+                .is_some_and(super::claude_feed::said_nothing) =>
+        {
+            None
+        }
         None => (!view.report.is_empty()).then(|| "it replied".to_owned()),
     }
 }
@@ -1512,6 +1662,14 @@ pub struct RunView {
     /// Its own context-limit hook ended it ([`TAG_LIMIT_ENDED_RUN`]): read
     /// only by [`ended_clean`].
     pub limit_ended: bool,
+    /// Its hosted provider ended it on a provider-level error
+    /// ([`TAG_PROVIDER_ERROR_RUN`]): quota/rate limit, auth/login expired, or
+    /// service unavailable. Distinct from [`Self::limit_ended`] and from
+    /// task-level failures.
+    pub provider_error_ended: bool,
+    /// Observed provider-error reason(s) recorded at settlement
+    /// ([`attrs::provider_error`]).
+    pub provider_error: Vec<String>,
     /// Its provider summarised its conversation ([`TAG_COMPACTED_RUN`]): its
     /// context is over, a clean end of it ([`reached_its_limit`]).
     pub compacted: bool,
@@ -1526,6 +1684,10 @@ pub struct RunView {
     /// A node parents the run's process ([`TAG_PARENT_OWNED_RUN`]): it
     /// holds its input and finishes it by its run id.
     pub parent_owned: bool,
+    /// Its node stopped it on the node's way down ([`TAG_PARENT_STOPPED_RUN`]):
+    /// not the zooid's own end, so its context comes back with the node
+    /// ([`NextContextCause::HostStopped`]).
+    pub parent_stopped: bool,
     /// The host whose node parents the run (only for one it parents).
     pub parent_host: Vec<super::HostKey>,
     /// Its transcript shows its context-limit hook ending a turn
@@ -1710,6 +1872,33 @@ struct InboxState {
     /// A feeder has read this run's news once: what was there then is in
     /// `shown`, and everything after is news.
     fed: bool,
+    /// A fed Claude's news written and not yet seen presented in its
+    /// session's transcript ([`ClaudeOffer`]): at most one.
+    offer: Option<ClaudeOffer>,
+    /// News turns of a fed Claude in a row that ended with nothing in the
+    /// transcript showing their news presented ([`MAX_UNSEEN_OFFERS`]).
+    unseen: u32,
+}
+
+/// How many news turns in a row a fed Claude's feeder lets end with no
+/// evidence that the news was presented, offering it again after each,
+/// before it holds the last offer until the transcript shows it.
+const MAX_UNSEEN_OFFERS: u32 = 3;
+
+/// News written to a fed Claude, in flight until the session's transcript
+/// shows it presented ([`super::claude_feed::presented`]). Its items count
+/// as delivered only then; nothing more is written while it is in flight.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ClaudeOffer {
+    ids: Vec<Id>,
+    /// Written into the event's text, and found in the transcript.
+    nonce: String,
+    /// Where the transcript stood when it was written.
+    transcript_at: u64,
+    /// Its turn ended once with nothing in the transcript to show it. The
+    /// CLI can write stdout before the session's file, so the next read
+    /// decides whether it was seen.
+    ended: bool,
 }
 
 impl InboxState {
@@ -1733,6 +1922,31 @@ impl InboxState {
                 .transpose()?
                 .unwrap_or_default(),
             fed: value["fed"].as_bool().unwrap_or(false),
+            offer: match &value["offer"] {
+                serde_json::Value::Null => None,
+                offer => Some(ClaudeOffer {
+                    ids: offer["ids"]
+                        .as_array()
+                        .ok_or_else(|| anyhow!("an offer names no ids"))?
+                        .iter()
+                        .map(|text| {
+                            text.as_str()
+                                .ok_or_else(|| anyhow!("offer id is not a string"))
+                                .and_then(id)
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                    nonce: offer["nonce"]
+                        .as_str()
+                        .ok_or_else(|| anyhow!("an offer has no nonce"))?
+                        .to_owned(),
+                    transcript_at: offer["transcript_at"].as_u64().unwrap_or(0),
+                    ended: offer["ended"].as_bool().unwrap_or(false),
+                }),
+            },
+            unseen: value["unseen"]
+                .as_u64()
+                .and_then(|unseen| u32::try_from(unseen).ok())
+                .unwrap_or(0),
         })
     }
 
@@ -1742,6 +1956,13 @@ impl InboxState {
             "checked_at": self.checked_at,
             "shown": self.shown.iter().map(|id| format!("{id:x}")).collect::<Vec<_>>(),
             "fed": self.fed,
+            "offer": self.offer.as_ref().map(|offer| serde_json::json!({
+                "ids": offer.ids.iter().map(|id| format!("{id:x}")).collect::<Vec<_>>(),
+                "nonce": offer.nonce,
+                "transcript_at": offer.transcript_at,
+                "ended": offer.ended,
+            })),
+            "unseen": self.unseen,
         });
         format!("{value}\n")
     }
@@ -1863,6 +2084,13 @@ pub struct FeedRequest {
     /// reads none, holds the run's custody of the offer sidecar for its
     /// context, and writes a prepared offer only while the agent is idle.
     pub claimed: bool,
+    /// The fed provider: agy, Claude stream-json, or claimed Codex
+    /// app-server JSON-RPC. Claimed news is accepted from the provider's
+    /// transcript, never from a transport acknowledgement.
+    pub provider: Provider,
+    /// Claude and Codex end after a completed turn past this share of the
+    /// window, or after compaction. Defaults: Claude 90%, Codex 85%.
+    pub context_percent: u8,
 }
 
 /// Why a feeder ended.
@@ -1877,6 +2105,10 @@ pub enum FeedEnd {
     Despawned,
     /// A write failed: the agent no longer reads.
     AgentGone,
+    /// A hosted turn ended in an error result: its input is closed,
+    /// so it exits as an unfed one would have, and settlement reads the
+    /// error as it reads an unfed one's.
+    TurnFailed,
     /// The requested number of reads.
     Rounds,
     /// Its parent asked it to stop ([`Spawn::feed_until`]): the run's
@@ -1922,6 +2154,9 @@ const INIT_READ_LIMIT: usize = 1 << 20;
 /// is read whole on a later read.
 struct InitReader {
     path: PathBuf,
+    /// Whose `init` it reads: agy's, or Claude's
+    /// ([`super::claude_feed::stream_start`]).
+    provider: Provider,
     /// The file opened, and its device and inode.
     file: Option<(std::fs::File, (u64, u64))>,
     buffer: Vec<u8>,
@@ -1931,9 +2166,10 @@ struct InitReader {
 }
 
 impl InitReader {
-    fn new(path: PathBuf) -> Self {
+    fn new(path: PathBuf, provider: Provider) -> Self {
         Self {
             path,
+            provider,
             file: None,
             buffer: Vec::new(),
             scanned: 0,
@@ -1994,15 +2230,24 @@ impl InitReader {
         {
             let line = &self.buffer[self.scanned..self.scanned + end];
             self.scanned += end + 1;
-            match super::agy::stream_start(line) {
+            let start = match self.provider {
+                Provider::Claude => super::claude_feed::stream_start(line),
+                Provider::Codex => super::codex_feed::stream_start(line),
+                _ => super::agy::stream_start(line),
+            };
+            match start {
                 super::agy::StreamStart::Init(conversation) => {
                     return InitRead::Named(conversation)
                 }
                 super::agy::StreamStart::Unnamed => {
-                    return InitRead::Never("agy's init event names no usable conversation".into())
+                    return InitRead::Never(
+                        "the agent's init event names no usable conversation".into(),
+                    )
                 }
                 super::agy::StreamStart::Result => {
-                    return InitRead::Never("a turn ended before agy named its conversation".into())
+                    return InitRead::Never(
+                        "a turn ended before the agent named its conversation".into(),
+                    )
                 }
                 super::agy::StreamStart::Other => {}
             }
@@ -2078,8 +2323,28 @@ pub enum AgentEnd {
 /// flushed. Anything less is doubt, and an event in doubt counts as not
 /// shown: showing news twice is cheap, losing it is not.
 fn send(out: &mut dyn std::io::Write, text: &str) -> bool {
-    let event = super::agy::user_event(text);
+    send_as(Provider::Agy, out, text)
+}
+
+/// [`send`] in the event format of `provider`'s stream-json input.
+fn send_as(provider: Provider, out: &mut dyn std::io::Write, text: &str) -> bool {
+    let event = match provider {
+        Provider::Claude => super::claude_feed::user_message(text),
+        _ => super::agy::user_event(text),
+    };
     out.write_all(event.as_bytes()).is_ok() && out.flush().is_ok()
+}
+
+/// A fed Claude's feeder's own reading of its run: its report, its
+/// session, and where its last write went in.
+struct ClaudeFeed {
+    report: super::claude_feed::ReportReader,
+    session: String,
+    /// The report's length when the last event was written: a turn that
+    /// event began has ended once a `result` starts at or after it.
+    written_at: u64,
+    /// The held offer's lack of evidence was told once.
+    told_held: Option<String>,
 }
 
 fn ids_text(items: &[NewsItem]) -> String {
@@ -2605,6 +2870,12 @@ impl Spawn {
     fn agent(&self, provider: Provider, effort: &str, files: &RunFiles) -> Result<AgentLine> {
         let text = |path: &Path| path.display().to_string();
         Ok(match provider {
+            Provider::Codex if files.fed => AgentLine {
+                argv: vec![text(&self.launch.codex), "app-server".to_owned()],
+                env: vec![("CODEX_HOME".to_owned(), text(&files.codex_home))],
+                secrets: Vec::new(),
+                stdout_is_report: true,
+            },
             Provider::Codex => {
                 // codex has no `max`; `xhigh` is its highest.
                 let effort = if effort == "max" { "xhigh" } else { effort };
@@ -2738,15 +3009,37 @@ impl Spawn {
                     text(&files.mcp_config),
                     "--settings".to_owned(),
                     text(&files.settings),
-                    // One result object on stdout: settlement records its
-                    // `result` text as the report, as the text format's
-                    // stdout was, and the window the CLI reports.
+                ]);
+                if files.fed {
+                    // A fed resident reads user events from its feeder, and
+                    // writes its events to the report, where the feeder reads
+                    // its turns ([`super::claude_feed`]). The CLI takes
+                    // stream-json output in print mode only with --verbose.
+                    argv.extend([
+                        "--input-format".to_owned(),
+                        "stream-json".to_owned(),
+                        "--verbose".to_owned(),
+                    ]);
+                }
+                argv.extend([
+                    // One result object on stdout, or a fed run's stream
+                    // ending in one: settlement records its last `result`
+                    // text as the report, as the text format's stdout was,
+                    // and the window the CLI reports.
                     "--output-format".to_owned(),
-                    "json".to_owned(),
+                    if files.fed { "stream-json" } else { "json" }.to_owned(),
                 ]);
                 AgentLine {
                     argv,
-                    env: Vec::new(),
+                    // A fed Claude's context ends at its share of the window,
+                    // after a turn ([`super::claude_feed::Turns::over`]), not
+                    // in a summary Claude writes mid-turn. A compaction still
+                    // ends it, should one come.
+                    env: if files.fed {
+                        vec![("DISABLE_AUTO_COMPACT".to_owned(), "1".to_owned())]
+                    } else {
+                        Vec::new()
+                    },
                     secrets: Vec::new(),
                     stdout_is_report: true,
                 }
@@ -3285,7 +3578,16 @@ impl Spawn {
         if let Some(name) = &zooid.name {
             super::given_name(name)?;
         }
-        let (provider, provider_reason) = self.resolve_provider(provider)?;
+        let (provider, provider_reason) = match &zooid.provider_switch {
+            Some(switch) => (
+                provider,
+                format!(
+                    "switched from {} ({}): {}",
+                    switch.from_provider, switch.error_reason, switch.choice_reason
+                ),
+            ),
+            None => self.resolve_provider(provider)?,
+        };
         let (mut spawn_fragment, mut spawn, brief_handle) = super::spawn_core(&brief.text)?;
         // A named zooid given another brief since it began runs that brief
         // as itself, not as the zooid the brief alone would name.
@@ -3345,8 +3647,14 @@ impl Spawn {
                 }
             }
         }
-        let faculties = launch.faculties_binary()?;
-        super::require_unit_safe("faculties binary", &faculties.display().to_string())?;
+        let faculties = if let Some(hosted) = &launch.hosted_mcp {
+            hosted.validate()?;
+            PathBuf::new()
+        } else {
+            let faculties = launch.faculties_binary()?;
+            super::require_unit_safe("faculties binary", &faculties.display().to_string())?;
+            faculties
+        };
         let (model, model_unset) = launch.model_for(provider);
         if provider == Provider::Codex {
             if let Some(auth) = &launch.codex_auth {
@@ -3567,9 +3875,34 @@ impl Spawn {
             };
             // A next context's wake prefers its own writing, for the whole context.
             let preferred_author = context.next_context.then_some(persona);
-            // Every agy zooid is fed: it hears colony news between its
-            // turns, and its context's end is watched, so it can go on past it.
-            let fed = provider == Provider::Agy;
+            // Every agy and every Claude zooid is fed: it hears colony news
+            // between its turns, and its context's end is watched, so it can
+            // go on past it. Node-parented Codex uses app-server and claimed
+            // rollout-verified delivery; standalone Codex retains its one-shot
+            // exec contract. A node that parents the run holds its input and
+            // settles through handoff's provider-matched evidence; otherwise
+            // the run's own feeder writes it.
+            let fed = matches!(provider, Provider::Agy | Provider::Claude)
+                || (provider == Provider::Codex && launch.parent_owned);
+            // A fed Claude's feeder is told whose events it writes, and
+            // where its context ends.
+            let feed_args = if provider == Provider::Codex {
+                vec![
+                    "--provider".into(),
+                    "codex".into(),
+                    "--context-percent".into(),
+                    super::codex_feed::DEFAULT_CONTEXT_PERCENT.to_string(),
+                ]
+            } else if provider == Provider::Claude {
+                vec![
+                    "--provider".to_owned(),
+                    Provider::Claude.name().to_owned(),
+                    "--context-percent".to_owned(),
+                    launch.claude_context_percent.to_string(),
+                ]
+            } else {
+                Vec::new()
+            };
             // Every agy run reads its wake by tools: agy cuts one user event
             // and non-fed agy takes its prompt as one `--print=` argument
             // (under Linux's per-arg limit), whereas a whole wake is several
@@ -3583,9 +3916,12 @@ impl Spawn {
             // named by the node it ended at, which this context's archiving
             // does not move.
             let previous = match context.starts_after {
-                Some(previous) => {
-                    Some(self.previous_context(&name, previous, context.predecessor_end)?)
-                }
+                Some(previous) => Some(self.previous_context(
+                    &name,
+                    previous,
+                    context.predecessor_end,
+                    zooid.provider_switch.clone(),
+                )?),
                 None => None,
             };
             let preamble = super::preamble(
@@ -3620,7 +3956,7 @@ impl Spawn {
             // none, so nothing claims it received one.
             let (prompt, cover) = match &agy_resume.conversation {
                 Some(conversation) => (
-                    super::agy_resume_prompt(&name, spawner_label, conversation),
+                    super::agy_resume_prompt(&name, spawner_label, conversation, previous.as_ref()),
                     None,
                 ),
                 None => (prompt, cover),
@@ -3629,6 +3965,31 @@ impl Spawn {
             // is, its brief and the wake's parts. The run records that first
             // input as its prompt, exactly as it was given, and the wake the
             // parts hold beside it.
+            //
+            // Fed Claude and fed Codex receive their first input as one JSON
+            // line on stdin. On 12 Dec 2026 a 1.5 MB single-line wake arrived
+            // truncated at 65,381 chars (one 64 KiB pipe buffer) while hooks
+            // delayed reading stdin. Splitting any fed wake past 32 KiB into
+            // part files keeps the initial stream-json event small, matching
+            // agy.
+            const FED_INLINE_PROMPT_BYTES: usize = 32_768;
+            let wake_by_files = wake_by_files
+                || (fed
+                    && agy_resume.conversation.is_none()
+                    && !wake.is_empty()
+                    && prompt.len() > FED_INLINE_PROMPT_BYTES);
+            let preamble = if wake_by_files && provider != Provider::Agy {
+                super::preamble(
+                    &name,
+                    spawner_label,
+                    provider == Provider::Local,
+                    fed,
+                    true,
+                    previous.as_ref(),
+                )
+            } else {
+                preamble
+            };
             let wake_dir = launch.wake_dir(&name);
             let (agent_input, wake_parts) =
                 if wake_by_files && agy_resume.conversation.is_none() && !wake.is_empty() {
@@ -3777,6 +4138,15 @@ impl Spawn {
                     ));
                 }
             }
+            let hosted_mcp_parts = match &launch.hosted_mcp {
+                Some(hosted) => {
+                    let cred = hosted.credential_path(&name, run);
+                    let cred_text = text(&cred);
+                    super::require_unit_safe("hosted MCP credential", &cred_text)?;
+                    Some((text(&hosted.program), cred_text, hosted.url.clone()))
+                }
+                None => None,
+            };
             let script = super::unit_script(&ScriptFacts {
                 name: &name,
                 run,
@@ -3801,8 +4171,12 @@ impl Spawn {
                     .then(|| text(&launch.real_home))
                     .as_deref(),
                 feed: fed,
+                feed_args: &feed_args,
                 parent_input: launch.parent_owned,
                 prompt_arg: (provider == Provider::Agy && !fed).then_some("--print="),
+                hosted_mcp: hosted_mcp_parts
+                    .as_ref()
+                    .map(|(p, c, u)| (p.as_str(), c.as_str(), u.as_str())),
             });
             std::fs::create_dir_all(&launch.state_dir)
                 .with_context(|| format!("create {}", launch.state_dir.display()))?;
@@ -3819,7 +4193,9 @@ impl Spawn {
                 Provider::Claude => {
                     std::fs::write(&mcp_config, claude_mcp_config(&script_path))
                         .with_context(|| format!("write {}", mcp_config.display()))?;
-                    std::fs::write(&settings, claude_hook_settings(&script_path))
+                    // Every Claude zooid is fed and hears its news between
+                    // its turns: no inbox hooks hold up its turns.
+                    std::fs::write(&settings, "{}\n")
                         .with_context(|| format!("write {}", settings.display()))?;
                 }
                 Provider::Agy => {
@@ -3880,6 +4256,7 @@ impl Spawn {
                     workdir: workdir.clone(),
                     log: log_path.clone(),
                     fed,
+                    provider,
                     grace: INPUT_CLOSED_GRACE,
                     memory_max: launch.memory_max.clone(),
                 })
@@ -4077,8 +4454,15 @@ impl Spawn {
         };
         let claude_session = claude_session_for(run);
         let claude_locator = format!("session/{claude_session}");
-        let (already_ended, earlier_message, local, agent, resumed_at, bound_claude_session) =
-            self.observe(|facts, reader| {
+        let (
+            already_ended,
+            earlier_message,
+            local,
+            agent,
+            resumed_at,
+            bound_claude_session,
+            stopped_unexited,
+        ) = self.observe(|facts, reader| {
                 Ok((
                 find!(at: IntervalValue, pattern!(facts, [{ run @ metadata::finished_at: ?at }]))
                     .next()
@@ -4104,6 +4488,9 @@ impl Spawn {
                 exists!(pattern!(facts, [{ run @
                     crate::schemas::blockdag::source_projection::source_locator: claude_locator.as_str(),
                 }])),
+                // Its feeder had it stopped after its input closed: the
+                // tag comes before the stop.
+                exists!(pattern!(facts, [{ run @ metadata::tag: TAG_STOPPED_UNEXITED_RUN }])),
             ))
             })?;
         let (agent, agent_model) = agent;
@@ -4165,13 +4552,30 @@ impl Spawn {
         if !already_ended {
             let mut reported = Reported::default();
             let mut claude_capacity = false;
+            let mut claude_provider_err: Option<String> = None;
             let report = match &request.report {
                 Some(path) => match std::fs::read(path) {
                     Ok(bytes) if bytes.is_empty() => None,
                     Ok(bytes) => {
                         claude_capacity = agent.as_deref() == Some(Provider::Claude.name())
                             && bound_claude_session
-                            && hosted::claude_context_limit(&bytes, &claude_session, &request.exit);
+                            && hosted::claude_context_limit(
+                                &bytes,
+                                &claude_session,
+                                &request.exit,
+                                stopped_unexited,
+                            );
+                        if !claude_capacity
+                            && agent.as_deref() == Some(Provider::Claude.name())
+                            && bound_claude_session
+                        {
+                            claude_provider_err = hosted::claude_provider_error(
+                                &bytes,
+                                &claude_session,
+                                &request.exit,
+                                stopped_unexited,
+                            );
+                        }
                         let report = self.read_report(
                             &bytes,
                             agent.as_deref(),
@@ -4308,6 +4712,27 @@ impl Spawn {
             if claude_capacity {
                 fragment += entity! { ExclusiveId::force_ref(&run) @
                     metadata::tag: TAG_LIMIT_ENDED_RUN,
+                };
+            }
+            let agy_provider_err = if agent.as_deref() == Some(Provider::Agy.name())
+                && !reported.limit_marker
+                && !reported.context_full
+                && request.exit.signal.is_none()
+                && !request
+                    .exit
+                    .result
+                    .as_deref()
+                    .is_some_and(|r| r == super::TIMEOUT_RESULT)
+            {
+                reported.provider_error.clone()
+            } else {
+                None
+            };
+            if let Some(reason) = claude_provider_err.or(agy_provider_err) {
+                let reason_h = fragment.put::<blobencodings::UTF8String, _>(reason);
+                fragment += entity! { ExclusiveId::force_ref(&run) @
+                    metadata::tag: TAG_PROVIDER_ERROR_RUN,
+                    attrs::provider_error: reason_h,
                 };
             }
             report_handle = handle;
@@ -4551,6 +4976,7 @@ impl Spawn {
                 reported.context_full = super::agy::result_context_full(&result);
                 return None;
             }
+            reported.provider_error = super::agy::result_provider_error(&result);
             return match (result.response, result.error) {
                 (Some(text), _) if !text.is_empty() => Some(text),
                 (_, Some(error)) => Some(format!(
@@ -4560,11 +4986,28 @@ impl Spawn {
                 _ => None,
             };
         }
+        if agent == Some(Provider::Codex.name()) {
+            let text = raw();
+            if let Some(thread) =
+                text.lines().find_map(|line| {
+                    match super::codex_feed::stream_start(line.as_bytes()) {
+                        super::agy::StreamStart::Init(thread) => Some(thread),
+                        _ => None,
+                    }
+                })
+            {
+                reported.source_locator = Some(format!("session/{thread}"));
+                return super::codex_feed::last_reply(&text);
+            }
+        }
         if agent != Some(Provider::Claude.name()) {
             return Some(raw());
         }
         let Some(result) = cover::claude_result(bytes, model) else {
-            return Some(raw());
+            // Events that say nothing (it ended before its first turn) are
+            // no reply; anything else is kept as the evidence it is.
+            let text = raw();
+            return (!super::claude_feed::said_nothing(&text)).then_some(text);
         };
         reported.context_window = result.context_window;
         reported.first_call_input_tokens = result
@@ -4640,15 +5083,7 @@ impl Spawn {
 
     /// A claude session's transcript: `<projects>/<any project>/<session>.jsonl`.
     fn claude_session_file(&self, session: &str) -> Option<PathBuf> {
-        if session.is_empty() || session.contains(['/', '.']) {
-            return None;
-        }
-        let projects = self.launch.claude_projects.as_ref()?;
-        std::fs::read_dir(projects)
-            .ok()?
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path().join(format!("{session}.jsonl")))
-            .find(|path| path.is_file())
+        super::claude_feed::session_file(self.launch.claude_projects.as_ref()?, session)
     }
 
     /// Every spawn, by name, over every foundation or refused.
@@ -4806,8 +5241,8 @@ impl Spawn {
             {
                 return Ok(NextContext::AlreadyStarted(newer.id));
             }
-            let context =
-                next_context_due(&view, after, self.local_host()?).map_err(|why| anyhow!(why))?;
+            let (context, cause) = next_context_due_with_cause(&view, after, self.local_host()?)
+                .map_err(|why| anyhow!(why))?;
             let one = |what: &str, values: &[String]| match values {
                 [value] => Ok(value.clone()),
                 _ => Err(anyhow!("run {after:x} records {} {what}", values.len())),
@@ -4823,12 +5258,38 @@ impl Spawn {
                     super::handle_text(view.briefed.current)
                 )
             })?;
+            let (next_provider, provider_switch) = match cause {
+                NextContextCause::LimitReached | NextContextCause::HostStopped => (
+                    Provider::parse(&one("providers", &context.provider)?)?,
+                    None,
+                ),
+                NextContextCause::ProviderError {
+                    failed_provider,
+                    reason,
+                    excluded,
+                } => {
+                    let quota_view =
+                        crate::quota::operations::Quota::with_storage(self.storage.clone())
+                            .show()
+                            .context("provider-error rollover reads the quota faculty")?;
+                    let (chosen, choice_reason) = choose_fallback_provider(&quota_view, &excluded)?;
+                    (
+                        chosen,
+                        Some(super::ProviderSwitch {
+                            from_provider: failed_provider.name().to_owned(),
+                            error_reason: reason,
+                            to_provider: chosen.name().to_owned(),
+                            choice_reason,
+                        }),
+                    )
+                }
+            };
             let request = RunRequest {
                 brief,
                 workdir: PathBuf::from(one("working directories", &context.workdir)?),
                 effort: one("efforts", &context.effort)?,
                 spawner,
-                provider: Provider::parse(&one("providers", &context.provider)?)?,
+                provider: next_provider,
                 cover: inherited_cover(context)?,
                 zooid: ZooidWish {
                     name: Some(name.to_owned()),
@@ -4840,6 +5301,7 @@ impl Spawn {
                     realising: None,
                     first_only: false,
                     occurrence: None,
+                    provider_switch,
                 },
             };
             Ok(NextContext::Started(self.run(&request)?))
@@ -5271,15 +5733,17 @@ impl Spawn {
         };
         // What the archive holds is recorded only once it holds it: a fresh
         // context of a resident waits for this.
-        let imported_fact = |end: u64, codex_capacity: bool| {
-            self.publish(
-                entity! { ExclusiveId::force_ref(&view.id) @
-                    attrs::archive_imported: end,
-                    metadata::tag?: codex_capacity.then_some(TAG_LIMIT_ENDED_RUN),
-                }
-                .into(),
-            )
-            .map_err(|error| {
+        let imported_fact = |end: u64, codex_capacity: bool, codex_provider_err: Option<&str>| {
+            let mut frag = Fragment::empty();
+            let err_h = codex_provider_err
+                .map(|reason| frag.put::<blobencodings::UTF8String, _>(reason.to_owned()));
+            frag += entity! { ExclusiveId::force_ref(&view.id) @
+                attrs::archive_imported: end,
+                metadata::tag?: codex_capacity.then_some(TAG_LIMIT_ENDED_RUN),
+                metadata::tag?: codex_provider_err.map(|_| TAG_PROVIDER_ERROR_RUN),
+                attrs::provider_error?: err_h,
+            };
+            self.publish(frag).map_err(|error| {
                 format!(
                     "Its conversation {conversation} was archived, but recording that failed \
                          ({error:#}); settling again records it."
@@ -5287,7 +5751,7 @@ impl Spawn {
             })
         };
         if end == 0 {
-            imported_fact(0, false)?;
+            imported_fact(0, false, None)?;
             return Ok(format!(
                 "Its conversation {conversation} has no complete line to archive.{tail}"
             ));
@@ -5311,11 +5775,20 @@ impl Spawn {
         match imported {
             Ok(pieces) => {
                 let codex_capacity = found.source == crate::archive::ImportSource::Codex
-                    && is_provider_failure(view)
+                    && hosted_end_exit(view)
                     && pieces > 0
                     && withheld == 0
                     && hosted::codex_context_limit(&bytes.as_ref()[..end as usize]);
-                imported_fact(end, codex_capacity)?;
+                let codex_provider_err = if !codex_capacity
+                    && found.source == crate::archive::ImportSource::Codex
+                    && hosted_end_exit(view)
+                    && withheld == 0
+                {
+                    hosted::codex_provider_error(&bytes.as_ref()[..end as usize])
+                } else {
+                    None
+                };
+                imported_fact(end, codex_capacity, codex_provider_err.as_deref())?;
                 Ok(format!(
                     "Its conversation {conversation} was archived ({pieces} pieces, {end} bytes).{tail}"
                 ))
@@ -5477,7 +5950,16 @@ impl Spawn {
             if !home.try_exists().context("inspect this run's Codex home")? {
                 return Ok(Located::Outside);
             }
-            let Some(rollout) = hosted::codex_rollout(&home)? else {
+            let bound = match view.source_locator.as_slice() {
+                [] => None,
+                [locator] => Some(
+                    locator
+                        .strip_prefix("session/")
+                        .context("invalid Codex source locator")?,
+                ),
+                _ => bail!("the Codex run has several source locators"),
+            };
+            let Some(rollout) = hosted::codex_rollout_for(&home, bound)? else {
                 return Ok(if view.source_locator.is_empty() {
                     Located::Nothing("Its own Codex home contains no exec rollout.".to_owned())
                 } else {
@@ -5782,13 +6264,30 @@ impl Spawn {
         stop: Option<&std::sync::atomic::AtomicBool>,
         mut observe: Option<&mut ConversationObserver<'_>>,
     ) -> Result<FeedEnd> {
+        if request.provider == Provider::Codex {
+            return self.feed_claimed_codex(request, out, stop, observe);
+        }
         let stopping = || stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::SeqCst));
         let prompt_path = self.launch.file(&request.name, "prompt");
         let prompt = std::fs::read_to_string(&prompt_path)
             .with_context(|| format!("read {}", prompt_path.display()))?;
-        if !send(out, &prompt) {
+        let claude = request.provider == Provider::Claude;
+        if !send_as(request.provider, out, &prompt) {
             return Ok(FeedEnd::AgentGone);
         }
+        // The prompt is the first write: its turn is the first to end.
+        let mut claude = claude.then(|| {
+            let session = claude_session_for(request.run);
+            ClaudeFeed {
+                report: super::claude_feed::ReportReader::new(
+                    self.launch.file(&request.name, "report"),
+                    session.clone(),
+                ),
+                session,
+                written_at: 0,
+                told_held: None,
+            }
+        });
         let home = self.launch.agy_home(&request.name);
         let handoff = request
             .claimed
@@ -5796,7 +6295,7 @@ impl Spawn {
         let mut in_custody = false;
         // Only a claimed feeder with an observer reads its run's report.
         let mut init = (handoff.is_some() && observe.is_some())
-            .then(|| InitReader::new(self.launch.file(&request.name, "report")));
+            .then(|| InitReader::new(self.launch.file(&request.name, "report"), request.provider));
         let mut started = None;
         let mut round = 0u64;
         loop {
@@ -5832,14 +6331,13 @@ impl Spawn {
                 if let (Some(handoff), true, Some(reader), Some(observe)) =
                     (&handoff, in_custody, init.as_mut(), observe.as_deref_mut())
                 {
-                    if !stopping()
-                        && self.observe_init(
-                            request,
-                            handoff,
-                            reader,
-                            continued.as_deref(),
-                            observe,
-                        )
+                    // A Claude run's conversation is its own session, which
+                    // its launch chose.
+                    let expected = match &claude {
+                        Some(claude) => Some(claude.session.as_str()),
+                        None => continued.as_deref(),
+                    };
+                    if !stopping() && self.observe_init(request, handoff, reader, expected, observe)
                     {
                         init = None;
                     }
@@ -5856,7 +6354,9 @@ impl Spawn {
                         }
                     }
                 };
-                if self.context_over(&home, continued.as_deref(), started, *from) {
+                if claude.is_none()
+                    && self.context_over(&home, continued.as_deref(), started, *from)
+                {
                     end_custody();
                     // Running out of context is no goodbye: the input
                     // closes and nothing is asked for. A turn under way is
@@ -5880,7 +6380,14 @@ impl Spawn {
                         request.name
                     ),
                 }
-                if let Some(handoff) = &handoff {
+                if let (Some(handoff), Some(claude)) = (&handoff, claude.as_mut()) {
+                    // The node delivers to a Claude, judged by its session's
+                    // transcript ([`super::handoff::claude_turn`]).
+                    if let Some(end) = self.feed_claimed_claude(request, handoff, claude, out) {
+                        end_custody();
+                        return Ok(end);
+                    }
+                } else if let Some(handoff) = &handoff {
                     // The node delivers: an offer goes in only between turns.
                     let mut gone = false;
                     if let Err(error) =
@@ -5901,6 +6408,10 @@ impl Spawn {
                     if gone {
                         end_custody();
                         return Ok(FeedEnd::AgentGone);
+                    }
+                } else if let Some(claude) = claude.as_mut() {
+                    if let Some(end) = self.feed_claude(request, started, claude, out)? {
+                        return Ok(end);
                     }
                 } else {
                     match self.news.news(&self.storage, &request.name) {
@@ -5945,6 +6456,291 @@ impl Spawn {
         }
     }
 
+    /// One read of a fed Claude ([`super::claude_feed`]). Nothing is written
+    /// while a turn is under way: a turn has ended once a `result` follows
+    /// the last write. Then the offer in flight, if any, is delivered if the
+    /// session's transcript shows it presented, and held otherwise; a held
+    /// offer lets nothing more in. A context past its share of the window,
+    /// or compacted, ends here, between turns. Otherwise the news not yet
+    /// delivered goes in as one event, the offer in flight. `Some` is the
+    /// feeder's end.
+    fn feed_claude(
+        &self,
+        request: &FeedRequest,
+        started: Epoch,
+        claude: &mut ClaudeFeed,
+        out: &mut dyn std::io::Write,
+    ) -> Result<Option<FeedEnd>> {
+        let (name, run) = (&request.name, request.run);
+        let turns = match claude.report.advance() {
+            Ok(turns) => turns.clone(),
+            Err(error) => {
+                eprintln!("zooid feed {name}: reading the run's report failed: {error:#}");
+                return Ok(None);
+            }
+        };
+        if !turns.idle_since(claude.written_at) {
+            return Ok(None);
+        }
+        let transcript = self.claude_session_file(&claude.session);
+        let mut held = false;
+        if let Some(offer) = self.with_inbox_state(name, run, |state| state.offer.clone())? {
+            // A failed turn is no delivery: the CLI writes the news and an
+            // API error to the transcript, and no answer. Its offer stays
+            // undelivered, and the input closes below.
+            let shown = !turns.failed
+                && match &transcript {
+                    Some(path) => {
+                        super::claude_feed::presented(path, offer.transcript_at, &offer.nonce)
+                            .unwrap_or_else(|error| {
+                                eprintln!(
+                            "zooid feed {name}: reading the session's transcript failed: {error:#}"
+                        );
+                                false
+                            })
+                    }
+                    None => false,
+                };
+            if shown {
+                self.with_inbox_state(name, run, |state| {
+                    for id in &offer.ids {
+                        if !state.shown.contains(id) {
+                            state.shown.push(*id);
+                        }
+                    }
+                    state.offer = None;
+                    state.unseen = 0;
+                })?;
+                claude.told_held = None;
+            } else if turns.failed {
+                // Not delivered, and not offered again: the input closes
+                // below, and it stays undelivered.
+            } else if !offer.ended {
+                // The CLI can write its result to stdout before the turn's
+                // lines reach the session's transcript: the next read
+                // decides, so a late file does not bring the news twice.
+                self.with_inbox_state(name, run, |state| {
+                    if let Some(offer) = state.offer.as_mut() {
+                        offer.ended = true;
+                    }
+                })?;
+                return Ok(None);
+            } else {
+                // Its turn ended, and nothing shows it was read: it is not
+                // delivered. Offered again it may come twice, which is cheap;
+                // lost, it is not. After MAX_UNSEEN_OFFERS such turns in a
+                // row the feeder holds it: a transcript it cannot read must
+                // not turn news into turns without end.
+                let unseen = self.with_inbox_state(name, run, |state| {
+                    if state.unseen < MAX_UNSEEN_OFFERS {
+                        state.unseen += 1;
+                        if state.unseen < MAX_UNSEEN_OFFERS {
+                            state.offer = None;
+                        }
+                    }
+                    state.unseen
+                })?;
+                if unseen < MAX_UNSEEN_OFFERS {
+                    eprintln!(
+                        "zooid feed {name}: the turn after news {} ended, and session {}'s \
+                         transcript does not show it presented; its {} item(s) are offered again",
+                        offer.nonce,
+                        claude.session,
+                        offer.ids.len()
+                    );
+                } else {
+                    held = true;
+                    if claude.told_held.as_deref() != Some(offer.nonce.as_str()) {
+                        eprintln!(
+                            "zooid feed {name}: {unseen} news turns in a row ended with nothing \
+                             in session {}'s transcript showing them presented; news {} and its \
+                             {} item(s) stay held, not delivered, and nothing more is written \
+                             until the transcript shows it",
+                            claude.session,
+                            offer.nonce,
+                            offer.ids.len()
+                        );
+                        claude.told_held = Some(offer.nonce.clone());
+                    }
+                }
+            }
+        }
+        if turns.failed {
+            eprintln!(
+                "zooid feed {name}: its turn ended in an error result; its input closes, so it \
+                 ends as an unfed run does"
+            );
+            return Ok(Some(FeedEnd::TurnFailed));
+        }
+        if turns.over(request.context_percent) {
+            // Running out of context is no goodbye, as for agy: the input
+            // closes after a completed turn, and the next context starts by
+            // itself once settlement reads what is recorded here
+            // ([`reached_its_limit`]).
+            // Recorded first: closed with nothing recorded, its run would
+            // settle as a plain end, and a standing zooid would rest with no
+            // next context. Nothing more is written while it is not.
+            if let Err(error) = self.record_claude_end(run, &turns, request.context_percent) {
+                eprintln!(
+                    "zooid feed {name}: recording the context's end failed: {error:#}; its \
+                     input stays open, and the next read tries again"
+                );
+                return Ok(None);
+            }
+            return Ok(Some(FeedEnd::ContextOver));
+        }
+        if held {
+            return Ok(None);
+        }
+        let items = match self.news.news(&self.storage, name) {
+            Ok(items) => items,
+            Err(error) => {
+                eprintln!("zooid feed {name}: reading news failed: {error:#}");
+                return Ok(None);
+            }
+        };
+        let new = self.undelivered(name, run, started, items)?;
+        if new.is_empty() {
+            return Ok(None);
+        }
+        let (text, count) = feed_text(name, &new);
+        let ids: Vec<Id> = new[..count].iter().map(|item| item.id).collect();
+        let nonce = format!("news {:x}", *ufoid());
+        let text = format!("[{nonce}]\n{text}");
+        let written_at = claude.report.position();
+        let transcript_at = super::claude_feed::transcript_len(transcript.as_deref());
+        self.with_inbox_state(name, run, |state| {
+            state.offer = Some(ClaudeOffer {
+                ids,
+                nonce,
+                transcript_at,
+                ended: false,
+            })
+        })?;
+        if !send_as(Provider::Claude, out, &text) {
+            eprintln!(
+                "zooid feed {name}: an event was not written whole; its {} item(s) stay \
+                 undelivered",
+                ids_text(&new[..count])
+            );
+            return Ok(Some(FeedEnd::AgentGone));
+        }
+        claude.written_at = written_at;
+        Ok(None)
+    }
+
+    /// One read of a claimed fed Claude: the node delivers, and its lookup
+    /// judges what was presented ([`super::handoff::claude_turn`]); this
+    /// feeder reads no news and settles nothing. Its turns are read from its
+    /// report, and the sidecar is stamped idle or not from them, since a fed
+    /// Claude has no Stop hook. Between turns, a failed turn or a context
+    /// past its share ends the feeder, as unclaimed. Otherwise the offer
+    /// prepared for the run, if any, goes in as one event, with where its
+    /// session's transcript stood just before: one in flight at a time, as
+    /// the sidecar holds one. `Some` is the feeder's end; the caller ends
+    /// the run's custody.
+    fn feed_claimed_claude(
+        &self,
+        request: &FeedRequest,
+        handoff: &super::handoff::Handoff,
+        claude: &mut ClaudeFeed,
+        out: &mut dyn std::io::Write,
+    ) -> Option<FeedEnd> {
+        let (name, run) = (&request.name, request.run);
+        let turns = match claude.report.advance() {
+            Ok(turns) => turns.clone(),
+            Err(error) => {
+                eprintln!("zooid feed {name}: reading the run's report failed: {error:#}");
+                return None;
+            }
+        };
+        let idle = turns.idle_since(claude.written_at);
+        if let Err(error) = handoff.stopped(run, idle) {
+            eprintln!("zooid feed {name}: stamping whether its agent is idle failed: {error:#}");
+            return None;
+        }
+        if !idle {
+            return None;
+        }
+        if turns.failed {
+            eprintln!(
+                "zooid feed {name}: its turn ended in an error result; its input closes, so it \
+                 ends as an unfed run does"
+            );
+            return Some(FeedEnd::TurnFailed);
+        }
+        if turns.over(request.context_percent) {
+            if let Err(error) = self.record_claude_end(run, &turns, request.context_percent) {
+                eprintln!(
+                    "zooid feed {name}: recording the context's end failed: {error:#}; its \
+                     input stays open, and the next read tries again"
+                );
+                return None;
+            }
+            return Some(FeedEnd::ContextOver);
+        }
+        let from = super::claude_feed::transcript_len(
+            self.claude_session_file(&claude.session).as_deref(),
+        );
+        let written_at = claude.report.position();
+        let mut gone = false;
+        match handoff.hand_off_from(run, from, |text| {
+            if send_as(Provider::Claude, out, text) {
+                Ok(())
+            } else {
+                gone = true;
+                bail!("the agent's input closed")
+            }
+        }) {
+            Ok(true) => claude.written_at = written_at,
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("zooid feed {name}: handing an offer to the agent failed: {error:#}")
+            }
+        }
+        gone.then_some(FeedEnd::AgentGone)
+    }
+
+    /// Record on `run` where a fed Claude's context ended: the last call's
+    /// context and the share of the window it was past
+    /// ([`attrs::life_occupancy`], [`attrs::life_limit`]), and a compaction
+    /// ([`TAG_COMPACTED_RUN`]). [`reached_its_limit`] reads them.
+    fn record_claude_end(
+        &self,
+        run: Id,
+        turns: &super::claude_feed::Turns,
+        percent: u8,
+    ) -> Result<()> {
+        self.record_context_end(run, turns.compacted, turns.occupancy, turns.window, percent)
+    }
+
+    fn record_context_end(
+        &self,
+        run: Id,
+        compacted: bool,
+        occupancy: u64,
+        window: Option<u64>,
+        percent: u8,
+    ) -> Result<()> {
+        let mut end = Fragment::empty();
+        if compacted {
+            end += entity! { ExclusiveId::force_ref(&run) @
+                metadata::tag: TAG_COMPACTED_RUN,
+            };
+        }
+        if let Some(window) = window {
+            let limit =
+                u64::try_from(u128::from(window) * u128::from(percent) / 100).unwrap_or(u64::MAX);
+            if occupancy > limit || compacted {
+                end += entity! { ExclusiveId::force_ref(&run) @
+                    attrs::life_occupancy: occupancy,
+                    attrs::life_limit: limit,
+                };
+            }
+        }
+        self.publish(end)
+    }
+
     /// Read the run's report for agy's `init` while the run holds custody,
     /// and tell `observe` the conversation it names. A run that continues a
     /// conversation is told only that one. True once nothing more is to be
@@ -5974,7 +6770,7 @@ impl Spawn {
             if conversation != expected {
                 eprintln!(
                     "zooid feed {name}: run {run:x} continues conversation {expected}, but its \
-                     agy named {conversation}; it is left unbound"
+                     agent named {conversation}; it is left unbound"
                 );
                 return true;
             }
@@ -6323,6 +7119,7 @@ impl Spawn {
         name: &str,
         previous: Id,
         tail: Option<Id>,
+        provider_switch: Option<super::ProviderSwitch>,
     ) -> Result<super::PreviousContext> {
         let view = self.show(name)?;
         let run = view.runs.iter().find(|context| context.id == previous);
@@ -6376,7 +7173,16 @@ impl Spawn {
             tail,
             lived,
             journal,
+            // Told only when that is why it ended: a stopped run that had
+            // already reached its limit, or ended on a provider error, is
+            // told that instead.
+            host_stopped: provider_switch.is_none()
+                && run.is_some_and(|context| {
+                    context.parent_stopped
+                        && !(ended_clean(context, local) && reached_its_limit(context).is_ok())
+                }),
             waiting,
+            provider_switch,
         })
     }
 
@@ -7024,6 +7830,11 @@ fn run_view<R: BlobStoreGet + ?Sized>(
         ),
         resident: exists!(pattern!(facts, [{ run @ metadata::tag: TAG_RESIDENT_RUN }])),
         limit_ended: exists!(pattern!(facts, [{ run @ metadata::tag: TAG_LIMIT_ENDED_RUN }])),
+        provider_error_ended: exists!(pattern!(facts, [{ run @ metadata::tag: TAG_PROVIDER_ERROR_RUN }])),
+        provider_error: texts(
+            find!(handle: TextHandle, pattern!(facts, [{ run @ attrs::provider_error: ?handle }]))
+                .collect(),
+        ),
         compacted: exists!(pattern!(facts, [{ run @ metadata::tag: TAG_COMPACTED_RUN }])),
         context_full: exists!(pattern!(facts, [{ run @ metadata::tag: TAG_CONTEXT_FULL_RUN }])),
         stopped_unexited: exists!(pattern!(
@@ -7031,6 +7842,7 @@ fn run_view<R: BlobStoreGet + ?Sized>(
             [{ run @ metadata::tag: TAG_STOPPED_UNEXITED_RUN }]
         )),
         parent_owned: exists!(pattern!(facts, [{ run @ metadata::tag: TAG_PARENT_OWNED_RUN }])),
+        parent_stopped: exists!(pattern!(facts, [{ run @ metadata::tag: TAG_PARENT_STOPPED_RUN }])),
         parent_host: find!(
             host: super::HostKey,
             pattern!(facts, [{ run @ attrs::host: ?host }])
@@ -7187,6 +7999,16 @@ pub(super) fn ids(values: &[Id]) -> String {
 
 /// How a run ended, in a few words.
 pub fn describe_end(run: &RunView) -> String {
+    let end = own_end(run);
+    if run.parent_stopped && run.ended() {
+        format!("{end}; its node stopped it on its own way down")
+    } else {
+        end
+    }
+}
+
+/// How a run's process ended, without its node's record of stopping it.
+fn own_end(run: &RunView) -> String {
     if !run.ended() {
         return "not ended".to_owned();
     }
@@ -7228,7 +8050,7 @@ pub fn describe_end(run: &RunView) -> String {
     {
         return format!("{end}, {}", super::RUNTIME_LIMIT_NOTE);
     }
-    if run.limit_ended && has_hosted_capacity_adapter(run) && is_provider_failure(run) {
+    if run.limit_ended && has_hosted_capacity_adapter(run) && hosted_end_exit(run) {
         let archive = if reached_its_limit(run).is_ok() {
             "a clean end"
         } else {
@@ -7296,6 +8118,14 @@ fn lifecycle_text(local: bool, report: Option<TextHandle>, clean: bool, at_limit
 /// is judged by its recorded context alone ([`stopped_at_its_limit`]),
 /// whatever its exit: the exit is the stop's.
 pub fn ended_clean(run: &RunView, local: bool) -> bool {
+    // A provider's error is no clean end, whatever its exit code: a fed
+    // Claude exits 0 once its feeder closes its input after the error
+    // result. Its next context goes to another provider.
+    if run.provider_error_ended
+        || (run.task_unfinished && run.provider == ["codex"] && !run.limit_ended)
+    {
+        return false;
+    }
     if run.stopped_unexited {
         return stopped_at_its_limit(run);
     }
@@ -7330,7 +8160,30 @@ pub fn ended_by_its_limit(run: &RunView) -> bool {
 /// ([`super::agy::ended_by_limit`]); this reads only what the transcript
 /// measured.
 pub fn stopped_at_its_limit(run: &RunView) -> bool {
-    run.stopped_unexited && !has_hosted_capacity_adapter(run) && reached_its_limit(run).is_ok()
+    run.stopped_unexited
+        && (!has_hosted_capacity_adapter(run)
+            || fed_hosted_end(run)
+            || (has_hosted_capacity_adapter(run) && run.limit_ended))
+        && reached_its_limit(run).is_ok()
+}
+
+/// A hosted feeder recorded its context's end before it closed the
+/// agent's input ([`Spawn::record_claude_end`]): its last call past the
+/// declared share of the window, or a compaction. Not a hosted end that
+/// settlement recorded from its terminal result (a limit or a provider's
+/// error): that end is the hosted one. The exit code plays no part.
+fn fed_hosted_end(run: &RunView) -> bool {
+    has_hosted_capacity_adapter(run)
+        && !run.limit_ended
+        && !run.provider_error_ended
+        && match (
+            run.context_occupancy.as_slice(),
+            run.context_limit.as_slice(),
+        ) {
+            ([occupancy], [limit]) => run.compacted || occupancy > limit,
+            ([], []) => run.compacted,
+            _ => false,
+        }
 }
 
 /// Whether settlement recorded the context's end. An agy context ends when
@@ -7339,10 +8192,11 @@ pub fn stopped_at_its_limit(run: &RunView) -> bool {
 /// carry an occupancy past the forecast limit then kept
 /// ([`attrs::life_occupancy`]). Claude and Codex report
 /// typed terminal errors and need an exact, nonempty predecessor archive
-/// before a successor can start.
+/// before a successor can start. A fed Claude's context ends as its feeder
+/// recorded ([`fed_hosted_end`]), and needs the same archive.
 pub fn reached_its_limit(run: &RunView) -> std::result::Result<(), String> {
     if has_hosted_capacity_adapter(run) {
-        if !run.limit_ended || !is_provider_failure(run) {
+        if !fed_hosted_end(run) && (!run.limit_ended || !hosted_end_exit(run)) {
             return Err("it recorded no hosted capacity end".to_owned());
         }
         return match (
@@ -7379,8 +8233,17 @@ fn has_hosted_capacity_adapter(run: &RunView) -> bool {
     matches!(run.provider.as_slice(), [provider] if provider == "claude" || provider == "codex")
 }
 
-fn is_provider_failure(run: &RunView) -> bool {
-    run.exit_code == [1] && run.signal.is_empty() && run.result == ["exit-code"]
+/// A hosted terminal event remains evidence after the feeder closes stdin
+/// and, if necessary, stops the process. An unrelated signal or runtime
+/// timeout is not that end. The cause still comes from the bound result
+/// (Claude) or the archived rollout (Codex), never the exit code alone.
+fn hosted_end_exit(run: &RunView) -> bool {
+    has_hosted_capacity_adapter(run)
+        && (run.stopped_unexited || (run.exit_code.len() == 1 && run.signal.is_empty()))
+        && !run
+            .result
+            .iter()
+            .any(|result| result == super::TIMEOUT_RESULT)
 }
 
 /// The agy conversation a run lives in: the one it `continued`, or the one
@@ -7416,11 +8279,85 @@ pub const NEXT_CONTEXT_WAIT: Duration = Duration::from_secs(20 * 60);
 /// contexts have not kept ending within minutes. Whether its unit is gone is
 /// not read here: settlement runs while it is still deactivating, and the
 /// waiter checks it before the launch.
+/// Why a zooid's ended context is due a fresh successor context.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NextContextCause {
+    /// Context window filled or compacted cleanly; successor keeps the same provider.
+    LimitReached,
+    /// Hosted provider ended the run on a provider-level error (quota, auth,
+    /// outage); successor switches onto another eligible provider.
+    ProviderError {
+        failed_provider: Provider,
+        reason: String,
+        excluded: Vec<Provider>,
+    },
+    /// Its own node stopped it on the node's way down
+    /// ([`TAG_PARENT_STOPPED_RUN`]): the zooid did not choose that end, so
+    /// it comes back with the node, on the same provider.
+    HostStopped,
+}
+
+fn provider_error_rollover(
+    view: &SpawnView,
+    at: usize,
+) -> Option<(Provider, String, Vec<Provider>)> {
+    let context = &view.runs[at];
+    // A hosted process its feeder stopped after its error result ended by that
+    // error: the signal is the stop's ([`hosted::its_result_stands`]).
+    let stop_only = context.stopped_unexited && has_hosted_capacity_adapter(context);
+    if !context.provider_error_ended
+        || (!context.signal.is_empty() && !stop_only)
+        || context
+            .result
+            .iter()
+            .any(|result| result == super::TIMEOUT_RESULT)
+    {
+        return None;
+    }
+    let [provider_name] = context.provider.as_slice() else {
+        return None;
+    };
+    let failed_provider = Provider::parse(provider_name).ok()?;
+    if !matches!(
+        failed_provider,
+        Provider::Claude | Provider::Codex | Provider::Agy
+    ) {
+        return None;
+    }
+    let reason = context
+        .provider_error
+        .first()
+        .cloned()
+        .unwrap_or_else(|| format!("{} provider error", failed_provider.name()));
+    let mut excluded = vec![failed_provider];
+    for earlier in view.runs[..at].iter().rev() {
+        if !earlier.provider_error_ended {
+            break;
+        }
+        if let [name] = earlier.provider.as_slice() {
+            if let Ok(p) = Provider::parse(name) {
+                if !excluded.contains(&p) {
+                    excluded.push(p);
+                }
+            }
+        }
+    }
+    Some((failed_provider, reason, excluded))
+}
+
 pub fn next_context_due(
     view: &SpawnView,
     run: Id,
     host: HostKey,
 ) -> std::result::Result<&RunView, String> {
+    next_context_due_with_cause(view, run, host).map(|(context, _)| context)
+}
+
+pub fn next_context_due_with_cause(
+    view: &SpawnView,
+    run: Id,
+    host: HostKey,
+) -> std::result::Result<(&RunView, NextContextCause), String> {
     let Some(at) = view.runs.iter().position(|context| context.id == run) else {
         return Err(format!("run {run:x} is not one of {}'s", view.name));
     };
@@ -7433,23 +8370,55 @@ pub fn next_context_due(
     }
     // A node-owned run's end is clean only as its parent reaped it: a run
     // finished as lost or never started has neither code nor signal, and
-    // no tag it carries makes that a clean end.
-    if context.parent_owned && context.exit_code.is_empty() && context.signal.is_empty() {
+    // no tag it carries makes that a clean end. Its node's record that it
+    // stopped the run on its own way down is the one exception: the node saw
+    // what ended it, so the run comes back, though how its process ended
+    // stays unknown ([`TAG_PARENT_STOPPED_RUN`]).
+    if context.parent_owned
+        && context.exit_code.is_empty()
+        && context.signal.is_empty()
+        && !context.parent_stopped
+    {
         return Err(format!(
             "its node never reaped it ({})",
             describe_end(context)
         ));
     }
-    if !ended_clean(
-        context,
-        context.provider.iter().any(|p| p == Provider::Local.name()),
-    ) {
+    let is_local = context.provider.iter().any(|p| p == Provider::Local.name());
+    // The context's own end decides first: at its limit, or on a provider
+    // error. Only a run that ended neither way and whose node recorded
+    // stopping it comes back because its host stopped it; the exit is then
+    // the stop's (0 for an agent whose input closed, a signal past the
+    // grace, nothing for one lost mid-shutdown) and says nothing more.
+    let limit = ended_clean(context, is_local).then(|| reached_its_limit(context));
+    let cause = if let Some(Ok(())) = limit {
+        NextContextCause::LimitReached
+    } else if let Some((failed_provider, reason, excluded)) = provider_error_rollover(view, at) {
+        if excluded.len() >= 3 {
+            let tried = excluded
+                .iter()
+                .map(|p| p.name())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "every eligible hosted provider failed in succession ({tried})"
+            ));
+        }
+        NextContextCause::ProviderError {
+            failed_provider,
+            reason,
+            excluded,
+        }
+    } else if context.parent_stopped {
+        NextContextCause::HostStopped
+    } else if let Some(Err(why)) = limit {
+        return Err(why);
+    } else {
         return Err(format!(
             "it did not end cleanly ({})",
             describe_end(context)
         ));
-    }
-    reached_its_limit(context)?;
+    };
     match view.declared.heads.as_slice() {
         [] => {}
         [head] => match head.single_place() {
@@ -7498,7 +8467,7 @@ pub fn next_context_due(
             QUICK_CONTEXT.as_secs() / 60
         ));
     }
-    Ok(context)
+    Ok((context, cause))
 }
 
 /// Whether a context that lasted `seconds` counts toward [`QUICK_CONTEXTS`].
@@ -7971,10 +8940,13 @@ fn show_run(out: &mut String, name: &str, run: &RunView, whole: bool) {
     }
 }
 
+mod codex;
 pub mod parent;
 
 #[cfg(test)]
 mod tests {
+    mod fed_claude;
+    mod fed_codex;
     mod hosted_rollover;
     mod occurrences;
     mod parented;
@@ -8141,6 +9113,7 @@ mod tests {
             agy_model: None,
             agy_token: Some(agy_token),
             agy_window: super::super::agy::DEFAULT_WINDOW,
+            claude_context_percent: super::super::claude_feed::DEFAULT_CONTEXT_PERCENT,
             real_home: real_home.clone(),
             secrets: "secrets".to_owned(),
             colony_env: Some(env),
@@ -8150,6 +9123,7 @@ mod tests {
             memory_max: "24G".to_owned(),
             spawn: "zooid".to_owned(),
             faculties: PathBuf::from("faculties"),
+            hosted_mcp: None,
             local: None,
             local_max_runtime: None,
             local_memory_max: None,
@@ -9186,6 +10160,7 @@ mod tests {
             realising: None,
             first_only: false,
             occurrence: None,
+            provider_switch: None,
         };
         let next = spawn.run(&request).unwrap();
         assert_eq!(next.name, first.name);
@@ -9214,6 +10189,8 @@ mod tests {
             lived: context_span(&spawn.show(&first.name).unwrap(), first.run),
             journal: super::super::JournalStop::None,
             waiting: super::super::Waiting::Messages(Vec::new()),
+            provider_switch: None,
+            host_stopped: false,
         };
         assert_eq!(
             brief,
@@ -9342,6 +10319,7 @@ mod tests {
             realising: None,
             first_only: false,
             occurrence: None,
+            provider_switch: None,
         };
         let next = spawn.run(&request).unwrap();
         assert_eq!(newest_run(&spawn, &next).predecessor_end, [tail]);
@@ -9875,9 +10853,10 @@ mod tests {
         let f = fixture_rendering(renderer);
         let brief = "Plain brief.";
         let launched = f.spawn.run(&f.request(brief)).unwrap();
+        // A Claude zooid no node parents is fed: its news comes between turns.
         let expected = super::super::assemble_prompt(
             &format!("STUB-WAKE about {brief}"),
-            &super::super::preamble(&launched.name, "agent-cc", false, false, false, None),
+            &super::super::preamble(&launched.name, "agent-cc", false, true, false, None),
             brief,
         );
         assert_eq!(prompt_of(&f, 0), expected);
@@ -9909,12 +10888,26 @@ mod tests {
         assert!(cover.reduction.is_none());
         assert_eq!(cover.headroom, Some(cover::HEADROOM));
         assert_eq!(cover.calibration.as_ref().unwrap().n, Some(138));
-        let prompt = prompt_of(&f, 0);
-        assert!(prompt.contains(&"b".repeat(270_000)));
+        let wake_text = wake_of(&f, &launched.name);
+        assert!(wake_text.contains(&"b".repeat(270_000)));
         assert_eq!(
             cover.estimate,
             Some(cover::estimate_tokens(
-                prompt.chars().count(),
+                cover.cover_chars
+                    + super::super::assemble_prompt(
+                        "",
+                        &super::super::preamble(
+                            &launched.name,
+                            "agent-cc",
+                            false,
+                            true,
+                            false,
+                            None
+                        ),
+                        "Sized brief."
+                    )
+                    .chars()
+                    .count(),
                 2.423,
                 cover::CLAUDE_OVERHEAD_TOKENS
             ))
@@ -9928,6 +10921,22 @@ mod tests {
             "{}",
             cover.summary
         );
+    }
+
+    fn wake_of(f: &Fixture, name: &str) -> String {
+        let dir = f.spawn.launch.wake_dir(name);
+        if dir.is_dir() {
+            let mut entries: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            entries.sort();
+            return entries
+                .into_iter()
+                .map(|path| std::fs::read_to_string(path).unwrap())
+                .collect();
+        }
+        std::fs::read_to_string(f.spawn.launch.file(name, "prompt")).unwrap()
     }
 
     #[test]
@@ -9948,7 +10957,7 @@ mod tests {
             "{}",
             cover.summary
         );
-        assert!(prompt_of(&f, 0).contains(&"b".repeat(600_000)));
+        assert!(wake_of(&f, &launched.name).contains(&"b".repeat(600_000)));
     }
 
     #[test]
@@ -9971,9 +10980,9 @@ mod tests {
         assert!(reduction.contains("rendered once more"), "{reduction}");
         assert!(!reduction.contains("launched anyway"), "{reduction}");
         // One cover reaches the zooid: the second render's.
-        let prompt = prompt_of(&f, 0);
-        assert!(prompt.contains(&format!("{}b", "m".repeat(calls[2]))));
-        assert!(!prompt.contains(&"m".repeat(calls[2] + 1)));
+        let wake = wake_of(&f, &launched.name);
+        assert!(wake.contains(&format!("{}b", "m".repeat(calls[2]))));
+        assert!(!wake.contains(&"m".repeat(calls[2] + 1)));
         assert_eq!(f.launcher.started.lock().unwrap().len(), 1);
     }
 
@@ -10964,7 +11973,7 @@ mod tests {
             "{script}"
         );
         assert!(script.contains("--strict-mcp-config"));
-        assert!(script.contains("--output-format json < "));
+        assert!(script.contains("--output-format stream-json < <("));
     }
 
     #[test]
@@ -11020,59 +12029,6 @@ mod tests {
         assert_eq!(run.model, ["claude-opus-5-5"]);
         assert!(run.model_unset.is_empty());
         assert_eq!(launched.model.as_deref(), Some("claude-opus-5-5"));
-    }
-
-    #[test]
-    fn a_claude_zooid_gets_inbox_hooks_through_its_own_settings_file() {
-        let f = fixture();
-        let launched = f.spawn.run(&f.request("Hooked task.")).unwrap();
-        let script = f.script(0);
-        let unit = f.launcher.started.lock().unwrap()[0].clone();
-        let settings = f
-            .directory
-            .path()
-            .join("state")
-            .join(format!("{}.settings.json", launched.name));
-        assert!(
-            script.contains(&format!(
-                "--mcp-config {} --settings {} --output-format json",
-                f.directory
-                    .path()
-                    .join("state")
-                    .join(format!("{}.mcp.json", launched.name))
-                    .display(),
-                settings.display()
-            )),
-            "{script}"
-        );
-        let parsed: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
-        let hook = |kind: &str, timeout: u64| {
-            serde_json::json!([{"hooks": [{
-                "type": "command",
-                "command": format!("/bin/bash {} inbox {kind}", unit.script.display()),
-                "timeout": timeout,
-            }]}])
-        };
-        assert_eq!(
-            parsed,
-            serde_json::json!({"hooks": {
-                "Stop": hook("stop", INBOX_STOP_TIMEOUT_SECS),
-                "PostToolUse": hook("post", INBOX_POST_TIMEOUT_SECS),
-            }})
-        );
-        // The script answers them through `zooid inbox`, for this run, in the
-        // CLI's environment and before the agent's own exports.
-        let inbox = script
-            .find(&format!(
-                "if [ \"${{1:-}}\" = inbox ]; then exec zooid inbox {} --run {:x} --hook \"${{2:-}}\" 2>> {}; fi\n",
-                launched.name,
-                launched.run,
-                unit.log.display()
-            ))
-            .unwrap_or_else(|| panic!("{script}"));
-        assert!(script.find(&format!("PERSONA={}", launched.name)).unwrap() < inbox);
-        assert!(inbox < script.find("exec /fake/claude").unwrap());
     }
 
     fn hook(
@@ -14113,7 +15069,7 @@ mod tests {
         for (case, error, over, exit) in [
             (
                 "other-error",
-                "quota exhausted",
+                "tool execution crashed",
                 true,
                 Exit::from_systemd("exited", "3", "exit-code"),
             ),
@@ -14126,15 +15082,6 @@ mod tests {
             (
                 "not-over",
                 "zooid context limit: this context ends here",
-                false,
-                Exit::from_systemd("exited", "3", "exit-code"),
-            ),
-            // Fixture (d) at settlement: a transport error agy gave up on
-            // (146 retried ones on sky) ends nothing.
-            (
-                "capacity",
-                "API error (attempt 5): transport error (Unavailable, HTTP 503): No capacity \
-                 available for model gemini-4-neon-high on the server",
                 false,
                 Exit::from_systemd("exited", "3", "exit-code"),
             ),
@@ -14155,6 +15102,7 @@ mod tests {
             settle_as(&f, &first, exit).unwrap();
             let run = newest_run(&f.spawn, &first);
             assert!(!ended_clean(&run, false), "{case}: {}", describe_end(&run));
+            assert!(!run.provider_error_ended, "{case}: {run:?}");
             if !over {
                 assert!(
                     !run.compacted && !run.context_full && !run.limit_ended,
@@ -14164,6 +15112,38 @@ mod tests {
             assert!(f.launcher.waiters.lock().unwrap().is_empty(), "{case}");
             assert!(next(&f, &name, first.run).is_err(), "{case}");
             assert_eq!(f.launcher.started.lock().unwrap().len(), 1, "{case}");
+        }
+
+        // Agy provider errors (quota exhausted, HTTP 503 Unavailable) stay
+        // unclean and non-limit ends, and arm provider-error rollover instead.
+        for (case, error) in [
+            ("quota-exhausted", "quota exhausted"),
+            (
+                "capacity-503",
+                "API error (attempt 5): transport error (Unavailable, HTTP 503): No capacity \
+                 available for model gemini-4-neon-high on the server",
+            ),
+        ] {
+            let f = fixture();
+            let name = format!("{case}-test");
+            let first = agy_at_limit_without_result(&f, &name);
+            agy_transcript(
+                &agy_home_of(&f, &name),
+                "c-1",
+                &[agy_line(0, 0), agy_line(1, 50_000)],
+                "",
+            );
+            std::fs::write(&first.report, hook_ended(error)).unwrap();
+            set_unit(&f, "inactive");
+            settle_as(&f, &first, Exit::from_systemd("exited", "3", "exit-code")).unwrap();
+            let run = newest_run(&f.spawn, &first);
+            assert!(!ended_clean(&run, false), "{case}: {}", describe_end(&run));
+            assert!(
+                !run.compacted && !run.context_full && !run.limit_ended,
+                "{case}: {run:?}"
+            );
+            assert!(run.provider_error_ended, "{case}: {run:?}");
+            assert_eq!(f.launcher.waiters.lock().unwrap().len(), 1, "{case}");
         }
     }
 
@@ -14696,6 +15676,8 @@ mod tests {
                     interval: Duration::from_millis(1),
                     rounds: Some(rounds),
                     claimed: false,
+                    provider: Provider::Agy,
+                    context_percent: super::super::claude_feed::DEFAULT_CONTEXT_PERCENT,
                 },
                 &mut out,
             )
@@ -14802,6 +15784,8 @@ mod tests {
                         interval: Duration::from_millis(1),
                         rounds: Some(rounds),
                         claimed: true,
+                        provider: Provider::Agy,
+                        context_percent: super::super::claude_feed::DEFAULT_CONTEXT_PERCENT,
                     },
                     &mut out,
                 )
@@ -14907,6 +15891,8 @@ mod tests {
                     interval: Duration::from_millis(1),
                     rounds: Some(rounds),
                     claimed: true,
+                    provider: Provider::Agy,
+                    context_percent: super::super::claude_feed::DEFAULT_CONTEXT_PERCENT,
                 },
                 &mut Vec::new(),
                 &stop,
@@ -14946,6 +15932,8 @@ mod tests {
                             interval: Duration::from_millis(5),
                             rounds: None,
                             claimed: true,
+                            provider: Provider::Agy,
+                            context_percent: super::super::claude_feed::DEFAULT_CONTEXT_PERCENT,
                         },
                         &mut Vec::new(),
                         &stopping,
@@ -15161,6 +16149,8 @@ mod tests {
             interval: Duration::from_millis(1),
             rounds: Some(2),
             claimed: true,
+            provider: Provider::Agy,
+            context_percent: super::super::claude_feed::DEFAULT_CONTEXT_PERCENT,
         };
         let mut out = Vec::new();
         assert_eq!(f.spawn.feed(&request, &mut out).unwrap(), FeedEnd::Rounds);
@@ -15272,6 +16262,8 @@ mod tests {
                     interval: Duration::from_millis(1),
                     rounds: None,
                     claimed: false,
+                    provider: Provider::Agy,
+                    context_percent: super::super::claude_feed::DEFAULT_CONTEXT_PERCENT,
                 },
                 &mut Closed,
             )
@@ -15730,6 +16722,8 @@ mod tests {
                     interval: Duration::from_millis(1),
                     rounds: Some(1),
                     claimed: false,
+                    provider: Provider::Agy,
+                    context_percent: super::super::claude_feed::DEFAULT_CONTEXT_PERCENT,
                 },
                 out,
             )
@@ -15903,6 +16897,8 @@ mod tests {
                     interval: Duration::from_millis(20),
                     rounds: Some(500),
                     claimed: false,
+                    provider: Provider::Agy,
+                    context_percent: super::super::claude_feed::DEFAULT_CONTEXT_PERCENT,
                 },
                 &mut out,
             )
@@ -16038,6 +17034,69 @@ mod tests {
             "{:?}",
             run.archive_outcome
         );
+    }
+
+    /// The report of a fed Claude start (session 18cb98ae, 12 Dec 2026),
+    /// which died before its first turn: the two SessionStart hook
+    /// events, as its stream-json stdout held them.
+    fn hook_only_report(session: &str) -> String {
+        format!(
+            "{}\n{}\n",
+            format_args!(
+                r#"{{"type":"system","subtype":"hook_started","hook_id":"h1","hook_name":"SessionStart:startup","hook_event":"SessionStart","uuid":"e1","session_id":"{session}","written_at":"2026-12-12T13:42:10Z"}}"#
+            ),
+            format_args!(
+                r#"{{"type":"system","subtype":"hook_response","hook_id":"h1","hook_name":"SessionStart:startup","hook_event":"SessionStart","output":"","stdout":"","stderr":"","exit_code":0,"outcome":"success","uuid":"e2","session_id":"{session}","written_at":"2026-12-12T13:42:21Z"}}"#
+            ),
+        )
+    }
+
+    /// A fed Claude start (session 18cb98ae, 12 Dec 2026) died before
+    /// its first turn: its report held only hook events, and claude wrote no
+    /// transcript. System events are no reply, so the context is
+    /// affirmatively empty and the next one may start, instead of waiting
+    /// for a transcript that never existed.
+    #[test]
+    fn a_claude_report_of_only_hook_events_is_no_reply_and_an_empty_context() {
+        let f = fixture();
+        let launched = f.spawn.run(&f.request("Claude, hooks only.")).unwrap();
+        let session = claude_session_in_script(&f, &launched).unwrap();
+        std::fs::write(&launched.report, hook_only_report(&session)).unwrap();
+        let _ = f.settle(&launched.name, &launched);
+        let run = f.spawn.show(&launched.name).unwrap().runs[0].clone();
+        assert_eq!(run.report_text, None);
+        assert_eq!(run.archive_imported, [0], "{:?}", run.archive_outcome);
+        assert!(run.settle_failure.is_empty(), "{:?}", run.settle_failure);
+        let person = f.persona(&launched.name).unwrap().person;
+        assert_eq!(f.spawn.previous_context_archived(person), Ok(()));
+    }
+
+    /// 18cb98ae itself was settled before that: its hook lines are stored as
+    /// its report. Settling it again judges the stored text the same way,
+    /// so the run is recorded empty and the next context may start.
+    #[test]
+    fn a_stored_claude_report_of_only_hook_events_is_empty_when_settled_again() {
+        let f = fixture();
+        let launched = f.spawn.run(&f.request("Claude, hooks stored.")).unwrap();
+        let session = claude_session_in_script(&f, &launched).unwrap();
+        // The end an earlier settlement recorded, with the hook lines as the
+        // run's report.
+        let (fragment, _) = super::super::settlement_fragment(
+            launched.run,
+            crate::clock::point_now().unwrap(),
+            &Exit::from_systemd("exited", "0", "success"),
+            Some(&hook_only_report(&session)),
+            None,
+            &super::super::Reported::default(),
+        );
+        f.spawn.publish(fragment).unwrap();
+        let _ = f.settle(&launched.name, &launched);
+        let run = f.spawn.show(&launched.name).unwrap().runs[0].clone();
+        assert!(run.report_text.is_some());
+        assert_eq!(run.archive_imported, [0], "{:?}", run.archive_outcome);
+        assert!(run.settle_failure.is_empty(), "{:?}", run.settle_failure);
+        let person = f.persona(&launched.name).unwrap().person;
+        assert_eq!(f.spawn.previous_context_archived(person), Ok(()));
     }
 
     /// A run that recorded no session (one launched before spawn chose
@@ -16693,5 +17752,66 @@ mod tests {
             view.briefed.current_text.as_deref(),
             Some("Race task, joined.")
         );
+    }
+
+    #[test]
+    fn hosted_mcp_emits_per_run_bridge_and_refuses_invalid_config_without_fallback() {
+        let f = fixture();
+        let bridge = f.directory.path().join("bin").join("erlkonig-bridge");
+        std::fs::write(&bridge, "#!/bin/sh\nexit 0\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&bridge).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&bridge, perms).unwrap();
+        }
+        let cred_dir = f.directory.path().join("hosted-mcp");
+        let url = "http://127.0.0.1:41234/".to_owned();
+
+        // Invalid hosted MCP (non-loopback URL or non-executable bridge) fails closed
+        // before commit and NEVER falls back to standalone `faculties mcp`.
+        let bad_url = f.relaunch(|launch| {
+            launch.hosted_mcp = Some(HostedMcp {
+                program: bridge.clone(),
+                url: "http://10.0.0.1:41234/".to_owned(),
+                credential_dir: cred_dir.clone(),
+            });
+        });
+        assert!(bad_url.run(&f.request("Bad URL.")).is_err());
+        assert!(f.launcher.started.lock().unwrap().is_empty());
+
+        let bad_bin = f.relaunch(|launch| {
+            launch.hosted_mcp = Some(HostedMcp {
+                program: f.directory.path().join("no-such-erlkonig"),
+                url: url.clone(),
+                credential_dir: cred_dir.clone(),
+            });
+        });
+        assert!(bad_bin.run(&f.request("Bad bridge.")).is_err());
+        assert!(f.launcher.started.lock().unwrap().is_empty());
+
+        // Valid HostedMcp emits exact per-run credential path and zero standalone faculties mcp.
+        let hosted = f.relaunch(|launch| {
+            launch.faculties = PathBuf::from("/nonexistent/must-not-fallback");
+            launch.hosted_mcp = Some(HostedMcp {
+                program: bridge.clone(),
+                url: url.clone(),
+                credential_dir: cred_dir.clone(),
+            });
+        });
+        let launched = hosted.run(&f.request("Hosted MCP task.")).unwrap();
+        let script = f.script(0);
+        let unit = &f.launcher.started.lock().unwrap()[0];
+        let expected_cred = cred_dir.join(format!("{}-{:x}.mcp-token", launched.name, launched.run));
+        let expected_line = format!(
+            "if [ \"${{1:-}}\" = mcp ]; then exec {} mcp-stdio --credential {} --url {} 2>> {}; fi\n",
+            bridge.display(),
+            expected_cred.display(),
+            url,
+            unit.log.display(),
+        );
+        assert!(script.contains(&expected_line), "missing hosted mcp line:\n{script}");
+        assert!(!script.contains("faculties mcp"), "must not fall back to standalone faculties mcp:\n{script}");
+        assert!(!script.contains("--data-dir"), "hosted bridge must never pass --data-dir:\n{script}");
     }
 }

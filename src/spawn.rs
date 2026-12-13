@@ -14,7 +14,9 @@
 //! that touches the pile, Relations, Message or systemd is in [`operations`].
 
 pub mod agy;
+pub mod claude_feed;
 pub mod cli;
+pub mod codex_feed;
 pub mod colony;
 pub mod continuation;
 pub mod cover;
@@ -30,8 +32,8 @@ pub mod rebrief;
 pub mod wake_files;
 
 pub use colony::{
-    colony_view, render_colony, ColonyOptions, ColonyRole, ColonyRoles, ColonyView, Evidence,
-    ParentSource, ParentView,
+    colony_view, render_colony, render_colony_with, ColonyOptions, ColonyRole, ColonyRoles,
+    ColonyView, Evidence, ParentSource, ParentView,
 };
 pub use declaration::{
     placed, workdir_root, Declaration, DeclareRequest, DeclareWish, Declared, DeclaredZooid,
@@ -44,7 +46,7 @@ pub use operations::parent::{
 };
 pub use operations::{
     choose_provider, context_span, inbox_failure, next_context_due, AgentEnd, AgentWatch,
-    CoverWish, FeedEnd, FeedRequest, GoalRequest, InboxAnswer, InboxHook, InboxRequest,
+    CoverWish, FeedEnd, FeedRequest, GoalRequest, HostedMcp, InboxAnswer, InboxHook, InboxRequest,
     LaunchConfig, Launched, Launcher, LibraryRenderer, NewsItem, NewsSource, NextContext,
     OrientNews, Provider, Renderer, RequestView, RunRequest, RunView, SettleRequest, Settled,
     Spawn, SpawnView, SystemdLauncher, UnitSpec, WaiterSpec, ZooidWish,
@@ -444,6 +446,10 @@ pub struct Reported {
     /// agy's own result reported the context full, or its compaction failed
     /// ([`agy::result_context_full`]).
     pub context_full: bool,
+    /// agy's own result reported a provider-level error (quota, auth, outage)
+    /// ([`agy::result_provider_error`]). Not an annotation in `settlement_fragment`;
+    /// settlement writes `TAG_PROVIDER_ERROR_RUN` and `attrs::provider_error`.
+    pub provider_error: Option<String>,
 }
 
 /// The end of a run, annotating the run itself. `report` is a hosted run's
@@ -487,6 +493,7 @@ pub fn settlement_fragment(
         usage: None,
         limit_marker: false,
         context_full: false,
+        provider_error: None,
         ..reported.clone()
     };
     if annotated != Reported::default() {
@@ -572,6 +579,15 @@ pub fn preamble(
     text
 }
 
+/// Why a next context switched providers after a provider-level error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderSwitch {
+    pub from_provider: String,
+    pub error_reason: String,
+    pub to_provider: String,
+    pub choice_reason: String,
+}
+
 /// The context a zooid's next context follows: its run, the conversation the run
 /// recorded as the archive locates it (`session/<id>`, or `zooid/<name>` for
 /// a native context), where a native context's own history ended, when it lived,
@@ -592,6 +608,12 @@ pub struct PreviousContext {
     /// this context started: told first, since a predecessor may have received
     /// them and ended before it could handle them.
     pub waiting: Waiting,
+    /// Present when this context rolled over onto another provider because the
+    /// predecessor ended on a provider error rather than at its context limit.
+    pub provider_switch: Option<ProviderSwitch>,
+    /// The predecessor's own node stopped it on the node's way down: it did
+    /// not end at its limit, and the zooid did not choose that end.
+    pub host_stopped: bool,
 }
 
 /// Messages sent to a zooid that it has not acknowledged, oldest first, as a
@@ -665,11 +687,29 @@ fn utc(tai_ns: i128) -> String {
 /// there on demand, and the next context decides how much of it it needs (JP,
 /// 30 Nov 2026), or goes straight on with its work.
 pub fn previous_context_text(previous: &PreviousContext) -> String {
-    let mut text = format!(
-        "## Your previous context\n\nThis context follows your previous one, run {:x}, which ended at \
-         its limit. ",
-        previous.run
-    );
+    let mut text = match &previous.provider_switch {
+        Some(switch) => format!(
+            "## Your previous context\n\nThis context follows your previous one, run {:x}, which \
+             ended on a provider error on {} ({}), so spawn switched you to {} ({}). ",
+            previous.run,
+            switch.from_provider,
+            switch.error_reason,
+            switch.to_provider,
+            switch.choice_reason
+        ),
+        None if previous.host_stopped => format!(
+            "## Your previous context\n\nThis context follows your previous one, run {:x}, which \
+             did not end at its limit: your host stopped it when its node shut down, and you did \
+             not choose that end. Anything you had begun may be unfinished, and a tool call you \
+             made then may or may not have taken effect, so check before you repeat it. ",
+            previous.run
+        ),
+        None => format!(
+            "## Your previous context\n\nThis context follows your previous one, run {:x}, which \
+             ended at its limit. ",
+            previous.run
+        ),
+    };
     if let Some((from, to)) = previous.lived {
         text.push_str(&format!("It lived from {} to {}. ", utc(from), utc(to)));
     }
@@ -847,14 +887,27 @@ pub fn assemble_brief(preamble: &str, brief: &str) -> String {
 
 /// An agy zooid's first input when it continues its own conversation: the
 /// conversation already holds its wake, who it is and the brief, so only
-/// what is new is said. Nothing it did before is repeated for it.
-pub fn agy_resume_prompt(name: &str, spawner: &str, conversation: &str) -> String {
+/// what is new is said, including why its previous run ended when its own
+/// node stopped it ([`PreviousContext::host_stopped`]). Nothing it did
+/// before is repeated for it.
+pub fn agy_resume_prompt(
+    name: &str,
+    spawner: &str,
+    conversation: &str,
+    previous: Option<&PreviousContext>,
+) -> String {
+    let ended = if previous.is_some_and(|previous| previous.host_stopped) {
+        "Your previous run did not end by itself: your host stopped it when its node shut \
+         down, and you did not choose that end"
+    } else {
+        "Your previous run ended"
+    };
     format!(
         "You are {name} again, started once more by {spawner} with the same brief. This is \
          your own conversation {conversation}, continued: your wake, the brief and everything \
-         you did are above. Your previous run ended; anything you had begun may be unfinished, \
-         and a tool call you made then may or may not have taken effect, so check before you \
-         repeat it. `orient_poll` (persona {name}, peek true) reads your inbox.\n"
+         you did are above. {ended}; anything you had begun may be unfinished, and a tool call \
+         you made then may or may not have taken effect, so check before you repeat it. \
+         `orient_poll` (persona {name}, peek true) reads your inbox.\n"
     )
 }
 
@@ -1078,6 +1131,9 @@ pub struct ScriptFacts<'a> {
     /// (the prompt, then news between turns) through a pipe instead of from
     /// the prompt file. The feeder runs with the real home.
     pub feed: bool,
+    /// Words the feeder is given after its run and agent (`--provider
+    /// claude`, its context's share), each quoted.
+    pub feed_args: &'a [String],
     /// The node that parents the run holds the agent's input
     /// ([`operations::LaunchConfig::parent_owned`]): a fed agent reads the
     /// script's own stdin, which the node drives, instead of a feeder the
@@ -1087,6 +1143,9 @@ pub struct ScriptFacts<'a> {
     /// by this string (for agy's `--print=`), instead of redirecting it on
     /// stdin. Stdin is bound to `/dev/null`.
     pub prompt_arg: Option<&'a str>,
+    /// Hosted MCP bridge (`(erlkonig_program, per_run_credential_path, loopback_url)`).
+    /// When `Some`, `mcp` execs the bridge instead of standalone `faculties mcp`.
+    pub hosted_mcp: Option<(&'a str, &'a str, &'a str)>,
 }
 
 /// The unit's script. Run without arguments it is the zooid: the agent on
@@ -1174,11 +1233,20 @@ pub fn unit_script(facts: &ScriptFacts<'_>) -> String {
         facts.run,
         q(facts.log)
     ));
-    script.push_str(&format!(
-        "if [ \"${{1:-}}\" = mcp ]; then exec {} mcp 2>> {}; fi\n",
-        q(facts.faculties),
-        q(facts.log)
-    ));
+    match facts.hosted_mcp {
+        Some((program, credential, url)) => script.push_str(&format!(
+            "if [ \"${{1:-}}\" = mcp ]; then exec {} mcp-stdio --credential {} --url {} 2>> {}; fi\n",
+            q(program),
+            q(credential),
+            q(url),
+            q(facts.log)
+        )),
+        None => script.push_str(&format!(
+            "if [ \"${{1:-}}\" = mcp ]; then exec {} mcp 2>> {}; fi\n",
+            q(facts.faculties),
+            q(facts.log)
+        )),
+    }
     for (variable, value) in facts.agent_env {
         script.push_str(&format!("export {}={}\n", variable, q(value)));
     }
@@ -1226,8 +1294,13 @@ pub fn unit_script(facts: &ScriptFacts<'_>) -> String {
         } else {
             String::new()
         };
+        let feed_args: String = facts
+            .feed_args
+            .iter()
+            .map(|word| format!(" {}", q(word)))
+            .collect();
         script.push_str(&format!(
-            "exec {agent} < <({home}exec {} feed {} --run {:x} --agent $$ 2>> {}){report}\n",
+            "exec {agent} < <({home}exec {} feed {} --run {:x} --agent $${feed_args} 2>> {}){report}\n",
             q(facts.spawn),
             q(facts.name),
             facts.run,
@@ -1417,6 +1490,8 @@ mod tests {
             lived: None,
             journal: JournalStop::None,
             waiting: Waiting::Messages(Vec::new()),
+            provider_switch: None,
+            host_stopped: false,
         };
         let next = preamble("lusab-babad", "tutor", false, true, true, Some(&previous));
         assert!(
@@ -1477,6 +1552,8 @@ mod tests {
             lived: None,
             journal: JournalStop::None,
             waiting: Waiting::Messages(messages.clone()),
+            provider_switch: None,
+            host_stopped: false,
         };
         let text = previous_context_text(&previous);
         let pending = text
@@ -1522,6 +1599,37 @@ mod tests {
     /// never how to behave (JP, 3 Dec 2026: no hardcoded instructions,
     /// "especially none that make you tool shaped"). Where an instruction
     /// carried a fact, the fact stays.
+    /// A context its own node stopped on the node's way down is told that,
+    /// not that it ended at its limit: it did not choose that end.
+    #[test]
+    fn a_context_after_its_host_stopped_the_previous_one_is_told_so() {
+        let stopped = PreviousContext {
+            name: "lusab-babad".to_owned(),
+            run: Id::new([7; 16]).unwrap(),
+            locators: vec!["session/c-1".to_owned()],
+            tail: None,
+            lived: None,
+            journal: JournalStop::None,
+            waiting: Waiting::Messages(Vec::new()),
+            provider_switch: None,
+            host_stopped: true,
+        };
+        let text = previous_context_text(&stopped);
+        assert!(text.contains("your host stopped it"), "{text}");
+        assert!(text.contains("did not choose"), "{text}");
+        assert!(!text.contains("ended at its limit"), "{text}");
+        let limit = previous_context_text(&PreviousContext {
+            host_stopped: false,
+            ..stopped.clone()
+        });
+        assert!(limit.contains("ended at its limit"), "{limit}");
+        assert!(!limit.contains("your host stopped it"), "{limit}");
+        let continued = agy_resume_prompt("lusab-babad", "tutor", "c-1", Some(&stopped));
+        assert!(continued.contains("your host stopped it"), "{continued}");
+        let ended = agy_resume_prompt("lusab-babad", "tutor", "c-1", None);
+        assert!(!ended.contains("your host stopped it"), "{ended}");
+    }
+
     #[test]
     fn what_a_zooid_wakes_into_states_facts_not_instructions() {
         let instructions = [
@@ -1545,6 +1653,8 @@ mod tests {
                 "agent-cc",
                 "hello",
             )]),
+            provider_switch: None,
+            host_stopped: false,
         };
         let unknown = PreviousContext {
             waiting: Waiting::Unknown("store closed".to_owned()),
@@ -1565,7 +1675,7 @@ mod tests {
                 }
             }
         }
-        texts.push(agy_resume_prompt("lusab-babad", "tutor", "c-1"));
+        texts.push(agy_resume_prompt("lusab-babad", "tutor", "c-1", None));
         for text in &texts {
             for instruction in instructions {
                 assert!(!text.contains(instruction), "{instruction}: {text}");
@@ -1591,7 +1701,7 @@ mod tests {
             unread.contains("`orient_poll` (persona lusab-babad, peek true) reads it"),
             "{unread}"
         );
-        let resumed = agy_resume_prompt("lusab-babad", "tutor", "c-1");
+        let resumed = agy_resume_prompt("lusab-babad", "tutor", "c-1", None);
         assert!(
             resumed.contains("`orient_poll` (persona lusab-babad, peek true) reads your inbox"),
             "{resumed}"
@@ -1798,8 +1908,10 @@ mod tests {
             faculties: "/b/faculties",
             home: None,
             feed: false,
+            feed_args: &[],
             parent_input: false,
             prompt_arg: None,
+            hosted_mcp: None,
         });
         assert!(script.contains("set -a; . /c/colony.env || exit 78; set +a\n"));
         assert!(script.contains("PERSONA=lusab-babad"));
@@ -1886,8 +1998,10 @@ mod tests {
             faculties: "/b/faculties",
             home: None,
             feed: false,
+            feed_args: &[],
             parent_input: false,
             prompt_arg: None,
+            hosted_mcp: None,
         });
         let script = dir.path().join("n.sh");
         std::fs::write(&script, script_text).unwrap();
@@ -1942,8 +2056,10 @@ mod tests {
             faculties: "/b/faculties",
             home: None,
             feed: false,
+            feed_args: &[],
             parent_input: false,
             prompt_arg: None,
+            hosted_mcp: None,
         });
         assert!(script.contains("exec codex exec - < /s/n.prompt\n"));
         assert!(!script.contains(". /"));

@@ -65,6 +65,9 @@ pub struct ChildSpec {
     /// The node holds the child's input and drives the claimed feeder on it
     /// ([`Self::feed_request`]); otherwise its input is `/dev/null`.
     pub fed: bool,
+    /// The agent fed, which its claimed feeder writes for and judges
+    /// ([`Self::feed_request`]).
+    pub provider: Provider,
     /// How long the node waits for the child once the feeder has closed its
     /// input before it ends the child.
     pub grace: Duration,
@@ -105,6 +108,12 @@ impl ChildSpec {
             interval,
             rounds: None,
             claimed: true,
+            provider: self.provider,
+            context_percent: if self.provider == Provider::Codex {
+                super::super::codex_feed::DEFAULT_CONTEXT_PERCENT
+            } else {
+                super::super::claude_feed::DEFAULT_CONTEXT_PERCENT
+            },
         }
     }
 }
@@ -334,6 +343,33 @@ impl Spawn {
         );
         self.publish(entity! { ExclusiveId::force_ref(&run) @
             metadata::tag: TAG_STOPPED_UNEXITED_RUN,
+        })
+    }
+
+    /// Record that this host's node stopped node-owned run `run` of `name`
+    /// on its own way down ([`TAG_PARENT_STOPPED_RUN`]), before it asks the
+    /// child to end: the zooid did not choose that end, so its context comes
+    /// back with the node. Only for a run this node parents that has no
+    /// recorded end; a stop that follows a declaration is not this.
+    pub fn parent_stopped(&self, name: &str, run: Id) -> Result<()> {
+        let host = self.local_host()?;
+        let view = self.show(name)?;
+        let context = view
+            .runs
+            .iter()
+            .find(|context| context.id == run)
+            .ok_or_else(|| anyhow!("run {run:x} is not one of {name}'s"))?;
+        ensure!(
+            context.parent_owned && context.parent_host == [host],
+            "run {run:x} of {name} is not parented by this host's node"
+        );
+        ensure!(
+            !context.ended(),
+            "run {run:x} of {name} has already ended ({}): its node did not stop it",
+            describe_end(context)
+        );
+        self.publish(entity! { ExclusiveId::force_ref(&run) @
+            metadata::tag: TAG_PARENT_STOPPED_RUN,
         })
     }
 

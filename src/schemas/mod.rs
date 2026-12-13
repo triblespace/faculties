@@ -26,6 +26,7 @@ pub mod memory;
 pub mod message;
 pub mod models;
 pub mod orient;
+pub mod paper_review;
 pub mod patience;
 pub mod planner;
 pub mod posture;

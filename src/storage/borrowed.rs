@@ -51,10 +51,53 @@ impl FacultyAccess for FacultyStore {
     }
 }
 
-/// No selected view is retained here. Each capability uses the original
-/// Storage owner; only the call's cancellation/deadline is shared.
+/// A validation belongs to one exact revision, signer and frozen read set.
+/// A new borrow still checks the signer and takes a fresh snapshot. Reuse
+/// only when every store lookup behind the original validation is unchanged.
+pub(super) struct CheckedWorkspace {
+    workspace: Arc<crate::workspace::Workspace>,
+    signer: VerifyingKey,
+    snapshot: FacultySnapshot,
+    dependencies: triblespace::core::repo::StoreDependencies,
+}
+
+impl CheckedWorkspace {
+    pub(super) fn validate(
+        previous: &mut Option<Self>,
+        storage: &Storage,
+        snapshot: FacultySnapshot,
+        signer: VerifyingKey,
+    ) -> Result<()> {
+        use triblespace::core::{collection::observed_store::ObservedStore, repo::StoreSnapshot};
+        let workspace = storage.workspace.as_ref().expect("selected workspace");
+        if let Some(old) = previous.as_mut() {
+            if Arc::ptr_eq(&old.workspace, workspace)
+                && old.signer == signer
+                && snapshot
+                    .changes_for(&old.snapshot, &old.dependencies)
+                    .is_empty()
+            {
+                old.snapshot = snapshot;
+                return Ok(());
+            }
+        }
+        let observed = ObservedStore::new(snapshot);
+        storage.validate_workspace_in(&observed, signer)?;
+        *previous = Some(Self {
+            workspace: workspace.clone(),
+            signer,
+            dependencies: observed.dependencies(),
+            snapshot: observed.into_inner(),
+        });
+        Ok(())
+    }
+}
+
+/// Each operation uses the original Storage owner. The cached snapshot
+/// only validates dependencies. Reads always use a fresh view.
 pub(crate) struct BorrowedStore {
     storage: Storage,
+    checked: Option<CheckedWorkspace>,
     control: AcquiringReadControl,
     prepared: Arc<AtomicBool>,
     runtime: Arc<tokio::runtime::Runtime>,
@@ -95,12 +138,18 @@ impl BorrowedStore {
         control: AcquiringReadControl,
         prepared: Arc<AtomicBool>,
     ) -> Result<(Self, SigningKey, Arc<tokio::runtime::Runtime>)> {
-        let (signer, runtime, remote) = borrow(&storage, &control, |store, signer, runtime| {
-            Ok((signer.clone(), runtime.clone(), store.acquires_remotely()))
+        let mut checked = None;
+        let (signer, remote) = borrow(&storage, &mut checked, &control, |store, signer, _| {
+            Ok((signer.clone(), store.acquires_remotely()))
         })?;
+        // Each borrowed observer drives its own current-thread Tokio runtime so
+        // concurrent daemons, `orient next`, and `present()` sharing one
+        // `Storage` never serialize or deadlock on `Session`'s reactor.
+        let runtime = Arc::new(crate::storage::runtime()?);
         Ok((
             Self {
                 storage,
+                checked,
                 control,
                 prepared,
                 runtime: runtime.clone(),
@@ -126,14 +175,15 @@ impl BorrowedStore {
         }
     }
 
-    fn local<T>(&self, operation: impl FnOnce(&mut FacultyStore) -> Result<T>) -> Result<T> {
+    fn local<T>(&mut self, operation: impl FnOnce(&mut FacultyStore) -> Result<T>) -> Result<T> {
         #[cfg(test)]
         if let Some(left) = &self.cancel_in {
             if left.fetch_sub(1, Ordering::Relaxed) == 1 {
                 self.control.cancel();
             }
         }
-        borrow(&self.storage, &self.control(), |store, _, _| {
+        let control = self.control();
+        borrow(&self.storage, &mut self.checked, &control, |store, _, _| {
             operation(store)
         })
     }
@@ -141,13 +191,14 @@ impl BorrowedStore {
 
 fn borrow<T>(
     storage: &Storage,
+    checked: &mut Option<CheckedWorkspace>,
     control: &AcquiringReadControl,
     operation: impl FnOnce(&mut FacultyStore, &SigningKey, &Arc<tokio::runtime::Runtime>) -> Result<T>,
 ) -> Result<T> {
     let mut operation = Some(operation);
     loop {
         control.check()?;
-        if let Some(value) = storage.try_with_store(|store, signer, runtime| {
+        if let Some(value) = storage.try_with_workspace(checked, |store, signer, runtime| {
             control.check()?;
             operation.take().expect("a borrow executes at most once")(store, signer, runtime)
         })? {
@@ -221,10 +272,15 @@ impl AsyncBlobStoreAcquire for BorrowedStore {
     /// The borrowed owner's store kept the reason its owner gave.
     fn explain_miss(&self, handle: Inline<Handle<UnknownBlob>>) -> Option<String> {
         // Not a counted store operation: the reason is bookkeeping, read
-        // after the acquisition it explains.
-        borrow(&self.storage, &self.control(), |store, _, _| {
-            Ok(store.explain_miss(handle))
-        })
+        // after the acquisition it explains. It takes `&self`, so it checks
+        // the workspace afresh instead of reusing this store's validation.
+        let mut checked = None;
+        borrow(
+            &self.storage,
+            &mut checked,
+            &self.control(),
+            |store, _, _| Ok(store.explain_miss(handle)),
+        )
         .ok()
         .flatten()
     }

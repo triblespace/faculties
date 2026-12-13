@@ -714,10 +714,14 @@ fn both_link_schemes_resolve_to_one_revision_and_count_alike() {
             false,
         )
         .unwrap();
-    // Each is stored as written, and both cite the one target.
-    for (id, scheme) in [(old, "wiki"), (new, "knowledge")] {
+    // Authoring writes the old scheme as knowledge:, same target and label,
+    // and both cite the one target.
+    for (id, label) in [(old, "was"), (new, "is")] {
         let shown = text(&fixture.cli(&["show", &format!("{id:x}")]));
-        assert!(shown.contains(&format!("{scheme}:{target:x}")), "{shown}");
+        assert!(
+            shown.contains(&format!("#link(\"knowledge:{target:x}\")[{label}]")),
+            "{shown}"
+        );
     }
     let shown = text(&fixture.call("knowledge_links", json!({"id": format!("{target:x}")})));
     for id in [old, new] {

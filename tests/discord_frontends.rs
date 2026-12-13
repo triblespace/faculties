@@ -280,10 +280,16 @@ fn decoder_rejects_bad_ids_numeric_types_duplicates_and_host_fields_without_stor
             "discord_channels_list",
             "discord_exclusive_request",
             "discord_exclusive_end",
-            "discord_exclusive_status"
+            "discord_exclusive_status",
+            "discord_search",
+            "discord_similar"
         ]
     );
     for (tool, args) in [
+        ("discord_search", r#"{"query":"   "}"#),
+        ("discord_search", r#"{"query":"hi","channel_id":"01"}"#),
+        ("discord_similar", r#"{"text":"hi","limit":0}"#),
+        ("discord_similar", r#"{"text":"hi","channel_id":"01"}"#),
         ("discord_read", r#"{"limit":-1}"#),
         ("discord_read", r#"{"limit":"2"}"#),
         ("discord_read", r#"{"limit":1.5}"#),
@@ -514,4 +520,65 @@ fn cli_and_mcp_refuse_a_reply_to_a_message_not_stored_in_the_channel() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+#[test]
+fn cli_and_mcp_index_and_search_live_discord_messages() {
+    let fixture = Fixture::new();
+    fixture.publish(observation(
+        "100000000000000031",
+        "Old superseded wording about invoices",
+        10.0,
+        None,
+    ));
+    fixture.publish(observation(
+        "100000000000000031",
+        "Updated wording about invoices",
+        10.0,
+        Some(20.0),
+    ));
+
+    let mut idx = Command::new(env!("CARGO_BIN_EXE_discord"));
+    clean_child(&mut idx);
+    let idx_out = idx
+        .arg("--pile")
+        .arg(&fixture.pile)
+        .arg("--key")
+        .arg(&fixture.key)
+        .args(["index"])
+        .output()
+        .unwrap();
+    assert!(
+        idx_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&idx_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&idx_out.stdout).contains("Indexed Discord:"),
+        "{}",
+        String::from_utf8_lossy(&idx_out.stdout)
+    );
+
+    let mcp_ranked = call(
+        &fixture.mcp(),
+        "discord_search",
+        json!({"query": "invoices"}),
+    )
+    .unwrap();
+    assert!(
+        mcp_ranked.contains("Updated wording about invoices"),
+        "{mcp_ranked}"
+    );
+    assert!(!mcp_ranked.contains("Old superseded"), "{mcp_ranked}");
+
+    let mcp_superseded = call(
+        &fixture.mcp(),
+        "discord_search",
+        json!({"query": "superseded"}),
+    )
+    .unwrap();
+    assert!(
+        mcp_superseded.contains("No matching Discord messages."),
+        "{mcp_superseded}"
+    );
 }

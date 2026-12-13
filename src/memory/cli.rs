@@ -216,7 +216,27 @@ fn execute_in(storage: &crate::storage::Storage, cli: Cli, out: &mut Out<'_>) ->
         "turn" => memory.turn(one("usage: memory turn <turn-id>")?, out),
         "consolidate" => cmd_consolidate(&memory, args, out),
         "replay" => cmd_replay(&memory, args, out),
-        "search" => memory.search(&literal_or_input(args, "query")?, out),
+        "search" => {
+            let mut literal = false;
+            let mut rest = Vec::new();
+            for arg in args {
+                if arg == "--literal" {
+                    literal = true;
+                } else {
+                    rest.push(arg.clone());
+                }
+            }
+            memory.search_with(&literal_or_input(&rest, "query")?, literal, out)
+        }
+        "index" => {
+            if !args.is_empty() {
+                bail!("usage: memory index");
+            }
+            let [word_docs, trigram_docs] = memory.index()?;
+            out.line(format!(
+                "Indexed Memory: {word_docs} word document(s), {trigram_docs} trigram document(s)."
+            ))
+        }
         "similar" => memory.similar(&literal_or_input(args, "query")?, out),
         "context" => emit_context(memory.context(&context_options(args)?)?, out),
         "cover" => return super::cli_cover::execute(&memory, storage, args, literal_from, out),

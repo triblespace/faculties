@@ -3,7 +3,7 @@ use std::io::Read as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use triblespace::prelude::Id;
 
@@ -115,6 +115,15 @@ enum Command {
         /// ($ZOOID_WORKDIR_ROOT, else $HOME).
         #[arg(long, value_name = "RELATIVE")]
         relative_workdir: Option<String>,
+        /// The cover's wished share of the worker's context window, in
+        /// percent, on the declaration (e.g. 75). A realising host uses it
+        /// when `realise` names no cover of its own.
+        #[arg(long, value_name = "PERCENT")]
+        cover: Option<f64>,
+        /// The worker model's context window in tokens, on the declaration,
+        /// before any other source. Only used with --cover.
+        #[arg(long, value_name = "TOKENS", requires = "cover")]
+        window: Option<u64>,
         /// Submit one due turn under the declaration standing after this
         /// spawn: an occurrence for this slot (e.g.
         /// nightly-care/wiki/2026-12-02). The same slot again writes nothing
@@ -289,16 +298,21 @@ enum Command {
     },
     /// Every zooid, one line each.
     List,
-    /// Each parent persona: its doing goals, the zooids it started that have
-    /// no end recorded, finished reports it has not read, open ask-jp goals
-    /// and when it was last seen. Read from existing records; a persona with
-    /// no current evidence is `unknown`, never idle.
+    /// Live state of the colony: each active parent persona's doing goals,
+    /// running zooids, open ask-jp goals, and when it was last seen. Pass
+    /// `--all` to include finished runs with unread reports, ended-run tallies,
+    /// ended helper-spawner zooids, and finished unparented runs. Read from
+    /// existing records; a persona with no current evidence is `unknown`, never idle.
     Colony {
         /// Also show this persona (label, alias or id), beside every spawner
         /// and every resident zooid (affinity zooid, not retired, not a
         /// spawned run's own persona).
         #[arg(long = "persona", value_name = "PERSONA")]
         personas: Vec<String>,
+        /// Include finished runs with unread reports, ended-run tallies, ended
+        /// helper-spawner zooids, and finished unparented runs.
+        #[arg(long)]
+        all: bool,
     },
     /// One zooid, where it declares that it lives, its latest runs with the
     /// newest report, how many older runs there are, and what the removed
@@ -346,10 +360,17 @@ enum Command {
         #[arg(long, value_name = "PID")]
         agent: Option<u32>,
         /// The node delivers this zooid's news: read none, hold the run's
-        /// custody of the offer sidecar, write a prepared offer only while
-        /// the agent is idle.
+        /// custody of the offer sidecar. Codex may also steer an active turn.
         #[arg(long)]
         claimed: bool,
+        /// The agent fed: `agy`, `claude` (stream-json), or `codex`
+        /// (app-server JSON-RPC, requires --claimed).
+        #[arg(long, default_value = "agy")]
+        provider: String,
+        /// End after a turn past this share of the window, or compaction.
+        /// Defaults to 90 for Claude, 85 for Codex.
+        #[arg(long)]
+        context_percent: Option<u8>,
     },
     /// The unit's stop-post step: record the end, message the spawner as the
     /// zooid, then retire the persona. Safe to run again after a failure: an
@@ -882,8 +903,24 @@ pub fn run() -> Result<()> {
         interval,
         agent,
         claimed,
+        provider,
+        context_percent,
     } = &command
     {
+        let provider = Provider::parse(provider)?;
+        ensure!(
+            matches!(provider, Provider::Agy | Provider::Claude | Provider::Codex),
+            "zooid feed feeds agy, claude or codex, not {}",
+            provider.name()
+        );
+        ensure!(provider != Provider::Codex || *claimed, "Codex app-server needs --claimed");
+        let context_percent = context_percent.unwrap_or(if provider == Provider::Codex {
+            super::codex_feed::DEFAULT_CONTEXT_PERCENT
+        } else {super::claude_feed::DEFAULT_CONTEXT_PERCENT});
+        ensure!(
+            (1..=100).contains(&context_percent),
+            "--context-percent {context_percent} is not from 1 to 100"
+        );
         // Like a wait it lasts a context: every read opens the pile afresh.
         let run = Id::from_hex(run.trim()).ok_or_else(|| anyhow!("invalid run id {run}"))?;
         let spawn = Spawn::new(storage, LaunchConfig::from_home_env()?);
@@ -894,11 +931,13 @@ pub fn run() -> Result<()> {
                 interval: Duration::from_secs((*interval).max(1)),
                 rounds: None,
                 claimed: *claimed,
+                provider,
+                context_percent,
             },
             &mut std::io::stdout().lock(),
         )?;
         eprintln!("zooid feed {name}: ended ({end:?})");
-        if let (FeedEnd::ContextOver, Some(agent)) = (end, *agent) {
+        if let (FeedEnd::ContextOver | FeedEnd::TurnFailed, Some(agent)) = (end, *agent) {
             // The agent sees its input end only once nothing holds the pipe:
             // this process stays to watch it, so its stdout goes elsewhere.
             close_stdout()?;
@@ -946,6 +985,8 @@ pub fn run() -> Result<()> {
                 provider,
                 effort,
                 relative_workdir,
+                cover,
+                window,
                 slot,
                 slot_workdir,
             } => {
@@ -966,6 +1007,10 @@ pub fn run() -> Result<()> {
                             provider: provider.as_deref().map(Provider::parse).transpose()?,
                             effort,
                             relative_workdir,
+                        },
+                        cover: CoverWish {
+                            percent: cover,
+                            window,
                         },
                     },
                     spawner: spawner_or_persona(spawner)?,
@@ -1036,14 +1081,17 @@ pub fn run() -> Result<()> {
                         model_label,
                         reason: why,
                         launch: Default::default(),
+                        cover: CoverWish::default(),
                     },
                     spawner: spawner_or_persona(spawner)?,
                 })?;
                 print_spawned(&spawned)
             }
-            Command::Colony { personas } => {
+            Command::Colony { personas, all } => {
                 let view = spawn.colony(&super::ColonyOptions { personas })?;
-                crate::cli::with_output("zooid", |out| out.text(super::render_colony(&view)))
+                crate::cli::with_output("zooid", |out| {
+                    out.text(super::render_colony_with(&view, all))
+                })
             }
             Command::Brief {
                 name,
@@ -1252,6 +1300,22 @@ mod tests {
         assert!(
             Cli::try_parse_from(["zooid", "--pile", "p", "declare", "a-name", "--here"]).is_err()
         );
+    }
+
+    #[test]
+    fn colony_accepts_optional_all_flag() {
+        let default_cli = Cli::try_parse_from(["zooid", "--pile", "p", "colony"]).unwrap();
+        assert!(matches!(
+            default_cli.command,
+            Some(Command::Colony { ref personas, all: false }) if personas.is_empty()
+        ));
+        let all_cli =
+            Cli::try_parse_from(["zooid", "--pile", "p", "colony", "--persona", "a", "--all"])
+                .unwrap();
+        assert!(matches!(
+            all_cli.command,
+            Some(Command::Colony { ref personas, all: true }) if personas == &["a"]
+        ));
     }
 
     #[test]

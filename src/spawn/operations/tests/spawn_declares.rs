@@ -448,3 +448,125 @@ fn a_context_ended_by_a_despawn_is_not_resumed_and_one_only_interrupted_is() {
         set_unit(&f, "inactive");
     }
 }
+
+#[test]
+fn declaration_cover_and_window_drive_first_realise_and_deduplicate_cleanly() {
+    let f = fixture();
+    let wish = CoverWish {
+        percent: Some(75.0),
+        window: Some(1_000_000),
+    };
+    let declared = f
+        .spawn
+        .spawn(&SpawnRequest {
+            brief: Some("Standing resident with declared 75% cover on 1M window.".to_owned()),
+            name: Some("decl-cover-first".to_owned()),
+            place: PlaceWish::Here,
+            declare: DeclareWish {
+                cover: wish,
+                ..Default::default()
+            },
+            spawner: "agent-cc".to_owned(),
+            occurrence: None,
+        })
+        .unwrap();
+    assert!(!declared.declaring.already);
+    // Re-declaring the exact same cover & window writes nothing.
+    let again = f
+        .spawn
+        .spawn(&SpawnRequest {
+            brief: None,
+            name: Some("decl-cover-first".to_owned()),
+            place: PlaceWish::Here,
+            declare: DeclareWish {
+                cover: wish,
+                ..Default::default()
+            },
+            spawner: "agent-cc".to_owned(),
+            occurrence: None,
+        })
+        .unwrap();
+    assert!(again.declaring.already);
+    assert_eq!(again.declaration(), declared.declaration());
+
+    // Show prints the declared cover and window.
+    let view = f.spawn.show("decl-cover-first").unwrap();
+    let mut rendered = String::new();
+    view.declared.show(&mut rendered);
+    assert!(rendered.contains("asks cover: 75%"), "{rendered}");
+    assert!(rendered.contains("asks window: 1000000"), "{rendered}");
+
+    // A node-style realise (CoverWish::default(), zero prior runs) sizes Run 1
+    // from the declaration's cover and window.
+    let request = realising(&f, "decl-cover-first");
+    assert_eq!(request.cover, CoverWish::default());
+    let launched = started(f.spawn.realise(&request).unwrap());
+    let cover = launched.cover.as_ref().expect("declared cover must size run 1");
+    assert_eq!(cover.percent, 75.0);
+    assert_eq!(cover.window, Some(1_000_000));
+    assert_eq!(cover.window_source, "--window");
+    let run_view = newest_run(&f.spawn, &launched);
+    assert_eq!(run_view.cover_percent, [75.0]);
+    assert_eq!(run_view.window, [1_000_000]);
+    assert_eq!(run_view.window_source, ["--window"]);
+
+    // An explicit realise --cover overrides the declaration's cover.
+    set_unit(&f, "inactive");
+    settle_as(&f, &launched, clean()).unwrap();
+    let mut overridden = realising(&f, "decl-cover-first");
+    overridden.cover = CoverWish {
+        percent: Some(50.0),
+        window: Some(200_000),
+    };
+    let second = started(f.spawn.realise(&overridden).unwrap());
+    let cover2 = second.cover.as_ref().expect("explicit cover overrides");
+    assert_eq!(cover2.percent, 50.0);
+    assert_eq!(cover2.window, Some(200_000));
+
+    // Invalid declaration covers and Rest+cover are refused before writing.
+    for bad in [
+        CoverWish {
+            percent: None,
+            window: Some(1_000_000),
+        },
+        CoverWish {
+            percent: Some(75.0),
+            window: Some(0),
+        },
+        CoverWish {
+            percent: Some(0.0),
+            window: None,
+        },
+    ] {
+        assert!(
+            f.spawn
+                .spawn(&SpawnRequest {
+                    brief: None,
+                    name: Some("decl-cover-first".to_owned()),
+                    place: PlaceWish::Here,
+                    declare: DeclareWish {
+                        cover: bad,
+                        ..Default::default()
+                    },
+                    spawner: "agent-cc".to_owned(),
+                    occurrence: None,
+                })
+                .is_err(),
+            "{bad:?}"
+        );
+    }
+    assert!(f
+        .spawn
+        .spawn(&SpawnRequest {
+            brief: None,
+            name: Some("decl-cover-first".to_owned()),
+            place: PlaceWish::At(Place::Rest),
+            declare: DeclareWish {
+                cover: wish,
+                ..Default::default()
+            },
+            spawner: "agent-cc".to_owned(),
+            occurrence: None,
+        })
+        .is_err());
+}

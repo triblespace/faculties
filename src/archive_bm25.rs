@@ -118,6 +118,21 @@ impl AttachMapping for ArchiveTextBm25Mapping {
         Ok(Self)
     }
 
+    fn input_bytes<R: StoreRead>(
+        &self,
+        node: &Blob<SimpleArchive>,
+        _siblings: &[CollectionData],
+        reader: &R,
+        maximum: u64,
+    ) -> Result<u64, CollectionOperationError> {
+        triblespace_search::text_bm25::text_input_bytes(
+            node,
+            schema::content_fact::payload.id(),
+            reader,
+            maximum,
+        )
+    }
+
     /// Map one parent node, classifying what stops it by what could still
     /// change the answer. A selected text payload that is not here is a
     /// dependency the store may fetch, after which the map runs again. A
@@ -401,7 +416,7 @@ mod tests {
                 &frozen,
                 target,
                 &signer,
-                triblespace::core::collection::AttachmentLimit::SourceBytes(
+                triblespace::core::budget::Budget::SourceBytes(
                     crate::archive_collection::SEARCH_BUILD_BUDGET,
                 ),
             )
@@ -438,7 +453,7 @@ mod tests {
                 &reader,
                 target,
                 &signer,
-                triblespace::core::collection::AttachmentLimit::SourceBytes(
+                triblespace::core::budget::Budget::SourceBytes(
                     crate::archive_collection::SEARCH_BUILD_BUDGET,
                 ),
             )
@@ -463,6 +478,33 @@ mod tests {
         assert!(!reader.contains_blob(text_handle).unwrap());
         assert!(store.health().started_at.is_none());
         store.close().unwrap();
+    }
+
+    #[test]
+    fn input_budget_counts_distinct_payload_bytes_before_tokenizing() {
+        let text = "comet ".repeat(4096);
+        let (source, blobs) = source_and_attachments(text_block(&[
+            (schema::content_fact::modality::TEXT, &text),
+            (schema::content_fact::modality::THINKING, &text),
+        ]));
+        let stored = StoredBlobs::new(blobs);
+        let full = ArchiveTextBm25Mapping
+            .input_bytes(&source, &[], &stored.reader, u64::MAX)
+            .unwrap();
+        assert_eq!(full, source.bytes.len() as u64 + text.len() as u64);
+        assert!(source.bytes.len() < 4096);
+        assert!(
+            ArchiveTextBm25Mapping
+                .input_bytes(&source, &[], &stored.reader, 4096)
+                .unwrap()
+                > 4096
+        );
+
+        let missing = StoredBlobs::new([]);
+        assert!(matches!(
+            ArchiveTextBm25Mapping.input_bytes(&source, &[], &missing.reader, u64::MAX),
+            Err(CollectionOperationError::MissingDependency(_))
+        ));
     }
 
     #[test]

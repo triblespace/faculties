@@ -86,7 +86,7 @@ pub struct ImportDocument {
 }
 
 /// One matching current revision reading, retaining its exact title/body.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct SearchHit {
     pub revision: String,
     pub title: String,
@@ -95,6 +95,10 @@ pub struct SearchHit {
     /// None means context was not requested, not that no body lines matched.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matching_lines: Option<Vec<String>>,
+    /// BM25 relevance score (`1.0 * title + 0.5 * body`) in ranked mode; `None`
+    /// in literal substring mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score: Option<f32>,
     pub fork: bool,
     pub open: crate::search::OpenTarget,
 }
@@ -267,7 +271,16 @@ impl Knowledge {
         })
     }
     pub fn search(&self, query: &str, context: bool, all: bool) -> Result<Noted<String>> {
-        self.read(|storage| cmd_search(storage, query.into(), context, all))
+        self.search_with(query, context, all, false)
+    }
+    pub fn search_with(
+        &self,
+        query: &str,
+        context: bool,
+        all: bool,
+        literal: bool,
+    ) -> Result<Noted<String>> {
+        self.read(|storage| cmd_search(storage, query.into(), context, all, literal))
     }
     pub fn search_hits(
         &self,
@@ -275,7 +288,22 @@ impl Knowledge {
         context: bool,
         all: bool,
     ) -> Result<crate::search::SourceRead<SearchHit>> {
-        search_hits(self.storage(), query, context, all)
+        self.search_hits_with(query, context, all, false)
+    }
+    pub fn search_hits_with(
+        &self,
+        query: &str,
+        context: bool,
+        all: bool,
+        literal: bool,
+    ) -> Result<crate::search::SourceRead<SearchHit>> {
+        search_hits(self.storage(), query, context, all, literal)
+    }
+    /// Register Knowledge's four BM25 covers (title/body word and trigram) and
+    /// bring them up to date over what the pile holds; later Knowledge
+    /// publications keep them current via `ensure_downstream`.
+    pub fn index(&self) -> Result<[usize; 4]> {
+        self.storage.scope(super::index::index)
     }
     /// Derive the WeMM rows the revisions' text is missing, with a model
     /// already bound: what `faculties maintain` runs whenever the pile grows.
@@ -438,6 +466,7 @@ struct KnowledgeView {
     facts: FactArchive,
     reader: FacultySnapshot,
     latest: LatestIndex,
+    search_covers: Option<super::index::SearchCovers>,
 }
 
 impl KnowledgeStorage<'_> {
@@ -461,10 +490,19 @@ impl KnowledgeStorage<'_> {
         scopes: &[(Id, &str)],
         prepare: impl FnMut(&KnowledgeView, &[FactArchive]) -> Result<T>,
     ) -> Result<T> {
+        self.views_with_search(scopes, None, prepare)
+    }
+
+    fn views_with_search<T>(
+        &self,
+        scopes: &[(Id, &str)],
+        search_need: Option<super::index::Need>,
+        prepare: impl FnMut(&KnowledgeView, &[FactArchive]) -> Result<T>,
+    ) -> Result<T> {
         // One validated signer per operation: it chooses the path and runs the read.
         let signer = match self.storage.node_signer()? {
             crate::storage::NodeSigner::Keyed(signer) => {
-                return self.keyed_views(signer, scopes, prepare);
+                return self.keyed_views(signer, scopes, search_need, prepare);
             }
             crate::storage::NodeSigner::Legacy(signer) => signer,
         };
@@ -485,7 +523,15 @@ impl KnowledgeStorage<'_> {
                 )?;
                 auxiliaries.push((collection, label));
             }
-            views_in(pile, source, &auxiliaries, runtime, self.notes, prepare)
+            views_in_with_search(
+                pile,
+                source,
+                &auxiliaries,
+                runtime,
+                self.notes,
+                search_need,
+                prepare,
+            )
         })
     }
 
@@ -497,6 +543,7 @@ impl KnowledgeStorage<'_> {
         &self,
         signer: triblespace::core::signing::Signer,
         scopes: &[(Id, &str)],
+        search_need: Option<super::index::Need>,
         prepare: impl FnMut(&KnowledgeView, &[FactArchive]) -> Result<T>,
     ) -> Result<T> {
         self.storage
@@ -513,12 +560,28 @@ impl KnowledgeStorage<'_> {
                         .open_collection_read_keyed(pile, scope, signer)?;
                     auxiliaries.push((collection, label));
                 }
-                views_in(pile, source, &auxiliaries, runtime, self.notes, prepare)
+                views_in_with_search(
+                    pile,
+                    source,
+                    &auxiliaries,
+                    runtime,
+                    self.notes,
+                    search_need,
+                    prepare,
+                )
             })
     }
 
     fn view<T>(&self, mut prepare: impl FnMut(&KnowledgeView) -> Result<T>) -> Result<T> {
         self.views(&[], |knowledge, _| prepare(knowledge))
+    }
+
+    fn search_view<T>(
+        &self,
+        need: super::index::Need,
+        mut prepare: impl FnMut(&KnowledgeView) -> Result<T>,
+    ) -> Result<T> {
+        self.views_with_search(&[], Some(need), |knowledge, _| prepare(knowledge))
     }
 
     fn view_with_scope<T>(
@@ -582,6 +645,26 @@ fn views_in<T>(
     scopes: &[(Collection<blobencodings::SimpleArchive>, &str)],
     runtime: &std::sync::Arc<tokio::runtime::Runtime>,
     notes: Option<&std::cell::RefCell<Vec<String>>>,
+    prepare: impl FnMut(&KnowledgeView, &[FactArchive]) -> Result<T>,
+) -> Result<T> {
+    views_in_with_search(
+        pile,
+        knowledge_source,
+        scopes,
+        runtime,
+        notes,
+        None,
+        prepare,
+    )
+}
+
+fn views_in_with_search<T>(
+    pile: &mut FacultyStore,
+    knowledge_source: Collection<blobencodings::SimpleArchive>,
+    scopes: &[(Collection<blobencodings::SimpleArchive>, &str)],
+    runtime: &std::sync::Arc<tokio::runtime::Runtime>,
+    notes: Option<&std::cell::RefCell<Vec<String>>>,
+    search_need: Option<super::index::Need>,
     mut prepare: impl FnMut(&KnowledgeView, &[FactArchive]) -> Result<T>,
 ) -> Result<T> {
     let knowledge_succinct = pile
@@ -591,6 +674,9 @@ fn views_in<T>(
         .attach(knowledge_source, raw_to_rank9(knowledge_succinct))
         .context("register Knowledge Rank9 collection")?;
     let latest = knowledge_model::latest_for_source(pile, knowledge_source)?;
+    let search_pair = search_need
+        .map(|need| super::index::attach_pair(pile, knowledge_source, need))
+        .transpose()?;
     let mut auxiliaries = Vec::with_capacity(scopes.len());
     for &(source, label) in scopes {
         let succinct = pile
@@ -665,11 +751,17 @@ fn views_in<T>(
             }
         }
     }
+    let search_covers = search_pair
+        .as_ref()
+        .map(|pair| super::index::complete_covers(&acquiring, pair))
+        .transpose()?
+        .flatten();
     let mut view = KnowledgeView {
         source: knowledge_source.handle(),
         facts,
         reader,
         latest,
+        search_covers,
     };
     let snapshot = view.reader.clone();
     runtime.block_on(read(pile, &snapshot, |reader| {
@@ -1141,6 +1233,10 @@ fn regexes() -> &'static LintPatterns {
             r"(wiki|\bknowledge):((?:[A-Za-z_][A-Za-z0-9_]*:)?[0-9A-Fa-f]+)\b",
         )
         .unwrap(),
+        old_scheme_links: regex::Regex::new(
+            r#"#link\("wiki:((?:[A-Za-z_][A-Za-z0-9_]*:)?[0-9A-Fa-f]+)""#,
+        )
+        .unwrap(),
     })
 }
 
@@ -1149,6 +1245,38 @@ struct LintPatterns {
     markdown_links: regex::Regex,
     web_links: regex::Regex,
     knowledge_references: regex::Regex,
+    old_scheme_links: regex::Regex,
+}
+
+/// `content` with each `#link("wiki:X")` written `#link("knowledge:X")`, the
+/// spelling new text uses. A label, a bare mention and raw text keep theirs:
+/// both spellings name the same page, for every reader and for ever.
+///
+/// Authoring passes through here and `lint` does not, so a page takes the new
+/// spelling when somebody edits it and never because a pass went over it.
+fn link_by_knowledge(content: &str) -> String {
+    let mut output = String::with_capacity(content.len());
+    let mut fenced = false;
+    for line in content.split_inclusive('\n') {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        }
+        for (index, part) in line.split('`').enumerate() {
+            if index > 0 {
+                output.push('`');
+            }
+            if fenced || index % 2 == 1 {
+                output.push_str(part);
+            } else {
+                output.push_str(
+                    &regexes()
+                        .old_scheme_links
+                        .replace_all(part, "#link(\"knowledge:$1\""),
+                );
+            }
+        }
+    }
+    output
 }
 
 fn lint_line<P: TriblePattern>(line: &str, resolver: ReferenceResolver<'_, P>) -> String {
@@ -1216,7 +1344,7 @@ fn prepare_content(
     files: Option<&FactArchive>,
     allow_dangling: bool,
 ) -> Result<String> {
-    let content = lint_fix(raw, ReferenceResolver { knowledge, files });
+    let content = link_by_knowledge(&lint_fix(raw, ReferenceResolver { knowledge, files }));
     validate_typst(&content)?;
     validate_links(&content, knowledge, allow_dangling)?;
     validate_file_links(&content, files, allow_dangling)?;
@@ -2246,11 +2374,11 @@ fn resolve_plan_links(
     let resolved = re.replace_all(content, |captures: &regex::Captures| {
         let key = &captures[1];
         if let Some(id) = pages.get(key) {
-            format!("#link(\"wiki:{id:x}\")")
+            format!("#link(\"knowledge:{id:x}\")")
         } else if let Some(handle) = attachments.get(key) {
             format!("#link(\"files:{}\")", content_hash_hex(*handle))
         } else if let Some(id) = revisions.get(key) {
-            format!("#link(\"wiki:{id:x}\")")
+            format!("#link(\"knowledge:{id:x}\")")
         } else {
             missing.get_or_insert_with(|| key.to_owned());
             captures[0].to_owned()
@@ -2572,11 +2700,18 @@ fn search_hits(
     query: &str,
     context: bool,
     all: bool,
+    literal: bool,
 ) -> Result<crate::search::SourceRead<SearchHit>> {
-    let needle = query.to_ascii_lowercase();
-    storage.view(|view| {
-        let mut hits = Vec::new();
+    let need = if literal {
+        super::index::Need::Trigram
+    } else {
+        super::index::Need::Word
+    };
+    storage.search_view(need, |view| {
+        let mut eligible: Vec<(Id, schema::TextHandle, schema::TextHandle, bool)> = Vec::new();
         let mut seen = BTreeSet::new();
+        let mut eligible_titles = BTreeSet::new();
+        let mut eligible_bodies = BTreeSet::new();
         for entry in knowledge_model::entries(&view.facts, &view.latest) {
             if !all
                 && entry
@@ -2586,20 +2721,97 @@ fn search_hits(
             {
                 continue;
             }
+            let fork = entry.frontier.len() > 1;
             for head in &entry.frontier {
-                let title = revision_title(&view.reader, head)?;
-                let content_text = revision_content(&view.reader, head)?;
-                if !(title.to_ascii_lowercase().contains(&needle)
-                    || content_text.to_ascii_lowercase().contains(&needle))
-                {
-                    continue;
-                }
                 // Several authorship witnesses do not turn the same reading
                 // into several hits. Distinct titles/bodies remain distinct.
                 if !seen.insert((head.id, head.title, head.content)) {
                     continue;
                 }
-                let revision = format!("{:x}", head.id);
+                eligible_titles.insert(head.title);
+                eligible_bodies.insert(head.content);
+                eligible.push((head.id, head.title, head.content, fork));
+            }
+        }
+
+        let mut hits = Vec::new();
+        if !literal {
+            let terms = triblespace_search::tokens::hash_tokens(query);
+            if terms.is_empty() {
+                return Ok(crate::search::SourceRead {
+                    collection: view.source,
+                    hits,
+                });
+            }
+            let term_set: BTreeSet<_> = terms.iter().copied().collect();
+            let (title_scores, body_scores, cached_titles, cached_bodies) =
+                if let Some(super::index::SearchCovers::Word { title, body }) = &view.search_covers
+                {
+                    let (ts, bs) = super::index::score_attached_word(
+                        title,
+                        body,
+                        &terms,
+                        &eligible_titles,
+                        &eligible_bodies,
+                    )?;
+                    (ts, bs, BTreeMap::new(), BTreeMap::new())
+                } else {
+                    let mut cached_titles = BTreeMap::new();
+                    let mut cached_bodies = BTreeMap::new();
+                    for &(_, title_h, content_h, _) in &eligible {
+                        if !cached_titles.contains_key(&title_h) {
+                            cached_titles.insert(title_h, read_string(&view.reader, title_h)?);
+                        }
+                        if !cached_bodies.contains_key(&content_h) {
+                            cached_bodies.insert(content_h, read_string(&view.reader, content_h)?);
+                        }
+                    }
+                    let (ts, bs) =
+                        super::index::score_ephemeral_word(&cached_titles, &cached_bodies, &terms);
+                    (ts, bs, cached_titles, cached_bodies)
+                };
+
+            let mut ranked: Vec<(usize, f32)> = eligible
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &(_, title_h, content_h, _))| {
+                    let score = title_scores.get(&title_h).copied().unwrap_or(0.0)
+                        + body_scores.get(&content_h).copied().unwrap_or(0.0);
+                    (score > 0.0).then_some((idx, score))
+                })
+                .collect();
+            ranked.sort_by(|a, b| {
+                b.1.total_cmp(&a.1)
+                    .then_with(|| eligible[a.0].0.cmp(&eligible[b.0].0))
+                    .then_with(|| eligible[a.0].1.cmp(&eligible[b.0].1))
+                    .then_with(|| eligible[a.0].2.cmp(&eligible[b.0].2))
+            });
+
+            for (idx, score) in ranked {
+                let (id, title_h, content_h, fork) = eligible[idx];
+                let title = match cached_titles.get(&title_h) {
+                    Some(text) => text.clone(),
+                    None => read_string(&view.reader, title_h)?,
+                };
+                let matching_lines = if context {
+                    let body = match cached_bodies.get(&content_h) {
+                        Some(text) => text.clone(),
+                        None => read_string(&view.reader, content_h)?,
+                    };
+                    Some(
+                        body.lines()
+                            .filter(|line| {
+                                triblespace_search::tokens::hash_tokens(line)
+                                    .iter()
+                                    .any(|tok| term_set.contains(tok))
+                            })
+                            .map(|line| line.trim().to_owned())
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
+                let revision = format!("{id:x}");
                 hits.push(SearchHit {
                     open: crate::search::OpenTarget::Knowledge {
                         id: revision.clone(),
@@ -2607,18 +2819,69 @@ fn search_hits(
                     },
                     revision,
                     title,
-                    title_handle: hex::encode(head.title.raw),
-                    content: hex::encode(head.content.raw),
-                    matching_lines: context.then(|| {
-                        content_text
-                            .lines()
-                            .filter(|line| line.to_ascii_lowercase().contains(&needle))
-                            .map(|line| line.trim().to_owned())
-                            .collect()
-                    }),
-                    fork: entry.frontier.len() > 1,
+                    title_handle: hex::encode(title_h.raw),
+                    content: hex::encode(content_h.raw),
+                    matching_lines,
+                    score: Some(score),
+                    fork,
                 });
             }
+            return Ok(crate::search::SourceRead {
+                collection: view.source,
+                hits,
+            });
+        }
+
+        // Literal case-insensitive substring mode (trigram-pruned when attached
+        // trigram covers are complete, scanning all eligible current heads
+        // otherwise or when the query carries no 3-char alphanumeric run).
+        let needle = query.to_lowercase();
+        let candidates = if let Some(super::index::SearchCovers::Trigram { title, body }) =
+            &view.search_covers
+        {
+            super::index::trigram_candidates(
+                title,
+                body,
+                query,
+                &eligible_titles,
+                &eligible_bodies,
+            )?
+        } else {
+            None
+        };
+        for &(id, title_h, content_h, fork) in &eligible {
+            if let Some((ref cand_titles, ref cand_bodies)) = candidates {
+                if !cand_titles.contains(&title_h) && !cand_bodies.contains(&content_h) {
+                    continue;
+                }
+            }
+            let title = read_string(&view.reader, title_h)?;
+            let content_text = read_string(&view.reader, content_h)?;
+            if !(title.to_lowercase().contains(&needle)
+                || content_text.to_lowercase().contains(&needle))
+            {
+                continue;
+            }
+            let revision = format!("{id:x}");
+            hits.push(SearchHit {
+                open: crate::search::OpenTarget::Knowledge {
+                    id: revision.clone(),
+                    exact: true,
+                },
+                revision,
+                title,
+                title_handle: hex::encode(title_h.raw),
+                content: hex::encode(content_h.raw),
+                matching_lines: context.then(|| {
+                    content_text
+                        .lines()
+                        .filter(|line| line.to_lowercase().contains(&needle))
+                        .map(|line| line.trim().to_owned())
+                        .collect()
+                }),
+                score: None,
+                fork,
+            });
         }
         Ok(crate::search::SourceRead {
             collection: view.source,
@@ -2632,9 +2895,10 @@ fn cmd_search(
     query: String,
     context: bool,
     all: bool,
+    literal: bool,
 ) -> Result<String> {
     let mut report = String::new();
-    for hit in search_hits(storage, &query, context, all)?.hits {
+    for hit in search_hits(storage, &query, context, all, literal)?.hits {
         writeln!(
             report,
             "{}  {}{}",
@@ -2806,19 +3070,21 @@ fn cmd_lint(
     check: bool,
     out: &mut Out<'_>,
 ) -> Result<()> {
-    let (report, changed, revisions, unfixed) =
+    let (report, changed, revisions, unfixed, old_scheme) =
         storage.view_with_scope(FILES_SCOPE_ID, "Files", |view, files| {
             let resolver = ReferenceResolver {
                 knowledge: &view.facts,
                 files: Some(files),
             };
             let mut report = String::new();
+            let mut old_scheme = 0usize;
             let mut revisions = Vec::new();
             let mut unfixed = Vec::new();
             let mut changed = 0usize;
             for entry in knowledge_model::entries(&view.facts, &view.latest) {
                 for head in &entry.frontier {
                     let content = revision_content(&view.reader, head)?;
+                    old_scheme += usize::from(link_by_knowledge(&content) != content);
                     let revised = lint_fix(&content, resolver);
                     if revised == content {
                         continue;
@@ -2848,7 +3114,7 @@ fn cmd_lint(
                     }
                 }
             }
-            Ok((report, changed, revisions, unfixed))
+            Ok((report, changed, revisions, unfixed, old_scheme))
         })?;
     let mut fragment = Fragment::empty();
     for (entry, title, content, tags) in revisions {
@@ -2859,6 +3125,11 @@ fn cmd_lint(
     }
     out.text(format!("{report}"))?;
     out.line(format!("{changed} revision(s) need lint fixes"))?;
+    if old_scheme > 0 {
+        out.line(format!(
+            "{old_scheme} revision(s) link with wiki:, written knowledge: when next edited"
+        ))?;
+    }
     for label in unfixed {
         out.note(format!(
             "not fixed: entry {label} has several current revisions or readings; \
@@ -4486,6 +4757,36 @@ mod tests {
         assert_eq!(lint_fix(&once, resolver), once);
     }
 
+    /// Authoring writes knowledge: links and nothing else: the target, a label,
+    /// a bare mention and raw text keep their bytes, and `lint` leaves the old
+    /// spelling alone.
+    #[test]
+    fn authoring_writes_knowledge_links_and_lint_does_not() {
+        let (fragment, _anchor, v1, _v2) = legacy_anchor_pair();
+        let resolver = ReferenceResolver {
+            knowledge: fragment.facts(),
+            files: None,
+        };
+        let content = format!(
+            "#link(\"wiki:{v1:x}\")[wiki:{v1:x}] and #link(\"wiki:reviews:{v1:x}\")[b], wiki:{v1:x}\n\
+             `#link(\"wiki:{v1:x}\")[raw]` then #link(\"wiki:{v1:x}\")[c]\n\
+             ```\n#link(\"wiki:{v1:x}\")[fenced]\n```\n\
+             #link(\"knowledge:{v1:x}\")[d] #link(\"https://example.org/wiki:{v1:x}\")[e]"
+        );
+        assert_eq!(lint_fix(&content, resolver), content);
+        let written = link_by_knowledge(&content);
+        assert_eq!(
+            written,
+            format!(
+                "#link(\"knowledge:{v1:x}\")[wiki:{v1:x}] and #link(\"knowledge:reviews:{v1:x}\")[b], wiki:{v1:x}\n\
+                 `#link(\"wiki:{v1:x}\")[raw]` then #link(\"knowledge:{v1:x}\")[c]\n\
+                 ```\n#link(\"wiki:{v1:x}\")[fenced]\n```\n\
+                 #link(\"knowledge:{v1:x}\")[d] #link(\"https://example.org/wiki:{v1:x}\")[e]"
+            )
+        );
+        assert_eq!(link_by_knowledge(&written), written);
+    }
+
     /// End to end: `knowledge lint --fix` mints a SUCCESSOR carrying the corrected
     /// reference and leaves the revision it found exactly as it found it.
     #[test]
@@ -4631,7 +4932,7 @@ mod tests {
         cmd_links(storage, None, 10, false, &mut out).unwrap();
         cmd_links(storage, Some(format!("{first:x}")), 10, false, &mut out).unwrap();
         cmd_tag_list(storage, &mut out).unwrap();
-        cmd_search(storage, "title".to_owned(), true, true).unwrap();
+        cmd_search(storage, "title".to_owned(), true, true, false).unwrap();
         // One export per revision, however many readings it has.
         assert_eq!(cmd_batch_export(storage).unwrap().len(), 2);
 

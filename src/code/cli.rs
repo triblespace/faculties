@@ -16,6 +16,7 @@ use super::index::Tier;
 use super::operations::{Code, Filter, IngestOptions, Revision};
 use super::render;
 use super::share::{LineRange, ShareRequest};
+use super::upward::{render_structure, StructureRequest};
 use crate::out::Out;
 
 #[derive(Parser)]
@@ -194,6 +195,29 @@ enum Command {
         dirs: Vec<PathBuf>,
         #[arg(long, default_value_t = 10)]
         limit: usize,
+    },
+    /// Upward-compile one catalogued revision via Avalanche: structural type
+    /// containment (`--holds <TYPE>`) and derived UML edges (`--uml`).
+    Structure {
+        /// Target type name to trace directly and transitively through struct/
+        /// enum/union fields and `type` aliases (repeatable).
+        #[arg(long = "holds", value_name = "TYPE")]
+        holds: Vec<String>,
+        /// Restrict displayed hits and UML edges to this repo-relative path prefix.
+        #[arg(long = "path", value_name = "PREFIX")]
+        path_prefix: Option<String>,
+        /// Emit a Mermaid `classDiagram` of derived UML composition and use edges.
+        #[arg(long)]
+        uml: bool,
+        /// Maximum UML edges emitted per relation (0 means unlimited).
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+        /// The repository, when the pile catalogues more than one.
+        #[arg(long)]
+        repo: Option<String>,
+        /// `<repo>@<commit prefix>`, `worktree`, or a bare commit prefix.
+        #[arg(long)]
+        at: Option<String>,
     },
 }
 
@@ -413,6 +437,27 @@ fn execute_in(storage: &crate::storage::Storage, cli: Cli, out: &mut Out<'_>) ->
             let report = code.blame(&identifier, &dirs, limit)?;
             render::blame(&report, out)
         }
+        Command::Structure {
+            holds,
+            path_prefix,
+            uml,
+            limit,
+            repo,
+            at,
+        } => {
+            let report = code.structure(&StructureRequest {
+                filter: Filter {
+                    kind: None,
+                    repo,
+                    revision: Revision::parse(at.as_deref()),
+                },
+                holds,
+                path_prefix,
+                include_uml: uml,
+                uml_limit: limit,
+            })?;
+            render_structure(&report, out)
+        }
     }
 }
 
@@ -443,6 +488,7 @@ mod tests {
                 "search",
                 "candidates",
                 "blame",
+                "structure",
             ]
         );
     }

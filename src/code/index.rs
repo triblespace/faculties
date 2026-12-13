@@ -244,7 +244,7 @@ impl Code {
 
         let mut report = SearchReport {
             query: query.to_owned(),
-            provenance: provenance(&facts, &scans, &notes),
+            provenance: provenance(&facts, &mut texts, &scans, &notes)?,
             ..SearchReport::default()
         };
         if scores.is_empty() {

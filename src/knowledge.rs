@@ -21,6 +21,7 @@
 pub mod cli;
 mod gollum;
 pub mod health;
+pub mod index;
 pub mod mcp;
 pub mod operations;
 pub(crate) mod recall;

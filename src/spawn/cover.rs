@@ -225,7 +225,8 @@ pub struct ClaudeResult {
 /// then records the bytes as they are. The window is the entry for `model`
 /// in `modelUsage`; with no entry under that exact key it stays unknown.
 pub fn claude_result(bytes: &[u8], model: Option<&str>) -> Option<ClaudeResult> {
-    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    // A fed run's report is a stream of events: its last result is read.
+    let value = super::claude_feed::last_result(std::str::from_utf8(bytes).ok()?)?;
     if value["type"] != "result" {
         return None;
     }
