@@ -159,34 +159,33 @@ pub(crate) fn format_span(seconds: i64) -> String {
     }
 }
 
-/// One sentence a person reads at a glance: the pace verdict in the Quota
-/// faculty's own words, then what it implies for the window.
-pub(crate) fn outlook_summary(outlook: &quota::Outlook) -> String {
+/// One sentence a person reads at a glance, without colour: how far the
+/// reading's usage is from even pace, in percentage points and in which
+/// direction, the two values compared, and the reading they come from. Then
+/// what it implies for the window. `reading` names the reading, e.g.
+/// "14:02 UTC"; the time to the reset is shown beside it, not here.
+pub(crate) fn outlook_summary(outlook: &quota::Outlook, reading: &str) -> String {
     use quota::{Outlook, Unjudged};
     match *outlook {
         Outlook::Running {
             pace,
-            resets_in_seconds,
+            used,
+            elapsed,
             runs_out_early_seconds,
             ..
         } => {
-            // What is left is the card's readout beside this sentence, so
-            // the sentence carries only the pace and what it means.
+            let compared = compared(pace_gap(pace, used - elapsed), used, elapsed, reading);
             match runs_out_early_seconds {
                 Some(early) => format!(
-                    "{} · at this rate, runs out about {} before reset",
-                    pace.label(),
+                    "{compared} · at that rate, runs out about {} before reset",
                     format_span(early)
                 ),
-                None => format!(
-                    "{} · {} to go",
-                    pace.label(),
-                    format_span(resets_in_seconds)
-                ),
+                None => compared,
             }
         }
-        Outlook::UsedUp { resets_in_seconds } => {
-            format!("used up · resets in {}", format_span(resets_in_seconds))
+        Outlook::UsedUp { used, elapsed, .. } => {
+            let gap = format!("used up, {}", gap_words(used - elapsed));
+            compared(gap, used, elapsed, reading)
         }
         Outlook::Reset => "window has reset since this reading".to_owned(),
         Outlook::Unknown(why) => {
@@ -204,6 +203,57 @@ pub(crate) fn outlook_summary(outlook: &quota::Outlook) -> String {
             };
             format!("pace unknown · {why}")
         }
+    }
+}
+
+fn compared(gap: String, used: f64, elapsed: f64, reading: &str) -> String {
+    format!(
+        "{gap} at the {reading} reading: {} used, {} of the window elapsed",
+        format_percent(round_tenth(used)),
+        format_percent(round_tenth(elapsed)),
+    )
+}
+
+/// The gap in the faculty's verdict: outside the margin the amount leads;
+/// within it, "on pace" leads and the amount follows.
+fn pace_gap(pace: Pace, gap: f64) -> String {
+    match pace {
+        Pace::On if round_tenth(gap) == 0.0 => "on pace, at even pace".to_owned(),
+        Pace::On => format!(
+            "on pace, {} (within {})",
+            gap_words(gap),
+            format_points(PACE_MARGIN_POINTS)
+        ),
+        Pace::Under | Pace::Over | Pace::Reset => gap_words(gap),
+    }
+}
+
+/// "25 pp under even pace", "3.5 pp over even pace", "at even pace".
+pub(crate) fn gap_words(gap: f64) -> String {
+    let amount = round_tenth(gap.abs());
+    if amount == 0.0 {
+        "at even pace".to_owned()
+    } else if gap < 0.0 {
+        format!("{} under even pace", format_points(amount))
+    } else {
+        format!("{} over even pace", format_points(amount))
+    }
+}
+
+/// Percentage points, to one decimal: "25 pp", "3.5 pp".
+pub(crate) fn format_points(points: f64) -> String {
+    let text = format!("{:.1}", round_tenth(points));
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    format!("{text} pp")
+}
+
+pub(crate) fn round_tenth(value: f64) -> f64 {
+    let rounded = (value * 10.0).round() / 10.0;
+    // No "-0".
+    if rounded == 0.0 {
+        0.0
+    } else {
+        rounded
     }
 }
 
@@ -561,52 +611,68 @@ mod tests {
     }
 
     #[test]
-    fn outlook_sentences_use_the_faculty_verdicts() {
+    fn outlook_sentences_say_the_gap_in_points_and_direction() {
         use quota::{Outlook, Unjudged};
-        let running = |pace, used, early| Outlook::Running {
+        let running = |pace, used, elapsed, early| Outlook::Running {
             pace,
             used,
-            elapsed: 50.0,
+            elapsed,
             resets_in_seconds: 5 * 86_400 + 3_600,
             runs_out_early_seconds: early,
         };
+        // JP's example: 60% elapsed, 35% used.
         assert_eq!(
-            outlook_summary(&running(Pace::Under, 20.0, None)),
-            "under pace · 5d 01h to go"
+            outlook_summary(&running(Pace::Under, 35.0, 60.0, None), "14:02 UTC"),
+            "25 pp under even pace at the 14:02 UTC reading: 35% used, 60% of the window elapsed"
         );
         assert_eq!(
-            outlook_summary(&running(Pace::On, 52.0, None)),
-            "on pace · 5d 01h to go"
+            outlook_summary(&running(Pace::On, 52.0, 50.0, None), "14:02 UTC"),
+            "on pace, 2 pp over even pace (within 5 pp) at the 14:02 UTC reading: \
+             52% used, 50% of the window elapsed"
         );
         assert_eq!(
-            outlook_summary(&running(Pace::Over, 80.0, Some(2 * 86_400 + 4 * 3_600))),
-            "over pace · at this rate, runs out about 2d 04h before reset"
+            outlook_summary(&running(Pace::On, 50.0, 50.02, None), "14:02 UTC"),
+            "on pace, at even pace at the 14:02 UTC reading: 50% used, 50% of the window elapsed"
         );
         assert_eq!(
-            outlook_summary(&running(Pace::Over, 80.0, None)),
-            "over pace · 5d 01h to go"
+            outlook_summary(
+                &running(Pace::Over, 70.0, 300.0 / 7.0, Some(2 * 86_400 + 4 * 3_600)),
+                "14:02 UTC"
+            ),
+            "27.1 pp over even pace at the 14:02 UTC reading: 70% used, 42.9% of the window \
+             elapsed · at that rate, runs out about 2d 04h before reset"
         );
         assert_eq!(
-            outlook_summary(&Outlook::UsedUp {
-                resets_in_seconds: 600
-            }),
-            "used up · resets in 10m"
+            outlook_summary(
+                &Outlook::UsedUp {
+                    used: 104.5,
+                    elapsed: 60.0,
+                    resets_in_seconds: 600
+                },
+                "14:02 UTC"
+            ),
+            "used up, 44.5 pp over even pace at the 14:02 UTC reading: 104.5% used, \
+             60% of the window elapsed"
         );
         assert_eq!(
-            outlook_summary(&Outlook::Reset),
+            outlook_summary(&Outlook::Reset, "14:02 UTC"),
             "window has reset since this reading"
         );
         assert_eq!(
-            outlook_summary(&Outlook::Unknown(Unjudged::Stale)),
+            outlook_summary(&Outlook::Unknown(Unjudged::Stale), "14:02 UTC"),
             "pace unknown · the last reading is older than 6h"
         );
         assert_eq!(
-            outlook_summary(&Outlook::Unknown(Unjudged::NoReset)),
+            outlook_summary(&Outlook::Unknown(Unjudged::NoReset), "14:02 UTC"),
             "pace unknown · no reset time was reported"
         );
         for unjudged in [Unjudged::NoUsage, Unjudged::Ambiguous, Unjudged::Invalid] {
-            assert!(outlook_summary(&Outlook::Unknown(unjudged)).starts_with("pace unknown · "));
+            assert!(
+                outlook_summary(&Outlook::Unknown(unjudged), "x").starts_with("pace unknown · ")
+            );
         }
+        assert_eq!(gap_words(-0.04), "at even pace");
+        assert_eq!(format_points(-0.0), "0 pp");
     }
     use triblespace::macros::id_hex;
 
