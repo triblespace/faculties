@@ -718,13 +718,13 @@ fn wait_refreshes_an_arriving_message_target_without_rebuilding_health() {
 }
 
 #[test]
-fn authorized_reporting_frontends_maintain_lagging_targets_without_a_daemon() {
+fn reporting_frontends_read_stored_views_and_publish_nothing_for_their_inputs() {
     for frontend in ["poll", "show", "wake", "wait"] {
         let f = Fixture::new();
-        // Start with registered, exact targets, then append only raw source
-        // commits. Each fresh fixture makes this frontend own the catch-up.
+        // Registered targets, then writes as writers make them (commit and
+        // ensure), then the node's maintainer. The frontend only reads.
         f.maintain();
-        let body = "visible through eager reader upkeep";
+        let body = "visible through the stored views";
         let title = "a goal carried by the reporting frontend";
         let event = f.message(body, f.persona);
         let (goal, _) = faculties::goals::goal_fragment(
@@ -735,6 +735,7 @@ fn authorized_reporting_frontends_maintain_lagging_targets_without_a_daemon() {
         )
         .unwrap();
         f.publish(faculties::schemas::compass::DEFAULT_SCOPE_ID, goal);
+        f.maintain();
         let before = f.records();
         let report = match frontend {
             "poll" => text(&f.call("orient_poll", json!({"persona": f.who()}))),
@@ -775,17 +776,11 @@ fn authorized_reporting_frontends_maintain_lagging_targets_without_a_daemon() {
             .iter()
             .filter(|record| !before.contains(record))
             .collect();
-        assert!(
-            appended
-                .iter()
-                .any(|record| matches!(record, CollectionRecord::Attach(_))),
-            "{frontend} must attach the raw input before reporting"
-        );
         assert!(before.iter().all(|record| after.contains(record)));
         if matches!(frontend, "show" | "wait") {
             assert!(f.presented().contains(&event));
-            // A fresh reporting call catches up its own receipt projection;
-            // no external upkeep call is inserted to hide a duplicate.
+            // The receipt's writer ensured its projection; no upkeep call is
+            // inserted, and a fresh reporting call does not repeat the event.
             assert!(f
                 .call("orient_poll", json!({"persona": f.who()}))
                 .is_empty());
@@ -794,10 +789,10 @@ fn authorized_reporting_frontends_maintain_lagging_targets_without_a_daemon() {
                 f.presented().is_empty(),
                 "{frontend} must remain non-consuming"
             );
-            assert!(appended.iter().all(|record| matches!(
-                record,
-                CollectionRecord::Merge(_) | CollectionRecord::Attach(_)
-            )));
+            assert!(
+                appended.is_empty(),
+                "{frontend} reads stored views and publishes nothing: {appended:?}"
+            );
         }
     }
 }
@@ -883,9 +878,19 @@ fn rejected_complete_report_is_retryable_and_does_not_present() {
         .iter()
         .filter(|record| !before.contains(record))
         .collect();
-    assert_eq!(appended.len(), 1);
-    assert!(matches!(appended[0], CollectionRecord::Commit(_)));
-    f.maintain();
+    // One receipt COMMIT, and the ATTACHes its writer's ensure published.
+    assert_eq!(
+        appended
+            .iter()
+            .filter(|record| matches!(record, CollectionRecord::Commit(_)))
+            .count(),
+        1
+    );
+    assert!(appended.iter().all(|record| matches!(
+        record,
+        CollectionRecord::Commit(_) | CollectionRecord::Attach(_)
+    )));
+    // No maintainer pass: the receipt counts at once.
     assert!(f.call("orient_poll", json!({"persona":f.who()})).is_empty());
 }
 
@@ -944,12 +949,14 @@ fn distinct_signers_keep_private_receipts_over_shared_domain_views() {
     // Opened as the owner, whose ATTACHes this store believes.
     let mut pile = faculties::storage::open_pile_strict_as(&f.pile, owner.verifying_key()).unwrap();
     let mut overrides = Vec::new();
+    let mut shared_sources = Vec::new();
     for scope in [
         faculties::schemas::message::DEFAULT_SCOPE_ID,
         faculties::schemas::relations::DEFAULT_SCOPE_ID,
     ] {
         let source =
             faculties::collection_names::open(&mut pile, scope, owner.verifying_key()).unwrap();
+        shared_sources.push(source);
         // The source's READ is the only grant: the fact pair attached to it
         // names no policy, and every host builds its own attachments.
         grant_collection_read(&mut pile, source.handle(), &owner, other.verifying_key()).unwrap();
@@ -1013,6 +1020,22 @@ fn distinct_signers_keep_private_receipts_over_shared_domain_views() {
     assert!(f
         .call("orient_poll", json!({"persona": f.who()}))
         .is_empty());
+    // A store believes only its own host key's ATTACHes. The other zooid's
+    // host builds its own attachments of the shared sources: its maintainer,
+    // never its reads.
+    {
+        let mut pile =
+            faculties::storage::open_pile_strict_as(&f.pile, other.verifying_key()).unwrap();
+        for source in &shared_sources {
+            let succinct = pile.attach(*source, simple_to_succinct()).unwrap();
+            let rank9 = pile.attach(*source, raw_to_rank9(succinct)).unwrap();
+            pollster::block_on(async {
+                drop(pile.maintain_attached(succinct, &other).await.unwrap());
+                drop(pile.maintain_attached(rank9, &other).await.unwrap());
+            });
+        }
+        pile.close().unwrap();
+    }
     let run_other = |consume: bool| {
         let mut command = f.process_with_key(&other_key, None);
         command.envs(overrides.iter().map(|(name, value)| (name, value)));
@@ -1097,10 +1120,20 @@ fn missing_historical_receipt_payload_does_not_block_accepted_news() {
         .iter()
         .filter(|record| !before.contains(record))
         .collect();
-    assert_eq!(appended.len(), 1);
+    // One receipt COMMIT, and the ATTACHes its writer's ensure could build
+    // (the cold receipt's bytes are nowhere, so it stays unattached).
+    let commits: Vec<_> = appended
+        .iter()
+        .filter(|record| matches!(record, CollectionRecord::Commit(_)))
+        .collect();
+    assert_eq!(commits.len(), 1);
     assert!(
-        matches!(appended[0], CollectionRecord::Commit(commit) if commit.collection() == receipts.handle())
+        matches!(commits[0], CollectionRecord::Commit(commit) if commit.collection() == receipts.handle())
     );
+    assert!(appended.iter().all(|record| matches!(
+        record,
+        CollectionRecord::Commit(_) | CollectionRecord::Attach(_)
+    )));
     let mut pile = faculties::storage::open_pile_strict(&f.pile).unwrap();
     let snapshot = pile.snapshot().unwrap();
     assert!(!snapshot.contains_blob(cold.get_handle()).unwrap());

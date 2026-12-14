@@ -541,6 +541,7 @@ fn commit_message(f: &Fixture, to: Id, len: usize) {
         crate::clock::point_now().unwrap(),
     );
     store.commit(messages, &signer, fragment).unwrap();
+    crate::orient::owner_tests::ensured(&mut store, messages, &signer);
     store.close().unwrap();
 }
 
@@ -954,6 +955,7 @@ fn commit_shared_habit(f: &Fixture) -> triblespace::core::collection::records::C
         crate::habits::completion_fragment(habit, crate::clock::point_now().unwrap()).unwrap();
     fragment += done;
     store.commit(habits, &signer, fragment).unwrap();
+    crate::orient::owner_tests::ensured(&mut store, habits, &signer);
     store.close().unwrap();
     habits.handle()
 }
