@@ -1,8 +1,10 @@
 //! A fed Claude zooid (`claude -p --input-format stream-json`), fed by its
 //! feeder as agy is. A fake `claude` speaks stream-json: it logs every line
-//! as it arrives, mid-turn too, writes the session's transcript as the CLI does (a user line,
-//! then the reply), and holds a turn open while a `hold` file is there. No
-//! model runs.
+//! as it arrives, mid-turn too, writes the session's transcript as the CLI
+//! does (a user line, then the reply), and holds a turn open while a `hold`
+//! file is there (a tool running). What arrives meanwhile is taken into the
+//! same turn as a `queued_command` attachment, as the CLI does, unless a
+//! `spill` file makes it the next turn. No model runs.
 
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -99,10 +101,38 @@ while True:
          "message": {"usage": {"input_tokens": tokens, "output_tokens": 0}}})
     while there("hold"):
         time.sleep(0.02)
+    # The hold is a tool running: what was written meanwhile reaches the
+    # model once it ends, as a `queued_command` attachment answered in the
+    # same turn (claude 2.1.341, probe-claude-stream.md). With a `spill`
+    # file the turn's last call was running instead: what came stays
+    # queued, and is the next turn.
+    while not there("spill") and not lines.empty():
+        line = lines.get()
+        if not line:
+            lines.put(line)
+            break
+        n += 1
+        queued = json.loads(line)
+        at = "2026-12-10T00:00:%02d.000Z" % n
+        transcript({"type": "attachment", "sessionId": s, "uuid": "q%d" % n,
+                    "parentUuid": parent, "timestamp": at,
+                    "attachment": {"type": "queued_command",
+                                   "prompt": queued["message"]["content"]}})
+        transcript({"type": "assistant", "sessionId": s, "uuid": "a%d" % n,
+                    "parentUuid": "q%d" % n, "timestamp": at,
+                    "message": {"role": "assistant", "model": "claude-opus-5-5",
+                                "content": [{"type": "text", "text": "turn %d" % n}],
+                                "usage": {"input_tokens": 2}}})
+        parent = "a%d" % n
+        out({"type": "assistant", "parent_tool_use_id": None,
+             "message": {"usage": {"input_tokens": tokens, "output_tokens": 0}}})
     out({"type": "result", "subtype": "success", "is_error": error is not None,
          "terminal_reason": error, "result": "turn %d" % n,
          "session_id": s, "usage": {"input_tokens": 999999},
          "modelUsage": {"claude-opus-5-5": {"contextWindow": 1000}}})
+    # A `gap` file holds the moment between a result and the next turn.
+    while there("gap"):
+        time.sleep(0.02)
     if late:
         while not there("flush"):
             time.sleep(0.02)
@@ -854,13 +884,16 @@ fn some_reads() {
     std::thread::sleep(Duration::from_millis(300));
 }
 
-/// A claimed fed Claude: its feeder tells the node the run's session as its
-/// Claude names it, writes the node's offer only once the turn under way
-/// has its result, and once only. The node's lookup accepts it when the
-/// session's transcript shows it presented and answered, with that turn,
-/// and answers so again, once and for all.
+/// A claimed fed Claude hears news mid-turn, between two steps, as the old
+/// windows did (goal 9757224f, JP 14 Dec): its feeder tells the node the
+/// run's session as its Claude names it, and writes the node's offer while
+/// the prompt's turn is under way, not held for its result. The CLI takes
+/// it in once the running tool ends, as a `queued_command` attachment, and
+/// answers it in the same turn: one result for both. The node's lookup
+/// accepts it at that attachment, once and for all. One offer is in flight:
+/// another delivery meanwhile is held, and nothing more is written.
 #[test]
-fn a_claimed_fed_claude_takes_an_offer_between_turns_and_it_settles_once() {
+fn a_claimed_fed_claude_takes_an_offer_mid_turn_and_it_settles_once() {
     let f = fixture();
     let launched = fed_claude(&f, "claimed-claude-test");
     let fake = FakeClaude::start_claimed(&f, &launched, |dir| {
@@ -883,27 +916,49 @@ fn a_claimed_fed_claude_takes_an_offer_between_turns_and_it_settles_once() {
     assert_eq!(custody(&f, &launched), Some(launched.run));
     let report = "News: JP on Discord.\n";
     assert_eq!(node.deliver(report)["status"], "pending");
-    // The prompt's turn is under way: nothing goes in.
-    some_reads();
-    assert_eq!(fake.texts().len(), 1, "mid-turn: {:?}", fake.texts());
-    assert_eq!(
-        offer_state(&f, &launched),
-        Some(crate::spawn::handoff::OfferState::Prepared)
-    );
-    assert_eq!(node.lookup(false)["status"], "pending");
-    fake.release();
+    // The prompt's turn is under way, and the offer goes in all the same.
     let texts = fake.wait_for(2);
     assert_eq!(texts[1], node.presented(report));
+    assert_eq!(results(&f, &launched), 0, "written mid-turn");
+    assert_eq!(
+        offer_state(&f, &launched),
+        Some(crate::spawn::handoff::OfferState::Handing(
+            crate::spawn::handoff::Path::Stdin
+        ))
+    );
+    // Taken in by the CLI is not presented: no evidence before the tool ends.
+    assert_eq!(node.lookup(false)["status"], "pending");
+    let second = Node {
+        delivery: *ufoid(),
+        ..Node::new(&f, &launched)
+    };
+    assert_eq!(
+        second.deliver("News: a second line.\n")["status"],
+        "held",
+        "one offer in flight"
+    );
+    some_reads();
+    assert_eq!(fake.texts().len(), 2, "once: {:?}", fake.texts());
+    fake.release();
     let accepted = until_status(&node, "accepted");
-    // The turn is the session's, at the line that presented it.
+    // The turn is the session's, at the attachment that presented it.
     let whole = std::fs::read_to_string(&fake.transcript).unwrap();
     let at = whole
         .find(&crate::spawn::handoff::delivery_line(node.delivery))
         .unwrap();
     let start = whole[..at].rfind('\n').map_or(0, |end| end + 1);
-    assert!(start > 0, "after the prompt's turn: {whole}");
+    assert!(
+        whole[start..].starts_with(r#"{"type": "attachment""#),
+        "a queued_command: {whole}"
+    );
     assert_eq!(accepted["turn"], format!("{}:{start}", node.session));
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while results(&f, &launched) < 1 {
+        assert!(std::time::Instant::now() < deadline, "no result");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     some_reads();
+    assert_eq!(results(&f, &launched), 1, "one turn answered both");
     assert_eq!(fake.texts().len(), 2, "once: {:?}", fake.texts());
     assert_eq!(node.lookup(false), accepted);
     assert_eq!(
@@ -911,11 +966,75 @@ fn a_claimed_fed_claude_takes_an_offer_between_turns_and_it_settles_once() {
         accepted,
         "delivered again, settled once"
     );
+    // Settled, the slot takes the next delivery, and it goes in between turns.
+    assert_eq!(
+        second.deliver("News: a second line.\n")["status"],
+        "pending"
+    );
+    let texts = fake.wait_for(3);
+    assert_eq!(texts[2], second.presented("News: a second line.\n"));
+    until_status(&second, "accepted");
     let (end, status) = fake.finish();
     assert_eq!(end, FeedEnd::Stopped);
     assert!(status.success());
     assert_eq!(custody(&f, &launched), None);
     assert_eq!(node.lookup(true), accepted);
+}
+
+/// An offer written mid-turn while the turn's last call runs is not taken
+/// in by that turn: the CLI holds it queued, and it is the next turn. The
+/// turn's result then follows the write, yet the agent is not idle, so a
+/// context past its share does not close its input with the offer still
+/// queued. Only once the session's transcript shows it taken in, and its
+/// own turn has ended, does the context end; and the offer settles.
+#[test]
+fn a_claimed_fed_claude_offer_queued_past_its_turn_is_heard_before_its_context_ends() {
+    let f = fixture();
+    let launched = fed_claude(&f, "spill-claude-test");
+    let fake = FakeClaude::start_claimed(&f, &launched, |dir| {
+        for switch in ["hold", "spill", "gap"] {
+            std::fs::write(dir.join(switch), "").unwrap();
+        }
+        // Every turn is past the whole window.
+        std::fs::write(dir.join("tokens"), "2000").unwrap();
+    });
+    let node = Node::new(&f, &launched);
+    fake.wait_for(1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while custody(&f, &launched).is_none() {
+        assert!(std::time::Instant::now() < deadline, "no custody");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let report = "News: late in a turn.\n";
+    assert_eq!(node.deliver(report)["status"], "pending");
+    let texts = fake.wait_for(2);
+    assert_eq!(texts[1], node.presented(report));
+    fake.release();
+    while results(&f, &launched) < 1 {
+        assert!(std::time::Instant::now() < deadline, "no first result");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // The prompt's turn ended past its share, with the offer still queued.
+    some_reads();
+    assert!(
+        !fake.feeder_ended(),
+        "its input stays open while it is queued"
+    );
+    let delivery = crate::spawn::handoff::delivery_line(node.delivery);
+    assert!(
+        !std::fs::read_to_string(&fake.transcript)
+            .unwrap()
+            .contains(&delivery),
+        "not taken in yet"
+    );
+    std::fs::remove_file(fake.dir.join("gap")).unwrap();
+    until_ended(&fake);
+    assert_eq!(results(&f, &launched), 2);
+    until_status(&node, "accepted");
+    let (end, status) = fake.finish();
+    assert_eq!(end, FeedEnd::ContextOver);
+    assert!(status.success());
+    assert_eq!(custody(&f, &launched), None);
 }
 
 /// The rule of 10 Dec, claimed: an offer whose turn ended with nothing in
