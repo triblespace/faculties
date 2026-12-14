@@ -1089,6 +1089,16 @@ pub fn require_unit_safe(what: &str, path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Refuse an empty or control-character path for values rendered only inside
+/// the shell script via [`shell_word`] (never into a systemd unit property),
+/// such as macOS `Application Support` paths for hosted MCP credentials.
+pub fn require_shell_path(what: &str, path: &str) -> Result<()> {
+    if path.is_empty() || path.chars().any(|ch| ch.is_control()) {
+        bail!("{what} {path:?} cannot be named in a shell path");
+    }
+    Ok(())
+}
+
 /// Everything the unit script needs, all of it literal.
 #[derive(Clone, Debug)]
 pub struct ScriptFacts<'a> {
@@ -1865,6 +1875,16 @@ mod tests {
         assert!(require_unit_safe("dir", "/home/x/lane").is_ok());
         for bad in ["/a b", "/a%h", "/a$X", "/a\"", ""] {
             assert!(require_unit_safe("dir", bad).is_err(), "{bad}");
+        }
+        assert!(
+            require_shell_path(
+                "hosted MCP credential dir",
+                "/Users/example/Library/Application Support/Erlkonig/hosted-mcp",
+            )
+            .is_ok()
+        );
+        for bad in ["", "/a\nb", "/a\0b"] {
+            assert!(require_shell_path("dir", bad).is_err(), "{bad:?}");
         }
     }
 
