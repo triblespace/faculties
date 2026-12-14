@@ -39,6 +39,7 @@ use crate::out::{Out, Part};
 use crate::relations::{ProfileInput, Relations};
 use crate::schemas::archive::archive as archive_attrs;
 use crate::schemas::imagine::imagine as imagine_attrs;
+use crate::schemas::quota::quota as quota_attrs;
 use crate::schemas::spawn::{
     spawn as attrs, DEFAULT_SCOPE_ID, KIND_OUTCOME, KIND_REQUEST, KIND_RUN, KIND_SPAWN,
     OUTCOME_ACCEPTED, OUTCOME_REFUSED, OUTCOME_RUNNING, OUTCOME_TERMINAL, TAG_COMPACTED_RUN,
@@ -491,11 +492,15 @@ pub struct LaunchConfig {
     /// none: codex then picks its own default, and the run records that no
     /// model was configured rather than a model it cannot know.
     pub codex_model: Option<String>,
-    /// The file codex keeps its login in, outside any run. A codex run gets
-    /// its own `CODEX_HOME` holding only a link to it, so it reads none of
-    /// the ambient configuration (MCP servers, hook trust, model). `None`
-    /// links nothing, for a codex that authenticates from its environment.
-    pub codex_auth: Option<PathBuf>,
+    /// The files codex keeps this host's logins in, outside any run, the
+    /// first being the one `--provider codex` runs on. A codex run gets its
+    /// own `CODEX_HOME` holding only a link to one of them, so it reads none
+    /// of the ambient configuration (MCP servers, hook trust, model). Each
+    /// login names the account it draws on ([`login_account`]), which is how
+    /// `auto` scores accounts rather than providers ([`LaunchConfig::offers`]).
+    /// Empty links nothing, for a codex that authenticates from its
+    /// environment.
+    pub codex_auth: Vec<PathBuf>,
     /// The `vibe` command, for `--provider mistral`.
     pub vibe: PathBuf,
     /// The model mistral zooids run. The per-run vibe configuration prices
@@ -684,7 +689,7 @@ impl LaunchConfig {
             model: "claude-opus-5-5".to_owned(),
             codex: PathBuf::from("codex"),
             codex_model: None,
-            codex_auth: Some(home.join(".codex/auth.json")),
+            codex_auth: vec![home.join(".codex/auth.json")],
             vibe: PathBuf::from("vibe"),
             mistral_model: "mistral-large-4".to_owned(),
             mistral_key_secret: "c2c7b31676a61315928103941b04d487".to_owned(),
@@ -750,6 +755,41 @@ impl LaunchConfig {
         self.own_build = Some(dir);
     }
 
+    /// The logins this host can run a hosted provider on, as `auto` and a
+    /// provider-error rollover score them: one per codex login file, named by
+    /// the account it holds ([`login_account`]), one for claude, named by
+    /// [`Self::claude_account`] when the host has that file, and one for agy,
+    /// whose login names no account here. A host without a codex login file
+    /// offers codex once, on its ambient login.
+    pub fn offers(&self) -> Vec<Offer> {
+        let ambient = |provider| Offer {
+            provider,
+            account: None,
+        };
+        let mut offers = vec![Offer {
+            provider: Provider::Claude,
+            account: self.claude_account(),
+        }];
+        if self.codex_auth.is_empty() {
+            offers.push(ambient(Provider::Codex));
+        }
+        offers.extend(self.codex_auth.iter().map(|login| Offer {
+            provider: Provider::Codex,
+            account: login_account(login),
+        }));
+        offers.push(ambient(Provider::Agy));
+        offers
+    }
+
+    /// The quota account this host's claude login draws on: the digest in
+    /// [`Self::claude_quota_account`], the same one its fed runs record
+    /// readings under. `None` when there is no such file or it is empty.
+    pub fn claude_account(&self) -> Option<String> {
+        let text = std::fs::read_to_string(self.claude_quota_account.as_ref()?).ok()?;
+        let account = text.trim();
+        (!account.is_empty()).then(|| account.to_owned())
+    }
+
     /// The PATH a zooid's next context is started on: `path` with the
     /// launching build ([`Self::own_build`]) moved last. A next context is a
     /// new launch, so the host's installed `zooid` starts it and the new
@@ -768,8 +808,8 @@ impl LaunchConfig {
             .join(":")
     }
 
-    /// The codex model from `SPAWN_CODEX_MODEL`, the codex login file from
-    /// `SPAWN_CODEX_AUTH`, the vibe command from `SPAWN_VIBE`, the Mistral
+    /// The codex model from `SPAWN_CODEX_MODEL`, the codex login files from
+    /// `SPAWN_CODEX_AUTH` (several separated by `:`, the first the default), the vibe command from `SPAWN_VIBE`, the Mistral
     /// key's Secrets version from `SPAWN_MISTRAL_KEY_SECRET`, a mistral
     /// run's price cap from `SPAWN_MISTRAL_MAX_PRICE`, the local executor
     /// from `SPAWN_LOCAL_EXECUTOR`, and the local unit's limits from
@@ -785,7 +825,12 @@ impl LaunchConfig {
         };
         self.codex_model = set("SPAWN_CODEX_MODEL");
         if let Some(auth) = set("SPAWN_CODEX_AUTH") {
-            self.codex_auth = Some(PathBuf::from(auth));
+            self.codex_auth = auth
+                .split(':')
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .collect();
         }
         if let Some(vibe) = set("SPAWN_VIBE") {
             self.vibe = PathBuf::from(vibe);
@@ -1113,49 +1158,146 @@ impl Provider {
     }
 }
 
-/// The provider `auto` picks from one quota reading: the one with the most
-/// headroom left in its tightest fresh window. Only claude and codex are
-/// candidates: they draw on plan quotas, and mistral, which bills money, is
-/// only ever run when it is named. A reading older than the quota
-/// faculty's stale age, or whose window has already reset, says nothing about
-/// now: such a provider is unknown, and unknown is never spare. Returns the
-/// provider and the readings that decided it.
-pub fn choose_provider(view: &crate::quota::operations::QuotaView) -> Result<(Provider, String)> {
-    use crate::schemas::quota::{PROVIDER_CLAUDE, PROVIDER_CODEX};
+/// One login a host can run a provider on, named by the quota account it
+/// draws on when the host can tell. A host offers one per codex login
+/// ([`LaunchConfig::codex_auth`]), one for claude and one for agy
+/// ([`LaunchConfig::offers`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offer {
+    pub provider: Provider,
+    /// The account's opaque quota digest ([`login_account`]); `None` when
+    /// the login does not say which account it is. A launch finds the login
+    /// again by this digest, so a choice carries no host's file path.
+    pub account: Option<String>,
+}
+
+/// What `auto` or a provider-error rollover chose: a provider, the account
+/// it runs on when its login names one, and the readings that decided it.
+/// The launch finds this host's login for the account ([`login_account`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Choice {
+    pub provider: Provider,
+    pub account: Option<String>,
+    pub reason: String,
+}
+
+/// The quota account a codex login draws on: the SHA-256 hex of the
+/// `tokens.account_id` in its `auth.json`, the digest the quota collector
+/// records for the same account (it hashes app-server's `accountId`). `None`
+/// when the file is missing, unreadable or names no account; its contents are
+/// never returned or logged.
+pub fn login_account(login: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(login).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let account = value.get("tokens")?.get("account_id")?.as_str()?;
+    (!account.is_empty()).then(|| hex::encode(Sha256::digest(account.as_bytes())))
+}
+
+fn quota_provider(provider: Provider) -> Option<Id> {
+    use crate::schemas::quota::{PROVIDER_CLAUDE, PROVIDER_CODEX, PROVIDER_GEMINI};
+    match provider {
+        Provider::Claude => Some(PROVIDER_CLAUDE),
+        Provider::Codex => Some(PROVIDER_CODEX),
+        Provider::Agy => Some(PROVIDER_GEMINI),
+        _ => None,
+    }
+}
+
+/// An offer's headroom: the least left in its account's fresh windows, with
+/// the reading that decided it, and how the offer is described. An offer
+/// that names no account is scored by the tightest window over all of its
+/// provider's accounts, since it may draw on any of them. A reading older
+/// than the quota faculty's stale age, or whose window has already reset,
+/// says nothing about now: such an offer is unknown.
+fn offer_headroom(
+    view: &crate::quota::operations::QuotaView,
+    offer: &Offer,
+) -> (Option<f64>, String) {
     let stale_after = i128::from(crate::quota::STALE_AFTER_SECONDS) * 1_000_000_000;
+    let name = offer_name(offer);
+    let Some(id) = quota_provider(offer.provider) else {
+        return (None, format!("{name} (no quota table)"));
+    };
+    let tightest = view
+        .groups
+        .iter()
+        .filter(|group| group.provider == id)
+        .filter(|group| {
+            offer
+                .account
+                .as_deref()
+                .is_none_or(|account| group.account == account)
+        })
+        .filter(|group| view.now - group.observed <= stale_after)
+        .filter(|group| group.resets_at.iter().any(|at| *at > view.now))
+        .filter_map(|group| {
+            let used = group.used_percent.iter().copied().fold(f64::NAN, f64::max);
+            (!used.is_nan()).then_some((100.0 - used, group))
+        })
+        .min_by(|(a, _), (b, _)| a.total_cmp(b));
+    match tightest {
+        Some((headroom, group)) => (
+            Some(headroom),
+            format!(
+                "{name} {headroom:.1}% left (reading {:x}, {} s window{})",
+                group.event,
+                group.window_secs,
+                group
+                    .bucket
+                    .as_deref()
+                    .map(|bucket| format!(", bucket {bucket}"))
+                    .unwrap_or_default()
+            ),
+        ),
+        None => (None, format!("{name} unknown (no fresh reading)")),
+    }
+}
+
+/// An offer as reasons name it: the provider, and its account by the first
+/// eight hex digits when it names one.
+fn offer_name(offer: &Offer) -> String {
+    match &offer.account {
+        Some(account) => format!(
+            "{} account {}",
+            offer.provider.name(),
+            &account[..account.len().min(8)]
+        ),
+        None => offer.provider.name().to_owned(),
+    }
+}
+
+/// The choice of `offer`, its reason naming what was chosen (the account by
+/// its first eight hex digits) before the readings that decided it.
+fn chosen(offer: &Offer, how: &str, readings: &str) -> Choice {
+    let what = offer_name(offer);
+    Choice {
+        provider: offer.provider,
+        account: offer.account.clone(),
+        reason: format!("{how} chose {what}: {readings}"),
+    }
+}
+
+/// What `auto` picks among a host's offers: the account with the most
+/// headroom left in its tightest fresh window. Candidates are accounts, not
+/// providers: one spent codex account leaves another codex account free.
+/// Only claude and codex offers are candidates: they draw on plan quotas,
+/// and mistral, which bills money, and agy are only ever run when named.
+/// Unknown is never spare.
+pub fn choose_provider(
+    view: &crate::quota::operations::QuotaView,
+    offers: &[Offer],
+) -> Result<Choice> {
     let mut known = Vec::new();
     let mut said = Vec::new();
-    for (provider, id) in [
-        (Provider::Claude, PROVIDER_CLAUDE),
-        (Provider::Codex, PROVIDER_CODEX),
-    ] {
-        let tightest = view
-            .groups
-            .iter()
-            .filter(|group| group.provider == id)
-            .filter(|group| view.now - group.observed <= stale_after)
-            .filter(|group| group.resets_at.iter().any(|at| *at > view.now))
-            .filter_map(|group| {
-                let used = group.used_percent.iter().copied().fold(f64::NAN, f64::max);
-                (!used.is_nan()).then_some((100.0 - used, group))
-            })
-            .min_by(|(a, _), (b, _)| a.total_cmp(b));
-        match tightest {
-            Some((headroom, group)) => {
-                said.push(format!(
-                    "{} {headroom:.1}% left (reading {:x}, {} s window{})",
-                    provider.name(),
-                    group.event,
-                    group.window_secs,
-                    group
-                        .bucket
-                        .as_deref()
-                        .map(|bucket| format!(", bucket {bucket}"))
-                        .unwrap_or_default()
-                ));
-                known.push((headroom, provider));
-            }
-            None => said.push(format!("{} unknown (no fresh reading)", provider.name())),
+    for offer in offers
+        .iter()
+        .filter(|offer| matches!(offer.provider, Provider::Claude | Provider::Codex))
+    {
+        let (headroom, text) = offer_headroom(view, offer);
+        said.push(text);
+        if let Some(headroom) = headroom {
+            known.push((headroom, offer));
         }
     }
     let readings = said.join("; ");
@@ -1164,7 +1306,7 @@ pub fn choose_provider(view: &crate::quota::operations::QuotaView) -> Result<(Pr
         .filter(|(headroom, _)| *headroom > 0.0)
         .max_by(|(a, _), (b, _)| a.total_cmp(b))
     {
-        Some((_, provider)) => Ok((provider, format!("auto: {readings}"))),
+        Some((_, offer)) => Ok(chosen(offer, "auto", &readings)),
         None => bail!(
             "--provider auto found no provider with known headroom ({readings}); name one with \
              --provider claude or --provider codex"
@@ -1172,78 +1314,60 @@ pub fn choose_provider(view: &crate::quota::operations::QuotaView) -> Result<(Pr
     }
 }
 
-/// Choose another eligible hosted provider after a provider-level error,
-/// excluding `excluded` (the provider that just errored plus any providers that
-/// already failed in the current consecutive provider-error chain).
+/// Choose another eligible hosted offer after a provider-level error,
+/// excluding the offers in `excluded` (the run that just errored plus the
+/// runs before it in the current consecutive provider-error chain). An
+/// excluded offer that names an account excludes only that account's login:
+/// one failed codex account leaves another codex account eligible. One that
+/// names none excludes every offer of its provider, since its run may have
+/// drawn on any of them.
 ///
-/// Eligible rollover targets are `claude`, `codex`, and `agy` (Mistral bills
-/// money and is only run when explicitly named; `local` is a separate runtime).
+/// Eligible rollover targets are `claude`, `codex`, and `agy` offers (Mistral
+/// bills money and is only run when explicitly named; `local` is a separate
+/// runtime). Each offer is scored by its own account, as `auto` does.
 /// Preference order:
-/// 1. Eligible candidate with the highest fresh Quota headroom (`> 0.0%`).
-/// 2. Eligible candidate with no fresh Quota reading (neither exhausted nor
-///    excluded — e.g. `agy` when Claude and Codex are both at 100%).
-/// Never picks an excluded provider or one whose fresh reading reports `<= 0%`.
+/// 1. The offer with the highest fresh Quota headroom (`> 0.0%`).
+/// 2. The first offer with no fresh Quota reading (neither exhausted nor
+///    excluded, e.g. `agy` when every Claude and Codex account is at 100%).
+/// Never picks an excluded offer or one whose fresh reading reports `<= 0%`.
 pub fn choose_fallback_provider(
     view: &crate::quota::operations::QuotaView,
-    excluded: &[Provider],
-) -> Result<(Provider, String)> {
-    use crate::schemas::quota::{PROVIDER_CLAUDE, PROVIDER_CODEX, PROVIDER_GEMINI};
-
-    let stale_after = i128::from(crate::quota::STALE_AFTER_SECONDS) * 1_000_000_000;
+    offers: &[Offer],
+    excluded: &[Offer],
+) -> Result<Choice> {
     let mut positive = Vec::new();
     let mut unread = Vec::new();
     let mut said = Vec::new();
-
-    for (provider, id) in [
-        (Provider::Claude, PROVIDER_CLAUDE),
-        (Provider::Codex, PROVIDER_CODEX),
-        (Provider::Agy, PROVIDER_GEMINI),
-    ] {
-        if excluded.contains(&provider) {
-            said.push(format!("{} excluded (failed)", provider.name()));
-            continue;
-        }
-        let tightest = view
-            .groups
-            .iter()
-            .filter(|group| group.provider == id)
-            .filter(|group| view.now - group.observed <= stale_after)
-            .filter(|group| group.resets_at.iter().any(|at| *at > view.now))
-            .filter_map(|group| {
-                let used = group.used_percent.iter().copied().fold(f64::NAN, f64::max);
-                (!used.is_nan()).then_some((100.0 - used, group))
-            })
-            .min_by(|(a, _), (b, _)| a.total_cmp(b));
-        match tightest {
-            Some((headroom, group)) => {
-                said.push(format!(
-                    "{} {headroom:.1}% left (reading {:x}, {} s window{})",
-                    provider.name(),
-                    group.event,
-                    group.window_secs,
-                    group
-                        .bucket
-                        .as_deref()
-                        .map(|bucket| format!(", bucket {bucket}"))
-                        .unwrap_or_default()
-                ));
-                if headroom > 0.0 {
-                    positive.push((headroom, provider));
-                }
+    let failed = |offer: &Offer| {
+        excluded.iter().any(|failed| {
+            failed.provider == offer.provider
+                && failed
+                    .account
+                    .as_ref()
+                    .is_none_or(|account| offer.account.as_ref() == Some(account))
+        })
+    };
+    for provider in [Provider::Claude, Provider::Codex, Provider::Agy] {
+        for offer in offers.iter().filter(|offer| offer.provider == provider) {
+            if failed(offer) {
+                said.push(format!("{} excluded (failed)", offer_name(offer)));
+                continue;
             }
-            None => {
-                said.push(format!("{} (no fresh quota reading)", provider.name()));
-                unread.push(provider);
+            let (headroom, text) = offer_headroom(view, offer);
+            said.push(text);
+            match headroom {
+                Some(headroom) if headroom > 0.0 => positive.push((headroom, offer)),
+                Some(_) => {}
+                None => unread.push(offer),
             }
         }
     }
-
     let readings = said.join("; ");
-    if let Some((_, provider)) = positive.into_iter().max_by(|(a, _), (b, _)| a.total_cmp(b)) {
-        return Ok((provider, format!("fallback: {readings}")));
+    if let Some((_, offer)) = positive.into_iter().max_by(|(a, _), (b, _)| a.total_cmp(b)) {
+        return Ok(chosen(offer, "fallback", &readings));
     }
-    if let Some(provider) = unread.into_iter().next() {
-        return Ok((provider, format!("fallback: {readings}")));
+    if let Some(offer) = unread.into_iter().next() {
+        return Ok(chosen(offer, "fallback", &readings));
     }
     bail!("no eligible fallback provider remains ({readings})")
 }
@@ -1302,6 +1426,10 @@ pub struct ZooidWish {
     /// Set only by [`Spawn::next_context`] when rolling a predecessor over
     /// onto another provider after a provider-level error.
     pub provider_switch: Option<super::ProviderSwitch>,
+    /// The quota account a next context goes on drawing on: the one its
+    /// predecessor's run recorded. The launch runs on this host's login for
+    /// it, or on the default login when the host has none, and says so.
+    pub account: Option<String>,
 }
 
 /// What a launch asks of its cover's size: `percent` of the worker's
@@ -1604,6 +1732,8 @@ pub struct RunView {
     pub report_text: Option<String>,
     pub provider: Vec<String>,
     pub provider_reason: Vec<String>,
+    /// The quota account the run's login drew on ([`RunFacts::account`]).
+    pub account: Vec<String>,
     pub model: Vec<String>,
     pub model_unset: Vec<String>,
     pub untinted: Vec<String>,
@@ -2599,11 +2729,13 @@ impl Spawn {
         Ok(routes)
     }
 
-    /// The concrete provider and why, before anything is touched.
-    fn resolve_provider(&self, provider: Provider) -> Result<(Provider, String)> {
+    /// The concrete provider, the quota account it runs on when one was
+    /// chosen (`None`: the host's default login), and why, before anything
+    /// is touched.
+    fn resolve_provider(&self, provider: Provider) -> Result<(Provider, Option<String>, String)> {
         match provider {
             Provider::Claude | Provider::Codex | Provider::Mistral | Provider::Agy => {
-                Ok((provider, format!("{} was asked for", provider.name())))
+                Ok((provider, None, format!("{} was asked for", provider.name())))
             }
             Provider::Local => match &self.launch.local {
                 Some(template)
@@ -2611,14 +2743,15 @@ impl Spawn {
                 {
                     bail!("{RUNTIME_UNSET}.")
                 }
-                Some(_) => Ok((provider, "local was asked for".to_owned())),
+                Some(_) => Ok((provider, None, "local was asked for".to_owned())),
                 None => bail!("{LOCAL_UNCONFIGURED}. Nothing was started."),
             },
             Provider::Auto => {
                 let view = crate::quota::operations::Quota::with_storage(self.storage.clone())
                     .show()
                     .context("--provider auto reads the quota faculty")?;
-                choose_provider(&view)
+                let choice = choose_provider(&view, &self.launch.offers())?;
+                Ok((choice.provider, choice.account, choice.reason))
             }
         }
     }
@@ -3624,15 +3757,19 @@ impl Spawn {
         if cover_wish.window == Some(0) {
             bail!("--window 0 is not a context window");
         }
-        let (provider, provider_reason) = match &zooid.provider_switch {
+        let (provider, wanted_account, provider_reason) = match &zooid.provider_switch {
             Some(switch) => (
                 provider,
+                switch.to_account.clone(),
                 format!(
                     "switched from {} ({}): {}",
                     switch.from_provider, switch.error_reason, switch.choice_reason
                 ),
             ),
-            None => self.resolve_provider(provider)?,
+            None => {
+                let (provider, account, reason) = self.resolve_provider(provider)?;
+                (provider, account.or_else(|| zooid.account.clone()), reason)
+            }
         };
         let (mut spawn_fragment, mut spawn, brief_handle) = super::spawn_core(&brief.text)?;
         // A named zooid given another brief since it began runs that brief
@@ -3663,7 +3800,44 @@ impl Spawn {
         } else {
             unit.clone()
         };
-        let launch = &self.launch;
+        // The login of the account chosen or carried over replaces the
+        // host's default; an account with no login here runs on the default.
+        let chosen_launch;
+        let mut provider_reason = provider_reason;
+        let launch = match wanted_account.filter(|_| provider == Provider::Codex) {
+            Some(account) => match self
+                .launch
+                .codex_auth
+                .iter()
+                .find(|login| login_account(login).as_deref() == Some(account.as_str()))
+            {
+                Some(login) => {
+                    let mut with_login = self.launch.clone();
+                    with_login.codex_auth.retain(|other| other != login);
+                    with_login.codex_auth.insert(0, login.clone());
+                    chosen_launch = with_login;
+                    &chosen_launch
+                }
+                None => {
+                    provider_reason.push_str(&format!(
+                        "; account {} has no codex login on this host, so it runs on the \
+                         default login",
+                        &account[..account.len().min(8)]
+                    ));
+                    &self.launch
+                }
+            },
+            None => &self.launch,
+        };
+        // The account the run's login draws on, whatever chose it.
+        let account = match provider {
+            Provider::Codex => launch
+                .codex_auth
+                .first()
+                .and_then(|login| login_account(login)),
+            Provider::Claude => launch.claude_account(),
+            _ => None,
+        };
         let files = [
             ("prompt", launch.file(&name, "prompt")),
             ("script", launch.file(&name, "sh")),
@@ -3703,7 +3877,7 @@ impl Spawn {
         };
         let (model, model_unset) = launch.model_for(provider);
         if provider == Provider::Codex {
-            if let Some(auth) = &launch.codex_auth {
+            if let Some(auth) = launch.codex_auth.first() {
                 if !auth.exists() {
                     bail!(
                         "codex is not logged in here: {} does not exist, so a codex zooid \
@@ -4092,6 +4266,7 @@ impl Spawn {
                 wake: (!wake_parts.is_empty()).then(|| wake.clone()),
                 provider: provider.name().to_owned(),
                 provider_reason: provider_reason.clone(),
+                account: account.clone(),
                 model: model.clone(),
                 model_unset: model_unset.clone(),
                 untinted: None,
@@ -4229,7 +4404,7 @@ impl Spawn {
             match provider {
                 Provider::Codex => codex_home_for_run(
                     &codex_home,
-                    launch.codex_auth.as_deref(),
+                    launch.codex_auth.first().map(PathBuf::as_path),
                     &codex_mcp_config(&script_path),
                 )?,
                 Provider::Mistral => vibe_home_for_run(
@@ -5304,10 +5479,15 @@ impl Spawn {
                     super::handle_text(view.briefed.current)
                 )
             })?;
-            let (next_provider, provider_switch) = match cause {
+            let (next_provider, provider_switch, account) = match cause {
                 NextContextCause::LimitReached | NextContextCause::HostStopped => (
                     Provider::parse(&one("providers", &context.provider)?)?,
                     None,
+                    // The account it drew on, when its run recorded exactly one.
+                    match context.account.as_slice() {
+                        [account] => Some(account.clone()),
+                        _ => None,
+                    },
                 ),
                 NextContextCause::ProviderError {
                     failed_provider,
@@ -5318,15 +5498,18 @@ impl Spawn {
                         crate::quota::operations::Quota::with_storage(self.storage.clone())
                             .show()
                             .context("provider-error rollover reads the quota faculty")?;
-                    let (chosen, choice_reason) = choose_fallback_provider(&quota_view, &excluded)?;
+                    let choice =
+                        choose_fallback_provider(&quota_view, &self.launch.offers(), &excluded)?;
                     (
-                        chosen,
+                        choice.provider,
                         Some(super::ProviderSwitch {
                             from_provider: failed_provider.name().to_owned(),
                             error_reason: reason,
-                            to_provider: chosen.name().to_owned(),
-                            choice_reason,
+                            to_provider: choice.provider.name().to_owned(),
+                            choice_reason: choice.reason,
+                            to_account: choice.account,
                         }),
+                        None,
                     )
                 }
             };
@@ -5348,6 +5531,7 @@ impl Spawn {
                     first_only: false,
                     occurrence: None,
                     provider_switch,
+                    account,
                 },
             };
             Ok(NextContext::Started(self.run(&request)?))
@@ -7840,6 +8024,10 @@ fn run_view<R: BlobStoreGet + ?Sized>(
             )
             .collect(),
         ),
+        account: texts(
+            find!(handle: TextHandle, pattern!(facts, [{ run @ quota_attrs::account: ?handle }]))
+                .collect(),
+        ),
         untinted: texts(
             find!(handle: TextHandle, pattern!(facts, [{ run @ attrs::untinted: ?handle }]))
                 .collect(),
@@ -8451,7 +8639,9 @@ pub enum NextContextCause {
     ProviderError {
         failed_provider: Provider,
         reason: String,
-        excluded: Vec<Provider>,
+        /// The offers the error chain failed on: each run's provider, and
+        /// the account it drew on when its run recorded one.
+        excluded: Vec<Offer>,
     },
     /// Its own node stopped it on the node's way down
     /// ([`TAG_PARENT_STOPPED_RUN`]): the zooid did not choose that end, so
@@ -8459,10 +8649,7 @@ pub enum NextContextCause {
     HostStopped,
 }
 
-fn provider_error_rollover(
-    view: &SpawnView,
-    at: usize,
-) -> Option<(Provider, String, Vec<Provider>)> {
+fn provider_error_rollover(view: &SpawnView, at: usize) -> Option<(Provider, String, Vec<Offer>)> {
     let context = &view.runs[at];
     // A hosted process its feeder stopped after its error result ended by that
     // error: the signal is the stop's ([`hosted::its_result_stands`]).
@@ -8491,15 +8678,25 @@ fn provider_error_rollover(
         .first()
         .cloned()
         .unwrap_or_else(|| format!("{} provider error", failed_provider.name()));
-    let mut excluded = vec![failed_provider];
+    // The offer a run failed on: its provider, and its account when it
+    // recorded exactly one (a codex login that names its account).
+    let failed_offer = |run: &RunView, provider| Offer {
+        provider,
+        account: match run.account.as_slice() {
+            [account] => Some(account.clone()),
+            _ => None,
+        },
+    };
+    let mut excluded = vec![failed_offer(context, failed_provider)];
     for earlier in view.runs[..at].iter().rev() {
         if !earlier.provider_error_ended {
             break;
         }
         if let [name] = earlier.provider.as_slice() {
             if let Ok(p) = Provider::parse(name) {
-                if !excluded.contains(&p) {
-                    excluded.push(p);
+                let offer = failed_offer(earlier, p);
+                if !excluded.contains(&offer) {
+                    excluded.push(offer);
                 }
             }
         }
@@ -8556,10 +8753,20 @@ pub fn next_context_due_with_cause(
     let cause = if let Some(Ok(())) = limit {
         NextContextCause::LimitReached
     } else if let Some((failed_provider, reason, excluded)) = provider_error_rollover(view, at) {
-        if excluded.len() >= 3 {
+        // Every eligible provider failed with no account named, so no login
+        // of any of them is left; a chain that failed on named accounts is
+        // decided at launch, against this host's offers.
+        let wholesale = [Provider::Claude, Provider::Codex, Provider::Agy]
+            .into_iter()
+            .all(|provider| {
+                excluded
+                    .iter()
+                    .any(|offer| offer.provider == provider && offer.account.is_none())
+            });
+        if wholesale {
             let tried = excluded
                 .iter()
-                .map(|p| p.name())
+                .map(offer_name)
                 .collect::<Vec<_>>()
                 .join(", ");
             return Err(format!(
@@ -8944,6 +9151,9 @@ fn show_run(out: &mut String, name: &str, run: &RunView, whole: bool) {
     if !run.provider_reason.is_empty() {
         writeln!(out, "  provider reason: {}", join(&run.provider_reason)).unwrap();
     }
+    if !run.account.is_empty() {
+        writeln!(out, "  account: {}", join(&run.account)).unwrap();
+    }
     if !run.model.is_empty() {
         writeln!(out, "  model: {}", join(&run.model)).unwrap();
     }
@@ -9266,7 +9476,7 @@ mod tests {
             model: "claude-opus-5-5".to_owned(),
             codex: PathBuf::from("/fake/codex"),
             codex_model: None,
-            codex_auth: Some(codex_auth),
+            codex_auth: vec![codex_auth],
             vibe: PathBuf::from("/fake/vibe"),
             mistral_model: "mistral-large-4".to_owned(),
             mistral_key_secret: "c2c7b31676a61315928103941b04d487".to_owned(),
@@ -10348,6 +10558,7 @@ mod tests {
             first_only: false,
             occurrence: None,
             provider_switch: None,
+            account: None,
         };
         let next = spawn.run(&request).unwrap();
         assert_eq!(next.name, first.name);
@@ -10507,6 +10718,7 @@ mod tests {
             first_only: false,
             occurrence: None,
             provider_switch: None,
+            account: None,
         };
         let next = spawn.run(&request).unwrap();
         assert_eq!(newest_run(&spawn, &next).predecessor_end, [tail]);
@@ -12541,6 +12753,83 @@ mod tests {
             .is_none());
     }
 
+    /// Records one quota reading of `account` at `used` percent, read a
+    /// minute ago, its window resetting in an hour.
+    fn read_quota(f: &Fixture, provider: Id, account: &str, used: f64) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        crate::quota::operations::Quota::with_storage(f.storage.clone())
+            .record(crate::quota::Observation {
+                provider,
+                account: account.to_owned(),
+                window_secs: 18_000,
+                used_percent: used,
+                resets_at: now + 3_600,
+                observed_at: now - 60,
+                host: "test".to_owned(),
+                bucket: None,
+            })
+            .unwrap();
+    }
+
+    /// `auto` runs on the free codex account's own login, and every codex
+    /// run records the account its login draws on.
+    #[test]
+    fn auto_runs_on_the_chosen_accounts_login_and_the_run_records_it() {
+        use crate::schemas::quota::{PROVIDER_CLAUDE, PROVIDER_CODEX};
+        let f = fixture();
+        let (spent_login, spent) = codex_login(f.directory.path(), "spent.json", "acct-spent");
+        let (free_login, free) = codex_login(f.directory.path(), "free.json", "acct-free");
+        let spawn = f.relaunch(|launch| {
+            launch.codex_auth = vec![spent_login.clone(), free_login.clone()];
+        });
+        read_quota(&f, PROVIDER_CLAUDE, "claude-account", 50.0);
+        read_quota(&f, PROVIDER_CODEX, &spent, 100.0);
+        read_quota(&f, PROVIDER_CODEX, &free, 0.0);
+        let mut request = f.request("Auto task on accounts.");
+        request.provider = Provider::Auto;
+        let launched = spawn.run(&request).unwrap();
+        assert_eq!(
+            launched.provider,
+            Provider::Codex,
+            "{}",
+            launched.provider_reason
+        );
+        let home = hosted::codex_home(&spawn.launch.state_dir, &launched.name, launched.run);
+        assert_eq!(
+            std::fs::read_link(home.join("auth.json")).unwrap(),
+            free_login
+        );
+        let run = &spawn.show(&launched.name).unwrap().runs[0];
+        assert_eq!(run.account, [free.clone()]);
+        assert!(
+            run.provider_reason[0].starts_with(&format!("auto chose codex account {}", &free[..8])),
+            "{:?}",
+            run.provider_reason
+        );
+        assert!(render_show(&spawn.show(&launched.name).unwrap(), false)
+            .contains(&format!("account: {free}")));
+
+        // Asked for by name, codex runs on the default login, and records it.
+        let mut request = f.request("Codex task on the default login.");
+        request.provider = Provider::Codex;
+        let launched = spawn.run(&request).unwrap();
+        let home = hosted::codex_home(&spawn.launch.state_dir, &launched.name, launched.run);
+        assert_eq!(
+            std::fs::read_link(home.join("auth.json")).unwrap(),
+            spent_login
+        );
+        assert_eq!(spawn.show(&launched.name).unwrap().runs[0].account, [spent]);
+
+        // A claude run draws on no codex account.
+        let launched = spawn.run(&f.request("Claude task.")).unwrap();
+        assert!(spawn.show(&launched.name).unwrap().runs[0]
+            .account
+            .is_empty());
+    }
+
     #[test]
     fn codex_writes_its_own_report_and_local_is_refused() {
         let f = fixture();
@@ -12664,7 +12953,7 @@ mod tests {
         let mut config = LaunchConfig::under_home(home);
         config.override_from(env(&[])).unwrap();
         assert_eq!(config.codex_model, None);
-        assert_eq!(config.codex_auth, Some(home.join(".codex/auth.json")));
+        assert_eq!(config.codex_auth, [home.join(".codex/auth.json")]);
         let mut config = LaunchConfig::under_home(home);
         config
             .override_from(env(&[
@@ -12673,13 +12962,25 @@ mod tests {
             ]))
             .unwrap();
         assert_eq!(config.codex_model.as_deref(), Some("gpt-5.2-codex"));
-        assert_eq!(config.codex_auth, Some(PathBuf::from("/other/auth.json")));
+        assert_eq!(config.codex_auth, [PathBuf::from("/other/auth.json")]);
+        // Several logins, separated as on a PATH; the first is the default.
+        let mut several = LaunchConfig::under_home(home);
+        several
+            .override_from(env(&[(
+                "SPAWN_CODEX_AUTH",
+                " /a/auth.json: /b/auth.json :",
+            )]))
+            .unwrap();
+        assert_eq!(
+            several.codex_auth,
+            [PathBuf::from("/a/auth.json"), PathBuf::from("/b/auth.json")]
+        );
         // Blank is unset: the default login stays.
         let mut config = LaunchConfig::under_home(home);
         config
             .override_from(env(&[("SPAWN_CODEX_AUTH", "  ")]))
             .unwrap();
-        assert_eq!(config.codex_auth, Some(home.join(".codex/auth.json")));
+        assert_eq!(config.codex_auth, [home.join(".codex/auth.json")]);
     }
 
     #[test]
@@ -12752,15 +13053,25 @@ mod tests {
         // A provider with all its quota left that is not claude or codex is
         // never a candidate: auto picks the nearly spent claude.
         let other = Id::new([9; 16]).unwrap();
-        let (chosen, why) = choose_provider(&view(vec![
-            group(PROVIDER_CLAUDE, 99.0, now - hour, now + hour),
-            group(other, 0.0, now - hour, now + hour),
-        ]))
+        let Choice {
+            provider: chosen,
+            reason: why,
+            ..
+        } = choose_provider(
+            &view(vec![
+                group(PROVIDER_CLAUDE, 99.0, now - hour, now + hour),
+                group(other, 0.0, now - hour, now + hour),
+            ]),
+            &ambient_offers(),
+        )
         .unwrap();
         assert_eq!(chosen, Provider::Claude);
         assert!(!why.contains("mistral"), "{why}");
         // With nothing known, auto refuses rather than falling to mistral.
-        let error = format!("{:#}", choose_provider(&view(vec![])).unwrap_err());
+        let error = format!(
+            "{:#}",
+            choose_provider(&view(vec![]), &ambient_offers()).unwrap_err()
+        );
         assert!(!error.contains("mistral"), "{error}");
     }
 
@@ -14042,6 +14353,7 @@ mod tests {
             wake: None,
             provider: Provider::Mistral.name().to_owned(),
             provider_reason: "legacy launch".to_owned(),
+            account: None,
             model: None,
             model_unset: None,
             untinted: None,
@@ -14158,11 +14470,18 @@ mod tests {
             statuses: vec![],
             status_error: None,
         };
-        let (chosen, why) = choose_provider(&view(vec![
-            group(PROVIDER_CLAUDE, 80.0, now - hour, now + hour),
-            group(PROVIDER_CLAUDE, 10.0, now - hour, now + hour),
-            group(PROVIDER_CODEX, 30.0, now - hour, now + hour),
-        ]))
+        let Choice {
+            provider: chosen,
+            reason: why,
+            ..
+        } = choose_provider(
+            &view(vec![
+                group(PROVIDER_CLAUDE, 80.0, now - hour, now + hour),
+                group(PROVIDER_CLAUDE, 10.0, now - hour, now + hour),
+                group(PROVIDER_CODEX, 30.0, now - hour, now + hour),
+            ]),
+            &ambient_offers(),
+        )
         .unwrap();
         // claude's tightest window has 20% left, codex's 70%.
         assert_eq!(chosen, Provider::Codex);
@@ -14172,24 +14491,219 @@ mod tests {
         );
 
         // A codex reading older than the stale age is unknown, never spare.
-        let (chosen, why) = choose_provider(&view(vec![
-            group(PROVIDER_CLAUDE, 90.0, now - hour, now + hour),
-            group(PROVIDER_CODEX, 0.0, now - 7 * hour, now + hour),
-        ]))
+        let Choice {
+            provider: chosen,
+            reason: why,
+            ..
+        } = choose_provider(
+            &view(vec![
+                group(PROVIDER_CLAUDE, 90.0, now - hour, now + hour),
+                group(PROVIDER_CODEX, 0.0, now - 7 * hour, now + hour),
+            ]),
+            &ambient_offers(),
+        )
         .unwrap();
         assert_eq!(chosen, Provider::Claude);
         assert!(why.contains("codex unknown"), "{why}");
 
         // A window that already reset says nothing about now; nothing known refuses.
-        let error = choose_provider(&view(vec![group(
-            PROVIDER_CLAUDE,
-            5.0,
-            now - hour,
-            now - 1,
-        )]))
+        let error = choose_provider(
+            &view(vec![group(PROVIDER_CLAUDE, 5.0, now - hour, now - 1)]),
+            &ambient_offers(),
+        )
         .unwrap_err();
         assert!(format!("{error:#}").contains("no provider with known headroom"));
-        assert!(choose_provider(&view(vec![])).is_err());
+        assert!(choose_provider(&view(vec![]), &ambient_offers()).is_err());
+    }
+
+    /// A host's offers with no codex login file: one each, account unknown.
+    fn ambient_offers() -> Vec<Offer> {
+        LaunchConfig {
+            codex_auth: Vec::new(),
+            ..LaunchConfig::under_home(Path::new("/nonexistent-home"))
+        }
+        .offers()
+    }
+
+    /// A codex login file whose account id is `account`, and the quota
+    /// digest that account is recorded under.
+    fn codex_login(dir: &Path, file: &str, account: &str) -> (PathBuf, String) {
+        use sha2::{Digest, Sha256};
+        let path = dir.join(file);
+        std::fs::write(
+            &path,
+            format!(r#"{{"tokens":{{"account_id":"{account}","access_token":"t"}}}}"#),
+        )
+        .unwrap();
+        (path, hex::encode(Sha256::digest(account.as_bytes())))
+    }
+
+    fn account_group(
+        provider: Id,
+        account: &str,
+        used: f64,
+        observed: i128,
+        resets_at: i128,
+    ) -> crate::quota::operations::QuotaGroup {
+        crate::quota::operations::QuotaGroup {
+            account: account.to_owned(),
+            ..group(provider, used, observed, resets_at)
+        }
+    }
+
+    /// A host's claude login is named by its account file, the one its fed
+    /// runs record readings under, so the claude offer is scored by that
+    /// account alone: another host's spent claude account does not rule out
+    /// this host's free one.
+    #[test]
+    fn the_claude_offer_is_scored_by_this_hosts_claude_account() {
+        use crate::schemas::quota::{PROVIDER_CLAUDE, PROVIDER_CODEX};
+        let dir = tempfile::tempdir().unwrap();
+        let account_file = dir.path().join("claude-account.sha256");
+        std::fs::write(&account_file, "c1a0de00\n").unwrap();
+        let config = LaunchConfig {
+            codex_auth: Vec::new(),
+            claude_quota_account: Some(account_file),
+            ..LaunchConfig::under_home(dir.path())
+        };
+        assert_eq!(config.claude_account().as_deref(), Some("c1a0de00"));
+        let hour = 3_600 * 1_000_000_000_i128;
+        let now = 100 * hour;
+        let readings = crate::quota::operations::QuotaView {
+            now,
+            examined: 0,
+            groups: vec![
+                account_group(PROVIDER_CLAUDE, "c1a0de00", 0.0, now - hour, now + hour),
+                account_group(PROVIDER_CLAUDE, "e15e0000", 100.0, now - hour, now + hour),
+                group(PROVIDER_CODEX, 70.0, now - hour, now + hour),
+            ],
+            status_examined: 0,
+            statuses: vec![],
+            status_error: None,
+        };
+        let choice = choose_provider(&readings, &config.offers()).unwrap();
+        assert_eq!(choice.provider, Provider::Claude, "{}", choice.reason);
+        assert_eq!(choice.account.as_deref(), Some("c1a0de00"));
+        assert!(
+            choice
+                .reason
+                .contains("claude account c1a0de00 100.0% left"),
+            "{}",
+            choice.reason
+        );
+        // Without the file the claude offer may draw on any claude account,
+        // so it is scored by the tightest of them, as before.
+        let ambient = LaunchConfig {
+            claude_quota_account: None,
+            ..config
+        };
+        assert_eq!(ambient.claude_account(), None);
+        let choice = choose_provider(&readings, &ambient.offers()).unwrap();
+        assert_eq!(choice.provider, Provider::Codex, "{}", choice.reason);
+        assert!(
+            choice.reason.contains("claude 0.0% left"),
+            "{}",
+            choice.reason
+        );
+    }
+
+    /// JP, 14 Dec 2026: accounts are a flat list, not grouped by provider.
+    /// One spent codex account leaves another codex account free.
+    #[test]
+    fn auto_scores_accounts_not_providers() {
+        use crate::schemas::quota::{PROVIDER_CLAUDE, PROVIDER_CODEX};
+        let dir = tempfile::tempdir().unwrap();
+        let (spent_login, spent) = codex_login(dir.path(), "spent.json", "acct-spent");
+        let (free_login, free) = codex_login(dir.path(), "free.json", "acct-free");
+        assert_eq!(login_account(&spent_login).as_deref(), Some(spent.as_str()));
+        assert_eq!(login_account(&dir.path().join("absent.json")), None);
+        let config = LaunchConfig {
+            codex_auth: vec![spent_login.clone(), free_login.clone()],
+            ..LaunchConfig::under_home(dir.path())
+        };
+        let offers = config.offers();
+        let hour = 3_600 * 1_000_000_000_i128;
+        let now = 100 * hour;
+        let view = |groups| crate::quota::operations::QuotaView {
+            now,
+            examined: 0,
+            groups,
+            status_examined: 0,
+            statuses: vec![],
+            status_error: None,
+        };
+        let readings = view(vec![
+            group(PROVIDER_CLAUDE, 50.0, now - hour, now + hour),
+            account_group(PROVIDER_CODEX, &spent, 100.0, now - hour, now + hour),
+            account_group(PROVIDER_CODEX, &free, 0.0, now - hour, now + hour),
+        ]);
+        let choice = choose_provider(&readings, &offers).unwrap();
+        assert_eq!(choice.provider, Provider::Codex, "{}", choice.reason);
+        assert_eq!(choice.account.as_deref(), Some(free.as_str()));
+        assert!(
+            choice
+                .reason
+                .starts_with(&format!("auto chose codex account {}", &free[..8])),
+            "{}",
+            choice.reason
+        );
+        assert!(
+            choice
+                .reason
+                .contains(&format!("codex account {} 0.0% left", &spent[..8])),
+            "{}",
+            choice.reason
+        );
+        // An account with no fresh reading is unknown, never spare, even
+        // when another account of its provider is read.
+        let only_spent = view(vec![
+            group(PROVIDER_CLAUDE, 50.0, now - hour, now + hour),
+            account_group(PROVIDER_CODEX, &spent, 100.0, now - hour, now + hour),
+        ]);
+        let choice = choose_provider(&only_spent, &offers).unwrap();
+        assert_eq!(choice.provider, Provider::Claude, "{}", choice.reason);
+        assert!(
+            choice
+                .reason
+                .contains(&format!("codex account {} unknown", &free[..8])),
+            "{}",
+            choice.reason
+        );
+        // A rollover off claude is scored the same way: the free account.
+        let failed = |provider, account: Option<&String>| Offer {
+            provider,
+            account: account.cloned(),
+        };
+        let claude = failed(Provider::Claude, None);
+        let choice = choose_fallback_provider(&readings, &offers, &[claude.clone()]).unwrap();
+        assert_eq!(choice.provider, Provider::Codex, "{}", choice.reason);
+        assert_eq!(choice.account.as_deref(), Some(free.as_str()));
+        // A run that failed on one codex account excludes that account
+        // only: the other codex account is still eligible.
+        let both_read = view(vec![
+            group(PROVIDER_CLAUDE, 50.0, now - hour, now + hour),
+            account_group(PROVIDER_CODEX, &spent, 10.0, now - hour, now + hour),
+            account_group(PROVIDER_CODEX, &free, 0.0, now - hour, now + hour),
+        ]);
+        let choice =
+            choose_fallback_provider(&both_read, &offers, &[failed(Provider::Codex, Some(&free))])
+                .unwrap();
+        assert_eq!(choice.provider, Provider::Codex, "{}", choice.reason);
+        assert_eq!(choice.account.as_deref(), Some(spent.as_str()));
+        assert!(
+            choice
+                .reason
+                .contains(&format!("codex account {} excluded (failed)", &free[..8])),
+            "{}",
+            choice.reason
+        );
+        // A codex run whose account is unknown excludes every codex login,
+        // and agy, unread, is next once claude has failed too.
+        let codex = failed(Provider::Codex, None);
+        let choice = choose_fallback_provider(&readings, &offers, &[codex.clone()]).unwrap();
+        assert_eq!(choice.provider, Provider::Claude, "{}", choice.reason);
+        let choice = choose_fallback_provider(&readings, &offers, &[codex, claude]).unwrap();
+        assert_eq!((choice.provider, choice.account), (Provider::Agy, None));
     }
 
     #[test]
@@ -17056,6 +17570,7 @@ mod tests {
             wake: None,
             provider: "agy".to_owned(),
             provider_reason: "test".to_owned(),
+            account: None,
             model: None,
             model_unset: None,
             untinted: None,

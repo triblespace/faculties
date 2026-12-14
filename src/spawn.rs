@@ -45,11 +45,12 @@ pub use operations::parent::{
     ChildExit, ChildSpec, Commit, Finished, LaunchRequest, UnfinishedRun,
 };
 pub use operations::{
-    choose_provider, context_span, inbox_failure, next_context_due, AgentEnd, AgentWatch,
-    CoverWish, FeedEnd, FeedRequest, GoalRequest, HostedMcp, InboxAnswer, InboxHook, InboxRequest,
-    LaunchConfig, Launched, Launcher, LibraryRenderer, NewsItem, NewsSource, NextContext,
-    OrientNews, Provider, Renderer, RequestView, RunRequest, RunView, SettleRequest, Settled,
-    Spawn, SpawnView, SystemdLauncher, UnitSpec, WaiterSpec, ZooidWish,
+    choose_fallback_provider, choose_provider, context_span, inbox_failure, login_account,
+    next_context_due, AgentEnd, AgentWatch, Choice, CoverWish, FeedEnd, FeedRequest, GoalRequest,
+    HostedMcp, InboxAnswer, InboxHook, InboxRequest, LaunchConfig, Launched, Launcher,
+    LibraryRenderer, NewsItem, NewsSource, NextContext, Offer, OrientNews, Provider, Renderer,
+    RequestView, RunRequest, RunView, SettleRequest, Settled, Spawn, SpawnView, SystemdLauncher,
+    UnitSpec, WaiterSpec, ZooidWish,
 };
 pub use rebrief::{BriefRequest, BriefRevision, Briefed, Briefing};
 
@@ -62,6 +63,7 @@ use triblespace::prelude::*;
 use crate::schemas::archive::archive as archive_attrs;
 use crate::schemas::blockdag;
 use crate::schemas::imagine::imagine as imagine_attrs;
+use crate::schemas::quota::quota as quota_attrs;
 use crate::schemas::spawn::{spawn as attrs, KIND_RUN, KIND_SPAWN, TAG_RESIDENT_RUN};
 
 pub type TextHandle = Inline<Handle<UTF8String>>;
@@ -209,6 +211,10 @@ pub struct RunFacts {
     pub wake: Option<String>,
     pub provider: String,
     pub provider_reason: String,
+    /// The quota account the run's login draws on, the opaque digest the
+    /// quota faculty records for it (`quota::account`); `None` when the
+    /// login names none here. A next context runs on the same account.
+    pub account: Option<String>,
     /// The model the agent was told to use; `None` when none was configured.
     pub model: Option<String>,
     /// Why no model was named, when `model` is `None`.
@@ -260,6 +266,10 @@ pub fn run_fragment(run: &RunFacts) -> (Fragment, Id) {
         .model_unset
         .as_ref()
         .map(|text| fragment.put::<UTF8String, _>(text.clone()));
+    let account = run
+        .account
+        .as_ref()
+        .map(|text| fragment.put::<UTF8String, _>(text.clone()));
     fragment += entity! { ExclusiveId::force_ref(&id) @
         attrs::persona: run.persona,
         archive_attrs::author: run.spawner,
@@ -270,6 +280,7 @@ pub fn run_fragment(run: &RunFacts) -> (Fragment, Id) {
         attrs::wake?: wake,
         attrs::provider: provider,
         attrs::provider_reason: provider_reason,
+        quota_attrs::account?: account,
         attrs::untinted?: untinted,
         attrs::model?: model,
         attrs::model_unset?: model_unset,
@@ -588,6 +599,9 @@ pub struct ProviderSwitch {
     pub error_reason: String,
     pub to_provider: String,
     pub choice_reason: String,
+    /// The quota account chosen, when its login names one; the launch runs
+    /// on this host's login for it.
+    pub to_account: Option<String>,
 }
 
 /// The context a zooid's next context follows: its run, the conversation the run

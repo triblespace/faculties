@@ -686,3 +686,57 @@ fn auth_error_excludes_failed_provider_even_when_its_quota_headroom_is_highest()
         "must exclude the failed provider even when its quota reading is highest"
     );
 }
+
+/// JP, 14 Dec 2026 (goal e0473dcb): accounts are a flat list. A codex run
+/// that hits the usage limit of its account rolls over onto another codex
+/// account with headroom, through that account's login, rather than
+/// leaving codex because one of its accounts is spent.
+#[test]
+fn provider_error_on_one_codex_account_rolls_over_to_another_codex_account() {
+    use crate::schemas::quota::{PROVIDER_CLAUDE, PROVIDER_CODEX};
+
+    let mut f = fixture();
+    let (spent_login, spent) = codex_login(f.directory.path(), "spent.json", "acct-spent");
+    let (free_login, free) = codex_login(f.directory.path(), "free.json", "acct-free");
+    f.spawn = f.relaunch(|launch| {
+        launch.codex_auth = vec![spent_login.clone(), free_login.clone()];
+    });
+    read_quota(&f, PROVIDER_CLAUDE, "claude-account", 80.0);
+    read_quota(&f, PROVIDER_CODEX, &spent, 100.0);
+    read_quota(&f, PROVIDER_CODEX, &free, 10.0);
+
+    let mut request = f.request("A Codex zooid whose first account runs out.");
+    request.provider = Provider::Codex;
+    let first = f.spawn.run(&request).unwrap();
+    assert_eq!(newest_run(&f.spawn, &first).account, [spent.clone()]);
+    codex_transcript(
+        &f,
+        &first,
+        Some(codex_end(
+            json!({"codex_error_info": "usage_limit_exceeded"}),
+        )),
+    );
+    set_unit(&f, "inactive");
+    settle_as(&f, &first, provider_failure()).unwrap();
+
+    let NextContext::Started(second) = next(&f, &first.name, first.run).unwrap() else {
+        panic!("provider error did not start a successor");
+    };
+    assert_eq!(second.provider, Provider::Codex);
+    let successor = newest_run(&f.spawn, &second);
+    assert_eq!(successor.account, [free.clone()]);
+    assert!(
+        successor
+            .provider_reason
+            .iter()
+            .any(|r| r.contains(&format!("codex account {} excluded (failed)", &spent[..8]))),
+        "{:?}",
+        successor.provider_reason
+    );
+    let home =
+        crate::spawn::hosted::codex_home(&f.spawn.launch.state_dir, &second.name, second.run);
+    assert_eq!(
+        std::fs::read_link(home.join("auth.json")).unwrap(),
+        free_login
+    );
+}

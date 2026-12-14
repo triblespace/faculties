@@ -525,6 +525,94 @@ fn a_context_its_node_stopped_comes_back_with_the_node() {
     }
 }
 
+/// CC, 14 Dec 2026 (goal e0473dcb): a next context of a zooid `auto` put on
+/// one codex account goes on drawing on that account, through this host's
+/// login for it, not the host's default login. When the host has no login
+/// for it, the default runs and the reason says so.
+#[test]
+fn a_next_context_goes_on_with_its_predecessors_codex_account() {
+    use crate::schemas::quota::{PROVIDER_CLAUDE, PROVIDER_CODEX};
+    let f = fixture();
+    let (spent_login, spent) = codex_login(f.directory.path(), "spent.json", "acct-spent");
+    let (free_login, free) = codex_login(f.directory.path(), "free.json", "acct-free");
+    let node = f.relaunch(|launch| {
+        launch.parent_owned = true;
+        launch.codex_auth = vec![spent_login.clone(), free_login.clone()];
+    });
+    read_quota(&f, PROVIDER_CLAUDE, "claude-account", 50.0);
+    read_quota(&f, PROVIDER_CODEX, &spent, 100.0);
+    read_quota(&f, PROVIDER_CODEX, &free, 0.0);
+    let mut request = named(&f, "Codex resident on accounts.", "account-test", true);
+    request.provider = Provider::Auto;
+    let first = committed(&node, &LaunchRequest::Run(request));
+    assert_eq!(
+        run_of(&node, "account-test", first.run).account,
+        [free.clone()]
+    );
+    node.parent_stopped("account-test", first.run).unwrap();
+    node.finish(
+        "account-test",
+        first.run,
+        ChildExit::Exited {
+            code: Some(0),
+            signal: None,
+        },
+    )
+    .unwrap();
+    let second = committed(
+        &node,
+        &LaunchRequest::Next {
+            name: "account-test".to_owned(),
+            after: first.run,
+        },
+    );
+    let run = run_of(&node, "account-test", second.run);
+    assert_eq!(run.provider, ["codex"]);
+    assert_eq!(run.account, [free.clone()]);
+    let home = hosted::codex_home(&node.launch.state_dir, "account-test", second.run);
+    assert_eq!(
+        std::fs::read_link(home.join("auth.json")).unwrap(),
+        free_login
+    );
+
+    // A host without a login for that account runs the next one on its
+    // default login, and says so.
+    let elsewhere = f.relaunch(|launch| {
+        launch.parent_owned = true;
+        launch.codex_auth = vec![spent_login.clone()];
+    });
+    elsewhere
+        .parent_stopped("account-test", second.run)
+        .unwrap();
+    elsewhere
+        .finish(
+            "account-test",
+            second.run,
+            ChildExit::Exited {
+                code: Some(0),
+                signal: None,
+            },
+        )
+        .unwrap();
+    let third = committed(
+        &elsewhere,
+        &LaunchRequest::Next {
+            name: "account-test".to_owned(),
+            after: second.run,
+        },
+    );
+    let run = run_of(&elsewhere, "account-test", third.run);
+    assert_eq!(run.account, [spent]);
+    assert!(
+        run.provider_reason[0].contains(&format!(
+            "account {} has no codex login on this host, so it runs on the default login",
+            &free[..8]
+        )),
+        "{:?}",
+        run.provider_reason
+    );
+}
+
 /// Without the node's record, an end the node did not say it caused keeps
 /// its meaning: a signal, an exit 0 short of the limit, and a lost run each
 /// leave the zooid down, as before.
