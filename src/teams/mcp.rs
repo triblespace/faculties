@@ -11,7 +11,7 @@ use triblespace::prelude::Id;
 const TOOLS: &[Tool] = &[
     Tool { name: "teams_read", description: "Read resident, causally current Teams archive messages. Does not call Graph; use teams_pull explicitly for fresh data.", input_schema: r#"{"type":"object","properties":{"tenant":{"type":"string","description":"Concrete tenant selector. Omit only when one source is configured/available; never an OAuth authority such as common."},"chat_id":{"type":"string"},"since":{"type":"string","description":"RFC3339 or Graph timestamp."},"limit":{"type":"integer","minimum":0,"default":20,"description":"Newest N resident results; 0 means unlimited."},"descending":{"type":"boolean","default":false}},"required":[],"additionalProperties":false}"# },
     Tool { name: "teams_pull", description: "Complete one finite Graph delta round and append validated page receipts. Uses the configured app credential and trusted endpoint; may acquire attachment bytes.", input_schema: r#"{"type":"object","properties":{"tenant":{"type":"string","description":"Concrete tenant selector. Omit only when one source is configured/available; never an OAuth authority such as common."}},"required":[],"additionalProperties":false}"# },
-    Tool { name: "teams_send", description: "Send literal text to a Teams chat. Requires the configured professional context and an explicit matching present_as. May rotate encrypted delegated credentials.", input_schema: r#"{"type":"object","properties":{"tenant":{"type":"string","description":"Concrete tenant selector. Omit only when one source is configured/available; never an OAuth authority such as common."},"present_as":{"type":"string"},"chat_id":{"type":"string"},"text":{"type":"string","description":"Literal message text. @file and @- never read host input."}},"required":["present_as","chat_id","text"],"additionalProperties":false}"# },
+    Tool { name: "teams_send", description: "Send literal text and/or file attachments to a Teams chat. Requires the configured professional context and an explicit matching present_as. Each attachment is uploaded to the sender's OneDrive (Microsoft Teams Chat Files, requiring Files.ReadWrite delegated scope), shared read-only strictly with the other members of that chat (requireSignIn, no org/anonymous link, no email invite), and attached as a Graph reference. At most 10 files and 20 MiB total. May rotate encrypted delegated credentials.", input_schema: r#"{"type":"object","properties":{"tenant":{"type":"string","description":"Concrete tenant selector. Omit only when one source is configured/available; never an OAuth authority such as common."},"present_as":{"type":"string"},"chat_id":{"type":"string"},"text":{"type":"string","default":"","description":"Optional literal message text. @file and @- never read host input. Required when attachments is empty."},"attachments":{"type":"array","maxItems":10,"items":{"type":"object","properties":{"filename":{"type":"string","minLength":1,"maxLength":255,"description":"Leaf filename, without path separators, control characters, or OneDrive-forbidden characters."},"file_id":{"type":"string","pattern":"^[0-9a-fA-F]{32}$","description":"Exact 32-hex Files entity ID or single-file import ID in this workspace, resolved as files_get. Use the Entity or Import ID from files_show or files_add, not a content Hash. A folder import is refused."},"path":{"type":"string","description":"Absolute path of the file on the MCP server's host, read with the server process's permissions, which are a capability, not authority: pass only paths the user or task authorizes, and workspace selection authorizes none."}},"required":["filename"],"oneOf":[{"required":["file_id"],"not":{"required":["path"]}},{"required":["path"],"not":{"required":["file_id"]}}],"additionalProperties":false}}},"required":["present_as","chat_id"],"additionalProperties":false}"# },
     Tool { name: "teams_users_list", description: "Query one Microsoft Graph directory page using configured delegated authentication.", input_schema: r#"{"type":"object","properties":{"tenant":{"type":"string","description":"Concrete tenant selector. Omit only when one source is configured/available; never an OAuth authority such as common."},"prefix":{"type":"string"},"limit":{"type":"integer","minimum":0,"default":20,"description":"Requested page size; 0 omits Graph's top parameter."}},"required":[],"additionalProperties":false}"# },
     Tool { name: "teams_presence_set", description: "Set the configured user's presence with an explicit matching professional identity.", input_schema: r#"{"type":"object","properties":{"tenant":{"type":"string","description":"Concrete tenant selector. Omit only when one source is configured/available; never an OAuth authority such as common."},"present_as":{"type":"string"},"availability":{"type":"string","enum":["Available","Busy","Away","DoNotDisturb"]},"activity":{"type":"string","enum":["Available","InACall","InAConferenceCall","Away","Presenting"]},"duration_mins":{"type":"integer","minimum":5,"maximum":240,"default":60},"session_id":{"type":"string"}},"required":["present_as","availability"],"additionalProperties":false}"# },
     Tool { name: "teams_presence_get", description: "Query Graph presence for the supplied exact external user IDs.", input_schema: r#"{"type":"object","properties":{"tenant":{"type":"string","description":"Concrete tenant selector. Omit only when one source is configured/available; never an OAuth authority such as common."},"user_ids":{"type":"array","items":{"type":"string"},"minItems":1}},"required":["user_ids"],"additionalProperties":false}"# },
@@ -74,11 +74,72 @@ struct Similar {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SendAttachmentArg {
+    filename: String,
+    file_id: Option<String>,
+    path: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Send {
     tenant: Option<String>,
     present_as: String,
     chat_id: String,
+    #[serde(default)]
     text: String,
+    #[serde(default, deserialize_with = "crate::mcp::object::vec")]
+    attachments: Vec<SendAttachmentArg>,
+}
+impl Send {
+    fn decode_attachments(
+        &self,
+        files: &crate::files::operations::Files,
+    ) -> Result<Vec<SendAttachment>> {
+        if self.attachments.len() > MAX_SEND_ATTACHMENTS {
+            return Err(invalid_arguments(format!(
+                "at most {MAX_SEND_ATTACHMENTS} attachments per Teams message"
+            )));
+        }
+        if self.text.trim().is_empty() && self.attachments.is_empty() {
+            return Err(invalid_arguments(
+                "teams_send requires non-empty text or at least one attachment",
+            ));
+        }
+        for attachment in &self.attachments {
+            validate_send_filename(&attachment.filename).map_err(invalid_arguments)?;
+            match (&attachment.file_id, &attachment.path) {
+                (Some(id), None)
+                    if id.len() == 32 && triblespace::prelude::Id::from_hex(id).is_some() => {}
+                (Some(_), None) => {
+                    return Err(invalid_arguments(
+                        "file_id must be an exact 32-character Files entity or single-file import id",
+                    ));
+                }
+                (None, Some(path)) => {
+                    crate::mcp::input::absolute(path).map_err(invalid_arguments)?;
+                }
+                _ => {
+                    return Err(invalid_arguments(
+                        "each attachment requires exactly one of file_id or path",
+                    ));
+                }
+            }
+        }
+        let mut budget = crate::mcp::input::InputBudget::new(MAX_SEND_ATTACHMENT_BYTES as u64);
+        let mut resolved = Vec::with_capacity(self.attachments.len());
+        for attachment in &self.attachments {
+            let bytes = budget.reference(
+                files,
+                attachment.file_id.as_deref(),
+                attachment.path.as_deref(),
+            )?;
+            resolved.push(SendAttachment {
+                filename: attachment.filename.clone(),
+                bytes: bytes.as_ref().to_vec(),
+            });
+        }
+        Ok(resolved)
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -305,16 +366,22 @@ impl Faculty for Teams {
                 let args: Send = decode_arguments(arguments)?;
                 nonempty(&args.present_as, "present_as")?;
                 nonempty(&args.chat_id, "chat_id")?;
-                let value = self.selected(args.tenant)?.send(
-                    &args.present_as,
-                    &args.chat_id,
-                    &args.text,
-                )?;
+                let teams = self.selected(args.tenant.clone())?;
+                let attachments = if args.attachments.is_empty() {
+                    if args.text.trim().is_empty() {
+                        return Err(invalid_arguments(
+                            "teams_send requires non-empty text or at least one attachment",
+                        ));
+                    }
+                    Vec::new()
+                } else {
+                    let files =
+                        crate::files::operations::Files::with_storage(teams.storage().clone());
+                    args.decode_attachments(&files)?
+                };
+                let value = teams.send(&args.present_as, &args.chat_id, &args.text, &attachments)?;
                 render::activity(&value, out)?;
-                if let Some(id) = value.value.message_id {
-                    out.line(format!("message_id: {id}"))?;
-                }
-                out.line(format!("sent_to: {}", value.value.chat_id))
+                render::sent(&value.value, out)
             }
             "teams_users_list" => {
                 let args: Users = decode_arguments(arguments)?;
@@ -522,5 +589,78 @@ impl Faculty for Teams {
             }
             _ => bail!("unknown Teams MCP tool {name:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::operations::Files;
+    use serde_json::json;
+
+    #[test]
+    fn teams_send_decodes_file_id_and_rejects_invalid_attachment_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let pile = dir.path().join("teams-mcp.pile");
+        let key = dir.path().join("teams-mcp.key");
+        std::fs::File::create(&pile).unwrap();
+        crate::storage::initialize_signer(&pile, Some(&key)).unwrap();
+        let files = Files::new(pile, Some(key));
+        let id = files
+            .add_bytes(
+                Bytes::from_source(b"%PDF-1.4\nhello\n".to_vec()),
+                "scan.pdf",
+                "application/pdf",
+                &[],
+            )
+            .unwrap();
+
+        let args: Send = decode_arguments(Bytes::from_source(
+            json!({
+                "present_as": "Bot",
+                "chat_id": "19:chat@thread.v2",
+                "attachments": [{
+                    "filename": "scan.pdf",
+                    "file_id": format!("{id:x}"),
+                }]
+            })
+            .to_string()
+            .into_bytes(),
+        ))
+        .unwrap();
+        let decoded = args.decode_attachments(&files).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].filename, "scan.pdf");
+        assert_eq!(decoded[0].bytes, b"%PDF-1.4\nhello\n");
+
+        // Empty text and empty attachments must be refused.
+        let empty: Send = decode_arguments(Bytes::from_source(
+            json!({
+                "present_as": "Bot",
+                "chat_id": "19:chat@thread.v2",
+                "text": "   "
+            })
+            .to_string()
+            .into_bytes(),
+        ))
+        .unwrap();
+        assert!(empty.decode_attachments(&files).is_err());
+
+        // Passing both file_id and path must be refused.
+        let both: Send = decode_arguments(Bytes::from_source(
+            json!({
+                "present_as": "Bot",
+                "chat_id": "19:chat@thread.v2",
+                "attachments": [{
+                    "filename": "scan.pdf",
+                    "file_id": format!("{id:x}"),
+                    "path": "/tmp/scan.pdf"
+                }]
+            })
+            .to_string()
+            .into_bytes(),
+        ))
+        .unwrap();
+        assert!(both.decode_attachments(&files).is_err());
     }
 }
