@@ -159,7 +159,11 @@ mod tests {
         }
 
         fn news(&mut self) -> (health::HealthReport, News) {
-            let observation = self.sources.observe(&mut self.store, &self.signer).unwrap();
+            // The host's maintainer attaches the metrics; the reader reads.
+            self.sources
+                .maintain(&mut self.store, &self.signer)
+                .unwrap();
+            let observation = self.sources.observe(&mut self.store).unwrap();
             let report = observation.report();
             assert_eq!(report.attention, observation.attention().attention);
             // One reader across the fixture: receipts name their recipient,
@@ -171,7 +175,9 @@ mod tests {
 
         fn presented(&mut self, event: Id) -> bool {
             // Observe through the real receipt projection, not a fixture ledger.
-            self.sources.observe(&mut self.store, &self.signer).unwrap();
+            self.sources
+                .maintain(&mut self.store, &self.signer)
+                .unwrap();
             let receipts = self
                 .sources
                 .presentations
@@ -261,7 +267,9 @@ mod tests {
             .await
             .unwrap()
         });
-        let observation = selected.observe(&mut f.store, &f.signer).unwrap();
+        // The host's maintainer attaches the metrics; the reader only reads.
+        selected.maintain(&mut f.store, &f.signer).unwrap();
+        let observation = selected.observe(&mut f.store).unwrap();
         assert_eq!(
             observation
                 .report()
@@ -652,7 +660,7 @@ mod tests {
             Duration::from_secs(60),
         ))
         .unwrap();
-        sources.observe(&mut reopened, &f.signer).unwrap();
+        sources.maintain(&mut reopened, &f.signer).unwrap();
         let receipts = sources
             .presentations
             .observe(&reopened.snapshot().unwrap())

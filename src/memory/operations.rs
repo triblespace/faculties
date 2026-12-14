@@ -277,8 +277,27 @@ impl Memory {
         tags: &[String],
         writer: Option<&str>,
     ) -> Result<CreatedMemory> {
+        self.create_by_with_image(summary, range, tags, writer, None)
+    }
+
+    /// Create a text memory chunk, optionally opting in to store lossless image
+    /// bytes beside `ctx::summary` on `ctx::image`. When `image` is `None`, the
+    /// chunk's identity core is identical to [`Self::create_by`].
+    pub fn create_by_with_image(
+        &self,
+        summary: &str,
+        range: Option<(Epoch, Epoch)>,
+        tags: &[String],
+        writer: Option<&str>,
+        image: Option<&[u8]>,
+    ) -> Result<CreatedMemory> {
         if summary.is_empty() {
             bail!("memory summary must not be empty");
+        }
+        if let Some(bytes) = image {
+            if bytes.is_empty() {
+                bail!("memory image must not be empty");
+            }
         }
         let now = clock::now()?;
         let range = range.unwrap_or((now - moment(), now));
@@ -303,12 +322,44 @@ impl Memory {
                     }
                 })?
             };
-            let id = publish_text_chunk(storage, references, summary, range, tags, now, author)?;
+            let id = publish_text_chunk(
+                storage, references, summary, image, range, tags, now, author,
+            )?;
             Ok(CreatedMemory {
                 id,
                 start: range.0,
                 end: range.1,
             })
+        })
+    }
+
+    /// Attach a compact NVFP4 visual impression observation to an existing
+    /// Memory chunk in the same Memory collection, never mutating the chunk's
+    /// own identity core.
+    pub fn attach_visual_impression(
+        &self,
+        about_chunk: Id,
+        model_root: Id,
+        nvfp4_payload: &[u8],
+        source_image: Option<memory_model::ImageHandle>,
+        codec_version: &str,
+        origin: memory_model::VisualImpressionOrigin,
+    ) -> Result<Id> {
+        let now = clock::now()?;
+        let observed_at = clock::point(now)?;
+        self.with_operation(|storage| {
+            let (fragment, id) =
+                memory_model::visual_impression_fragment(memory_model::VisualImpressionDraft {
+                    about_chunk,
+                    model_root,
+                    nvfp4_payload: nvfp4_payload.to_vec(),
+                    source_image,
+                    codec_version: codec_version.to_owned(),
+                    origin,
+                    observed_at: BTreeSet::from([observed_at]),
+                })?;
+            storage.publish_memory(fragment)?;
+            Ok(id)
         })
     }
     /// Store exact resident bytes. Presentation validates/derives a view later;
@@ -1529,6 +1580,7 @@ fn create_chunk(
         storage,
         references,
         summary_text,
+        None,
         range,
         tags,
         observed_at,
@@ -1548,10 +1600,12 @@ fn resolve_hard_references(loaded: &LoadedMemory, summary_text: &str) -> Result<
 }
 
 /// Publish a text chunk whose references are already resolved.
+#[allow(clippy::too_many_arguments)]
 fn publish_text_chunk(
     storage: MemoryStorage<'_>,
     reference_ids: BTreeSet<Id>,
     summary_text: &str,
+    image: Option<&[u8]>,
     range: (Epoch, Epoch),
     tags: &[String],
     observed_at: Epoch,
@@ -1560,8 +1614,15 @@ fn publish_text_chunk(
     let start_at = clock::point(range.0)?;
     let end_at = clock::point(range.1)?;
     let observed_at = clock::point(observed_at)?;
+    let content = match image {
+        Some(bytes) => memory_model::ChunkDraftContent::TextWithImage {
+            summary: summary_text.to_owned(),
+            image: bytes.to_vec(),
+        },
+        None => memory_model::ChunkDraftContent::Text(summary_text.to_owned()),
+    };
     let (fragment, chunk_id) = memory_model::chunk_fragment(memory_model::ChunkDraft {
-        content: memory_model::ChunkDraftContent::Text(summary_text.to_owned()),
+        content,
         start_at,
         end_at,
         tags: tags.iter().cloned().collect(),

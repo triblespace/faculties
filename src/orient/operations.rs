@@ -654,7 +654,6 @@ impl Orient {
                     "Relations",
                 )
                 .await?;
-                relations.maintain(pile, signer).await?;
                 let snapshot = pile.snapshot().context("freeze Relations for persona")?;
                 let relations = relations.observe(&snapshot)?;
                 resolve_resident_persona(relations.view(), &snapshot, selector)
@@ -1289,14 +1288,10 @@ impl ReceiptSource {
         Ok(ReceiptObservation { collection, view })
     }
 
-    /// Attach this run's own receipts into the queryable projection. A run that
-    /// is about to report does this before observing, so a re-armed run reads
-    /// its receipts through the projection rather than from their bytes. The
-    /// background maintainer attaches the same projection; this call only
-    /// closes the window between the commit and that maintainer's next pass.
-    /// Both the ordinary path and the resident-only health path call this,
-    /// each with its own store, so the two cannot disagree about what counts
-    /// as lag.
+    /// Attach the receipt source's frontier into its projection, as the
+    /// host's maintainer does. Orient's readers never call this: a receipt's
+    /// writer ensures the projection as it commits ([`save_presentations`]).
+    /// Explicit receipt import and fixtures standing in for the maintainer do.
     async fn maintain<S>(&self, pile: &mut S, signer: &SigningKey) -> Result<()>
     where
         S: triblespace::core::repo::Store
@@ -1311,25 +1306,6 @@ impl ReceiptSource {
             .context("maintain Orient receipt Rank9 collection")?;
         Ok(())
     }
-}
-
-/// Refresh the receipt projection before the observation that decides what
-/// to report. Best effort by construction: the projection makes the read exact,
-/// it is not a precondition of it, so a failure is reported and the run goes on
-/// — see `observe_snapshot`, where projection lag may repeat an event and never
-/// blocks one.
-async fn refresh_receipts_before_observation(
-    pile: &mut impl FacultyAccess,
-    signer: &SigningKey,
-    sources: &OrientSources,
-    output: &mut Out<'_>,
-) -> Result<()> {
-    if let Err(error) = sources.presentations.maintain(pile, signer).await {
-        output.note(format!(
-            "Orient receipt membership not refreshed ({error:#}); a recent event may repeat"
-        ))?;
-    }
-    Ok(())
 }
 
 struct ReceiptObservation {
@@ -1556,9 +1532,10 @@ impl OrientObservation {
     }
 }
 
-/// Bring authorized source projections forward before one coherent observation.
-/// Receipt upkeep has its own best-effort boundary so a failure to refresh
-/// presentation membership cannot suppress otherwise readable attention.
+/// The host maintainer's pass over Orient's inputs, for fixtures that stand
+/// in for it. Orient itself never maintains what it reads: writers ensure
+/// their derived views and the host's maintainer attaches the rest.
+#[cfg(test)]
 async fn maintain_inputs(
     pile: &mut impl FacultyAccess,
     signer: &SigningKey,
@@ -1963,10 +1940,8 @@ impl GoalsSources {
         signer: &SigningKey,
     ) -> Result<Self> {
         let facts = OrientSource::open(routing, store, signer, GOALS_SCOPE_ID, "Goals").await?;
+        // Stored views only: Goals writers and the host's maintainer keep them.
         let status = goals::status_register_for_source(store, facts.source)?;
-        facts.maintain(store, signer).await?;
-        crate::storage::tolerate_own_lag(store.maintain_attached(status, signer).await)
-            .context("maintain Goals status register")?;
         Ok(Self { facts, status })
     }
 
@@ -4455,42 +4430,24 @@ fn render_due_habits_unreceipted(
 /// or by a host's confirmation of the claim. Rendering against the frame's
 /// receipts presented the same (habit, due_at) a second time (goal fd482429).
 ///
-/// Only when the frame would present a due occurrence: bring the receipt
-/// projection forward and decide against the receipts at the newest
-/// snapshot. A committed receipt is in the projection only once attached.
-/// Each pass's health poll attaches what it sees, but a receipt committed
-/// after that poll, and already in the snapshot the pass samples, is not
-/// attached yet; while a selection is in flight the pass does no other
-/// upkeep, so reading the newest snapshot alone can still miss it.
-///
-/// The refresh is the health poll's own receipt upkeep: resident only, on the
-/// local pile, best effort. It runs at a decision point between the wait's
-/// deadline checks, so it must not wait on a provider: this function is
-/// synchronous and touches no acquiring store. A receipt this host committed
-/// (this wait's own, or its host's confirmation) is resident; one whose bytes
-/// are still elsewhere stays unattached and may let an occurrence repeat,
-/// exactly as the health poll and the ordinary upkeep allow. The frame's
-/// facts stay pinned: what is due, its labels and its news are the frame's;
-/// only "already presented" reads newer. `None` means the frame's own
-/// receipts decide.
+/// Only when the frame would present a due occurrence: decide against the
+/// stored receipt projection at the newest snapshot. A receipt's writer (this
+/// wait, or its host's confirmation of the claim) ensures that projection as
+/// it commits, so a receipt this host wrote is already there; reading it does
+/// no upkeep. A receipt whose bytes are still elsewhere stays unattached until
+/// the host's maintainer attaches it, and may let an occurrence repeat
+/// meanwhile. The frame's facts stay pinned: what is due, its labels and its
+/// news are the frame's; only "already presented" reads newer. `None` means
+/// the frame's own receipts decide.
 fn newest_presentations(
     pile: &mut impl FacultyAccess,
-    signer: &SigningKey,
     sources: &OrientSources,
-    output: &mut Out<'_>,
     habits: &HabitObservation,
     frame: &FactArchive,
     recipient: Id,
 ) -> Result<Option<ReceiptObservation>> {
     if render_due_habits_unreceipted(habits, frame, recipient).is_none() {
         return Ok(None);
-    }
-    let refreshed =
-        pile.with_local(|local| pollster::block_on(sources.presentations.maintain(local, signer)));
-    if let Err(error) = refreshed {
-        output.note(format!(
-            "Orient receipt membership not refreshed ({error:#}); a recent event may repeat"
-        ))?;
     }
     let snapshot = pile.snapshot()?;
     Ok(Some(sources.presentations.observe(&snapshot)?))
@@ -4997,9 +4954,37 @@ fn save_presentations(
         return Ok(());
     }
     let collection = presentation_collection_for_write(pile, signer, collection)?;
-    pile.commit(collection, signer, fragment)
-        .map_err(|error| anyhow!("commit Orient presentation facts: {error}"))?;
-    Ok(())
+    commit_ensured(
+        pile,
+        signer,
+        collection,
+        fragment,
+        "Orient presentation facts",
+    )
+}
+
+/// Commit `fragment` and ensure the collection's derived views, as every
+/// writer does, inside ONE local borrow: either both happen or neither, so a
+/// cancellation (an observer stopping) cannot leave a committed receipt or
+/// news-path record unattached. Readers do no upkeep, so this is what makes a
+/// receipt count at the next observation. Resident only: the bytes were just
+/// written here. A key that is not the store's host attaches nothing
+/// ([`crate::storage::ensure_downstream`]); that host's maintainer does.
+pub(super) fn commit_ensured(
+    pile: &mut impl FacultyAccess,
+    signer: &SigningKey,
+    collection: Collection<SimpleArchive>,
+    fragment: Fragment,
+    what: &str,
+) -> Result<()> {
+    pile.with_local(|local| {
+        local
+            .commit(collection, signer, fragment)
+            .map_err(|error| anyhow!("commit {what}: {error}"))?;
+        pollster::block_on(crate::storage::ensure_downstream(local, collection, signer))
+            .map(drop)
+            .with_context(|| format!("{what} committed, but ensuring its derived views failed"))
+    })
 }
 
 async fn cmd_baseline(
@@ -5018,10 +5003,9 @@ async fn cmd_baseline(
             .await?
             .with_service_events(pile, signer, service_events_collection)
             .await?
-            .observe(pile, signer)?;
+            .observe(pile)?;
         let health_report = health.attention();
         let sources = OrientSources::open(routing, pile, signer, false).await?;
-        maintain_inputs(pile, signer, &sources).await?;
         let observation = observe_current_sources_acquiring(pile, &sources).await?;
         let (persona, events) = read(pile, &observation.snapshot, |reader| {
             let query = observation.query(reader);
@@ -5075,7 +5059,7 @@ async fn cmd_show(
             .await?
             .with_service_events(pile, signer, service_events_collection)
             .await?;
-        let health = health_sources.observe_acquiring(pile, signer).await?;
+        let health = health_sources.observe_acquiring(pile).await?;
         let health_report = health.report_acquiring().await?;
         for note in &health.notes {
             output.note(note.clone())?;
@@ -5101,8 +5085,6 @@ async fn cmd_show(
             }
         }
         let sources = OrientSources::open(routing, pile, signer, true).await?;
-        maintain_inputs(pile, signer, &sources).await?;
-        refresh_receipts_before_observation(pile, signer, &sources, output).await?;
         let instant = clock::now()?;
         let observation = observe_current_sources_acquiring(pile, &sources).await?;
         let (persona_id, messages, mail, habits, goals, shown) =
@@ -5736,9 +5718,13 @@ fn commit_habit_receipts(
     }
     let collection = presentation_collection_for_write(pile, signer, collection)?;
     let fragment = orient_model::habit_receipt_fragment(recipient, pairs, clock::point_now()?);
-    pile.commit(collection, signer, fragment)
-        .map_err(|error| anyhow!("commit Orient habit presentation facts: {error}"))?;
-    Ok(())
+    commit_ensured(
+        pile,
+        signer,
+        collection,
+        fragment,
+        "Orient habit presentation facts",
+    )
 }
 
 /// A habit report delivered with directed news, or alone: its text in the
@@ -5889,8 +5875,13 @@ async fn apply_prepared_news_claimed<S: FacultyAccess>(
                 events.iter().copied(),
                 clock::point_now()?,
             );
-            pile.commit(collection, signer, fragment)
-                .map_err(|error| anyhow!("commit Orient presentation facts: {error}"))?;
+            commit_ensured(
+                pile,
+                signer,
+                collection,
+                fragment,
+                "Orient presentation facts",
+            )?;
         }
         // A habit report is not news and never acknowledges a message body
         // the reader did not see: its own receipts are a separate fragment.
@@ -5963,13 +5954,6 @@ async fn cmd_poll_claimed(
             return Ok(());
         }
         let sources = OrientSources::open(routing, pile, signer, false).await?;
-        if let Err(error) = maintain_inputs(pile, signer, &sources).await {
-            if is_preparation_pending(&error) {
-                return Ok(());
-            }
-            return Err(error);
-        }
-        refresh_receipts_before_observation(pile, signer, &sources, output).await?;
         let observation = match observe_current_sources_acquiring(pile, &sources).await {
             Ok(observation) => observation,
             Err(error) if is_preparation_pending(&error) => return Ok(()),
@@ -6034,12 +6018,6 @@ async fn cmd_attention(
     input: &str,
 ) -> Result<Option<Vec<AttentionItem>>> {
     let sources = OrientSources::open(routing, pile, signer, false).await?;
-    if let Err(error) = maintain_inputs(pile, signer, &sources).await {
-        if is_preparation_pending(&error) {
-            return Ok(None);
-        }
-        return Err(error);
-    }
     let observation = match observe_current_sources_acquiring(pile, &sources).await {
         Ok(observation) => observation,
         Err(error) if is_preparation_pending(&error) => return Ok(None),
@@ -6199,6 +6177,10 @@ impl PendingWaitFrame {
     }
 }
 
+/// Whether anything a preparation could depend on changed: used only while no
+/// observation was selected yet (a descriptor or registration still missing),
+/// so there is no read-set to scope the check to. Once an observation exists,
+/// its own dependencies decide ([`OrientObservation::is_current`]).
 fn wait_storage_changed(sampled: &FacultySnapshot, previous: &FacultySnapshot) -> bool {
     let changes = sampled.changes_since(previous);
     // Blob changes stay conservative: a new fallback occurrence can repair a
@@ -6227,7 +6209,7 @@ fn pending_blob(error: &anyhow::Error) -> Option<MissingBlob> {
 enum WaitFrameLoad {
     Pending(PendingWaitFrame),
     Ready(WaitFrame),
-    /// Eager upkeep succeeded without changing any selected dependency.
+    /// No input of the ready observation changed.
     /// Keep the ready observation and its application-time Habit context.
     Retained(FacultySnapshot),
 }
@@ -6526,17 +6508,17 @@ async fn load_wait_frame_before_health_deadline(
     }
 }
 
-/// Eager upkeep belongs before view selection, never inside a selected payload
-/// retry. Keep the pre-upkeep prefix as the attempted baseline: an append to an
-/// earlier input during upkeep must still be noticed on the next poll. Our own
-/// equations can consequently cause one extra, quiet upkeep pass.
+/// One pass of a wait: read the stored views and select a frame from them.
+/// The pass does no upkeep. Each input's writer ensures its derived views as
+/// it commits, and the host's maintainer attaches what arrives by sync, so a
+/// pass only reads. A ready observation none of whose inputs changed in
+/// `snapshot` is retained as it is; anything else is selected again, and a
+/// foundation no stored attachment reaches yet is named in the observation's
+/// notes rather than read from its raw bytes.
 async fn prepare_wait_frame_before_health_deadline(
     pile: &mut impl FacultyAccess,
-    signer: &SigningKey,
     sources: &OrientSources,
-    mut snapshot: FacultySnapshot,
-    maintained_from: &mut Option<FacultySnapshot>,
-    upkeep_interrupted: &mut bool,
+    snapshot: FacultySnapshot,
     pending: &mut Option<PendingWaitFrame>,
     selection: &mut Option<WaitSelection>,
     current: Option<&OrientObservation>,
@@ -6544,46 +6526,9 @@ async fn prepare_wait_frame_before_health_deadline(
     persona_input: &str,
     next_health_change: Option<Epoch>,
     timeout_at: Option<tokio::time::Instant>,
-    mut evaluated_at: Epoch,
-    output: &mut Out<'_>,
+    evaluated_at: Epoch,
 ) -> Result<Option<WaitFrameLoad>> {
-    if selection.is_none()
-        && maintained_from
-            .as_ref()
-            .is_none_or(|previous| wait_storage_changed(&snapshot, previous))
-    {
-        let before = snapshot.clone();
-        let result = wait_upkeep_before_deadline(
-            async {
-                maintain_inputs(pile, signer, sources).await?;
-                refresh_receipts_before_observation(pile, signer, sources, output).await
-            },
-            upkeep_interrupted,
-            next_health_change,
-            timeout_at,
-        )
-        .await;
-        match result {
-            Ok(false) => return Ok(None),
-            Ok(true) => {}
-            Err(error) => {
-                if !is_preparation_pending(&error) {
-                    return Err(error);
-                }
-                let mut fresh =
-                    PendingWaitFrame::awaiting_view(before, PendingWaitReason::Preparation);
-                fresh.missing = pending_blob(&error);
-                return Ok(Some(WaitFrameLoad::Pending(fresh)));
-            }
-        }
-        *maintained_from = Some(before);
-        snapshot = pile.snapshot()?;
-        evaluated_at = clock::now()?;
-    }
-    // A broad source change can require upkeep without changing the selected
-    // projections. Reuse only a fully ready view, never a pending payload or
-    // an interrupted upkeep attempt. Keep the pre-upkeep maintenance baseline
-    // above so a concurrent append to an earlier input is still noticed.
+    // Reuse only a fully ready view, never a pending payload.
     if pending.is_none() && current.is_some_and(|current| current.is_current(&snapshot)) {
         return Ok(Some(WaitFrameLoad::Retained(snapshot)));
     }
@@ -6593,36 +6538,6 @@ async fn prepare_wait_frame_before_health_deadline(
             pile, sources, snapshot, pending, selection, place, persona_input,
             next_health_change, evaluated_at,
         ) => frame,
-    }
-}
-
-/// Poll eager upkeep only until a clock or command boundary needs the caller.
-/// A cancelled attempt cannot certify its prefix or replace a selected frame;
-/// those actions remain in the caller's successful-completion branch.
-async fn wait_upkeep_before_deadline<F>(
-    upkeep: F,
-    upkeep_interrupted: &mut bool,
-    next_health_change: Option<Epoch>,
-    timeout_at: Option<tokio::time::Instant>,
-) -> Result<bool>
-where
-    F: std::future::Future<Output = Result<()>>,
-{
-    tokio::select! {
-        _ = wait_timeout_deadline(timeout_at) => {
-            *upkeep_interrupted = true;
-            Ok(false)
-        }
-        boundary = health::deadline(next_health_change) => {
-            boundary?;
-            *upkeep_interrupted = true;
-            Ok(false)
-        }
-        result = upkeep => {
-            result?;
-            *upkeep_interrupted = false;
-            Ok(true)
-        }
     }
 }
 
@@ -6749,8 +6664,6 @@ async fn observe_wait(
         let mut view_pending;
         let mut next_health_change;
         let mut pending_frame: Option<PendingWaitFrame> = None;
-        let mut maintained_from: Option<FacultySnapshot> = None;
-        let mut upkeep_interrupted = false;
         let mut first_read_spent = false;
         // While directed news is still pending, the persona's own clocks keep
         // running against the pending observation. Their baseline and sweep
@@ -6834,8 +6747,6 @@ async fn observe_wait(
             // retry keeps the health boundary when its baseline has no deadline
             // (empty or script-only intentions) or no baseline exists yet, so a
             // body or preparation payload that answers within its budget lands.
-            // Upkeep cut before it could select a frame also gets that retry:
-            // resetting the same short cap would starve a slower acquisition.
             // So does a view selection cut by the cap: the poll interval is
             // granted once, or a selection slower than one interval never lands.
             let boundary = match pending_habit_deadline(
@@ -6846,7 +6757,7 @@ async fn observe_wait(
                 &pending_habits_seen,
             ) {
                 Some(deadline) => earliest(next_health_change, Some(deadline)),
-                None if pending_frame.is_none() && !upkeep_interrupted && !first_read_spent => {
+                None if pending_frame.is_none() && !first_read_spent => {
                     first_read_spent = true;
                     let first_read = Epoch::from_tai_seconds(
                         clock::now()?.to_tai_seconds() + poll.as_secs_f64(),
@@ -6857,11 +6768,8 @@ async fn observe_wait(
             };
             let attempt = prepare_wait_frame_before_health_deadline(
                 pile,
-                signer,
                 &sources,
                 sampled,
-                &mut maintained_from,
-                &mut upkeep_interrupted,
                 &mut pending_frame,
                 &mut selection,
                 None,
@@ -6870,7 +6778,6 @@ async fn observe_wait(
                 boundary,
                 timeout_at,
                 evaluated_at,
-                output,
             )
             .await;
             if let Some(probe) = &probe {
@@ -6926,9 +6833,7 @@ async fn observe_wait(
                             // the same occurrence again.
                             let newest = newest_presentations(
                                 pile,
-                                signer,
                                 &sources,
-                                output,
                                 habits,
                                 observation.facts.presentations.view(),
                                 persona,
@@ -6984,9 +6889,7 @@ async fn observe_wait(
                                 )?;
                                 let newest = newest_presentations(
                                     pile,
-                                    signer,
                                     &sources,
-                                    output,
                                     &current_habits,
                                     observation.facts.presentations.view(),
                                     persona,
@@ -7008,9 +6911,7 @@ async fn observe_wait(
                                 // while its directed-news body is unavailable.
                                 let newest = newest_presentations(
                                     pile,
-                                    signer,
                                     &sources,
-                                    output,
                                     habits,
                                     observation.facts.presentations.view(),
                                     persona,
@@ -7118,9 +7019,7 @@ async fn observe_wait(
         // an owned intention already due is reported at arm.
         let newest = newest_presentations(
             pile,
-            signer,
             &sources,
-            output,
             &habit_seen,
             current.facts.presentations.view(),
             persona_id,
@@ -7216,11 +7115,11 @@ async fn observe_wait(
                 // is the wait's timeout, and callers find it in the chain. The
                 // typed wrapper also lets Next tell a bare cancellation apart.
                 .map_err(|error| WaitSnapshotError(error.into()))?;
-            let maintenance_changed = maintained_from
-                .as_ref()
-                .is_none_or(|previous| wait_storage_changed(&sampled, previous));
+            // A pass starts only when an input this observation read changed:
+            // its stored views, their sources' records, or a payload it
+            // consulted. Unrelated appends to the pile start nothing.
             let retained_is_current = current.is_current(&sampled);
-            let storage_changed = maintenance_changed || !retained_is_current;
+            let storage_changed = !retained_is_current;
             let probe = RefreshProbe::begin(
                 "ordinary",
                 &sampled,
@@ -7240,8 +7139,8 @@ async fn observe_wait(
             }
 
             if storage_changed || view_pending {
-                // Ready clocks continue to run while a changed source needs
-                // upkeep. An interruption must reach the retained sweep below.
+                // Ready clocks continue to run while a changed source is
+                // selected again. An interruption must reach the sweep below.
                 let boundary = earliest(
                     next_health_change,
                     earliest(
@@ -7257,11 +7156,8 @@ async fn observe_wait(
                 );
                 let attempt = prepare_wait_frame_before_health_deadline(
                     pile,
-                    signer,
                     &sources,
                     sampled,
-                    &mut maintained_from,
-                    &mut upkeep_interrupted,
                     &mut pending_frame,
                     &mut selection,
                     Some(&current),
@@ -7270,7 +7166,6 @@ async fn observe_wait(
                     boundary,
                     timeout_at,
                     now,
-                    output,
                 )
                 .await;
                 if let Some(probe) = &probe {
@@ -7283,7 +7178,7 @@ async fn observe_wait(
                 match attempt {
                     Some(WaitFrameLoad::Retained(_)) => {
                         // Do not reset the Habit evaluation or its sweep
-                        // clock. Any deadline crossed during upkeep is still
+                        // clock. Any deadline crossed meanwhile is still
                         // handled below against this same selected view.
                         view_pending = false;
                     }
@@ -7293,9 +7188,7 @@ async fn observe_wait(
                         current_habit_context_valid = true;
                         let newest = newest_presentations(
                             pile,
-                            signer,
                             &sources,
-                            output,
                             &candidate.habits,
                             candidate.observation.facts.presentations.view(),
                             candidate.persona,
@@ -7363,9 +7256,7 @@ async fn observe_wait(
                         pending_frame = Some(pending);
                     }
                     // A cut attempt leaves the view pending only when the retained
-                    // frame no longer describes the sampled prefix. A pass started
-                    // for our own upkeep writes and cut by the command's timeout
-                    // is no evidence that the latest prefix is unreadable.
+                    // frame no longer describes the sampled prefix.
                     None => view_pending = view_pending || !retained_is_current,
                 }
             } else if let Some(probe) = &probe {
@@ -7378,7 +7269,7 @@ async fn observe_wait(
                 last_habit_sweep = Instant::now();
                 continue;
             }
-            // Upkeep/payload acquisition may have crossed a clock boundary
+            // Payload acquisition may have crossed a clock boundary
             // after the pre-attempt check above.
             let now_secs = epoch_seconds(clock::now()?);
             let cooldown_elapsed = habit_seen
@@ -7406,9 +7297,7 @@ async fn observe_wait(
             )?;
             let newest = newest_presentations(
                 pile,
-                signer,
                 &sources,
-                output,
                 &current_habits,
                 sweep_receipts,
                 sweep_recipient,
@@ -7748,8 +7637,9 @@ async fn wake_selection(
     doing_limit: usize,
     todo_limit: usize,
 ) -> Result<WakeSelection> {
-    // Register and maintain authorized inputs before freezing one query
-    // boundary. Plain wake still never consults Embeddings.
+    // Register the authorized inputs before freezing one query boundary; the
+    // news inputs are read from their stored views, which their writers and
+    // the host's maintainer keep. Plain wake still never consults Embeddings.
     enum GoalSources {
         Overview(GoalsSources),
         Attention(OrientSources),
@@ -7758,7 +7648,6 @@ async fn wake_selection(
         GoalSources::Overview(GoalsSources::prepare(routing, storage, signer).await?)
     } else {
         let sources = OrientSources::open(routing, storage, signer, false).await?;
-        maintain_inputs(storage, signer, &sources).await?;
         GoalSources::Attention(sources)
     };
     let memory_collection =
@@ -8188,6 +8077,9 @@ struct WakePair {
     /// leading sealed recall and absent on everything else, non-increasing in
     /// oldest-first order.
     sealed_level: Option<u32>,
+    /// Optional deterministically resolved NVFP4 visual impressions for a memory
+    /// recall (handles and metadata only, never base64 bytes).
+    visual_impressions: Vec<crate::memory_cover::CoverVisualImpression>,
 }
 
 impl WakePair {
@@ -8205,6 +8097,7 @@ impl WakePair {
             range: None,
             sealed: false,
             sealed_level: None,
+            visual_impressions: Vec::new(),
         }
     }
 }
@@ -8238,6 +8131,7 @@ fn wake_pairs(selection: &WakeSelection, doing_limit: usize, todo_limit: usize) 
             range: Some(format!("{}..{}", entry.start, entry.end)),
             sealed: entry.sealed,
             sealed_level: entry.sealed_level,
+            visual_impressions: entry.visual_impressions.clone(),
             ..WakePair::new(
                 entry.recall.clone(),
                 if raw {
@@ -8298,6 +8192,26 @@ fn serialize_wake_pair(pair: &WakePair) -> serde_json::Value {
         if let Some(level) = pair.sealed_level {
             object["sealed_level"] = serde_json::Value::from(level);
         }
+    }
+    if !pair.visual_impressions.is_empty() {
+        object["visual_impressions"] = serde_json::Value::Array(
+            pair.visual_impressions
+                .iter()
+                .map(|imp| {
+                    let mut entry = serde_json::json!({
+                        "model_root": format!("{:x}", imp.model_root),
+                        "payload": crate::memory::format_raw_handle_hex(imp.payload),
+                        "codec_version": imp.codec_version,
+                        "origin": imp.origin,
+                    });
+                    if let Some(src) = imp.source_image {
+                        entry["source_image"] =
+                            serde_json::Value::String(crate::memory::format_raw_handle_hex(src));
+                    }
+                    entry
+                })
+                .collect(),
+        );
     }
     object
 }
@@ -8441,6 +8355,7 @@ mod tests {
                 body: Some(text.into()),
                 sealed: false,
                 sealed_level: None,
+                visual_impressions: Vec::new(),
             };
             let selection = WakeSelection {
                 cover: CoverReport {
@@ -8480,6 +8395,7 @@ mod tests {
                 body: Some(body.into()),
                 sealed: sealed_level.is_some(),
                 sealed_level,
+                visual_impressions: Vec::new(),
             };
         let selection = WakeSelection {
             cover: crate::memory_cover::CoverReport {
@@ -8513,6 +8429,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn wake_pair_serializes_handle_only_visual_impressions_when_present() {
+        let model_root = Id::new([0x33; 16]).unwrap();
+        let payload = Inline::new([0x44; 32]);
+        let source_image = Inline::new([0x55; 32]);
+        let plain = serialize_wake_pair(&WakePair::new("memory abc".into(), "text\n".into()));
+        assert!(plain.get("visual_impressions").is_none());
+
+        let mut with_imp = WakePair::new("memory abc".into(), "text\n".into());
+        with_imp
+            .visual_impressions
+            .push(crate::memory_cover::CoverVisualImpression {
+                model_root,
+                payload,
+                source_image: Some(source_image),
+                codec_version: "nvfp4-hybrid-allvis-v1".into(),
+                origin: "live".into(),
+            });
+        let rendered = serialize_wake_pair(&with_imp);
+        let arr = rendered["visual_impressions"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(
+            arr[0]["model_root"].as_str(),
+            Some(format!("{model_root:x}").as_str())
+        );
+        assert_eq!(
+            arr[0]["payload"].as_str(),
+            Some(crate::memory::format_raw_handle_hex(payload).as_str())
+        );
+        assert_eq!(
+            arr[0]["source_image"].as_str(),
+            Some(crate::memory::format_raw_handle_hex(source_image).as_str())
+        );
+        assert_eq!(
+            arr[0]["codec_version"].as_str(),
+            Some("nvfp4-hybrid-allvis-v1")
+        );
+        assert_eq!(arr[0]["origin"].as_str(), Some("live"));
+    }
+
     /// Multi-level sealed recalls serialize both `"sealed": true` and
     /// `"sealed_level": <u32>` monotonically; bodyless finished entries drop
     /// cleanly; unsealed recalls, beliefs, topic pages, and goals carry neither.
@@ -8527,6 +8483,7 @@ mod tests {
                 body: body.map(str::to_owned),
                 sealed: sealed_level.is_some(),
                 sealed_level,
+                visual_impressions: Vec::new(),
             }
         };
         let belief_id = Id::new([0x21; 16]).unwrap();
@@ -8999,6 +8956,9 @@ mod tests {
                 .0;
             }
             pile.commit(people_source.source, signer, people).unwrap();
+            crate::storage::ensure_downstream(&mut pile, people_source.source, signer)
+                .await
+                .unwrap();
 
             let (mut wiki, signer_author) = knowledge_model::author_record(&signer.verifying_key());
             let (tag, cover_tag, _) = knowledge_model::tag_record("cover").unwrap();
@@ -9380,12 +9340,19 @@ mod tests {
             )
             .await
             .unwrap();
+            // Presentation writes land in the selected receipt root and, by
+            // the writer's own ensure, in that root's attached fact indexes.
             let snapshot = pile.snapshot().unwrap();
+            let receipt_views = [
+                receipts.handle(),
+                sources.presentations.succinct.handle(),
+                sources.presentations.rank9.handle(),
+            ];
             assert!(snapshot
                 .records()
                 .unwrap()
                 .map(Result::unwrap)
-                .all(|record| { record.collection() == receipts.handle() }));
+                .all(|record| receipt_views.contains(&record.collection())));
 
             let knowledge = OrientSource::open(
                 &routing,
@@ -9493,6 +9460,16 @@ mod tests {
                     .unwrap();
             pile.commit(sources.goals.source, &fixture.signer, goal)
                 .unwrap();
+            crate::storage::ensure_downstream(&mut pile, sources.goals.source, &fixture.signer)
+                .await
+                .unwrap();
+            // The node's maintainer seeds and carries the status register, a
+            // registered target there; the Goals writer's ensure finds it after.
+            crate::storage::tolerate_own_lag(
+                pile.maintain_attached(sources.goals_status, &fixture.signer)
+                    .await,
+            )
+            .unwrap();
             routes.retain(|scope, _| [MEMORY_SCOPE_ID, GOALS_SCOPE_ID].contains(scope));
             let missing = test_storage().with_collections(routes.clone());
             let options = WakePairsOptions {
@@ -9537,16 +9514,25 @@ mod tests {
                 .contains("A journal in this workspace."));
             assert_eq!(pairs[1]["command"], goals_command(5, 5));
             let mut goals = String::new();
+            let mut goal_notes = Vec::new();
             cmd_goals(
                 &missing,
                 &mut pile,
                 &fixture.signer,
                 5,
                 5,
-                &mut Out::new(&mut capture_text(&mut goals)),
+                &mut Out::new(&mut |part| {
+                    match part {
+                        crate::out::Part::Text { text } => goals.push_str(&text),
+                        crate::out::Part::Note { text } => goal_notes.push(text),
+                        _ => bail!("expected text or a note"),
+                    }
+                    Ok(())
+                }),
             )
             .await
             .unwrap();
+            assert!(goal_notes.is_empty(), "{goal_notes:?}");
             assert!(goals.contains("An owned goal"));
             assert_eq!(pairs[1]["output"], goals);
             let denied = pile
@@ -10092,7 +10078,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_one_shot_sees_its_receipts_after_host_upkeep() {
+    fn a_fresh_one_shot_sees_its_receipts_through_the_stored_projection() {
         test_block_on(async {
             let fixture = TestPile::new();
             let reader = SigningKey::from_bytes(&[73; 32]);
@@ -10113,9 +10099,9 @@ mod tests {
                 .unwrap();
             assert_eq!(output, b"News: one delivery\n");
 
-            // A fresh one-shot sees the same signer-owned receipt descriptors.
-            // Ordinary observation reports the receipt pending until the host
-            // publishes its projection; observing itself publishes nothing.
+            // A fresh one-shot sees the same signer-owned receipt descriptors,
+            // and the receipt through their projection, which its writer
+            // ensured. Observing itself publishes nothing.
             let restarted = OrientSources::open(&test_storage(), &mut pile, &reader, false)
                 .await
                 .unwrap();
@@ -10123,11 +10109,11 @@ mod tests {
             assert_eq!(restarted.presentations.rank9, sources.presentations.rank9);
             let before = pile.snapshot().unwrap();
             let records: Vec<_> = before.records().unwrap().map(Result::unwrap).collect();
-            let unattached = observe_current_sources(&mut pile, &restarted).unwrap();
+            let observed = observe_current_sources(&mut pile, &restarted).unwrap();
             let mut attention = AttentionView::default();
             attention.insert(AttentionEvent::Message(event));
-            assert!(!attention
-                .pending(unattached.facts.presentations.view(), persona)
+            assert!(attention
+                .pending(observed.facts.presentations.view(), persona)
                 .is_empty());
             assert_eq!(
                 pile.snapshot()
@@ -10160,117 +10146,6 @@ mod tests {
                 refreshed.facts.presentations.presented_events(),
                 BTreeSet::from([event, id(80)]),
             );
-            pile.close().unwrap();
-        });
-    }
-
-    /// A run that is about to report refreshes the receipt projection itself,
-    /// through the production helper, and says nothing when that succeeds;
-    /// the event it presented no longer repeats after that explicit upkeep.
-    #[test]
-    fn a_reporting_run_refreshes_the_receipt_set_so_it_does_not_repeat_itself() {
-        test_block_on(async {
-            let fixture = TestPile::new();
-            let reader = SigningKey::from_bytes(&[73; 32]);
-            let mut pile = open_store_as(&fixture.path, reader.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &reader, false)
-                .await
-                .unwrap();
-            let persona = id(77);
-            let event = id(78);
-            let news = News::Report {
-                recipient: persona,
-                text: "News: one delivery\n".to_owned(),
-                stream: "News: one delivery\n".to_owned(),
-                events: vec![event],
-            };
-            let mut output = Vec::new();
-            apply_news_to_writer(&mut pile, &reader, persona, false, &news, "", &mut output)
-                .unwrap();
-
-            let mut attention = AttentionView::default();
-            attention.insert(AttentionEvent::Message(event));
-            let unattached = observe_current_sources(&mut pile, &sources).unwrap();
-            assert!(!attention
-                .pending(unattached.facts.presentations.view(), persona)
-                .is_empty());
-
-            let mut text = String::new();
-            let mut emit = |part| {
-                let crate::out::Part::Text { text: part } = part else {
-                    bail!("expected text")
-                };
-                text.push_str(&part);
-                Ok(())
-            };
-            refresh_receipts_before_observation(
-                &mut pile,
-                &reader,
-                &sources,
-                &mut Out::new(&mut emit),
-            )
-            .await
-            .unwrap();
-            assert!(text.is_empty(), "a successful refresh says nothing: {text}");
-
-            let refreshed = observe_current_sources(&mut pile, &sources).unwrap();
-            assert!(
-                attention
-                    .pending(refreshed.facts.presentations.view(), persona)
-                    .is_empty(),
-                "after the refresh the event is presented and must not repeat",
-            );
-            pile.close().unwrap();
-        });
-    }
-
-    /// The refresh is best effort: when it fails the run goes on, and says
-    /// so in a note beside the report, which every frontend delivers and no
-    /// report sink mistakes for news.
-    #[test]
-    fn a_failed_receipt_refresh_is_a_note_not_a_line_of_the_report() {
-        test_block_on(async {
-            let fixture = TestPile::new();
-            let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
-                .await
-                .unwrap();
-            // Resident and content-valid as a blob, but not a SimpleArchive,
-            // so the projection's upkeep fails rather than skipping it. The
-            // store's own host maintains it: another key would attach
-            // nothing and report nothing.
-            let handle = pile
-                .put::<SimpleArchive, _>(Blob::<SimpleArchive>::new(Bytes::from(vec![0xff])))
-                .unwrap();
-            let commit = CollectionCommit::sign(
-                &fixture.signer,
-                sources.presentations.source.handle(),
-                inlineencodings::Handle::<SimpleArchive>::to_hash(handle),
-                empty_metadata_handle(),
-            );
-            pile.insert(CollectionRecord::Commit(commit)).unwrap();
-
-            let mut parts = Vec::new();
-            let mut emit = |part| {
-                parts.push(part);
-                Ok(())
-            };
-            refresh_receipts_before_observation(
-                &mut pile,
-                &fixture.signer,
-                &sources,
-                &mut Out::new(&mut emit),
-            )
-            .await
-            .unwrap();
-            let [crate::out::Part::Note { text }] = parts.as_slice() else {
-                panic!("expected exactly one note, got {parts:?}")
-            };
-            assert!(
-                text.starts_with("Orient receipt membership not refreshed ("),
-                "{text}"
-            );
-            assert!(text.ends_with("; a recent event may repeat"), "{text}");
             pile.close().unwrap();
         });
     }
@@ -11953,7 +11828,7 @@ mod tests {
     }
 
     #[test]
-    fn poll_carries_raw_inputs_and_rearmed_receipts_without_a_daemon() {
+    fn poll_reads_stored_inputs_and_its_writer_ensured_receipts() {
         let fixture = TestPile::new();
         let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
         let sources = test_block_on(OrientSources::open(
@@ -11992,6 +11867,20 @@ mod tests {
             .cover()
             .is_empty());
 
+        // A poll reads stored views: raw input stays unread, and the poll
+        // attaches nothing for it.
+        let unread = run_poll_for(&mut pile, &fixture, true);
+        assert!(!unread.contains(&fmt_short_id(event)), "{unread}");
+        assert!(pile
+            .snapshot()
+            .unwrap()
+            .attached(sources.messages.rank9)
+            .unwrap()
+            .cover()
+            .is_empty());
+
+        // Once the host's maintainer has attached it, the very next poll has it.
+        test_block_on(maintain_sources(&mut pile, &fixture.signer, &sources)).unwrap();
         let peek = run_poll_for(&mut pile, &fixture, true);
         assert!(
             peek.contains(&format!("News: new message [{}]", fmt_short_id(event))),
@@ -12003,18 +11892,14 @@ mod tests {
             .observe(&pile.snapshot().unwrap())
             .unwrap()
             .is_empty());
-        assert!(before
-            .attached(sources.messages.rank9)
-            .unwrap()
-            .cover()
-            .is_empty());
 
         let delivered = run_poll_for(&mut pile, &fixture, false);
         // Short, because that is what news now prints. It stays a usable
         // argument: resolve_id_prefix accepts a prefix, so the line can be
         // pasted straight into `message ack`.
         assert!(delivered.contains(&fmt_short_id(event)), "{delivered}");
-        // No fixture carry between the consuming call and its fresh successor.
+        // No maintainer pass between the consuming call and its fresh
+        // successor: the receipt's writer ensured its projection.
         let rearmed = run_poll_for(&mut pile, &fixture, true);
         assert!(rearmed.is_empty(), "a presented event repeated: {rearmed}");
         assert!(sources
@@ -12023,6 +11908,184 @@ mod tests {
             .unwrap()
             .contains(event));
         assert!(pile.snapshot().unwrap().wants().unwrap().next().is_none());
+        pile.close().unwrap();
+    }
+
+    /// A receipt is readable through the stored receipt projection as soon as
+    /// its writer has committed it: the writer ensures its own derived views,
+    /// so no observer has to attach receipts before deciding what is new.
+    #[test]
+    fn a_receipt_is_in_the_stored_projection_once_its_writer_commits_it() {
+        test_block_on(async {
+            let fixture = TestPile::new();
+            let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+                .await
+                .unwrap();
+            let persona = id(101);
+            let event = id(102);
+            let news = News::Report {
+                recipient: persona,
+                text: "News: one delivery\n".to_owned(),
+                stream: "News: one delivery\n".to_owned(),
+                events: vec![event],
+            };
+            let mut output = Vec::new();
+            apply_news_to_writer(
+                &mut pile,
+                &fixture.signer,
+                persona,
+                false,
+                &news,
+                "",
+                &mut output,
+            )
+            .unwrap();
+            assert_eq!(output, b"News: one delivery\n");
+            // No upkeep of any kind between the write and this read.
+            let observation = observe_current_sources(&mut pile, &sources).unwrap();
+            let mut attention = AttentionView::default();
+            attention.insert(AttentionEvent::Message(event));
+            assert!(
+                attention
+                    .pending(observation.facts.presentations.view(), persona)
+                    .is_empty(),
+                "a delivered event must not repeat for want of a reader's upkeep",
+            );
+            assert!(observation
+                .facts
+                .presentations
+                .collection
+                .residual()
+                .is_empty());
+            pile.close().unwrap();
+        });
+    }
+
+    /// A wait reads stored views and does no upkeep. A message its writer
+    /// committed and ensured is delivered; one whose foundation no attachment
+    /// reaches yet (it arrived without its writer's ensure, as synced records
+    /// do until the host's maintainer attaches them) is named as unread beside
+    /// the report, and stays unattached: the wait published nothing for it.
+    #[test]
+    fn a_wait_delivers_stored_news_names_unread_input_and_does_no_upkeep() {
+        let fixture = TestPile::new();
+        let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
+        let sources = test_block_on(OrientSources::open(
+            &test_storage(),
+            &mut pile,
+            &fixture.signer,
+            false,
+        ))
+        .unwrap();
+        let reader = id(103);
+        let sender = id(104);
+        for (person, label) in [(reader, "stored-reader"), (sender, "stored-sender")] {
+            let (fragment, _, _) = relations::person_fragment(
+                person,
+                crate::relations::ProfileInput {
+                    label: label.to_owned(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            pile.commit(sources.relations.source, &fixture.signer, fragment)
+                .unwrap();
+        }
+        test_block_on(crate::storage::ensure_downstream(
+            &mut pile,
+            sources.relations.source,
+            &fixture.signer,
+        ))
+        .unwrap();
+        // Written as a writer writes: commit, then ensure its derived views.
+        let (written, written_event) = message::message_fragment(
+            sender,
+            &message::Recipient::Person(reader),
+            "written and ensured by its writer",
+            clock::point_now().unwrap(),
+        );
+        pile.commit(sources.messages.source, &fixture.signer, written)
+            .unwrap();
+        test_block_on(crate::storage::ensure_downstream(
+            &mut pile,
+            sources.messages.source,
+            &fixture.signer,
+        ))
+        .unwrap();
+        // Committed after that ensure and never attached: what a host holds
+        // between a synced record's arrival and its maintainer's next pass.
+        let (lagging, lagging_event) = message::message_fragment(
+            sender,
+            &message::Recipient::Person(reader),
+            "arrived but not attached yet",
+            clock::point_now().unwrap(),
+        );
+        pile.commit(sources.messages.source, &fixture.signer, lagging)
+            .unwrap();
+        let unattached = |pile: &mut FacultyStore| {
+            pile.snapshot()
+                .unwrap()
+                .attached(sources.messages.rank9)
+                .unwrap()
+                .residual()
+                .len()
+        };
+        assert_eq!(unattached(&mut pile), 1);
+
+        let options = WaitOptions {
+            timeout: Some(Duration::from_secs(3)),
+            poll_interval: Duration::from_millis(50),
+            form: NewsForm::Report,
+            evaluate_habits: true,
+            habit_root: None,
+        };
+        let mut text = String::new();
+        let mut notes = Vec::new();
+        let mut emit = |part| {
+            match part {
+                crate::out::Part::Text { text: part } => text.push_str(&part),
+                crate::out::Part::Note { text } => notes.push(text),
+                other => bail!("unexpected part {other:?}"),
+            }
+            Ok(())
+        };
+        runtime().unwrap().block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                cmd_wait(
+                    &test_storage(),
+                    &mut pile,
+                    &fixture.signer,
+                    &habits::ConditionPlace::ambient(&fixture.path),
+                    Some("stored-reader"),
+                    &options,
+                    Duration::from_secs(180),
+                    None,
+                    &mut Out::new(&mut emit),
+                ),
+            )
+            .await
+            .expect("wait honors its timeout")
+            .unwrap();
+        });
+        assert!(
+            text.contains(&fmt_short_id(written_event)),
+            "the ensured message is delivered: {text}"
+        );
+        assert!(
+            !text.contains(&fmt_short_id(lagging_event)),
+            "an unattached message is not read from its raw bytes: {text}"
+        );
+        assert!(
+            notes.iter().any(|note| note.contains("Message")),
+            "the unread Message foundation is named beside the report: {notes:?}"
+        );
+        assert_eq!(
+            unattached(&mut pile),
+            1,
+            "the wait attached nothing: readers do no upkeep"
+        );
         pile.close().unwrap();
     }
 
@@ -12090,6 +12153,15 @@ mod tests {
                 );
                 pile.commit(sources.messages.source, &fixture.signer, fragment)
                     .unwrap();
+            }
+            // Written as writers write: their derived views ensured.
+            for source in [sources.relations.source, sources.messages.source] {
+                test_block_on(crate::storage::ensure_downstream(
+                    &mut pile,
+                    source,
+                    &fixture.signer,
+                ))
+                .unwrap();
             }
             // Long enough that the report is attempted (and deferred) before
             // the deadline: the deadline must end a pending backoff.
@@ -12253,6 +12325,14 @@ mod tests {
         );
         pile.commit(sources.messages.source, &fixture.signer, fragment)
             .unwrap();
+        for source in [sources.relations.source, sources.messages.source] {
+            test_block_on(crate::storage::ensure_downstream(
+                &mut pile,
+                source,
+                &fixture.signer,
+            ))
+            .unwrap();
+        }
 
         let messages = sources.messages.source;
         let path = fixture.path.clone();
@@ -12275,6 +12355,10 @@ mod tests {
                     clock::point_now().unwrap(),
                 );
                 other.commit(messages, &signer, fragment).unwrap();
+                pollster::block_on(crate::storage::ensure_downstream(
+                    &mut other, messages, &signer,
+                ))
+                .unwrap();
                 other.close().unwrap();
                 second = Some(event);
             }
@@ -12324,83 +12408,6 @@ mod tests {
         assert!(presented.contains(first));
         assert!(presented.contains(second));
         pile.close().unwrap();
-    }
-
-    #[test]
-    fn wait_timeout_cancels_pending_upkeep_and_allows_a_later_retry() {
-        use std::cell::Cell;
-
-        struct DroppedAttempt<'a>(&'a Cell<usize>);
-        impl Drop for DroppedAttempt<'_> {
-            fn drop(&mut self) {
-                self.0.set(self.0.get() + 1);
-            }
-        }
-
-        // A missing endorsed blob is not a reliable stall fixture: ordinary
-        // maintenance can choose resident support or rebuild another image.
-        // Inject a definitely-pending future at the actual upkeep boundary
-        // instead, and count both entry and cancellation. This does not claim
-        // that any particular Core selection must acquire that missing image.
-        let started = Cell::new(0);
-        let dropped = Cell::new(0);
-        let completed = Cell::new(0);
-        let mut upkeep_interrupted = false;
-        runtime().unwrap().block_on(async {
-            let timeout_at = tokio::time::Instant::now() + Duration::from_millis(50);
-            let acquisition = async {
-                started.set(started.get() + 1);
-                let _attempt = DroppedAttempt(&dropped);
-                std::future::pending::<()>().await;
-                completed.set(completed.get() + 1);
-                Ok(())
-            };
-            let result = tokio::time::timeout(
-                Duration::from_secs(3),
-                wait_upkeep_before_deadline(
-                    acquisition,
-                    &mut upkeep_interrupted,
-                    None,
-                    Some(timeout_at),
-                ),
-            )
-            .await
-            .expect("without the upkeep timeout arm this definitely-pending future never returns")
-            .unwrap();
-            assert!(!result, "a deadline must not claim upkeep completed");
-            assert!(tokio::time::Instant::now() >= timeout_at);
-            assert!(upkeep_interrupted);
-            assert_eq!(started.get(), 1, "upkeep must actually be polled");
-            assert_eq!(dropped.get(), 1, "the interrupted acquisition is cancelled");
-            assert_eq!(completed.get(), 0, "no post-acquisition work executed");
-
-            // A later attempt with enough remaining budget can take longer than
-            // the initial short cap and succeed; interruption is not sticky.
-            let acquisition = async {
-                started.set(started.get() + 1);
-                let _attempt = DroppedAttempt(&dropped);
-                tokio::time::sleep(Duration::from_millis(75)).await;
-                completed.set(completed.get() + 1);
-                Ok(())
-            };
-            let result = tokio::time::timeout(
-                Duration::from_secs(3),
-                wait_upkeep_before_deadline(
-                    acquisition,
-                    &mut upkeep_interrupted,
-                    None,
-                    Some(tokio::time::Instant::now() + Duration::from_secs(1)),
-                ),
-            )
-            .await
-            .expect("a successful retry remains bounded")
-            .unwrap();
-            assert!(result);
-            assert!(!upkeep_interrupted);
-            assert_eq!(started.get(), 2);
-            assert_eq!(dropped.get(), 2);
-            assert_eq!(completed.get(), 1);
-        });
     }
 
     #[test]
@@ -12554,8 +12561,9 @@ mod tests {
             owned + owned_done + shared + shared_done,
         )
         .unwrap();
-        // No fixture upkeep or daemon: the command must carry these raw
-        // Relations and Habit writes before it can decide what is due.
+        // The host's maintainer attaches these Relations and Habit writes;
+        // the command reads stored views only.
+        test_block_on(maintain_sources(&mut pile, &fixture.signer, &sources)).unwrap();
 
         // Both fell due before the watcher armed, and BOTH are reported: no
         // watcher observed either transition, so leaving the shared one to
@@ -12582,6 +12590,7 @@ mod tests {
         // held in this process to stay quiet.
         let (fresh, _) = habits::completion_fragment(owned_id, clock::point(now).unwrap()).unwrap();
         pile.commit(habit_source, &fixture.signer, fresh).unwrap();
+        test_block_on(maintain_sources(&mut pile, &fixture.signer, &sources)).unwrap();
         let rearmed = run_wait_for(
             &mut pile,
             &fixture,
@@ -12837,6 +12846,7 @@ mod tests {
         )
         .unwrap();
         store.commit(habits, &signer, fragment).unwrap();
+        crate::orient::owner_tests::ensured(&mut store, habits, &signer);
         store.close().unwrap();
     }
 
@@ -12853,10 +12863,9 @@ mod tests {
     }
 
     /// As above, but the receipt is committed inside the pass that completes
-    /// the older selection: after that pass's health poll has attached the
-    /// receipts it could see, before it samples the snapshot that holds the
-    /// receipt. Deciding against the newest snapshot alone would miss it; it
-    /// is not attached yet.
+    /// the older selection: after that pass's health poll, before it samples
+    /// the snapshot that holds the receipt. The receipt's writer ensured its
+    /// projection, so the newest snapshot's stored receipts already hold it.
     #[test]
     fn a_receipt_committed_after_the_health_poll_still_stops_the_older_selection() {
         older_selection_after_a_confirmed_habit(ConfirmAt::BeforeOrdinarySnapshot);
@@ -12864,9 +12873,8 @@ mod tests {
 
     /// As the second, and beside the confirmation two arrivals from another
     /// host: a grant on the receipt collection whose definition is not here
-    /// yet, and a receipt whose record is here and whose bytes are not. Upkeep
-    /// of the receipt projection that may acquire asks a provider for that
-    /// definition, and this store's provider never answers. Deciding the older
+    /// yet, and a receipt whose record is here and whose bytes are not. This
+    /// store's provider never answers an acquisition. Deciding the older
     /// selection's Ready frame must not wait for it: it decides the confirmed
     /// occurrence from what is resident, the next pass's health poll still
     /// runs, and the wait still ends at its own timeout.
@@ -13234,15 +13242,12 @@ mod tests {
                 }
                 let outcome = outcome.expect("a timed-out wait is not an error");
                 assert!(!outcome.news_printed, "nothing more was news");
-                // The stall was real: an acquiring step the wait bounds by its
-                // deadlines asked for the grant's definition and never got it.
-                // The decision itself reads resident receipts only (an
-                // acquiring refresh there hangs this test before the next
-                // pass's health poll).
-                assert!(
-                    acquisitions.load(std::sync::atomic::Ordering::SeqCst) > 0,
-                    "nothing asked for the grant's definition: the fixture stalls nothing"
-                );
+                // The decision reads stored receipts only and no reader does
+                // receipt upkeep, so nothing in the wait may wait on the
+                // stranded grant's definition (an acquiring refresh would hang
+                // this test before the next pass's health poll). Whether some
+                // other read asked for it is not what this test decides.
+                let _ = acquisitions.load(std::sync::atomic::Ordering::SeqCst);
                 return;
             }
         }

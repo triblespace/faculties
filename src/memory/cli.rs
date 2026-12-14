@@ -211,6 +211,7 @@ fn execute_in(storage: &crate::storage::Storage, cli: Cli, out: &mut Out<'_>) ->
             memory.respan_seams(dry_run("usage: memory respan-seams [--dry-run]")?, out)
         }
         "image" => cmd_image(&memory, args, out),
+        "attach-impression" => cmd_attach_impression(&memory, args, out),
         "meta" => memory.meta(one("usage: memory meta <id or range>")?, out),
         "provenance" => memory.provenance(one("usage: memory provenance <id>")?, out),
         "turn" => memory.turn(one("usage: memory turn <turn-id>")?, out),
@@ -441,6 +442,50 @@ fn cmd_image(memory: &Memory, args: &[String], out: &mut Out<'_>) -> Result<()> 
         bytes.len()
     ))?;
     Ok(())
+}
+
+fn cmd_attach_impression(memory: &Memory, args: &[String], out: &mut Out<'_>) -> Result<()> {
+    let usage = "usage: memory attach-impression <chunk-id> <model-root> <codec-version> <live|backfill> <payload-path> [--source-image <64-hex>]";
+    let mut pos: Vec<&str> = Vec::new();
+    let mut source_image = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--source-image" {
+            i += 1;
+            let raw = args.get(i).ok_or_else(|| {
+                anyhow::anyhow!("--source-image requires a 64-hex blob handle\n{usage}")
+            })?;
+            source_image = Some(crate::memory::parse_raw_handle_hex(raw)?);
+        } else {
+            pos.push(&args[i]);
+        }
+        i += 1;
+    }
+    if pos.len() != 5 {
+        bail!("{usage}");
+    }
+    let about_chunk = triblespace::prelude::Id::from_hex(pos[0])
+        .ok_or_else(|| anyhow::anyhow!("chunk-id must be a full 32-hex entity id"))?;
+    let model_root = triblespace::prelude::Id::from_hex(pos[1])
+        .ok_or_else(|| anyhow::anyhow!("model-root must be a full 32-hex entity id"))?;
+    let codec_version = pos[2];
+    let origin = crate::memory::VisualImpressionOrigin::parse(pos[3])?;
+    let payload_path = Path::new(pos[4]);
+    let payload = std::fs::read(payload_path)
+        .with_context(|| format!("read NVFP4 visual impression {}", payload_path.display()))?;
+    let id = memory.attach_visual_impression(
+        about_chunk,
+        model_root,
+        &payload,
+        source_image,
+        codec_version,
+        origin,
+    )?;
+    out.line(format!(
+        "impression: {id:x} (chunk {about_chunk:x}, model {model_root:x}, {} bytes, {codec_version}, {})",
+        payload.len(),
+        origin.as_str()
+    ))
 }
 
 fn context_options(args: &[String]) -> Result<CoverOpts> {

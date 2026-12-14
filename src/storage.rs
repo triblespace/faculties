@@ -1103,12 +1103,20 @@ impl Storage {
             &Arc<tokio::runtime::Runtime>,
         ) -> Result<T>,
     ) -> Result<Option<T>> {
-        self.try_with_workspace(&mut None, operation)
+        let key = self.node_key()?;
+        let signer = self.compat_signer(&key)?;
+        self.try_with_workspace(&mut None, key.id().host(), &signer, operation)
     }
 
+    /// [`Self::try_with_store`] as the node `host` with the compatibility
+    /// signer `signer`, both of which the caller loaded once: an observer
+    /// borrows many times a second, and reading the key file on every borrow
+    /// is work no borrow needs.
     fn try_with_workspace<T>(
         &self,
         checked: &mut Option<borrowed::CheckedWorkspace>,
+        host: Host,
+        signer: &SigningKey,
         operation: impl FnOnce(
             &mut FacultyStore,
             &SigningKey,
@@ -1126,16 +1134,14 @@ impl Storage {
                 anyhow::bail!("shared faculty store is poisoned");
             }
         };
-        let key = self.node_key()?;
-        let signer = self.compat_signer(&key)?;
-        self.with_session_guard(session, key.id().host(), |session| {
+        self.with_session_guard(session, host, |session| {
             if self.workspace.is_some() {
                 let snapshot = session.store.as_mut().expect("open store").snapshot()?;
                 borrowed::CheckedWorkspace::validate(checked, self, snapshot)?;
             }
             operation(
                 session.store.as_mut().expect("open store"),
-                &signer,
+                signer,
                 &session.runtime,
             )
         })
@@ -2714,7 +2720,14 @@ mod tests {
                 Ok(storage.clone())
             })
             .unwrap();
-        assert!(owner.shared.as_ref().unwrap().lock().unwrap().session.is_none());
+        assert!(owner
+            .shared
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .session
+            .is_none());
         assert!(cli.shared.is_none());
     }
 
@@ -2735,7 +2748,14 @@ mod tests {
                     Ok((storage.clone(), handle))
                 })
                 .unwrap();
-            assert!(owner.shared.as_ref().unwrap().lock().unwrap().session.is_none());
+            assert!(owner
+                .shared
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .session
+                .is_none());
             handles.push(handle);
         }
         assert!(cli.shared.is_none());

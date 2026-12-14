@@ -30,14 +30,14 @@ mod raw_tests;
 pub use crate::memory_cover::{CoverOpts, CoverReport};
 pub use operations::{ChurnOptions, CreatedMemory, Memory, RespanReceipt};
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use triblespace::core::metadata;
 use triblespace::core::repo::BlobStoreGet;
 use triblespace::prelude::*;
 
-use crate::schemas::memory::{ctx, KIND_CHUNK_ID};
+use crate::schemas::memory::{ctx, visual_impression, KIND_CHUNK_ID, KIND_VISUAL_IMPRESSION_NVFP4};
 
 pub type IntervalValue = Inline<inlineencodings::NsTAIInterval>;
 
@@ -54,12 +54,14 @@ pub type ImageHandle = Inline<inlineencodings::Handle<blobencodings::RawBytes>>;
 pub enum ChunkContent {
     Text(TextHandle),
     Image(ImageHandle),
+    TextWithImage(TextHandle, ImageHandle),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ChunkDraftContent {
     Text(String),
     Image(Vec<u8>),
+    TextWithImage { summary: String, image: Vec<u8> },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -105,12 +107,12 @@ fn chunk_core(
     predecessors: &BTreeSet<Id>,
 ) -> Fragment {
     let summary = match content {
-        ChunkContent::Text(handle) => Some(handle),
+        ChunkContent::Text(handle) | ChunkContent::TextWithImage(handle, _) => Some(handle),
         ChunkContent::Image(_) => None,
     };
     let image = match content {
         ChunkContent::Text(_) => None,
-        ChunkContent::Image(handle) => Some(handle),
+        ChunkContent::Image(handle) | ChunkContent::TextWithImage(_, handle) => Some(handle),
     };
     entity! {
         metadata::tag: &KIND_CHUNK_ID,
@@ -205,6 +207,17 @@ pub fn chunk_fragment(draft: ChunkDraft) -> Result<(Fragment, Id)> {
             }
             ChunkContent::Image(fragment.put::<blobencodings::RawBytes, _>(image))
         }
+        ChunkDraftContent::TextWithImage { summary, image } => {
+            if summary.is_empty() {
+                bail!("memory summary must not be empty");
+            }
+            if image.is_empty() {
+                bail!("memory image must not be empty");
+            }
+            let summary_handle = fragment.put(summary);
+            let image_handle = fragment.put::<blobencodings::RawBytes, _>(image);
+            ChunkContent::TextWithImage(summary_handle, image_handle)
+        }
     };
     let (annotated, id) = annotate_chunk(
         chunk_core(
@@ -227,6 +240,265 @@ pub fn chunk_fragment(draft: ChunkDraft) -> Result<(Fragment, Id)> {
 pub fn read_text<B: BlobStoreGet>(reader: &B, handle: TextHandle) -> Result<String> {
     let value: anybytes::View<str> = reader.get(handle)?;
     Ok(value.to_string())
+}
+
+/// Format a 32-byte `Handle<RawBytes>` as 64 lowercase hex characters.
+pub fn format_raw_handle_hex(handle: ImageHandle) -> String {
+    hex::encode(handle.raw)
+}
+
+/// Parse a 64-character hex string (optionally prefixed with `blake3:`) into an
+/// [`ImageHandle`].
+pub fn parse_raw_handle_hex(input: &str) -> Result<ImageHandle> {
+    let trimmed = input.trim();
+    let hex_part = trimmed.strip_prefix("blake3:").unwrap_or(trimmed);
+    let bytes = hex::decode(hex_part)
+        .map_err(|error| anyhow!("invalid raw blob handle {input:?}: {error}"))?;
+    let raw: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| anyhow!("raw blob handle {input:?} must decode to 32 bytes"))?;
+    Ok(Inline::new(raw))
+}
+
+/// Provenance of a compact NVFP4 visual impression: written live alongside a
+/// memory, or derived later during backfill.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VisualImpressionOrigin {
+    Live,
+    Backfill,
+}
+
+impl VisualImpressionOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Backfill => "backfill",
+        }
+    }
+
+    pub fn parse(input: &str) -> Result<Self> {
+        match input.trim() {
+            "live" => Ok(Self::Live),
+            "backfill" => Ok(Self::Backfill),
+            other => bail!("visual impression origin must be `live` or `backfill`, got {other:?}"),
+        }
+    }
+}
+
+/// Draft for an additive `KIND_VISUAL_IMPRESSION_NVFP4` observation inside the
+/// Memory collection. Never mutates the referenced chunk's identity core.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VisualImpressionDraft {
+    pub about_chunk: Id,
+    pub model_root: Id,
+    pub nvfp4_payload: Vec<u8>,
+    pub source_image: Option<ImageHandle>,
+    pub codec_version: String,
+    pub origin: VisualImpressionOrigin,
+    pub observed_at: BTreeSet<IntervalValue>,
+}
+
+/// Build the canonical intrinsic fragment for a `KIND_VISUAL_IMPRESSION_NVFP4`
+/// observation.
+pub fn visual_impression_fragment(draft: VisualImpressionDraft) -> Result<(Fragment, Id)> {
+    if draft.nvfp4_payload.is_empty() {
+        bail!("visual impression NVFP4 payload must not be empty");
+    }
+    if draft.codec_version.trim().is_empty() {
+        bail!("visual impression codec_version must not be empty");
+    }
+    for at in &draft.observed_at {
+        point_bounds("visual impression observation time", *at)?;
+    }
+    let mut fragment = Fragment::empty();
+    let payload_handle = fragment.put::<blobencodings::RawBytes, _>(draft.nvfp4_payload);
+    let codec_handle = fragment.put(draft.codec_version);
+    let origin_handle = fragment.put(draft.origin.as_str().to_owned());
+    let core = entity! {
+        metadata::tag: &KIND_VISUAL_IMPRESSION_NVFP4,
+        visual_impression::about_chunk: draft.about_chunk,
+        visual_impression::model_root: draft.model_root,
+        visual_impression::nvfp4_payload: &payload_handle,
+        visual_impression::source_image?: draft.source_image.as_ref(),
+        visual_impression::codec_version: &codec_handle,
+        visual_impression::origin: &origin_handle,
+    };
+    let id = core
+        .root()
+        .expect("canonical visual impression core has one intrinsic root");
+    fragment += core;
+    for at in &draft.observed_at {
+        fragment += entity! { ExclusiveId::force_ref(&id) @ metadata::created_at: at };
+    }
+    Ok((fragment, id))
+}
+
+/// One deterministically resolved visual impression for a Memory chunk and model root.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedVisualImpression {
+    pub id: Id,
+    pub model_root: Id,
+    pub payload: ImageHandle,
+    pub source_image: Option<ImageHandle>,
+    pub codec_version: String,
+    pub origin: String,
+}
+
+fn origin_rank(origin: &str) -> u8 {
+    match origin {
+        "live" => 0,
+        "backfill" => 1,
+        _ => 2,
+    }
+}
+
+/// Chunks that carry at least one `KIND_VISUAL_IMPRESSION_NVFP4` observation,
+/// derived strictly from facts with zero blob reads.
+pub fn chunks_with_visual_impression<P: TriblePattern>(space: &P) -> HashSet<Id> {
+    find!(
+        chunk: Id,
+        pattern!(space, [{
+            _?id @ metadata::tag: &KIND_VISUAL_IMPRESSION_NVFP4,
+            visual_impression::about_chunk: ?chunk,
+            visual_impression::model_root: _?model_root,
+            visual_impression::nvfp4_payload: _?payload,
+        }])
+    )
+    .collect()
+}
+
+/// Collect NVFP4 visual impression candidates across the Memory collection
+/// without reading any `nvfp4_payload` blob. Candidates are sorted
+/// deterministically by `(model_root, origin_rank, codec_version, payload_raw, id)`
+/// (`live` before `backfill`) so downstream consumers (Drive) read payloads
+/// lazily only for selected chunks and matching model roots, and can fall back
+/// from a missing or malformed higher-priority candidate to a valid sibling.
+pub fn visual_impressions_by_chunk<B: BlobStoreGet, P: TriblePattern>(
+    space: &P,
+    reader: &B,
+) -> (HashMap<Id, Vec<ResolvedVisualImpression>>, Vec<String>) {
+    let all = chunks_with_visual_impression(space);
+    visual_impressions_for_chunks(space, reader, &all)
+}
+
+/// Same as [`visual_impressions_by_chunk`], restricted strictly to `selected`
+/// chunks so unselected chunks incur zero metadata or payload blob reads.
+pub fn visual_impressions_for_chunks<B: BlobStoreGet, P: TriblePattern>(
+    space: &P,
+    reader: &B,
+    selected: &HashSet<Id>,
+) -> (HashMap<Id, Vec<ResolvedVisualImpression>>, Vec<String>) {
+    if selected.is_empty() {
+        return (HashMap::new(), Vec::new());
+    }
+    let mut source_by_entity: HashMap<Id, ImageHandle> = HashMap::new();
+    for (id, chunk, src) in find!(
+        (id: Id, chunk: Id, src: ImageHandle),
+        pattern!(space, [{
+            ?id @ metadata::tag: &KIND_VISUAL_IMPRESSION_NVFP4,
+            visual_impression::about_chunk: ?chunk,
+            visual_impression::source_image: ?src,
+        }])
+    ) {
+        if !selected.contains(&chunk) {
+            continue;
+        }
+        source_by_entity
+            .entry(id)
+            .and_modify(|cur| {
+                if src < *cur {
+                    *cur = src;
+                }
+            })
+            .or_insert(src);
+    }
+
+    let mut by_chunk: BTreeMap<Id, Vec<ResolvedVisualImpression>> = BTreeMap::new();
+    let mut diagnostics = Vec::new();
+    let mut seen_unreadable: BTreeSet<(Id, Id, [u8; 32])> = BTreeSet::new();
+
+    for (id, chunk, model_root, payload, codec_h, origin_h) in find!(
+        (
+            id: Id,
+            chunk: Id,
+            model_root: Id,
+            payload: ImageHandle,
+            codec_h: TextHandle,
+            origin_h: TextHandle
+        ),
+        pattern!(space, [{
+            ?id @ metadata::tag: &KIND_VISUAL_IMPRESSION_NVFP4,
+            visual_impression::about_chunk: ?chunk,
+            visual_impression::model_root: ?model_root,
+            visual_impression::nvfp4_payload: ?payload,
+            visual_impression::codec_version: ?codec_h,
+            visual_impression::origin: ?origin_h,
+        }])
+    ) {
+        if !selected.contains(&chunk) {
+            continue;
+        }
+        let Ok(codec_view) = reader.get::<anybytes::View<str>, blobencodings::UTF8String>(codec_h)
+        else {
+            if seen_unreadable.insert((chunk, model_root, payload.raw)) {
+                diagnostics.push(format!(
+                    "memory visual impression codec unreadable — chunk {chunk:x} model {model_root:x}; keeping text/placeholder"
+                ));
+            }
+            continue;
+        };
+        let Ok(origin_view) =
+            reader.get::<anybytes::View<str>, blobencodings::UTF8String>(origin_h)
+        else {
+            if seen_unreadable.insert((chunk, model_root, payload.raw)) {
+                diagnostics.push(format!(
+                    "memory visual impression origin unreadable — chunk {chunk:x} model {model_root:x}; keeping text/placeholder"
+                ));
+            }
+            continue;
+        };
+        by_chunk
+            .entry(chunk)
+            .or_default()
+            .push(ResolvedVisualImpression {
+                id,
+                model_root,
+                payload,
+                source_image: source_by_entity.get(&id).copied(),
+                codec_version: codec_view.to_string(),
+                origin: origin_view.to_string(),
+            });
+    }
+
+    let mut out: HashMap<Id, Vec<ResolvedVisualImpression>> =
+        HashMap::with_capacity(by_chunk.len());
+    for (chunk, mut list) in by_chunk {
+        list.sort_by(|a, b| {
+            (
+                a.model_root,
+                origin_rank(&a.origin),
+                a.codec_version.as_str(),
+                a.payload.raw,
+                a.id,
+            )
+                .cmp(&(
+                    b.model_root,
+                    origin_rank(&b.origin),
+                    b.codec_version.as_str(),
+                    b.payload.raw,
+                    b.id,
+                ))
+        });
+        list.dedup_by(|a, b| {
+            a.model_root == b.model_root
+                && a.origin == b.origin
+                && a.codec_version == b.codec_version
+                && a.payload.raw == b.payload.raw
+        });
+        out.insert(chunk, list);
+    }
+    diagnostics.sort();
+    (out, diagnostics)
 }
 
 pub fn read_image<B: BlobStoreGet>(reader: &B, handle: ImageHandle) -> Result<anybytes::Bytes> {
@@ -469,5 +741,93 @@ mod tests {
         )
         .collect();
         assert_eq!(ids, BTreeSet::from([legacy_chunk]));
+    }
+
+    #[test]
+    fn visual_impression_preserves_chunk_identity_and_resolves_live_over_backfill() {
+        let (text_frag, chunk_id) = chunk_fragment(ChunkDraft {
+            content: ChunkDraftContent::Text("same prose".into()),
+            start_at: point(100.0),
+            end_at: point(120.0),
+            tags: BTreeSet::new(),
+            references: BTreeSet::new(),
+            about_exec_result: None,
+            about_archive_message: None,
+            observed_at: BTreeSet::from([point(120.0)]),
+            aliases: BTreeSet::new(),
+        })
+        .unwrap();
+        let (with_img_frag, with_img_id) = chunk_fragment(ChunkDraft {
+            content: ChunkDraftContent::TextWithImage {
+                summary: "same prose".into(),
+                image: vec![1, 2, 3, 4],
+            },
+            start_at: point(100.0),
+            end_at: point(120.0),
+            tags: BTreeSet::new(),
+            references: BTreeSet::new(),
+            about_exec_result: None,
+            about_archive_message: None,
+            observed_at: BTreeSet::from([point(120.0)]),
+            aliases: BTreeSet::new(),
+        })
+        .unwrap();
+        assert_ne!(
+            chunk_id, with_img_id,
+            "explicit image opt-in changes chunk core"
+        );
+
+        let model_a = Id::new([0x11; 16]).unwrap();
+        let model_b = Id::new([0x22; 16]).unwrap();
+        let src_h = parse_raw_handle_hex(&format_raw_handle_hex(Inline::new([0x77; 32]))).unwrap();
+        let (bf, _) = visual_impression_fragment(VisualImpressionDraft {
+            about_chunk: chunk_id,
+            model_root: model_a,
+            nvfp4_payload: vec![0xAA; 1296],
+            source_image: Some(src_h),
+            codec_version: "nvfp4-spatial-pool-v1".into(),
+            origin: VisualImpressionOrigin::Backfill,
+            observed_at: BTreeSet::from([point(130.0)]),
+        })
+        .unwrap();
+        let (lv, _) = visual_impression_fragment(VisualImpressionDraft {
+            about_chunk: chunk_id,
+            model_root: model_a,
+            nvfp4_payload: vec![0xBB; 1296],
+            source_image: Some(src_h),
+            codec_version: "nvfp4-hybrid-allvis-v1".into(),
+            origin: VisualImpressionOrigin::Live,
+            observed_at: BTreeSet::from([point(121.0)]),
+        })
+        .unwrap();
+        let (other_model, _) = visual_impression_fragment(VisualImpressionDraft {
+            about_chunk: chunk_id,
+            model_root: model_b,
+            nvfp4_payload: vec![0xCC; 1296],
+            source_image: None,
+            codec_version: "nvfp4-spatial-pool-v1".into(),
+            origin: VisualImpressionOrigin::Backfill,
+            observed_at: BTreeSet::from([point(140.0)]),
+        })
+        .unwrap();
+
+        let combined = text_frag + with_img_frag + bf + lv + other_model;
+        let mut blobs = combined.blobs().clone();
+        let reader = blobs.snapshot().unwrap();
+        let (by_chunk, diags) = visual_impressions_by_chunk(combined.facts(), &reader);
+        assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+        let list = by_chunk.get(&chunk_id).expect("impressions for chunk_id");
+        assert_eq!(
+            list.len(),
+            3,
+            "all distinct observations coexist in priority order"
+        );
+        assert_eq!(list[0].model_root, model_a);
+        assert_eq!(list[0].origin, "live");
+        assert_eq!(list[0].source_image, Some(src_h));
+        assert_eq!(list[1].model_root, model_a);
+        assert_eq!(list[1].origin, "backfill");
+        assert_eq!(list[2].model_root, model_b);
+        assert_eq!(list[2].origin, "backfill");
     }
 }

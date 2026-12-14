@@ -778,6 +778,13 @@ mod tests {
                     },
                 )?;
                 store.commit(sources.relations.source, signer, person)?;
+                runtime
+                    .block_on(crate::storage::ensure_downstream(
+                        store,
+                        sources.relations.source,
+                        signer,
+                    ))
+                    .map(drop)?;
                 Ok(())
             })
             .unwrap();
@@ -1144,6 +1151,13 @@ mod tests {
                     },
                 )?;
                 store.commit(sources.relations.source, signer, person)?;
+                runtime
+                    .block_on(crate::storage::ensure_downstream(
+                        store,
+                        sources.relations.source,
+                        signer,
+                    ))
+                    .map(drop)?;
                 Ok(())
             })
             .unwrap();
@@ -1482,6 +1496,13 @@ mod tests {
                             },
                         )?;
                         store.commit(sources.relations.source, signer, fragment)?;
+                        runtime
+                            .block_on(crate::storage::ensure_downstream(
+                                store,
+                                sources.relations.source,
+                                signer,
+                            ))
+                            .map(drop)?;
                     }
                     let (fragment, event) = message::message_fragment(
                         sender,
@@ -1490,6 +1511,13 @@ mod tests {
                         clock::point_now()?,
                     );
                     store.commit(sources.messages.source, signer, fragment)?;
+                    runtime
+                        .block_on(crate::storage::ensure_downstream(
+                            store,
+                            sources.messages.source,
+                            signer,
+                        ))
+                        .map(drop)?;
                     Ok(event)
                 })
                 .unwrap();
@@ -1564,6 +1592,13 @@ mod tests {
                         clock::point_now()?,
                     )?;
                     store.commit(sources.goals.source, signer, fragment)?;
+                    runtime
+                        .block_on(crate::storage::ensure_downstream(
+                            store,
+                            sources.goals.source,
+                            signer,
+                        ))
+                        .map(drop)?;
                     Ok(goal)
                 })
                 .unwrap();
@@ -1838,6 +1873,13 @@ mod tests {
                     },
                 )?;
                 store.commit(sources.relations.source, signer, person)?;
+                runtime
+                    .block_on(crate::storage::ensure_downstream(
+                        store,
+                        sources.relations.source,
+                        signer,
+                    ))
+                    .map(drop)?;
                 Ok(())
             })
             .unwrap();
@@ -1862,16 +1904,9 @@ mod tests {
         assert_eq!(timeout.kind(), NextKind::Timeout);
         second.acknowledge(timeout).unwrap();
         assert!(second.is_settled());
-        // Cancelled at a named step: two registrations of the opening, and
-        // maintenance, which a 20 ms sleep only ever reached in a release
-        // build (a debug one was still opening its collections).
-        for (label, step) in [
-            ("Discord", "register Rank9"),
-            ("Goals status", "register"),
-            ("Discord", "maintain Succinct"),
-            ("Discord", "maintain Rank9"),
-            ("Goals status", "maintain register"),
-        ] {
+        // Cancelled at a named step: two registrations of the opening. The
+        // observer does no maintenance any more, so there is no such step.
+        for (label, step) in [("Discord", "register Rank9"), ("Goals status", "register")] {
             let (hook, ready, release) =
                 crate::storage::registration_test::Rendezvous::at(label, step);
             let mut call = configured(20);
