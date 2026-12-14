@@ -1,6 +1,8 @@
-//! Resident-only health input with admitted foreground maintenance.
-//! Opening its configured descriptors may acquire their exact bytes; report
-//! maintenance and passive attention remain local and never fetch health payloads.
+//! Resident-only health input, read from its stored views. The host's
+//! maintainer attaches synced reports and a news-path record's writer ensures
+//! its own, so a health read does no upkeep. Opening its configured
+//! descriptors may acquire their exact bytes; passive attention remains local
+//! and never fetches health payloads.
 //! An explicit `show` acquires the fixed selected report and its queried labels.
 //!
 //! The maintained targets remain the query sources. The values built below
@@ -634,28 +636,10 @@ fn publish(
     {
         bail!("this key is not admitted to WRITE the swarm-health collection");
     }
-    if let Err(error) = store.commit(collection, signer, record) {
-        use triblespace::core::collection::api::CollectionCommitError;
-        // A short borrow can stop between admission and the signed insert.
-        // Preserve the typed interruption for the observer's stop decision.
-        let (step, cause) = match error {
-            CollectionCommitError::DependencyPut(e) => ("store dependency", anyhow::Error::new(e)),
-            CollectionCommitError::RecordInsert(e) => ("insert record", anyhow::Error::new(e)),
-        };
-        if daemon_read_stopped(&cause, store.read_control()) {
-            return Err(cause);
-        }
-        return Err(cause.context(format!("commit news-path record: {step}")));
-    }
-    // As every writer does: ensure the record's derived views, so readers
-    // that do no upkeep read it through them. Resident only; another key
-    // than the store's host attaches nothing, and its maintainer does.
-    store
-        .with_local(|local| {
-            pollster::block_on(crate::storage::ensure_downstream(local, collection, signer))
-        })
-        .map(drop)
-        .context("news-path record committed, but ensuring its derived views failed")
+    // Commit and ensure in one borrow, as every writer does, so readers that
+    // do no upkeep read the record and a stop cannot split the two. An
+    // interrupted borrow keeps its error type for the observer's stop decision.
+    super::commit_ensured(store, signer, collection, record, "news-path record")
 }
 
 impl HealthSources {

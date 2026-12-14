@@ -4954,28 +4954,37 @@ fn save_presentations(
         return Ok(());
     }
     let collection = presentation_collection_for_write(pile, signer, collection)?;
-    pile.commit(collection, signer, fragment)
-        .map_err(|error| anyhow!("commit Orient presentation facts: {error}"))?;
-    ensure_receipt_views(pile, signer, collection)
+    commit_ensured(
+        pile,
+        signer,
+        collection,
+        fragment,
+        "Orient presentation facts",
+    )
 }
 
-/// What every writer does after its commit, here for Orient's receipts: attach
-/// the receipt source's frontier into its fact indexes, so the next
-/// observation reads the receipt through its stored projection and does not
-/// present the same event again. Readers do no upkeep; this is why they need
-/// none for receipts. Resident only: the receipt's bytes were just written
-/// here. A key that is not the store's host attaches nothing
+/// Commit `fragment` and ensure the collection's derived views, as every
+/// writer does, inside ONE local borrow: either both happen or neither, so a
+/// cancellation (an observer stopping) cannot leave a committed receipt or
+/// news-path record unattached. Readers do no upkeep, so this is what makes a
+/// receipt count at the next observation. Resident only: the bytes were just
+/// written here. A key that is not the store's host attaches nothing
 /// ([`crate::storage::ensure_downstream`]); that host's maintainer does.
-fn ensure_receipt_views(
+pub(super) fn commit_ensured(
     pile: &mut impl FacultyAccess,
     signer: &SigningKey,
     collection: Collection<SimpleArchive>,
+    fragment: Fragment,
+    what: &str,
 ) -> Result<()> {
     pile.with_local(|local| {
+        local
+            .commit(collection, signer, fragment)
+            .map_err(|error| anyhow!("commit {what}: {error}"))?;
         pollster::block_on(crate::storage::ensure_downstream(local, collection, signer))
+            .map(drop)
+            .with_context(|| format!("{what} committed, but ensuring its derived views failed"))
     })
-    .map(drop)
-    .context("Orient receipts were committed, but ensuring their derived views failed")
 }
 
 async fn cmd_baseline(
@@ -5709,9 +5718,13 @@ fn commit_habit_receipts(
     }
     let collection = presentation_collection_for_write(pile, signer, collection)?;
     let fragment = orient_model::habit_receipt_fragment(recipient, pairs, clock::point_now()?);
-    pile.commit(collection, signer, fragment)
-        .map_err(|error| anyhow!("commit Orient habit presentation facts: {error}"))?;
-    ensure_receipt_views(pile, signer, collection)
+    commit_ensured(
+        pile,
+        signer,
+        collection,
+        fragment,
+        "Orient habit presentation facts",
+    )
 }
 
 /// A habit report delivered with directed news, or alone: its text in the
@@ -5862,9 +5875,13 @@ async fn apply_prepared_news_claimed<S: FacultyAccess>(
                 events.iter().copied(),
                 clock::point_now()?,
             );
-            pile.commit(collection, signer, fragment)
-                .map_err(|error| anyhow!("commit Orient presentation facts: {error}"))?;
-            ensure_receipt_views(pile, signer, collection)?;
+            commit_ensured(
+                pile,
+                signer,
+                collection,
+                fragment,
+                "Orient presentation facts",
+            )?;
         }
         // A habit report is not news and never acknowledges a message body
         // the reader did not see: its own receipts are a separate fragment.
@@ -9375,6 +9392,9 @@ mod tests {
                     .unwrap();
             pile.commit(sources.goals.source, &fixture.signer, goal)
                 .unwrap();
+            crate::storage::ensure_downstream(&mut pile, sources.goals.source, &fixture.signer)
+                .await
+                .unwrap();
             routes.retain(|scope, _| [MEMORY_SCOPE_ID, GOALS_SCOPE_ID].contains(scope));
             let missing = test_storage().with_collections(routes.clone());
             let options = WakePairsOptions {
@@ -12251,7 +12271,7 @@ mod tests {
                     clock::point_now().unwrap(),
                 );
                 other.commit(messages, &signer, fragment).unwrap();
-                test_block_on(crate::storage::ensure_downstream(
+                pollster::block_on(crate::storage::ensure_downstream(
                     &mut other, messages, &signer,
                 ))
                 .unwrap();
@@ -12760,10 +12780,9 @@ mod tests {
     }
 
     /// As above, but the receipt is committed inside the pass that completes
-    /// the older selection: after that pass's health poll has attached the
-    /// receipts it could see, before it samples the snapshot that holds the
-    /// receipt. Deciding against the newest snapshot alone would miss it; it
-    /// is not attached yet.
+    /// the older selection: after that pass's health poll, before it samples
+    /// the snapshot that holds the receipt. The receipt's writer ensured its
+    /// projection, so the newest snapshot's stored receipts already hold it.
     #[test]
     fn a_receipt_committed_after_the_health_poll_still_stops_the_older_selection() {
         older_selection_after_a_confirmed_habit(ConfirmAt::BeforeOrdinarySnapshot);
@@ -12771,9 +12790,8 @@ mod tests {
 
     /// As the second, and beside the confirmation two arrivals from another
     /// host: a grant on the receipt collection whose definition is not here
-    /// yet, and a receipt whose record is here and whose bytes are not. Upkeep
-    /// of the receipt projection that may acquire asks a provider for that
-    /// definition, and this store's provider never answers. Deciding the older
+    /// yet, and a receipt whose record is here and whose bytes are not. This
+    /// store's provider never answers an acquisition. Deciding the older
     /// selection's Ready frame must not wait for it: it decides the confirmed
     /// occurrence from what is resident, the next pass's health poll still
     /// runs, and the wait still ends at its own timeout.
@@ -13141,15 +13159,12 @@ mod tests {
                 }
                 let outcome = outcome.expect("a timed-out wait is not an error");
                 assert!(!outcome.news_printed, "nothing more was news");
-                // The stall was real: an acquiring step the wait bounds by its
-                // deadlines asked for the grant's definition and never got it.
-                // The decision itself reads resident receipts only (an
-                // acquiring refresh there hangs this test before the next
-                // pass's health poll).
-                assert!(
-                    acquisitions.load(std::sync::atomic::Ordering::SeqCst) > 0,
-                    "nothing asked for the grant's definition: the fixture stalls nothing"
-                );
+                // The decision reads stored receipts only and no reader does
+                // receipt upkeep, so nothing in the wait may wait on the
+                // stranded grant's definition (an acquiring refresh would hang
+                // this test before the next pass's health poll). Whether some
+                // other read asked for it is not what this test decides.
+                let _ = acquisitions.load(std::sync::atomic::Ordering::SeqCst);
                 return;
             }
         }

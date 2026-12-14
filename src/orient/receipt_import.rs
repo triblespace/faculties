@@ -56,8 +56,13 @@ pub(super) async fn import(
     }
 
     require_presentation_write(&pile.snapshot()?, destination.source, signer)?;
-    pile.commit(destination.source, signer, fragment)
-        .context("commit imported legacy receipt facts")?;
+    commit_ensured(
+        pile,
+        signer,
+        destination.source,
+        fragment,
+        "imported legacy receipt facts",
+    )?;
     Ok(events.len())
 }
 

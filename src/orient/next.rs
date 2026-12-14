@@ -1904,16 +1904,9 @@ mod tests {
         assert_eq!(timeout.kind(), NextKind::Timeout);
         second.acknowledge(timeout).unwrap();
         assert!(second.is_settled());
-        // Cancelled at a named step: two registrations of the opening, and
-        // maintenance, which a 20 ms sleep only ever reached in a release
-        // build (a debug one was still opening its collections).
-        for (label, step) in [
-            ("Discord", "register Rank9"),
-            ("Goals status", "register"),
-            ("Discord", "maintain Succinct"),
-            ("Discord", "maintain Rank9"),
-            ("Goals status", "maintain register"),
-        ] {
+        // Cancelled at a named step: two registrations of the opening. The
+        // observer does no maintenance any more, so there is no such step.
+        for (label, step) in [("Discord", "register Rank9"), ("Goals status", "register")] {
             let (hook, ready, release) =
                 crate::storage::registration_test::Rendezvous::at(label, step);
             let mut call = configured(20);
