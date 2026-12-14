@@ -279,7 +279,7 @@ fn chunk_cost<B: BlobStoreGet, P: TriblePattern>(
     cache: &mut [Option<usize>],
     i: usize,
     raw_memory: bool,
-    has_impression: Option<&HashMap<Id, Vec<crate::memory::ResolvedVisualImpression>>>,
+    chunks_with_impressions: Option<&std::collections::HashSet<Id>>,
 ) -> Result<usize> {
     if let Some(c) = cache[i] {
         return Ok(c);
@@ -290,9 +290,7 @@ fn chunk_cost<B: BlobStoreGet, P: TriblePattern>(
     let framing = 1usize
         .saturating_add(range.chars().count())
         .saturating_add(1);
-    let carries_impression = has_impression
-        .and_then(|map| map.get(&id))
-        .is_some_and(|list| !list.is_empty());
+    let carries_impression = chunks_with_impressions.is_some_and(|set| set.contains(&id));
     let body = match chunk_summary_handle(space, id) {
         Some(handle) => {
             let summary: View<str> = ws.get(handle).context("read chunk summary")?;
@@ -623,7 +621,7 @@ fn recollection_class_cost<B: BlobStoreGet, P: TriblePattern>(
     class_costs: &mut [Option<usize>],
     class: usize,
     raw_memory: bool,
-    has_impression: Option<&HashMap<Id, Vec<crate::memory::ResolvedVisualImpression>>>,
+    chunks_with_impressions: Option<&std::collections::HashSet<Id>>,
 ) -> Result<usize> {
     if let Some(cost) = class_costs[class] {
         return Ok(cost);
@@ -637,7 +635,7 @@ fn recollection_class_cost<B: BlobStoreGet, P: TriblePattern>(
             raw_costs,
             raw,
             raw_memory,
-            has_impression,
+            chunks_with_impressions,
         )?);
     }
     class_costs[class] = Some(cost);
@@ -794,7 +792,7 @@ pub fn replay_cover<B: BlobStoreGet, P: TriblePattern>(
     let Some(latest_observation) = observed_at.iter().copied().max() else {
         return Ok(rows);
     };
-    let (impressions_by_chunk, _) = crate::memory::visual_impressions_by_chunk(space, ws);
+    let chunks_with_impressions = crate::memory::chunks_with_visual_impression(space);
     let mut raw_costs: Vec<Option<usize>> = vec![None; raw_spans.len()];
     let mut class_costs: Vec<Option<usize>> = vec![None; spans.len()];
     let mut costs = Vec::with_capacity(spans.len());
@@ -809,7 +807,7 @@ pub fn replay_cover<B: BlobStoreGet, P: TriblePattern>(
                 &mut class_costs,
                 i,
                 false,
-                Some(&impressions_by_chunk),
+                Some(&chunks_with_impressions),
             )?
             .saturating_add(chunk_overhead),
         );
@@ -1218,9 +1216,7 @@ where
         // In particular, do not bind a model for a guaranteed no-op.
         None
     };
-    let (impressions_by_chunk, impression_diags) =
-        crate::memory::visual_impressions_by_chunk(space, reader);
-    diagnostics.extend(impression_diags);
+    let chunks_with_impressions = crate::memory::chunks_with_visual_impression(space);
     // The recollection. Cost is the exact-span class's conservative character
     // count plus consumer overhead, once per selected memory.
     let mut raw_costs: Vec<Option<usize>> = vec![None; raw_spans.len()];
@@ -1237,7 +1233,7 @@ where
                 &mut class_costs,
                 i,
                 opts.raw_memory,
-                Some(&impressions_by_chunk),
+                Some(&chunks_with_impressions),
             )?
             .saturating_add(chunk_overhead),
         );
@@ -1320,6 +1316,15 @@ where
     // volatile counts (chunk/char totals) would perturb the otherwise
     // prefix-stable cover on every call. Keep it visible to a human on stderr,
     // out of the stored/ingested cover text.
+    let selected_ids: std::collections::HashSet<Id> = cover
+        .iter()
+        .map(|&i| raw_spans[representatives[i]].2)
+        .filter(|id| chunks_with_impressions.contains(id))
+        .collect();
+    let (impressions_by_chunk, impression_diags) =
+        crate::memory::visual_impressions_for_chunks(space, reader, &selected_ids);
+    diagnostics.extend(impression_diags);
+
     let mut entries = Vec::with_capacity(cover.len());
     for (at, &i) in cover.iter().enumerate() {
         let (s, e, _) = spans[i];
@@ -2550,7 +2555,9 @@ mod recall_lookup_tests {
     }
 
     #[test]
-    fn visual_impression_charges_budget_resolves_deterministically_and_reports_unreadable() {
+    fn visual_impression_cost_is_fact_only_and_cover_never_reads_payload_blobs() {
+        use std::cell::RefCell;
+
         use crate::memory::{
             chunk_fragment, visual_impression_fragment, ChunkDraft, ChunkDraftContent,
             VisualImpressionDraft, VisualImpressionOrigin,
@@ -2558,11 +2565,31 @@ mod recall_lookup_tests {
         use crate::schemas::memory::{visual_impression, KIND_VISUAL_IMPRESSION_NVFP4};
         use triblespace::core::repo::SnapshotSource;
 
+        struct CountingReader<'a, B> {
+            inner: &'a B,
+            read_handles: RefCell<Vec<[u8; 32]>>,
+        }
+        impl<B: BlobStoreGet> BlobStoreGet for CountingReader<'_, B> {
+            type GetError<E: std::fmt::Debug> = B::GetError<E>;
+            fn get<T, S>(
+                &self,
+                handle: Inline<Handle<S>>,
+            ) -> std::result::Result<T, Self::GetError<<T as TryFromBlob<S>>::Error>>
+            where
+                S: triblespace::prelude::BlobSchema,
+                T: TryFromBlob<S>,
+            {
+                self.read_handles.borrow_mut().push(handle.raw);
+                self.inner.get(handle)
+            }
+        }
+
         let point = |seconds: f64| {
             let epoch = Epoch::from_tai_seconds(seconds);
             (epoch, epoch).try_to_inline().unwrap()
         };
 
+        // 1. Compare identical facts with payload blob PRESENT vs ABSENT at the exact tight budget.
         let (text_frag, chunk_id) = chunk_fragment(ChunkDraft {
             content: ChunkDraftContent::Text("desk lamp on the left".into()),
             start_at: point(1000.0),
@@ -2575,9 +2602,7 @@ mod recall_lookup_tests {
             aliases: BTreeSet::new(),
         })
         .unwrap();
-
         let model_a = Id::new([0xAA; 16]).unwrap();
-        let model_b = Id::new([0xBB; 16]).unwrap();
         let (backfill_frag, _) = visual_impression_fragment(VisualImpressionDraft {
             about_chunk: chunk_id,
             model_root: model_a,
@@ -2598,19 +2623,19 @@ mod recall_lookup_tests {
             observed_at: BTreeSet::from([point(1061.0)]),
         })
         .unwrap();
-        // Add an unreadable observation for model_b (payload blob omitted from blobstore).
-        let mut combined = text_frag.clone() + backfill_frag + live_frag;
-        let missing_payload: Inline<Handle<RawBytes>> = Inline::new([0xEE; 32]);
-        let codec_h = combined.put("nvfp4-hybrid-allvis-v1".to_owned());
-        let origin_h = combined.put("live".to_owned());
-        combined += entity! {
-            metadata::tag: &KIND_VISUAL_IMPRESSION_NVFP4,
-            visual_impression::about_chunk: chunk_id,
-            visual_impression::model_root: model_b,
-            visual_impression::nvfp4_payload: &missing_payload,
-            visual_impression::codec_version: &codec_h,
-            visual_impression::origin: &origin_h,
-        };
+        let present = text_frag.clone() + backfill_frag + live_frag;
+
+        // Build identical-fact absent-payload scenario: keep text + codec/origin strings, omit payload blobs.
+        let mut absent_blobs = text_frag.blobs().clone();
+        let codec_b_h = absent_blobs
+            .put("nvfp4-spatial-pool-v1".to_owned())
+            .unwrap();
+        let codec_l_h = absent_blobs
+            .put("nvfp4-hybrid-allvis-v1".to_owned())
+            .unwrap();
+        let orig_b_h = absent_blobs.put("backfill".to_owned()).unwrap();
+        let orig_l_h = absent_blobs.put("live".to_owned()).unwrap();
+        let _ = (codec_b_h, codec_l_h, orig_b_h, orig_l_h);
 
         let mut base_blobs = text_frag.blobs().clone();
         let base_reader = base_blobs.snapshot().unwrap();
@@ -2626,46 +2651,121 @@ mod recall_lookup_tests {
         )
         .unwrap();
 
-        let mut blobs = combined.blobs().clone();
-        let reader = blobs.snapshot().unwrap();
-        let report = render_cover_report(
-            combined.facts(),
-            &reader,
-            &CoverOpts::plain(base_cost + VISUAL_IMPRESSION_BUDGET_CHARS),
+        let tight_fit = base_cost + VISUAL_IMPRESSION_BUDGET_CHARS;
+        let tight_miss = tight_fit - 1;
+
+        let mut present_blobs = present.blobs().clone();
+        let present_reader = present_blobs.snapshot().unwrap();
+        let absent_reader = absent_blobs.snapshot().unwrap();
+
+        let rep_present = render_cover_report(
+            present.facts(),
+            &present_reader,
+            &CoverOpts::plain(tight_fit),
             &mut |_| Ok(None),
         )
         .unwrap();
-        assert_eq!(report.entries.len(), 1);
-        assert_eq!(report.entries[0].chunk, chunk_id);
+        let rep_absent = render_cover_report(
+            present.facts(),
+            &absent_reader,
+            &CoverOpts::plain(tight_fit),
+            &mut |_| Ok(None),
+        )
+        .unwrap();
+        assert_eq!(rep_present.entries, rep_absent.entries);
+        assert_eq!(rep_present.entries.len(), 1);
+        // Both live and backfill candidates are preserved in priority order (live first).
+        assert_eq!(rep_present.entries[0].visual_impressions.len(), 2);
+        assert_eq!(rep_present.entries[0].visual_impressions[0].origin, "live");
         assert_eq!(
-            report.entries[0].body.as_deref(),
-            Some("desk lamp on the left")
+            rep_present.entries[0].visual_impressions[1].origin,
+            "backfill"
         );
-        // Live wins over backfill for model_a; unreadable model_b is skipped with a diagnostic.
-        assert_eq!(report.entries[0].visual_impressions.len(), 1);
-        assert_eq!(report.entries[0].visual_impressions[0].model_root, model_a);
-        assert_eq!(report.entries[0].visual_impressions[0].origin, "live");
+        // At 1 char below tight_fit, both present and absent refuse identically.
         assert_eq!(
-            report.entries[0].visual_impressions[0].codec_version,
-            "nvfp4-hybrid-allvis-v1"
+            render_cover_report(
+                present.facts(),
+                &present_reader,
+                &CoverOpts::plain(tight_miss),
+                &mut |_| Ok(None),
+            )
+            .unwrap()
+            .entries
+            .len(),
+            0
         );
-        assert!(
-            report
-                .diagnostics
-                .iter()
-                .any(|d| d.contains("visual impression unreadable")),
-            "expected unreadable impression diagnostic, got {:?}",
-            report.diagnostics
+        assert_eq!(
+            render_cover_report(
+                present.facts(),
+                &absent_reader,
+                &CoverOpts::plain(tight_miss),
+                &mut |_| Ok(None),
+            )
+            .unwrap()
+            .entries
+            .len(),
+            0
         );
 
-        // With 1 char below base_cost + VISUAL_IMPRESSION_BUDGET_CHARS, the chunk does not fit.
-        let tight = render_cover_report(
-            combined.facts(),
-            &reader,
-            &CoverOpts::plain(base_cost + VISUAL_IMPRESSION_BUDGET_CHARS - 1),
+        // 2. Verify zero payload blob reads for BOTH selected AND unselected chunks.
+        let (unsel_text, unsel_chunk) = chunk_fragment(ChunkDraft {
+            content: ChunkDraftContent::Text("a much longer unselected memory ".repeat(10)),
+            start_at: point(100.0),
+            end_at: point(160.0),
+            tags: BTreeSet::new(),
+            references: BTreeSet::new(),
+            about_exec_result: None,
+            about_archive_message: None,
+            observed_at: BTreeSet::from([point(160.0)]),
+            aliases: BTreeSet::new(),
+        })
+        .unwrap();
+        let (unsel_imp, _) = visual_impression_fragment(VisualImpressionDraft {
+            about_chunk: unsel_chunk,
+            model_root: model_a,
+            nvfp4_payload: vec![0x99; 8 * 1296],
+            source_image: None,
+            codec_version: "nvfp4-unselected-codec-v1".into(),
+            origin: VisualImpressionOrigin::Live,
+            observed_at: BTreeSet::from([point(161.0)]),
+        })
+        .unwrap();
+        let both = present + unsel_text + unsel_imp;
+        let payload_handles: BTreeSet<[u8; 32]> = find!(
+            h: Inline<Handle<RawBytes>>,
+            pattern!(both.facts(), [{
+                _?e @ metadata::tag: &KIND_VISUAL_IMPRESSION_NVFP4,
+                visual_impression::nvfp4_payload: ?h,
+            }])
+        )
+        .map(|h| h.raw)
+        .collect();
+        assert_eq!(payload_handles.len(), 3);
+
+        let mut both_blobs = both.blobs().clone();
+        let both_snap = both_blobs.snapshot().unwrap();
+        let counting = CountingReader {
+            inner: &both_snap,
+            read_handles: RefCell::new(Vec::new()),
+        };
+        let rep_counted = render_cover_report(
+            both.facts(),
+            &counting,
+            &CoverOpts::plain(tight_fit),
             &mut |_| Ok(None),
         )
         .unwrap();
-        assert_eq!(tight.entries.len(), 0);
+        assert_eq!(rep_counted.entries.len(), 1);
+        assert_eq!(rep_counted.entries[0].chunk, chunk_id);
+        let payload_reads = counting
+            .read_handles
+            .borrow()
+            .iter()
+            .filter(|h| payload_handles.contains(*h))
+            .count();
+        assert_eq!(
+            payload_reads, 0,
+            "memory_cover must never read NVFP4 payload blobs (selected or unselected)"
+        );
     }
 }
