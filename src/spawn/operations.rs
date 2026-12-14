@@ -757,15 +757,19 @@ impl LaunchConfig {
 
     /// The logins this host can run a hosted provider on, as `auto` and a
     /// provider-error rollover score them: one per codex login file, named by
-    /// the account it holds ([`login_account`]), and one each for claude and
-    /// agy, whose logins name no account here. A host without a codex login
-    /// file offers codex once, on its ambient login.
+    /// the account it holds ([`login_account`]), one for claude, named by
+    /// [`Self::claude_account`] when the host has that file, and one for agy,
+    /// whose login names no account here. A host without a codex login file
+    /// offers codex once, on its ambient login.
     pub fn offers(&self) -> Vec<Offer> {
         let ambient = |provider| Offer {
             provider,
             account: None,
         };
-        let mut offers = vec![ambient(Provider::Claude)];
+        let mut offers = vec![Offer {
+            provider: Provider::Claude,
+            account: self.claude_account(),
+        }];
         if self.codex_auth.is_empty() {
             offers.push(ambient(Provider::Codex));
         }
@@ -775,6 +779,15 @@ impl LaunchConfig {
         }));
         offers.push(ambient(Provider::Agy));
         offers
+    }
+
+    /// The quota account this host's claude login draws on: the digest in
+    /// [`Self::claude_quota_account`], the same one its fed runs record
+    /// readings under. `None` when there is no such file or it is empty.
+    pub fn claude_account(&self) -> Option<String> {
+        let text = std::fs::read_to_string(self.claude_quota_account.as_ref()?).ok()?;
+        let account = text.trim();
+        (!account.is_empty()).then(|| account.to_owned())
     }
 
     /// The PATH a zooid's next context is started on: `path` with the
@@ -1146,9 +1159,9 @@ impl Provider {
 }
 
 /// One login a host can run a provider on, named by the quota account it
-/// draws on when the host can tell. A host offers one
-/// per codex login ([`LaunchConfig::codex_auth`]) and one each for claude
-/// and agy, whose logins name no account here.
+/// draws on when the host can tell. A host offers one per codex login
+/// ([`LaunchConfig::codex_auth`]), one for claude and one for agy
+/// ([`LaunchConfig::offers`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Offer {
     pub provider: Provider,
@@ -3817,6 +3830,7 @@ impl Spawn {
                 .codex_auth
                 .first()
                 .and_then(|login| login_account(login)),
+            Provider::Claude => launch.claude_account(),
             _ => None,
         };
         let files = [
@@ -14478,6 +14492,62 @@ mod tests {
             account: account.to_owned(),
             ..group(provider, used, observed, resets_at)
         }
+    }
+
+    /// A host's claude login is named by its account file, the one its fed
+    /// runs record readings under, so the claude offer is scored by that
+    /// account alone: another host's spent claude account does not rule out
+    /// this host's free one.
+    #[test]
+    fn the_claude_offer_is_scored_by_this_hosts_claude_account() {
+        use crate::schemas::quota::{PROVIDER_CLAUDE, PROVIDER_CODEX};
+        let dir = tempfile::tempdir().unwrap();
+        let account_file = dir.path().join("claude-account.sha256");
+        std::fs::write(&account_file, "c1a0de00\n").unwrap();
+        let config = LaunchConfig {
+            codex_auth: Vec::new(),
+            claude_quota_account: Some(account_file),
+            ..LaunchConfig::under_home(dir.path())
+        };
+        assert_eq!(config.claude_account().as_deref(), Some("c1a0de00"));
+        let hour = 3_600 * 1_000_000_000_i128;
+        let now = 100 * hour;
+        let readings = crate::quota::operations::QuotaView {
+            now,
+            examined: 0,
+            groups: vec![
+                account_group(PROVIDER_CLAUDE, "c1a0de00", 0.0, now - hour, now + hour),
+                account_group(PROVIDER_CLAUDE, "e15e0000", 100.0, now - hour, now + hour),
+                group(PROVIDER_CODEX, 70.0, now - hour, now + hour),
+            ],
+            status_examined: 0,
+            statuses: vec![],
+            status_error: None,
+        };
+        let choice = choose_provider(&readings, &config.offers()).unwrap();
+        assert_eq!(choice.provider, Provider::Claude, "{}", choice.reason);
+        assert_eq!(choice.account.as_deref(), Some("c1a0de00"));
+        assert!(
+            choice
+                .reason
+                .contains("claude account c1a0de00 100.0% left"),
+            "{}",
+            choice.reason
+        );
+        // Without the file the claude offer may draw on any claude account,
+        // so it is scored by the tightest of them, as before.
+        let ambient = LaunchConfig {
+            claude_quota_account: None,
+            ..config
+        };
+        assert_eq!(ambient.claude_account(), None);
+        let choice = choose_provider(&readings, &ambient.offers()).unwrap();
+        assert_eq!(choice.provider, Provider::Codex, "{}", choice.reason);
+        assert!(
+            choice.reason.contains("claude 0.0% left"),
+            "{}",
+            choice.reason
+        );
     }
 
     /// JP, 14 Dec 2026: accounts are a flat list, not grouped by provider.
