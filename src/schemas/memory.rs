@@ -47,6 +47,41 @@ pub const KIND_ARCHIVE_MESSAGE: Id = id_hex!("1A0841C92BBDA0A26EA9A8252D6ECD9B")
 /// rebuild-and-replace, the history is just exhaust.
 pub const KIND_SEARCH_INDEX: Id = id_hex!("1C4A927F170DE0C99BD9723C164E17F9");
 
+/// Tag for compact NVFP4 visual memory impressions stored beside a Memory chunk.
+///
+/// The payload layout is bound into this kind and its anchored attribute: raw
+/// `[codes || scales]` produced by `mary::models::inkling2_loop::visual_memory`
+/// (`tokens * (hidden / 2)` packed E2M1 code bytes followed by
+/// `tokens * (hidden / 16)` E4M3 per-16 scale bytes; `1,296` bytes/token at
+/// Mini's `hidden = 2304`). Any change to the binary layout mints a new kind
+/// rather than silently misreading old observations.
+///
+/// Minted with `trible genid` on 2026-12-14: `3C76B5DDA13272B0E9A58460C1CABB89`.
+pub const KIND_VISUAL_IMPRESSION_NVFP4: Id = id_hex!("3C76B5DDA13272B0E9A58460C1CABB89");
+
+/// Compact model-specific NVFP4 visual impressions annotating a Memory chunk
+/// (`KIND_CHUNK_ID`) without mutating its identity core. Multiple model roots
+/// and extraction variants may coexist in the same Memory collection.
+///
+/// Anchors minted with `trible genid` on 2026-12-14.
+pub mod visual_impression {
+    use super::*;
+    attributes! {
+        /// Exact Memory chunk (`KIND_CHUNK_ID`) this visual impression belongs to.
+        "951AECCC6781AE4B656A249CFF662C77" as about_chunk: GenId;
+        /// Model root identity whose visual embedding space produced this payload.
+        "86F761B480AF857192BB298118380225" as model_root: GenId;
+        /// Raw `[codes || scales]` NVFP4 payload bytes (`1,296 B/tok` for hidden=2304).
+        "E54B7FB4D31DA6B60AAC93FDC7D69DE3" as nvfp4_payload: Handle<RawBytes>;
+        /// Optional lossless source image blob handle from which this impression was extracted.
+        "9E29A58622C61568E8696929DD690433" as source_image: Handle<RawBytes>;
+        /// Versioned extraction recipe and codec label (e.g. `nvfp4-hybrid-allvis-v1` or `nvfp4-spatial-pool-v1`).
+        "2504B43D07F272949E5C287DBFCFF5A5" as codec_version: Handle<UTF8String>;
+        /// Provenance distinguishing an original live impression (`live`) from a later backfill (`backfill`).
+        "1957934890D329CD8D38163691CFA12F" as origin: Handle<UTF8String>;
+    }
+}
+
 pub mod search_index {
     use super::*;
     use triblespace_search::succinct::SuccinctBM25Blob;

@@ -8077,6 +8077,9 @@ struct WakePair {
     /// leading sealed recall and absent on everything else, non-increasing in
     /// oldest-first order.
     sealed_level: Option<u32>,
+    /// Optional deterministically resolved NVFP4 visual impressions for a memory
+    /// recall (handles and metadata only, never base64 bytes).
+    visual_impressions: Vec<crate::memory_cover::CoverVisualImpression>,
 }
 
 impl WakePair {
@@ -8094,6 +8097,7 @@ impl WakePair {
             range: None,
             sealed: false,
             sealed_level: None,
+            visual_impressions: Vec::new(),
         }
     }
 }
@@ -8127,6 +8131,7 @@ fn wake_pairs(selection: &WakeSelection, doing_limit: usize, todo_limit: usize) 
             range: Some(format!("{}..{}", entry.start, entry.end)),
             sealed: entry.sealed,
             sealed_level: entry.sealed_level,
+            visual_impressions: entry.visual_impressions.clone(),
             ..WakePair::new(
                 entry.recall.clone(),
                 if raw {
@@ -8187,6 +8192,26 @@ fn serialize_wake_pair(pair: &WakePair) -> serde_json::Value {
         if let Some(level) = pair.sealed_level {
             object["sealed_level"] = serde_json::Value::from(level);
         }
+    }
+    if !pair.visual_impressions.is_empty() {
+        object["visual_impressions"] = serde_json::Value::Array(
+            pair.visual_impressions
+                .iter()
+                .map(|imp| {
+                    let mut entry = serde_json::json!({
+                        "model_root": format!("{:x}", imp.model_root),
+                        "payload": crate::memory::format_raw_handle_hex(imp.payload),
+                        "codec_version": imp.codec_version,
+                        "origin": imp.origin,
+                    });
+                    if let Some(src) = imp.source_image {
+                        entry["source_image"] =
+                            serde_json::Value::String(crate::memory::format_raw_handle_hex(src));
+                    }
+                    entry
+                })
+                .collect(),
+        );
     }
     object
 }
@@ -8330,6 +8355,7 @@ mod tests {
                 body: Some(text.into()),
                 sealed: false,
                 sealed_level: None,
+                visual_impressions: Vec::new(),
             };
             let selection = WakeSelection {
                 cover: CoverReport {
@@ -8369,6 +8395,7 @@ mod tests {
                 body: Some(body.into()),
                 sealed: sealed_level.is_some(),
                 sealed_level,
+                visual_impressions: Vec::new(),
             };
         let selection = WakeSelection {
             cover: crate::memory_cover::CoverReport {
@@ -8402,6 +8429,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn wake_pair_serializes_handle_only_visual_impressions_when_present() {
+        let model_root = Id::new([0x33; 16]).unwrap();
+        let payload = Inline::new([0x44; 32]);
+        let source_image = Inline::new([0x55; 32]);
+        let plain = serialize_wake_pair(&WakePair::new("memory abc".into(), "text\n".into()));
+        assert!(plain.get("visual_impressions").is_none());
+
+        let mut with_imp = WakePair::new("memory abc".into(), "text\n".into());
+        with_imp
+            .visual_impressions
+            .push(crate::memory_cover::CoverVisualImpression {
+                model_root,
+                payload,
+                source_image: Some(source_image),
+                codec_version: "nvfp4-hybrid-allvis-v1".into(),
+                origin: "live".into(),
+            });
+        let rendered = serialize_wake_pair(&with_imp);
+        let arr = rendered["visual_impressions"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(
+            arr[0]["model_root"].as_str(),
+            Some(format!("{model_root:x}").as_str())
+        );
+        assert_eq!(
+            arr[0]["payload"].as_str(),
+            Some(crate::memory::format_raw_handle_hex(payload).as_str())
+        );
+        assert_eq!(
+            arr[0]["source_image"].as_str(),
+            Some(crate::memory::format_raw_handle_hex(source_image).as_str())
+        );
+        assert_eq!(
+            arr[0]["codec_version"].as_str(),
+            Some("nvfp4-hybrid-allvis-v1")
+        );
+        assert_eq!(arr[0]["origin"].as_str(), Some("live"));
+    }
+
     /// Multi-level sealed recalls serialize both `"sealed": true` and
     /// `"sealed_level": <u32>` monotonically; bodyless finished entries drop
     /// cleanly; unsealed recalls, beliefs, topic pages, and goals carry neither.
@@ -8416,6 +8483,7 @@ mod tests {
                 body: body.map(str::to_owned),
                 sealed: sealed_level.is_some(),
                 sealed_level,
+                visual_impressions: Vec::new(),
             }
         };
         let belief_id = Id::new([0x21; 16]).unwrap();
