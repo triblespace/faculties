@@ -55,8 +55,8 @@ static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "memory_create",
-        description: "Journal literal resident text, optionally over an explicit positive-duration TAI range; no host file/stdin expansion. An explicit persona records who wrote it; without one no writer is recorded.",
-        input_schema: r#"{"type":"object","properties":{"summary":{"type":"string","minLength":1},"range":{"type":"string"},"tags":{"type":"array","items":{"type":"string","minLength":1}},"persona":{"type":"string","minLength":1,"description":"The writing persona (an active Relations label or id), recorded as the memory's author outside its identity. Never inherited from the host."}},"required":["summary"],"additionalProperties":false}"#,
+        description: "Journal literal resident text, optionally over an explicit positive-duration TAI range and optionally attaching one lossless image by Files file_id; no host file/stdin expansion. An explicit persona records who wrote it; without one no writer is recorded.",
+        input_schema: r#"{"type":"object","properties":{"summary":{"type":"string","minLength":1},"range":{"type":"string"},"tags":{"type":"array","items":{"type":"string","minLength":1}},"persona":{"type":"string","minLength":1,"description":"The writing persona (an active Relations label or id), recorded as the memory's author outside its identity. Never inherited from the host."},"image_file_id":{"type":"string","pattern":"^[0-9a-fA-F]{32}$","description":"Optional 32-hex Files entity ID or single-file import ID of an image explicitly linked to this memory."}},"required":["summary"],"additionalProperties":false}"#,
     },
     Tool {
         name: "memory_image",
@@ -160,7 +160,13 @@ macro_rules! arguments {
 arguments!(Selector { selector: String });
 arguments!(Id { id: String });
 arguments!(Query { query: String });
-arguments!(Create { summary: String, range: Option<String>, tags: Option<Vec<String>>, persona: Option<String> });
+arguments!(Create {
+    summary: String,
+    range: Option<String>,
+    tags: Option<Vec<String>>,
+    persona: Option<String>,
+    image_file_id: Option<String>,
+});
 arguments!(Image {
     when: String,
     file_id: Option<String>,
@@ -231,12 +237,21 @@ impl Faculty for Memory {
                     .map(parse_time_range)
                     .transpose()
                     .map_err(invalid_arguments)?;
+                let image_bytes = match args.image_file_id.as_deref() {
+                    Some(file_id) => Some(crate::mcp::input::InputBudget::per_call().reference(
+                        &self.files,
+                        Some(file_id),
+                        None,
+                    )?),
+                    None => None,
+                };
                 memory
-                    .create_by(
+                    .create_by_with_image(
                         &args.summary,
                         range,
                         &args.tags.unwrap_or_default(),
                         args.persona.as_deref(),
+                        image_bytes.as_deref(),
                     )?
                     .emit(out)
             }
