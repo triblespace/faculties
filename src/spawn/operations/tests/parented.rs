@@ -575,11 +575,14 @@ fn a_next_context_goes_on_with_its_predecessors_codex_account() {
         free_login
     );
 
-    // A host without a login for that account runs the next one on its
-    // default login, and says so.
+    // A host without a login for that account doesn't fall back to its
+    // default login, which is the spent one here: it scores its own codex
+    // logins as auto does and runs on the one with headroom.
+    let (other_login, other) = codex_login(f.directory.path(), "other.json", "acct-other");
+    read_quota(&f, PROVIDER_CODEX, &other, 20.0);
     let elsewhere = f.relaunch(|launch| {
         launch.parent_owned = true;
-        launch.codex_auth = vec![spent_login.clone()];
+        launch.codex_auth = vec![spent_login.clone(), other_login.clone()];
     });
     elsewhere
         .parent_stopped("account-test", second.run)
@@ -602,14 +605,20 @@ fn a_next_context_goes_on_with_its_predecessors_codex_account() {
         },
     );
     let run = run_of(&elsewhere, "account-test", third.run);
-    assert_eq!(run.account, [spent]);
+    assert_eq!(run.account, [other.clone()]);
     assert!(
         run.provider_reason[0].contains(&format!(
-            "account {} has no codex login on this host, so it runs on the default login",
-            &free[..8]
+            "account {} has no codex login on this host, so it chose codex account {}",
+            &free[..8],
+            &other[..8]
         )),
         "{:?}",
         run.provider_reason
+    );
+    let home = hosted::codex_home(&elsewhere.launch.state_dir, "account-test", third.run);
+    assert_eq!(
+        std::fs::read_link(home.join("auth.json")).unwrap(),
+        other_login
     );
 }
 
