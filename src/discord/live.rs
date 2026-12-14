@@ -367,6 +367,22 @@ pub struct Live {
     pub gateway_url: Option<String>,
 }
 
+impl Live {
+    /// An empty session with neither intake nor voice (causes [`run_until`] to
+    /// return an immediate error; useful for testing fatal-exit handling across
+    /// feature configurations).
+    #[doc(hidden)]
+    pub fn empty(token: impl Into<String>) -> Self {
+        Self {
+            token: token.into(),
+            intake: None,
+            #[cfg(feature = "discord-voice")]
+            voice: None,
+            gateway_url: None,
+        }
+    }
+}
+
 /// A part of the process that runs beside the gateway session as a task of
 /// its own (the voice connection): it is handed every dispatch, in order, and
 /// winds down once they stop coming.
@@ -398,6 +414,10 @@ pub async fn run(live: Live) -> Result<()> {
 /// Run the session until the gateway session ends for good, the voice
 /// connection's task ends, or `stop` resolves.
 pub async fn run_until(live: Live, stop: impl Future<Output = ()>) -> Result<()> {
+    // Idempotent: ensures library embedders (such as `erlkonig-owner`) have
+    // the single process-wide rustls CryptoProvider installed before
+    // tokio-tungstenite or songbird touch TLS.
+    crate::tls::install_default_provider();
     let wanted = live.intake.as_ref().map_or(0, intake::Intake::intents);
     #[cfg(feature = "discord-voice")]
     let voiced = live.voice.is_some();
@@ -831,5 +851,14 @@ mod tests {
 
         shared.close().unwrap();
         shared_pile.close().unwrap();
+    }
+
+    #[test]
+    fn install_default_provider_sets_rustls_crypto_provider_for_gateway() {
+        crate::tls::install_default_provider();
+        assert!(
+            rustls::crypto::CryptoProvider::get_default().is_some(),
+            "rustls process-default CryptoProvider must be installed"
+        );
     }
 }

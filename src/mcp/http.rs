@@ -919,9 +919,20 @@ impl<'a> Worker<'a> {
     fn expire(&mut self) {
         let now = Instant::now();
         let delivery = self.delivery.clone();
+        let scoped = self.scoped;
         self.sessions.retain(|id, session| {
+            // Hosted zooids receive news outside SSE (`zooid feed`) and
+            // routinely sit quiet longer than `idle_timeout`; keep their
+            // session alive while their run grant stays valid. Freshly
+            // revoked in-flight sessions stay until `verify_session` returns
+            // HTTP 401 (or `idle_timeout` elapses).
+            let live_scoped = match session.principal {
+                Principal::Scoped(grant) => scoped.is_some_and(|s| s.check(grant).is_ok()),
+                Principal::Node => false,
+            };
             let keep = now.duration_since(session.touched) < self.idle_timeout
-                || delivery.as_ref().is_some_and(|d| d.streaming(id));
+                || delivery.as_ref().is_some_and(|d| d.streaming(id))
+                || live_scoped;
             if !keep {
                 if let Some(delivery) = &delivery {
                     delivery.end_session(id);
@@ -2628,5 +2639,95 @@ mod tests {
 
         drop(stop);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn scoped_session_survives_idle_timeout_while_grant_is_live_and_evicts_on_revoke() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use triblespace::core::id::genid;
+
+        struct EmptyCatalog;
+        impl Faculty for EmptyCatalog {
+            fn tools(&self) -> &[super::super::Tool] {
+                &[]
+            }
+            fn call(
+                &self,
+                _: &str,
+                _: super::super::Bytes,
+                _: &mut crate::out::Out<'_>,
+            ) -> Result<()> {
+                bail!("unused")
+            }
+        }
+        struct ToggleScoped {
+            catalog: EmptyCatalog,
+            live: Arc<AtomicBool>,
+        }
+        impl ScopedFaculty for ToggleScoped {
+            fn catalog(&self) -> &dyn Faculty {
+                &self.catalog
+            }
+            fn check(&self, _: Id) -> Result<()> {
+                if self.live.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    bail!("revoked")
+                }
+            }
+            fn call(
+                &self,
+                _: Id,
+                _: &str,
+                _: super::super::Bytes,
+                _: &mut crate::out::Out<'_>,
+            ) -> Result<()> {
+                bail!("unused")
+            }
+        }
+
+        let live = Arc::new(AtomicBool::new(true));
+        let scoped_faculty = ToggleScoped {
+            catalog: EmptyCatalog,
+            live: live.clone(),
+        };
+        let grant = genid().id;
+        let stale = Instant::now() - Duration::from_secs(3600);
+        let mut worker = Worker {
+            faculties: Vec::new(),
+            scoped: Some(&scoped_faculty),
+            limits: Limits::default(),
+            sessions: HashMap::from([
+                (
+                    "scoped-sess".to_owned(),
+                    Session {
+                        rpc: Server::new(&[]).unwrap(),
+                        principal: Principal::Scoped(grant),
+                        touched: stale,
+                    },
+                ),
+                (
+                    "node-sess".to_owned(),
+                    Session {
+                        rpc: Server::new(&[]).unwrap(),
+                        principal: Principal::Node,
+                        touched: stale,
+                    },
+                ),
+            ]),
+            max_sessions: 16,
+            idle_timeout: Duration::from_secs(30 * 60),
+            delivery: None,
+        };
+
+        // Past idle_timeout: Node session expires, live Scoped session stays.
+        worker.expire();
+        assert!(!worker.sessions.contains_key("node-sess"));
+        assert!(worker.sessions.contains_key("scoped-sess"));
+
+        // Once the hosted run grant ends, expire() evicts the Scoped session immediately.
+        live.store(false, Ordering::SeqCst);
+        worker.expire();
+        assert!(!worker.sessions.contains_key("scoped-sess"));
     }
 }
