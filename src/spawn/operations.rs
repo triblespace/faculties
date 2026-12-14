@@ -14558,13 +14558,13 @@ mod tests {
         add_person(&f, "kept-test");
         assert!(f
             .spawn
-            .run(&named(&f, "Never starts.", "kept-test", true))
+            .run(&named(&f, "Never starts, kept.", "kept-test", true))
             .is_err());
         assert!(!f.persona("kept-test").unwrap().retired);
         // One the launch made live is retired again, as before.
         assert!(f
             .spawn
-            .run(&named(&f, "Never starts.", "fresh-test", true))
+            .run(&named(&f, "Never starts, fresh.", "fresh-test", true))
             .is_err());
         assert!(f.persona("fresh-test").unwrap().retired);
     }
