@@ -3381,7 +3381,7 @@ impl Spawn {
     /// launch would have to pick one.
     ///
     /// A `given` name (`--name`) addresses someone already here; it never
-    /// names someone new (JP, 14 Dec 2026: "A name is a powerful thing that
+    /// names someone new (decided 14 Dec 2026: "A name is a powerful thing that
     /// can carry a lot of implicit baggage and expectations"). That is the
     /// zooid holding it, or, while no zooid holds it, an active Relations
     /// persona labelled exactly with it: someone here who becomes a zooid
@@ -14446,7 +14446,7 @@ mod tests {
     }
 
     /// A name addresses a zooid that exists; it never names a new one. A
-    /// new zooid's name comes from its brief (JP, 14 Dec 2026: "A name is a
+    /// new zooid's name comes from its brief (decided 14 Dec 2026: "A name is a
     /// powerful thing that can carry a lot of implicit baggage and
     /// expectations").
     #[test]
@@ -17697,7 +17697,7 @@ mod tests {
 
     /// Every new zooid is named by its first brief's hash, and takes a brief
     /// revision like any other: the name was where its first brief led and
-    /// claims nothing about its brief now (JP, 20 Nov: a zooid is its current
+    /// claims nothing about its brief now (decided 20 Nov: a zooid is its current
     /// state and its lineage, not its initial setup).
     #[test]
     fn a_zooid_named_by_its_brief_takes_a_revision_and_stays_itself() {

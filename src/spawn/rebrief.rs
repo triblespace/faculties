@@ -3,7 +3,7 @@
 //! A zooid begins with a brief, and that first brief is its identity core
 //! ([`super::spawn_core`]): it stays the zooid's for good, and readable. Any
 //! zooid can be given another brief later, as an ordinary step in its lineage
-//! (JP, 20 Nov: a zooid is defined by its current state and the lineage of
+//! (decided 20 Nov: a zooid is defined by its current state and the lineage of
 //! its previous states, not by its initial setup). Each
 //! such step is a brief revision: its core holds the zooid, the brief and the
 //! revisions it follows, so recording the same brief again over the same

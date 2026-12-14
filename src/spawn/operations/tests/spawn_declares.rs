@@ -289,7 +289,7 @@ fn spawning_with_another_brief_records_it_and_the_next_realisation_starts_from_i
 }
 
 /// A name addresses a zooid that exists; a new zooid's name comes from its
-/// brief (JP, 14 Dec 2026: "A name is a powerful thing that can carry a lot
+/// brief (decided 14 Dec 2026: "A name is a powerful thing that can carry a lot
 /// of implicit baggage and expectations").
 #[test]
 fn a_spawn_by_a_name_no_zooid_holds_is_refused_and_writes_nothing() {

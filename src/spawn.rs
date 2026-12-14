@@ -812,7 +812,7 @@ pub fn previous_context_text(previous: &PreviousContext) -> String {
 /// The refusal for a name nobody here holds. A name addresses someone already
 /// here: a zooid that exists, or an active persona labelled with it that is
 /// not a zooid yet (a window becoming one). A new zooid's name comes from its
-/// brief, its hash as two proquints (JP, 14 Dec 2026: "A name is a powerful
+/// brief, its hash as two proquints (decided 14 Dec 2026: "A name is a powerful
 /// thing that can carry a lot of implicit baggage and expectations").
 pub fn no_zooid_named(name: &str) -> anyhow::Error {
     anyhow::anyhow!(
