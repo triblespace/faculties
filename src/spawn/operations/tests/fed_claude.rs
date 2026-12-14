@@ -50,6 +50,9 @@ def read():
         if not line:
             return
 threading.Thread(target=read, daemon=True).start()
+# A `quiet` file holds the CLI's start: no `init` yet.
+while there("quiet"):
+    time.sleep(0.02)
 out({"type": "system", "subtype": "init", "session_id": s, "model": "claude-opus-5-5"})
 n, parent = 0, None
 while True:
@@ -114,6 +117,10 @@ while True:
         n += 1
         queued = json.loads(line)
         at = "2026-12-10T00:00:%02d.000Z" % n
+        out({"type": "assistant", "parent_tool_use_id": None,
+             "message": {"usage": {"input_tokens": tokens, "output_tokens": 0}}})
+        if there("blind"):
+            continue
         transcript({"type": "attachment", "sessionId": s, "uuid": "q%d" % n,
                     "parentUuid": parent, "timestamp": at,
                     "attachment": {"type": "queued_command",
@@ -124,8 +131,6 @@ while True:
                                 "content": [{"type": "text", "text": "turn %d" % n}],
                                 "usage": {"input_tokens": 2}}})
         parent = "a%d" % n
-        out({"type": "assistant", "parent_tool_use_id": None,
-             "message": {"usage": {"input_tokens": tokens, "output_tokens": 0}}})
     out({"type": "result", "subtype": "success", "is_error": error is not None,
          "terminal_reason": error, "result": "turn %d" % n,
          "session_id": s, "usage": {"input_tokens": 999999},
@@ -1036,6 +1041,78 @@ fn a_claimed_fed_claude_offer_queued_past_its_turn_is_heard_before_its_context_e
     assert_eq!(end, FeedEnd::ContextOver);
     assert!(status.success());
     assert_eq!(custody(&f, &launched), None);
+}
+
+/// Mid-turn writes wait for the run's own `init`: before it, the report
+/// does not show that this CLI has started, so nothing but the prompt is
+/// written. Once it has, the offer goes in mid-turn, during the prompt's
+/// turn.
+#[test]
+fn a_claimed_fed_claude_takes_no_offer_before_its_init() {
+    let f = fixture();
+    let launched = fed_claude(&f, "quiet-claude-test");
+    let fake = FakeClaude::start_claimed(&f, &launched, |dir| {
+        for switch in ["hold", "quiet"] {
+            std::fs::write(dir.join(switch), "").unwrap();
+        }
+    });
+    let node = Node::new(&f, &launched);
+    fake.wait_for(1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while custody(&f, &launched).is_none() {
+        assert!(std::time::Instant::now() < deadline, "no custody");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let report = "News: before the start.\n";
+    assert_eq!(node.deliver(report)["status"], "pending");
+    some_reads();
+    assert_eq!(fake.texts().len(), 1, "before init: {:?}", fake.texts());
+    assert_eq!(
+        offer_state(&f, &launched),
+        Some(crate::spawn::handoff::OfferState::Prepared)
+    );
+    std::fs::remove_file(fake.dir.join("quiet")).unwrap();
+    let texts = fake.wait_for(2);
+    assert_eq!(texts[1], node.presented(report));
+    assert_eq!(results(&f, &launched), 0, "written mid-turn");
+    fake.release();
+    until_status(&node, "accepted");
+    let (end, status) = fake.finish();
+    assert_eq!(end, FeedEnd::Stopped);
+    assert!(status.success());
+}
+
+/// A session whose transcript cannot be found leaves nothing to wait for:
+/// after a mid-turn write its turns are judged from the report alone, as
+/// before mid-turn writes, so a context past its share still ends after
+/// its turn, and the offer, with no evidence, stays held.
+#[test]
+fn a_claimed_fed_claude_without_a_transcript_still_ends_its_context() {
+    let f = fixture();
+    let launched = fed_claude(&f, "blind-steer-claude-test");
+    let fake = FakeClaude::start_claimed(&f, &launched, |dir| {
+        for switch in ["hold", "blind"] {
+            std::fs::write(dir.join(switch), "").unwrap();
+        }
+        std::fs::write(dir.join("tokens"), "2000").unwrap();
+    });
+    let node = Node::new(&f, &launched);
+    fake.wait_for(1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while custody(&f, &launched).is_none() {
+        assert!(std::time::Instant::now() < deadline, "no custody");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let report = "News: nowhere to be read.\n";
+    assert_eq!(node.deliver(report)["status"], "pending");
+    let texts = fake.wait_for(2);
+    assert_eq!(texts[1], node.presented(report));
+    fake.release();
+    until_ended(&fake);
+    assert!(!fake.transcript.exists(), "no transcript was written");
+    let (end, _) = fake.finish();
+    assert_eq!(end, FeedEnd::ContextOver);
+    assert_eq!(node.lookup(true)["status"], "held");
 }
 
 /// The rule of 10 Dec, claimed: an offer whose turn ended with nothing in

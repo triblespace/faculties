@@ -7023,10 +7023,14 @@ impl Spawn {
                 bail!("the agent's input closed")
             }
         };
+        // Mid-turn only once the run's own `init` is read: the CLI has
+        // started this run, and the prompt, written first, is its first input.
         let handed = if idle {
             handoff.hand_off_from(run, from, write)
-        } else {
+        } else if turns.started {
             handoff.steer_from(run, from, write)
+        } else {
+            Ok(false)
         };
         match handed {
             Ok(true) => {
@@ -7044,7 +7048,10 @@ impl Spawn {
     /// Whether the offer this feeder steered into `run` mid-turn is taken in
     /// by now: the session's transcript holds it ([`super::claude_feed::taken_in`]),
     /// or the offer is no longer that one handed off (the node's lookup
-    /// accepted it). An unreadable sidecar or transcript shows nothing.
+    /// accepted it). A session with no transcript to be found has no record
+    /// to wait for: its turns are judged from the report alone, as before
+    /// mid-turn writes. An unreadable sidecar or a failed read shows nothing
+    /// yet, and the next read tries again.
     fn claude_took_in(
         &self,
         name: &str,
@@ -7066,7 +7073,7 @@ impl Spawn {
             return true;
         };
         let Some(transcript) = transcript else {
-            return false;
+            return true;
         };
         super::claude_feed::taken_in(
             transcript,
