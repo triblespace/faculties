@@ -293,13 +293,15 @@ mod tests {
                     .unwrap(),
                 legacy_before,
             );
+            // Import is a writer: it ensures the destination's views, so a
+            // reader that does no upkeep reads the imported receipts at once.
             assert!(
-                after
+                !after
                     .attached(f.destination.rank9)
                     .unwrap()
                     .cover()
                     .is_empty(),
-                "import publishes only source facts; maintenance stays explicit"
+                "the import's own ensure attaches what it wrote"
             );
             assert!(!exists!(pattern!(expected.facts(), [{
                 undated_receipt @ metadata::created_at: _?created

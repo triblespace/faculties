@@ -9439,16 +9439,25 @@ mod tests {
                 .contains("A journal in this workspace."));
             assert_eq!(pairs[1]["command"], goals_command(5, 5));
             let mut goals = String::new();
+            let mut goal_notes = Vec::new();
             cmd_goals(
                 &missing,
                 &mut pile,
                 &fixture.signer,
                 5,
                 5,
-                &mut Out::new(&mut capture_text(&mut goals)),
+                &mut Out::new(&mut |part| {
+                    match part {
+                        crate::out::Part::Text { text } => goals.push_str(&text),
+                        crate::out::Part::Note { text } => goal_notes.push(text),
+                        _ => bail!("expected text or a note"),
+                    }
+                    Ok(())
+                }),
             )
             .await
             .unwrap();
+            assert!(goal_notes.is_empty(), "{goal_notes:?}");
             assert!(goals.contains("An owned goal"));
             assert_eq!(pairs[1]["output"], goals);
             let denied = pile
