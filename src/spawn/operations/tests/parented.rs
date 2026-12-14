@@ -276,7 +276,8 @@ fn a_node_commits_only_with_a_parent_owned_configuration() {
     let f = fixture();
     let request = LaunchRequest::Run(agy_request(&f, "unowned-test"));
     assert!(f.spawn.commit(&request).is_err());
-    assert!(f.spawn.show("unowned-test").is_err(), "nothing was written");
+    let view = f.spawn.show("unowned-test").unwrap();
+    assert!(view.runs.is_empty(), "no run was written");
 }
 
 #[test]

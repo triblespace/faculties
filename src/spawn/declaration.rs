@@ -513,8 +513,11 @@ impl Declared {
                 writeln!(out, "  asks cover: {}", join(&percents)).unwrap();
             }
             if !head.window.is_empty() {
-                let windows: Vec<String> =
-                    head.window.iter().map(|window| window.to_string()).collect();
+                let windows: Vec<String> = head
+                    .window
+                    .iter()
+                    .map(|window| window.to_string())
+                    .collect();
                 writeln!(out, "  asks window: {}", join(&windows)).unwrap();
             }
             for why in &head.reason {
@@ -1305,12 +1308,14 @@ impl Spawn {
 /// `zooid spawn`: declare a zooid. It starts nothing.
 #[derive(Clone, Debug)]
 pub struct SpawnRequest {
-    /// The brief, verbatim. A zooid without `name` is named by it, so it is
-    /// needed then, and for a new named zooid; an existing named zooid
-    /// without one keeps its brief now, and one with a different brief
-    /// records it as a step in its lineage ([`Spawn::rebrief`]).
+    /// The brief, verbatim. Without `name` it names the zooid, so it is
+    /// needed then; the zooid `name` addresses keeps its brief now without
+    /// one, and records a different one as a step in its lineage
+    /// ([`Spawn::rebrief`]).
     pub brief: Option<String>,
-    /// The zooid's name, for one named by hand.
+    /// Someone already here, by their name: a zooid that exists, or an
+    /// active persona of that label that becomes a zooid under it. Any other
+    /// name refuses: a new zooid's name comes from its brief.
     pub name: Option<String>,
     /// Where it lives. [`PlaceWish::Here`] is the same placement as this
     /// host's key given explicitly.
@@ -1595,8 +1600,11 @@ impl Spawn {
     /// where and how it lives. It starts nothing, here included, and leaves a
     /// running context alone. A brief that differs from an existing named
     /// zooid's is recorded first, as `zooid brief` records it; a new zooid's
-    /// own facts (its brief and name) are recorded with its first
-    /// declaration. Here is this host's key, the same placement as naming it.
+    /// own facts (its brief and its name) are recorded with its first
+    /// declaration. A name addresses someone already here and never names
+    /// someone new: a zooid that exists, or an active persona of that label
+    /// that becomes a zooid under it. Any other name refuses, and nothing is
+    /// written. Here is this host's key, the same placement as naming it.
     /// Moving a zooid is spawning it again with another place; putting it
     /// at rest is [`Spawn::despawn`]; starting a context for a declaration
     /// placed on this host is [`Spawn::realise`].
@@ -1625,13 +1633,20 @@ impl Spawn {
         if place == Place::Rest {
             bail!("spawning places a zooid somewhere; `zooid despawn` puts one at rest");
         }
-        if let Some(name) = &request.name {
-            super::given_name(name)?;
-        }
+        // A name addresses someone already here: a zooid that exists, or an
+        // active persona of that label becoming a zooid under its own name. A
+        // new zooid's name comes from its brief. Any other name refuses
+        // before anything is written.
         let existing = match &request.name {
             Some(name) => self.existing(name)?,
             None => None,
         };
+        if let (Some(name), None) = (&request.name, &existing) {
+            if !self.active_persona_labelled(name)? {
+                return Err(super::no_zooid_named(name));
+            }
+            super::require_zooid_name(name)?;
+        }
         // The brief: the one given, or an existing zooid's brief now.
         let brief = match (&request.brief, &existing) {
             (Some(brief), _) => {
@@ -1647,10 +1662,11 @@ impl Spawn {
                 )
             })?,
             (None, None) => match &request.name {
-                Some(name) => {
-                    bail!("{name} is a new zooid: spawning it needs its brief (--brief)")
-                }
-                None => bail!("without --name the brief names the zooid: pass --brief"),
+                Some(name) => bail!(
+                    "{name} is a persona here but not a zooid yet: becoming one needs its \
+                     brief (--brief)"
+                ),
+                None => bail!("a new zooid is named by its brief: pass --brief"),
             },
         };
         let briefing = match (&existing, &request.brief) {
@@ -2795,6 +2811,70 @@ mod tests {
             .person;
         assert_eq!(head.author, [author]);
         assert!(view.runs.is_empty());
+    }
+
+    /// The tools give no new zooid a name: `name` addresses a zooid that
+    /// exists, and a new zooid's name comes from its brief.
+    #[test]
+    fn mcp_names_only_address_zooids_that_exist() {
+        use crate::mcp::{Faculty as _, InvalidArguments};
+        let f = fixture();
+        let mcp = crate::spawn::mcp::Spawn::with_storage(f.storage.clone())
+            .with_launch(LaunchConfig::under_home(f._directory.path()));
+        let call = |tool: &str, arguments: serde_json::Value| -> Result<String> {
+            let mut text = String::new();
+            let mut emit = |part| {
+                if let crate::out::Part::Text { text: part } = part {
+                    text.push_str(&part);
+                }
+                Ok(())
+            };
+            mcp.call(
+                tool,
+                serde_json::to_vec(&arguments).unwrap().into(),
+                &mut crate::out::Out::new(&mut emit),
+            )?;
+            Ok(text)
+        };
+        let error = call(
+            "zooid_spawn",
+            serde_json::json!({
+                "brief": "A task that wanted a name of its own.",
+                "name": "chosen-name", "spawner": "agent-cc",
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("no zooid is named chosen-name"),
+            "{error:#}"
+        );
+        assert!(f.spawn.show("chosen-name").is_err());
+        assert!(f.spawn.list().unwrap().is_empty(), "nothing was written");
+        // A goal's zooid is a new zooid: zooid_goal takes no name at all.
+        let error = call(
+            "zooid_goal",
+            serde_json::json!({"goal": "04c5bb0d", "name": "chosen-name", "spawner": "agent-cc"}),
+        )
+        .unwrap_err();
+        assert!(error.is::<InvalidArguments>(), "{error:#}");
+        // An existing zooid is still spawned by its name.
+        let (_, name) = f.zooid("Declared by name.");
+        let said = call(
+            "zooid_spawn",
+            serde_json::json!({"name": name, "spawner": "agent-cc"}),
+        )
+        .unwrap();
+        assert!(said.starts_with(&name), "{said}");
+        // No description offers a chosen name for a new zooid.
+        for tool in mcp.tools() {
+            for text in [tool.description, tool.input_schema] {
+                assert!(
+                    !text.contains("instead of the brief's proquints"),
+                    "{}: {text}",
+                    tool.name
+                );
+            }
+        }
     }
 
     #[test]

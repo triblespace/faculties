@@ -78,6 +78,7 @@ fn pending(error: &anyhow::Error) -> bool {
 #[test]
 fn a_pending_persona_read_is_attested_before_this_spawn_wrote_anything() {
     let f = fixture();
+    f.existing_named("Recurring brief of steady.", "steady");
     // A person record arrives ahead of its bytes, and a Relations write
     // maintains the views past it, as other traffic does on a host (a read
     // never maintains).
@@ -135,6 +136,7 @@ fn a_pending_persona_read_is_attested_before_this_spawn_wrote_anything() {
 #[test]
 fn a_pend_after_the_persona_read_carries_no_attestation() {
     let f = fixture();
+    f.existing_named("Recurring brief of steady.", "steady");
     let storage = f.storage.clone();
     // A Spawn record arrives ahead of its bytes once the persona is read:
     // Spawn's next read pends.

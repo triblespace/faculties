@@ -18,7 +18,13 @@ fn wish(brief: Option<&str>, name: Option<&str>, place: PlaceWish) -> SpawnReque
     }
 }
 
+/// A spawn of the zooid named `name`. With a brief and no zooid of that name
+/// here, it is first seeded as a zooid given that name before names came
+/// only from briefs, as the colony's named zooids are.
 fn spawned(f: &Fixture, brief: Option<&str>, name: &str, place: PlaceWish) -> Spawned {
+    if let Some(brief) = brief {
+        f.existing_named(brief, name);
+    }
     f.spawn.spawn(&wish(brief, Some(name), place)).unwrap()
 }
 
@@ -173,6 +179,7 @@ fn realising_starts_one_context_for_a_zooid_placed_here_and_none_otherwise() {
             reason: None,
         })
         .unwrap();
+    f.existing_named("Bound.", "decl-bound");
     let mut bound = wish(Some("Bound."), Some("decl-bound"), PlaceWish::Here);
     bound.declare.model_spec = Some(Id::new([7; 16]).unwrap());
     f.spawn.spawn(&bound).unwrap();
@@ -279,6 +286,168 @@ fn spawning_with_another_brief_records_it_and_the_next_realisation_starts_from_i
     assert_eq!(view.runs[1].workdir, view.runs[0].workdir);
     assert_eq!(view.runs[1].provider, vec!["claude".to_owned()]);
     assert_eq!(view.runs[1].spawner, view.runs[0].spawner);
+}
+
+/// A name addresses a zooid that exists; a new zooid's name comes from its
+/// brief (decided 14 Dec 2026: "A name is a powerful thing that can carry a lot
+/// of implicit baggage and expectations").
+#[test]
+fn a_spawn_by_a_name_no_zooid_holds_is_refused_and_writes_nothing() {
+    let f = fixture();
+    let brief = "A task that wanted a name of its own.";
+    for (with_brief, name) in [(Some(brief), "decl-chosen"), (None, "decl-unknown")] {
+        let error = format!(
+            "{:#}",
+            f.spawn
+                .spawn(&wish(with_brief, Some(name), PlaceWish::Here))
+                .unwrap_err()
+        );
+        assert!(
+            error.contains(&format!("no zooid is named {name}")),
+            "{error}"
+        );
+        assert!(error.contains("from its brief"), "{error}");
+    }
+    assert!(f.spawn.list().unwrap().is_empty(), "nothing was written");
+    assert!(f.spawn.show("decl-chosen").is_err());
+    // Without a name, the brief names it: its hash as two proquints.
+    let said = f
+        .spawn
+        .spawn(&wish(Some(brief), None, PlaceWish::Here))
+        .unwrap();
+    let hashed = crate::spawn::name_for(crate::spawn::text_handle(brief));
+    assert!(said.name.ends_with(&hashed), "{} for {hashed}", said.name);
+    assert_eq!(f.spawn.list().unwrap().len(), 1);
+    assert_eq!(units(&f), 0);
+}
+
+/// Someone already here by their persona (a window with an active Relations
+/// persona) becomes a zooid under that same name: addressing someone who is
+/// here, not naming someone new. A retired persona, a label that is not a
+/// zooid name, and a persona with no brief are refused, and write nothing.
+#[test]
+fn an_active_persona_becomes_a_zooid_under_its_own_name() {
+    let f = fixture();
+    let person = add_person(&f, "window-test");
+    let said = f
+        .spawn
+        .spawn(&wish(
+            Some("A window, now a zooid."),
+            Some("window-test"),
+            PlaceWish::Here,
+        ))
+        .unwrap();
+    assert_eq!(said.name, "window-test");
+    let view = f.spawn.show("window-test").unwrap();
+    assert_eq!(view.id, said.zooid);
+    assert_eq!(
+        view.brief,
+        crate::spawn::text_handle("A window, now a zooid.")
+    );
+    // Its context runs as the persona that was already here.
+    let launched = started(f.spawn.realise(&realising(&f, "window-test")).unwrap());
+    assert_eq!(launched.name, "window-test");
+    let state = f.persona("window-test").unwrap();
+    assert_eq!(state.person, person, "the same persona, not a new one");
+    assert!(!state.retired);
+
+    // Refused, writing nothing: no brief, a retired persona, a label unfit
+    // for a zooid name.
+    add_person(&f, "briefless-test");
+    let error = format!(
+        "{:#}",
+        f.spawn
+            .spawn(&wish(None, Some("briefless-test"), PlaceWish::Here))
+            .unwrap_err()
+    );
+    assert!(error.contains("--brief"), "{error}");
+    add_person(&f, "rested-test");
+    Relations::with_storage(f.storage.clone())
+        .retire("rested-test")
+        .unwrap();
+    let error = format!(
+        "{:#}",
+        f.spawn
+            .spawn(&wish(
+                Some("A rested one."),
+                Some("rested-test"),
+                PlaceWish::Here
+            ))
+            .unwrap_err()
+    );
+    assert!(error.contains("no zooid is named rested-test"), "{error}");
+    add_person(&f, "Window Test");
+    let error = format!(
+        "{:#}",
+        f.spawn
+            .spawn(&wish(
+                Some("Spaced out."),
+                Some("Window Test"),
+                PlaceWish::Here
+            ))
+            .unwrap_err()
+    );
+    assert!(error.contains("not a zooid name"), "{error}");
+    assert_eq!(f.spawn.list().unwrap().len(), 1, "only the window's zooid");
+}
+
+/// What the morning launcher does every day: spawn an existing named zooid by
+/// its name with its brief file. The same brief declares it again; a changed
+/// one is recorded as a step in its lineage, and the next context starts from
+/// it, as the same zooid.
+#[test]
+fn an_existing_named_zooid_is_declared_again_and_rebriefed_by_its_name() {
+    let f = fixture();
+    f.existing_named("Morning digest, first edition.", "decl-morning");
+    let zooid = f.spawn.show("decl-morning").unwrap().id;
+    let first = f
+        .spawn
+        .spawn(&wish(
+            Some("Morning digest, first edition."),
+            Some("decl-morning"),
+            PlaceWish::Here,
+        ))
+        .unwrap();
+    assert_eq!((first.zooid, first.name.as_str()), (zooid, "decl-morning"));
+    assert!(first.briefing.is_none(), "the same brief records nothing");
+    assert!(!first.declaring.already);
+    let launched = started(f.spawn.realise(&realising(&f, "decl-morning")).unwrap());
+    *f.launcher.state.lock().unwrap() = "inactive".to_owned();
+    f.settle("decl-morning", &launched).unwrap();
+    let second = f
+        .spawn
+        .spawn(&wish(
+            Some("Morning digest, second edition."),
+            Some("decl-morning"),
+            PlaceWish::Here,
+        ))
+        .unwrap();
+    assert_eq!(second.zooid, zooid);
+    assert!(second.briefing.is_some(), "a brief revision was recorded");
+    assert!(second.declaring.already, "the place did not change");
+    let mut bare = realising(&f, "decl-morning");
+    bare.workdir = None;
+    let next = started(f.spawn.realise(&bare).unwrap());
+    assert_eq!(next.spawn, launched.spawn, "still the same zooid");
+    assert_eq!(
+        next.brief,
+        crate::spawn::text_handle("Morning digest, second edition.")
+    );
+    // Re-declared without a brief, after rest, it keeps its brief now.
+    *f.launcher.state.lock().unwrap() = "inactive".to_owned();
+    f.settle("decl-morning", &next).unwrap();
+    f.spawn
+        .despawn(&crate::spawn::DespawnRequest {
+            name: "decl-morning".to_owned(),
+            persona: "agent-cc".to_owned(),
+            report: None,
+            reason: None,
+        })
+        .unwrap();
+    let back = spawned(&f, None, "decl-morning", PlaceWish::Here);
+    assert!(!back.declaring.already);
+    assert!(back.briefing.is_none());
+    assert_eq!(f.spawn.list().unwrap().len(), 1, "one zooid throughout");
 }
 
 #[test]
@@ -456,6 +625,10 @@ fn declaration_cover_and_window_drive_first_realise_and_deduplicate_cleanly() {
         percent: Some(75.0),
         window: Some(1_000_000),
     };
+    f.existing_named(
+        "Standing resident with declared 75% cover on 1M window.",
+        "decl-cover-first",
+    );
     let declared = f
         .spawn
         .spawn(&SpawnRequest {
@@ -501,7 +674,10 @@ fn declaration_cover_and_window_drive_first_realise_and_deduplicate_cleanly() {
     let request = realising(&f, "decl-cover-first");
     assert_eq!(request.cover, CoverWish::default());
     let launched = started(f.spawn.realise(&request).unwrap());
-    let cover = launched.cover.as_ref().expect("declared cover must size run 1");
+    let cover = launched
+        .cover
+        .as_ref()
+        .expect("declared cover must size run 1");
     assert_eq!(cover.percent, 75.0);
     assert_eq!(cover.window, Some(1_000_000));
     assert_eq!(cover.window_source, "--window");
