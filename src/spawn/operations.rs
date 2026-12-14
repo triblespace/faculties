@@ -529,6 +529,13 @@ pub struct LaunchConfig {
     /// after its turn ([`super::claude_feed::DEFAULT_CONTEXT_PERCENT`]).
     /// `SPAWN_CLAUDE_CONTEXT_PERCENT` overrides it.
     pub claude_context_percent: u8,
+    /// A file holding one line: the opaque digest naming the Claude account
+    /// (the interactive status line's `claude-account.sha256`). A fed
+    /// Claude's feeder records the quota readings its run reports under it
+    /// ([`super::claude_feed::RateLimit`]). Missing, empty or `None`, it
+    /// records nothing rather than invent an account.
+    /// `SPAWN_CLAUDE_QUOTA_ACCOUNT` overrides it.
+    pub claude_quota_account: Option<PathBuf>,
     /// The home directory whose entries an agy zooid's own home links, so
     /// `~` still finds its tools.
     pub real_home: PathBuf,
@@ -687,6 +694,7 @@ impl LaunchConfig {
             agy_token: Some(home.join(super::agy::TOKEN_FILE)),
             agy_window: super::agy::DEFAULT_WINDOW,
             claude_context_percent: super::claude_feed::DEFAULT_CONTEXT_PERCENT,
+            claude_quota_account: Some(home.join(".config/triblespace/claude-account.sha256")),
             real_home: home.to_path_buf(),
             secrets: "secrets".to_owned(),
             colony_env: Some(home.join(".config/triblespace/faculty-collections.env")),
@@ -799,6 +807,9 @@ impl LaunchConfig {
         }
         if let Some(token) = set("SPAWN_AGY_TOKEN") {
             self.agy_token = Some(PathBuf::from(token));
+        }
+        if let Some(account) = set("SPAWN_CLAUDE_QUOTA_ACCOUNT") {
+            self.claude_quota_account = Some(PathBuf::from(account));
         }
         if let Some(window) = set("SPAWN_AGY_WINDOW") {
             self.agy_window = match window.parse::<u64>() {
@@ -2345,6 +2356,8 @@ struct ClaudeFeed {
     written_at: u64,
     /// The held offer's lack of evidence was told once.
     told_held: Option<String>,
+    /// Which of the report's quota readings were recorded.
+    quota: super::claude_feed::QuotaWatch,
 }
 
 fn ids_text(items: &[NewsItem]) -> String {
@@ -6314,6 +6327,7 @@ impl Spawn {
                 session,
                 written_at: 0,
                 told_held: None,
+                quota: Default::default(),
             }
         });
         let home = self.launch.agy_home(&request.name);
@@ -6484,6 +6498,68 @@ impl Spawn {
         }
     }
 
+    /// Record the quota readings a fed Claude's report holds that are due
+    /// ([`super::claude_feed::QuotaWatch`]), as observations of the account
+    /// named in [`LaunchConfig::claude_quota_account`]. Nothing here stops
+    /// or fails the feed: without an account nothing is recorded, and a
+    /// failed record is told and tried again on the next change, or an
+    /// hour later.
+    fn record_claude_quota(
+        &self,
+        name: &str,
+        watch: &mut super::claude_feed::QuotaWatch,
+        latest: &[super::claude_feed::RateLimit],
+    ) {
+        let Some(account_file) = &self.launch.claude_quota_account else {
+            return;
+        };
+        if latest.is_empty() {
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs() as i64);
+        let due = watch.due(latest, now);
+        if due.is_empty() {
+            return;
+        }
+        let account = match std::fs::read_to_string(account_file) {
+            Ok(text) => text.trim().to_owned(),
+            Err(_) => return,
+        };
+        if account.is_empty() {
+            return;
+        }
+        watch.mark(&due);
+        let host = match crate::quota::local_host() {
+            Ok(host) => host,
+            Err(error) => {
+                eprintln!("zooid feed {name}: no host name for the Claude quota: {error:#}");
+                return;
+            }
+        };
+        let quota = crate::quota::Quota::with_storage(self.storage.clone());
+        for (reading, observed_at) in due {
+            let observation = crate::quota::Observation {
+                provider: crate::schemas::quota::PROVIDER_CLAUDE,
+                account: account.clone(),
+                window_secs: reading.window_secs,
+                used_percent: reading.used_percent,
+                resets_at: reading.resets_at,
+                observed_at,
+                host: host.clone(),
+                bucket: None,
+            };
+            if let Err(error) = quota.record(observation) {
+                eprintln!(
+                    "zooid feed {name}: recording a Claude quota reading ({} s window) failed: \
+                     {error:#}",
+                    reading.window_secs
+                );
+            }
+        }
+    }
+
     /// One read of a fed Claude ([`super::claude_feed`]). Nothing is written
     /// while a turn is under way: a turn has ended once a `result` follows
     /// the last write. Then the offer in flight, if any, is delivered if the
@@ -6507,6 +6583,7 @@ impl Spawn {
                 return Ok(None);
             }
         };
+        self.record_claude_quota(name, &mut claude.quota, claude.report.rate_limits());
         if !turns.idle_since(claude.written_at) {
             return Ok(None);
         }
@@ -9142,6 +9219,7 @@ mod tests {
             agy_token: Some(agy_token),
             agy_window: super::super::agy::DEFAULT_WINDOW,
             claude_context_percent: super::super::claude_feed::DEFAULT_CONTEXT_PERCENT,
+            claude_quota_account: Some(directory.path().join("claude-account.sha256")),
             real_home: real_home.clone(),
             secrets: "secrets".to_owned(),
             colony_env: Some(env),
