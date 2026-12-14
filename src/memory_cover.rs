@@ -2570,14 +2570,15 @@ mod recall_lookup_tests {
             read_handles: RefCell<Vec<[u8; 32]>>,
         }
         impl<B: BlobStoreGet> BlobStoreGet for CountingReader<'_, B> {
-            type GetError<E: std::fmt::Debug> = B::GetError<E>;
+            type GetError<E: std::error::Error + Send + Sync + 'static> = B::GetError<E>;
             fn get<T, S>(
                 &self,
                 handle: Inline<Handle<S>>,
             ) -> std::result::Result<T, Self::GetError<<T as TryFromBlob<S>>::Error>>
             where
-                S: triblespace::prelude::BlobSchema,
+                S: triblespace::core::blob::BlobEncoding + 'static,
                 T: TryFromBlob<S>,
+                Handle<S>: triblespace::core::inline::InlineEncoding,
             {
                 self.read_handles.borrow_mut().push(handle.raw);
                 self.inner.get(handle)
