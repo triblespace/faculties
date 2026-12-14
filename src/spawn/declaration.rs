@@ -2029,6 +2029,7 @@ impl Spawn {
                     first_only: request.first_only && occurrence.is_none(),
                     occurrence: occurrence.map(|o| o.id),
                     provider_switch: None,
+                    account: None,
                 },
             },
             goal,

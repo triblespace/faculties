@@ -69,6 +69,7 @@ impl Fixture {
             wake: None,
             provider: provider.to_owned(),
             provider_reason: "asked".to_owned(),
+            account: None,
             model: None,
             model_unset: Some("none".to_owned()),
             untinted: None,

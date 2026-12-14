@@ -1008,6 +1008,7 @@ mod tests {
                 wake: None,
                 provider: "claude".to_owned(),
                 provider_reason: "asked".to_owned(),
+                account: None,
                 model: None,
                 model_unset: Some("none".to_owned()),
                 untinted: None,
