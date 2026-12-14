@@ -513,8 +513,11 @@ impl Declared {
                 writeln!(out, "  asks cover: {}", join(&percents)).unwrap();
             }
             if !head.window.is_empty() {
-                let windows: Vec<String> =
-                    head.window.iter().map(|window| window.to_string()).collect();
+                let windows: Vec<String> = head
+                    .window
+                    .iter()
+                    .map(|window| window.to_string())
+                    .collect();
                 writeln!(out, "  asks window: {}", join(&windows)).unwrap();
             }
             for why in &head.reason {
@@ -2783,6 +2786,70 @@ mod tests {
             .person;
         assert_eq!(head.author, [author]);
         assert!(view.runs.is_empty());
+    }
+
+    /// The tools give no new zooid a name: `name` addresses a zooid that
+    /// exists, and a new zooid's name comes from its brief.
+    #[test]
+    fn mcp_names_only_address_zooids_that_exist() {
+        use crate::mcp::{Faculty as _, InvalidArguments};
+        let f = fixture();
+        let mcp = crate::spawn::mcp::Spawn::with_storage(f.storage.clone())
+            .with_launch(LaunchConfig::under_home(f._directory.path()));
+        let call = |tool: &str, arguments: serde_json::Value| -> Result<String> {
+            let mut text = String::new();
+            let mut emit = |part| {
+                if let crate::out::Part::Text { text: part } = part {
+                    text.push_str(&part);
+                }
+                Ok(())
+            };
+            mcp.call(
+                tool,
+                serde_json::to_vec(&arguments).unwrap().into(),
+                &mut crate::out::Out::new(&mut emit),
+            )?;
+            Ok(text)
+        };
+        let error = call(
+            "zooid_spawn",
+            serde_json::json!({
+                "brief": "A task that wanted a name of its own.",
+                "name": "chosen-name", "spawner": "agent-cc",
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("no zooid is named chosen-name"),
+            "{error:#}"
+        );
+        assert!(f.spawn.show("chosen-name").is_err());
+        assert!(f.spawn.list().unwrap().is_empty(), "nothing was written");
+        // A goal's zooid is a new zooid: zooid_goal takes no name at all.
+        let error = call(
+            "zooid_goal",
+            serde_json::json!({"goal": "04c5bb0d", "name": "chosen-name", "spawner": "agent-cc"}),
+        )
+        .unwrap_err();
+        assert!(error.is::<InvalidArguments>(), "{error:#}");
+        // An existing zooid is still spawned by its name.
+        let (_, name) = f.zooid("Declared by name.");
+        let said = call(
+            "zooid_spawn",
+            serde_json::json!({"name": name, "spawner": "agent-cc"}),
+        )
+        .unwrap();
+        assert!(said.starts_with(&name), "{said}");
+        // No description offers a chosen name for a new zooid.
+        for tool in mcp.tools() {
+            for text in [tool.description, tool.input_schema] {
+                assert!(
+                    !text.contains("instead of the brief's proquints"),
+                    "{}: {text}",
+                    tool.name
+                );
+            }
+        }
     }
 
     #[test]

@@ -913,10 +913,15 @@ pub fn run() -> Result<()> {
             "zooid feed feeds agy, claude or codex, not {}",
             provider.name()
         );
-        ensure!(provider != Provider::Codex || *claimed, "Codex app-server needs --claimed");
+        ensure!(
+            provider != Provider::Codex || *claimed,
+            "Codex app-server needs --claimed"
+        );
         let context_percent = context_percent.unwrap_or(if provider == Provider::Codex {
             super::codex_feed::DEFAULT_CONTEXT_PERCENT
-        } else {super::claude_feed::DEFAULT_CONTEXT_PERCENT});
+        } else {
+            super::claude_feed::DEFAULT_CONTEXT_PERCENT
+        });
         ensure!(
             (1..=100).contains(&context_percent),
             "--context-percent {context_percent} is not from 1 to 100"
@@ -1335,6 +1340,29 @@ mod tests {
         ] {
             Cli::try_parse_from(["zooid", "--pile", "p", "despawn"].iter().chain(arguments))
                 .unwrap_or_else(|error| panic!("{arguments:?}: {error}"));
+        }
+    }
+
+    /// `--name` addresses a zooid that exists: `zooid spawn` keeps it, with
+    /// help that offers no chosen name for a new zooid, and `zooid goal`,
+    /// whose zooid is always new, takes none.
+    #[test]
+    fn names_address_existing_zooids_and_a_goal_takes_none() {
+        Cli::try_parse_from(["zooid", "--pile", "p", "spawn", "--name", "zooid-x"]).unwrap();
+        assert!(Cli::try_parse_from([
+            "zooid", "--pile", "p", "goal", "04c5bb0d", "--name", "zooid-x"
+        ])
+        .is_err());
+        let mut command = Cli::command();
+        for sub in ["spawn", "goal", "brief"] {
+            let help = command
+                .find_subcommand_mut(sub)
+                .unwrap()
+                .render_long_help()
+                .to_string();
+            for offer in ["instead of the brief's proquints", "a new one takes it"] {
+                assert!(!help.contains(offer), "{sub}: {help}");
+            }
         }
     }
 

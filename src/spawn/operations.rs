@@ -425,7 +425,8 @@ pub struct HostedMcp {
 impl HostedMcp {
     /// Exact credential file path bound to one committed run.
     pub fn credential_path(&self, name: &str, run: Id) -> PathBuf {
-        self.credential_dir.join(format!("{name}-{run:x}.mcp-token"))
+        self.credential_dir
+            .join(format!("{name}-{run:x}.mcp-token"))
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
@@ -9169,6 +9170,25 @@ mod tests {
                 zooid: ZooidWish::default(),
             }
         }
+        /// A launch request that addresses the zooid by `name`, and seeds
+        /// nothing.
+        fn request_named(&self, brief: &str, name: &str) -> RunRequest {
+            let mut request = self.request(brief);
+            request.zooid.name = Some(name.to_owned());
+            request
+        }
+        /// A zooid named `name`, as the pile holds zooids that were given a
+        /// name before every new zooid's name came from its brief: its core
+        /// and its stored name, and nothing else. Writes nothing when a
+        /// zooid of that name is here already.
+        fn existing_named(&self, brief: &str, name: &str) {
+            if self.spawn.show(name).is_ok() {
+                return;
+            }
+            let (mut fragment, zooid, _) = super::super::spawn_core(brief).unwrap();
+            fragment += super::super::name_fragment(zooid, name, None);
+            self.spawn.publish(fragment).unwrap();
+        }
         fn settle(&self, name: &str, launched: &Launched) -> Result<Settled> {
             self.spawn.settle(&SettleRequest {
                 name: name.to_owned(),
@@ -14362,7 +14382,11 @@ mod tests {
     // ---- Resident zooids: a given name, a persona that outlives its runs,
     // the limit observed, the archived-first gate and the news feeder.
 
+    /// A launch request for the zooid named `name`, seeded first as a zooid
+    /// given that name before names came only from briefs, when none of
+    /// that name is here.
     fn named(f: &Fixture, brief: &str, name: &str, resident: bool) -> RunRequest {
+        f.existing_named(brief, name);
         let mut request = f.request(brief);
         request.zooid = ZooidWish {
             name: Some(name.to_owned()),
@@ -14390,9 +14414,27 @@ mod tests {
         *f.launcher.state.lock().unwrap() = state.to_owned();
     }
 
+    /// A name addresses a zooid that exists; it never names a new one. A
+    /// new zooid's name comes from its brief (JP, 14 Dec 2026: "A name is a
+    /// powerful thing that can carry a lot of implicit baggage and
+    /// expectations").
     #[test]
-    fn a_given_name_names_a_new_zooid_and_a_relaunch_never_renames_it() {
+    fn a_launch_by_name_starts_only_a_zooid_that_exists_and_never_renames_it() {
         let f = fixture();
+        // A name no zooid holds refuses, starts nothing and writes nothing.
+        for unknown in ["solo-test", "Bad", "bad name", ""] {
+            let error = f
+                .spawn
+                .run(&f.request_named("Named task.", unknown))
+                .unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.contains("no zooid is named"), "{unknown}: {error}");
+            assert!(error.contains("from its brief"), "{unknown}: {error}");
+        }
+        assert!(f.launcher.started.lock().unwrap().is_empty());
+        assert!(f.spawn.list().unwrap().is_empty(), "nothing was written");
+        // A zooid that was given its name before is launched by it.
+        f.existing_named("Named task.", "solo-test");
         let launched = f
             .spawn
             .run(&named(&f, "Named task.", "solo-test", false))
@@ -14403,42 +14445,37 @@ mod tests {
         set_unit(&f, "inactive");
         f.settle("solo-test", &launched).unwrap();
         assert!(!f.persona("solo-test").unwrap().retired);
-        // The stored name is the zooid's: without --name it keeps it.
+        // The stored name is the zooid's: without a name it keeps it.
         let again = f.spawn.run(&f.request("Named task.")).unwrap();
         assert_eq!(again.name, "solo-test");
         set_unit(&f, "inactive");
         f.settle("solo-test", &again).unwrap();
-        // A different name refuses, and starts nothing.
+        // Another zooid's name refuses, and starts nothing: a relaunch never
+        // renames a zooid.
+        f.existing_named("Other task.", "other-name");
         let started = f.launcher.started.lock().unwrap().len();
         let error = f
             .spawn
-            .run(&named(&f, "Named task.", "other-name", false))
-            .unwrap_err();
-        assert!(format!("{error:#}").contains("never renames"), "{error:#}");
-        assert_eq!(f.launcher.started.lock().unwrap().len(), started);
-        // A changed brief may not take the name: it would be another zooid
-        // on the same persona, and its runs, rest and show would not be
-        // told apart from this one's.
-        let error = f
-            .spawn
-            .run(&named(&f, "Named task, changed.", "solo-test", false))
+            .run(&f.request_named("Named task.", "other-name"))
             .unwrap_err();
         assert!(
             format!("{error:#}").contains("already the name of zooid"),
             "{error:#}"
         );
         assert_eq!(f.launcher.started.lock().unwrap().len(), started);
-        // Not a name.
-        for bad in ["Bad", "bad name", "-x", "x-", "x.y", ""] {
-            let error = f
-                .spawn
-                .run(&named(&f, "Badly named.", bad, false))
-                .unwrap_err();
-            assert!(
-                format!("{error:#}").contains("not a zooid name"),
-                "{bad}: {error:#}"
-            );
-        }
+        // A changed brief may not take the name: it would be another zooid
+        // on the same persona, and its runs, rest and show would not be
+        // told apart from this one's.
+        let error = f
+            .spawn
+            .run(&f.request_named("Named task, changed.", "solo-test"))
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("already the name of zooid"),
+            "{error:#}"
+        );
+        assert_eq!(f.launcher.started.lock().unwrap().len(), started);
+        assert_eq!(f.spawn.list().unwrap().len(), 2, "no zooid was added");
     }
 
     #[test]
@@ -17115,30 +17152,6 @@ mod tests {
         ));
     }
 
-    /// A given name is decided under the zooid's lock: a launch that passed
-    /// the name check, then waited for the lock while another brief took the
-    /// name, refuses instead of publishing a second zooid on it.
-    #[test]
-    fn a_given_name_taken_while_a_launch_waits_for_the_lock_refuses() {
-        let f = fixture();
-        let held = f.spawn.zooid_lock("race-test").unwrap();
-        let spawn = f.spawn.clone();
-        let request = named(&f, "Race, the first brief.", "race-test", false);
-        let waiting = std::thread::spawn(move || spawn.run(&request));
-        // Past its name check, it waits for the lock.
-        std::thread::sleep(Duration::from_millis(500));
-        let (mut fragment, other, _) = super::super::spawn_core("Race, the other brief.").unwrap();
-        fragment += super::super::name_fragment(other, "race-test", None);
-        f.spawn.publish(fragment).unwrap();
-        drop(held);
-        let error = waiting.join().unwrap().unwrap_err();
-        assert!(
-            format!("{error:#}").contains("already the name of zooid"),
-            "{error:#}"
-        );
-        assert!(f.launcher.started.lock().unwrap().is_empty());
-    }
-
     /// A reply proves a context was not empty, whatever a search for its
     /// transcript finds now: with claude's projects missing, or read and
     /// holding no project, settlement records no zero archive and says so
@@ -17802,7 +17815,8 @@ mod tests {
         let launched = hosted.run(&f.request("Hosted MCP task.")).unwrap();
         let script = f.script(0);
         let unit = &f.launcher.started.lock().unwrap()[0];
-        let expected_cred = cred_dir.join(format!("{}-{:x}.mcp-token", launched.name, launched.run));
+        let expected_cred =
+            cred_dir.join(format!("{}-{:x}.mcp-token", launched.name, launched.run));
         let expected_line = format!(
             "if [ \"${{1:-}}\" = mcp ]; then exec {} mcp-stdio --credential {} --url {} 2>> {}; fi\n",
             bridge.display(),
@@ -17810,8 +17824,17 @@ mod tests {
             url,
             unit.log.display(),
         );
-        assert!(script.contains(&expected_line), "missing hosted mcp line:\n{script}");
-        assert!(!script.contains("faculties mcp"), "must not fall back to standalone faculties mcp:\n{script}");
-        assert!(!script.contains("--data-dir"), "hosted bridge must never pass --data-dir:\n{script}");
+        assert!(
+            script.contains(&expected_line),
+            "missing hosted mcp line:\n{script}"
+        );
+        assert!(
+            !script.contains("faculties mcp"),
+            "must not fall back to standalone faculties mcp:\n{script}"
+        );
+        assert!(
+            !script.contains("--data-dir"),
+            "hosted bridge must never pass --data-dir:\n{script}"
+        );
     }
 }
