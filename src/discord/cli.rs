@@ -604,7 +604,15 @@ fn selected_storage(cli: &Cli) -> Result<Option<crate::storage::Storage>> {
 }
 
 pub fn run() -> Result<()> {
-    let mut cli = Cli::parse();
+    run_from(std::env::args_os())
+}
+
+pub fn run_from<I, T>(args: I) -> Result<()>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let mut cli = Cli::parse_from(args);
     match cli.command.take() {
         None => {
             Cli::command().print_help()?;
