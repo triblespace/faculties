@@ -25,6 +25,7 @@ fn spawn_at(
     slot_workdir: Option<PathBuf>,
     launch: LaunchWish,
 ) -> Spawned {
+    seed_named(spawn, &format!("Recurring brief of {name}."), name);
     spawn
         .spawn(&SpawnRequest {
             brief: Some(format!("Recurring brief of {name}.")),
@@ -418,6 +419,7 @@ fn an_unsuccessful_submission_can_be_retried_in_the_same_slot() {
     let f = fixture();
     // The first attempt fails before anything is written (a relative
     // directory is no directory on this host).
+    f.existing_named("Nightly care brief.", "occ-nightly");
     let failed = f.spawn.spawn(&SpawnRequest {
         brief: Some("Nightly care brief.".to_owned()),
         name: Some("occ-nightly".to_owned()),
@@ -1108,6 +1110,7 @@ fn is_pending(error: &anyhow::Error) -> bool {
 /// B stands a zooid with its first slot; both hosts see everything.
 fn standing_on_b(h: &TwoHosts, name: &str) -> Spawned {
     h.upkeep(&h.b);
+    seed_named(&h.b, &format!("Recurring brief of {name}."), name);
     let first = h.b.spawn(&slot_request(name, "first")).unwrap();
     h.upkeep(&h.b);
     first

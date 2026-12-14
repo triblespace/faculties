@@ -809,24 +809,15 @@ pub fn previous_context_text(previous: &PreviousContext) -> String {
     text
 }
 
-/// Whether `name` may be given to a zooid (`--name`): a persona label that
-/// is also a unit and a file name, 1 to 64 lowercase ASCII letters, digits
-/// and dashes, beginning with a letter and not ending with a dash.
-pub fn given_name(name: &str) -> Result<()> {
-    let ok = !name.is_empty()
-        && name.len() <= 64
-        && name.starts_with(|ch: char| ch.is_ascii_lowercase())
-        && !name.ends_with('-')
-        && name
-            .chars()
-            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-');
-    if !ok {
-        bail!(
-            "--name {name:?} is not a zooid name: 1 to 64 lowercase letters, digits and dashes, \
-             beginning with a letter and not ending with a dash"
-        );
-    }
-    Ok(())
+/// The refusal for a name no zooid holds here. A name addresses a zooid that
+/// exists; a new zooid's name comes from its brief, its hash as two proquints
+/// (JP, 14 Dec 2026: "A name is a powerful thing that can carry a lot of
+/// implicit baggage and expectations").
+pub fn no_zooid_named(name: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "no zooid is named {name} here. A name addresses a zooid that exists; a new zooid's \
+         name comes from its brief, so spawn it with its brief and no name"
+    )
 }
 
 /// A local zooid lives in Drive's loop on this host, which reads its own

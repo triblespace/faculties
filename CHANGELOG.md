@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- A new zooid's name comes from its brief (its hash as two proquints); the
+  spawner no longer chooses it. `zooid spawn --name` and the `zooid_spawn`
+  tool's `name` address a zooid that exists: re-declaring, moving, a new
+  brief, slots and occurrences work as before. A name no zooid holds is
+  refused and nothing is written. `zooid goal` and `zooid_goal` take no name:
+  a goal's zooid is a new zooid.
+
 - `knowledge create`, `edit`, `import` and plans write `#link("wiki:…")` as
   `#link("knowledge:…")`. Labels, bare mentions and raw text keep their bytes,
   stored pages are not touched, and `wiki:` links keep working. `knowledge lint`

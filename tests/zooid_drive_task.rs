@@ -1233,6 +1233,23 @@ fn named_mini_launches_and_resumes_through_the_spawn_unit() {
         binding
     });
     let task = "Fixed input for a named Mini.";
+    // A zooid given its name before names came only from briefs: its core
+    // and its stored name, as the colony's named residents are.
+    let (mut seeded, zooid, _) = faculties::spawn::spawn_core(task).unwrap();
+    seeded += faculties::spawn::name_fragment(zooid, "named-mini", None);
+    let storage = local.spawn.storage();
+    storage
+        .with_store(|store, signer, runtime| {
+            let spawn = storage.open_collection_write(
+                store,
+                faculties::schemas::spawn::DEFAULT_SCOPE_ID,
+                signer.verifying_key(),
+                runtime,
+            )?;
+            store.commit(spawn, signer, seeded)?;
+            Ok(())
+        })
+        .unwrap();
     let launched = local
         .spawn
         .run(&local.request(

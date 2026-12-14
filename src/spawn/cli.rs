@@ -60,20 +60,19 @@ enum Command {
     /// slot submitting nothing twice, and the next context started for the
     /// zooid realises the newest one.
     ///
-    /// Without --name the zooid is named by its brief's hash as two
-    /// proquints, so an identical brief is the same zooid. With --name an
-    /// existing zooid keeps its name; spawning it without --brief keeps its
-    /// brief now, and with a different brief records that brief as a step in
-    /// its lineage first, as `zooid brief` does.
+    /// A new zooid is named by its brief's hash as two proquints, so an
+    /// identical brief is the same zooid. --name addresses a zooid that
+    /// exists, and never names a new one: spawning it without --brief keeps
+    /// its brief now, and with a different brief records that brief as a
+    /// step in its lineage first, as `zooid brief` does.
     #[command(group(clap::ArgGroup::new("where").args(["here", "host", "any_host"])))]
     Spawn {
         /// The brief: a file, or `-` for stdin. It is the prompt, verbatim.
         /// Needed unless --name names an existing zooid.
         #[arg(long, value_name = "PATH")]
         brief: Option<String>,
-        /// The zooid's name: a persona label (lowercase letters, digits and
-        /// dashes) instead of the brief's proquints. An existing zooid of
-        /// that name is the one spawned; a new one takes it.
+        /// An existing zooid, by its name. A name no zooid holds is refused:
+        /// a new zooid's name comes from its brief.
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
         /// Live on this host: this store's signing key. The default.
@@ -219,9 +218,6 @@ enum Command {
         /// `-` for stdin.
         #[arg(long, value_name = "PATH")]
         extra: Option<String>,
-        /// The zooid's name, instead of the brief's proquints.
-        #[arg(long, value_name = "NAME")]
-        name: Option<String>,
         /// Live on this host: this store's signing key. The default.
         #[arg(long)]
         here: bool,
@@ -245,8 +241,8 @@ enum Command {
         #[arg(long, value_name = "PERSONA")]
         spawner: Option<String>,
     },
-    /// Give a named zooid another brief, as a step in its lineage, without
-    /// starting it.
+    /// Give an existing zooid another brief, as a step in its lineage,
+    /// without starting it.
     ///
     /// Its first brief stays its identity and stays readable; this records a
     /// brief revision following every one standing here, with who recorded
@@ -255,8 +251,9 @@ enum Command {
     /// brief it started with. Starts, stops and asks nothing: the way to
     /// change a resting zooid's brief, or to correct one before a host takes
     /// it up. `zooid spawn --name NAME --brief FILE` records the same
-    /// revision and then spawns. A
-    /// zooid named by its brief's hash (no --name) takes no other brief.
+    /// revision and then spawns. Only a zooid that was given its name takes
+    /// another brief: one named by its brief's hash, as every new zooid is,
+    /// takes none.
     /// When revisions recorded concurrently both stand, the one recorded
     /// latest is the brief now, and on equal times the larger brief hash.
     /// Recording the brief it already has writes nothing.
@@ -1067,7 +1064,6 @@ pub fn run() -> Result<()> {
             Command::Goal {
                 goal,
                 extra,
-                name,
                 here: _,
                 host,
                 any_host,
@@ -1079,7 +1075,6 @@ pub fn run() -> Result<()> {
                 let spawned = spawn.goal(&GoalRequest {
                     goal,
                     extra: extra.as_deref().map(read_brief).transpose()?,
-                    name,
                     place: place_wish(host.as_deref(), any_host)?,
                     declare: DeclareWish {
                         model_spec: model_spec_id(model_spec)?,

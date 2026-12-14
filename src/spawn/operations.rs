@@ -1250,13 +1250,14 @@ pub struct RunRequest {
     pub zooid: ZooidWish,
 }
 
-/// Who a launch makes the zooid: the name it is given instead of the one
-/// its brief hashes to, and whether it asked to be resident. The default
-/// asks neither.
+/// Which zooid a launch is, beyond its brief, and how it began. The default
+/// asks nothing: the brief alone says which zooid it is.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ZooidWish {
-    /// `--name`: the name of a zooid that has none stored yet. One that has
-    /// a name keeps it; a different one refuses.
+    /// The name of the zooid that exists, when the launch addresses it by
+    /// name (a realisation, a next context). A name no zooid holds, or
+    /// another zooid's name, refuses: a new zooid's name comes from its
+    /// brief.
     pub name: Option<String>,
     /// `--resident`: recorded on the run (`TAG_RESIDENT_RUN`) and nothing
     /// more. No lifecycle decision reads it: every zooid's persona is
@@ -1310,8 +1311,6 @@ pub struct GoalRequest {
     pub goal: String,
     /// The spawner's own instructions, appended to the rendered brief.
     pub extra: Option<String>,
-    /// The zooid's name, for one named by hand.
-    pub name: Option<String>,
     /// Where it lives.
     pub place: super::PlaceWish,
     /// The model it binds, a label, and why.
@@ -2519,7 +2518,7 @@ impl Spawn {
         let rendered = super::goal_brief(&reading, request.extra.as_deref());
         let mut spawned = self.spawn(&super::SpawnRequest {
             brief: Some(rendered.text),
-            name: request.name.clone(),
+            name: None,
             place: request.place,
             declare: request.declare.clone(),
             spawner: request.spawner.clone(),
@@ -3379,14 +3378,16 @@ impl Spawn {
     /// that the unique origin colony of the zooids the spawner ran as (task
     /// zooids are not colony members); otherwise it gets no prefix and the
     /// reason. Two stored names, from hosts that named it apart, refuse: the
-    /// launch would have to pick one. A `given` name (`--name`) names a zooid
-    /// that has none yet, with no colony prefix; a zooid that has one keeps
-    /// it, and a different given name refuses rather than rename it.
+    /// launch would have to pick one.
     ///
-    /// A name is one zooid, on either path: a fresh name another brief's
-    /// zooid already holds refuses, a given one or the one this brief hashes
-    /// to, since a second zooid on the same persona would make its runs, its
-    /// rest and `zooid show` ambiguous.
+    /// A `given` name (`--name`) addresses a zooid that exists; it never
+    /// names a new one (JP, 14 Dec 2026: "A name is a powerful thing that
+    /// can carry a lot of implicit baggage and expectations"). A name no
+    /// zooid holds here refuses, and so does a name another zooid holds.
+    ///
+    /// A name is one zooid: a new name another brief's zooid already holds
+    /// refuses, since a second zooid on the same persona would make its
+    /// runs, its rest and `zooid show` ambiguous.
     pub(super) fn naming(
         &self,
         spawn: Id,
@@ -3394,25 +3395,41 @@ impl Spawn {
         spawner: Id,
         given: Option<&str>,
     ) -> Result<Naming> {
-        let naming = self.choose_name(spawn, brief, spawner, given)?;
+        let holders = |name: &str| -> Result<Vec<Id>> {
+            let handle = super::text_handle(name);
+            self.observe(|facts, _| {
+                Ok(find!(
+                    zooid: Id,
+                    pattern!(facts, [{ ?zooid @ metadata::tag: KIND_SPAWN, attrs::name: handle }])
+                )
+                .collect())
+            })
+        };
+        if let Some(given) = given {
+            let holders = holders(given)?;
+            if holders.is_empty() {
+                return Err(super::no_zooid_named(given));
+            }
+            if let Some(other) = holders.iter().find(|holder| **holder != spawn) {
+                bail!(
+                    "{given} is already the name of zooid {other:x}, from another brief: a name \
+                     stays one zooid. Run that zooid's own brief, or, to change that zooid's \
+                     brief, record it first with `zooid brief {given} --brief FILE`"
+                );
+            }
+        }
+        let naming = self.choose_name(spawn, brief, spawner)?;
         if !naming.fresh {
             return Ok(naming);
         }
-        let handle = super::text_handle(&naming.name);
-        let others: Vec<Id> = self.observe(|facts, _| {
-            Ok(find!(
-                other: Id,
-                pattern!(facts, [{ ?other @ metadata::tag: KIND_SPAWN, attrs::name: handle }])
-            )
-            .filter(|other| *other != spawn)
-            .collect())
-        })?;
-        if let Some(other) = others.first() {
+        if let Some(other) = holders(&naming.name)?
+            .into_iter()
+            .find(|other| *other != spawn)
+        {
             bail!(
                 "{} is already the name of zooid {other:x}, from another brief: a name stays \
-                 one zooid. Run that zooid's own brief, give this one another name with \
-                 --name, or, to change that zooid's brief, record it first with `zooid brief \
-                 {} --brief FILE`",
+                 one zooid. A new zooid's name comes from its brief, so this brief needs a change; \
+                 or, to change that zooid's brief, record it with `zooid brief {} --brief FILE`",
                 naming.name,
                 naming.name
             );
@@ -3422,13 +3439,7 @@ impl Spawn {
 
     /// The name [`Self::naming`] would give `spawn`, before it checks that
     /// no other zooid holds it.
-    fn choose_name(
-        &self,
-        spawn: Id,
-        brief: TextHandle,
-        spawner: Id,
-        given: Option<&str>,
-    ) -> Result<Naming> {
+    fn choose_name(&self, spawn: Id, brief: TextHandle, spawner: Id) -> Result<Naming> {
         let (names, inherited) = self.observe(|facts, reader| {
             let (names, missing) = stored_names(facts, reader, spawn);
             if !missing.is_empty() {
@@ -3448,21 +3459,6 @@ impl Spawn {
             .collect();
             Ok((names, inherited))
         })?;
-        match (names.as_slice(), given) {
-            ([one], Some(given)) if one != given => bail!(
-                "zooid {spawn:x} is named {one}: a relaunch never renames a zooid, so --name \
-                 {given} refuses. Run it without --name, or give the changed name a changed brief"
-            ),
-            ([], Some(given)) => {
-                return Ok(Naming {
-                    name: given.to_owned(),
-                    origin: None,
-                    fresh: true,
-                    unprefixed: None,
-                });
-            }
-            _ => {}
-        }
         match names.as_slice() {
             [one] => {
                 return Ok(Naming {
@@ -3575,9 +3571,6 @@ impl Spawn {
         }
         if cover_wish.window == Some(0) {
             bail!("--window 0 is not a context window");
-        }
-        if let Some(name) = &zooid.name {
-            super::given_name(name)?;
         }
         let (provider, provider_reason) = match &zooid.provider_switch {
             Some(switch) => (
@@ -3708,8 +3701,8 @@ impl Spawn {
         // retired the persona), so a replayed settlement of an earlier run
         // either sees this run or waits for it.
         let _zooid_lock = self.zooid_lock(&name)?;
-        // The name, decided again now that it is held: a launch of another
-        // brief may have taken it, under this lock, while this one waited.
+        // The name, decided again now that it is held: another brief's zooid
+        // may have taken a new name, under this lock, while this one waited.
         let held = self.naming(spawn, brief_handle, spawner, zooid.name.as_deref())?;
         if held.name != name {
             bail!(
@@ -9158,6 +9151,16 @@ mod tests {
         fixture_with(FakeLauncher::default())
     }
 
+    /// [`Fixture::existing_named`] through any host's `spawn`.
+    fn seed_named(spawn: &Spawn, brief: &str, name: &str) {
+        if spawn.show(name).is_ok() {
+            return;
+        }
+        let (mut fragment, zooid, _) = super::super::spawn_core(brief).unwrap();
+        fragment += super::super::name_fragment(zooid, name, None);
+        spawn.publish(fragment).unwrap();
+    }
+
     impl Fixture {
         fn request(&self, brief: &str) -> RunRequest {
             RunRequest {
@@ -9182,12 +9185,7 @@ mod tests {
         /// and its stored name, and nothing else. Writes nothing when a
         /// zooid of that name is here already.
         fn existing_named(&self, brief: &str, name: &str) {
-            if self.spawn.show(name).is_ok() {
-                return;
-            }
-            let (mut fragment, zooid, _) = super::super::spawn_core(brief).unwrap();
-            fragment += super::super::name_fragment(zooid, name, None);
-            self.spawn.publish(fragment).unwrap();
+            seed_named(&self.spawn, brief, name);
         }
         fn settle(&self, name: &str, launched: &Launched) -> Result<Settled> {
             self.spawn.settle(&SettleRequest {
@@ -14048,7 +14046,6 @@ mod tests {
         let request = GoalRequest {
             goal: goal_hex.clone(),
             extra: Some("Work in the lane.".to_owned()),
-            name: None,
             place: super::super::PlaceWish::Here,
             declare: super::super::DeclareWish::default(),
             spawner: "agent-cc".to_owned(),
