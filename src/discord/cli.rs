@@ -187,21 +187,6 @@ struct LiveArgs {
         requires = "hear"
     )]
     hear_voice_messages_from: Vec<NonZeroU64>,
-    /// Borrow Discord collection reads and writes from a running Erlkonig
-    /// owner's loopback HTTP endpoint instead of holding the pile open in this
-    /// process. Needs --erlkonig-data-dir and --erlkonig-workspace.
-    #[arg(
-        long,
-        value_name = "URL",
-        requires_all = ["erlkonig_data_dir", "erlkonig_workspace"]
-    )]
-    erlkonig_url: Option<String>,
-    /// Data directory holding the running Erlkonig owner's `mcp.token`.
-    #[arg(long, value_name = "DIR", requires = "erlkonig_url")]
-    erlkonig_data_dir: Option<PathBuf>,
-    /// Exact workspace revision ID (32 hex chars) on the running Erlkonig owner.
-    #[arg(long, value_name = "WORKSPACE_ID", requires = "erlkonig_url")]
-    erlkonig_workspace: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -659,9 +644,6 @@ fn run_live(cli: &Cli, args: LiveArgs) -> Result<()> {
         intake_dms,
         hear,
         hear_voice_messages_from,
-        erlkonig_url,
-        erlkonig_data_dir,
-        erlkonig_workspace,
     } = args;
     // clap asks for --guild and --voice-channel together.
     let voice = guild.zip(voice_channel);
@@ -683,20 +665,7 @@ fn run_live(cli: &Cli, args: LiveArgs) -> Result<()> {
     if voice.is_none() && !wants_intake {
         bail!(NOTHING_TO_RUN);
     }
-    let owner_client = match (erlkonig_url, erlkonig_data_dir, erlkonig_workspace) {
-        (Some(url), Some(data_dir), Some(workspace)) => {
-            Some(super::live_bridge::OwnerDiscordClient::connect(
-                &url, &data_dir, workspace,
-            )?)
-        }
-        (None, None, None) => None,
-        _ => bail!("--erlkonig-url, --erlkonig-data-dir, and --erlkonig-workspace must be passed together"),
-    };
-    let storage = if owner_client.is_some() {
-        None
-    } else {
-        selected_storage(cli)?.map(|storage| storage.retained())
-    };
+    let storage = selected_storage(cli)?.map(|storage| storage.retained());
     if voice.is_some() || hear {
         if let Some(storage) = &storage {
             storage.require_ambient_models("discord live voice/hearing")?;
@@ -708,21 +677,16 @@ fn run_live(cli: &Cli, args: LiveArgs) -> Result<()> {
     #[cfg(feature = "discord-voice")]
     let speaker_started = crate::discord::moment(crate::clock::now()?);
     // The voice plays the say requests of the discord collection and records
-    // their outcomes there: it needs either an owner bridge or a writable pile.
+    // their outcomes there: it needs the pile, writable.
     #[cfg(feature = "discord-voice")]
-    if voice.is_some() && owner_client.is_none() && cli.pile.is_none() {
+    if voice.is_some() && cli.pile.is_none() {
         bail!("the voice plays say requests from the pile; pass --pile or set PILE");
     }
-    // Either borrow the running Erlkonig owner (zero persistent pile FD) or
-    // share one local retained store for the life of the process.
-    let local_discord = storage
+    // One store for the life of the process, shared by intake and the voice,
+    // rather than one pile open per message.
+    let discord = storage
         .as_ref()
         .map(|storage| Discord::with_storage(storage.clone()));
-    let discord = match (&owner_client, &local_discord) {
-        (Some(client), _) => Some(super::live_bridge::LiveDiscord::Owner(client.clone())),
-        (None, Some(local)) => Some(super::live_bridge::LiveDiscord::Local(local.clone())),
-        (None, None) => None,
-    };
     #[cfg(feature = "discord-voice")]
     if let (Some(_), Some(discord)) = (voice, &discord) {
         discord.preflight_write().context(
@@ -730,12 +694,7 @@ fn run_live(cli: &Cli, args: LiveArgs) -> Result<()> {
              written",
         )?;
     }
-    let token = match (&owner_client, cli_token(cli)?) {
-        (_, Some(token)) if !token.is_empty() => token,
-        (_, Some(_)) => bail!("empty Discord token"),
-        (Some(client), None) => client.bot_token()?,
-        (None, None) => require_token(cli, local_discord.as_ref())?,
-    };
+    let token = require_token(cli, discord.as_ref())?;
     // Intake that cannot write is off, loudly, and a voice connection runs
     // either way; without one, nothing is left to run.
     let off = |reason: String| -> Result<Option<Intake>> {

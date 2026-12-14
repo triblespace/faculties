@@ -24,7 +24,6 @@ pub mod hearing;
 pub mod index;
 pub mod intake;
 pub mod live;
-pub mod live_bridge;
 pub mod mcp;
 pub mod operations;
 pub mod presence;

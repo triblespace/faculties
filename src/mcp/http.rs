@@ -42,10 +42,7 @@ use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::serve::Listener;
-use axum::{
-    routing::{any, post},
-    Router,
-};
+use axum::{routing::any, Router};
 use rand_core::RngCore;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
@@ -189,13 +186,7 @@ pub struct Config {
     delivery: Option<super::delivery::Delivery>,
     /// Optional server-side authenticator for scoped (non-node) bearers.
     scoped_auth: Option<Arc<dyn ScopedAuth>>,
-    /// Optional host-only binary-framed handler for `/internal/discord-live`,
-    /// gated strictly on `Access::Bearer` (never scoped tokens or MCP tools).
-    discord_live: Option<InternalHandler>,
 }
-
-/// Synchronous host-only handler for an internal loopback bridge route.
-pub type InternalHandler = Arc<dyn Fn(anybytes::Bytes) -> Result<anybytes::Bytes> + Send + Sync>;
 
 impl Config {
     pub fn new(bind: SocketAddr, token: BearerToken) -> Self {
@@ -224,18 +215,10 @@ impl Config {
         self
     }
 
-    /// Mount the host-only `/internal/discord-live` bridge route, authenticated
-    /// strictly with the node's own bearer token (never scoped zooid bearers).
-    pub fn with_discord_live(mut self, handler: InternalHandler) -> Self {
-        self.discord_live = Some(handler);
-        self
-    }
-
     fn with_access(bind: SocketAddr, access: Access) -> Self {
         Self {
             delivery: None,
             scoped_auth: None,
-            discord_live: None,
             bind,
             access,
             allowed_origins: Vec::new(),
@@ -510,20 +493,11 @@ impl Endpoint {
             tx,
             delivery: self.config.delivery.clone(),
             scoped_auth: self.config.scoped_auth.clone(),
-            discord_live: self.config.discord_live.clone(),
         });
-        let mut app = Router::new()
+        let app = Router::new()
             .route("/", any(handle))
-            .layer(DefaultBodyLimit::max(self.config.limits.request_bytes));
-        if state.discord_live.is_some() {
-            app = app.route(
-                crate::discord::live_bridge::ROUTE,
-                post(handle_discord_live).layer(DefaultBodyLimit::max(
-                    crate::discord::live_bridge::MAX_FRAME_BYTES,
-                )),
-            );
-        }
-        let app = app.with_state(state);
+            .layer(DefaultBodyLimit::max(self.config.limits.request_bytes))
+            .with_state(state);
         let mut worker = Worker {
             faculties: faculties.to_vec(),
             scoped,
@@ -614,7 +588,6 @@ struct HttpState {
     tx: mpsc::Sender<Inbox>,
     delivery: Option<super::delivery::Delivery>,
     scoped_auth: Option<Arc<dyn ScopedAuth>>,
-    discord_live: Option<InternalHandler>,
 }
 
 enum Command {
@@ -640,91 +613,6 @@ async fn handle(State(state): State<Arc<HttpState>>, request: Request) -> Respon
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
-}
-
-async fn handle_discord_live(State(state): State<Arc<HttpState>>, request: Request) -> Response {
-    let mut response = handle_discord_live_request(state, request).await;
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
-}
-
-async fn handle_discord_live_request(state: Arc<HttpState>, request: Request) -> Response {
-    let Some(handler) = state.discord_live.clone() else {
-        return error(StatusCode::NOT_FOUND, "discord-live bridge is not enabled");
-    };
-    let headers = request.headers();
-    match &state.access {
-        RequestAccess::Bearer(token) => {
-            match single_header(headers, header::ORIGIN.as_str()) {
-                Ok(None) => {}
-                Ok(Some(origin)) if state.origins.iter().any(|allowed| allowed == origin) => {}
-                _ => return error(StatusCode::FORBIDDEN, "Origin is not allowed"),
-            }
-            let bearer = single_header(headers, header::AUTHORIZATION.as_str())
-                .ok()
-                .flatten()
-                .and_then(|value| value.split_once(' '))
-                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
-                .map(|(_, value)| value.trim_start_matches(' '));
-            // Strictly require the host's own node bearer token; scoped zooid
-            // tokens are never accepted on this internal bridge route.
-            if !bearer.is_some_and(|value| token.accepts(value)) {
-                let mut response = error(
-                    StatusCode::UNAUTHORIZED,
-                    "Node bearer authentication required",
-                );
-                response
-                    .headers_mut()
-                    .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-                return response;
-            }
-        }
-        RequestAccess::AppLoopback { .. } => {
-            return error(
-                StatusCode::UNAUTHORIZED,
-                "discord-live bridge requires bearer authentication",
-            );
-        }
-    }
-    let body = match tokio::time::timeout(
-        state.body_timeout,
-        to_bytes(
-            request.into_body(),
-            crate::discord::live_bridge::MAX_FRAME_BYTES,
-        ),
-    )
-    .await
-    {
-        Ok(Ok(bytes)) => anybytes::Bytes::from(bytes.to_vec()),
-        Ok(Err(_)) => {
-            return error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "discord-live frame too large",
-            )
-        }
-        Err(_) => return error(StatusCode::REQUEST_TIMEOUT, "request body timed out"),
-    };
-    match tokio::task::spawn_blocking(move || handler(body)).await {
-        Ok(Ok(reply)) => (
-            StatusCode::OK,
-            [(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/octet-stream"),
-            )],
-            Body::from(reply.as_ref().to_vec()),
-        )
-            .into_response(),
-        Ok(Err(err)) => error(
-            StatusCode::BAD_REQUEST,
-            &format!("discord-live request error: {err:#}"),
-        ),
-        Err(_) => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "discord-live handler panicked",
-        ),
-    }
 }
 
 async fn handle_request(state: Arc<HttpState>, request: Request) -> Response {

@@ -1121,33 +1121,6 @@ impl Discord {
         self.storage
             .with_store(|store, _, _| store.snapshot().context("freeze the store"))
     }
-    /// Content digest of the Discord collection's current cover (source +
-    /// attached Rank9 frontier), used by a remote `SayQueue` to skip unchanged
-    /// polls without reading facts or blobs.
-    pub fn speech_stamp(&self) -> Result<String> {
-        let storage = self.storage();
-        storage.storage.with_store(|pile, signer, runtime| {
-            let collection = storage.open_collection(pile, signer.verifying_key(), runtime)?;
-            let (_, rank9) = crate::storage::attach_fact_indexes(pile, collection)?;
-            let snapshot = pile
-                .snapshot()
-                .context("freeze Discord collection for stamp")?;
-            let mut hasher = blake3::Hasher::new();
-            hasher.update(b"source:");
-            if let Ok(observed) = snapshot.collection(collection) {
-                for member in observed.cover().members() {
-                    hasher.update(&member.raw);
-                }
-            }
-            hasher.update(b"rank9:");
-            if let Ok(observed) = snapshot.collection(rank9) {
-                for member in observed.cover().members() {
-                    hasher.update(&member.raw);
-                }
-            }
-            Ok(hasher.finalize().to_hex().to_string())
-        })
-    }
     /// Prove that this process can publish to the Discord collection.
     pub fn preflight_write(&self) -> Result<()> {
         self.storage().preflight_write()
