@@ -61,18 +61,21 @@ enum Command {
     /// zooid realises the newest one.
     ///
     /// A new zooid is named by its brief's hash as two proquints, so an
-    /// identical brief is the same zooid. --name addresses a zooid that
-    /// exists, and never names a new one: spawning it without --brief keeps
-    /// its brief now, and with a different brief records that brief as a
-    /// step in its lineage first, as `zooid brief` does.
+    /// identical brief is the same zooid. --name addresses someone already
+    /// here, never someone new: a zooid that exists, which keeps its brief
+    /// now without --brief and records a different brief as a step in its
+    /// lineage first, as `zooid brief` does; or an active persona of that
+    /// label (a window) that is not a zooid yet, which becomes one under its
+    /// own name with --brief.
     #[command(group(clap::ArgGroup::new("where").args(["here", "host", "any_host"])))]
     Spawn {
         /// The brief: a file, or `-` for stdin. It is the prompt, verbatim.
         /// Needed unless --name names an existing zooid.
         #[arg(long, value_name = "PATH")]
         brief: Option<String>,
-        /// An existing zooid, by its name. A name no zooid holds is refused:
-        /// a new zooid's name comes from its brief.
+        /// Someone already here, by name: a zooid, or an active persona of
+        /// that label becoming one. Any other name is refused: a new zooid's
+        /// name comes from its brief.
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
         /// Live on this host: this store's signing key. The default.

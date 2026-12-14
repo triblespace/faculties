@@ -809,15 +809,37 @@ pub fn previous_context_text(previous: &PreviousContext) -> String {
     text
 }
 
-/// The refusal for a name no zooid holds here. A name addresses a zooid that
-/// exists; a new zooid's name comes from its brief, its hash as two proquints
-/// (JP, 14 Dec 2026: "A name is a powerful thing that can carry a lot of
-/// implicit baggage and expectations").
+/// The refusal for a name nobody here holds. A name addresses someone already
+/// here: a zooid that exists, or an active persona labelled with it that is
+/// not a zooid yet (a window becoming one). A new zooid's name comes from its
+/// brief, its hash as two proquints (JP, 14 Dec 2026: "A name is a powerful
+/// thing that can carry a lot of implicit baggage and expectations").
 pub fn no_zooid_named(name: &str) -> anyhow::Error {
     anyhow::anyhow!(
-        "no zooid is named {name} here. A name addresses a zooid that exists; a new zooid's \
-         name comes from its brief, so spawn it with its brief and no name"
+        "no zooid is named {name} here, and no active persona has that label. A name \
+         addresses someone already here; a new zooid's name comes from its brief, so spawn it \
+         with its brief and no name"
     )
+}
+
+/// Whether a persona's label can be a zooid's name, which is also a unit and
+/// a file name: 1 to 64 lowercase ASCII letters, digits and dashes,
+/// beginning with a letter and not ending with a dash.
+pub fn require_zooid_name(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name.len() <= 64
+        && name.starts_with(|ch: char| ch.is_ascii_lowercase())
+        && !name.ends_with('-')
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-');
+    if !ok {
+        bail!(
+            "{name:?} is a persona's label but not a zooid name: 1 to 64 lowercase letters, \
+             digits and dashes, beginning with a letter and not ending with a dash"
+        );
+    }
+    Ok(())
 }
 
 /// A local zooid lives in Drive's loop on this host, which reads its own

@@ -6,8 +6,10 @@ All notable changes to this project will be documented in this file.
 
 - A new zooid's name comes from its brief (its hash as two proquints); the
   spawner no longer chooses it. `zooid spawn --name` and the `zooid_spawn`
-  tool's `name` address a zooid that exists: re-declaring, moving, a new
-  brief, slots and occurrences work as before. A name no zooid holds is
+  tool's `name` address someone already here: a zooid that exists
+  (re-declaring, moving, a new brief, slots and occurrences work as before),
+  or an active Relations persona of that label that is not a zooid yet, such
+  as a window, which becomes one under its own name. Any other name is
   refused and nothing is written. `zooid goal` and `zooid_goal` take no name:
   a goal's zooid is a new zooid. Any zooid now takes a brief revision
   (`zooid brief`, or a spawn by name with another brief), including one named

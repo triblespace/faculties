@@ -1254,10 +1254,10 @@ pub struct RunRequest {
 /// asks nothing: the brief alone says which zooid it is.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ZooidWish {
-    /// The name of the zooid that exists, when the launch addresses it by
-    /// name (a realisation, a next context). A name no zooid holds, or
-    /// another zooid's name, refuses: a new zooid's name comes from its
-    /// brief.
+    /// The name of someone already here, when the launch addresses them by
+    /// name (a realisation, a next context): the zooid holding it, or an
+    /// active persona of that label that no zooid holds yet. Any other name
+    /// refuses: a new zooid's name comes from its brief.
     pub name: Option<String>,
     /// `--resident`: recorded on the run (`TAG_RESIDENT_RUN`) and nothing
     /// more. No lifecycle decision reads it: every zooid's persona is
@@ -3380,10 +3380,14 @@ impl Spawn {
     /// reason. Two stored names, from hosts that named it apart, refuse: the
     /// launch would have to pick one.
     ///
-    /// A `given` name (`--name`) addresses a zooid that exists; it never
-    /// names a new one (JP, 14 Dec 2026: "A name is a powerful thing that
-    /// can carry a lot of implicit baggage and expectations"). A name no
-    /// zooid holds here refuses, and so does a name another zooid holds.
+    /// A `given` name (`--name`) addresses someone already here; it never
+    /// names someone new (JP, 14 Dec 2026: "A name is a powerful thing that
+    /// can carry a lot of implicit baggage and expectations"). That is the
+    /// zooid holding it, or, while no zooid holds it, an active Relations
+    /// persona labelled exactly with it: someone here who becomes a zooid
+    /// under their own name (a window). Anything else refuses: a name
+    /// another zooid holds, a name nobody holds, a zooid that has another
+    /// name already.
     ///
     /// A name is one zooid: a new name another brief's zooid already holds
     /// refuses, since a second zooid on the same persona would make its
@@ -3408,7 +3412,24 @@ impl Spawn {
         if let Some(given) = given {
             let holders = holders(given)?;
             if holders.is_empty() {
-                return Err(super::no_zooid_named(given));
+                if !self.active_persona_labelled(given)? {
+                    return Err(super::no_zooid_named(given));
+                }
+                super::require_zooid_name(given)?;
+                let stored = self.choose_name(spawn, brief, spawner)?;
+                if !stored.fresh {
+                    bail!(
+                        "zooid {spawn:x} is named {}: a zooid is never renamed, so {given} \
+                         refuses",
+                        stored.name
+                    );
+                }
+                return Ok(Naming {
+                    name: given.to_owned(),
+                    origin: None,
+                    fresh: true,
+                    unprefixed: None,
+                });
             }
             if let Some(other) = holders.iter().find(|holder| **holder != spawn) {
                 bail!(
@@ -3435,6 +3456,19 @@ impl Spawn {
             );
         }
         Ok(naming)
+    }
+
+    /// Whether an active Relations persona is labelled exactly `name`: by its
+    /// label, not an alias or an id, and not retired.
+    pub(super) fn active_persona_labelled(&self, name: &str) -> Result<bool> {
+        if name.trim().is_empty() {
+            return Ok(false);
+        }
+        let relations = Relations::with_storage(self.storage.clone());
+        match relations.person_state(name)? {
+            Some(state) if !state.retired => Ok(relations.label(state.person)? == name),
+            _ => Ok(false),
+        }
     }
 
     /// The name [`Self::naming`] would give `spawn`, before it checks that

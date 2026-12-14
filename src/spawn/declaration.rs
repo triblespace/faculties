@@ -1301,8 +1301,9 @@ pub struct SpawnRequest {
     /// one, and records a different one as a step in its lineage
     /// ([`Spawn::rebrief`]).
     pub brief: Option<String>,
-    /// An existing zooid, by its name. A name no zooid holds here refuses: a
-    /// new zooid's name comes from its brief.
+    /// Someone already here, by their name: a zooid that exists, or an
+    /// active persona of that label that becomes a zooid under it. Any other
+    /// name refuses: a new zooid's name comes from its brief.
     pub name: Option<String>,
     /// Where it lives. [`PlaceWish::Here`] is the same placement as this
     /// host's key given explicitly.
@@ -1587,10 +1588,11 @@ impl Spawn {
     /// where and how it lives. It starts nothing, here included, and leaves a
     /// running context alone. A brief that differs from an existing named
     /// zooid's is recorded first, as `zooid brief` records it; a new zooid's
-    /// own facts (its brief and the name its brief gives it) are recorded
-    /// with its first declaration. A name addresses a zooid that exists and
-    /// never names a new one: a name no zooid holds here refuses, and
-    /// nothing is written. Here is this host's key, the same placement as naming it.
+    /// own facts (its brief and its name) are recorded with its first
+    /// declaration. A name addresses someone already here and never names
+    /// someone new: a zooid that exists, or an active persona of that label
+    /// that becomes a zooid under it. Any other name refuses, and nothing is
+    /// written. Here is this host's key, the same placement as naming it.
     /// Moving a zooid is spawning it again with another place; putting it
     /// at rest is [`Spawn::despawn`]; starting a context for a declaration
     /// placed on this host is [`Spawn::realise`].
@@ -1619,16 +1621,20 @@ impl Spawn {
         if place == Place::Rest {
             bail!("spawning places a zooid somewhere; `zooid despawn` puts one at rest");
         }
-        // A name addresses a zooid that exists; a new zooid's name comes from
-        // its brief. A name no zooid holds here refuses before anything is
-        // written.
+        // A name addresses someone already here: a zooid that exists, or an
+        // active persona of that label becoming a zooid under its own name. A
+        // new zooid's name comes from its brief. Any other name refuses
+        // before anything is written.
         let existing = match &request.name {
-            Some(name) => Some(
-                self.existing(name)?
-                    .ok_or_else(|| super::no_zooid_named(name))?,
-            ),
+            Some(name) => self.existing(name)?,
             None => None,
         };
+        if let (Some(name), None) = (&request.name, &existing) {
+            if !self.active_persona_labelled(name)? {
+                return Err(super::no_zooid_named(name));
+            }
+            super::require_zooid_name(name)?;
+        }
         // The brief: the one given, or an existing zooid's brief now.
         let brief = match (&request.brief, &existing) {
             (Some(brief), _) => {
@@ -1643,7 +1649,13 @@ impl Spawn {
                     super::handle_text(view.briefed.current)
                 )
             })?,
-            (None, None) => bail!("a new zooid is named by its brief: pass --brief"),
+            (None, None) => match &request.name {
+                Some(name) => bail!(
+                    "{name} is a persona here but not a zooid yet: becoming one needs its \
+                     brief (--brief)"
+                ),
+                None => bail!("a new zooid is named by its brief: pass --brief"),
+            },
         };
         let briefing = match (&existing, &request.brief) {
             (Some(view), Some(_)) if super::text_handle(&brief) != view.briefed.current => {
@@ -1660,7 +1672,7 @@ impl Spawn {
             Some(view) => (view.id, view.name.clone()),
             None => {
                 let (mut fragment, zooid, brief_handle) = super::spawn_core(&brief)?;
-                let naming = self.naming(zooid, brief_handle, spawner, None)?;
+                let naming = self.naming(zooid, brief_handle, spawner, request.name.as_deref())?;
                 if naming.fresh {
                     fragment += super::name_fragment(zooid, &naming.name, naming.origin);
                 }
