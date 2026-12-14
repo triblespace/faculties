@@ -1396,18 +1396,21 @@ pub struct AgyResume {
 const NO_CONVERSATION: &str = "It left no conversation in its home to archive.";
 
 /// What says an ended run's conversation was not empty, whatever a search
-/// for its transcript finds now: bytes a settlement bound or imported, or
-/// a reply.
+/// for its transcript finds now: bytes of its own part a settlement bound
+/// or imported, a capacity end, or a reply.
 fn lived(view: &RunView) -> Option<String> {
+    // Only its own part: a run that continued a conversation began at the
+    // bytes the transcript already held ([`attrs::archive_start`]).
+    let start = view.archive_start.iter().copied().max().unwrap_or(0);
     let bound = view
         .archive_end
         .iter()
         .chain(&view.archive_imported)
         .copied()
         .max()
-        .filter(|bytes| *bytes > 0);
+        .filter(|bytes| *bytes > start);
     match bound {
-        Some(bytes) => Some(format!("a settlement bound {bytes} bytes of it")),
+        Some(bytes) => Some(format!("a settlement bound {} bytes of it", bytes - start)),
         None if view.limit_ended => Some("the provider recorded a capacity end".to_owned()),
         // A Claude report settled before such reports were no reply may
         // still be only init and SessionStart hook events (claude_feed::said_nothing).
@@ -5300,7 +5303,9 @@ impl Spawn {
                 )
             })?;
             let (next_provider, provider_switch) = match cause {
-                NextContextCause::LimitReached | NextContextCause::HostStopped => (
+                NextContextCause::LimitReached
+                | NextContextCause::HostStopped
+                | NextContextCause::Lost => (
                     Provider::parse(&one("providers", &context.provider)?)?,
                     None,
                 ),
@@ -8400,6 +8405,11 @@ pub enum NextContextCause {
     /// ([`TAG_PARENT_STOPPED_RUN`]): the zooid did not choose that end, so
     /// it comes back with the node, on the same provider.
     HostStopped,
+    /// Its own node was lost before it reaped it ([`parent::LOST_RESULT`]):
+    /// the owner crashed, or could not record stopping it. The zooid did
+    /// not choose that end either, so while it stands on that host it comes
+    /// back with the node, on the same provider (goal ad12ea7f).
+    Lost,
 }
 
 fn provider_error_rollover(
@@ -8476,18 +8486,16 @@ pub fn next_context_due_with_cause(
     // A node-owned run's end is clean only as its parent reaped it: a run
     // finished as lost or never started has neither code nor signal, and
     // no tag it carries makes that a clean end. Its node's record that it
-    // stopped the run on its own way down is the one exception: the node saw
+    // stopped the run on its own way down is one exception: the node saw
     // what ended it, so the run comes back, though how its process ended
-    // stays unknown ([`TAG_PARENT_STOPPED_RUN`]).
-    if context.parent_owned
+    // stays unknown ([`TAG_PARENT_STOPPED_RUN`]). A run its own node lost
+    // is the other ([`lost_on_its_node`]).
+    let unreaped = context.parent_owned
         && context.exit_code.is_empty()
         && context.signal.is_empty()
-        && !context.parent_stopped
-    {
-        return Err(format!(
-            "its node never reaped it ({})",
-            describe_end(context)
-        ));
+        && !context.parent_stopped;
+    if unreaped {
+        lost_on_its_node(view, at, host)?;
     }
     let is_local = context.provider.iter().any(|p| p == Provider::Local.name());
     // The context's own end decides first: at its limit, or on a provider
@@ -8496,7 +8504,9 @@ pub fn next_context_due_with_cause(
     // the stop's (0 for an agent whose input closed, a signal past the
     // grace, nothing for one lost mid-shutdown) and says nothing more.
     let limit = ended_clean(context, is_local).then(|| reached_its_limit(context));
-    let cause = if let Some(Ok(())) = limit {
+    let cause = if unreaped {
+        NextContextCause::Lost
+    } else if let Some(Ok(())) = limit {
         NextContextCause::LimitReached
     } else if let Some((failed_provider, reason, excluded)) = provider_error_rollover(view, at) {
         if excluded.len() >= 3 {
@@ -8573,6 +8583,46 @@ pub fn next_context_due_with_cause(
         ));
     }
     Ok((context, cause))
+}
+
+/// Whether a node-owned run its node never reaped comes back as
+/// [`NextContextCause::Lost`] (goal ad12ea7f): it was lost
+/// ([`parent::LOST_RESULT`]; a run its node could not start is not), on
+/// `host`'s own node, and a declaration still stands for its zooid (where
+/// that places it is read with every other cause). No crash loop, by
+/// structure: a context started for a lost run that was itself lost before
+/// its first turn ([`lived`]) does not come back, and is left for a person.
+fn lost_on_its_node(view: &SpawnView, at: usize, host: HostKey) -> std::result::Result<(), String> {
+    let context = &view.runs[at];
+    let lost = |run: &RunView| {
+        run.result
+            .iter()
+            .any(|result| result == parent::LOST_RESULT)
+    };
+    if !lost(context) {
+        return Err(format!(
+            "its node never reaped it ({})",
+            describe_end(context)
+        ));
+    }
+    if context.parent_host != [host] {
+        return Err("it was lost on another host's node".to_owned());
+    }
+    if view.declared.heads.is_empty() {
+        return Err("it was lost, and no declaration stands for it to come back on".to_owned());
+    }
+    let after_lost = context.previous_context.iter().find(|previous| {
+        view.runs
+            .iter()
+            .any(|run| run.id == **previous && lost(run))
+    });
+    if let (Some(previous), None) = (after_lost, lived(context)) {
+        return Err(format!(
+            "it was started after run {previous:x} was lost, and was itself lost before its \
+             first turn"
+        ));
+    }
+    Ok(())
 }
 
 /// Whether a context that lasted `seconds` counts toward [`QUICK_CONTEXTS`].

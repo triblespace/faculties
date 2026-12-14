@@ -129,7 +129,9 @@ pub enum ChildExit {
         signal: Option<i32>,
     },
     /// Not reaped: the parent that held it is gone (before or after the
-    /// exec). Its exit is unknown; nothing is withdrawn, no successor starts.
+    /// exec). Its exit is unknown; nothing is withdrawn, and its finish
+    /// starts nothing. Its node's next placement pass starts its next
+    /// context if one is due ([`NextContextCause::Lost`]).
     Lost,
 }
 
@@ -257,7 +259,8 @@ impl Spawn {
     /// then it is settled as its unit's stop-post step would settle it.
     /// A successor is returned only after a reaped exit, when one is due
     /// ([`next_context_due`]); a lost or unstarted child withdraws nothing
-    /// and starts nothing. Safe to run again.
+    /// and starts nothing here (a lost one's next context, when due, is its
+    /// node's next placement pass's). Safe to run again.
     pub fn finish(&self, name: &str, run: Id, exit: ChildExit) -> Result<Finished> {
         let host = self.local_host()?;
         let view = self.show(name)?;
