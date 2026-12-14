@@ -1,0 +1,22 @@
+#!/bin/bash
+# Link aarch64-unknown-linux-gnu targets through the active Rust toolchain's
+# bundled rust-lld instead of GNU ld.
+#
+# On aarch64, large debug binaries (such as faculties' all-feature lib test)
+# exceed GNU ld's 128 MiB R_AARCH64_CALL26 branch range and fail with
+# "relocation truncated to fit: R_AARCH64_CALL26". rust-lld inserts
+# range-extension thunks cleanly, and wiring it via Cargo's target linker
+# (CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER) stays orthogonal to RUSTFLAGS
+# and tracks whichever rustup toolchain is active (no hardcoded toolchain path).
+set -eu
+
+rustc_bin=${RUSTC:-rustc}
+sysroot=$("$rustc_bin" --print sysroot)
+gcc_ld="$sysroot/lib/rustlib/aarch64-unknown-linux-gnu/bin/gcc-ld"
+
+if [ ! -x "$gcc_ld/ld.lld" ]; then
+    printf 'cc-rust-lld: bundled rust-lld not found at %s/ld.lld\n' "$gcc_ld" >&2
+    exit 125
+fi
+
+exec cc "-B$gcc_ld" -fuse-ld=lld "$@"
