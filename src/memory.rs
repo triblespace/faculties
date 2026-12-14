@@ -30,7 +30,7 @@ mod raw_tests;
 pub use crate::memory_cover::{CoverOpts, CoverReport};
 pub use operations::{ChurnOptions, CreatedMemory, Memory, RespanReceipt};
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use triblespace::core::metadata;
@@ -352,24 +352,57 @@ fn origin_rank(origin: &str) -> u8 {
     }
 }
 
-/// Resolve readable NVFP4 visual impressions across the Memory collection in
-/// one pattern pass, choosing at most one deterministic variant per
-/// `(chunk, model_root)` (preferring `live` over `backfill`, then
-/// `(codec_version, payload_raw, id)`). Unreadable or missing payload blobs are
-/// skipped and reported in the returned diagnostics so callers keep text or
-/// `[image memory @ ...]` placeholders cleanly.
+/// Chunks that carry at least one `KIND_VISUAL_IMPRESSION_NVFP4` observation,
+/// derived strictly from facts with zero blob reads.
+pub fn chunks_with_visual_impression<P: TriblePattern>(space: &P) -> HashSet<Id> {
+    find!(
+        chunk: Id,
+        pattern!(space, [{
+            _?id @ metadata::tag: &KIND_VISUAL_IMPRESSION_NVFP4,
+            visual_impression::about_chunk: ?chunk,
+            visual_impression::model_root: _?model_root,
+            visual_impression::nvfp4_payload: _?payload,
+        }])
+    )
+    .collect()
+}
+
+/// Collect NVFP4 visual impression candidates across the Memory collection
+/// without reading any `nvfp4_payload` blob. Candidates are sorted
+/// deterministically by `(model_root, origin_rank, codec_version, payload_raw, id)`
+/// (`live` before `backfill`) so downstream consumers (Drive) read payloads
+/// lazily only for selected chunks and matching model roots, and can fall back
+/// from a missing or malformed higher-priority candidate to a valid sibling.
 pub fn visual_impressions_by_chunk<B: BlobStoreGet, P: TriblePattern>(
     space: &P,
     reader: &B,
 ) -> (HashMap<Id, Vec<ResolvedVisualImpression>>, Vec<String>) {
+    let all = chunks_with_visual_impression(space);
+    visual_impressions_for_chunks(space, reader, &all)
+}
+
+/// Same as [`visual_impressions_by_chunk`], restricted strictly to `selected`
+/// chunks so unselected chunks incur zero metadata or payload blob reads.
+pub fn visual_impressions_for_chunks<B: BlobStoreGet, P: TriblePattern>(
+    space: &P,
+    reader: &B,
+    selected: &HashSet<Id>,
+) -> (HashMap<Id, Vec<ResolvedVisualImpression>>, Vec<String>) {
+    if selected.is_empty() {
+        return (HashMap::new(), Vec::new());
+    }
     let mut source_by_entity: HashMap<Id, ImageHandle> = HashMap::new();
-    for (id, src) in find!(
-        (id: Id, src: ImageHandle),
+    for (id, chunk, src) in find!(
+        (id: Id, chunk: Id, src: ImageHandle),
         pattern!(space, [{
             ?id @ metadata::tag: &KIND_VISUAL_IMPRESSION_NVFP4,
+            visual_impression::about_chunk: ?chunk,
             visual_impression::source_image: ?src,
         }])
     ) {
+        if !selected.contains(&chunk) {
+            continue;
+        }
         source_by_entity
             .entry(id)
             .and_modify(|cur| {
@@ -380,7 +413,7 @@ pub fn visual_impressions_by_chunk<B: BlobStoreGet, P: TriblePattern>(
             .or_insert(src);
     }
 
-    let mut by_key: BTreeMap<(Id, Id), ResolvedVisualImpression> = BTreeMap::new();
+    let mut by_chunk: BTreeMap<Id, Vec<ResolvedVisualImpression>> = BTreeMap::new();
     let mut diagnostics = Vec::new();
     let mut seen_unreadable: BTreeSet<(Id, Id, [u8; 32])> = BTreeSet::new();
 
@@ -402,23 +435,7 @@ pub fn visual_impressions_by_chunk<B: BlobStoreGet, P: TriblePattern>(
             visual_impression::origin: ?origin_h,
         }])
     ) {
-        let payload_bytes: Result<anybytes::Bytes, _> = reader.get(payload);
-        let Ok(bytes) = payload_bytes else {
-            if seen_unreadable.insert((chunk, model_root, payload.raw)) {
-                diagnostics.push(format!(
-                    "memory visual impression unreadable — chunk {chunk:x} model {model_root:x} payload {} missing or unreadable; keeping text/placeholder",
-                    format_raw_handle_hex(payload)
-                ));
-            }
-            continue;
-        };
-        if bytes.is_empty() {
-            if seen_unreadable.insert((chunk, model_root, payload.raw)) {
-                diagnostics.push(format!(
-                    "memory visual impression empty — chunk {chunk:x} model {model_root:x} payload {}; keeping text/placeholder",
-                    format_raw_handle_hex(payload)
-                ));
-            }
+        if !selected.contains(&chunk) {
             continue;
         }
         let Ok(codec_view) = reader.get::<anybytes::View<str>, blobencodings::UTF8String>(codec_h)
@@ -440,39 +457,45 @@ pub fn visual_impressions_by_chunk<B: BlobStoreGet, P: TriblePattern>(
             }
             continue;
         };
-        let candidate = ResolvedVisualImpression {
-            id,
-            model_root,
-            payload,
-            source_image: source_by_entity.get(&id).copied(),
-            codec_version: codec_view.to_string(),
-            origin: origin_view.to_string(),
-        };
-        let key = (chunk, model_root);
-        let replace = match by_key.get(&key) {
-            None => true,
-            Some(current) => {
-                (
-                    origin_rank(&candidate.origin),
-                    candidate.codec_version.as_str(),
-                    candidate.payload.raw,
-                    candidate.id,
-                ) < (
-                    origin_rank(&current.origin),
-                    current.codec_version.as_str(),
-                    current.payload.raw,
-                    current.id,
-                )
-            }
-        };
-        if replace {
-            by_key.insert(key, candidate);
-        }
+        by_chunk
+            .entry(chunk)
+            .or_default()
+            .push(ResolvedVisualImpression {
+                id,
+                model_root,
+                payload,
+                source_image: source_by_entity.get(&id).copied(),
+                codec_version: codec_view.to_string(),
+                origin: origin_view.to_string(),
+            });
     }
 
-    let mut out: HashMap<Id, Vec<ResolvedVisualImpression>> = HashMap::new();
-    for ((chunk, _model_root), impression) in by_key {
-        out.entry(chunk).or_default().push(impression);
+    let mut out: HashMap<Id, Vec<ResolvedVisualImpression>> =
+        HashMap::with_capacity(by_chunk.len());
+    for (chunk, mut list) in by_chunk {
+        list.sort_by(|a, b| {
+            (
+                a.model_root,
+                origin_rank(&a.origin),
+                a.codec_version.as_str(),
+                a.payload.raw,
+                a.id,
+            )
+                .cmp(&(
+                    b.model_root,
+                    origin_rank(&b.origin),
+                    b.codec_version.as_str(),
+                    b.payload.raw,
+                    b.id,
+                ))
+        });
+        list.dedup_by(|a, b| {
+            a.model_root == b.model_root
+                && a.origin == b.origin
+                && a.codec_version == b.codec_version
+                && a.payload.raw == b.payload.raw
+        });
+        out.insert(chunk, list);
     }
     diagnostics.sort();
     (out, diagnostics)
@@ -794,11 +817,17 @@ mod tests {
         let (by_chunk, diags) = visual_impressions_by_chunk(combined.facts(), &reader);
         assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
         let list = by_chunk.get(&chunk_id).expect("impressions for chunk_id");
-        assert_eq!(list.len(), 2, "both model roots coexist");
+        assert_eq!(
+            list.len(),
+            3,
+            "all distinct observations coexist in priority order"
+        );
         assert_eq!(list[0].model_root, model_a);
         assert_eq!(list[0].origin, "live");
         assert_eq!(list[0].source_image, Some(src_h));
-        assert_eq!(list[1].model_root, model_b);
+        assert_eq!(list[1].model_root, model_a);
         assert_eq!(list[1].origin, "backfill");
+        assert_eq!(list[2].model_root, model_b);
+        assert_eq!(list[2].origin, "backfill");
     }
 }
