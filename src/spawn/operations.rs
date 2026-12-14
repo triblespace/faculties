@@ -3799,29 +3799,61 @@ impl Spawn {
         // host's default; an account with no login here runs on the default.
         let chosen_launch;
         let mut provider_reason = provider_reason;
-        let launch = match wanted_account.filter(|_| provider == Provider::Codex) {
-            Some(account) => match self
-                .launch
+        let login_for = |account: &str| {
+            self.launch
                 .codex_auth
                 .iter()
-                .find(|login| login_account(login).as_deref() == Some(account.as_str()))
-            {
-                Some(login) => {
-                    let mut with_login = self.launch.clone();
-                    with_login.codex_auth.retain(|other| other != login);
-                    with_login.codex_auth.insert(0, login.clone());
-                    chosen_launch = with_login;
-                    &chosen_launch
-                }
+                .find(|login| login_account(login).as_deref() == Some(account))
+                .cloned()
+        };
+        // An account with no login here is not run on blindly: the default
+        // login may be the spent one. This host's own codex logins are
+        // scored as `auto` scores them, and the default runs only when none
+        // has known headroom.
+        let login = match wanted_account.filter(|_| provider == Provider::Codex) {
+            Some(account) => match login_for(&account) {
+                Some(login) => Some(login),
                 None => {
-                    provider_reason.push_str(&format!(
-                        "; account {} has no codex login on this host, so it runs on the \
-                         default login",
-                        &account[..account.len().min(8)]
-                    ));
-                    &self.launch
+                    let short = &account[..account.len().min(8)];
+                    let local: Vec<Offer> = self
+                        .launch
+                        .offers()
+                        .into_iter()
+                        .filter(|offer| offer.provider == Provider::Codex)
+                        .collect();
+                    let choice =
+                        crate::quota::operations::Quota::with_storage(self.storage.clone())
+                            .show()
+                            .and_then(|view| choose_provider(&view, &local));
+                    match choice {
+                        Ok(choice) => {
+                            provider_reason.push_str(&format!(
+                                "; account {short} has no codex login on this host, so {}",
+                                choice.reason.replacen("auto chose", "it chose", 1)
+                            ));
+                            choice.account.as_deref().and_then(login_for)
+                        }
+                        Err(error) => {
+                            provider_reason.push_str(&format!(
+                                "; account {short} has no codex login on this host, and no \
+                                 login here has known headroom ({error:#}), so it runs on the \
+                                 default login"
+                            ));
+                            None
+                        }
+                    }
                 }
             },
+            None => None,
+        };
+        let launch = match login {
+            Some(login) => {
+                let mut with_login = self.launch.clone();
+                with_login.codex_auth.retain(|other| *other != login);
+                with_login.codex_auth.insert(0, login);
+                chosen_launch = with_login;
+                &chosen_launch
+            }
             None => &self.launch,
         };
         // The account the run's login draws on, whatever chose it.
@@ -14597,6 +14629,17 @@ mod tests {
             "{}",
             choice.reason
         );
+        // An account this host has no login for is never a candidate, however
+        // free: the run could not draw on it (CC, 14 Dec).
+        let elsewhere_free = view(vec![
+            group(PROVIDER_CLAUDE, 50.0, now - hour, now + hour),
+            account_group(PROVIDER_CODEX, &spent, 100.0, now - hour, now + hour),
+            account_group(PROVIDER_CODEX, &free, 70.0, now - hour, now + hour),
+            account_group(PROVIDER_CODEX, "elsewhere", 0.0, now - hour, now + hour),
+        ]);
+        let choice = choose_provider(&elsewhere_free, &offers).unwrap();
+        assert_eq!(choice.provider, Provider::Claude, "{}", choice.reason);
+        assert!(!choice.reason.contains("elsewhere"), "{}", choice.reason);
         // An account with no fresh reading is unknown, never spare, even
         // when another account of its provider is read.
         let only_spent = view(vec![
