@@ -85,6 +85,15 @@ while True:
         parent = "a%d" % n
     if not late:
         lines_of_turn()
+    # A `rate` file holds a utilization: the turn reports it as the CLI
+    # does, in a `rate_limit_event` before its answer.
+    if there("rate"):
+        used = float(open(os.path.join(d, "rate")).read())
+        out({"type": "rate_limit_event", "rate_limit_info": {
+                "status": "allowed", "resetsAt": 1797678000, "rateLimitType": "seven_day",
+                "unifiedWindows": {"seven_day": {"utilization": used, "resetsAt": 1797678000,
+                                                 "status": "allowed"}}},
+             "session_id": s, "written_at": "2026-12-14T20:00:%02d.000Z" % n})
     tokens = int(open(os.path.join(d, "tokens")).read()) if there("tokens") else 10
     out({"type": "assistant", "parent_tool_use_id": None,
          "message": {"usage": {"input_tokens": tokens, "output_tokens": 0}}})
@@ -1093,4 +1102,98 @@ fn a_fed_claude_with_a_large_wake_splits_it_into_part_files_under_64k() {
         "wake part files must exist in {}",
         wake_dir.display()
     );
+}
+
+/// How many `rate_limit_event`s the fake has written to its report.
+fn rate_events(f: &Fixture, launched: &Launched) -> usize {
+    std::fs::read_to_string(f.spawn.launch.file(&launched.name, "report"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains("\"rate_limit_event\""))
+        .count()
+}
+
+fn wait_rate_events(f: &Fixture, launched: &Launched, count: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while rate_events(f, launched) < count {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no {count} rate events"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Goal 85c7eae5: a headless Claude's quota was recorded by nothing after
+/// the interactive status line retired. The feeder records the readings
+/// its run reports (`rate_limit_event`) as quota observations of the
+/// configured account: once per change, not once per event.
+#[test]
+fn a_fed_claude_records_its_rate_limit_readings_as_quota() {
+    let f = fixture();
+    std::fs::write(
+        f.directory.path().join("claude-account.sha256"),
+        "a1b2c3d4\n",
+    )
+    .unwrap();
+    let launched = fed_claude(&f, "quota-test");
+    let news = LiveNews::default();
+    let fake = FakeClaude::start(&f, &launched, &news, 100, |dir| {
+        std::fs::write(dir.join("rate"), "0.36").unwrap();
+    });
+    fake.wait_for(1);
+    wait_rate_events(&f, &launched, 1);
+    // The same reading a turn later: no new record.
+    news.push(byte_id(41), "News: the first message");
+    fake.wait_for(2);
+    wait_rate_events(&f, &launched, 2);
+    std::thread::sleep(Duration::from_millis(200));
+    std::fs::write(fake.dir.join("rate"), "0.29").unwrap();
+    news.push(byte_id(42), "News: the second message");
+    fake.wait_for(3);
+    wait_rate_events(&f, &launched, 3);
+    std::thread::sleep(Duration::from_millis(300));
+    let (end, _) = fake.finish();
+    assert_eq!(end, FeedEnd::Stopped);
+
+    let view = crate::quota::Quota::with_storage(f.storage.clone())
+        .show()
+        .unwrap();
+    assert_eq!(view.examined, 2, "one record per change: {:?}", view.groups);
+    assert_eq!(view.groups.len(), 1, "{:?}", view.groups);
+    let group = &view.groups[0];
+    assert_eq!(group.provider, crate::schemas::quota::PROVIDER_CLAUDE);
+    assert_eq!(group.account, "a1b2c3d4");
+    assert_eq!(group.window_secs, 604_800);
+    assert_eq!(group.used_percent, [29.0]);
+    assert_eq!(
+        group.resets_at,
+        [crate::quota::unix_to_tai_ns(1_797_678_000)]
+    );
+    // The event's own time, from the third turn's event.
+    assert_eq!(group.observed, crate::quota::unix_to_tai_ns(1_797_278_403));
+    assert_eq!(group.host, [crate::quota::local_host().unwrap()]);
+}
+
+/// Without the account file the feeder records nothing, rather than invent
+/// an account, and the feed goes on as before.
+#[test]
+fn a_fed_claude_without_an_account_records_no_quota() {
+    let f = fixture();
+    let launched = fed_claude(&f, "quota-none-test");
+    let news = LiveNews::default();
+    let fake = FakeClaude::start(&f, &launched, &news, 100, |dir| {
+        std::fs::write(dir.join("rate"), "0.36").unwrap();
+    });
+    fake.wait_for(1);
+    wait_rate_events(&f, &launched, 1);
+    news.push(byte_id(43), "News: still fed");
+    let texts = fake.wait_for(2);
+    assert!(texts[1].contains("still fed"), "{}", texts[1]);
+    let (end, _) = fake.finish();
+    assert_eq!(end, FeedEnd::Stopped);
+    let view = crate::quota::Quota::with_storage(f.storage.clone())
+        .show()
+        .unwrap();
+    assert_eq!(view.examined, 0, "{:?}", view.groups);
 }
