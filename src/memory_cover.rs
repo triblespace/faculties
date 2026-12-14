@@ -2556,6 +2556,12 @@ mod recall_lookup_tests {
             VisualImpressionDraft, VisualImpressionOrigin,
         };
         use crate::schemas::memory::{visual_impression, KIND_VISUAL_IMPRESSION_NVFP4};
+        use triblespace::core::repo::SnapshotSource;
+
+        let point = |seconds: f64| {
+            let epoch = Epoch::from_tai_seconds(seconds);
+            (epoch, epoch).try_to_inline().unwrap()
+        };
 
         let (text_frag, chunk_id) = chunk_fragment(ChunkDraft {
             content: ChunkDraftContent::Text("desk lamp on the left".into()),
