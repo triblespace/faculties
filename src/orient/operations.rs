@@ -8871,6 +8871,9 @@ mod tests {
                 .0;
             }
             pile.commit(people_source.source, signer, people).unwrap();
+            crate::storage::ensure_downstream(&mut pile, people_source.source, signer)
+                .await
+                .unwrap();
 
             let (mut wiki, signer_author) = knowledge_model::author_record(&signer.verifying_key());
             let (tag, cover_tag, _) = knowledge_model::tag_record("cover").unwrap();
@@ -9252,12 +9255,19 @@ mod tests {
             )
             .await
             .unwrap();
+            // Presentation writes land in the selected receipt root and, by
+            // the writer's own ensure, in that root's attached fact indexes.
             let snapshot = pile.snapshot().unwrap();
+            let receipt_views = [
+                receipts.handle(),
+                sources.presentations.succinct.handle(),
+                sources.presentations.rank9.handle(),
+            ];
             assert!(snapshot
                 .records()
                 .unwrap()
                 .map(Result::unwrap)
-                .all(|record| { record.collection() == receipts.handle() }));
+                .all(|record| receipt_views.contains(&record.collection())));
 
             let knowledge = OrientSource::open(
                 &routing,
@@ -9964,7 +9974,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_one_shot_sees_its_receipts_after_host_upkeep() {
+    fn a_fresh_one_shot_sees_its_receipts_through_the_stored_projection() {
         test_block_on(async {
             let fixture = TestPile::new();
             let reader = SigningKey::from_bytes(&[73; 32]);
@@ -9985,9 +9995,9 @@ mod tests {
                 .unwrap();
             assert_eq!(output, b"News: one delivery\n");
 
-            // A fresh one-shot sees the same signer-owned receipt descriptors.
-            // Ordinary observation reports the receipt pending until the host
-            // publishes its projection; observing itself publishes nothing.
+            // A fresh one-shot sees the same signer-owned receipt descriptors,
+            // and the receipt through their projection, which its writer
+            // ensured. Observing itself publishes nothing.
             let restarted = OrientSources::open(&test_storage(), &mut pile, &reader, false)
                 .await
                 .unwrap();
@@ -9995,11 +10005,11 @@ mod tests {
             assert_eq!(restarted.presentations.rank9, sources.presentations.rank9);
             let before = pile.snapshot().unwrap();
             let records: Vec<_> = before.records().unwrap().map(Result::unwrap).collect();
-            let unattached = observe_current_sources(&mut pile, &restarted).unwrap();
+            let observed = observe_current_sources(&mut pile, &restarted).unwrap();
             let mut attention = AttentionView::default();
             attention.insert(AttentionEvent::Message(event));
-            assert!(!attention
-                .pending(unattached.facts.presentations.view(), persona)
+            assert!(attention
+                .pending(observed.facts.presentations.view(), persona)
                 .is_empty());
             assert_eq!(
                 pile.snapshot()
@@ -12040,6 +12050,15 @@ mod tests {
                 pile.commit(sources.messages.source, &fixture.signer, fragment)
                     .unwrap();
             }
+            // Written as writers write: their derived views ensured.
+            for source in [sources.relations.source, sources.messages.source] {
+                test_block_on(crate::storage::ensure_downstream(
+                    &mut pile,
+                    source,
+                    &fixture.signer,
+                ))
+                .unwrap();
+            }
             // Long enough that the report is attempted (and deferred) before
             // the deadline: the deadline must end a pending backoff.
             let deadline =
@@ -12202,6 +12221,14 @@ mod tests {
         );
         pile.commit(sources.messages.source, &fixture.signer, fragment)
             .unwrap();
+        for source in [sources.relations.source, sources.messages.source] {
+            test_block_on(crate::storage::ensure_downstream(
+                &mut pile,
+                source,
+                &fixture.signer,
+            ))
+            .unwrap();
+        }
 
         let messages = sources.messages.source;
         let path = fixture.path.clone();
@@ -12224,6 +12251,10 @@ mod tests {
                     clock::point_now().unwrap(),
                 );
                 other.commit(messages, &signer, fragment).unwrap();
+                test_block_on(crate::storage::ensure_downstream(
+                    &mut other, messages, &signer,
+                ))
+                .unwrap();
                 other.close().unwrap();
                 second = Some(event);
             }
@@ -12426,8 +12457,9 @@ mod tests {
             owned + owned_done + shared + shared_done,
         )
         .unwrap();
-        // No fixture upkeep or daemon: the command must carry these raw
-        // Relations and Habit writes before it can decide what is due.
+        // The host's maintainer attaches these Relations and Habit writes;
+        // the command reads stored views only.
+        test_block_on(maintain_sources(&mut pile, &fixture.signer, &sources)).unwrap();
 
         // Both fell due before the watcher armed, and BOTH are reported: no
         // watcher observed either transition, so leaving the shared one to
@@ -12454,6 +12486,7 @@ mod tests {
         // held in this process to stay quiet.
         let (fresh, _) = habits::completion_fragment(owned_id, clock::point(now).unwrap()).unwrap();
         pile.commit(habit_source, &fixture.signer, fresh).unwrap();
+        test_block_on(maintain_sources(&mut pile, &fixture.signer, &sources)).unwrap();
         let rearmed = run_wait_for(
             &mut pile,
             &fixture,
@@ -12710,6 +12743,7 @@ mod tests {
         )
         .unwrap();
         store.commit(habits, &signer, fragment).unwrap();
+        crate::orient::owner_tests::ensured(&mut store, habits, &signer);
         store.close().unwrap();
     }
 

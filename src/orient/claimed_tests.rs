@@ -639,6 +639,7 @@ fn commit_cooling_habit(f: &Fixture, persona: Id) -> Id {
         crate::habits::completion_fragment(habit, crate::clock::point_now().unwrap()).unwrap();
     fragment += done;
     store.commit(habits, &signer, fragment).unwrap();
+    super::owner_tests::ensured(&mut store, habits, &signer);
     store.close().unwrap();
     habit
 }
@@ -769,6 +770,7 @@ fn two_occurrences_of_one_habit_settle_as_two() {
         let (done, _) =
             crate::habits::completion_fragment(habit, crate::clock::point_now().unwrap()).unwrap();
         store.commit(habits, &signer, done).unwrap();
+        super::owner_tests::ensured(&mut store, habits, &signer);
         store.close().unwrap();
     }
     let (second, accept) = owner

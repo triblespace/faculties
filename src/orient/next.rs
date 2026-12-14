@@ -778,6 +778,13 @@ mod tests {
                     },
                 )?;
                 store.commit(sources.relations.source, signer, person)?;
+                runtime
+                    .block_on(crate::storage::ensure_downstream(
+                        store,
+                        sources.relations.source,
+                        signer,
+                    ))
+                    .map(drop)?;
                 Ok(())
             })
             .unwrap();
@@ -1144,6 +1151,13 @@ mod tests {
                     },
                 )?;
                 store.commit(sources.relations.source, signer, person)?;
+                runtime
+                    .block_on(crate::storage::ensure_downstream(
+                        store,
+                        sources.relations.source,
+                        signer,
+                    ))
+                    .map(drop)?;
                 Ok(())
             })
             .unwrap();
@@ -1482,6 +1496,13 @@ mod tests {
                             },
                         )?;
                         store.commit(sources.relations.source, signer, fragment)?;
+                        runtime
+                            .block_on(crate::storage::ensure_downstream(
+                                store,
+                                sources.relations.source,
+                                signer,
+                            ))
+                            .map(drop)?;
                     }
                     let (fragment, event) = message::message_fragment(
                         sender,
@@ -1490,6 +1511,13 @@ mod tests {
                         clock::point_now()?,
                     );
                     store.commit(sources.messages.source, signer, fragment)?;
+                    runtime
+                        .block_on(crate::storage::ensure_downstream(
+                            store,
+                            sources.messages.source,
+                            signer,
+                        ))
+                        .map(drop)?;
                     Ok(event)
                 })
                 .unwrap();
@@ -1564,6 +1592,13 @@ mod tests {
                         clock::point_now()?,
                     )?;
                     store.commit(sources.goals.source, signer, fragment)?;
+                    runtime
+                        .block_on(crate::storage::ensure_downstream(
+                            store,
+                            sources.goals.source,
+                            signer,
+                        ))
+                        .map(drop)?;
                     Ok(goal)
                 })
                 .unwrap();
@@ -1838,6 +1873,13 @@ mod tests {
                     },
                 )?;
                 store.commit(sources.relations.source, signer, person)?;
+                runtime
+                    .block_on(crate::storage::ensure_downstream(
+                        store,
+                        sources.relations.source,
+                        signer,
+                    ))
+                    .map(drop)?;
                 Ok(())
             })
             .unwrap();

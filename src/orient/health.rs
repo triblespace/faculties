@@ -2447,6 +2447,13 @@ mod tests {
             self.maintain();
         }
 
+        /// A report that has arrived but that no maintainer has attached yet.
+        fn arrive(&mut self, facts: Fragment) {
+            self.store
+                .commit(self.sources.health.source, &self.signer, facts)
+                .unwrap();
+        }
+
         /// The host maintainer's pass, which a reader no longer does itself.
         fn maintain(&mut self) {
             self.sources
@@ -3932,7 +3939,7 @@ mod tests {
             .record(at(0.0), [condition(State::Current, false)])
             .unwrap();
         let first_id = first.root().unwrap();
-        f.publish(first);
+        f.arrive(first);
 
         let before = f.store.snapshot().unwrap();
         let ready = f.observe().unwrap();
@@ -4882,7 +4889,7 @@ mod tests {
             .record(at(2.0), [store_condition(State::Current, false)])
             .unwrap();
         let recovered_id = recovered.root().unwrap();
-        f.publish(recovered);
+        f.arrive(recovered);
         {
             let mut local = f.store.store();
             drop(pollster::block_on(local.maintain_attached(f.sources.latest, &f.signer)).unwrap());
@@ -5330,7 +5337,7 @@ mod tests {
                 .unwrap(),
         );
         let first = f.observe_at(at(1.0)).report();
-        f.publish(
+        f.arrive(
             recorder
                 .record(at(10.0), [condition(State::Current, false)])
                 .unwrap(),

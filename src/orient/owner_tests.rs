@@ -26,6 +26,21 @@ pub(crate) struct Fixture {
 
 pub(crate) const BODY: &str = "synthetic news for the whole crew";
 
+/// What a writer does after its commit (or the host's maintainer, for facts
+/// an older binary left raw): ensure the source's derived views, which is
+/// all an Orient reader reads.
+pub(crate) fn ensured<S>(
+    store: &mut S,
+    source: triblespace::core::collection::Collection<blobencodings::SimpleArchive>,
+    signer: &ed25519_dalek::SigningKey,
+) where
+    S: triblespace::core::repo::Store
+        + triblespace::core::repo::async_store::AsyncBlobStoreAcquire
+        + Send,
+{
+    pollster::block_on(storage::ensure_downstream(store, source, signer)).unwrap();
+}
+
 impl Fixture {
     /// Two recipients and one sender behind ONE signing key, as every zooid on
     /// sky shares one key today, and one group message that both may see.
@@ -82,6 +97,10 @@ impl Fixture {
             clock::point_now().unwrap(),
         );
         store.commit(messages, &signer, fragment).unwrap();
+        // Written as every writer writes: commit, then ensure the views.
+        for source in [people, messages] {
+            ensured(&mut store, source, &signer);
+        }
         store.close().unwrap();
         Self {
             dir,
@@ -128,6 +147,8 @@ impl Fixture {
             )
             .unwrap();
         store.commit(collection, &signer, fragment).unwrap();
+        // The host's maintainer attaches what an older writer left raw.
+        ensured(&mut store, collection, &signer);
         store.close().unwrap();
     }
 
@@ -142,6 +163,7 @@ impl Fixture {
         )
         .unwrap();
         store.commit(legacy, &signer, fragment).unwrap();
+        ensured(&mut store, legacy, &signer);
         store.close().unwrap();
     }
 
@@ -651,6 +673,7 @@ fn a_passive_owner_runs_no_habit_condition() {
         )
         .unwrap();
         store.commit(habits, &signer, fragment).unwrap();
+        ensured(&mut store, habits, &signer);
         store.close().unwrap();
     }
     let record = recording_callback(f.dir.path());
