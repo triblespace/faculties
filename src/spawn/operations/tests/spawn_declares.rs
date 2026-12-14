@@ -368,7 +368,11 @@ fn an_active_persona_becomes_a_zooid_under_its_own_name() {
     let error = format!(
         "{:#}",
         f.spawn
-            .spawn(&wish(Some("A rested one."), Some("rested-test"), PlaceWish::Here))
+            .spawn(&wish(
+                Some("A rested one."),
+                Some("rested-test"),
+                PlaceWish::Here
+            ))
             .unwrap_err()
     );
     assert!(error.contains("no zooid is named rested-test"), "{error}");
@@ -376,7 +380,11 @@ fn an_active_persona_becomes_a_zooid_under_its_own_name() {
     let error = format!(
         "{:#}",
         f.spawn
-            .spawn(&wish(Some("Spaced out."), Some("Window Test"), PlaceWish::Here))
+            .spawn(&wish(
+                Some("Spaced out."),
+                Some("Window Test"),
+                PlaceWish::Here
+            ))
             .unwrap_err()
     );
     assert!(error.contains("not a zooid name"), "{error}");
