@@ -447,7 +447,7 @@ impl HostedMcp {
                 self.program.display()
             );
         }
-        super::require_unit_safe("hosted MCP bridge", &self.program.display().to_string())?;
+        super::require_shell_path("hosted MCP bridge", &self.program.display().to_string())?;
         let loopback = self
             .url
             .strip_prefix("http://")
@@ -469,7 +469,7 @@ impl HostedMcp {
                 self.credential_dir.display()
             );
         }
-        super::require_unit_safe(
+        super::require_shell_path(
             "hosted MCP credential dir",
             &self.credential_dir.display().to_string(),
         )?;
@@ -4170,7 +4170,7 @@ impl Spawn {
                 Some(hosted) => {
                     let cred = hosted.credential_path(&name, run);
                     let cred_text = text(&cred);
-                    super::require_unit_safe("hosted MCP credential", &cred_text)?;
+                    super::require_shell_path("hosted MCP credential", &cred_text)?;
                     Some((text(&hosted.program), cred_text, hosted.url.clone()))
                 }
                 None => None,
