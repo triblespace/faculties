@@ -251,9 +251,9 @@ enum Command {
     /// brief it started with. Starts, stops and asks nothing: the way to
     /// change a resting zooid's brief, or to correct one before a host takes
     /// it up. `zooid spawn --name NAME --brief FILE` records the same
-    /// revision and then spawns. Only a zooid that was given its name takes
-    /// another brief: one named by its brief's hash, as every new zooid is,
-    /// takes none.
+    /// revision and then spawns. A zooid named by its first brief's hash
+    /// takes another brief like any other: the name claims nothing about its
+    /// brief now.
     /// When revisions recorded concurrently both stand, the one recorded
     /// latest is the brief now, and on equal times the larger brief hash.
     /// Recording the brief it already has writes nothing.

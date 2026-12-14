@@ -1,10 +1,10 @@
-//! A named zooid's brief, as part of what it is now: its lineage of briefs.
+//! A zooid's brief, as part of what it is now: its lineage of briefs.
 //!
 //! A zooid begins with a brief, and that first brief is its identity core
-//! ([`super::spawn_core`]): it stays the zooid's for good, and readable. A
-//! zooid named with `--name` can be given another brief later, as an ordinary
-//! step in its lineage (JP, 20 Nov: a zooid is defined by its current state
-//! and the lineage of its previous states, not by its initial setup). Each
+//! ([`super::spawn_core`]): it stays the zooid's for good, and readable. Any
+//! zooid can be given another brief later, as an ordinary step in its lineage
+//! (JP, 20 Nov: a zooid is defined by its current state and the lineage of
+//! its previous states, not by its initial setup). Each
 //! such step is a brief revision: its core holds the zooid, the brief and the
 //! revisions it follows, so recording the same brief again over the same
 //! heads names the same revision, and two writers who record different briefs
@@ -18,9 +18,10 @@
 //! head with no readable time sorts before any time. The next revision
 //! recorded here follows every head it saw, which joins them again.
 //!
-//! A zooid whose name is its brief's hash (two proquints, with or without a
-//! colony prefix) is named by that brief: another brief would be another
-//! zooid, so it takes none. A run keeps the brief it started with; the next
+//! That holds for a zooid whose name came from its first brief's hash (two
+//! proquints), as every new zooid's does: the name was where its first brief
+//! led, and claims nothing about its brief now. A run keeps the brief it
+//! started with; the next
 //! run of the zooid, by hand or by `zooid next-context`, starts from its
 //! brief now, and records which brief that was.
 
@@ -277,14 +278,6 @@ pub(super) fn briefed_view<R: BlobStoreGet + ?Sized>(
     }
 }
 
-/// Whether `name` is the name its first brief hashes to: that brief's two
-/// proquints, alone or after a colony prefix. Such a zooid is named by its
-/// brief and takes no other.
-pub fn named_by_brief(name: &str, first: TextHandle) -> bool {
-    let hashed = super::name_for(first);
-    name == hashed || name.ends_with(&format!("-{hashed}"))
-}
-
 /// What to record as a zooid's brief.
 #[derive(Clone, Debug)]
 pub struct BriefRequest {
@@ -331,11 +324,10 @@ impl Briefing {
 }
 
 impl Spawn {
-    /// `zooid brief`: record a new brief for a named zooid, following every
-    /// brief revision of it here. Starts, stops and asks nothing; its first
-    /// brief stays its identity and stays readable. A zooid named by its
-    /// brief's hash refuses. A brief that already is its brief now, with one
-    /// head or none, writes nothing.
+    /// `zooid brief`: record a new brief for a zooid, following every brief
+    /// revision of it here. Starts, stops and asks nothing; its first brief
+    /// stays its identity and stays readable. A brief that already is its
+    /// brief now, with one head or none, writes nothing.
     pub fn rebrief(&self, request: &BriefRequest) -> Result<Briefing> {
         let author =
             match Relations::with_storage(self.storage().clone()).person_state(&request.persona)? {
@@ -347,13 +339,6 @@ impl Spawn {
             bail!("the brief is empty");
         }
         let view = self.show(&request.name)?;
-        if named_by_brief(&view.name, view.brief) {
-            bail!(
-                "{} is named by its brief's hash: that brief is what it is, so it takes no other. \
-                 Spawn the new brief as its own zooid, or name one with --name",
-                view.name
-            );
-        }
         let handle = super::text_handle(&request.brief);
         if view.briefed.heads.len() <= 1 && view.briefed.current == handle {
             return Ok(Briefing {

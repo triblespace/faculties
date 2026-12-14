@@ -17661,31 +17661,48 @@ mod tests {
         );
     }
 
+    /// Every new zooid is named by its first brief's hash, and takes a brief
+    /// revision like any other: the name was where its first brief led and
+    /// claims nothing about its brief now (JP, 20 Nov: a zooid is its current
+    /// state and its lineage, not its initial setup).
     #[test]
-    fn a_zooid_named_by_its_brief_takes_no_other_brief() {
+    fn a_zooid_named_by_its_brief_takes_a_revision_and_stays_itself() {
         let f = fixture();
         let launched = f.spawn.run(&f.request("Hashed task.")).unwrap();
+        let hashed = super::super::name_for(super::super::text_handle("Hashed task."));
+        assert!(launched.name.ends_with(&hashed), "{}", launched.name);
         set_unit(&f, "inactive");
         f.settle(&launched.name, &launched).unwrap();
-        let error = rebrief(&f, &launched.name, "Hashed task, changed.").unwrap_err();
-        assert!(
-            format!("{error:#}").contains("named by its brief's hash"),
-            "{error:#}"
-        );
+        let briefing = rebrief(&f, &launched.name, "Hashed task, changed.").unwrap();
+        assert!(!briefing.already);
         let view = f.spawn.show(&launched.name).unwrap();
-        assert!(!view.briefed.changed());
-        assert!(view.briefed.heads.is_empty());
-        let hashed = super::super::text_handle("Hashed task.");
-        let proquints = super::super::name_for(hashed);
-        assert!(super::super::rebrief::named_by_brief(&proquints, hashed));
-        assert!(super::super::rebrief::named_by_brief(
-            &format!("aurora-{proquints}"),
-            hashed
-        ));
-        assert!(!super::super::rebrief::named_by_brief(
-            "resident-test",
-            hashed
-        ));
+        assert_eq!(view.id, launched.spawn, "the same zooid");
+        assert_eq!(view.name, launched.name, "its name stays");
+        assert_eq!(view.brief, super::super::text_handle("Hashed task."));
+        assert_eq!(
+            view.briefed.current_text.as_deref(),
+            Some("Hashed task, changed.")
+        );
+        // Its next run by name starts from the brief now, as the same zooid;
+        // its first brief no longer starts it.
+        let started = f.launcher.started.lock().unwrap().len();
+        let error = f
+            .spawn
+            .run(&f.request_named("Hashed task.", &launched.name))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("brief is now"), "{error:#}");
+        assert_eq!(f.launcher.started.lock().unwrap().len(), started);
+        let again = f
+            .spawn
+            .run(&f.request_named("Hashed task, changed.", &launched.name))
+            .unwrap();
+        assert_eq!(again.spawn, launched.spawn);
+        assert_eq!(again.name, launched.name);
+        assert_eq!(
+            again.brief,
+            super::super::text_handle("Hashed task, changed.")
+        );
+        assert_eq!(f.spawn.list().unwrap().len(), 1, "no second zooid");
     }
 
     #[test]

@@ -9,7 +9,9 @@ All notable changes to this project will be documented in this file.
   tool's `name` address a zooid that exists: re-declaring, moving, a new
   brief, slots and occurrences work as before. A name no zooid holds is
   refused and nothing is written. `zooid goal` and `zooid_goal` take no name:
-  a goal's zooid is a new zooid.
+  a goal's zooid is a new zooid. Any zooid now takes a brief revision
+  (`zooid brief`, or a spawn by name with another brief), including one named
+  by its first brief's hash: the name claims nothing about its brief now.
 
 - `knowledge create`, `edit`, `import` and plans write `#link("wiki:…")` as
   `#link("knowledge:…")`. Labels, bare mentions and raw text keep their bytes,
