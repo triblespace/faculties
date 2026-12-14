@@ -299,6 +299,8 @@ impl AsyncBlobStoreAcquire for BorrowedStore {
         borrow(
             &self.storage,
             &mut checked,
+            self.host,
+            &self.signer,
             &self.control(),
             |store, _, _| Ok(store.explain_miss(handle)),
         )
