@@ -456,7 +456,7 @@ fn spawn_settles_an_adapter_refusal_as_a_failed_run_without_a_message() {
         model: "fake-model".to_owned(),
         codex: PathBuf::from("/fake/codex"),
         codex_model: None,
-        codex_auth: None,
+        codex_auth: Vec::new(),
         vibe: PathBuf::from("/fake/vibe"),
         mistral_model: "fake-mistral".to_owned(),
         mistral_key_secret: "00000000000000000000000000000000".to_owned(),
@@ -1459,7 +1459,7 @@ impl LocalSpawn {
             model: "fake-model".to_owned(),
             codex: PathBuf::from("/fake/codex"),
             codex_model: None,
-            codex_auth: None,
+            codex_auth: Vec::new(),
             vibe: PathBuf::from("/fake/vibe"),
             mistral_model: "fake-mistral".to_owned(),
             mistral_key_secret: "00000000000000000000000000000000".to_owned(),
@@ -1588,6 +1588,7 @@ impl LocalSpawn {
                     first_only: false,
                     occurrence: None,
                     provider_switch: None,
+                    account: None,
                 },
             ))
             .unwrap()
