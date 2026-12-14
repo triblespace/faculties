@@ -70,11 +70,23 @@ pub trait Faculty {
     fn prepare_host_input(&self, _name: &str, _arguments: Bytes) -> Result<Option<HostInput<'_>>> {
         Ok(None)
     }
+    /// Optional non-blocking pre-admission wait for a serialized HTTP owner
+    /// (for example, awaiting a Tier-2 immune review decision). Only `wait`
+    /// runs off the worker thread; `finish` runs back on the worker thread
+    /// only if `wait` returns `Ok(())` and the session/grant is still valid.
+    fn prepare_pending(&self, _name: &str, _arguments: Bytes) -> Result<Option<PendingWork<'_>>> {
+        Ok(None)
+    }
 }
 
 pub struct HostInput<'a> {
     pub path: String,
     pub finish: Box<dyn FnOnce(Bytes, &mut Out<'_>) -> Result<()> + 'a>,
+}
+
+pub struct PendingWork<'a> {
+    pub wait: Box<dyn FnOnce(&AtomicBool) -> Result<()> + Send>,
+    pub finish: Box<dyn FnOnce(&mut Out<'_>) -> Result<()> + 'a>,
 }
 
 impl<T: Faculty + ?Sized> Faculty for Arc<T> {
@@ -89,6 +101,9 @@ impl<T: Faculty + ?Sized> Faculty for Arc<T> {
     }
     fn prepare_host_input(&self, name: &str, arguments: Bytes) -> Result<Option<HostInput<'_>>> {
         (**self).prepare_host_input(name, arguments)
+    }
+    fn prepare_pending(&self, name: &str, arguments: Bytes) -> Result<Option<PendingWork<'_>>> {
+        (**self).prepare_pending(name, arguments)
     }
 }
 
@@ -172,7 +187,12 @@ impl Call {
         Self::reply(self.limits, &self.id, self.budget, result)
     }
 
-    fn reply(limits: Limits, id: &str, budget: usize, result: Result<NativeResult>) -> Result<String> {
+    fn reply(
+        limits: Limits,
+        id: &str,
+        budget: usize,
+        result: Result<NativeResult>,
+    ) -> Result<String> {
         match encode_native(result, budget) {
             Ok(result) => result_response(limits, id, &result),
             Err(error) => error_response(limits, id, error.code, &error.message),
@@ -644,8 +664,7 @@ fn encode_native(
     result: Result<NativeResult>,
     budget: usize,
 ) -> std::result::Result<String, RpcError> {
-    let result = result
-        .map_err(|error| RpcError::params(&brief(&error)))?;
+    let result = result.map_err(|error| RpcError::params(&brief(&error)))?;
     let content = result
         .parts
         .into_iter()

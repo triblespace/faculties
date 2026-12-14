@@ -12,6 +12,10 @@ use super::*;
 use crate::schemas::orient::{
     KIND_NEWS_PATH_BEAT, KIND_NEWS_PATH_DELIVERED, KIND_NEWS_PATH_EXIT, KIND_NEWS_PATH_RETRY,
 };
+use crate::schemas::spawn::{
+    spawn as spawn_attrs, DEFAULT_SCOPE_ID as SPAWN_SCOPE_ID, KIND_DECLARATION,
+    KIND_RUN as SPAWN_KIND_RUN, PLACE_AT_REST,
+};
 use crate::schemas::swarm_health::{self as schema, attrs};
 use std::sync::{Arc, Mutex};
 use triblespace::core::collection::descriptor;
@@ -23,6 +27,10 @@ pub(super) struct HealthSources {
     health: OrientSource,
     latest: Collection<LwwRegisterBlob>,
     relations: OrientSource,
+    /// Spawn's declarations, read only to tell a news path whose zooid is at
+    /// rest from one that went quiet. A source that would not open is kept as
+    /// its error: every news-path alert then says rest is unknown.
+    spawn: std::result::Result<OrientSource, String>,
     service_events: Option<OrientSource>,
     pub(super) presentations: ReceiptSource,
     max_age: Duration,
@@ -52,6 +60,10 @@ impl HealthSources {
         .await?;
         let relations =
             OrientSource::open(routing, pile, signer, RELATIONS_SCOPE_ID, "Relations").await?;
+        // The same Succinct and Rank9 projections Spawn's own reader attaches.
+        let spawn = OrientSource::open(routing, pile, signer, SPAWN_SCOPE_ID, "Spawn")
+            .await
+            .map_err(|error| format!("{error:#}"));
         let presentations = ReceiptSource::open(routing, pile, signer).await?;
         let latest = pile.with_local(|local| {
             Ok(local.attach(
@@ -63,6 +75,7 @@ impl HealthSources {
             health,
             latest,
             relations,
+            spawn,
             service_events: None,
             presentations,
             max_age,
@@ -110,6 +123,16 @@ impl HealthSources {
                 crate::storage::tolerate_own_lag(
                     local.maintain_attached(self.latest, signer).await,
                 )?;
+                // Best effort, as the node's pass: a Spawn foundation it cannot
+                // attach stays unread, and the read says rest is unknown.
+                if let Ok(spawn) = &self.spawn {
+                    let _ = crate::storage::tolerate_own_lag(
+                        local.maintain_attached(spawn.succinct, signer).await,
+                    );
+                    let _ = crate::storage::tolerate_own_lag(
+                        local.maintain_attached(spawn.rank9, signer).await,
+                    );
+                }
                 self.presentations.maintain(local, signer).await
             })
         })
@@ -140,6 +163,8 @@ impl HealthSources {
             .service_events
             .map(|source| source.observe(&snapshot))
             .transpose()?;
+        // Resident only, like the passive render: rest is read as it is here.
+        let spawn = spawn_read(&self.spawn, &snapshot);
         let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
             let reader = crate::storage::AcquiringReader::with_handle(snapshot.clone(), runtime);
@@ -194,6 +219,7 @@ impl HealthSources {
                 latest,
                 latest_collection: latest_collection.into_frozen(),
                 relations,
+                spawn,
                 // Show presents this dashboard regardless of old receipts.
                 // Do not fetch historical receipt bytes it never consults.
                 presentations: ReceiptObservation {
@@ -393,6 +419,7 @@ impl HealthSources {
         })?;
         let latest = trace_refresh_call("Swarm health latest", "query", || latest_index.query())?;
         let relations = self.relations.observe(&snapshot)?;
+        let spawn = spawn_read(&self.spawn, &snapshot);
         let presentations = self.presentations.observe(&snapshot)?;
         let service_events = self
             .service_events
@@ -405,12 +432,39 @@ impl HealthSources {
             latest,
             latest_collection,
             relations,
+            spawn,
             presentations,
             max_age: self.max_age,
             service_events,
             notes: Vec::new(),
         })
     }
+}
+
+/// Spawn's declarations as one health observation read them.
+struct SpawnRead {
+    fact: OrientFact,
+    /// Foundations the read could not include: while any are, what was read
+    /// cannot say a zooid is at rest.
+    unread: usize,
+}
+
+/// Read Spawn resident-only from the observation's own snapshot. Never an
+/// error for health: a failed read is kept, and rest reads as unknown.
+fn spawn_read(
+    source: &std::result::Result<OrientSource, String>,
+    snapshot: &FacultySnapshot,
+) -> std::result::Result<SpawnRead, String> {
+    let source = source.as_ref().map_err(Clone::clone)?;
+    let read = || -> Result<SpawnRead> {
+        let collection = snapshot.attached(source.rank9)?;
+        let (view, unread) = crate::storage::attached_facts_read(&collection)?.into_parts();
+        Ok(SpawnRead {
+            fact: OrientFact { collection, view },
+            unread: unread.len(),
+        })
+    };
+    read().map_err(|error| format!("{error:#}"))
 }
 
 /// Writer cadence of a continuous observer's news-path beat (writer policy).
@@ -928,6 +982,7 @@ fn render_news_paths(
     facts: &FactArchive,
     latest: &LwwQuery,
     people: &FactArchive,
+    spawn: std::result::Result<(&FactArchive, usize), &String>,
     snapshot: &impl BlobStoreGet,
     now: Epoch,
     detail: Detail,
@@ -957,6 +1012,18 @@ fn render_news_paths(
             continue;
         }
         let label = person_label(people, snapshot, window);
+        // A news path only falls silent while its zooid is meant to live.
+        let unknown = match rest(spawn, window, created.1) {
+            Rest::At(declaration) => {
+                lines.push(format!(
+                    "{label}: at rest (declaration [{}]), so no beat is expected",
+                    fmt_id(declaration)
+                ));
+                continue;
+            }
+            Rest::Placed => String::new(),
+            Rest::Unknown(why) => format!(" Whether it is at rest is unknown: {why}."),
+        };
         if exit {
             let reason = exit_reason(facts, snapshot, record);
             let exited = format!("exited at {}: {reason}", utc(created.1));
@@ -965,12 +1032,12 @@ fn render_news_paths(
                 event: record,
                 window,
                 detail: format!(
-                    "news path of {label} {exited}. Nothing restarts it automatically."
+                    "news path of {label} {exited}. Nothing restarts it automatically.{unknown}"
                 ),
             });
             escalate(report, window, record, created.1, now, || {
                 format!(
-                    "news path of {label} still exited after {}: {exited}. Nothing restarts it automatically.",
+                    "news path of {label} still exited after {}: {exited}. Nothing restarts it automatically.{unknown}",
                     escalation_span()
                 )
             });
@@ -997,7 +1064,7 @@ fn render_news_paths(
                         next,
                     };
                     overdue(
-                        report, &mut lines, facts, snapshot, &label, window, silence, now,
+                        report, &mut lines, facts, snapshot, &label, window, silence, now, &unknown,
                     );
                 }
                 _ => {
@@ -1028,13 +1095,13 @@ fn render_news_paths(
                 event: follow_up(NEWS_PATH_SILENCE, record),
                 window,
                 detail: format!(
-                    "news path of {label} has not beaten since {} ({age} ago); that window may not be hearing news. Nothing restarts it automatically.",
+                    "news path of {label} has not beaten since {} ({age} ago); that window may not be hearing news. Nothing restarts it automatically.{unknown}",
                     utc(created.1)
                 ),
             });
             escalate(report, window, record, created.1, now, || {
                 format!(
-                    "news path of {label} still silent after {}: has not beaten since {} ({age} ago). Nothing restarts it automatically.",
+                    "news path of {label} still silent after {}: has not beaten since {} ({age} ago). Nothing restarts it automatically.{unknown}",
                     escalation_span(),
                     utc(created.1)
                 )
@@ -1120,6 +1187,86 @@ fn render_news_paths(
     }
 }
 
+/// Whether a window's zooid is meant to be living, as Spawn declares it.
+enum Rest {
+    /// At rest: this declaration says so.
+    At(Id),
+    /// Placed somewhere, or not a spawned zooid at all: alert as ever.
+    Placed,
+    /// Spawn could not be read whole: alert, and say why rest is unknown.
+    Unknown(String),
+}
+
+/// Whether `persona`'s zooid rests, for its latest news-path record made at
+/// `record_at`. The persona is joined to its zooid by the runs that ran as
+/// it; the zooid's heads ([`crate::spawn::declaration::heads`]) are what it
+/// declares now. It rests when every zooid that ran as the persona does:
+/// every head is at rest, or a rest was declared at or after the record, so
+/// the record speaks of a context that rest ended and a placement since
+/// has not beaten yet. An incomplete read never says "at rest".
+fn rest(
+    spawn: std::result::Result<(&FactArchive, usize), &String>,
+    persona: Id,
+    record_at: Epoch,
+) -> Rest {
+    let (facts, unread) = match spawn {
+        Ok(read) => read,
+        Err(error) => return Rest::Unknown(format!("Spawn could not be read ({error})")),
+    };
+    if unread > 0 {
+        return Rest::Unknown(format!("{unread} Spawn foundation(s) not read yet"));
+    }
+    let only_at_rest = |declaration: Id| {
+        let places: Vec<Id> = find!(
+            place: Id,
+            pattern!(facts, [{ declaration @ spawn_attrs::place: ?place }])
+        )
+        .collect();
+        places == [PLACE_AT_REST]
+            && find!(
+                host: crate::spawn::HostKey,
+                pattern!(facts, [{ declaration @ spawn_attrs::host: ?host }])
+            )
+            .next()
+            .is_none()
+    };
+    let zooids: BTreeSet<Id> = find!(
+        zooid: Id,
+        pattern!(facts, [{ _?run @
+            metadata::tag: &SPAWN_KIND_RUN,
+            spawn_attrs::persona: &persona,
+            spawn_attrs::of: ?zooid,
+        }])
+    )
+    .collect();
+    let mut rests = Vec::new();
+    for zooid in zooids {
+        let heads = crate::spawn::declaration::heads(facts, zooid);
+        let standing = (!heads.is_empty() && heads.iter().all(|head| only_at_rest(*head)))
+            .then(|| heads.iter().max().copied())
+            .flatten();
+        let since_record = || {
+            find!(
+                (declaration: Id, at: (Epoch, Epoch)),
+                pattern!(facts, [{ ?declaration @
+                    metadata::tag: &KIND_DECLARATION,
+                    spawn_attrs::zooid: &zooid,
+                    spawn_attrs::place: &PLACE_AT_REST,
+                    metadata::created_at: ?at,
+                }])
+            )
+            .filter(|(_, at)| at.0 >= record_at)
+            .max_by_key(|(declaration, at)| (at.0, *declaration))
+            .map(|(declaration, _)| declaration)
+        };
+        match standing.or_else(since_record) {
+            Some(declaration) => rests.push(declaration),
+            None => return Rest::Placed,
+        }
+    }
+    rests.into_iter().max().map_or(Rest::Placed, Rest::At)
+}
+
 /// Say one deferred attempt: since when, which attempt, why, and when next.
 /// The dashboard line follows the attempt; the attention events are the
 /// stretch's.
@@ -1185,6 +1332,7 @@ fn overdue(
     window: Id,
     silence: Silence,
     now: Epoch,
+    unknown: &str,
 ) {
     let key = |at: Epoch| at.to_tai_duration().total_nanoseconds();
     let Silence {
@@ -1205,7 +1353,7 @@ fn overdue(
         event: follow_up(NEWS_PATH_OVERDUE, retry),
         window,
         detail: format!(
-            "news path of {label} has not beaten, and no retry since {} ({age} ago): the next try due at {} has not been observed, after delivery degraded {summary}; that window may not be hearing news. Nothing restarts it automatically.",
+            "news path of {label} has not beaten, and no retry since {} ({age} ago): the next try due at {} has not been observed, after delivery degraded {summary}; that window may not be hearing news. Nothing restarts it automatically.{unknown}",
             utc(created),
             utc(next)
         ),
@@ -1214,7 +1362,7 @@ fn overdue(
     if let Some(since) = since {
         escalate(report, window, episode, since, now, || {
             format!(
-                "news path of {label} still silent after {}: no beat, and no retry since {} (delivery degraded {summary}). Nothing restarts it automatically.",
+                "news path of {label} still silent after {}: no beat, and no retry since {} (delivery degraded {summary}). Nothing restarts it automatically.{unknown}",
                 escalation_span(),
                 utc(created)
             )
@@ -1374,6 +1522,9 @@ pub(super) struct HealthObservation {
     latest: LwwQuery,
     latest_collection: AttachedSnapshot<FacultySnapshot, LwwRegisterBlob>,
     relations: OrientFact,
+    /// Spawn's declarations with how many foundations the read left out, or
+    /// why there was nothing to read.
+    spawn: std::result::Result<SpawnRead, String>,
     presentations: ReceiptObservation,
     max_age: Duration,
     service_events: Option<OrientFact>,
@@ -1438,6 +1589,7 @@ impl HealthObservation {
             .as_ref()
             .map(|source| source.view.clone());
         let people = self.relations.view.clone();
+        let spawn = self.spawn_view();
         tokio::task::spawn_blocking(move || {
             let reader = crate::storage::AcquiringReader::with_handle(snapshot.clone(), runtime);
             let mut report = trace_refresh_call("Swarm health", "render dashboard", || {
@@ -1460,6 +1612,7 @@ impl HealthObservation {
                 &facts,
                 &latest,
                 &people,
+                spawn.as_ref().map(|(facts, unread)| (facts, *unread)),
                 &snapshot,
                 now,
                 Detail::Full,
@@ -1485,6 +1638,10 @@ impl HealthObservation {
         self.facts.is_current(snapshot)
             && self.latest_collection.is_current(snapshot)
             && self.relations.is_current(snapshot)
+            && self
+                .spawn
+                .as_ref()
+                .map_or(true, |spawn| spawn.fact.is_current(snapshot))
             && self.presentations.is_current(snapshot)
             && self
                 .service_events
@@ -1538,16 +1695,25 @@ impl HealthObservation {
                 detail == Detail::Full,
             );
         }
+        let spawn = self.spawn_view();
         render_news_paths(
             &mut report,
             self.facts.view(),
             &self.latest,
             self.relations.view(),
+            spawn.as_ref().map(|(facts, unread)| (facts, *unread)),
             &self.snapshot,
             self.evaluated_at,
             detail,
         );
         report
+    }
+
+    fn spawn_view(&self) -> std::result::Result<(FactArchive, usize), String> {
+        self.spawn
+            .as_ref()
+            .map(|spawn| (spawn.fact.view.clone(), spawn.unread))
+            .map_err(Clone::clone)
     }
 
     pub(super) fn persona(&self, input: &str) -> Result<Id> {
@@ -3363,6 +3529,185 @@ mod tests {
         present(&mut f, vec![event]);
 
         assert!(quiet(&f.observe_at(at(120.0 * MIN)), reader), "said once");
+    }
+
+    // Spawn records as Spawn writes them, built here so the reader is checked
+    // independently: a run joins the window's persona to its zooid, and a
+    // declaration places the zooid (any host here) or puts it at rest.
+    fn spawn_run(persona: Id, zooid: Id) -> Fragment {
+        use crate::schemas::spawn::{spawn as spawn_attrs, KIND_RUN};
+        entity! {
+            metadata::tag: &KIND_RUN,
+            spawn_attrs::of: &zooid,
+            spawn_attrs::persona: &persona,
+        }
+    }
+
+    fn spawn_declaration(zooid: Id, rest: bool, follows: &[Id], created: Epoch) -> (Fragment, Id) {
+        use crate::schemas::spawn::{
+            spawn as spawn_attrs, KIND_DECLARATION, PLACE_ANY_HOST, PLACE_AT_REST,
+        };
+        let place = if rest { PLACE_AT_REST } else { PLACE_ANY_HOST };
+        let follows = follows.to_vec();
+        let fragment = entity! {
+            metadata::tag: &KIND_DECLARATION,
+            spawn_attrs::zooid: &zooid,
+            spawn_attrs::place: &place,
+            spawn_attrs::follows*: follows,
+            metadata::created_at: clock::point(created).unwrap(),
+        };
+        let id = fragment.root().unwrap();
+        (fragment, id)
+    }
+
+    impl Fixture {
+        fn publish_spawn(&mut self, facts: Fragment) {
+            let source = self
+                .sources
+                .spawn
+                .as_ref()
+                .expect("the fixture's Spawn source opens")
+                .source;
+            self.store.commit(source, &self.signer, facts).unwrap();
+        }
+
+        /// A window whose zooid was placed at `placed` and beat at `beat`.
+        fn spawned_window(&mut self, placed: Epoch, beat: Epoch) -> (Id, Id, Id) {
+            let window = *fucid();
+            let zooid = *fucid();
+            self.publish_spawn(spawn_run(window, zooid));
+            let (declaration, declared) = spawn_declaration(zooid, false, &[], placed);
+            self.publish_spawn(declaration);
+            self.publish(path_beat(window, *fucid(), beat));
+            (window, zooid, declared)
+        }
+    }
+
+    #[test]
+    fn a_zooid_at_rest_is_not_silent_at_either_threshold() {
+        let mut f = Fixture::new();
+        let reader = *fucid();
+        let (_, zooid, placed) = f.spawned_window(at(-60.0), at(0.0));
+        // A clean despawn a minute after the last beat, as on 13 Dec.
+        let (rest, rest_id) = spawn_declaration(zooid, true, &[placed], at(60.0));
+        f.publish_spawn(rest);
+
+        let first = f.observe_at(at(21.0 * MIN));
+        assert!(quiet(&first, reader), "no silence for a zooid at rest");
+        let dashboard = first.report().text;
+        assert!(dashboard.contains("at rest"), "{dashboard}");
+        assert!(
+            dashboard.contains(&fmt_id(rest_id).to_string()),
+            "{dashboard}"
+        );
+        assert!(
+            quiet(&f.observe_at(at(61.0 * MIN)), reader),
+            "no 60-minute follow-up for a zooid at rest"
+        );
+    }
+
+    #[test]
+    fn a_zooid_at_rest_is_not_reported_exited() {
+        let mut f = Fixture::new();
+        let reader = *fucid();
+        let window = *fucid();
+        let zooid = *fucid();
+        f.publish_spawn(spawn_run(window, zooid));
+        let (placed, placed_id) = spawn_declaration(zooid, false, &[], at(-60.0));
+        f.publish_spawn(placed);
+        let reason = f
+            .store
+            .put::<blobencodings::UTF8String, _>("stdin closed".to_owned())
+            .unwrap();
+        f.publish(path_exit(window, *fucid(), at(30.0), reason));
+        let (rest, _) = spawn_declaration(zooid, true, &[placed_id], at(20.0));
+        f.publish_spawn(rest);
+
+        assert!(
+            quiet(&f.observe_at(at(MIN)), reader),
+            "no exit for a zooid at rest"
+        );
+        assert!(
+            quiet(&f.observe_at(at(61.0 * MIN)), reader),
+            "nor its follow-up"
+        );
+    }
+
+    #[test]
+    fn a_live_zooid_with_an_old_beat_still_alerts_at_both_thresholds() {
+        let mut f = Fixture::new();
+        let reader = *fucid();
+        f.spawned_window(at(-60.0), at(0.0));
+
+        let first = f.observe_at(at(21.0 * MIN));
+        let (text, event) = only_news(&first, reader);
+        assert!(text.contains("has not beaten"), "{text}");
+        assert!(!text.contains("unknown"), "{text}");
+        present(&mut f, vec![event]);
+
+        let hour = f.observe_at(at(61.0 * MIN));
+        let (text, _) = only_news(&hour, reader);
+        assert!(text.contains("still silent after 60 min"), "{text}");
+    }
+
+    #[test]
+    fn a_zooid_placed_again_after_a_rest_alerts_once_its_new_beat_is_stale() {
+        let mut f = Fixture::new();
+        let reader = *fucid();
+        let (window, zooid, placed) = f.spawned_window(at(-60.0), at(0.0));
+        let (rest, rest_id) = spawn_declaration(zooid, true, &[placed], at(60.0));
+        f.publish_spawn(rest);
+        let (again, _) = spawn_declaration(zooid, false, &[rest_id], at(30.0 * MIN));
+        f.publish_spawn(again);
+
+        // Placed again, not yet beating: the old beat speaks of the context
+        // that the rest ended, not of this one.
+        assert!(
+            quiet(&f.observe_at(at(31.0 * MIN)), reader),
+            "a beat from before the rest is not this placement's silence"
+        );
+
+        f.publish(path_beat(window, *fucid(), at(32.0 * MIN)));
+        assert!(quiet(&f.observe_at(at(40.0 * MIN)), reader), "a fresh beat");
+
+        let stale = f.observe_at(at(53.0 * MIN));
+        let (text, event) = only_news(&stale, reader);
+        assert!(text.contains("has not beaten"), "{text}");
+        present(&mut f, vec![event]);
+        let hour = f.observe_at(at(93.0 * MIN));
+        let (text, _) = only_news(&hour, reader);
+        assert!(text.contains("still silent after 60 min"), "{text}");
+    }
+
+    #[test]
+    fn an_unread_spawn_foundation_alerts_and_says_rest_is_unknown() {
+        let mut f = Fixture::new();
+        let reader = *fucid();
+        let (_, zooid, placed) = f.spawned_window(at(-60.0), at(0.0));
+        // The rest is in a commit whose bytes have not arrived: what was read
+        // cannot say the zooid is at rest, and must not stay quiet.
+        let (rest, _) = spawn_declaration(zooid, true, &[placed], at(60.0));
+        let blob = <TribleSet as triblespace::core::blob::IntoBlob<SimpleArchive>>::to_blob(
+            rest.facts().clone(),
+        );
+        let source = f.sources.spawn.as_ref().unwrap().source;
+        let commit = CollectionCommit::sign(
+            &f.signer,
+            source.handle(),
+            inlineencodings::Handle::<SimpleArchive>::to_hash(blob.get_handle()),
+            empty_metadata_handle(),
+        );
+        f.store.insert(CollectionRecord::Commit(commit)).unwrap();
+
+        let first = f.observe_at(at(21.0 * MIN));
+        let (text, event) = only_news(&first, reader);
+        assert!(text.contains("has not beaten"), "{text}");
+        assert!(text.contains("at rest is unknown"), "{text}");
+        present(&mut f, vec![event]);
+        let hour = f.observe_at(at(61.0 * MIN));
+        let (text, _) = only_news(&hour, reader);
+        assert!(text.contains("still silent after 60 min"), "{text}");
+        assert!(text.contains("at rest is unknown"), "{text}");
     }
 
     #[test]
