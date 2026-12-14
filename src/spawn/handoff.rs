@@ -1,8 +1,9 @@
 //! Spawn's side of a node delivery binding: the transport adapter between
-//! the node's claimed delivery and a fed agent that can take input only
-//! between its turns (the feeder, on its stdin) or, for agy, before its next
-//! model call (the PreInvocation hook). The agent is agy or Claude
-//! ([`Transcripts`]); each is judged by its own record only.
+//! the node's claimed delivery and a fed agent that takes input on its stdin
+//! from its feeder (agy between its turns, Claude and Codex mid-turn too) or,
+//! for agy, before its next model call (the PreInvocation hook). The agent
+//! is agy, Claude or Codex ([`Transcripts`]); each is judged by its own
+//! record only.
 //!
 //! The node owns the queue and the claims. This adapter holds at most one
 //! offer per zooid in a private sidecar beside the zooid's other state, and
@@ -509,8 +510,11 @@ impl Handoff {
         self.hand_off_recording(run, Path::Stdin, Some(from), true, write)
     }
 
-    /// Codex can consume an input during its active turn. This uses the
-    /// same durable Handing intent without claiming that the turn is idle.
+    /// Codex and Claude can consume an input during their active turn: Codex
+    /// steers it into the turn, and Claude's CLI gives it to the model once
+    /// the running tool ends, as a `queued_command` attachment
+    /// ([`super::claude_feed::taken_in`]). This uses the same durable Handing
+    /// intent without claiming that the turn is idle.
     pub(crate) fn steer_from(
         &self,
         run: Id,

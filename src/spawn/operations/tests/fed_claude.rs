@@ -973,12 +973,13 @@ fn a_claimed_fed_claude_takes_an_offer_mid_turn_and_it_settles_once() {
     );
     let texts = fake.wait_for(3);
     assert_eq!(texts[2], second.presented("News: a second line.\n"));
-    until_status(&second, "accepted");
+    let settled = until_status(&second, "accepted");
     let (end, status) = fake.finish();
     assert_eq!(end, FeedEnd::Stopped);
     assert!(status.success());
     assert_eq!(custody(&f, &launched), None);
-    assert_eq!(node.lookup(true), accepted);
+    // The slot holds the newest offer; its run fenced, it stays settled.
+    assert_eq!(second.lookup(true), settled);
 }
 
 /// An offer written mid-turn while the turn's last call runs is not taken

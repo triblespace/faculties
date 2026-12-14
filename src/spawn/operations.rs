@@ -2354,6 +2354,11 @@ struct ClaudeFeed {
     /// The report's length when the last event was written: a turn that
     /// event began has ended once a `result` starts at or after it.
     written_at: u64,
+    /// The last event went in mid-turn, and the session's transcript does
+    /// not show it taken in yet: the CLI holds it queued, and may make it
+    /// the next turn, so the result that follows the write is no turn's end
+    /// for it ([`super::claude_feed::taken_in`]). A claimed feeder's only.
+    steered: bool,
     /// The held offer's lack of evidence was told once.
     told_held: Option<String>,
     /// Which of the report's quota readings were recorded.
@@ -6326,6 +6331,7 @@ impl Spawn {
                 ),
                 session,
                 written_at: 0,
+                steered: false,
                 told_held: None,
                 quota: Default::default(),
             }
@@ -6739,11 +6745,16 @@ impl Spawn {
     /// feeder reads no news and settles nothing. Its turns are read from its
     /// report, and the sidecar is stamped idle or not from them, since a fed
     /// Claude has no Stop hook. Between turns, a failed turn or a context
-    /// past its share ends the feeder, as unclaimed. Otherwise the offer
-    /// prepared for the run, if any, goes in as one event, with where its
-    /// session's transcript stood just before: one in flight at a time, as
-    /// the sidecar holds one. `Some` is the feeder's end; the caller ends
-    /// the run's custody.
+    /// past its share ends the feeder, as unclaimed. The offer prepared for
+    /// the run, if any, goes in as one event, with where its session's
+    /// transcript stood just before: one in flight at a time, as the sidecar
+    /// holds one. It goes in mid-turn too ([`super::handoff::Handoff::steer_from`]):
+    /// the CLI gives it to the model once the running tool ends, between two
+    /// steps, and never cuts into one (goal 9757224f; JP, 14 Dec: hear news
+    /// as the old windows did, "only if that method doesn't interrupt your
+    /// thinking"). One the CLI still holds queued is no turn ended, whatever
+    /// result follows its write ([`ClaudeFeed::steered`]). `Some` is the
+    /// feeder's end; the caller ends the run's custody.
     fn feed_claimed_claude(
         &self,
         request: &FeedRequest,
@@ -6759,22 +6770,23 @@ impl Spawn {
                 return None;
             }
         };
-        let idle = turns.idle_since(claude.written_at);
+        let transcript = self.claude_session_file(&claude.session);
+        if claude.steered {
+            claude.steered = !self.claude_took_in(name, run, handoff, transcript.as_deref());
+        }
+        let idle = turns.idle_since(claude.written_at) && !claude.steered;
         if let Err(error) = handoff.stopped(run, idle) {
             eprintln!("zooid feed {name}: stamping whether its agent is idle failed: {error:#}");
             return None;
         }
-        if !idle {
-            return None;
-        }
-        if turns.failed {
+        if idle && turns.failed {
             eprintln!(
                 "zooid feed {name}: its turn ended in an error result; its input closes, so it \
                  ends as an unfed run does"
             );
             return Some(FeedEnd::TurnFailed);
         }
-        if turns.over(request.context_percent) {
+        if idle && turns.over(request.context_percent) {
             if let Err(error) = self.record_claude_end(run, &turns, request.context_percent) {
                 eprintln!(
                     "zooid feed {name}: recording the context's end failed: {error:#}; its \
@@ -6784,26 +6796,71 @@ impl Spawn {
             }
             return Some(FeedEnd::ContextOver);
         }
-        let from = super::claude_feed::transcript_len(
-            self.claude_session_file(&claude.session).as_deref(),
-        );
+        let from = super::claude_feed::transcript_len(transcript.as_deref());
         let written_at = claude.report.position();
         let mut gone = false;
-        match handoff.hand_off_from(run, from, |text| {
+        let write = |text: &str| {
             if send_as(Provider::Claude, out, text) {
                 Ok(())
             } else {
                 gone = true;
                 bail!("the agent's input closed")
             }
-        }) {
-            Ok(true) => claude.written_at = written_at,
+        };
+        let handed = if idle {
+            handoff.hand_off_from(run, from, write)
+        } else {
+            handoff.steer_from(run, from, write)
+        };
+        match handed {
+            Ok(true) => {
+                claude.written_at = written_at;
+                claude.steered = !idle;
+            }
             Ok(false) => {}
             Err(error) => {
                 eprintln!("zooid feed {name}: handing an offer to the agent failed: {error:#}")
             }
         }
         gone.then_some(FeedEnd::AgentGone)
+    }
+
+    /// Whether the offer this feeder steered into `run` mid-turn is taken in
+    /// by now: the session's transcript holds it ([`super::claude_feed::taken_in`]),
+    /// or the offer is no longer that one handed off (the node's lookup
+    /// accepted it). An unreadable sidecar or transcript shows nothing.
+    fn claude_took_in(
+        &self,
+        name: &str,
+        run: Id,
+        handoff: &super::handoff::Handoff,
+        transcript: Option<&std::path::Path>,
+    ) -> bool {
+        let offer = match handoff.offer() {
+            Ok(offer) => offer,
+            Err(error) => {
+                eprintln!("zooid feed {name}: reading its offer failed: {error:#}");
+                return false;
+            }
+        };
+        let Some(offer) = offer.filter(|offer| {
+            offer.run == run
+                && offer.state == super::handoff::OfferState::Handing(super::handoff::Path::Stdin)
+        }) else {
+            return true;
+        };
+        let Some(transcript) = transcript else {
+            return false;
+        };
+        super::claude_feed::taken_in(
+            transcript,
+            offer.from,
+            &super::handoff::delivery_line(offer.delivery),
+        )
+        .unwrap_or_else(|error| {
+            eprintln!("zooid feed {name}: reading the session's transcript failed: {error:#}");
+            false
+        })
     }
 
     /// Record on `run` where a fed Claude's context ended: the last call's

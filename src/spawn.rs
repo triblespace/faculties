@@ -515,7 +515,8 @@ pub fn settlement_fragment(
 /// The fixed preamble that tells a zooid who it is. There are no kinds of
 /// zooid (JP, 29 Nov 2026: "none are special in that sense"): every hosted
 /// zooid is told the same lifecycle, and only what its provider can do
-/// differs. `fed`: news arrives between turns, from the feeder.
+/// differs. `fed`: news arrives from the feeder or the node, between turns or
+/// between two steps of one.
 /// `wake_by_files`: its wake is not above but in files it reads
 /// ([`wake_files`]). `previous`: the context this one follows, when it is a
 /// next context ([`previous_context_text`]).
@@ -532,7 +533,8 @@ pub fn preamble(
     }
     let news = if fed {
         "Colony news addressed to you (messages, and Discord lines in the channels that are \
-         yours) arrives as a user turn between your turns. You need not poll for it. A \
+         yours) arrives as a user message between your turns, or between two steps of one, \
+         never inside a step. You need not poll for it. A \
          message comes at least once, now and then twice, and stays unread until you \
          `message_ack` it; anything else is shown as Orient sees it when the news is read."
             .to_owned()
@@ -1475,7 +1477,7 @@ mod tests {
         assert!(!by_files.contains("The wake above"));
         let fed = preamble("lusab-babad", "tutor", false, true, true, None);
         assert!(
-            fed.contains("arrives as a user turn between your turns"),
+            fed.contains("arrives as a user message between your turns, or between two steps"),
             "{fed}"
         );
         assert!(!fed.contains("orient_poll"), "{fed}");
@@ -1876,13 +1878,11 @@ mod tests {
         for bad in ["/a b", "/a%h", "/a$X", "/a\"", ""] {
             assert!(require_unit_safe("dir", bad).is_err(), "{bad}");
         }
-        assert!(
-            require_shell_path(
-                "hosted MCP credential dir",
-                "/Users/example/Library/Application Support/Erlkonig/hosted-mcp",
-            )
-            .is_ok()
-        );
+        assert!(require_shell_path(
+            "hosted MCP credential dir",
+            "/Users/example/Library/Application Support/Erlkonig/hosted-mcp",
+        )
+        .is_ok());
         for bad in ["", "/a\nb", "/a\0b"] {
             assert!(require_shell_path("dir", bad).is_err(), "{bad:?}");
         }

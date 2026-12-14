@@ -15,8 +15,11 @@
 //! lane that wrote this): a message written mid-turn is logged on receipt as
 //! a `queue-operation` line, and reaches the model only after the running
 //! tool ends, as a `queued_command` attachment, answered in the same turn.
-//! The feeder writes only between turns, so it is written as a turn's own
-//! `user` line; both count as presented.
+//! A message written between turns is that turn's own `user` line. Both
+//! count as presented. An unclaimed feeder writes only between turns; a
+//! claimed one also writes mid-turn, between two steps, as the old windows
+//! heard news ([`super::operations::Spawn::feed`]). One the CLI holds queued
+//! past its turn's last step is the next turn ([`taken_in`]).
 
 use std::io::{Read as _, Seek as _};
 use std::path::{Path, PathBuf};
@@ -420,6 +423,21 @@ pub fn presented(transcript: &Path, from: u64, nonce: &str) -> Result<bool> {
 /// [`presented`], and where: the byte at which the line that presented
 /// `nonce` starts, once an answer follows it.
 pub fn presented_at(transcript: &Path, from: u64, nonce: &str) -> Result<Option<u64>> {
+    scan(transcript, from, nonce, true)
+}
+
+/// Whether the transcript, from byte `from` on, shows `nonce` taken in: the
+/// line that gives it to the model ([`presented`]), answered or not. A
+/// message written mid-turn that the CLI still holds queued (only its
+/// `queue-operation` receipt) is not: the turn whose result follows the
+/// write says nothing of it, and it is the next turn.
+pub fn taken_in(transcript: &Path, from: u64, nonce: &str) -> Result<bool> {
+    Ok(scan(transcript, from, nonce, false)?.is_some())
+}
+
+/// The line from byte `from` on that gives `nonce` to the model, and, if
+/// `answered`, only once a main-thread answer follows it.
+fn scan(transcript: &Path, from: u64, nonce: &str, answered: bool) -> Result<Option<u64>> {
     let mut file = match std::fs::File::open(transcript) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -463,6 +481,9 @@ pub fn presented_at(transcript: &Path, from: u64, nonce: &str) -> Result<Option<
                 _ => false,
             };
             seen = holds.then_some(start);
+            if holds && !answered {
+                return Ok(seen);
+            }
         }
     }
     Ok(None)
@@ -774,7 +795,7 @@ mod tests {
     }
 
     #[test]
-    fn presented_needs_the_text_and_then_an_answer() {
+    fn presented_needs_the_text_and_then_an_answer_taken_in_only_the_text() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.jsonl");
         let nonce = "feed 0123abcd";
@@ -803,6 +824,10 @@ mod tests {
             &line(serde_json::json!({"type":"assistant","message":{}})),
         );
         assert!(!presented(&path, 0, nonce).unwrap());
+        assert!(
+            !taken_in(&path, 0, nonce).unwrap(),
+            "a receipt is not taken in"
+        );
         let from = std::fs::metadata(&path).unwrap().len();
         append(
             &path,
@@ -810,6 +835,10 @@ mod tests {
             {"type":"text","text": format!("[{nonce}] news")}]}})),
         );
         assert!(!presented(&path, from, nonce).unwrap(), "not answered yet");
+        assert!(
+            taken_in(&path, from, nonce).unwrap(),
+            "taken in, answered or not"
+        );
         append(
             &path,
             &line(serde_json::json!({"type":"assistant","message":{}})),
@@ -831,6 +860,10 @@ mod tests {
             ),
         );
         assert!(!presented(&path, 0, nonce).unwrap());
+        assert!(
+            taken_in(&path, 0, nonce).unwrap(),
+            "given to the call that failed"
+        );
         // Read mid-turn: a queued command, then the answer.
         let path = dir.path().join("q.jsonl");
         append(
@@ -838,12 +871,14 @@ mod tests {
             &line(serde_json::json!({"type":"attachment","attachment":{
             "type":"queued_command","prompt":[{"type":"text","text": nonce}]}})),
         );
+        assert!(taken_in(&path, 0, nonce).unwrap());
         append(
             &path,
             &line(serde_json::json!({"type":"assistant","message":{}})),
         );
         assert!(presented(&path, 0, nonce).unwrap());
         assert!(!presented(&dir.path().join("none"), 0, nonce).unwrap());
+        assert!(!taken_in(&dir.path().join("none"), 0, nonce).unwrap());
     }
 
     #[test]
