@@ -3256,6 +3256,10 @@ struct DiscordMessageDetail {
     /// Whether it was said in a voice channel (an utterance) or is somebody
     /// coming into or leaving one, rather than written.
     voice: bool,
+    /// The Discord message ids its anchor asserts (ordinarily one), sorted:
+    /// what `discord send` takes to reply to it. Something said in a voice
+    /// channel has none ([`discord::kind_utterance`]).
+    message_ids: Vec<String>,
     versions: Vec<DiscordVersion>,
 }
 
@@ -3480,6 +3484,12 @@ fn discord_message_detail(query: &OrientQuery<'_>, anchor: Id) -> Result<Discord
     });
     let voice = presence.is_some()
         || exists!(pattern!(query.discord, [{ anchor @ metadata::tag: discord::kind_utterance }]));
+    let message_ids: BTreeSet<String> = find!(
+        handle: discord_model::TextHandle,
+        pattern!(query.discord, [{ anchor @ discord::message_id: ?handle }])
+    )
+    .map(|handle| read_utf8(&query.payloads, handle, "Discord message id"))
+    .collect::<Result<_>>()?;
     Ok(DiscordMessageDetail {
         author,
         channel,
@@ -3487,17 +3497,20 @@ fn discord_message_detail(query: &OrientQuery<'_>, anchor: Id) -> Result<Discord
         still_speaking,
         created,
         voice,
+        message_ids: message_ids.into_iter().collect(),
         versions,
     })
 }
 
 /// The [`NewsForm::Stream`] form of one version of a Discord message:
-/// `[voice] <speaker>: <whole text>` for something said in a voice channel,
-/// `[text] <author>: <whole text>` for something written, each stored
-/// attachment with the `files get` that writes its bytes out. Somebody coming
-/// into or leaving the voice channel is `[voice] <name> joined the voice
-/// channel` (or left). The channel's numeric id is left out: the window acts
-/// on who said what, not where Discord files it.
+/// `[voice] <speaker> at <time>: <whole text>` for something said in a voice
+/// channel, `[text] <author> at <time> (id <message id>): <whole text>` for
+/// something written ([`discord_when`]), each stored attachment with the
+/// `files get` that writes its bytes out. Somebody coming into or leaving the
+/// voice channel is `[voice] <name> joined the voice channel at <time>` (or
+/// left). The channel's numeric id is left out: the window acts on who said
+/// what and when, not where Discord files it; the message id stays, because
+/// replying to the message takes it.
 ///
 /// A direct message reads as `[text]` too: the pile does not record whether
 /// a channel belongs to a guild (intake knows, from the gateway's
@@ -3506,12 +3519,13 @@ fn discord_stream_text(detail: &DiscordMessageDetail, version: &DiscordVersion) 
     let place = if detail.voice { "voice" } else { "text" };
     if let Some(presence) = detail.presence {
         return format!(
-            "[{place}] {} {} the voice channel",
+            "[{place}] {} {} the voice channel{}",
             detail.author,
-            presence.verb()
+            presence.verb(),
+            discord_at(detail)
         );
     }
-    let mut text = format!("[{place}] {}:", detail.author);
+    let mut text = format!("[{place}] {}{}:", detail.author, discord_when(detail));
     let content = version.content.trim();
     if !content.is_empty() {
         text.push(' ');
@@ -3537,7 +3551,8 @@ fn discord_stream_text(detail: &DiscordMessageDetail, version: &DiscordVersion) 
 }
 
 /// The `News:` line of one version of a Discord message, everything there
-/// is to read of it at once: its author, channel and whole text, which of
+/// is to read of it at once: its author, channel, when it was written and
+/// its Discord message id ([`discord_when`]), its whole text, which of
 /// how many versions at the newest time it is when there are more, and per
 /// attachment (on a line of its own) the `files get` that writes its stored
 /// bytes out, or the size Discord declared for one too large to store.
@@ -3559,8 +3574,11 @@ fn discord_news_text(detail: &DiscordMessageDetail, version: &DiscordVersion) ->
         ""
     };
     let mut text = format!(
-        "Discord message from {} in channel {}{of}{speaking}: {}\n",
-        detail.author, detail.channel, version.content
+        "Discord message from {} in channel {}{}{of}{speaking}: {}\n",
+        detail.author,
+        detail.channel,
+        discord_when(detail),
+        version.content
     );
     // The bytes are in the pile, stored with the message; `files get` with
     // `@-` writes them out by content hash.
@@ -3580,6 +3598,34 @@ fn discord_news_text(detail: &DiscordMessageDetail, version: &DiscordVersion) ->
     text
 }
 
+/// ` at <time> (id <message id>)`: when a Discord message was written (said,
+/// heard, or seen), in UTC as `discord read` prints it, and the id
+/// `discord send` replies to. A window that wakes after a gap reads news
+/// written long before it is read; without the time, yesterday's request
+/// reads as today's. Either clause is left out when the message has none:
+/// something said in a voice channel has no Discord id.
+fn discord_when(detail: &DiscordMessageDetail) -> String {
+    let mut text = discord_at(detail);
+    if !detail.message_ids.is_empty() {
+        text.push_str(&format!(" (id {})", detail.message_ids.join(", ")));
+    }
+    text
+}
+
+/// ` at <time>`: when a Discord message was created, in UTC as `discord
+/// read` prints it; empty when no observation says.
+fn discord_at(detail: &DiscordMessageDetail) -> String {
+    detail
+        .created
+        .map(|created| {
+            format!(
+                " at {}",
+                crate::discord::operations::format_interval(created)
+            )
+        })
+        .unwrap_or_default()
+}
+
 /// `<name> joined the voice channel <id> at <time>` (or left): what
 /// somebody did, and when it was seen. The time is part of the event, since
 /// a report can hold several changes of one member, and a window may read
@@ -3588,17 +3634,13 @@ fn discord_presence_text(
     detail: &DiscordMessageDetail,
     presence: discord_model::Presence,
 ) -> String {
-    let mut text = format!(
-        "{} {} the voice channel {}",
+    format!(
+        "{} {} the voice channel {}{}",
         detail.author,
         presence.verb(),
-        detail.channel
-    );
-    if let Some(created) = detail.created {
-        text.push_str(" at ");
-        text.push_str(&crate::discord::operations::format_interval(created));
-    }
-    text
+        detail.channel,
+        discord_at(detail)
+    )
 }
 
 /// Discord messages in the order they were written, said or seen: by when
@@ -5189,10 +5231,11 @@ fn quota_section(
 
 /// The [`NewsForm::Report`] form of one event: its `News:` line, carrying
 /// everything there is to read of it, so that each item is printed once. A
-/// message is `new message [<short id>] from <sender>: <body>` (the id is
-/// what `message ack` takes); Mail its sender and subject; Teams its author
-/// and text; a Discord message every distinct version at its newest time
-/// ([`discord_news_text`]); every other event its [`news_line`].
+/// message is `new message [<short id>] from <sender> at <time>: <body>` (the
+/// id is what `message ack` takes, the time when it was sent); Mail its sender
+/// and subject; Teams its author and text; a Discord message every distinct
+/// version at its newest time ([`discord_news_text`]); every other event its
+/// [`news_line`].
 ///
 /// Bodies are read strictly, as the stream form reads them: a body not yet
 /// here withholds the report rather than shortening it.
@@ -5218,8 +5261,9 @@ fn news_report_entry(
                     let from = read_native_person_label(query, from)?;
                     let body = read_utf8(&query.payloads, body, "Message body")?;
                     format!(
-                        "News: new message [{}] from {from}: {body}\n",
-                        fmt_short_id(id)
+                        "News: new message [{}] from {from}{}: {body}\n",
+                        fmt_short_id(id),
+                        message_sent(query, id)
                     )
                 }
                 None => format!("News: {}\n", news_line(query, event)),
@@ -5264,6 +5308,26 @@ fn news_report_entry(
         }
         _ => format!("News: {}\n", news_line(query, event)),
     })
+}
+
+/// ` at <time>`: when a Message-faculty message was sent, the creation time
+/// its envelope records, in UTC as `discord read` prints times. Empty for an
+/// envelope that records none. A window that wakes after a gap tells an old
+/// message from a new one by it.
+fn message_sent(query: &OrientQuery<'_>, message: Id) -> String {
+    find!(
+        created: IntervalValue,
+        pattern!(query.messages, [{ message @ metadata::created_at: ?created }])
+    )
+    .filter(|created| interval_key(*created).is_some())
+    .min_by_key(|created| interval_key(*created))
+    .map(|created| {
+        format!(
+            " at {}",
+            crate::discord::operations::format_interval(created)
+        )
+    })
+    .unwrap_or_default()
 }
 
 /// Longest preview one `News:` line may carry from a stored body.
@@ -5569,7 +5633,8 @@ fn push_stream_line(out: &mut String, item: &str) {
 
 /// The [`NewsForm::Stream`] form of directed news, in the order the report
 /// form gives it: one line per item, every body whole. A Message-faculty message is
-/// `<sender>: <text>`; a Discord message `[voice|text] <speaker>: <text>`,
+/// `<sender> at <time> (message <short id>): <text>`; a Discord message
+/// `[voice|text] <speaker> at <time> (id <message id>): <text>`,
 /// with the `files get` command for each stored attachment; Mail and Teams
 /// carry their sender and subject or text; every other event its `News:`
 /// reason, without the prefix.
@@ -5599,7 +5664,14 @@ fn render_news_stream(
                     Some((from, body)) => {
                         let from = read_native_person_label(query, from)?;
                         let body = read_utf8(&query.payloads, body, "Message body")?;
-                        push_stream_line(&mut out, &format!("{from}: {body}"));
+                        push_stream_line(
+                            &mut out,
+                            &format!(
+                                "{from}{} (message {}): {body}",
+                                message_sent(query, id),
+                                fmt_short_id(id)
+                            ),
+                        );
                     }
                     None => push_stream_line(&mut out, &news_line(query, event)),
                 }
@@ -12321,7 +12393,7 @@ mod tests {
             sender,
             &message::Recipient::Person(reader),
             "first, with\na second line",
-            clock::point_now().unwrap(),
+            clock::point(Epoch::from_gregorian_utc_hms(2026, 12, 14, 9, 0, 0)).unwrap(),
         );
         pile.commit(sources.messages.source, &fixture.signer, fragment)
             .unwrap();
@@ -12352,7 +12424,7 @@ mod tests {
                     sender,
                     &message::Recipient::Person(reader),
                     "second",
-                    clock::point_now().unwrap(),
+                    clock::point(Epoch::from_gregorian_utc_hms(2026, 12, 14, 9, 0, 1)).unwrap(),
                 );
                 other.commit(messages, &signer, fragment).unwrap();
                 pollster::block_on(crate::storage::ensure_downstream(
@@ -12397,8 +12469,15 @@ mod tests {
         assert_eq!(
             batches,
             [
-                "stream-sender: first, with ¶ a second line\n",
-                "stream-sender: second\n"
+                format!(
+                    "stream-sender at 2026-12-14T09:00:00 UTC (message {}): first, with ¶ a \
+                     second line\n",
+                    fmt_short_id(first)
+                ),
+                format!(
+                    "stream-sender at 2026-12-14T09:00:01 UTC (message {}): second\n",
+                    fmt_short_id(second)
+                ),
             ]
         );
         let presented = sources
@@ -15430,6 +15509,100 @@ mod tests {
         });
     }
 
+    /// A zooid that wakes after a gap must be able to tell yesterday's lines
+    /// from today's, and to answer them. A Discord message written yesterday
+    /// and a colony message sent yesterday, still unpresented today, are news
+    /// carrying their own creation time in UTC, never the time they are read,
+    /// and the Discord one its message id, which `discord send` replies to.
+    /// Both forms carry them.
+    #[test]
+    fn news_carries_each_items_original_time_and_id() {
+        crate::test_support::clear_ambient_environment();
+        runtime().unwrap().block_on(async {
+            use crate::discord::operations::observed_fragment;
+            use serde_json::json;
+            let fixture = TestPile::new();
+            let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+                .await
+                .unwrap();
+            let reader_id = id(90);
+            let author_id = id(91);
+            for (person, label) in [(reader_id, "reader"), (author_id, "kit")] {
+                let (profile, _, _) = relations::person_fragment(
+                    person,
+                    relations::ProfileInput {
+                        label: label.to_owned(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                pile.commit(sources.relations.source, &fixture.signer, profile)
+                    .unwrap();
+            }
+
+            let channel = "100000000000000200";
+            let written = "1431000000000000777";
+            let mut facts = crate::discord::bot_account_fragment("100000000000000900").unwrap();
+            facts += crate::discord::intake_fragment(channel, 100000000000000000).unwrap();
+            facts += observed_fragment(
+                json!({
+                    "id": written, "channel_id": channel, "guild_id": "100000000000000300",
+                    "type": 0, "content": "can you look at the gaze now?",
+                    "author": {"id": "100000000000000400", "username": "ada", "global_name": "Ada"},
+                    "timestamp": "2026-12-13T21:05:12Z", "edited_timestamp": null,
+                    "attachments": [],
+                }),
+                |_, _| Ok(Vec::new()),
+            )
+            .unwrap();
+            pile.commit(sources.discord.source, &fixture.signer, facts)
+                .unwrap();
+            let sent = clock::point(Epoch::from_gregorian_utc_hms(2026, 12, 13, 20, 0, 0)).unwrap();
+            let (envelope, message_id) = message::message_fragment(
+                author_id,
+                &message::Recipient::Person(reader_id),
+                "the gaze lane is yours",
+                sent,
+            );
+            pile.commit(sources.messages.source, &fixture.signer, envelope)
+                .unwrap();
+            maintain_sources(&mut pile, &fixture.signer, &sources)
+                .await
+                .unwrap();
+
+            let observation = observe_current_sources(&mut pile, &sources).unwrap();
+            let news = read(&mut pile, &observation.snapshot, |reader| {
+                let query = observation.query(reader);
+                prepare_news_once(&query, reader_id)
+            })
+            .await
+            .unwrap();
+            let News::Report { text, stream, .. } = &news else {
+                panic!("an unpresented message from yesterday is still news");
+            };
+            let short = fmt_short_id(message_id);
+            for line in [
+                format!(
+                    "News: Discord message from Ada in channel {channel} at 2026-12-13T21:05:12 UTC (id {written}): can you look at the gaze now?\n"
+                ),
+                format!(
+                    "News: new message [{short}] from kit at 2026-12-13T20:00:00 UTC: the gaze lane is yours\n"
+                ),
+            ] {
+                assert!(text.contains(&line), "{line:?} not in report:\n{text}");
+            }
+            for line in [
+                format!(
+                    "[text] Ada at 2026-12-13T21:05:12 UTC (id {written}): can you look at the gaze now?\n"
+                ),
+                format!("kit at 2026-12-13T20:00:00 UTC (message {short}): the gaze lane is yours\n"),
+            ] {
+                assert!(stream.contains(&line), "{line:?} not in stream:\n{stream}");
+            }
+        });
+    }
+
     /// Discord is read like Teams: a message somebody else wrote is news with
     /// its author, channel, whole text and attachments, once; the bot's own message
     /// and a system notice are not; and a presented message never repeats,
@@ -15519,7 +15692,7 @@ mod tests {
             assert_eq!(
                 text,
                 &format!(
-                    "News: Discord message from Ada in channel {channel}: look at this\nsecond line\n  attachment photo.png: files get files:{photo} @-\n"
+                    "News: Discord message from Ada in channel {channel} at 2026-09-26T08:00:00 UTC (id 100000000000000501): look at this\nsecond line\n  attachment photo.png: files get files:{photo} @-\n"
                 ),
             );
             assert!(!text.contains("my own reply"), "{text}");
@@ -15531,7 +15704,7 @@ mod tests {
             assert_eq!(
                 stream,
                 &format!(
-                    "[text] Ada: look at this ¶ second line (attachment photo.png: files get files:{photo} @-)\n"
+                    "[text] Ada at 2026-09-26T08:00:00 UTC (id 100000000000000501): look at this ¶ second line (attachment photo.png: files get files:{photo} @-)\n"
                 ),
             );
 
@@ -15633,8 +15806,12 @@ mod tests {
             assert_eq!(
                 text,
                 &format!(
-                    "News: Discord message from {speaker} in channel {channel} (still speaking): \
-                     Hello there.\n"
+                    "News: Discord message from {speaker} in channel {channel} at {} \
+                     (still speaking): Hello there.\n",
+                    // When it was heard; a voice line has no Discord id.
+                    crate::discord::operations::format_interval(unix_millisecond(
+                        1_791_000_001_300
+                    )),
                 ),
             );
             let mut output = Vec::new();
@@ -15680,8 +15857,10 @@ mod tests {
             assert_eq!(
                 text,
                 &format!(
-                    "News: Discord message from {speaker} in channel {channel}: Hello there. How \
-                     are you?\n"
+                    "News: Discord message from {speaker} in channel {channel} at {}: Hello \
+                     there. How are you?\n",
+                    // When the utterance began.
+                    crate::discord::operations::format_interval(start),
                 ),
             );
             assert!(!text.contains("still speaking"), "{text}");
@@ -15752,7 +15931,8 @@ mod tests {
             for wording in ["another wording", "one wording"] {
                 assert!(
                     text.contains(&format!(
-                        "News: Discord message from Ada in channel {channel} (one of 2 versions \
+                        "News: Discord message from Ada in channel {channel} at \
+                         2026-09-26T08:00:00 UTC (id 100000000000000501) (one of 2 versions \
                          with the same time): {wording}\n"
                     )),
                     "{text}"
@@ -15834,17 +16014,27 @@ mod tests {
                 panic!("Discord messages from somebody else are news");
             };
             assert_eq!(events.len(), 2, "{text}");
-            let version = |size: u64| {
+            let version = |message: &str, size: u64| {
                 format!(
-                    "News: Discord message from Ada in channel {channel} (one of 2 versions \
-                     with the same time): the report\n  attachment report.bin: {size} bytes, \
-                     too large to store\n"
+                    "News: Discord message from Ada in channel {channel} at \
+                     2026-09-26T08:00:00 UTC (id {message}) (one of 2 versions with the same \
+                     time): the report\n  attachment report.bin: {size} bytes, too large to \
+                     store\n"
                 )
             };
-            assert_eq!(text.matches(&version(larger)).count(), 1, "{text}");
             assert_eq!(
-                text.matches(&version(large)).count(),
-                2,
+                text.matches(&version("100000000000000501", larger)).count(),
+                1,
+                "{text}"
+            );
+            assert_eq!(
+                text.matches(&version("100000000000000501", large)).count(),
+                1,
+                "{text}"
+            );
+            assert_eq!(
+                text.matches(&version("100000000000000502", large)).count(),
+                1,
                 "one per message: the second message's two versions print alike\n{text}"
             );
             pile.close().unwrap();
@@ -16099,7 +16289,8 @@ mod tests {
         assert_eq!(events.len(), 1, "{text}");
         assert!(
             text.contains(&format!(
-                "News: Discord message from Ada in channel {channel}: are you there?"
+                "News: Discord message from Ada in channel {channel} at 2026-09-26T21:00:00 UTC \
+                 (id 1553511481344004096): are you there?"
             )),
             "{text}"
         );
@@ -16147,7 +16338,8 @@ mod tests {
         assert_eq!(events.len(), 1, "{text}");
         assert!(
             text.contains(&format!(
-                "News: Discord message from Ada in channel {channel}: never mind"
+                "News: Discord message from Ada in channel {channel} at 2026-09-26T21:05:00 UTC \
+                 (id 1553512739635204096): never mind"
             )),
             "{text}"
         );
@@ -16218,7 +16410,11 @@ mod tests {
         assert_eq!(events.len(), 1, "{text}");
         assert!(
             text.contains(&format!(
-                "News: Discord message from {speaker} in channel {voice}: can you hear me?"
+                "News: Discord message from {speaker} in channel {voice} at {}: can you hear me?",
+                // When the utterance began; a voice line has no Discord id.
+                crate::discord::operations::format_interval(
+                    crate::discord::operations::unix_millisecond(1_790_455_300_000)
+                ),
             )),
             "{text}"
         );
@@ -16384,7 +16580,8 @@ mod tests {
         assert_eq!(events.len(), 2, "{text}");
         assert_eq!(
             stream,
-            "[voice] Ada joined the voice channel\n[voice] Ada: can you hear me?\n"
+            "[voice] Ada joined the voice channel at 2026-09-26T20:41:40 UTC\n\
+             [voice] Ada at 2026-09-26T20:41:41 UTC: can you hear me?\n"
         );
 
         assert_eq!(
@@ -16393,7 +16590,10 @@ mod tests {
                 format!(
                     "News: Discord: Ada joined the voice channel {voice} at 2026-09-26T20:41:40 UTC"
                 ),
-                format!("News: Discord message from Ada in channel {voice}: can you hear me?"),
+                format!(
+                    "News: Discord message from Ada in channel {voice} at 2026-09-26T20:41:41 UTC: \
+                     can you hear me?"
+                ),
             ],
             "{text}"
         );
@@ -16604,7 +16804,10 @@ mod tests {
         assert!(seen[0].0, "its own channel wakes it");
         assert_eq!(
             seen[0].1,
-            format!("News: Discord message from Ada in channel {OWN_CHANNEL}: for its window\n")
+            format!(
+                "News: Discord message from Ada in channel {OWN_CHANNEL} at 2026-10-24T08:00:00 \
+                 UTC (id 1431000000000000002): for its window\n"
+            )
         );
         assert_eq!(seen[1], (false, String::new()));
         assert_eq!(seen[2], (false, String::new()));
