@@ -714,7 +714,9 @@ impl Storage {
     /// Open the exact selected root of `scope` for READ as `node`.
     ///
     /// A legacy node: [`Self::open_collection_read`]. A keyed node: on a
-    /// descriptor with ML-DSA-44 bindings READ is decided for H; on a legacy
+    /// descriptor linking an ML-DSA-44 quorum binding
+    /// ([`links_ml_dsa_44_quorum`](triblespace::core::collection::successor::links_ml_dsa_44_quorum),
+    /// however malformed) READ is decided for H; on a legacy
     /// descriptor it is the legacy READ of the node's retained public key, the
     /// historical subject the node's own key directory binds to it, which
     /// signs nothing. A typed-only node has no historical subject and cannot
@@ -736,7 +738,9 @@ impl Storage {
             .context("freeze the store for the READ decision")?;
         let facts: TribleSet = BlobStoreGet::get(&*snapshot, collection.handle())
             .map_err(|error| anyhow!("read the collection descriptor: {error:?}"))?;
-        if triblespace::core::collection::successor::ml_dsa_44_quorum_roots(&facts).is_empty() {
+        // The fold's own predicate, so READ and the fold agree on what a
+        // successor is: a linked quorum binding, however malformed.
+        if !triblespace::core::collection::successor::links_ml_dsa_44_quorum(&facts) {
             let Some(old) = place else {
                 bail!(
                     "collection {} has a legacy policy, and this node has a typed key with no \
