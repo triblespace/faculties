@@ -5864,6 +5864,7 @@ async fn apply_prepared_news_claimed<S: FacultyAccess>(
             );
             pile.commit(collection, signer, fragment)
                 .map_err(|error| anyhow!("commit Orient presentation facts: {error}"))?;
+            ensure_receipt_views(pile, signer, collection)?;
         }
         // A habit report is not news and never acknowledges a message body
         // the reader did not see: its own receipts are a separate fragment.
