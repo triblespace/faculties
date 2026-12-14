@@ -289,3 +289,79 @@ fn an_unfinished_switch_is_never_a_typed_only_node() {
         "{refused:#}"
     );
 }
+
+/// A switched node's store believes what the compatibility path (goal
+/// 5924d7ad) still signs with the retained key on a legacy collection: its
+/// write is indexed by the retained key's own ATTACHes, which the same
+/// storage's store believes, so an indexed read finds it. A typed-only node
+/// opens H alone.
+#[test]
+fn a_switched_nodes_store_believes_its_retained_keys_attaches_on_a_legacy_collection() {
+    let n = node();
+    let (legacy, _) = write(&n.storage(), row(10)).unwrap();
+    n.switch();
+    let id = n.id();
+    let NodeId::Keyed {
+        public,
+        place: Some(place),
+    } = &id
+    else {
+        panic!("a finished switch keeps the retained key");
+    };
+    assert_eq!(
+        id.host(),
+        Host::Switched {
+            place: *place,
+            handle: public.get_handle(),
+        }
+    );
+
+    let storage = routed(&n, legacy);
+    let unattached = storage
+        .with_store(|store, signer, runtime| {
+            assert_eq!(signer.verifying_key(), *place);
+            let destination =
+                storage.open_collection_write(store, SPAWN, signer.verifying_key(), runtime)?;
+            store.commit(destination, signer, row(11))?;
+            runtime.block_on(crate::storage::ensure_downstream(
+                store,
+                destination,
+                signer,
+            ))?;
+            let succinct = store.attach(
+                destination,
+                triblespace::core::collection::succinctarchive_union::simple_to_succinct(),
+            )?;
+            let snapshot = store
+                .snapshot()
+                .map_err(|error| anyhow!("freeze the store: {error:?}"))?;
+            let lineage = BTreeSet::from([destination.handle(), succinct.handle()]);
+            let index = triblespace::core::collection::CoverageRead::index(&snapshot, &lineage)
+                .map_err(|error| anyhow!("{error:?}"))?;
+            let coverage = index.published();
+            let frontier: Vec<_> = coverage.frontier(destination.handle()).collect();
+            anyhow::ensure!(
+                !frontier.is_empty(),
+                "the legacy collection has foundations"
+            );
+            Ok(frontier
+                .into_iter()
+                .filter(|node| coverage.attachments(succinct.handle(), *node).is_empty())
+                .count())
+        })
+        .unwrap();
+    assert_eq!(
+        unattached, 0,
+        "every frontier node of the legacy collection is indexed by a believed ATTACH"
+    );
+    let (legacy_claims, keyed) = n.claims(legacy);
+    assert_eq!((legacy_claims, keyed.len()), (2, 0));
+
+    // A typed-only node has no retained key to believe.
+    std::fs::remove_file(n.key.with_file_name(RETIRED_NAME)).unwrap();
+    let typed_only = n.id();
+    let NodeId::Keyed { public, .. } = &typed_only else {
+        panic!("a typed self.key is a keyed node");
+    };
+    assert_eq!(typed_only.host(), Host::Keyed(public.get_handle()));
+}

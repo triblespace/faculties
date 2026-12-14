@@ -108,11 +108,24 @@ impl From<VerifyingKey> for NodeId {
 }
 
 impl NodeId {
-    /// The fold host a store opened for this node believes.
+    /// The fold host a store opened for this node believes: a switched
+    /// node's, with the retained key its own key directory validated, also
+    /// believes that key's MERGEs and ATTACHes on legacy collections; a
+    /// typed-only node's believes H alone.
     pub fn host(&self) -> Host {
         match self {
             Self::Legacy(key) => Host::Legacy(*key),
-            Self::Keyed { public, .. } => Host::Keyed(public.get_handle()),
+            Self::Keyed {
+                public,
+                place: Some(place),
+            } => Host::Switched {
+                place: *place,
+                handle: public.get_handle(),
+            },
+            Self::Keyed {
+                public,
+                place: None,
+            } => Host::Keyed(public.get_handle()),
         }
     }
 
@@ -147,11 +160,23 @@ impl NodeId {
 }
 
 /// The key a store's fold believes: MERGEs and legacy ATTACHes of a legacy
-/// key, or the keyed ATTACHes of H only.
+/// key, the keyed ATTACHes of H only, or on a switched node both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Host {
     Legacy(VerifyingKey),
+    /// A typed-only node: H's keyed ATTACHes alone.
     Keyed(Principal),
+    /// A switched node ([`Pile::open_as_switched`]): H's keyed ATTACHes,
+    /// and the MERGEs and legacy ATTACHes of `place`, the retained key from
+    /// the node's own key directory, on legacy collections only. Nothing new
+    /// is signed with `place` on a moved path; the compatibility path
+    /// ([`super::Storage::with_store`]) still does until goal 5924d7ad.
+    ///
+    /// [`Pile::open_as_switched`]: triblespace::core::repo::pile::Pile::open_as_switched
+    Switched {
+        place: VerifyingKey,
+        handle: Principal,
+    },
 }
 
 impl From<VerifyingKey> for Host {
@@ -165,6 +190,12 @@ impl std::fmt::Display for Host {
         match self {
             Self::Legacy(key) => write!(f, "legacy {}", hex::encode(key.as_bytes())),
             Self::Keyed(handle) => write!(f, "keyed {}", hex::encode(handle.raw)),
+            Self::Switched { place, handle } => write!(
+                f,
+                "switched {} (retained {})",
+                hex::encode(handle.raw),
+                hex::encode(place.as_bytes())
+            ),
         }
     }
 }

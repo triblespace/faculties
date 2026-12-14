@@ -412,6 +412,9 @@ impl Storage {
         let pile = match host {
             Host::Legacy(key) => open_pile_strict_as(&self.pile, key)?,
             Host::Keyed(handle) => open_pile_strict_as_keyed(&self.pile, handle)?,
+            Host::Switched { place, handle } => {
+                open_pile_strict_as_switched(&self.pile, place, handle)?
+            }
         };
         self.store_over(SharedPile::new(pile))
     }
@@ -1164,6 +1167,9 @@ impl Storage {
         let mut pile = match host {
             Host::Legacy(legacy) => open_pile_strict_as(&self.pile, legacy)?,
             Host::Keyed(handle) => open_pile_strict_as_keyed(&self.pile, handle)?,
+            Host::Switched { place, handle } => {
+                open_pile_strict_as_switched(&self.pile, place, handle)?
+            }
         };
         let result = self
             .validate_workspace_at(&mut pile)
@@ -2172,6 +2178,22 @@ pub fn open_pile_strict_as_keyed(path: &Path, host: Principal) -> Result<Pile> {
     refreshed(
         path,
         Pile::open_as_keyed(path, host).with_context(|| format!("open pile {}", path.display()))?,
+    )
+}
+
+/// [`open_pile_strict_as`] for a switched node: the fold believes H's keyed
+/// ATTACHes, and the MERGEs and legacy ATTACHes of `place`, the retained key
+/// from the node's own key directory, on legacy collections only
+/// ([`Pile::open_as_switched`]).
+pub fn open_pile_strict_as_switched(
+    path: &Path,
+    place: VerifyingKey,
+    host: Principal,
+) -> Result<Pile> {
+    refreshed(
+        path,
+        Pile::open_as_switched(path, place, host)
+            .with_context(|| format!("open pile {}", path.display()))?,
     )
 }
 
