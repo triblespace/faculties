@@ -9395,6 +9395,13 @@ mod tests {
             crate::storage::ensure_downstream(&mut pile, sources.goals.source, &fixture.signer)
                 .await
                 .unwrap();
+            // The node's maintainer seeds and carries the status register, a
+            // registered target there; the Goals writer's ensure finds it after.
+            crate::storage::tolerate_own_lag(
+                pile.maintain_attached(sources.goals_status, &fixture.signer)
+                    .await,
+            )
+            .unwrap();
             routes.retain(|scope, _| [MEMORY_SCOPE_ID, GOALS_SCOPE_ID].contains(scope));
             let missing = test_storage().with_collections(routes.clone());
             let options = WakePairsOptions {
