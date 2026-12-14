@@ -365,3 +365,55 @@ fn a_switched_nodes_store_believes_its_retained_keys_attaches_on_a_legacy_collec
     };
     assert_eq!(typed_only.host(), Host::Keyed(public.get_handle()));
 }
+
+/// READ agrees with the fold on what a keyed successor is: a descriptor
+/// whose own policy links a binding tagged as an ML-DSA-44 quorum is one,
+/// however malformed the binding, even beside a legacy READ policy naming
+/// the retained key; it is decided for H, which nothing admits here, and
+/// never read as the retained key. An unlinked tag counts for nothing, and
+/// that collection is read as the retained key.
+#[test]
+fn a_linked_malformed_quorum_binding_is_read_as_a_successor_and_an_unlinked_tag_is_not() {
+    use triblespace::core::collection::successor::KIND_ML_DSA_44_QUORUM;
+    use triblespace::core::collection::{descriptor, AdmissionPolicy, CollectionPolicy};
+    let n = node();
+    n.switch();
+    let id = n.id();
+    let place = id
+        .place()
+        .expect("a finished switch keeps the retained key");
+    let policy = CollectionPolicy::new(
+        AdmissionPolicy::direct(place),
+        AdmissionPolicy::direct(place),
+    );
+    let tag = || entity! { metadata::tag: KIND_ML_DSA_44_QUORUM };
+    let (malformed, control) = {
+        let mut pile = Pile::open(&n.pile).unwrap();
+        let linked =
+            descriptor::named_with_policies::<SimpleArchive>("spawn", policy.fragment() + tag());
+        let unlinked =
+            descriptor::named_with_policies::<SimpleArchive>("spawn", policy.fragment()) + tag();
+        let malformed = pile
+            .register_collection::<SimpleArchive>(linked)
+            .unwrap()
+            .handle();
+        let control = pile
+            .register_collection::<SimpleArchive>(unlinked)
+            .unwrap()
+            .handle();
+        pile.close().unwrap();
+        (malformed, control)
+    };
+    let read = |collection| {
+        let storage = routed(&n, collection);
+        storage.with_authored(|authored, runtime| {
+            storage.open_collection_read_as(authored.store(), SPAWN, &id, runtime)?;
+            Ok(())
+        })
+    };
+    assert!(
+        read(malformed).is_err(),
+        "a linked quorum binding was read as the retained key"
+    );
+    read(control).unwrap();
+}
