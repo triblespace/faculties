@@ -2628,15 +2628,18 @@ mod recall_lookup_tests {
 
         // Build identical-fact absent-payload scenario: keep text + codec/origin strings, omit payload blobs.
         let mut absent_blobs = text_frag.blobs().clone();
-        let codec_b_h = absent_blobs
-            .put("nvfp4-spatial-pool-v1".to_owned())
+        absent_blobs
+            .put::<UTF8String, _>("nvfp4-spatial-pool-v1".to_owned())
             .unwrap();
-        let codec_l_h = absent_blobs
-            .put("nvfp4-hybrid-allvis-v1".to_owned())
+        absent_blobs
+            .put::<UTF8String, _>("nvfp4-hybrid-allvis-v1".to_owned())
             .unwrap();
-        let orig_b_h = absent_blobs.put("backfill".to_owned()).unwrap();
-        let orig_l_h = absent_blobs.put("live".to_owned()).unwrap();
-        let _ = (codec_b_h, codec_l_h, orig_b_h, orig_l_h);
+        absent_blobs
+            .put::<UTF8String, _>("backfill".to_owned())
+            .unwrap();
+        absent_blobs
+            .put::<UTF8String, _>("live".to_owned())
+            .unwrap();
 
         let mut base_blobs = text_frag.blobs().clone();
         let base_reader = base_blobs.snapshot().unwrap();
