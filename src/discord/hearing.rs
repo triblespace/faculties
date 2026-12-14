@@ -89,6 +89,10 @@ pub struct Config {
     /// The pile whose model collection (`TRIBLESPACE_COLLECTION_MODELS`)
     /// holds Voxtral's `nvfp4` root and its tokenizer.
     pub pile: PathBuf,
+    /// Optional already-open shared storage (for in-process hosts such as
+    /// `erlkonig-owner`) so Voxtral loads its weights from the host's single
+    /// open pile and workspace `models` route.
+    pub storage: Option<crate::storage::Storage>,
     /// Where an utterance intake cannot take is kept.
     pub unstored: PathBuf,
     /// Voice messages intake decoded, to transcribe as they come
@@ -130,7 +134,12 @@ pub fn start(
     ] {
         driver.add_global_event(songbird::Event::Core(event), receiver.clone());
     }
-    let (pile, unstored, voice_messages) = (config.pile, config.unstored, config.voice_messages);
+    let (pile, storage, unstored, voice_messages) = (
+        config.pile,
+        config.storage,
+        config.unstored,
+        config.voice_messages,
+    );
     if voice_messages.is_some() {
         eprintln!(
             "[discord] hearing the voice messages of {} user(s)",
@@ -142,7 +151,10 @@ pub fn start(
         .spawn(move || {
             let inbox = &intake;
             let load = move || -> Result<Box<dyn Transcribe>> {
-                let ear = voxtral::Voxtral::load(&pile)?;
+                let ear = match &storage {
+                    Some(storage) => voxtral::Voxtral::load_from_storage(storage)?,
+                    None => voxtral::Voxtral::load(&pile)?,
+                };
                 // Hearing is ready: exclusive voice periods are applied only
                 // from here on, so what is heard under one is published
                 // under it ([`Work::Capturing`]).
@@ -1154,6 +1166,18 @@ mod voxtral {
             // Every tensor is copied to the device; nothing stays aliased.
             let ears = mary::hear::Ears::load(&models, Default::default())
                 .with_context(|| format!("load Voxtral from the models of {}", pile.display()))?;
+            Ok(Self { ears })
+        }
+
+        pub fn load_from_storage(storage: &crate::storage::Storage) -> Result<Self> {
+            let models = crate::model_storage::models_from_storage(storage)?;
+            // Every tensor is copied to the device; nothing stays aliased.
+            let ears = mary::hear::Ears::load(&models, Default::default()).with_context(|| {
+                format!(
+                    "load Voxtral from the models of {}",
+                    storage.path().display()
+                )
+            })?;
             Ok(Self { ears })
         }
     }

@@ -1,7 +1,6 @@
 //! Discord CLI host input and sync-then-read workflow, and the resident
 //! process (`live`) and the say requests it plays (`say`).
-use super::intake::{self, Intake};
-use super::live::{self, Live, StateDir};
+use super::live::{self, LiveOptions};
 use super::{operations::*, render};
 use crate::out::Out;
 use anyhow::{anyhow, bail, Context, Result};
@@ -9,24 +8,6 @@ use clap::error::ErrorKind;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use std::num::NonZeroU64;
 use std::{fs, io::Read, path::PathBuf};
-
-/// What `discord live --voice-channel` answers in a build without voice.
-#[cfg(not(feature = "discord-voice"))]
-const NO_VOICE: &str =
-    "voice is not built into this discord binary; build it with the discord-voice feature";
-
-/// What `discord live --hear` answers in a build without hearing.
-#[cfg(not(feature = "discord-hearing"))]
-const NO_HEARING: &str = "hearing is not built into this discord binary; build it with the \
-     discord-hearing feature";
-
-/// What `discord live` answers when given nothing to run: only what this
-/// build can run.
-#[cfg(feature = "discord-voice")]
-const NOTHING_TO_RUN: &str = "nothing to run: give --guild and --voice-channel to join a voice \
-     channel, or --intake-channel or --intake-dms for intake";
-#[cfg(not(feature = "discord-voice"))]
-const NOTHING_TO_RUN: &str = "nothing to run: give --intake-channel or --intake-dms for intake";
 
 #[derive(Parser)]
 #[command(
@@ -634,143 +615,35 @@ fn run_live(cli: &Cli, args: LiveArgs) -> Result<()> {
             .with_writer(std::io::stderr)
             .try_init();
     }
-    let LiveArgs {
-        state,
-        guild,
-        voice_channel,
-        announce,
-        greeting,
-        intake_channels,
-        intake_dms,
-        hear,
-        hear_voice_messages_from,
-    } = args;
-    // clap asks for --guild and --voice-channel together.
-    let voice = guild.zip(voice_channel);
-    #[cfg(not(feature = "discord-voice"))]
-    {
-        if voice.is_some() {
-            bail!(NO_VOICE);
-        }
-        let _ = (announce, greeting);
-    }
-    #[cfg(not(feature = "discord-hearing"))]
-    if hear {
-        bail!(NO_HEARING);
-    }
-    #[cfg(not(feature = "discord-hearing"))]
-    let _ = hear_voice_messages_from;
-    // What is heard is stored through intake, which hearing therefore runs.
-    let wants_intake = !intake_channels.is_empty() || intake_dms || hear;
-    if voice.is_none() && !wants_intake {
-        bail!(NOTHING_TO_RUN);
-    }
     let storage = selected_storage(cli)?.map(|storage| storage.retained());
-    if voice.is_some() || hear {
-        if let Some(storage) = &storage {
-            storage.require_ambient_models("discord live voice/hearing")?;
-        }
-    }
-    let state = StateDir::resolve(state.state_dir)?;
-    // What was asked for or begun before now is judged by
-    // `crate::discord::say_turn`, never blindly played.
-    #[cfg(feature = "discord-voice")]
-    let speaker_started = crate::discord::moment(crate::clock::now()?);
-    // The voice plays the say requests of the discord collection and records
-    // their outcomes there: it needs the pile, writable.
-    #[cfg(feature = "discord-voice")]
-    if voice.is_some() && cli.pile.is_none() {
-        bail!("the voice plays say requests from the pile; pass --pile or set PILE");
-    }
-    // One store for the life of the process, shared by intake and the voice,
-    // rather than one pile open per message.
-    let discord = storage
-        .as_ref()
-        .map(|storage| Discord::with_storage(storage.clone()));
-    #[cfg(feature = "discord-voice")]
-    if let (Some(_), Some(discord)) = (voice, &discord) {
-        discord.preflight_write().context(
-            "the voice records say request outcomes in the discord collection, which cannot be \
-             written",
-        )?;
-    }
-    let token = require_token(cli, discord.as_ref())?;
-    // Intake that cannot write is off, loudly, and a voice connection runs
-    // either way; without one, nothing is left to run.
-    let off = |reason: String| -> Result<Option<Intake>> {
-        if voice.is_none() {
-            bail!("intake cannot run: {reason}");
-        }
-        eprintln!("[discord] intake is off: {reason}");
-        Ok(None)
+    let token_override = cli_token(cli)?;
+    let options = LiveOptions {
+        state_dir: args.state.state_dir,
+        guild: args.guild,
+        voice_channel: args.voice_channel,
+        announce: args.announce,
+        greeting: args.greeting,
+        intake_channels: args.intake_channels,
+        intake_dms: args.intake_dms,
+        hear: args.hear,
+        hear_voice_messages_from: args.hear_voice_messages_from,
+        voice_env: std::collections::BTreeMap::new(),
+        gateway_url: None,
     };
-    let intake = match (wants_intake, discord.clone()) {
-        (false, _) => None,
-        (true, None) => off("it needs a pile (--pile or PILE)".to_owned())?,
-        (true, Some(discord)) => {
-            let mut intake = Intake::new(
-                discord,
-                Box::new(Rest::new(token.clone())),
-                intake_channels,
-                intake_dms,
-                state.intake(),
-                intake::floor_at(std::time::SystemTime::now()),
-            );
-            // The voice channel this process joins is the one it publishes,
-            // so it applies that channel's exclusive voice periods.
-            if let Some((_, channel)) = voice {
-                intake.apply_exclusive_voice_in(channel);
-            }
-            match intake.preflight() {
-                Ok(()) => Some(intake),
-                Err(error) => off(format!(
-                    "the discord collection cannot be written: {error:#}"
-                ))?,
-            }
+    let live = match live::prepare(storage.clone(), token_override, options) {
+        Ok(live) => live,
+        Err(error) => {
+            return match storage {
+                Some(storage) => storage.finish(Err(error)),
+                None => Err(error),
+            };
         }
-    };
-    // The model is the pile's: hearing reads Voxtral out of its model
-    // collection, so it needs the pile as much as intake does.
-    #[cfg(feature = "discord-hearing")]
-    let hearing = match (hear, cli.pile.clone()) {
-        (false, _) => None,
-        (true, None) => bail!("hearing needs a pile (--pile or PILE)"),
-        (true, Some(pile)) => Some(super::hearing::Config {
-            pile,
-            unstored: state.intake().join(intake::UNSTORED_SPEECH),
-            // Wired to intake by `live::run`.
-            voice_messages: None,
-            voice_messages_from: hear_voice_messages_from
-                .iter()
-                .map(|user| user.get())
-                .collect(),
-        }),
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("start the async runtime")?;
-    let outcome = runtime.block_on(live::run(Live {
-        token,
-        intake,
-        #[cfg(feature = "discord-voice")]
-        voice: voice.map(|(guild, channel)| super::voice::Config {
-            guild,
-            channel,
-            announce,
-            greeting,
-            #[cfg(feature = "discord-hearing")]
-            hearing,
-            requests: super::say::SayQueue::new(
-                discord
-                    .clone()
-                    .expect("the voice was refused without a pile"),
-                channel,
-                speaker_started,
-            ),
-            pile: cli.pile.clone(),
-        }),
-    }));
+    let outcome = runtime.block_on(live::run(live));
     // Whatever is still running (a download, say) does not hold the process
     // up past its own bounded shutdown.
     runtime.shutdown_timeout(std::time::Duration::from_secs(1));
@@ -869,7 +742,7 @@ fn warm(pile: Option<&std::path::Path>, text: &str, hear: bool, out: &mut Out<'_
 
 #[cfg(not(feature = "discord-voice"))]
 fn warm(_: Option<&std::path::Path>, _: &str, _: bool, _: &mut Out<'_>) -> Result<()> {
-    bail!(NO_VOICE)
+    bail!(live::NO_VOICE)
 }
 
 /// `discord warm --hear`: the hearing model loaded as `live --hear` loads
@@ -1539,7 +1412,7 @@ mod tests {
                 "--voice-channel",
                 "2",
             ]);
-            assert_eq!(voice, NO_VOICE);
+            assert_eq!(voice, live::NO_VOICE);
         }
         #[cfg(feature = "discord-voice")]
         {

@@ -24,16 +24,282 @@
 
 #[cfg(feature = "discord-voice")]
 use super::voice;
-use super::{gateway, intake, presence};
+use super::{gateway, intake, operations::{Discord, Rest}, presence};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::future::Future;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+/// Default message posted in `--announce` when the voice connection is up.
+pub const DEFAULT_GREETING: &str = "I'm in voice.";
+
+/// What `discord live --voice-channel` answers in a build without voice.
+#[cfg(not(feature = "discord-voice"))]
+pub const NO_VOICE: &str =
+    "voice is not built into this discord binary; build it with the discord-voice feature";
+
+/// What `discord live --hear` answers in a build without hearing.
+#[cfg(not(feature = "discord-hearing"))]
+pub const NO_HEARING: &str = "hearing is not built into this discord binary; build it with the \
+     discord-hearing feature";
+
+/// What `discord live` answers when given nothing to run: only what this
+/// build can run.
+#[cfg(feature = "discord-voice")]
+pub const NOTHING_TO_RUN: &str = "nothing to run: give --guild and --voice-channel to join a voice \
+     channel, or --intake-channel or --intake-dms for intake";
+#[cfg(not(feature = "discord-voice"))]
+pub const NOTHING_TO_RUN: &str = "nothing to run: give --intake-channel or --intake-dms for intake";
+
 /// How long queued intake work may take to finish at shutdown.
 const INTAKE_DRAIN: Duration = Duration::from_secs(20);
+
+/// Configuration for preparing a [`Live`] gateway session against an already-open
+/// or CLI-selected [`crate::storage::Storage`]. Shared by standalone `discord live`
+/// and in-process hosts such as `erlkonig-owner`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveOptions {
+    pub state_dir: Option<PathBuf>,
+    pub guild: Option<NonZeroU64>,
+    pub voice_channel: Option<NonZeroU64>,
+    pub announce: Option<NonZeroU64>,
+    pub greeting: String,
+    pub intake_channels: Vec<NonZeroU64>,
+    pub intake_dms: bool,
+    pub hear: bool,
+    pub hear_voice_messages_from: Vec<NonZeroU64>,
+    /// Explicit voice environment overrides (e.g. `FACULTIES_VOICE_BACKEND`,
+    /// `FACULTIES_BREEZE_REFERENCE_WAV`, `FACULTIES_BREEZE_REFERENCE_TEXT`).
+    /// Checked before process environment so in-process hosts never mutate `std::env`.
+    pub voice_env: BTreeMap<String, String>,
+    /// Override for Discord's gateway WebSocket URL (for deterministic offline
+    /// integration tests; `None` uses Discord's production gateway).
+    #[doc(hidden)]
+    pub gateway_url: Option<String>,
+}
+
+impl Default for LiveOptions {
+    fn default() -> Self {
+        Self {
+            state_dir: None,
+            guild: None,
+            voice_channel: None,
+            announce: None,
+            greeting: DEFAULT_GREETING.to_owned(),
+            intake_channels: Vec::new(),
+            intake_dms: false,
+            hear: false,
+            hear_voice_messages_from: Vec::new(),
+            voice_env: BTreeMap::new(),
+            gateway_url: None,
+        }
+    }
+}
+
+/// Validate options, preflight the Discord collection, resolve the bot token,
+/// and assemble [`Live`] without touching the network or mutating process env.
+pub fn prepare(
+    storage: Option<crate::storage::Storage>,
+    token_override: Option<String>,
+    options: LiveOptions,
+) -> Result<Live> {
+    let LiveOptions {
+        state_dir,
+        guild,
+        voice_channel,
+        announce,
+        greeting,
+        intake_channels,
+        intake_dms,
+        hear,
+        hear_voice_messages_from,
+        voice_env,
+        gateway_url,
+    } = options;
+    anyhow::ensure!(
+        guild.is_some() == voice_channel.is_some(),
+        "guild and voice_channel must be given together"
+    );
+    let voice = guild.zip(voice_channel);
+    anyhow::ensure!(
+        announce.is_none() || voice.is_some(),
+        "announce requires guild and voice_channel"
+    );
+    anyhow::ensure!(
+        !hear || voice.is_some(),
+        "hear requires guild and voice_channel"
+    );
+    anyhow::ensure!(
+        hear_voice_messages_from.is_empty() || hear,
+        "hear_voice_messages_from requires hear"
+    );
+    #[cfg(not(feature = "discord-voice"))]
+    {
+        if voice.is_some() {
+            bail!(NO_VOICE);
+        }
+        let _ = (announce, greeting, voice_env);
+    }
+    #[cfg(not(feature = "discord-hearing"))]
+    if hear {
+        bail!(NO_HEARING);
+    }
+    #[cfg(not(feature = "discord-hearing"))]
+    let _ = hear_voice_messages_from;
+    // What is heard is stored through intake, which hearing therefore runs.
+    let wants_intake = !intake_channels.is_empty() || intake_dms || hear;
+    if voice.is_none() && !wants_intake {
+        bail!(NOTHING_TO_RUN);
+    }
+    if voice.is_some() || hear {
+        if let Some(storage) = &storage {
+            if let Some(routes) = storage.collection_routes() {
+                anyhow::ensure!(
+                    routes.contains_key(&crate::schemas::models::COLLECTION_SCOPE_ID),
+                    "discord live voice/hearing: the selected workspace has no models role"
+                );
+            }
+        }
+    }
+    let state = StateDir::resolve(state_dir)?;
+    // What was asked for or begun before now is judged by
+    // `crate::discord::say_turn`, never blindly played.
+    #[cfg(feature = "discord-voice")]
+    let speaker_started = crate::discord::moment(crate::clock::now()?);
+    // The voice plays the say requests of the discord collection and records
+    // their outcomes there: it needs the pile, writable.
+    #[cfg(feature = "discord-voice")]
+    if voice.is_some() && storage.is_none() {
+        bail!("the voice plays say requests from the pile; pass --pile or set PILE");
+    }
+    // One store for the life of the host, shared by intake and the voice,
+    // rather than one pile open per message.
+    let discord = storage
+        .as_ref()
+        .map(|storage| Discord::with_storage(storage.clone()));
+    #[cfg(feature = "discord-voice")]
+    if let (Some(_), Some(discord)) = (voice, &discord) {
+        discord.preflight_write().context(
+            "the voice records say request outcomes in the discord collection, which cannot be \
+             written",
+        )?;
+    }
+    let token = match token_override {
+        Some(token) => {
+            anyhow::ensure!(!token.is_empty(), "empty Discord token");
+            token
+        }
+        None => {
+            let discord = discord.as_ref().ok_or_else(|| {
+                anyhow!(
+                    "pile-backed Discord authentication needs --pile or PILE; existing callers may \
+                     explicitly supply --token"
+                )
+            })?;
+            discord.token()?.to_string()
+        }
+    };
+    // Intake that cannot write is off, loudly, and a voice connection runs
+    // either way; without one, nothing is left to run.
+    let off = |reason: String| -> Result<Option<intake::Intake>> {
+        if voice.is_none() {
+            bail!("intake cannot run: {reason}");
+        }
+        eprintln!("[discord] intake is off: {reason}");
+        Ok(None)
+    };
+    let intake = match (wants_intake, discord.clone()) {
+        (false, _) => None,
+        (true, None) => off("it needs a pile (--pile or PILE)".to_owned())?,
+        (true, Some(discord)) => {
+            let mut intake = intake::Intake::new(
+                discord,
+                Box::new(Rest::new(token.clone())),
+                intake_channels,
+                intake_dms,
+                state.intake(),
+                intake::floor_at(std::time::SystemTime::now()),
+            );
+            // The voice channel this session joins is the one it publishes,
+            // so it applies that channel's exclusive voice periods.
+            if let Some((_, channel)) = voice {
+                intake.apply_exclusive_voice_in(channel);
+            }
+            match intake.preflight() {
+                Ok(()) => Some(intake),
+                Err(error) => off(format!(
+                    "the discord collection cannot be written: {error:#}"
+                ))?,
+            }
+        }
+    };
+    // The model is the pile's: hearing reads Voxtral out of its model
+    // collection, so it needs the pile as much as intake does.
+    #[cfg(feature = "discord-hearing")]
+    let hearing = if hear {
+        let storage = storage
+            .as_ref()
+            .ok_or_else(|| anyhow!("hearing needs a pile (--pile or PILE)"))?;
+        Some(super::hearing::Config {
+            pile: storage.path().to_path_buf(),
+            storage: Some(storage.clone()),
+            unstored: state.intake().join(intake::UNSTORED_SPEECH),
+            // Wired to intake by `live::run_until`.
+            voice_messages: None,
+            voice_messages_from: hear_voice_messages_from
+                .iter()
+                .map(|user| user.get())
+                .collect(),
+        })
+    } else {
+        None
+    };
+    #[cfg(feature = "discord-voice")]
+    let voice = match voice {
+        Some((guild, channel)) => {
+            let storage = storage
+                .as_ref()
+                .expect("the voice was refused without a pile");
+            let sources = crate::voice::synthesis::ModelSources::from_settings(
+                &voice_env,
+                Some(storage.path()),
+                Some(storage.clone()),
+            );
+            if let crate::voice::synthesis::ModelSources::Invalid(ref error) = sources {
+                bail!("invalid speech configuration: {error}");
+            }
+            Some(voice::Config {
+                guild,
+                channel,
+                announce,
+                greeting,
+                #[cfg(feature = "discord-hearing")]
+                hearing,
+                requests: super::say::SayQueue::new(
+                    discord
+                        .clone()
+                        .expect("the voice was refused without a pile"),
+                    channel,
+                    speaker_started,
+                ),
+                sources,
+            })
+        }
+        None => None,
+    };
+    Ok(Live {
+        token,
+        intake,
+        #[cfg(feature = "discord-voice")]
+        voice,
+        gateway_url,
+    })
+}
 
 /// The state directory of `discord live`: `intake/` is intake's (where each
 /// channel's intake begins, and what could not be stored). Speech is not
@@ -96,6 +362,9 @@ pub struct Live {
     /// The voice connection, when a voice channel is configured.
     #[cfg(feature = "discord-voice")]
     pub voice: Option<voice::Config>,
+    /// Override for Discord's gateway WebSocket URL (`None` uses Discord's production gateway).
+    #[doc(hidden)]
+    pub gateway_url: Option<String>,
 }
 
 /// A part of the process that runs beside the gateway session as a task of
@@ -106,9 +375,29 @@ pub struct Beside {
     pub task: tokio::task::JoinHandle<Result<()>>,
 }
 
-/// Run the process until the gateway session ends for good, the voice
-/// connection's task ends, or the process is asked to stop.
+/// Run the session until the gateway session ends for good, the voice
+/// connection's task ends, or the process receives SIGINT/SIGTERM.
 pub async fn run(live: Live) -> Result<()> {
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("listen for SIGTERM")?;
+    let stop = async move {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    };
+    run_until(live, stop).await
+}
+
+/// Run the session until the gateway session ends for good, the voice
+/// connection's task ends, or `stop` resolves.
+pub async fn run_until(live: Live, stop: impl Future<Output = ()>) -> Result<()> {
     let wanted = live.intake.as_ref().map_or(0, intake::Intake::intents);
     #[cfg(feature = "discord-voice")]
     let voiced = live.voice.is_some();
@@ -150,7 +439,9 @@ pub async fn run(live: Live) -> Result<()> {
         token: live.token.clone(),
         intents,
         optional,
-        gateway: gateway::GATEWAY.to_owned(),
+        gateway: live
+            .gateway_url
+            .unwrap_or_else(|| gateway::GATEWAY.to_owned()),
         backoff: gateway::BACKOFF,
     });
     // Who is in the voice channel, to tell joins and leaves apart.
@@ -176,8 +467,7 @@ pub async fn run(live: Live) -> Result<()> {
     #[cfg(not(feature = "discord-voice"))]
     let mut voice_task: Option<Beside> = None;
 
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .context("listen for SIGTERM")?;
+    tokio::pin!(stop);
     let outcome = loop {
         tokio::select! {
             ended = &mut discord.task => {
@@ -205,8 +495,7 @@ pub async fn run(live: Live) -> Result<()> {
                     let _ = beside.dispatches.send(dispatch);
                 }
             }
-            _ = tokio::signal::ctrl_c() => break Ok(()),
-            _ = terminate.recv() => break Ok(()),
+            _ = &mut stop => break Ok(()),
         }
     };
     // The bot leaves the voice channel once its dispatches stop coming.
@@ -218,6 +507,8 @@ pub async fn run(live: Live) -> Result<()> {
         worker.stop(INTAKE_DRAIN).await;
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(discord.commands);
+    discord.task.abort();
     outcome
 }
 
@@ -398,5 +689,147 @@ mod tests {
         // A given directory is taken as it is.
         let given = StateDir::resolve(Some(PathBuf::from("/s"))).unwrap();
         assert_eq!(given.intake(), PathBuf::from("/s/intake"));
+    }
+
+    #[test]
+    fn prepare_uses_workspace_shared_storage_and_validates_routes() {
+        use crate::schemas::{config::config, models, workspace as attrs};
+        use triblespace::core::collection::CollectionStoreExt;
+        use triblespace::core::metadata;
+        use triblespace::core::repo::StorageClose;
+        use triblespace::prelude::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pile_path = dir.path().join("node.pile");
+        let key_path = dir.path().join("node.key");
+        std::fs::File::create(&pile_path).unwrap();
+        crate::storage::initialize_signer(&pile_path, Some(&key_path)).unwrap();
+        let base = crate::storage::Storage::new(pile_path.clone(), Some(key_path.clone()));
+        let routes = base
+            .with_pile(|store, signer| {
+                let policy = crate::collection_names::private_policy(signer.verifying_key());
+                let discord = store
+                    .collection("workspace discord", policy.clone())?
+                    .handle();
+                let secrets = store
+                    .collection("workspace secrets", policy.clone())?
+                    .handle();
+                let models_handle = store.collection("workspace models", policy)?.handle();
+                Ok(BTreeMap::from([
+                    (crate::schemas::discord::DEFAULT_SCOPE_ID, discord),
+                    (crate::secrets::DEFAULT_SCOPE_ID, secrets),
+                    (models::COLLECTION_SCOPE_ID, models_handle),
+                ]))
+            })
+            .unwrap();
+        let routed = base.clone().with_collections(routes.clone());
+        let secret = crate::secrets::Secrets::with_storage(routed.clone())
+            .add("bot", b"synthetic-in-process-token")
+            .unwrap();
+        Discord::with_storage(routed.clone())
+            .auth_set(secret)
+            .unwrap();
+
+        let revision = genid();
+        let anchor = genid().id;
+        let mut route_facts = Fragment::empty();
+        for (role, root) in &routes {
+            route_facts += entity! { config::anchor: *role, config::selects: *root };
+        }
+        let signer_vk = base
+            .with_pile(|store, signer| {
+                let cfg = store.collection(
+                    crate::config::COLLECTION_NAME,
+                    crate::collection_names::private_policy(signer.verifying_key()),
+                )?;
+                store.commit(
+                    cfg,
+                    signer,
+                    entity! { &revision @
+                        metadata::tag: attrs::WORKSPACE, config::anchor: anchor,
+                        attrs::enrolled: true, metadata::name: "Synthetic",
+                        attrs::workspace_route*: route_facts,
+                    },
+                )?;
+                Ok(signer.verifying_key())
+            })
+            .unwrap();
+
+        let opened = crate::storage::open_pile_strict_as(&pile_path, signer_vk).unwrap();
+        let shared_pile = crate::storage::SharedPile::new(opened);
+        let shared = crate::storage::Storage::shared_from_pile(
+            pile_path.clone(),
+            Some(key_path.clone()),
+            None,
+            shared_pile.clone(),
+            signer_vk,
+        );
+        let pinned = shared.clone().with_workspace(
+            crate::workspace::Workspace {
+                id: revision.id,
+                anchor,
+                label: "Synthetic".to_owned(),
+                routes: routes.clone(),
+            },
+            signer_vk,
+        );
+
+        let prepared = prepare(
+            Some(pinned.clone()),
+            None,
+            LiveOptions {
+                state_dir: Some(dir.path().join("discord-state")),
+                intake_channels: vec![NonZeroU64::new(100000000000000001).unwrap()],
+                intake_dms: true,
+                ..LiveOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(prepared.token, "synthetic-in-process-token");
+        assert!(prepared.intake.is_some());
+
+        // Missing models role must fail loudly when voice is requested (under discord-voice).
+        #[cfg(feature = "discord-voice")]
+        {
+            let mut routes_no_models = routes.clone();
+            routes_no_models.remove(&models::COLLECTION_SCOPE_ID);
+            let pinned_no_models = shared.clone().with_workspace(
+                crate::workspace::Workspace {
+                    id: revision.id,
+                    anchor,
+                    label: "Synthetic".to_owned(),
+                    routes: routes_no_models,
+                },
+                signer_vk,
+            );
+            let err = prepare(
+                Some(pinned_no_models),
+                None,
+                LiveOptions {
+                    state_dir: Some(dir.path().join("discord-state")),
+                    guild: Some(NonZeroU64::new(100000000000000002).unwrap()),
+                    voice_channel: Some(NonZeroU64::new(100000000000000003).unwrap()),
+                    ..LiveOptions::default()
+                },
+            )
+            .err()
+            .expect("missing models role must fail");
+            assert!(format!("{err:#}").contains("no models role"), "{err:#}");
+        }
+
+        // Unpaired guild/voice_channel must fail cleanly in every feature set.
+        assert!(prepare(
+            Some(pinned),
+            None,
+            LiveOptions {
+                state_dir: Some(dir.path().join("discord-state")),
+                guild: Some(NonZeroU64::new(100000000000000002).unwrap()),
+                ..LiveOptions::default()
+            },
+        )
+        .is_err());
+
+        shared.close().unwrap();
+        shared_pile.close().unwrap();
     }
 }
