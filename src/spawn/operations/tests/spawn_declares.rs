@@ -321,6 +321,68 @@ fn a_spawn_by_a_name_no_zooid_holds_is_refused_and_writes_nothing() {
     assert_eq!(units(&f), 0);
 }
 
+/// Someone already here by their persona (a window with an active Relations
+/// persona) becomes a zooid under that same name: addressing someone who is
+/// here, not naming someone new. A retired persona, a label that is not a
+/// zooid name, and a persona with no brief are refused, and write nothing.
+#[test]
+fn an_active_persona_becomes_a_zooid_under_its_own_name() {
+    let f = fixture();
+    let person = add_person(&f, "window-test");
+    let said = f
+        .spawn
+        .spawn(&wish(
+            Some("A window, now a zooid."),
+            Some("window-test"),
+            PlaceWish::Here,
+        ))
+        .unwrap();
+    assert_eq!(said.name, "window-test");
+    let view = f.spawn.show("window-test").unwrap();
+    assert_eq!(view.id, said.zooid);
+    assert_eq!(
+        view.brief,
+        crate::spawn::text_handle("A window, now a zooid.")
+    );
+    // Its context runs as the persona that was already here.
+    let launched = started(f.spawn.realise(&realising(&f, "window-test")).unwrap());
+    assert_eq!(launched.name, "window-test");
+    let state = f.persona("window-test").unwrap();
+    assert_eq!(state.person, person, "the same persona, not a new one");
+    assert!(!state.retired);
+
+    // Refused, writing nothing: no brief, a retired persona, a label unfit
+    // for a zooid name.
+    add_person(&f, "briefless-test");
+    let error = format!(
+        "{:#}",
+        f.spawn
+            .spawn(&wish(None, Some("briefless-test"), PlaceWish::Here))
+            .unwrap_err()
+    );
+    assert!(error.contains("--brief"), "{error}");
+    add_person(&f, "rested-test");
+    Relations::with_storage(f.storage.clone())
+        .retire("rested-test")
+        .unwrap();
+    let error = format!(
+        "{:#}",
+        f.spawn
+            .spawn(&wish(Some("A rested one."), Some("rested-test"), PlaceWish::Here))
+            .unwrap_err()
+    );
+    assert!(error.contains("no zooid is named rested-test"), "{error}");
+    add_person(&f, "Window Test");
+    let error = format!(
+        "{:#}",
+        f.spawn
+            .spawn(&wish(Some("Spaced out."), Some("Window Test"), PlaceWish::Here))
+            .unwrap_err()
+    );
+    assert!(error.contains("not a zooid name"), "{error}");
+    assert_eq!(f.spawn.list().unwrap().len(), 1, "only the window's zooid");
+}
+
 /// What the morning launcher does every day: spawn an existing named zooid by
 /// its name with its brief file. The same brief declares it again; a changed
 /// one is recorded as a step in its lineage, and the next context starts from
