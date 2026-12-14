@@ -66,7 +66,10 @@ use crate::schemas::spawn::{spawn as attrs, KIND_RUN, KIND_SPAWN, TAG_RESIDENT_R
 
 pub type TextHandle = Inline<Handle<UTF8String>>;
 pub type IntervalValue = Inline<NsTAIInterval>;
-/// A host, named by its node key as custody and the network name peers.
+/// A host, named by an Ed25519 public key: the node's key, or on a node that
+/// switched to a typed key the retained key's public half ([`Spawn::local_host`]).
+/// A placement name only: it grants nothing, and it is not the node's /38
+/// identity or a commit's author. Naming hosts by typed handle is goal 7df30368.
 pub type HostKey = Inline<inlineencodings::ED25519PublicKey>;
 
 /// Prefix of the unit a zooid runs in, before its name.

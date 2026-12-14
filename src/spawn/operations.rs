@@ -425,7 +425,8 @@ pub struct HostedMcp {
 impl HostedMcp {
     /// Exact credential file path bound to one committed run.
     pub fn credential_path(&self, name: &str, run: Id) -> PathBuf {
-        self.credential_dir.join(format!("{name}-{run:x}.mcp-token"))
+        self.credential_dir
+            .join(format!("{name}-{run:x}.mcp-token"))
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
@@ -7279,48 +7280,109 @@ impl Spawn {
     /// not admitted to write the Spawn and Message collections settlement
     /// records into: the same check every write of theirs makes, made before
     /// any persona, lock, script or unit exists rather than hours later.
+    ///
+    /// A typed key is a switched node's: its settlement writes Spawn through
+    /// the keyed writer as H, so Spawn's WRITE is decided keyed for H on the
+    /// exact destination; Message is not on the keyed writer yet (goal
+    /// 5924d7ad), so its legacy WRITE is checked for the retained key beside
+    /// `key`, which the compatibility path signs with.
     fn require_settlement_signer(&self, key: &Path) -> Result<()> {
-        let signer = crate::storage::load_signer(self.storage.path(), Some(key))?;
+        let node = crate::storage::NodeKey::load(self.storage.path(), Some(key))?;
+        let (compat, named) = match &node {
+            crate::storage::NodeKey::Legacy(signer) => (
+                signer.clone(),
+                hex::encode_upper(signer.verifying_key().to_bytes()),
+            ),
+            crate::storage::NodeKey::Keyed(keyed) => {
+                let retained =
+                    key.with_file_name(triblespace::core::signing_key_file::switch::RETIRED_NAME);
+                let compat = triblespace::core::signing_key_file::load_existing(&retained)
+                    .with_context(|| {
+                        format!(
+                            "the unit script would sign with the typed key {}; its Message \
+                             settlement signs with the retained key {}, which is unreadable. \
+                             Nothing was started",
+                            key.display(),
+                            retained.display()
+                        )
+                    })?;
+                (compat, hex::encode_upper(keyed.handle().raw))
+            }
+        };
+        let id = node.id();
         self.storage
             .with_store(|pile, _, runtime| {
-                for (scope, faculty, reader_hint) in [
-                    (DEFAULT_SCOPE_ID, "Spawn", "zooid list"),
-                    (
+                // Spawn, as the settlement's keyed writer writes it.
+                (|| {
+                    let collection = self.storage.open_collection_write_as(
+                        pile,
+                        DEFAULT_SCOPE_ID,
+                        &id,
+                        runtime,
+                    )?;
+                    match &node {
+                        crate::storage::NodeKey::Legacy(signer) => {
+                            crate::collection_names::require_command_write_admission_acquiring(
+                                pile,
+                                collection,
+                                signer,
+                                "Spawn",
+                                "zooid list",
+                                runtime,
+                            )
+                        }
+                        crate::storage::NodeKey::Keyed(keyed) => {
+                            use triblespace::core::capability::{
+                                CapabilityResource, QuorumOutcome,
+                            };
+                            use triblespace::core::repo::KeyedProofRead;
+                            let snapshot = pile.snapshot()?;
+                            let proofs = snapshot
+                                .keyed_proofs(CapabilityResource::from(collection.handle()))
+                                .map_err(|error| anyhow!("read keyed proofs: {error:?}"))?;
+                            match triblespace::core::collection::successor::decide_keyed_writer(
+                                &snapshot,
+                                collection.handle(),
+                                keyed.handle(),
+                                &proofs,
+                            ) {
+                                QuorumOutcome::Met => Ok(()),
+                                outcome => bail!(
+                                    "collection {} does not admit the typed key to WRITE \
+                                     ({outcome:?})",
+                                    hex::encode(collection.handle().raw)
+                                ),
+                            }
+                        }
+                    }
+                })()
+                .context("check WRITE on the Spawn collection")?;
+                // Message, as the compatibility path writes it.
+                (|| {
+                    let collection = self.storage.open_collection_write(
+                        pile,
                         crate::schemas::message::DEFAULT_SCOPE_ID,
+                        compat.verifying_key(),
+                        runtime,
+                    )?;
+                    crate::collection_names::require_command_write_admission_acquiring(
+                        pile,
+                        collection,
+                        &compat,
                         "Message",
                         "message list",
-                    ),
-                ] {
-                    // An explicit workspace route refuses an unadmitted
-                    // writer already on opening; either refusal names the
-                    // collection here.
-                    (|| {
-                        let collection = self.storage.open_collection_write(
-                            pile,
-                            scope,
-                            signer.verifying_key(),
-                            runtime,
-                        )?;
-                        crate::collection_names::require_command_write_admission_acquiring(
-                            pile,
-                            collection,
-                            &signer,
-                            faculty,
-                            reader_hint,
-                            runtime,
-                        )
-                    })()
-                    .with_context(|| format!("check WRITE on the {faculty} collection"))?;
-                }
+                        runtime,
+                    )
+                })()
+                .context("check WRITE on the Message collection")?;
                 Ok(())
             })
             .with_context(|| {
                 format!(
-                    "the unit script would sign with {} (key {}), so the zooid's settlement \
-                     could not record its run. Nothing was started; set TRIBLESPACE_KEY to a \
-                     key admitted to write Spawn and Message",
+                    "the unit script would sign with {} (key {named}), so the zooid's \
+                     settlement could not record its run. Nothing was started; set \
+                     TRIBLESPACE_KEY to a key admitted to write Spawn and Message",
                     key.display(),
-                    hex::encode_upper(signer.verifying_key().to_bytes())
                 )
             })
     }
