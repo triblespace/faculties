@@ -109,6 +109,14 @@ impl Fixture {
             faculties::collection_names::open_configured(&mut pile, scope, signer.verifying_key())
                 .unwrap();
         pile.commit(collection, &signer, fragment).unwrap();
+        // As every writer does: ensure the derived views Orient reads. Orient
+        // itself does no upkeep.
+        drop(
+            pollster::block_on(faculties::storage::ensure_downstream(
+                &mut pile, collection, &signer,
+            ))
+            .unwrap(),
+        );
         pile.close().unwrap();
     }
 
