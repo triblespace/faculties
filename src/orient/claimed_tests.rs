@@ -232,6 +232,9 @@ fn an_abandoned_offer_is_held_against_every_owner_until_its_binding_settles() {
     assert!(cli.is::<HeldDeliveries>(), "{cli:#}");
     assert!(deliveries(f.dir.path()).is_empty(), "nothing re-offered");
     // Another persona is not held by ada's ledger.
+    // The node's maintainer carries the swarm-health latest register (a
+    // registered maintenance target there); here the fixture stands in for it.
+    super::owner_tests::maintain_health_latest(&f);
     library_owner(
         &f,
         f.bea,

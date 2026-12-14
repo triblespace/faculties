@@ -26,6 +26,35 @@ pub(crate) struct Fixture {
 
 pub(crate) const BODY: &str = "synthetic news for the whole crew";
 
+/// The node maintainer's pass over the swarm-health latest register, which
+/// the node registers as a maintenance target (`maintenance::workspace`): an
+/// attached register joins its parent's listing only with its first ATTACH,
+/// so a writer's ensure cannot find it before the maintainer has seeded it.
+pub(crate) fn maintain_health_latest(f: &Fixture) {
+    use triblespace::core::collection::lww_register::register_coordinates;
+    let signer = storage::load_signer(&f.pile, Some(&f.key)).unwrap();
+    let mut store = storage::open_pile_strict_as(&f.pile, signer.verifying_key()).unwrap();
+    let health = collection_names::open_configured(
+        &mut store,
+        schemas::swarm_health::DEFAULT_SCOPE_ID,
+        signer.verifying_key(),
+    )
+    .unwrap();
+    let latest = store
+        .attach(
+            health,
+            register_coordinates(
+                schemas::swarm_health::attrs::node.id(),
+                metadata::created_at.id(),
+            ),
+        )
+        .unwrap();
+    ensured(&mut store, health, &signer);
+    storage::tolerate_own_lag(pollster::block_on(store.maintain_attached(latest, &signer)))
+        .unwrap();
+    store.close().unwrap();
+}
+
 /// What a writer does after its commit (or the host's maintainer, for facts
 /// an older binary left raw): ensure the source's derived views, which is
 /// all an Orient reader reads.
