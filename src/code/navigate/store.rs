@@ -596,24 +596,23 @@ pub fn stage_scan<R: Recall>(
     // (`unit + range`) as identity (pure own-file facts only — zero
     // environment-dependent owner names stamped onto a shared unit, and
     // same-file `impl a::T` / `impl b::T` methods never collide).
-    let mut method_decl_ids: Vec<Option<Id>> = Vec::with_capacity(method_res.defs.len());
+    let mut method_decl_ids = HashMap::new();
     let mut method_defs_by_file: BTreeMap<&str, Fragment> = BTreeMap::new();
-    for def in &method_res.defs {
-        let Some(&unit) = units.get(def.path.as_str()) else {
-            method_decl_ids.push(None);
+    for (site, name) in &method_res.sites {
+        let Some(&unit) = units.get(site.path.as_str()) else {
             continue;
         };
         let frag = method_defs_by_file
-            .entry(def.path.as_str())
+            .entry(site.path.as_str())
             .or_insert_with(Fragment::empty);
-        let range = range_of(&def.site);
+        let range = range_of(site);
         let occ_core = occurrence_core(unit, range);
         let occ_id = occ_core
             .root()
             .expect("method def occurrence core has one root");
         *frag += occ_core;
         let role_h = text(frag, "method_definition");
-        let spell_h = text(frag, &def.method_name);
+        let spell_h = text(frag, name);
         let kind_h = text(frag, "method");
         *frag += entity! { ExclusiveId::force_ref(&occ_id) @
             attrs::role: role_h,
@@ -622,7 +621,7 @@ pub fn stage_scan<R: Recall>(
             metadata::name: spell_h,
             attrs::binds: &occ_id,
         };
-        method_decl_ids.push(Some(occ_id));
+        method_decl_ids.insert(site, occ_id);
     }
     for (_, frag) in method_defs_by_file {
         if !frag.facts().is_empty() {
@@ -660,7 +659,8 @@ pub fn stage_scan<R: Recall>(
 
         let mut distinct_targets: BTreeSet<Id> = BTreeSet::new();
         for cand in &call.candidates {
-            let Some(target_decl) = method_decl_ids[cand.def_idx] else {
+            let Some(&target_decl) = method_decl_ids.get(&method_res.defs[cand.def_idx].site)
+            else {
                 continue;
             };
             let mut relied_units: Vec<Id> = Vec::with_capacity(cand.prov.units.len());

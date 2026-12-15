@@ -144,6 +144,9 @@ pub struct MethodCallResolution {
 /// one revision's already-parsed files.
 #[derive(Clone, Debug)]
 pub struct MethodResolution {
+    /// Syntactic impl sites are shared by every revision holding the file.
+    /// Only the subset with a resolved receiver participates in the rules.
+    pub sites: BTreeMap<Site, String>,
     pub defs: Vec<MethodDef>,
     pub calls: Vec<MethodCallResolution>,
     pub verdict: TerminationVerdict,
@@ -533,6 +536,7 @@ impl<'ast> Visit<'ast> for AliasCollector<'_, '_> {
 }
 
 struct DeclCollector<'a, 's> {
+    sites: &'a mut BTreeMap<Site, String>,
     path: &'a str,
     offset: u64,
     module: Vec<String>,
@@ -600,6 +604,16 @@ impl<'ast> Visit<'ast> for DeclCollector<'_, '_> {
     }
 
     fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
+        // A later type or import edit elsewhere cannot add a definition
+        // retroactively to a previously ingested, byte-identical file.
+        for item in &node.items {
+            if let ImplItem::Fn(m) = item {
+                self.sites.insert(
+                    site_of(self.path, m.sig.ident.span(), self.offset),
+                    m.sig.ident.to_string(),
+                );
+            }
+        }
         let Some((self_tr, mut self_prov)) = resolve_type(
             &node.self_ty,
             self.path,
@@ -706,7 +720,6 @@ struct BodyExtractor<'a, 's> {
     module: Vec<String>,
     aliases: &'a HashMap<String, AliasEntry>,
     fn_rets: &'a HashMap<String, (TypeRef, Prov)>,
-    method_names: &'a HashSet<String>,
     resolver: &'a mut Resolver<'s>,
     type_intern: &'a mut Interner,
     name_intern: &'a mut Interner,
@@ -1139,15 +1152,15 @@ impl BodyExtractor<'_, '_> {
             _ => {}
         }
 
-        if self.method_names.contains(&method_name) {
-            self.calls.push(CallSiteRecord {
-                call_id,
-                recv_id,
-                path: self.path.to_owned(),
-                method_name,
-                site: site_of(self.path, mc.method.span(), self.offset),
-            });
-        }
+        // This occurrence also belongs to the source file. A missing
+        // candidate is a result, not a reason to omit the call site.
+        self.calls.push(CallSiteRecord {
+            call_id,
+            recv_id,
+            path: self.path.to_owned(),
+            method_name,
+            site: site_of(self.path, mc.method.span(), self.offset),
+        });
         call_id
     }
 
@@ -1503,10 +1516,12 @@ pub(crate) fn resolve_methods(
     // Pass 1b: declarations (struct fields, free-fn return types, impl methods).
     let mut fields: HashMap<(String, String), Vec<(TypeRef, Prov)>> = HashMap::new();
     let mut methods: Vec<MethodDef> = Vec::new();
+    let mut sites = BTreeMap::new();
     let mut fn_rets: HashMap<String, (TypeRef, Prov)> = HashMap::new();
 
     for &(path, parsed) in parsed_files {
         let mut dc = DeclCollector {
+            sites: &mut sites,
             path,
             offset: parsed.line_offset,
             module: Vec::new(),
@@ -1532,19 +1547,6 @@ pub(crate) fn resolve_methods(
             .then_with(|| a.site.start.column.cmp(&b.site.start.column))
             .then_with(|| a.declared.cmp(&b.declared))
     });
-
-    let method_names: HashSet<String> = methods.iter().map(|m| m.method_name.clone()).collect();
-    if methods.is_empty() {
-        let (rule_facts, rule_revs) = build_avalanche_rules()?;
-        let analysis = analyze(&rule_facts, rule_revs.iter().copied())
-            .map_err(|e| anyhow!("avalanche analyze: {e:?}"))?;
-        return Ok(MethodResolution {
-            defs: Vec::new(),
-            calls: Vec::new(),
-            verdict: analysis.termination,
-            firings: 0,
-        });
-    }
 
     let mut type_intern = Interner::default();
     let mut name_intern = Interner::default();
@@ -1609,7 +1611,6 @@ pub(crate) fn resolve_methods(
             module: Vec::new(),
             aliases: &aliases,
             fn_rets: &fn_rets,
-            method_names: &method_names,
             resolver,
             type_intern: &mut type_intern,
             name_intern: &mut name_intern,
@@ -1716,6 +1717,7 @@ pub(crate) fn resolve_methods(
     }
 
     Ok(MethodResolution {
+        sites,
         defs: methods,
         calls,
         verdict: analysis.termination,

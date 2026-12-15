@@ -114,6 +114,26 @@ impl Fixture {
     }
 }
 
+fn commit_tree(dir: &Path, msg: &str) {
+    let repo = git2::Repository::open(dir).unwrap();
+    let mut index = repo.index().unwrap();
+    index.remove_all(["*"], None).unwrap();
+    index
+        .add_all(["."], git2::IndexAddOption::DEFAULT, None)
+        .unwrap();
+    index.write().unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let parent = repo.head().unwrap().peel_to_commit().unwrap();
+    let sig = git2::Signature::new(
+        "fixture",
+        "fixture@example.invalid",
+        &git2::Time::new(7200, 0),
+    )
+    .unwrap();
+    repo.commit(Some("HEAD"), &sig, &sig, msg, &tree, &[&parent])
+        .unwrap();
+}
+
 fn head(repo: &Path) -> String {
     git2::Repository::open(repo)
         .unwrap()
@@ -1188,26 +1208,6 @@ fn rust_nav_v2_scan_isolation_byte_identical_caller_across_v1_unique_ambiguous_a
     use triblespace::prelude::blobencodings::UTF8String;
     use triblespace::prelude::*;
 
-    fn commit_tree(dir: &Path, msg: &str) {
-        let repo = git2::Repository::open(dir).unwrap();
-        let mut index = repo.index().unwrap();
-        index.remove_all(["*"], None).unwrap();
-        index
-            .add_all(["."], git2::IndexAddOption::DEFAULT, None)
-            .unwrap();
-        index.write().unwrap();
-        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
-        let parent = repo.head().unwrap().peel_to_commit().unwrap();
-        let sig = git2::Signature::new(
-            "fixture",
-            "fixture@example.invalid",
-            &git2::Time::new(7200, 0),
-        )
-        .unwrap();
-        repo.commit(Some("HEAD"), &sig, &sig, msg, &tree, &[&parent])
-            .unwrap();
-    }
-
     // Byte-identical caller across ALL FOUR scans in one shared pile!
     let caller =
         "use crate::widget::Widget;\n\npub fn call_ping(w: Widget) -> usize {\n    w.ping()\n}\n";
@@ -1894,25 +1894,6 @@ fn rust_nav_v2_rebind_import_alias_and_chain_return_type_with_byte_identical_cal
     //    byte-identical; only `maker.rs` changes `fn make(&self) -> B` to `-> C`.
     //    Old `b::B::ping` candidate MUST stop being satisfied in Rev 2 while staying intact in Rev 1.
     // 3. Compare Rev 1 and Rev 2 against clean single-revision ingests.
-    fn commit_tree(repo_dir: &Path, msg: &str) {
-        let repo = git2::Repository::open(repo_dir).unwrap();
-        let mut index = repo.index().unwrap();
-        index
-            .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
-            .unwrap();
-        index.write().unwrap();
-        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
-        let parent = repo.head().unwrap().peel_to_commit().unwrap();
-        let sig = git2::Signature::new(
-            "fixture",
-            "fixture@example.invalid",
-            &git2::Time::new(7200, 0),
-        )
-        .unwrap();
-        repo.commit(Some("HEAD"), &sig, &sig, msg, &tree, &[&parent])
-            .unwrap();
-    }
-
     let lib = "pub mod a;\npub mod alpha;\npub mod b;\npub mod beta;\npub mod c;\npub mod caller;\npub mod maker;\npub mod middle;\n";
     let alpha = "pub struct T;\nimpl T {\n    pub fn ping(&self) -> u8 { 1 }\n}\n";
     let beta = "pub struct T;\nimpl T {\n    pub fn ping(&self) -> u8 { 2 }\n}\n";
@@ -2113,4 +2094,56 @@ pub fn via_chain(a: A) -> u8 {
     assert_eq!(refs_of(&cr2_code, "src/alpha.rs:3:12", &cr2_rev), r2_alpha);
     assert_eq!(refs_of(&cr2_code, "src/beta.rs:3:12", &cr2_rev), r2_beta);
     assert_eq!(refs_of(&cr2_code, "src/b.rs:3:12", &cr2_rev), r2_b);
+}
+
+#[test]
+fn shared_impl_sites_survive_receiver_resolution_changes() {
+    let ext = "use crate::Widget;
+pub trait Local { fn ping(&self); }
+impl Local for Widget {
+    fn ping(&self) {}
+}
+pub fn run(x: Widget) {
+    x.ping();
+}
+";
+    let resolved = "pub mod ext;\npub struct Widget;\n";
+    let primitive = "pub mod ext;\npub type Widget = u32;\n";
+    let def = select("src/ext.rs:4:8");
+    let call = select("src/ext.rs:7:7");
+    let check = |fixture: &Fixture, rev: &Filter, resolves: bool| {
+        let code = fixture.code();
+        let method = code.definition(&def, rev).unwrap();
+        assert_eq!(bound(&method), "src/ext.rs:4:8-4:12");
+        let invocation = code.definition(&call, rev).unwrap();
+        if resolves {
+            assert_eq!(bound(&invocation), "src/ext.rs:4:8-4:12");
+        } else {
+            assert_eq!(unresolved(&invocation), "method");
+        }
+        let refs = code.references(&def, rev).unwrap();
+        assert_eq!(
+            refs.references
+                .iter()
+                .any(|r| r.spot.site.label() == "src/ext.rs:7:7-7:11"),
+            resolves
+        );
+    };
+    // Only the imported receiver changes. Check each revision in isolation,
+    // after its opposite and again after the other revision has been added.
+    for (first, second, resolves) in [(resolved, primitive, true), (primitive, resolved, false)] {
+        let fixture = Fixture::new(vec![
+            ("Cargo.toml", MANIFEST.to_owned()),
+            ("src/lib.rs", first.to_owned()),
+            ("src/ext.rs", ext.to_owned()),
+        ]);
+        fixture.ingest();
+        let rev = fixture.at_head();
+        check(&fixture, &rev, resolves);
+        fs::write(fixture.repo.join("src/lib.rs"), second).unwrap();
+        commit_tree(&fixture.repo, "change only the receiver type");
+        fixture.ingest();
+        check(&fixture, &fixture.at_head(), !resolves);
+        check(&fixture, &rev, resolves);
+    }
 }
