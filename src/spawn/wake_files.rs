@@ -191,8 +191,11 @@ pub fn write(dir: &Path, parts: &[Part<'_>]) -> Result<()> {
     Ok(())
 }
 
-/// How a context is told to read its wake from `parts`.
-pub fn reading(parts: &[Part<'_>]) -> String {
+/// How a context is told to read its wake from `parts`. Codex contexts were
+/// seen loading the parts into JS or Python and showing the model only
+/// excerpts, or one batch the context clipped, so a Codex context is asked
+/// for one whole part per tool result.
+pub fn reading(parts: &[Part<'_>], provider: super::Provider) -> String {
     let bytes: usize = parts.iter().map(|part| part.text.len()).sum();
     let count = parts.len();
     let mut text = format!(
@@ -212,12 +215,19 @@ pub fn reading(parts: &[Part<'_>]) -> String {
         .and_then(|part| part.path.file_name())
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let how = if provider == super::Provider::Codex {
+        ". Return one part per tool result, in order, as its full text. Loading a file into JS \
+         or Python, printing headings or excerpts, or checking lengths doesn't put its words in \
+         your context."
+    } else {
+        "; you may read several in one step."
+    };
     text.push_str(&format!(
         "\nRead them in order, the first to the last, before anything else in this context: they \
          are the shared self, what you believe and what you are doing. Each part is at most \
          {PART_BYTES} bytes and {PART_LINES} lines, so one file read takes it whole, with no \
-         offsets; you may read several in one step. {last} is the last: the wake ends where it \
-         ends. Joined, the parts are the whole wake; nothing of it was left out.",
+         offsets{how} {last} is the last: the wake ends where it ends. Joined, the parts are the \
+         whole wake; nothing of it was left out.",
     ));
     text.push('\n');
     text
@@ -383,13 +393,27 @@ mod tests {
     fn the_reading_names_every_part_in_order_and_the_last() {
         let wake = "w\n".repeat(PART_LINES * 3);
         let parts = files(Path::new("/s/n.wake"), &wake);
-        let text = reading(&parts);
+        let text = reading(&parts, super::super::Provider::Claude);
         let at = |needle: &str| text.find(needle).unwrap();
         assert!(at("/s/n.wake/part-1-of-3.md") < at("/s/n.wake/part-2-of-3.md"));
         assert!(text.contains("part-3-of-3.md is the last"), "{text}");
         assert!(text.contains(&format!("{} bytes", wake.len())));
         // No margin is kept for steps any more (5 Dec 2026), so none is named.
         assert!(!text.contains("margin"), "{text}");
+        // Only Codex is asked for one whole part per result.
+        for provider in [super::super::Provider::Claude, super::super::Provider::Agy] {
+            let text = reading(&parts, provider);
+            assert!(
+                text.contains("offsets; you may read several in one step. part-3"),
+                "{text}"
+            );
+        }
+        let codex = reading(&parts, super::super::Provider::Codex);
+        assert!(
+            codex.contains("offsets. Return one part per tool result, in order, as its full text."),
+            "{codex}"
+        );
+        assert!(!codex.contains("several in one step"), "{codex}");
         let first = first_input("You are n.", "The brief.", &text);
         assert!(first.find("# Who you are") < first.find("# Brief"));
         assert!(first.find("# Brief") < first.find("# Wake"));

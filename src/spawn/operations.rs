@@ -4249,7 +4249,7 @@ impl Spawn {
             let (agent_input, wake_parts) =
                 if wake_by_files && agy_resume.conversation.is_none() && !wake.is_empty() {
                     let parts = super::wake_files::files(&wake_dir, &wake);
-                    let reading = super::wake_files::reading(&parts);
+                    let reading = super::wake_files::reading(&parts, provider);
                     let input = super::wake_files::first_input(&preamble, &brief.text, &reading);
                     (input, parts)
                 } else {
