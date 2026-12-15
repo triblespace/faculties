@@ -11463,7 +11463,18 @@ mod tests {
         assert_eq!(calls[..2], [0, 232_300]);
         assert!(calls[2] < 232_300 && calls[2] > 0, "{calls:?}");
         assert_eq!(cover.memory_budget, calls[2]);
-        assert!(cover.estimate.unwrap() <= cover::aim_tokens(100_000));
+        // A fed Claude context ends at 90% of its window: the aim is a
+        // working share below that, not below the window.
+        assert!(cover.estimate.unwrap() <= cover::aim_tokens(90_000));
+        assert!(
+            cover
+                .reduction
+                .as_deref()
+                .unwrap_or("")
+                .contains("ends at 90000"),
+            "{:?}",
+            cover.reduction
+        );
         let reduction = cover.reduction.unwrap();
         assert!(reduction.contains("rendered once more"), "{reduction}");
         assert!(!reduction.contains("launched anyway"), "{reduction}");
@@ -11607,6 +11618,23 @@ mod tests {
             "{}",
             cover.summary
         );
+    }
+
+    /// A fed Codex context ends at 85% of its window, before Codex would
+    /// compact it, so the estimate is aimed a working share below that point.
+    #[test]
+    fn a_codex_cover_is_aimed_below_where_its_context_ends() {
+        let f = fixture_rendering(filled(500_000));
+        let mut request = covered(&f, "Codex near its end.", 75.0, Some(258_400));
+        request.provider = Provider::Codex;
+        let cover = f.spawn.run(&request).unwrap().cover.unwrap();
+        // The window is kept as it was given; the end is planned from it.
+        assert_eq!(cover.window, Some(258_400));
+        let estimate = cover.estimate.unwrap();
+        assert!(estimate <= cover::aim_tokens(219_640), "{estimate}");
+        assert!(estimate > cover::aim_tokens(219_640) * 9 / 10, "{estimate}");
+        let reduction = cover.reduction.unwrap();
+        assert!(reduction.contains("219640"), "{reduction}");
     }
 
     #[test]
