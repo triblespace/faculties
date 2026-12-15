@@ -24,8 +24,11 @@ use crate::relations::{
     SelectorOutcome, TieAnnotation,
 };
 use crate::schemas::relations::DEFAULT_SCOPE_ID;
-use crate::storage::{FactArchive, FacultyStore, Noted, Storage};
+#[cfg(test)]
+use crate::storage::NodeKey;
+use crate::storage::{Authored, FactArchive, FacultyStore, Noted, Storage};
 use anyhow::{bail, Context, Result};
+#[cfg(test)]
 use ed25519_dalek::SigningKey;
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
 use triblespace::core::collection::{Collection, CollectionSnapshotExt, CollectionStoreExt};
@@ -34,15 +37,14 @@ use triblespace::prelude::*;
 
 type RelationsReader = crate::storage::AcquiringReader<<FacultyStore as SnapshotSource>::Snapshot>;
 
-struct RelationsStorage<'a> {
-    pile: &'a mut FacultyStore,
-    signer: &'a SigningKey,
+struct RelationsStorage<'a, 'key> {
+    writer: &'a mut Authored<'key>,
     collection: Collection<SimpleArchive>,
     facts: &'a FactArchive,
     reader: &'a RelationsReader,
 }
 
-impl RelationsStorage<'_> {
+impl RelationsStorage<'_, '_> {
     fn with_view<T>(
         &self,
         f: impl FnOnce(&FactArchive, &RelationsReader) -> Result<T>,
@@ -58,19 +60,12 @@ impl RelationsStorage<'_> {
     ) -> Result<T> {
         let (fragment, result) = f(self.facts, self.reader)?;
         if let Some(fragment) = fragment {
-            self.pile
-                .commit(self.collection, self.signer, fragment)
+            self.writer
+                .commit(self.collection, fragment)
                 .context("commit authored Relations fragment")?;
-            drop(
-                pollster::block_on(crate::storage::ensure_downstream(
-                    self.pile,
-                    self.collection,
-                    self.signer,
-                ))
-                .context(
-                    "Relations facts were committed, but ensuring their derived views failed",
-                )?,
-            );
+            self.writer.ensure_downstream(self.collection).context(
+                "Relations facts were committed, but ensuring their derived views failed",
+            )?;
         }
         Ok(result)
     }
@@ -128,13 +123,10 @@ fn with_relations_read<T>(
         &triblespace::core::collection::Support<SimpleArchive>,
     ) -> Result<T>,
 ) -> Result<T> {
-    storage.with_store(|pile, signer, runtime| {
-        let source = storage.open_collection_read(
-            pile,
-            DEFAULT_SCOPE_ID,
-            signer.verifying_key(),
-            runtime,
-        )?;
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let pile = writer.store();
+        let source = storage.open_collection_read_as(pile, DEFAULT_SCOPE_ID, &node, runtime)?;
         let succinct = pile
             .attach(source, simple_to_succinct())
             .context("register Relations Succinct collection")?;
@@ -491,7 +483,7 @@ fn resolve_author(
 }
 
 fn add_organisation(
-    storage: &mut RelationsStorage<'_>,
+    storage: &mut RelationsStorage<'_, '_>,
     profile: ProfileInput,
     source: Vec<String>,
 ) -> Result<AddedOrganisation> {
@@ -528,7 +520,7 @@ fn add_organisation(
     })
 }
 
-fn add_tie(storage: &mut RelationsStorage<'_>, request: TieRequest) -> Result<AddedTie> {
+fn add_tie(storage: &mut RelationsStorage<'_, '_>, request: TieRequest) -> Result<AddedTie> {
     let since = request
         .since
         .as_deref()
@@ -574,7 +566,7 @@ fn add_tie(storage: &mut RelationsStorage<'_>, request: TieRequest) -> Result<Ad
 }
 
 fn end_tie(
-    storage: &mut RelationsStorage<'_>,
+    storage: &mut RelationsStorage<'_, '_>,
     selector: String,
     until: String,
     sources: Vec<String>,
@@ -652,7 +644,7 @@ fn print_ties(
     Ok(())
 }
 
-fn list_ties(storage: &mut RelationsStorage<'_>, selector: String) -> Result<String> {
+fn list_ties(storage: &mut RelationsStorage<'_, '_>, selector: String) -> Result<String> {
     let mut output = String::new();
     storage.with_view(|facts, reader| {
         let (anchor, kind) = resolve_entry_anchor(reader, facts, &selector, true, &EntryKind::ALL)?;
@@ -672,7 +664,7 @@ fn list_ties(storage: &mut RelationsStorage<'_>, selector: String) -> Result<Str
 }
 
 fn add_person(
-    storage: &mut RelationsStorage<'_>,
+    storage: &mut RelationsStorage<'_, '_>,
     profile: ProfileInput,
     id: Option<Id>,
     source: Vec<String>,
@@ -693,7 +685,7 @@ fn add_person(
 }
 
 fn set_profile(
-    storage: &mut RelationsStorage<'_>,
+    storage: &mut RelationsStorage<'_, '_>,
     kind: EntryKind,
     person: String,
     source: Vec<String>,
@@ -735,7 +727,7 @@ fn set_profile(
 }
 
 fn reconcile_profile(
-    storage: &mut RelationsStorage<'_>,
+    storage: &mut RelationsStorage<'_, '_>,
     person_selector: String,
     base: Option<String>,
     patch: ProfilePatch,
@@ -797,7 +789,7 @@ fn lifecycle_state(
 }
 
 fn set_retired(
-    storage: &mut RelationsStorage<'_>,
+    storage: &mut RelationsStorage<'_, '_>,
     kind: EntryKind,
     selector: String,
     retired: bool,
@@ -860,7 +852,7 @@ fn print_profile(mut output: &mut String, id: Id, input: &ProfileInput) -> Resul
 /// Show one person or organisation, with its ties: `kinds` are the entry
 /// kinds the selector may name.
 fn show_entry(
-    storage: &mut RelationsStorage<'_>,
+    storage: &mut RelationsStorage<'_, '_>,
     selector: String,
     kinds: &[EntryKind],
 ) -> Result<String> {
@@ -925,7 +917,7 @@ fn show_entry(
 }
 
 fn list_people(
-    storage: &mut RelationsStorage<'_>,
+    storage: &mut RelationsStorage<'_, '_>,
     limit: usize,
     all: bool,
     retired_only: bool,
@@ -934,7 +926,7 @@ fn list_people(
 }
 
 fn list_entries(
-    storage: &mut RelationsStorage<'_>,
+    storage: &mut RelationsStorage<'_, '_>,
     kind: EntryKind,
     limit: usize,
     all: bool,
@@ -1000,7 +992,7 @@ fn list_entries(
     })
 }
 
-fn create_group(storage: &mut RelationsStorage<'_>, name: String) -> Result<AddedGroup> {
+fn create_group(storage: &mut RelationsStorage<'_, '_>, name: String) -> Result<AddedGroup> {
     storage.update(|facts, reader| {
         match relations::resolve_group(reader, facts, &name)? {
             SelectorOutcome::Missing => {}
@@ -1017,7 +1009,7 @@ fn create_group(storage: &mut RelationsStorage<'_>, name: String) -> Result<Adde
 }
 
 fn add_group_member(
-    storage: &mut RelationsStorage<'_>,
+    storage: &mut RelationsStorage<'_, '_>,
     group_selector: String,
     person_selector: String,
 ) -> Result<GroupAddition> {
@@ -1042,7 +1034,7 @@ fn add_group_member(
 }
 
 fn remove_group_member(
-    storage: &mut RelationsStorage<'_>,
+    storage: &mut RelationsStorage<'_, '_>,
     group_selector: String,
     person_selector: String,
 ) -> Result<GroupRemoval> {
@@ -1069,7 +1061,7 @@ fn remove_group_member(
 }
 
 fn rename_group(
-    storage: &mut RelationsStorage<'_>,
+    storage: &mut RelationsStorage<'_, '_>,
     group_selector: String,
     name: String,
 ) -> Result<GroupRename> {
@@ -1087,7 +1079,10 @@ fn rename_group(
     })
 }
 
-fn mark_colony(storage: &mut RelationsStorage<'_>, group_selector: String) -> Result<ColonyMark> {
+fn mark_colony(
+    storage: &mut RelationsStorage<'_, '_>,
+    group_selector: String,
+) -> Result<ColonyMark> {
     storage.update(|facts, reader| {
         let group = resolve_group_anchor(reader, facts, &group_selector)?;
         if relations::colony_anchors(facts).contains(&group) {
@@ -1101,7 +1096,7 @@ fn mark_colony(storage: &mut RelationsStorage<'_>, group_selector: String) -> Re
 }
 
 fn reconcile_group(
-    storage: &mut RelationsStorage<'_>,
+    storage: &mut RelationsStorage<'_, '_>,
     selector: String,
     explicit_name: Option<String>,
 ) -> Result<GroupReconciliation> {
@@ -1165,7 +1160,7 @@ fn print_group_snapshot(
     Ok(())
 }
 
-fn show_group(storage: &mut RelationsStorage<'_>, selector: String) -> Result<String> {
+fn show_group(storage: &mut RelationsStorage<'_, '_>, selector: String) -> Result<String> {
     let mut output = String::new();
     storage.with_view(|facts, reader| {
         let group = resolve_group_anchor(reader, facts, &selector)?;
@@ -1197,7 +1192,7 @@ fn show_group(storage: &mut RelationsStorage<'_>, selector: String) -> Result<St
     })
 }
 
-fn list_groups(storage: &mut RelationsStorage<'_>) -> Result<String> {
+fn list_groups(storage: &mut RelationsStorage<'_, '_>) -> Result<String> {
     let mut output = String::new();
     storage.with_view(|facts, reader| {
         let colonies = relations::colony_anchors(facts);
@@ -1243,7 +1238,7 @@ fn list_groups(storage: &mut RelationsStorage<'_>) -> Result<String> {
 }
 
 fn resolve_identity(
-    storage: &mut RelationsStorage<'_>,
+    storage: &mut RelationsStorage<'_, '_>,
     first: String,
     second: String,
     same: bool,
@@ -1277,7 +1272,7 @@ fn resolve_identity(
     })
 }
 
-fn list_identities(storage: &mut RelationsStorage<'_>) -> Result<String> {
+fn list_identities(storage: &mut RelationsStorage<'_, '_>) -> Result<String> {
     let mut output = String::new();
     storage.with_view(|facts, _| {
         let heads = relations::identity_heads(facts)?;
@@ -1350,7 +1345,7 @@ impl Relations {
     fn with_relations<T>(
         &self,
         read_only: bool,
-        execute: impl FnOnce(&mut RelationsStorage<'_>) -> Result<T>,
+        execute: impl FnOnce(&mut RelationsStorage<'_, '_>) -> Result<T>,
     ) -> Result<T> {
         self.with_relations_in(read_only, None, execute)
     }
@@ -1362,7 +1357,7 @@ impl Relations {
     fn with_relations_noted<T>(
         &self,
         read_only: bool,
-        execute: impl FnOnce(&mut RelationsStorage<'_>) -> Result<T>,
+        execute: impl FnOnce(&mut RelationsStorage<'_, '_>) -> Result<T>,
     ) -> Result<Noted<T>> {
         let mut notes = Vec::new();
         match self.with_relations_in(read_only, Some(&mut notes), execute) {
@@ -1375,24 +1370,34 @@ impl Relations {
         &self,
         read_only: bool,
         notes: Option<&mut Vec<String>>,
-        execute: impl FnOnce(&mut RelationsStorage<'_>) -> Result<T>,
+        execute: impl FnOnce(&mut RelationsStorage<'_, '_>) -> Result<T>,
     ) -> Result<T> {
-        self.storage.with_store(|pile, signer, runtime| {
-            let collection = self.storage.open_collection_read(
-                pile,
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let collection = self.storage.open_collection_read_as(
+                writer.store(),
                 DEFAULT_SCOPE_ID,
-                signer.verifying_key(),
+                &node,
                 runtime,
             )?;
             if !read_only {
-                self.storage.open_collection_write(
-                    pile,
-                    DEFAULT_SCOPE_ID,
-                    signer.verifying_key(),
-                    runtime,
-                )?;
+                // Refuse an unwritable route before preparing attachments.
+                // Commit rechecks keyed WRITE against a fresh snapshot.
+                match writer.key() {
+                    crate::storage::NodeKey::Legacy(_) => {
+                        self.storage.open_collection_write_as(
+                            writer.store(),
+                            DEFAULT_SCOPE_ID,
+                            &node,
+                            runtime,
+                        )?;
+                    }
+                    crate::storage::NodeKey::Keyed(_) => {
+                        writer.preflight_write(collection, runtime)?
+                    }
+                }
             }
-            with_relations_view(pile, signer, runtime, collection, read_only, notes, execute)
+            with_relations_view(writer, runtime, collection, read_only, notes, execute)
         })
     }
 
@@ -1637,16 +1642,17 @@ impl Relations {
 }
 
 fn with_relations_view<T>(
-    pile: &mut FacultyStore,
-    signer: &SigningKey,
+    writer: &mut Authored<'_>,
     runtime: &Arc<tokio::runtime::Runtime>,
     collection: Collection<SimpleArchive>,
     read_only: bool,
     notes: Option<&mut Vec<String>>,
-    execute: impl FnOnce(&mut RelationsStorage<'_>) -> Result<T>,
+    execute: impl FnOnce(&mut RelationsStorage<'_, '_>) -> Result<T>,
 ) -> Result<T> {
-    let facts_succinct = pile.attach(collection, simple_to_succinct())?;
-    let facts_rank9 = pile.attach(collection, raw_to_rank9(facts_succinct))?;
+    let facts_succinct = writer.store().attach(collection, simple_to_succinct())?;
+    let facts_rank9 = writer
+        .store()
+        .attach(collection, raw_to_rank9(facts_succinct))?;
     // Mutation preparation first derives this key's own commits into the
     // views, so an update reads what this key already wrote. It prepares on
     // the resident views as they then stand: another writer's pending update
@@ -1654,16 +1660,15 @@ fn with_relations_view<T>(
     // reports it, because there is no complete state to wait for. A read
     // attaches what is there and never maintains, whoever the signer is.
     if !read_only {
-        runtime
-            .block_on(async {
-                crate::storage::tolerate_own_lag(
-                    pile.maintain_attached(facts_succinct, signer).await,
-                )?;
-                crate::storage::tolerate_own_lag(pile.maintain_attached(facts_rank9, signer).await)
-            })
-            .context("maintain Relations fact collection")?;
+        writer
+            .maintain_attached(facts_succinct, runtime)
+            .context("maintain Relations Succinct collection")?;
+        writer
+            .maintain_attached(facts_rank9, runtime)
+            .context("maintain Relations Rank9 collection")?;
     }
-    let reader = pile
+    let reader = writer
+        .store()
         .snapshot()
         .context("freeze resident Relations fact collection")?;
     let reader = crate::storage::AcquiringReader::new(reader, Arc::clone(runtime));
@@ -1680,8 +1685,7 @@ fn with_relations_view<T>(
     // Dispatch stays outside block_on: exact byte reads use the retained runtime.
     let payload_reader = reader;
     let mut storage = RelationsStorage {
-        pile,
-        signer,
+        writer,
         collection,
         facts: &view,
         reader: &payload_reader,
@@ -1819,6 +1823,75 @@ mod tests {
     }
 
     #[test]
+    fn switched_people_are_addressable_and_the_old_directory_is_read_only() -> Result<()> {
+        use crate::message::{Message, SendOptions};
+        use triblespace::core::{
+            repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44, signing_key_file,
+        };
+        let dir = tempfile::tempdir()?;
+        let pile = dir.path().join("relations.pile");
+        let key = dir.path().join("self.key");
+        fs::File::create(&pile)?;
+        initialize_signer(&pile, Some(&key))?;
+        let storage = Storage::new(pile, Some(key.clone()));
+        let faculty = Relations::with_storage(storage.clone());
+        let ada = faculty.add(profile("Ada"), None, &[])?.person;
+        let source = || {
+            storage.with_authored(|writer, runtime| {
+                let node = writer.key().id();
+                Ok(storage
+                    .open_collection_read_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?
+                    .handle())
+            })
+        };
+        let old = source()?;
+        fs::rename(
+            &key,
+            key.with_file_name(signing_key_file::switch::RETIRED_NAME),
+        )?;
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let legacy = storage
+            .clone()
+            .with_collections([(DEFAULT_SCOPE_ID, old)].into_iter().collect());
+        assert_eq!(resolve_writer(&legacy, "Ada")?, ada);
+        let err = Relations::with_storage(legacy)
+            .add(profile("Grace"), None, &[])
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<crate::storage::KeyedWriteRefused>()
+                .is_some(),
+            "{err:#}"
+        );
+
+        let grace = faculty.add(profile("Grace"), None, &[])?.person;
+        let reader = faculty.add(profile("Reader"), None, &[])?.person;
+        let current = source()?;
+        assert_ne!(current, old);
+        assert_eq!(resolve_writer(&storage, "Grace")?, grace);
+        assert_eq!(
+            writer_labels(&storage, &BTreeSet::from([reader])),
+            ["Reader"]
+        );
+        let sent = Message::with_storage(storage.clone()).send(&SendOptions {
+            from: "Grace",
+            to: "Reader",
+            text: "hello",
+        })?;
+        assert_eq!(sent.from, grace);
+        assert_eq!(sent.recipient, crate::message::Recipient::Person(reader));
+        storage.with_authored(|writer, _| {
+            let crate::storage::Author::Keyed(author) = writer.author() else {
+                panic!("expected switched key")
+            };
+            let snapshot = writer.store().snapshot()?;
+            let commits = snapshot.keyed_commits(current)?;
+            assert_eq!(commits.len(), 2);
+            assert!(commits.iter().all(|commit| commit.public_key() == author));
+            Ok(())
+        })
+    }
+
+    #[test]
     fn strict_non_writer_refuses_pending_updates_without_publishing() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let runtime = Arc::new(runtime().unwrap());
@@ -1845,16 +1918,22 @@ mod tests {
         .unwrap();
         // The worker carries the newly authored person; a read attaches it.
         crate::storage::carry_facts(&mut pile, source, &owner);
-        with_relations_view(&mut pile, &owner, &runtime, source, true, None, |storage| {
-            assert!(list_people(storage, 20, false, false)?.contains("Ada"));
-            Ok(())
-        })
+        with_relations_view(
+            &mut Authored::new(&mut pile, &NodeKey::Legacy(owner.clone())),
+            &runtime,
+            source,
+            true,
+            None,
+            |storage| {
+                assert!(list_people(storage, 20, false, false)?.contains("Ada"));
+                Ok(())
+            },
+        )
         .unwrap();
 
         let before = pile.snapshot().unwrap().select_records(&selectors).unwrap();
         with_relations_view(
-            &mut pile,
-            &reader,
+            &mut Authored::new(&mut pile, &NodeKey::Legacy(reader.clone())),
             &runtime,
             source,
             true,
@@ -1883,8 +1962,7 @@ mod tests {
         let before = pile.snapshot().unwrap().select_records(&selectors).unwrap();
         for read_only in [true, false] {
             let error = with_relations_view(
-                &mut pile,
-                &reader,
+                &mut Authored::new(&mut pile, &NodeKey::Legacy(reader.clone())),
                 &runtime,
                 source,
                 read_only,
@@ -1907,13 +1985,20 @@ mod tests {
         // Once the worker has carried the second person, the read is the
         // same, now from the attachment.
         crate::storage::carry_facts(&mut pile, source, &owner);
-        with_relations_view(&mut pile, &owner, &runtime, source, true, None, |storage| {
-            assert_eq!(
-                relations::person_anchors(storage.facts),
-                BTreeSet::from([first, second])
-            );
-            Ok(())
-        })
+        with_relations_view(
+            &mut Authored::new(&mut pile, &NodeKey::Legacy(owner.clone())),
+            &runtime,
+            source,
+            true,
+            None,
+            |storage| {
+                assert_eq!(
+                    relations::person_anchors(storage.facts),
+                    BTreeSet::from([first, second])
+                );
+                Ok(())
+            },
+        )
         .unwrap();
         pile.close().unwrap();
     }
@@ -2009,9 +2094,9 @@ mod tests {
         let (later, _, _) = relations::person_fragment(later_person, profile("Ada")).unwrap();
         pile.commit(collection, &signer, later).unwrap();
 
+        let node = NodeKey::Legacy(signer.clone());
         let mut storage = RelationsStorage {
-            pile: &mut pile,
-            signer: &signer,
+            writer: &mut Authored::new(&mut pile, &node),
             collection,
             facts: &view,
             reader: &reader,
