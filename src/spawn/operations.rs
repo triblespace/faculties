@@ -11637,6 +11637,38 @@ mod tests {
         assert!(reduction.contains("219640"), "{reduction}");
     }
 
+    /// codex's catalog names no default model, and the one codex chose has
+    /// differed between runs, so a run that names none is sized for the
+    /// smallest effective window the catalog lists: never larger than what
+    /// codex then runs.
+    #[test]
+    fn a_codex_launch_that_names_no_model_is_sized_for_the_smallest_listed_window() {
+        let f = fixture_rendering(filled(300_000));
+        std::fs::write(
+            f.directory.path().join("codex-models.json"),
+            r#"{"fetched_at":"2026-12-15T06:08:27Z","models":[
+                {"slug":"gpt-wide","context_window":500000,"effective_context_window_percent":95,"visibility":"list"},
+                {"slug":"gpt-narrow","context_window":272000,"effective_context_window_percent":95,"visibility":"list"},
+                {"slug":"gpt-hidden","context_window":100000,"effective_context_window_percent":95,"visibility":"hide"}]}"#,
+        )
+        .unwrap();
+        let mut request = covered(&f, "Codex, no model, no window.", 50.0, None);
+        request.provider = Provider::Codex;
+        let cover = f.spawn.run(&request).unwrap().cover.unwrap();
+        assert_eq!(cover.window, Some(258_400));
+        assert!(
+            cover.window_source.contains("gpt-narrow"),
+            "{}",
+            cover.window_source
+        );
+        assert!(
+            cover.window_source.contains("no model named"),
+            "{}",
+            cover.window_source
+        );
+        assert_eq!(cover.calibration.unwrap().chars_per_token, 4.061);
+    }
+
     #[test]
     fn an_agy_launch_is_sized_at_the_agy_ratio() {
         let f = fixture_rendering(filled(300_000));
