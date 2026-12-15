@@ -196,6 +196,11 @@ impl ReportReader {
                     self.turns.window = Some(window);
                 }
             }
+            // Newer app-servers report compaction as an item. Keep the
+            // completion even when the next usage update is small again.
+            Some("item/completed") if p["item"]["type"] == "contextCompaction" => {
+                self.turns.compacted = true;
+            }
             Some("thread/compacted") => self.turns.compacted = true,
             _ => {}
         }
@@ -433,6 +438,30 @@ mod tests {
         assert!(reader.turns.over(85));
         std::fs::write(path, "").unwrap();
         assert!(reader.advance().is_err());
+    }
+    #[test]
+    fn only_a_completed_compaction_on_the_bound_thread_counts() {
+        let mut reader = ReportReader::new("unused".into());
+        reader.turns.thread_id = Some("main".into());
+        reader.turns.turn_id = Some("active".into());
+        let item = |method: &str, thread: &str, kind: &str| {
+            line(json!({"method":method,"params":{
+                "threadId":thread,"turnId":"active","item":{"type":kind,"id":"i"}
+            }}))
+        };
+        for event in [
+            item("item/started", "main", "contextCompaction"),
+            item("item/completed", "other", "contextCompaction"),
+            item("item/completed", "main", "agentMessage"),
+        ] {
+            reader.line(0, event.as_bytes()).unwrap();
+            assert!(!reader.turns.compacted);
+        }
+        let done = item("item/completed", "main", "contextCompaction");
+        reader.line(0, done.as_bytes()).unwrap();
+        assert!(reader.turns.over(85));
+        assert_eq!(reader.turns.turn_id.as_deref(), Some("active"));
+        assert!(!reader.turns.idle_since(0));
     }
     #[test]
     fn locator_refuses_traversal_and_ambiguous_rollouts() {

@@ -57,6 +57,10 @@ for line in sys.stdin:
                 output()
                 if mode == 'record': key.rename(key.with_suffix('.away'))
                 if mode == 'compact': notify('thread/compacted', turnId=t1)
+                if mode == 'compact-item':
+                    item = dict(type='contextCompaction', id='compaction-1')
+                    notify('item/started', turnId=t1, item=item)
+                    notify('item/completed', turnId=t1, item=item)
                 notify('thread/tokenUsage/updated', turnId=t1, tokenUsage=dict(last=dict(totalTokens=851 if mode in ('full','record') else 10), total=dict(totalTokens=99999), modelContextWindow=1000))
                 complete(t1, dict(message='scripted provider failure', codex_error_info={'failed':'usage_limit_exceeded','limit':'context_window_exceeded','other':'other'}[mode]) if mode in ('failed','limit','other') else None)
                 if mode == 'record':
@@ -146,7 +150,10 @@ fn scripted(
         &stop,
         &mut |run, conversation| {
             seen.push((run, conversation.to_owned()));
-            if matches!(mode, "race" | "race-before" | "race-over" | "steered" | "idle") {
+            if matches!(
+                mode,
+                "race" | "race-before" | "race-over" | "steered" | "idle"
+            ) {
                 assert_eq!(
                     handoff.deliver(Offer {
                         delivery: byte_id(91),
@@ -224,7 +231,7 @@ fn codex_stale_steer_is_reoffered_once_as_a_turn_and_proven_in_rollout() {
 
 #[test]
 fn codex_rollover_records_last_occupancy_or_compaction_after_a_turn() {
-    for mode in ["full", "compact"] {
+    for mode in ["full", "compact", "compact-item"] {
         let (f, launched, end, _, _) = scripted(mode);
         assert_eq!(end, FeedEnd::ContextOver, "{mode}");
         let run = newest_run(&f.spawn, &launched);
@@ -379,6 +386,7 @@ fn codex_rejected_steer_on_context_over_turn_returns_to_prepared_before_closing(
     let answer = handoff
         .lookup_by(byte_id(92), byte_id(91), true, |offer| {
             crate::spawn::handoff::codex_turn(&f.spawn.launch.state_dir, &launched.name, offer)
+                .map(crate::spawn::handoff::Evidence::from)
         })
         .unwrap();
     assert_eq!(
@@ -386,4 +394,34 @@ fn codex_rejected_steer_on_context_over_turn_returns_to_prepared_before_closing(
         Answer::NotSubmitted,
         "rejected steer before close must not be fenced as Held"
     );
+}
+
+#[test]
+fn codex_wake_uses_the_assembled_character_limit() {
+    // The limit counts Unicode characters, including the surrounding prompt.
+    let preamble = crate::spawn::preamble("codex-wake", "agent-cc", false, true, false, None);
+    let base = crate::spawn::assemble_prompt("STUB-WAKE about Reading.", &preamble, "Reading.");
+    for (count, inline) in [(1_048_576, true), (1_048_577, false)] {
+        let fixed = "🌌".repeat(count - base.chars().count());
+        let f = fixture();
+        let spawn = f
+            .relaunch(|launch| launch.parent_owned = true)
+            .with_renderer(Arc::new(StubRenderer {
+                fixed: fixed.clone(),
+                ..Default::default()
+            }));
+        let mut request = named(&f, "Reading.", "codex-wake", true);
+        request.provider = Provider::Codex;
+        let launched = spawn.run(&request).unwrap();
+        assert!(launched.child.as_ref().unwrap().fed);
+        let first = std::fs::read_to_string(launched.report.with_extension("prompt")).unwrap();
+        let run = &f.spawn.show("codex-wake").unwrap().runs[0];
+        assert_eq!(run.prompt, [crate::spawn::text_handle(&first)]);
+        if inline {
+            assert_eq!(first.chars().count(), count);
+            assert!(first.contains(&fixed));
+        }
+        assert_eq!(run.wake.is_empty(), inline);
+        assert_eq!(spawn.launch.wake_dir(&launched.name).exists(), !inline);
+    }
 }
