@@ -2831,7 +2831,15 @@ impl Spawn {
         let mut delivered = wake(budget)?;
         let mut prompt = assemble(&delivered);
         let mut estimate = cover::estimate_tokens(prompt.chars().count(), ratio, overhead);
-        let aim = cover::aim_tokens(window.tokens);
+        // The context ends before the window where spawn ends it (fed Codex,
+        // Claude); agy's ends only when agy compacts, at all of it.
+        let end_percent = match provider {
+            Provider::Codex => super::codex_feed::DEFAULT_CONTEXT_PERCENT,
+            Provider::Claude => self.launch.claude_context_percent,
+            _ => 100,
+        };
+        let end = cover::end_tokens(window.tokens, end_percent);
+        let aim = cover::aim_tokens(end);
         let mut reduction = None;
         if estimate > aim {
             let rendered = delivered.chars().count().saturating_sub(fixed);
@@ -2848,9 +2856,10 @@ impl Spawn {
             let again_estimate =
                 cover::estimate_tokens(again_prompt.chars().count(), ratio, overhead);
             let mut text = format!(
-                "the prompt was estimated at {estimate} tokens, above {aim} (W {} less {}% \
-                 headroom for the work), so the memory part was rendered once more: budget \
-                 {budget} -> {smaller} characters, estimate {again_estimate} tokens",
+                "the prompt was estimated at {estimate} tokens, above {aim} (the context ends \
+                 at {end}, {end_percent}% of W {}, less {}% headroom for the work), so the \
+                 memory part was rendered once more: budget {budget} -> {smaller} characters, \
+                 estimate {again_estimate} tokens",
                 window.tokens,
                 cover::HEADROOM * 100.0
             );
@@ -2963,7 +2972,17 @@ impl Spawn {
                     Ok(window) => return Ok(window),
                     Err(error) => why.push(error),
                 },
-                (None, _) => why.push("no codex model is named (SPAWN_CODEX_MODEL)".to_owned()),
+                (None, Some(path)) => match cover::codex_catalog_least_window(path) {
+                    Ok(window) => return Ok(window),
+                    Err(error) => why.push(format!(
+                        "no codex model is named (SPAWN_CODEX_MODEL), and {error}"
+                    )),
+                },
+                (None, None) => why.push(
+                    "no codex model is named (SPAWN_CODEX_MODEL) and no codex model catalog \
+                     is configured"
+                        .to_owned(),
+                ),
                 (Some(_), None) => why.push("no codex model catalog is configured".to_owned()),
             },
             _ => {}
@@ -4249,7 +4268,7 @@ impl Spawn {
             let (agent_input, wake_parts) =
                 if wake_by_files && agy_resume.conversation.is_none() && !wake.is_empty() {
                     let parts = super::wake_files::files(&wake_dir, &wake);
-                    let reading = super::wake_files::reading(&parts);
+                    let reading = super::wake_files::reading(&parts, provider);
                     let input = super::wake_files::first_input(&preamble, &brief.text, &reading);
                     (input, parts)
                 } else {
@@ -11463,7 +11482,18 @@ mod tests {
         assert_eq!(calls[..2], [0, 232_300]);
         assert!(calls[2] < 232_300 && calls[2] > 0, "{calls:?}");
         assert_eq!(cover.memory_budget, calls[2]);
-        assert!(cover.estimate.unwrap() <= cover::aim_tokens(100_000));
+        // A fed Claude context ends at 90% of its window: the aim is a
+        // working share below that, not below the window.
+        assert!(cover.estimate.unwrap() <= cover::aim_tokens(90_000));
+        assert!(
+            cover
+                .reduction
+                .as_deref()
+                .unwrap_or("")
+                .contains("ends at 90000"),
+            "{:?}",
+            cover.reduction
+        );
         let reduction = cover.reduction.unwrap();
         assert!(reduction.contains("rendered once more"), "{reduction}");
         assert!(!reduction.contains("launched anyway"), "{reduction}");
@@ -11585,6 +11615,140 @@ mod tests {
         let calibration = cover.calibration.unwrap();
         assert_eq!(calibration.n, None);
         assert_eq!(calibration.chars_per_token, cover::DEFAULT_CHARS_PER_TOKEN);
+    }
+
+    #[test]
+    fn a_codex_launch_that_names_no_model_is_sized_at_the_codex_ratio() {
+        let f = fixture_rendering(filled(300_000));
+        let mut request = covered(&f, "Codex unnamed.", 50.0, Some(272_000));
+        request.provider = Provider::Codex;
+        let cover = f.spawn.run(&request).unwrap().cover.unwrap();
+        let calibration = cover.calibration.unwrap();
+        assert_eq!(
+            (calibration.chars_per_token, calibration.n),
+            (4.061, Some(12))
+        );
+        // 50% of 272,000 tokens at 4.061 characters per token.
+        assert_eq!(cover.target_chars, Some(552_296));
+        assert_eq!(cover.memory_budget, 252_296);
+        assert!(cover.reduction.is_none(), "{:?}", cover.reduction);
+        assert!(
+            cover.summary.contains("16300 tokens of harness overhead"),
+            "{}",
+            cover.summary
+        );
+    }
+
+    /// A fed Codex context ends at 85% of its window, before Codex would
+    /// compact it, so the estimate is aimed a working share below that point.
+    #[test]
+    fn a_codex_cover_is_aimed_below_where_its_context_ends() {
+        let f = fixture_rendering(filled(500_000));
+        let mut request = covered(&f, "Codex near its end.", 75.0, Some(258_400));
+        request.provider = Provider::Codex;
+        let cover = f.spawn.run(&request).unwrap().cover.unwrap();
+        // The window is kept as it was given; the end is planned from it.
+        assert_eq!(cover.window, Some(258_400));
+        let estimate = cover.estimate.unwrap();
+        assert!(estimate <= cover::aim_tokens(219_640), "{estimate}");
+        assert!(estimate > cover::aim_tokens(219_640) * 9 / 10, "{estimate}");
+        let reduction = cover.reduction.unwrap();
+        assert!(reduction.contains("219640"), "{reduction}");
+    }
+
+    /// codex's catalog names no default model, and the one codex chose has
+    /// differed between runs, so a run that names none is sized for the
+    /// smallest effective window the catalog lists, a conservative estimate.
+    #[test]
+    fn a_codex_launch_that_names_no_model_is_sized_for_the_smallest_listed_window() {
+        let f = fixture_rendering(filled(300_000));
+        std::fs::write(
+            f.directory.path().join("codex-models.json"),
+            r#"{"fetched_at":"2026-12-15T06:08:27Z","models":[
+                {"slug":"gpt-wide","context_window":500000,"effective_context_window_percent":95,"visibility":"list"},
+                {"slug":"gpt-narrow","context_window":272000,"effective_context_window_percent":95,"visibility":"list"},
+                {"slug":"gpt-hidden","context_window":100000,"effective_context_window_percent":95,"visibility":"hide"}]}"#,
+        )
+        .unwrap();
+        let mut request = covered(&f, "Codex, no model, no window.", 50.0, None);
+        request.provider = Provider::Codex;
+        let cover = f.spawn.run(&request).unwrap().cover.unwrap();
+        assert_eq!(cover.window, Some(258_400));
+        assert!(
+            cover.window_source.contains("gpt-narrow"),
+            "{}",
+            cover.window_source
+        );
+        assert!(
+            cover.window_source.contains("no model named"),
+            "{}",
+            cover.window_source
+        );
+        assert_eq!(cover.calibration.unwrap().chars_per_token, 4.061);
+    }
+
+    #[test]
+    fn an_agy_launch_is_sized_at_the_agy_ratio() {
+        let f = fixture_rendering(filled(300_000));
+        let mut request = covered(&f, "Agy sized.", 50.0, Some(512_000));
+        request.provider = Provider::Agy;
+        let cover = f.spawn.run(&request).unwrap().cover.unwrap();
+        let calibration = cover.calibration.unwrap();
+        assert_eq!(
+            (calibration.chars_per_token, calibration.n),
+            (3.146, Some(406))
+        );
+        // 50% of 512,000 tokens at 3.146 characters per token.
+        assert_eq!(cover.target_chars, Some(805_376));
+        assert_eq!(cover.memory_budget, 505_376);
+        assert!(cover.reduction.is_none(), "{:?}", cover.reduction);
+        assert!(
+            cover.summary.contains("16900 tokens of harness overhead"),
+            "{}",
+            cover.summary
+        );
+    }
+
+    /// Codex contexts were seen loading their wake's parts into JS or Python
+    /// and showing the model excerpts, so a Codex first input asks for one
+    /// whole part per tool result. Others keep the shared sentence. The wake
+    /// is over 1,048,576 characters, so it is read by files however small
+    /// wakes come to be delivered.
+    #[test]
+    fn a_codex_wake_is_read_one_whole_part_per_tool_result() {
+        let f = fixture();
+        let spawn = f
+            .relaunch(|launch| launch.parent_owned = true)
+            .with_renderer(std::sync::Arc::new(filled(1_100_000)));
+        let mut request = f.request("Codex reads its wake.");
+        request.provider = Provider::Codex;
+        let launched = spawn.run(&request).unwrap();
+        let first = std::fs::read_to_string(spawn.launch.file(&launched.name, "prompt")).unwrap();
+        assert!(first.contains("part-01-of-"), "{first}");
+        assert!(
+            first.contains("Return one part per tool result, in order, as its full text."),
+            "{first}"
+        );
+        assert!(
+            first.contains(
+                "Loading a file into JS or Python, printing headings or excerpts, or checking \
+                 lengths doesn't put its words in your context."
+            ),
+            "{first}"
+        );
+        assert!(!first.contains("several in one step"), "{first}");
+
+        let launched = spawn.run(&f.request("Claude reads its wake.")).unwrap();
+        let first = std::fs::read_to_string(spawn.launch.file(&launched.name, "prompt")).unwrap();
+        assert!(first.contains("part-01-of-"), "{first}");
+        assert!(
+            first.contains("you may read several in one step"),
+            "{first}"
+        );
+        assert!(
+            !first.contains("Return one part per tool result"),
+            "{first}"
+        );
     }
 
     #[test]
