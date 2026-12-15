@@ -20,9 +20,13 @@
 //!   the offer's delivery line and then an answer
 //!   ([`super::claude_feed::presented_at`]);
 //!   `pending` while the live binding may still hand it off; on a lookup for
-//!   the explicitly replaced predecessor, `not_submitted` only from a durable
-//!   `prepared` record (which this call turns `withdrawn` under the lock, so no
-//!   producer hands it off afterwards), and `held` for anything else.
+//!   the explicitly replaced predecessor, `not_submitted` from a durable
+//!   `prepared` record, or from a hook offer of a fenced run that agy's record
+//!   shows cut off by a checkpoint before any model call read it
+//!   ([`interrupted_step`]); this call turns either `withdrawn` under the lock,
+//!   so no producer hands it off afterwards. `held` for anything else. So
+//!   `not_submitted` means the exact text never reached a model call, not that
+//!   it was never written: the node offers it again, which may repeat it.
 //!
 //! Every transition runs under one flock (`<name>.offer.lock`), which both
 //! producers take too: the feeder ([`Handoff::hand_off`] with
@@ -70,7 +74,9 @@ pub enum OfferState {
     Prepared,
     /// The intent to hand it off was recorded; it may have been presented.
     Handing(Path),
-    /// A predecessor lookup proved it was never handed off and fenced it.
+    /// A predecessor lookup fenced it: it was never handed off, or the hook
+    /// handed it off and agy's record shows a checkpoint cut it off before
+    /// any model call read it. Either way the node may offer it again.
     Withdrawn,
     /// The provider's record shows it presented, at this turn.
     Accepted(String),
@@ -100,6 +106,9 @@ pub enum Answer {
         turn: String,
     },
     Pending,
+    /// The offer's exact text never reached a model call and never will: it
+    /// was withdrawn ([`OfferState::Withdrawn`]). It may have been written to
+    /// the agent all the same (a hook offer cut off by a checkpoint).
     NotSubmitted,
     Held,
     /// A `deliver` declined before anything was prepared: its run's
@@ -241,6 +250,70 @@ pub fn presented_step(transcript: &str, text: &str) -> Option<u64> {
         }
     }
     None
+}
+
+/// What a provider's own record shows of an offer handed off to it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Evidence {
+    /// The offer's exact text reached a model call, at this turn.
+    Presented(String),
+    /// agy only: the hook injected the offer's exact text, once, and agy's
+    /// very next step was a completed CHECKPOINT: its provider summarised the
+    /// conversation and the context ended before any model call read the
+    /// text ([`interrupted_step`]). The summary paraphrases what came before
+    /// it and holds neither the text nor its delivery line, so this is not a
+    /// presentation; nor does it say the summary kept nothing of the text.
+    Interrupted,
+    /// Nothing either way, or nothing that can be trusted.
+    Nothing,
+}
+
+impl From<Option<String>> for Evidence {
+    fn from(turn: Option<String>) -> Self {
+        turn.map_or(Self::Nothing, Self::Presented)
+    }
+}
+
+/// The step of the PreInvocation hook's ingress of exactly `text` whose very
+/// next step is a completed `CHECKPOINT` (agy's record of a compaction, see
+/// [`super::agy`]): agy summarised the conversation, and the context ended,
+/// before any model call on the text. Only on a record with no ambiguity:
+/// every non-empty line, the last one too, a step with an index; `nonce` (the
+/// text's delivery line) in `transcript` exactly once, in that ingress; both
+/// steps done; and no other step under the ingress's or the checkpoint's
+/// index. A user event (the feeder's), a gap, a step between them, a step not
+/// done, a cut-short ingress, a line that is not a step, or the text recorded
+/// elsewhere answer `None`.
+pub fn interrupted_step(transcript: &str, text: &str, nonce: &str) -> Option<u64> {
+    if transcript.matches(nonce).count() != 1 {
+        return None;
+    }
+    let mut steps = Vec::new();
+    for line in transcript.lines().filter(|line| !line.trim().is_empty()) {
+        let step: serde_json::Value = serde_json::from_str(line).ok()?;
+        steps.push((step_index(&step)?, step));
+    }
+    let hooked = |step: &serde_json::Value| {
+        step["source"] == "SYSTEM_SDK" && step["status"] == "DONE" && ingress_of(step, text)
+    };
+    let mut ingress = steps.iter().filter(|(_, step)| hooked(step));
+    let (index, _) = ingress.next()?;
+    if ingress.next().is_some() {
+        return None;
+    }
+    let next = index.checked_add(1)?;
+    if steps.iter().filter(|(at, _)| at == index).count() != 1 {
+        return None;
+    }
+    let mut after = steps.iter().filter(|(at, _)| *at == next);
+    let (_, checkpoint) = after.next()?;
+    if after.next().is_some() {
+        return None;
+    }
+    (checkpoint["source"] == "SYSTEM"
+        && checkpoint["type"] == "CHECKPOINT"
+        && checkpoint["status"] == "DONE")
+        .then_some(*index)
 }
 
 /// One zooid's sidecar.
@@ -664,8 +737,8 @@ impl Handoff {
     /// The node's `lookup` of `delivery` for `binding`, for agy.
     /// `transcript` reads the offer's conversation's whole
     /// `transcript_full.jsonl`; only the run's own part (from the offer's
-    /// `from`) is judged ([`agy_turn`]). `predecessor` is the node's lookup
-    /// for the binding its current grant replaced.
+    /// `from`) is judged ([`agy_evidence`]). `predecessor` is the node's
+    /// lookup for the binding its current grant replaced.
     pub fn lookup(
         &self,
         binding: Id,
@@ -674,25 +747,42 @@ impl Handoff {
         transcript: impl FnOnce(&Offer) -> Result<String>,
     ) -> Result<Answer> {
         self.lookup_by(binding, delivery, predecessor, |offer| {
-            Ok(agy_turn(offer, &transcript(offer)?))
+            Ok(agy_evidence(offer, &transcript(offer)?))
         })
     }
 
-    /// The node's `lookup`, judged by `evidence`: the turn at which the
-    /// provider's own record shows a handed-off offer presented, or `None`
-    /// while it shows nothing. An error is no evidence either.
+    /// The node's `lookup`, judged by `evidence`: what the provider's own
+    /// record shows of a handed-off offer ([`Evidence`]). An error is no
+    /// evidence. In this order:
+    ///
+    /// 1. A presentation is accepted, whatever else the record shows.
+    /// 2. A hook offer the record shows cut off by a checkpoint
+    ///    ([`Evidence::Interrupted`]) is withdrawn and answers
+    ///    `not_submitted`, only on the predecessor's lookup and only once its
+    ///    run is fenced ([`Handoff::close`]) and not in custody: no producer
+    ///    of it runs again, and its record is final. `not_submitted` then
+    ///    means the exact text never reached a model call, although the hook
+    ///    wrote it; the node offers it again, which may repeat it.
+    /// 3. A prepared offer is withdrawn on the predecessor's lookup once its
+    ///    run is out of custody.
+    /// 4. Anything else is held on the predecessor's lookup, and pending on
+    ///    the live binding's.
     pub fn lookup_by(
         &self,
         binding: Id,
         delivery: Id,
         predecessor: bool,
-        evidence: impl FnOnce(&Offer) -> Result<Option<String>>,
+        evidence: impl FnOnce(&Offer) -> Result<Evidence>,
     ) -> Result<Answer> {
         self.locked(|read| {
             let Read::Found(sidecar) = read else {
                 return Ok((Answer::Held, false));
             };
             let live = sidecar.live;
+            let fenced = sidecar
+                .offer
+                .as_ref()
+                .is_some_and(|offer| sidecar.fenced.contains(&offer.run));
             let Some(offer) = sidecar.offer.as_mut() else {
                 return Ok((Answer::Held, false));
             };
@@ -706,13 +796,27 @@ impl Handoff {
                 OfferState::Withdrawn => return Ok((Answer::NotSubmitted, false)),
                 OfferState::Prepared | OfferState::Handing(_) => {}
             }
+            let mut interrupted = false;
             if matches!(offer.state, OfferState::Handing(_)) {
-                if let Ok(Some(turn)) = evidence(offer) {
-                    offer.state = OfferState::Accepted(turn.clone());
-                    return Ok((Answer::Accepted { turn }, true));
+                match evidence(offer) {
+                    Ok(Evidence::Presented(turn)) => {
+                        offer.state = OfferState::Accepted(turn.clone());
+                        return Ok((Answer::Accepted { turn }, true));
+                    }
+                    Ok(Evidence::Interrupted) => interrupted = true,
+                    Ok(Evidence::Nothing) | Err(_) => {}
                 }
             }
             Ok(match (&offer.state, predecessor) {
+                // The hook wrote it, and the provider summarised the
+                // conversation before any model call read it. Only for a
+                // fenced run out of custody: its record can grow no more.
+                (OfferState::Handing(Path::Hook), true)
+                    if interrupted && fenced && live != Some(offer.run) =>
+                {
+                    offer.state = OfferState::Withdrawn;
+                    (Answer::NotSubmitted, true)
+                }
                 // Only once its run's custody is fenced: until then a
                 // producer of that run may still hand it off.
                 (OfferState::Prepared, true) if live != Some(offer.run) => {
@@ -773,16 +877,24 @@ impl Handoff {
     }
 }
 
-/// agy's evidence: in the run's own part of the conversation's `whole`
-/// transcript (from the offer's `from`), the step at which the offer's exact
-/// text was presented ([`presented_step`]), as `<conversation>:<step>`.
-pub fn agy_turn(offer: &Offer, whole: &str) -> Option<String> {
+/// agy's evidence, from the run's own part of the conversation's `whole`
+/// transcript (from the offer's `from`): the step at which the offer's exact
+/// text was presented ([`presented_step`]), as `<conversation>:<step>`; else
+/// whether its hook ingress was cut off by a checkpoint
+/// ([`interrupted_step`]); else nothing.
+pub fn agy_evidence(offer: &Offer, whole: &str) -> Evidence {
     let part = usize::try_from(offer.from)
         .ok()
         .and_then(|from| whole.get(from..))
         .unwrap_or("");
-    presented_step(part, &presented_text(offer.delivery, &offer.report))
-        .map(|step| format!("{}:{step}", offer.conversation))
+    let text = presented_text(offer.delivery, &offer.report);
+    if let Some(step) = presented_step(part, &text) {
+        return Evidence::Presented(format!("{}:{step}", offer.conversation));
+    }
+    match interrupted_step(part, &text, &delivery_line(offer.delivery)) {
+        Some(_) => Evidence::Interrupted,
+        None => Evidence::Nothing,
+    }
 }
 
 /// Claude's evidence: in the session's transcript among `projects` (the
@@ -835,18 +947,21 @@ pub enum Transcripts {
 }
 
 impl Recipient {
-    /// The provider's own record, read for `offer` ([`agy_turn`],
-    /// [`claude_turn`]).
-    fn evidence(&self, offer: &Offer) -> Result<Option<String>> {
+    /// The provider's own record, read for `offer` ([`agy_evidence`],
+    /// [`claude_turn`], [`codex_turn`]). Only agy's can show an offer cut
+    /// off by a checkpoint.
+    fn evidence(&self, offer: &Offer) -> Result<Evidence> {
         match &self.transcripts {
             Transcripts::Agy { home } => {
                 let path = super::agy::transcript(home, &offer.conversation)?;
                 let whole = std::fs::read_to_string(&path)
                     .with_context(|| format!("read {}", path.display()))?;
-                Ok(agy_turn(offer, &whole))
+                Ok(agy_evidence(offer, &whole))
             }
-            Transcripts::Claude { projects } => claude_turn(projects, offer),
-            Transcripts::Codex => codex_turn(&self.state_dir, &self.zooid, offer),
+            Transcripts::Claude { projects } => claude_turn(projects, offer).map(Evidence::from),
+            Transcripts::Codex => {
+                codex_turn(&self.state_dir, &self.zooid, offer).map(Evidence::from)
+            }
         }
     }
 }
@@ -1875,6 +1990,47 @@ mod tests {
         assert_eq!(
             held(Path::Stdin, &|t| lines(&[input_step(1, t), checkpoint(2)])),
             handing(Path::Stdin)
+        );
+        // Handed off on stdin, its record showing the hook's shape: the
+        // sidecar's path decides, not the record alone.
+        assert_eq!(
+            held(Path::Stdin, &|t| lines(&[hook_step(1, t), checkpoint(2)])),
+            handing(Path::Stdin)
+        );
+        // A line that is not a step, between them in the file, with the
+        // indices still consecutive.
+        assert_eq!(
+            held(Path::Hook, &|t| lines(&[
+                hook_step(1, t),
+                "{\"step_index\":".to_owned(),
+                checkpoint(2)
+            ])),
+            handing(Path::Hook)
+        );
+        // A last line with no newline is read like any other: a second step
+        // under the checkpoint's index there, or a line that is not a step.
+        assert_eq!(
+            held(Path::Hook, &|t| format!(
+                "{}{}",
+                lines(&[hook_step(1, t), checkpoint(2)]),
+                model(2)
+            )),
+            handing(Path::Hook)
+        );
+        assert_eq!(
+            held(Path::Hook, &|t| format!(
+                "{}{{\"step_index\":3,",
+                lines(&[hook_step(1, t), checkpoint(2)])
+            )),
+            handing(Path::Hook)
+        );
+        // The hook's own step not done.
+        assert_eq!(
+            held(Path::Hook, &|t| lines(&[
+                hook_step(1, t).replace("\"DONE\"", "\"RUNNING\""),
+                checkpoint(2)
+            ])),
+            handing(Path::Hook)
         );
         // A hook offer whose record shows a user event is not its hook.
         assert_eq!(
