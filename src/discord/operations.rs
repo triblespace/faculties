@@ -5887,6 +5887,114 @@ mod tests {
         assert!(!format!("{error:#}").contains("synthetic-first-token"));
     }
 
+    /// A foundation that arrived here, bytes and all, and that this host's
+    /// key has not attached yet: what another host's gateway writes looks
+    /// like this here until upkeep takes it up. Its handle.
+    fn arrive(
+        storage: &crate::storage::Storage,
+        fragment: Fragment,
+    ) -> Inline<triblespace::core::inline::encodings::hash::Handle<SimpleArchive>> {
+        // A read over what is here: what arrived before stays unattached.
+        let collection = test_storage(storage)
+            .with_session_read(|session| Ok(session.collection))
+            .unwrap();
+        storage
+            .with_pile(|pile, signer| {
+                let commit = pile.commit(collection, signer, fragment)?;
+                Ok(triblespace::core::inline::encodings::hash::Handle::<
+                    SimpleArchive,
+                >::from_hash(commit.data()))
+            })
+            .unwrap()
+    }
+
+    /// 15 December 2026 (goal 9f560d75): replies to JP were refused before
+    /// posting, on sky and on the Mac, because one Discord line from
+    /// another host had arrived but was not attached here yet. Choosing the
+    /// bot takes up what arrived first, then reads as strictly as before:
+    /// the reply posts, with the bound bot.
+    #[test]
+    fn an_arrived_unattached_message_line_never_refuses_a_send() {
+        let directory = tempfile::tempdir().unwrap();
+        let (pile, key) = fresh_storage(&directory);
+        let storage = crate::storage::Storage::shared(pile, Some(key));
+        let operations = Discord::with_storage(storage.clone());
+        let secrets = crate::secrets::Secrets::with_storage(storage.clone());
+        let bot = secrets.add("bot", b"synthetic-bot-token").unwrap();
+        operations.auth_set(bot).unwrap();
+        let channel = "100000000000000703";
+        let messages = parse_messages(
+            vec![message_json(
+                "100000000000000730",
+                channel,
+                "a line from another host",
+                None,
+                json!([]),
+            )],
+            channel,
+        )
+        .unwrap();
+        let line = build_ingest_fragment(&messages, None, None, |_, _| {
+            unreachable!("no attachment to download")
+        })
+        .unwrap();
+        let arrived = hex::encode(arrive(&storage, line).raw);
+        // The live shape: an ordinary read names it as not loaded.
+        let (_, notes) = operations.auth_status_read().unwrap();
+        assert!(
+            notes.iter().any(|note| note.contains(&arrived)),
+            "{notes:?}"
+        );
+
+        let sent = operations
+            .send_using(
+                channel,
+                "reply",
+                &[],
+                Some("100000000000000730"),
+                |token, channel, body, _, _| {
+                    assert_eq!(token, "synthetic-bot-token");
+                    let mut reply =
+                        message_json("100000000000000731", channel, body, None, json!([]));
+                    reply["message_reference"] =
+                        json!({ "message_id": "100000000000000730", "channel_id": channel });
+                    Ok(reply)
+                },
+            )
+            .unwrap();
+        assert_eq!(sent.message_id, "100000000000000731");
+        let (_, notes) = operations.auth_status_read().unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    /// Sol's 27 November property, for a newer binding that has arrived
+    /// but is not attached yet: it is taken up and posted with, never
+    /// passed over for the previous bot's still-valid token.
+    #[test]
+    fn an_arrived_unattached_newer_binding_is_the_one_posted_with() {
+        let directory = tempfile::tempdir().unwrap();
+        let (pile, key) = fresh_storage(&directory);
+        let storage = crate::storage::Storage::shared(pile, Some(key));
+        let operations = Discord::with_storage(storage.clone());
+        let secrets = crate::secrets::Secrets::with_storage(storage.clone());
+        let first = secrets.add("bot", b"synthetic-first-token").unwrap();
+        let revision = operations.auth_set(first).unwrap();
+        let second = secrets.add("bot", b"synthetic-second-token").unwrap();
+        let arrived =
+            hex::encode(arrive(&storage, discord_model::auth_fragment(second, [revision])).raw);
+        let (status, notes) = operations.auth_status_read().unwrap();
+        assert_eq!(status.selected().unwrap(), first);
+        assert!(
+            notes.iter().any(|note| note.contains(&arrived)),
+            "{notes:?}"
+        );
+
+        assert_eq!(
+            operations.token().unwrap().as_str(),
+            "synthetic-second-token"
+        );
+    }
+
     /// 26 November 2026: five foundations written on another host stranded
     /// there, and every Discord write and read refused for five hours. An
     /// append reads nothing; a read answers over what is here and names
