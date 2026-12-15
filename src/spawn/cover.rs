@@ -182,6 +182,50 @@ pub fn codex_catalog_window(path: &Path, model: &str) -> Result<Window, String> 
     })
 }
 
+/// The window a codex run that names no model is sized for. codex's catalog
+/// names no default, and the model codex chose without one has differed
+/// between runs (gpt-6.3-astra, once gpt-6.2-sol), so the smallest effective
+/// window among the models the catalog lists (`visibility` "list", or none
+/// given). A conservative estimate, not a guarantee: the launcher reads the
+/// host's catalog, which can list other models than the profile codex then
+/// loads.
+pub fn codex_catalog_least_window(path: &Path) -> Result<Window, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("codex model catalog {}: {error}", path.display()))?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| format!("codex model catalog {}: {error}", path.display()))?;
+    let least = value["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["visibility"].as_str().is_none_or(|v| v == "list"))
+        .filter_map(|entry| {
+            let window = entry["context_window"].as_u64().filter(|w| *w > 0)?;
+            let percent = entry["effective_context_window_percent"]
+                .as_u64()
+                .filter(|percent| (1..=100).contains(percent))
+                .unwrap_or(100);
+            Some((
+                window * percent / 100,
+                entry["slug"].as_str()?,
+                window,
+                percent,
+            ))
+        })
+        .min_by_key(|(effective, ..)| *effective)
+        .ok_or_else(|| format!("codex model catalog {} lists no model", path.display()))?;
+    let (tokens, slug, window, percent) = least;
+    Ok(Window {
+        tokens,
+        source: format!(
+            "codex model catalog {} (no model named: the smallest listed window, {slug}: \
+             {window} x {percent}%, fetched {})",
+            path.display(),
+            value["fetched_at"].as_str().unwrap_or("at an unknown time")
+        ),
+    })
+}
+
 /// How one launch sized its cover, for the run record.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CoverRecord {

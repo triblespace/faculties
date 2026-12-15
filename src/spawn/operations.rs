@@ -2972,7 +2972,17 @@ impl Spawn {
                     Ok(window) => return Ok(window),
                     Err(error) => why.push(error),
                 },
-                (None, _) => why.push("no codex model is named (SPAWN_CODEX_MODEL)".to_owned()),
+                (None, Some(path)) => match cover::codex_catalog_least_window(path) {
+                    Ok(window) => return Ok(window),
+                    Err(error) => why.push(format!(
+                        "no codex model is named (SPAWN_CODEX_MODEL), and {error}"
+                    )),
+                },
+                (None, None) => why.push(
+                    "no codex model is named (SPAWN_CODEX_MODEL) and no codex model catalog \
+                     is configured"
+                        .to_owned(),
+                ),
                 (Some(_), None) => why.push("no codex model catalog is configured".to_owned()),
             },
             _ => {}
@@ -11648,8 +11658,7 @@ mod tests {
 
     /// codex's catalog names no default model, and the one codex chose has
     /// differed between runs, so a run that names none is sized for the
-    /// smallest effective window the catalog lists: never larger than what
-    /// codex then runs.
+    /// smallest effective window the catalog lists, a conservative estimate.
     #[test]
     fn a_codex_launch_that_names_no_model_is_sized_for_the_smallest_listed_window() {
         let f = fixture_rendering(filled(300_000));
