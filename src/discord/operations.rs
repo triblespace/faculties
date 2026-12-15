@@ -6047,6 +6047,173 @@ mod tests {
         );
     }
 
+    /// Measurement for goal 9f560d75, not a gate (run with --ignored): what
+    /// taking up arrived foundations costs a send, on a Discord collection
+    /// of `JANOJ_LINES` lines (default 35,000, about sky's), each its own
+    /// commit, carried and attached once as the maintenance daemon leaves
+    /// it. Prints medians of `JANOJ_REPS` runs (default 7) for: today's
+    /// strict read alone, the upkeep alone, `token()`, and a whole send
+    /// through a fake transport; then the same with three lines arrived
+    /// and not attached.
+    #[test]
+    #[ignore]
+    fn measure_send_take_up_on_a_sky_sized_collection() {
+        use std::time::Instant;
+        let lines: u64 = std::env::var("JANOJ_LINES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(35_000);
+        let reps: usize = std::env::var("JANOJ_REPS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(7);
+        let directory = tempfile::tempdir().unwrap();
+        let (pile, key) = fresh_storage(&directory);
+        let storage = crate::storage::Storage::shared(pile.clone(), Some(key));
+        let operations = Discord::with_storage(storage.clone());
+        let secrets = crate::secrets::Secrets::with_storage(storage.clone());
+        let bot = secrets.add("bot", b"synthetic-bot-token").unwrap();
+        operations.auth_set(bot).unwrap();
+        let channel = "100000000000000704";
+        let line = |n: u64| {
+            let id = (100000000000100000_u64 + n).to_string();
+            let messages = parse_messages(
+                vec![message_json(
+                    &id,
+                    channel,
+                    &format!("line {n}"),
+                    None,
+                    json!([]),
+                )],
+                channel,
+            )
+            .unwrap();
+            build_ingest_fragment(&messages, None, None, |_, _| unreachable!()).unwrap()
+        };
+        let collection = discord_collection(&storage);
+        let started = Instant::now();
+        storage
+            .with_pile(|pile, signer| {
+                for n in 0..lines {
+                    pile.commit(collection, signer, line(n))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        eprintln!("fixture: {lines} commits in {:?}", started.elapsed());
+        let started = Instant::now();
+        storage
+            .with_store(|store, signer, runtime| {
+                runtime
+                    .block_on(crate::storage::maintain_downstream(
+                        store, collection, signer,
+                    ))
+                    .map(drop)
+            })
+            .unwrap();
+        eprintln!("fixture: maintained in {:?}", started.elapsed());
+        // Sky's collection also has its word and trigram search covers
+        // attached and maintained, so a strict session's upkeep feeds them
+        // too.
+        let started = Instant::now();
+        let docs = crate::discord::index::index(&storage).unwrap();
+        eprintln!(
+            "fixture: search covers maintained in {:?}, docs {docs:?}",
+            started.elapsed()
+        );
+        let (_, notes) = operations.auth_status_read().unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        eprintln!("pile {} bytes", std::fs::metadata(&pile).unwrap().len());
+
+        let median = |label: &str, mut run: Box<dyn FnMut() -> Duration + '_>| {
+            let mut times: Vec<Duration> = (0..reps).map(|_| run()).collect();
+            times.sort();
+            eprintln!(
+                "{label}: median {:?} (min {:?}, max {:?}, n={reps})",
+                times[reps / 2],
+                times[0],
+                times[reps - 1]
+            );
+        };
+        let timed = |work: &dyn Fn()| {
+            let started = Instant::now();
+            work();
+            started.elapsed()
+        };
+        let strict_read = || {
+            operations
+                .storage()
+                .with_session(|session| discord_model::auth_status(&session.facts).selected())
+                .unwrap();
+        };
+        let read_session = || {
+            operations
+                .storage()
+                .with_session_read(|session| Ok(drop(session.facts.clone())))
+                .unwrap()
+        };
+        let token = || drop(operations.token().unwrap());
+        let mut sent = 0_u64;
+        let mut send = || {
+            sent += 1;
+            let id = (100000000000900000_u64 + sent).to_string();
+            let started = Instant::now();
+            operations
+                .send_using(channel, "reply", &[], None, |_, channel, body, _, _| {
+                    Ok(message_json(&id, channel, body, None, json!([])))
+                })
+                .unwrap();
+            started.elapsed()
+        };
+        let store_entry = || storage.with_store(|_, _, _| Ok(())).unwrap();
+        let open = || {
+            let discord = operations.storage();
+            storage
+                .with_store(|store, signer, runtime| {
+                    discord
+                        .open_collection(store, signer.verifying_key(), runtime)
+                        .map(drop)
+                })
+                .unwrap()
+        };
+        eprintln!("-- nothing arrived");
+        median("store entry alone", Box::new(|| timed(&store_entry)));
+        median("open the collection alone", Box::new(|| timed(&open)));
+        median(
+            "strict session (take up, then read)",
+            Box::new(|| timed(&strict_read)),
+        );
+        median(
+            "read session (no take up)",
+            Box::new(|| timed(&read_session)),
+        );
+        median("token()", Box::new(|| timed(&token)));
+        median("whole send", Box::new(&mut send));
+
+        eprintln!("-- three lines arrived, not attached, before each run");
+        let mut arrived = 0_u64;
+        let mut arrive_three = || {
+            for _ in 0..3 {
+                arrived += 1;
+                arrive(&storage, line(lines + arrived));
+            }
+        };
+        median(
+            "token()",
+            Box::new(|| {
+                arrive_three();
+                timed(&token)
+            }),
+        );
+        median(
+            "whole send",
+            Box::new(|| {
+                arrive_three();
+                send()
+            }),
+        );
+    }
+
     /// 26 November 2026: five foundations written on another host stranded
     /// there, and every Discord write and read refused for five hours. An
     /// append reads nothing; a read answers over what is here and names
