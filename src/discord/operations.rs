@@ -40,24 +40,23 @@ use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use anybytes::Bytes;
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use ed25519_dalek::{SigningKey, VerifyingKey};
+#[cfg(test)]
+use ed25519_dalek::SigningKey;
 use hifitime::{Epoch, TimeScale};
 use reqwest::blocking::Client;
 use serde_json::{json, Value as JsonValue};
 use zeroize::Zeroizing;
 
-use crate::collection_names::open_exact_in;
 use crate::discord as discord_model;
 use crate::files as file_capability;
 use crate::schemas::archive::archive;
 use crate::schemas::discord::{discord, DEFAULT_SCOPE_ID};
 use crate::schemas::files::file;
 use crate::storage::{AcquiringReader, FactArchive, FacultySnapshot, FacultyStore};
+use crate::storage::{Author, Authored, Commit};
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
 use triblespace::core::blob::encodings::succinctarchive::Rank9AcceleratedSuccinctArchiveBlob;
-use triblespace::core::collection::{
-    records::CollectionHandle, Collection, CollectionCommit, CollectionStoreExt, Support,
-};
+use triblespace::core::collection::{Collection, CollectionStoreExt, Support};
 use triblespace::core::metadata;
 use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
 use triblespace::prelude::blobencodings::RawBytes;
@@ -152,7 +151,7 @@ pub struct SendReceipt {
     /// with it and a later read shows it; an unreadable relation is stored
     /// as no reply, and said here with its reason.
     pub reply: ReplyRelation,
-    pub commit: CollectionCommit,
+    pub commit: Commit,
 }
 
 /// What one Discord message object says it replies to ([`replied_to`]).
@@ -239,7 +238,7 @@ pub struct ChannelReceipt {
     pub channel_id: String,
     pub observations: usize,
     pub coverage: Option<discord_model::CoverageInterval>,
-    pub commit: Option<CollectionCommit>,
+    pub commit: Option<Commit>,
     /// The forward read stopped at its page budget with more to read: pull
     /// again to go on.
     pub more: bool,
@@ -502,7 +501,6 @@ impl Discord {
     fn storage(&self) -> DiscordStorage<'_> {
         DiscordStorage {
             storage: &self.storage,
-            collection: None,
         }
     }
     /// Metadata only: this does not open a Secrets version.
@@ -817,10 +815,7 @@ impl Discord {
         options.validate()?;
         let storage = self.storage();
         storage.storage.scope(|owner| {
-            let storage = DiscordStorage {
-                storage: owner,
-                collection: storage.collection,
-            };
+            let storage = DiscordStorage { storage: owner };
             let mut view = storage.with_session_read(|session| Ok(session.view()))?;
             pull_channel(
                 storage,
@@ -848,7 +843,7 @@ impl Discord {
         message: JsonValue,
         floor: u64,
         source: &mut dyn Source,
-    ) -> Result<CollectionCommit> {
+    ) -> Result<Commit> {
         let (mut fragment, message_id, channel_id) =
             message_fragment(message, |url, size| source.attachment(url, size))?;
         ensure!(
@@ -874,7 +869,7 @@ impl Discord {
     /// one active at any moment from when the utterance began to now) it is
     /// published as notifying the period's recipients only
     /// ([`discord_model::exclusive_utterance_fragment`]).
-    pub fn observe_utterance(&self, utterance: &Utterance, floor: u64) -> Result<CollectionCommit> {
+    pub fn observe_utterance(&self, utterance: &Utterance, floor: u64) -> Result<Commit> {
         let channel = utterance.channel.to_string();
         let anchor = discord_model::utterance_id(
             &channel,
@@ -882,19 +877,21 @@ impl Discord {
             utterance.started(),
         )?;
         let exclusive = self.line_audience(&channel, Some(anchor), utterance.started())?;
-        let mut fragment = discord_model::utterance_line_fragment(
-            &channel,
-            &utterance.user.to_string(),
-            utterance.started(),
-            &utterance.transcript,
-            (!utterance.wav.is_empty()).then(|| utterance.wav.clone()),
-            utterance.attachment,
-            exclusive.as_ref(),
-            Some(self.storage().publisher()?),
-        )?;
-        fragment += discord_model::intake_fragment(&channel, floor)?;
-        self.storage().publish(
-            fragment,
+        self.storage().publish_as(
+            |author| {
+                let mut fragment = discord_model::utterance_line_fragment(
+                    &channel,
+                    &utterance.user.to_string(),
+                    utterance.started(),
+                    &utterance.transcript,
+                    (!utterance.wav.is_empty()).then(|| utterance.wav.clone()),
+                    utterance.attachment,
+                    exclusive.as_ref(),
+                    Some(publisher(author)),
+                )?;
+                fragment += discord_model::intake_fragment(&channel, floor)?;
+                Ok(fragment)
+            },
             format!(
                 "discord: heard user {} in voice channel {channel} at {}",
                 utterance.user,
@@ -945,25 +942,27 @@ impl Discord {
     /// In an exclusive voice period covering the utterance from its
     /// beginning to now it is published as exclusive, as the utterance will
     /// be.
-    pub fn observe_sentence(&self, sentence: &Sentence, floor: u64) -> Result<CollectionCommit> {
+    pub fn observe_sentence(&self, sentence: &Sentence, floor: u64) -> Result<Commit> {
         let channel = sentence.channel.to_string();
         let start = unix_millisecond(sentence.start_ms);
         let heard = unix_millisecond(sentence.heard_ms);
         let user = sentence.user.to_string();
         let anchor = discord_model::utterance_id(&channel, &user, start)?;
         let exclusive = self.line_audience(&channel, Some(anchor), start)?;
-        let mut fragment = discord_model::sentence_line_fragment(
-            &channel,
-            &user,
-            start,
-            heard,
-            &sentence.text,
-            exclusive.as_ref(),
-            Some(self.storage().publisher()?),
-        )?;
-        fragment += discord_model::intake_fragment(&channel, floor)?;
-        self.storage().publish(
-            fragment,
+        self.storage().publish_as(
+            |author| {
+                let mut fragment = discord_model::sentence_line_fragment(
+                    &channel,
+                    &user,
+                    start,
+                    heard,
+                    &sentence.text,
+                    exclusive.as_ref(),
+                    Some(publisher(author)),
+                )?;
+                fragment += discord_model::intake_fragment(&channel, floor)?;
+                Ok(fragment)
+            },
             format!(
                 "discord: heard user {} finish a sentence in voice channel {channel} at {}",
                 sentence.user,
@@ -977,26 +976,24 @@ impl Discord {
     /// [`Self::observe_utterance`] records it, so readers take the notice for
     /// news. The same change stored again converges on the same notice. In
     /// an exclusive voice period it notifies the period's recipients only.
-    pub fn observe_presence(
-        &self,
-        change: &PresenceChange,
-        floor: u64,
-    ) -> Result<CollectionCommit> {
+    pub fn observe_presence(&self, change: &PresenceChange, floor: u64) -> Result<Commit> {
         let channel = change.channel.to_string();
         let exclusive = self.line_audience(&channel, None, change.seen())?;
         let user = change.user.to_string();
-        let mut fragment = discord_model::presence_line_fragment(
-            &channel,
-            &user,
-            change.name.as_deref(),
-            change.presence,
-            change.seen(),
-            exclusive.as_ref(),
-            Some(self.storage().publisher()?),
-        )?;
-        fragment += discord_model::intake_fragment(&channel, floor)?;
-        self.storage().publish(
-            fragment,
+        self.storage().publish_as(
+            |author| {
+                let mut fragment = discord_model::presence_line_fragment(
+                    &channel,
+                    &user,
+                    change.name.as_deref(),
+                    change.presence,
+                    change.seen(),
+                    exclusive.as_ref(),
+                    Some(publisher(author)),
+                )?;
+                fragment += discord_model::intake_fragment(&channel, floor)?;
+                Ok(fragment)
+            },
             format!(
                 "discord: user {} {} voice channel {channel} at {}",
                 change.user,
@@ -1040,8 +1037,8 @@ impl Discord {
     /// cannot be read whole. The period applied, if any.
     pub fn apply_exclusive_voice(&self, channel: &str, publisher: &str) -> Result<Option<Id>> {
         discord_model::validate_snowflake(publisher).context("the publisher's bot user id")?;
-        let writer = self.storage().publisher()?;
         self.storage().with_session(|session| {
+            let writer = self::publisher(session.writer.author());
             let now = crate::clock::now()?;
             let key = now.to_tai_duration().total_nanoseconds();
             let Some(period) =
@@ -1060,7 +1057,7 @@ impl Discord {
     }
     /// Record the Discord user a bot token of this pile authenticates as, so
     /// readers can tell the pile's own messages from everyone else's.
-    pub fn record_bot_account(&self, user_id: &str) -> Result<CollectionCommit> {
+    pub fn record_bot_account(&self, user_id: &str) -> Result<Commit> {
         self.storage().publish(
             discord_model::bot_account_fragment(user_id)?,
             format!("discord: bot account is user {user_id}"),
@@ -1103,7 +1100,7 @@ impl Discord {
         &self,
         request: Id,
         outcome: discord_model::SayOutcome<'_>,
-    ) -> Result<CollectionCommit> {
+    ) -> Result<Commit> {
         let what = match outcome {
             discord_model::SayOutcome::Started => "started",
             discord_model::SayOutcome::Played => "played",
@@ -1138,7 +1135,7 @@ impl Discord {
     /// The store as it is now, to tell later whether anything arrived.
     pub fn store_snapshot(&self) -> Result<crate::storage::FacultySnapshot> {
         self.storage
-            .with_store(|store, _, _| store.snapshot().context("freeze the store"))
+            .with_authored(|writer, _| writer.store().snapshot().context("freeze the store"))
     }
     /// Prove that this process can publish to the Discord collection.
     pub fn preflight_write(&self) -> Result<()> {
@@ -1556,7 +1553,6 @@ fn person_label(reader: &impl BlobStoreGet, relations: &FactArchive, person: Id)
 #[derive(Clone, Copy)]
 struct DiscordStorage<'a> {
     storage: &'a crate::storage::Storage,
-    collection: Option<CollectionHandle>,
 }
 
 #[derive(Clone)]
@@ -1568,11 +1564,10 @@ struct CollectionView {
 }
 
 struct DiscordSession<'a> {
-    pile: &'a mut FacultyStore,
+    writer: Authored<'a>,
     runtime: &'a std::sync::Arc<tokio::runtime::Runtime>,
     collection: Collection<SimpleArchive>,
     rank9: Collection<Rank9AcceleratedSuccinctArchiveBlob>,
-    signer: SigningKey,
     facts: FactArchive,
     reader: AcquiringReader<FacultySnapshot>,
     /// Whether this session refuses a read that leaves a foundation out
@@ -1618,17 +1613,17 @@ impl DiscordSession<'_> {
         }
     }
 
-    fn commit(&mut self, fragment: Fragment, description: String) -> Result<CollectionCommit> {
+    fn commit(&mut self, fragment: Fragment, description: String) -> Result<Commit> {
         let commit = commit_discord_fragment(
-            self.pile,
+            &mut self.writer,
             self.runtime,
             self.collection,
-            &self.signer,
             fragment,
             description,
         )?;
         self.reader = AcquiringReader::new(
-            self.pile
+            self.writer
+                .store()
                 .snapshot()
                 .context("freeze Discord fact collection after commit")?,
             self.runtime.clone(),
@@ -1644,71 +1639,45 @@ impl DiscordSession<'_> {
 /// it. Merges are the maintenance daemon's. Nothing of the collection is
 /// read first, so an append never waits on a foundation that is away.
 fn commit_discord_fragment(
-    pile: &mut FacultyStore,
+    writer: &mut Authored<'_>,
     runtime: &std::sync::Arc<tokio::runtime::Runtime>,
     collection: Collection<SimpleArchive>,
-    signer: &SigningKey,
     mut fragment: Fragment,
     description: String,
-) -> Result<CollectionCommit> {
+) -> Result<Commit> {
     fragment.describe_with(entity! { metadata::description: description });
-    let commit = pile
-        .commit(collection, signer, fragment)
+    let commit = writer
+        .commit(collection, fragment)
         .context("publish Discord collection fragment")?;
-    drop(
-        runtime
-            .block_on(crate::storage::ensure_downstream(pile, collection, signer))
-            .context("Discord fragment was committed, but ensuring its derived views failed")?,
-    );
+    runtime
+        .block_on(writer.ensure_downstream_report(collection))
+        .context("Discord fragment was committed, but ensuring its derived views failed")?;
     Ok(commit)
+}
+
+fn publisher(author: Author) -> Id {
+    match author {
+        Author::Legacy(key) => discord_model::publisher_id(key.as_bytes()),
+        Author::Keyed(handle) => discord_model::publisher_id(&handle.raw),
+    }
 }
 
 impl DiscordStorage<'_> {
     fn open_collection(
         &self,
-        pile: &mut crate::storage::FacultyStore,
-        authority: VerifyingKey,
+        writer: &mut Authored<'_>,
         runtime: &std::sync::Arc<tokio::runtime::Runtime>,
     ) -> Result<Collection<SimpleArchive>> {
-        if self.storage.collection_routes().is_some() {
-            return self
-                .storage
-                .open_collection_read(pile, DEFAULT_SCOPE_ID, authority, runtime);
-        }
-        let Some(handle) = self.collection else {
-            return crate::collection_names::open_configured_acquiring(
-                pile,
-                DEFAULT_SCOPE_ID,
-                authority,
-                runtime,
-            );
-        };
-        let snapshot = pile
-            .snapshot()
-            .context("freeze store while opening exact Discord collection")?;
-        let reader = crate::storage::AcquiringReader::new(snapshot, runtime.clone());
-        open_exact_in(&reader, DEFAULT_SCOPE_ID, handle)
+        let node = writer.key().id();
+        self.storage
+            .open_collection_read_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)
     }
 
-    /// Prove that this process can publish to the selected collection before
-    /// an outbound Discord side effect occurs.
+    /// Check the same identity that will sign, before the HTTP request.
     fn preflight_write(&self) -> Result<()> {
-        self.storage.with_store(|pile, signer, runtime| {
-            let result = (|| {
-                let collection = self.open_collection(pile, signer.verifying_key(), runtime)?;
-                let snapshot = pile
-                    .snapshot()
-                    .context("freeze Discord WRITE-admission preflight")?;
-                let reader = crate::storage::AcquiringReader::new(snapshot, runtime.clone());
-                if !collection
-                    .writer_is_admitted(&reader, signer.verifying_key())
-                    .context("check Discord collection WRITE admission")?
-                {
-                    bail!("durable signer is not admitted to WRITE the Discord collection");
-                }
-                Ok(())
-            })();
-            result
+        self.storage.with_authored(|writer, runtime| {
+            let collection = self.open_collection(writer, runtime)?;
+            writer.preflight_write(collection, runtime)
         })
     }
 
@@ -1719,23 +1688,27 @@ impl DiscordStorage<'_> {
         &self,
         session: &mut DiscordSession<'_>,
     ) -> Result<(FactArchive, AcquiringReader<FacultySnapshot>)> {
-        let source = self.storage.open_collection_read(
-            session.pile,
+        let node = session.writer.key().id();
+        let source = self.storage.open_collection_read_as(
+            session.writer.store(),
             crate::schemas::relations::DEFAULT_SCOPE_ID,
-            session.signer.verifying_key(),
+            &node,
             session.runtime,
         )?;
         let succinct = session
-            .pile
+            .writer
+            .store()
             .attach(source, simple_to_succinct())
             .context("register Relations Succinct collection")?;
         let rank9 = session
-            .pile
+            .writer
+            .store()
             .attach(source, raw_to_rank9(succinct))
             .context("register Relations Rank9 collection")?;
         let reader = AcquiringReader::new(
             session
-                .pile
+                .writer
+                .store()
                 .snapshot()
                 .context("freeze Relations fact collection")?,
             session.runtime.clone(),
@@ -1755,23 +1728,27 @@ impl DiscordStorage<'_> {
         AcquiringReader<FacultySnapshot>,
         Support<SimpleArchive>,
     )> {
-        let source = self.storage.open_collection_read(
-            session.pile,
+        let node = session.writer.key().id();
+        let source = self.storage.open_collection_read_as(
+            session.writer.store(),
             crate::schemas::relations::DEFAULT_SCOPE_ID,
-            session.signer.verifying_key(),
+            &node,
             session.runtime,
         )?;
         let succinct = session
-            .pile
+            .writer
+            .store()
             .attach(source, simple_to_succinct())
             .context("register Relations Succinct collection")?;
         let rank9 = session
-            .pile
+            .writer
+            .store()
             .attach(source, raw_to_rank9(succinct))
             .context("register Relations Rank9 collection")?;
         let reader = AcquiringReader::new(
             session
-                .pile
+                .writer
+                .store()
                 .snapshot()
                 .context("freeze Relations fact collection")?,
             session.runtime.clone(),
@@ -1826,70 +1803,58 @@ impl DiscordStorage<'_> {
         take_up: bool,
         operation: impl FnOnce(&mut DiscordSession<'_>) -> Result<T>,
     ) -> Result<T> {
-        self.storage.with_store(|store, signer, runtime| {
-            let collection = self.open_collection(store, signer.verifying_key(), runtime)?;
-            let pile = store;
-            let result = (|| {
-                let read = |pile: &mut FacultyStore| -> Result<_> {
-                    let succinct = pile.attach(collection, simple_to_succinct())?;
-                    let rank9 = pile.attach(collection, raw_to_rank9(succinct))?;
-                    let reader = AcquiringReader::new(
-                        pile.snapshot().context("freeze Discord fact collection")?,
-                        runtime.clone(),
-                    );
-                    let (facts, unread) = read_discord_facts(&reader, rank9, false)
-                        .context("read maintained Discord fact collection")?;
-                    Ok((rank9, reader, facts, unread))
+        self.storage.with_authored(|writer, runtime| {
+            let collection = self.open_collection(writer, runtime)?;
+            let read = |pile: &mut FacultyStore| -> Result<_> {
+                let succinct = pile.attach(collection, simple_to_succinct())?;
+                let rank9 = pile.attach(collection, raw_to_rank9(succinct))?;
+                let reader = AcquiringReader::new(
+                    pile.snapshot().context("freeze Discord fact collection")?,
+                    runtime.clone(),
+                );
+                let (facts, unread) = read_discord_facts(&reader, rank9, false)
+                    .context("read maintained Discord fact collection")?;
+                Ok((rank9, reader, facts, unread))
+            };
+            let (mut maintained_rank9, mut store_snapshot, mut facts, mut unread) =
+                read(writer.store())?;
+            // Only what this read leaves out costs a strict session an
+            // upkeep pass and a second read; a complete read pays nothing.
+            let mut taken_up = None;
+            if complete && take_up && !unread.is_empty() {
+                taken_up = Some(runtime.block_on(writer.ensure_downstream_report(collection)));
+                (maintained_rank9, store_snapshot, facts, unread) = read(writer.store())?;
+            }
+            if complete && !unread.is_empty() {
+                let error = anyhow::Error::from(crate::storage::IncompleteAttachedRead { unread });
+                // Only on refusal: the upkeep's own failures, whole or
+                // per view, are named beside it.
+                let failures = match taken_up {
+                    Some(Err(upkeep)) => vec![format!("{upkeep:#}")],
+                    Some(Ok(failures)) => failures,
+                    None => Vec::new(),
                 };
-                let (mut maintained_rank9, mut store_snapshot, mut facts, mut unread) = read(pile)?;
-                // Only what this read leaves out costs a strict session an
-                // upkeep pass and a second read; a complete read pays nothing.
-                let mut taken_up = None;
-                if complete && take_up && !unread.is_empty() {
-                    taken_up = Some(
-                        runtime
-                            .block_on(crate::storage::ensure_downstream(pile, collection, signer)),
-                    );
-                    (maintained_rank9, store_snapshot, facts, unread) = read(pile)?;
-                }
-                if complete && !unread.is_empty() {
-                    let error =
-                        anyhow::Error::from(crate::storage::IncompleteAttachedRead { unread });
-                    // Only on refusal: the upkeep's own failures, whole or
-                    // per view, are named beside it.
-                    let failures = match &taken_up {
-                        Some(Err(upkeep)) => vec![format!("{upkeep:#}")],
-                        Some(Ok(report)) => report
-                            .failed_attached
-                            .iter()
-                            .map(|(_, why)| why.clone())
-                            .chain(report.failed.iter().map(|(_, why)| why.clone()))
-                            .collect(),
-                        None => Vec::new(),
-                    };
-                    let error = if failures.is_empty() {
-                        error
-                    } else {
-                        error.context(format!(
-                            "taking up what arrived first failed too: {}",
-                            failures.join("; ")
-                        ))
-                    };
-                    return Err(error.context("read maintained Discord fact collection"));
-                }
-                operation(&mut DiscordSession {
-                    pile,
-                    runtime,
-                    collection,
-                    rank9: maintained_rank9,
-                    signer: signer.clone(),
-                    facts,
-                    reader: store_snapshot,
-                    complete,
-                    unread,
-                })
-            })();
-            result
+                let error = if failures.is_empty() {
+                    error
+                } else {
+                    error.context(format!(
+                        "taking up what arrived first failed too: {}",
+                        failures.join("; ")
+                    ))
+                };
+                return Err(error.context("read maintained Discord fact collection"));
+            }
+            let key = writer.key();
+            operation(&mut DiscordSession {
+                writer: Authored::new(writer.store(), key),
+                runtime,
+                collection,
+                rank9: maintained_rank9,
+                facts,
+                reader: store_snapshot,
+                complete,
+                unread,
+            })
         })
     }
 
@@ -1898,24 +1863,26 @@ impl DiscordStorage<'_> {
         self.with_session(|session| Ok(session.view()))
     }
 
-    /// This writer's [`discord::publisher`] id, from the signing key it
-    /// writes with ([`discord_model::publisher_id`]).
+    #[cfg(test)]
     fn publisher(&self) -> Result<Id> {
-        self.storage.with_store(|_, signer, _| {
-            Ok(discord_model::publisher_id(
-                signer.verifying_key().as_bytes(),
-            ))
-        })
+        Ok(publisher(self.storage.node_key()?.author()))
     }
 
-    /// Append `fragment` without reading the collection: what intake hears
-    /// and what a say request becomes are stored whatever foundation is away
-    /// (on 26 November 2026 five stranded on another host stopped intake for
-    /// five hours).
-    fn publish(&self, fragment: Fragment, description: String) -> Result<CollectionCommit> {
-        self.storage.with_store(|store, signer, runtime| {
-            let collection = self.open_collection(store, signer.verifying_key(), runtime)?;
-            commit_discord_fragment(store, runtime, collection, signer, fragment, description)
+    /// Append without reading the facts, even if a foundation is away.
+    fn publish(&self, fragment: Fragment, description: String) -> Result<Commit> {
+        self.publish_as(|_| Ok(fragment), description)
+    }
+
+    /// Stamp voice observations with the author of this very commit.
+    fn publish_as(
+        &self,
+        make: impl FnOnce(Author) -> Result<Fragment>,
+        description: String,
+    ) -> Result<Commit> {
+        self.storage.with_authored(|writer, runtime| {
+            let collection = self.open_collection(writer, runtime)?;
+            let fragment = make(writer.author())?;
+            commit_discord_fragment(writer, runtime, collection, fragment, description)
         })
     }
 }
@@ -2273,10 +2240,7 @@ pub(crate) fn observed_fragment(
 fn pull(storage: DiscordStorage<'_>, token: &str, options: PullOptions) -> Result<PullReport> {
     let source = &mut Rest::new(token.to_owned());
     storage.storage.scope(|owner| {
-        let storage = DiscordStorage {
-            storage: owner,
-            collection: storage.collection,
-        };
+        let storage = DiscordStorage { storage: owner };
         let mut view = storage.with_session_read(|session| Ok(session.view()))?;
         let Some(channel_id) = options.channel_id.as_deref() else {
             let channels = list_visible_text_channels(token)?;
@@ -4028,10 +3992,7 @@ mod tests {
     }
 
     fn test_storage(storage: &crate::storage::Storage) -> DiscordStorage<'_> {
-        DiscordStorage {
-            storage,
-            collection: None,
-        }
+        DiscordStorage { storage }
     }
 
     /// `discord channels address`: people are named as Relations names
@@ -4330,6 +4291,122 @@ mod tests {
     }
 
     #[test]
+    fn switched_discord_checks_the_new_author_before_post_and_at_commit() {
+        use triblespace::core::{signing::SCHEME_ML_DSA_44, signing_key_file};
+        let directory = tempfile::tempdir().unwrap();
+        let (pile, key) = fresh_storage(&directory);
+        let owner = crate::storage::Storage::new(pile, Some(key.clone()));
+        let legacy = test_storage(&owner);
+        let old_publisher = legacy.publisher().unwrap();
+        let old = legacy
+            .publish(
+                discord_model::bot_account_fragment("123").unwrap(),
+                "old".into(),
+            )
+            .unwrap();
+        assert!(matches!(old, Commit::Legacy(_)));
+        std::fs::rename(
+            &key,
+            key.with_file_name(signing_key_file::switch::RETIRED_NAME),
+        )
+        .unwrap();
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44).unwrap();
+        let Author::Keyed(handle) = owner.node_key().unwrap().author() else {
+            panic!("expected switched key")
+        };
+        // The retained key is allowed to read the old route. It must not
+        // stand in for the new writer at either boundary.
+        let previous = owner
+            .clone()
+            .with_collections([(DEFAULT_SCOPE_ID, old.collection())].into_iter().collect());
+        let stale = test_storage(&previous);
+        stale.view().unwrap();
+        let refused = send_with(
+            stale,
+            "fixture",
+            "123",
+            "test",
+            &[],
+            None,
+            |_, _, _, _, _| panic!("unauthorized post"),
+            |_, _| unreachable!(),
+        )
+        .unwrap_err();
+        assert!(
+            refused
+                .downcast_ref::<crate::storage::KeyedWriteRefused>()
+                .is_some(),
+            "{refused:#}"
+        );
+        let denied = stale
+            .publish(
+                discord_model::bot_account_fragment("234").unwrap(),
+                "denied".into(),
+            )
+            .unwrap_err();
+        assert!(
+            denied
+                .downcast_ref::<crate::storage::KeyedWriteRefused>()
+                .is_some(),
+            "{denied:#}"
+        );
+
+        let current = test_storage(&owner);
+        assert_ne!(current.publisher().unwrap(), old_publisher);
+        assert_eq!(
+            current.publisher().unwrap(),
+            discord_model::publisher_id(&handle.raw)
+        );
+        let sent = send_with(
+            current,
+            "fixture",
+            "123",
+            "first",
+            &[],
+            None,
+            |_, channel, body, _, _| Ok(message_json("345", channel, body, None, json!([]))),
+            |_, _| unreachable!(),
+        )
+        .unwrap();
+        let second = current
+            .with_session(|session| {
+                session.commit(
+                    discord_model::bot_account_fragment("456")?,
+                    "session".into(),
+                )
+            })
+            .unwrap();
+        for commit in [sent.commit, second] {
+            let Commit::Keyed(record) = commit else {
+                panic!("retained key signed")
+            };
+            assert_eq!(record.public_key(), handle);
+            assert_ne!(record.collection(), old.collection());
+        }
+        let history = read_history(&current.view().unwrap(), &ReadOptions::default()).unwrap();
+        assert_eq!(history.messages[0].content, "first");
+        let discord = Discord::with_storage(owner.clone());
+        assert_eq!(discord.index().unwrap(), [1, 1]);
+        send_with(
+            current,
+            "fixture",
+            "123",
+            "snowflake",
+            &[],
+            None,
+            |_, channel, body, _, _| Ok(message_json("678", channel, body, None, json!([]))),
+            |_, _| unreachable!(),
+        )
+        .unwrap();
+        for literal in [false, true] {
+            let found = discord.search(None, "snowflake", literal, 10).unwrap();
+            assert!(found.notes.is_empty(), "{:?}", found.notes);
+            assert_eq!(found.value.len(), 1);
+            assert_eq!(found.value[0].message, "678");
+        }
+    }
+
+    #[test]
     fn unauthorized_collection_fails_before_remote_post() {
         let directory = tempfile::tempdir().unwrap();
         let (pile_path, key) = fresh_storage(&directory);
@@ -4346,8 +4423,12 @@ mod tests {
         let mut posts = 0;
         let result = send_with(
             DiscordStorage {
-                storage: &crate::storage::Storage::new(pile_path.clone(), Some(key.clone())),
-                collection: Some(collection.handle()),
+                storage: &crate::storage::Storage::new(pile_path.clone(), Some(key.clone()))
+                    .with_collections(
+                        [(DEFAULT_SCOPE_ID, collection.handle())]
+                            .into_iter()
+                            .collect(),
+                    ),
             },
             "unused-token",
             "100000000000000002",
@@ -6229,11 +6310,7 @@ mod tests {
         let open = || {
             let discord = operations.storage();
             storage
-                .with_store(|store, signer, runtime| {
-                    discord
-                        .open_collection(store, signer.verifying_key(), runtime)
-                        .map(drop)
-                })
+                .with_authored(|writer, runtime| discord.open_collection(writer, runtime).map(drop))
                 .unwrap()
         };
         eprintln!("-- nothing arrived");

@@ -4948,14 +4948,14 @@ pub struct KeyedUpkeep {
     /// keyed signer.
     pub maintained: Vec<CollectionHandle>,
     /// Collections attached to or derived from the source that this pass did
-    /// not maintain: keyed upkeep covers the fact-index pair and the
+    /// not maintain: keyed upkeep covers the fact-index pair, BM25 and the
     /// caller's own seeds, and no derived collection or keyed carry.
     pub not_maintained: Vec<CollectionHandle>,
 }
 
 /// [`ensure_downstream`] for a store opened as the typed `signer`, as far as
 /// it goes: attach the Succinct and Rank9 pair to `source` and keyed-attach
-/// the source's current frontier into each, then report every other
+/// the source's current frontier into each and existing BM25 indexes, then report every other
 /// collection attached to or derived from it as not maintained. `seeded`
 /// names collections the caller keyed-attached in this pass. No MERGE is
 /// published and nothing is carried.
@@ -4983,6 +4983,18 @@ where
         .map_err(|error| anyhow!("list the collections attached to the source: {error}"))?;
     let derived = triblespace::core::collection::derived_from(&snapshot, source.handle())
         .map_err(|error| anyhow!("list the collections derived from the source: {error}"))?;
+    // A BM25 cover is optional. Only advance ones already registered by
+    // an indexer, just as FacultiesRealizer does for a legacy write.
+    for view in &attached {
+        if view.representation == <PortableBM25Blob as MetaDescribe>::id()
+            && !upkeep.maintained.contains(&view.handle)
+        {
+            let target = Collection::<PortableBM25Blob>::open(&snapshot, view.handle)
+                .map_err(|error| anyhow!("open the attached BM25 index: {error:?}"))?;
+            seed_attached_keyed(pile, target, signer).await?;
+            upkeep.maintained.push(view.handle);
+        }
+    }
     for handle in attached
         .iter()
         .map(|attached| attached.handle)

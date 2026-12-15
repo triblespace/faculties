@@ -30,7 +30,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
 use triblespace::core::collection::{Collection, CollectionStoreExt};
-use triblespace::core::repo::BlobStoreGet;
+use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
 use triblespace::prelude::blobencodings::UTF8String;
 use triblespace::prelude::inlineencodings::{Handle, NsTAIInterval};
 use triblespace::prelude::*;
@@ -118,13 +118,11 @@ struct Observation {
 }
 
 fn observe(storage: &crate::storage::Storage, need: Need) -> Result<Observation> {
-    storage.with_store(|store, signer, runtime| {
-        let collection = storage.open_collection_read(
-            store,
-            DEFAULT_SCOPE_ID,
-            signer.verifying_key(),
-            runtime,
-        )?;
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let store = writer.store();
+        let collection =
+            storage.open_collection_read_as(store, DEFAULT_SCOPE_ID, &node, runtime)?;
         let (_, rank9) = crate::storage::attach_fact_indexes(store, collection)?;
         let attached = (need != Need::Facts)
             .then(|| attach_covers(store, collection))
@@ -444,26 +442,18 @@ pub fn search_hits(
 /// later Discord commits keep them current via `ensure_downstream`. Returns
 /// `[word_docs, trigram_docs]`.
 pub fn index(storage: &crate::storage::Storage) -> Result<[usize; 2]> {
-    storage.with_store(|store, signer, runtime| {
-        let collection = storage.open_collection_write(
-            store,
-            DEFAULT_SCOPE_ID,
-            signer.verifying_key(),
-            runtime,
-        )?;
-        let covers = attach_covers(store, collection)?;
-        let snapshot = runtime.block_on(async {
-            let mut last = None;
-            for target in covers.all() {
-                last = Some(
-                    store
-                        .maintain_attached(target, signer)
-                        .await
-                        .context("maintain a Discord BM25 cover")?,
-                );
-            }
-            Ok::<_, anyhow::Error>(last.expect("two covers"))
-        })?;
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let collection =
+            storage.open_collection_write_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?;
+        writer.preflight_write(collection, runtime)?;
+        let covers = attach_covers(writer.store(), collection)?;
+        for target in covers.all() {
+            writer
+                .maintain_attached(target, runtime)
+                .context("maintain a Discord BM25 cover")?;
+        }
+        let snapshot = writer.store().snapshot()?;
         let reader = AcquiringReader::new(snapshot, runtime.clone());
         let word_view = reader.attached_acquiring(covers.word)?.view::<WordView>()?;
         let trigram_view = reader
@@ -489,9 +479,9 @@ pub fn similar(
         validate_snowflake(raw).context("invalid Discord channel id")?;
     }
     let observation = observe(storage, Need::Facts)?;
-    let scores = storage.with_store(|store, _, runtime| {
+    let scores = storage.with_authored(|writer, runtime| {
         scorer.cosines(
-            store,
+            writer.store(),
             observation.collection,
             &text_attributes(),
             runtime,
@@ -541,7 +531,11 @@ pub fn derive_wemm(
     storage: &crate::storage::Storage,
     session: &crate::wemm::Session,
 ) -> Result<crate::wemm::Derived> {
-    storage.with_store(|store, signer, runtime| {
+    storage.with_authored(|writer, runtime| {
+        let crate::storage::NodeKey::Legacy(signer) = writer.key() else {
+            anyhow::bail!("Discord WeMM needs DERIVE, which has no keyed form yet");
+        };
+        let store = writer.store();
         let collection =
             storage.open_collection_local(store, DEFAULT_SCOPE_ID, signer.verifying_key())?;
         session.derive(store, collection, &text_attributes(), signer, runtime)

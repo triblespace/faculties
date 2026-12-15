@@ -16,7 +16,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::path::{Path, PathBuf};
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
-use triblespace::core::blob::{Blob, IntoBlob};
+use triblespace::core::blob::Blob;
 use triblespace::core::capability::keyed::Principal;
 use triblespace::core::capability::{CapabilityResource, QuorumOutcome};
 use triblespace::core::collection::successor::{decide_keyed_writer, AdmissionDependency};
@@ -368,6 +368,69 @@ impl<'a> Authored<'a> {
         self.key.author()
     }
 
+    /// Check WRITE before an external effect. This grants no lease on the
+    /// evidence: a keyed commit always checks the destination again.
+    pub fn preflight_write(
+        &mut self,
+        collection: Collection<SimpleArchive>,
+        runtime: &std::sync::Arc<tokio::runtime::Runtime>,
+    ) -> Result<()> {
+        match self.key {
+            NodeKey::Keyed(node) => self.check_keyed_write(collection, node),
+            NodeKey::Legacy(key) => {
+                let reader = super::AcquiringReader::new(self.store.snapshot()?, runtime.clone());
+                if !collection.writer_is_admitted(&reader, key.verifying_key())? {
+                    bail!(
+                        "durable signer is not admitted to WRITE collection {}",
+                        hex::encode(collection.handle().raw)
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn check_keyed_write(
+        &mut self,
+        collection: Collection<SimpleArchive>,
+        node: &KeyedNode,
+    ) -> Result<()> {
+        // The author's own key blob is evidence the decision reads;
+        // a first write has not stored it yet. Storing it again is a
+        // no-op.
+        self.store
+            .put::<SigningPublicKey, _>(node.public_key().clone())
+            .map_err(|error| anyhow!("store the node's public key blob: {error:?}"))?;
+        let snapshot = self
+            .store
+            .snapshot()
+            .context("freeze keyed WRITE evidence")?;
+        let proofs = snapshot
+            .keyed_proofs(CapabilityResource::from(collection.handle()))
+            .map_err(|error| anyhow!("read the collection's keyed proofs: {error:?}"))?;
+        match decide_keyed_writer(&snapshot, collection.handle(), node.handle(), &proofs) {
+            QuorumOutcome::Met => {}
+            QuorumOutcome::Unmet => {
+                return Err(KeyedWriteRefused {
+                    collection: collection.handle(),
+                    author: node.handle(),
+                    missing: Vec::new(),
+                }
+                .into())
+            }
+            QuorumOutcome::Undefined(missing) => {
+                return Err(KeyedWriteRefused {
+                    collection: collection.handle(),
+                    author: node.handle(),
+                    missing,
+                }
+                .into())
+            }
+        }
+
+        Ok(())
+    }
+
     /// Sign `fragment` into `collection` as the node.
     ///
     /// Legacy: exactly the compatibility path's `commit`. Keyed: WRITE is
@@ -385,39 +448,7 @@ impl<'a> Authored<'a> {
                 .map(Commit::Legacy)
                 .context("commit as the legacy node key"),
             NodeKey::Keyed(node) => {
-                // The author's own key blob is evidence the decision reads;
-                // a first write has not stored it yet. Storing it again is a
-                // no-op.
-                self.store
-                    .put::<SigningPublicKey, _>(node.public_key().clone())
-                    .map_err(|error| anyhow!("store the node's public key blob: {error:?}"))?;
-                let snapshot = self
-                    .store
-                    .snapshot()
-                    .context("freeze WRITE evidence for a keyed commit")?;
-                let proofs = snapshot
-                    .keyed_proofs(CapabilityResource::from(collection.handle()))
-                    .map_err(|error| anyhow!("read the collection's keyed proofs: {error:?}"))?;
-                match decide_keyed_writer(&snapshot, collection.handle(), node.handle(), &proofs) {
-                    QuorumOutcome::Met => {}
-                    QuorumOutcome::Unmet => {
-                        return Err(KeyedWriteRefused {
-                            collection: collection.handle(),
-                            author: node.handle(),
-                            missing: Vec::new(),
-                        }
-                        .into())
-                    }
-                    QuorumOutcome::Undefined(missing) => {
-                        return Err(KeyedWriteRefused {
-                            collection: collection.handle(),
-                            author: node.handle(),
-                            missing,
-                        }
-                        .into())
-                    }
-                }
-                drop(snapshot);
+                self.check_keyed_write(collection, node)?;
                 self.store
                     .commit_keyed_fragment(collection, node.signer(), fragment)
                     .map(Commit::Keyed)
@@ -454,22 +485,40 @@ impl<'a> Authored<'a> {
     }
 
     /// Ensure `collection`'s downstream views after a write, as the node.
-    /// Keyed: the Succinct and Rank9 pair by keyed ATTACH; any other attached
+    /// Keyed: Succinct, Rank9 and existing BM25 indexes by keyed ATTACH. Any other attached
     /// or derived view is reported not maintained, never signed with a
     /// legacy key (DERIVE has no keyed form).
     pub fn ensure_downstream(&mut self, collection: Collection<SimpleArchive>) -> Result<()> {
+        pollster::block_on(self.ensure_downstream_report(collection)).map(drop)
+    }
+
+    /// Keep individual view failures for callers diagnosing an incomplete read.
+    pub(crate) async fn ensure_downstream_report(
+        &mut self,
+        collection: Collection<SimpleArchive>,
+    ) -> Result<Vec<String>> {
         match self.key {
             NodeKey::Legacy(key) => {
-                pollster::block_on(super::ensure_downstream(self.store, collection, key))
-                    .map(|_| ())
+                let report = super::ensure_downstream(self.store, collection, key).await?;
+                Ok(report
+                    .failed_attached
+                    .into_iter()
+                    .map(|(_, why)| why)
+                    .chain(report.failed.into_iter().map(|(_, why)| why))
+                    .collect())
             }
-            NodeKey::Keyed(node) => pollster::block_on(super::ensure_downstream_keyed(
-                self.store,
-                collection,
-                &[],
-                node.signer(),
-            ))
-            .map(|_| ()),
+            NodeKey::Keyed(node) => {
+                let report =
+                    super::ensure_downstream_keyed(self.store, collection, &[], node.signer())
+                        .await?;
+                Ok(report
+                    .not_maintained
+                    .into_iter()
+                    .map(|handle| {
+                        format!("keyed upkeep does not maintain {}", hex::encode(handle.raw))
+                    })
+                    .collect())
+            }
         }
     }
 }
