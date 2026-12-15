@@ -2985,16 +2985,22 @@ impl Spawn {
                 });
             }
             Provider::Codex => match (model, &self.launch.codex_models) {
-                (Some(model), Some(path)) => match cover::codex_catalog_window(path, model) {
-                    Ok(window) => return Ok(window),
-                    Err(error) => why.push(error),
-                },
-                (None, Some(path)) => match cover::codex_catalog_least_window(path) {
-                    Ok(window) => return Ok(window),
-                    Err(error) => why.push(format!(
-                        "no codex model is named (SPAWN_CODEX_MODEL), and {error}"
-                    )),
-                },
+                (Some(model), Some(path)) => {
+                    match cover::codex_catalog_window(path, model, self.launch.codex_context_window)
+                    {
+                        Ok(window) => return Ok(window),
+                        Err(error) => why.push(error),
+                    }
+                }
+                (None, Some(path)) => {
+                    match cover::codex_catalog_least_window(path, self.launch.codex_context_window)
+                    {
+                        Ok(window) => return Ok(window),
+                        Err(error) => why.push(format!(
+                            "no codex model is named (SPAWN_CODEX_MODEL), and {error}"
+                        )),
+                    }
+                }
                 (None, None) => why.push(
                     "no codex model is named (SPAWN_CODEX_MODEL) and no codex model catalog \
                      is configured"
@@ -11725,7 +11731,9 @@ mod tests {
                     launch.codex_context_window = requested;
                 })
                 .with_renderer(std::sync::Arc::new(filled(300_000)));
-            let mut request = covered(&f, "Codex, a larger window.", 50.0, None);
+            // A brief per case: the same brief names the same zooid.
+            let brief = format!("Codex, window {model:?} {requested:?}.");
+            let mut request = covered(&f, &brief, 50.0, None);
             request.provider = Provider::Codex;
             let cover = spawn.run(&request).unwrap().cover.unwrap();
             (cover.window, cover.window_source)

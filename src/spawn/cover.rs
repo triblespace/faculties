@@ -152,10 +152,51 @@ pub struct Window {
     pub source: String,
 }
 
-/// codex's own model catalog (`models_cache.json`): the model's
-/// `context_window` × `effective_context_window_percent`. `Err` says why the
-/// catalog gives none.
-pub fn codex_catalog_window(path: &Path, model: &str) -> Result<Window, String> {
+/// One catalog entry's window, as codex will report it: the raw window, the
+/// host's `requested` one up to the entry's `max_context_window` (codex
+/// clamps a larger request there) or else its `context_window`, times its
+/// `effective_context_window_percent`. Returns the effective window, the raw
+/// one and the percent, or `None` when the entry names no window.
+fn catalog_entry_window(
+    entry: &serde_json::Value,
+    requested: Option<u64>,
+) -> Option<(u64, u64, u64)> {
+    let default = entry["context_window"]
+        .as_u64()
+        .filter(|window| *window > 0)?;
+    let raw = match requested {
+        Some(requested) => {
+            let max = entry["max_context_window"]
+                .as_u64()
+                .filter(|max| *max > 0)
+                .unwrap_or(default);
+            requested.min(max)
+        }
+        None => default,
+    };
+    let percent = entry["effective_context_window_percent"]
+        .as_u64()
+        .filter(|percent| (1..=100).contains(percent))
+        .unwrap_or(100);
+    Some((raw * percent / 100, raw, percent))
+}
+
+/// How a window source names a host's request, if any.
+fn asked(requested: Option<u64>) -> String {
+    requested
+        .map(|tokens| format!(", {tokens} asked for (SPAWN_CODEX_CONTEXT_WINDOW)"))
+        .unwrap_or_default()
+}
+
+/// codex's own model catalog (`models_cache.json`): the model's window as
+/// codex will report it ([`catalog_entry_window`]), with the host's
+/// `requested` raw window when it asks for one. `Err` says why the catalog
+/// gives none.
+pub fn codex_catalog_window(
+    path: &Path,
+    model: &str,
+    requested: Option<u64>,
+) -> Result<Window, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| format!("codex model catalog {}: {error}", path.display()))?;
     let value: serde_json::Value = serde_json::from_str(&text)
@@ -164,19 +205,14 @@ pub fn codex_catalog_window(path: &Path, model: &str) -> Result<Window, String> 
         .as_array()
         .and_then(|models| models.iter().find(|entry| entry["slug"] == model))
         .ok_or_else(|| format!("codex model catalog {} has no {model}", path.display()))?;
-    let window = entry["context_window"]
-        .as_u64()
-        .filter(|window| *window > 0)
+    let (tokens, window, percent) = catalog_entry_window(entry, requested)
         .ok_or_else(|| format!("codex model catalog names no context_window for {model}"))?;
-    let percent = entry["effective_context_window_percent"]
-        .as_u64()
-        .filter(|percent| (1..=100).contains(percent))
-        .unwrap_or(100);
     Ok(Window {
-        tokens: window * percent / 100,
+        tokens,
         source: format!(
-            "codex model catalog {} ({model}: {window} x {percent}%, fetched {})",
+            "codex model catalog {} ({model}: {window} x {percent}%{}, fetched {})",
             path.display(),
+            asked(requested),
             value["fetched_at"].as_str().unwrap_or("at an unknown time")
         ),
     })
@@ -186,10 +222,11 @@ pub fn codex_catalog_window(path: &Path, model: &str) -> Result<Window, String> 
 /// names no default, and the model codex chose without one has differed
 /// between runs (gpt-6.3-astra, once gpt-6.2-sol), so the smallest effective
 /// window among the models the catalog lists (`visibility` "list", or none
-/// given). A conservative estimate, not a guarantee: the launcher reads the
-/// host's catalog, which can list other models than the profile codex then
-/// loads.
-pub fn codex_catalog_least_window(path: &Path) -> Result<Window, String> {
+/// given), each as codex will report it with the host's `requested` window
+/// ([`catalog_entry_window`]). A conservative estimate, not a guarantee: the
+/// launcher reads the host's catalog, which can list other models than the
+/// profile codex then loads.
+pub fn codex_catalog_least_window(path: &Path, requested: Option<u64>) -> Result<Window, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| format!("codex model catalog {}: {error}", path.display()))?;
     let value: serde_json::Value = serde_json::from_str(&text)
@@ -200,17 +237,8 @@ pub fn codex_catalog_least_window(path: &Path) -> Result<Window, String> {
         .flatten()
         .filter(|entry| entry["visibility"].as_str().is_none_or(|v| v == "list"))
         .filter_map(|entry| {
-            let window = entry["context_window"].as_u64().filter(|w| *w > 0)?;
-            let percent = entry["effective_context_window_percent"]
-                .as_u64()
-                .filter(|percent| (1..=100).contains(percent))
-                .unwrap_or(100);
-            Some((
-                window * percent / 100,
-                entry["slug"].as_str()?,
-                window,
-                percent,
-            ))
+            let (effective, window, percent) = catalog_entry_window(entry, requested)?;
+            Some((effective, entry["slug"].as_str()?, window, percent))
         })
         .min_by_key(|(effective, ..)| *effective)
         .ok_or_else(|| format!("codex model catalog {} lists no model", path.display()))?;
@@ -219,8 +247,9 @@ pub fn codex_catalog_least_window(path: &Path) -> Result<Window, String> {
         tokens,
         source: format!(
             "codex model catalog {} (no model named: the smallest listed window, {slug}: \
-             {window} x {percent}%, fetched {})",
+             {window} x {percent}%{}, fetched {})",
             path.display(),
+            asked(requested),
             value["fetched_at"].as_str().unwrap_or("at an unknown time")
         ),
     })
@@ -536,11 +565,11 @@ mod tests {
                 {"slug":"gpt-5.5","context_window":272000,"effective_context_window_percent":95}]}"#,
         )
         .unwrap();
-        let window = codex_catalog_window(&path, "gpt-5.5").unwrap();
+        let window = codex_catalog_window(&path, "gpt-5.5", None).unwrap();
         assert_eq!(window.tokens, 258_400);
         assert!(window.source.contains("fetched 2026-10-02"));
-        assert!(codex_catalog_window(&path, "gpt-9").is_err());
-        assert!(codex_catalog_window(&dir.path().join("missing"), "gpt-5.5").is_err());
+        assert!(codex_catalog_window(&path, "gpt-9", None).is_err());
+        assert!(codex_catalog_window(&dir.path().join("missing"), "gpt-5.5", None).is_err());
     }
 
     #[test]

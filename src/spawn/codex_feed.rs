@@ -30,12 +30,19 @@ pub fn initialized() -> Value {
     json!({"method":"initialized"})
 }
 
-pub fn thread_start(cwd: &Path, model: Option<&str>) -> Value {
+/// The thread a fed Codex context runs in. `context_window` is the raw
+/// window the host asks codex for (`SPAWN_CODEX_CONTEXT_WINDOW`); codex
+/// honours it up to the `max_context_window` its catalog lists for the model,
+/// and reports the effective window it then uses. `None` asks for none.
+pub fn thread_start(cwd: &Path, model: Option<&str>, context_window: Option<u64>) -> Value {
     let mut params = json!({"cwd":cwd,"approvalPolicy":"never","sandbox":"danger-full-access",
         // Spawn ends the context between turns, before Codex compacts it.
         "config":{"model_auto_compact_token_limit":i64::MAX}});
     if let Some(model) = model {
         params["model"] = model.into();
+    }
+    if let Some(window) = context_window {
+        params["config"]["model_context_window"] = window.into();
     }
     json!({"id":THREAD_START,"method":"thread/start","params":params})
 }
