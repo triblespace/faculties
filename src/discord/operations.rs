@@ -550,7 +550,18 @@ impl Discord {
         }
         Ok(Zeroizing::new(token.to_owned()))
     }
+    /// The token to post with, for a caller that writes (send, pull, live):
+    /// a strict session that takes up what has arrived first.
     pub(crate) fn token(&self) -> Result<Zeroizing<String>> {
+        self.token_with(true)
+    }
+    /// The token for a caller that only reads, such as listing channels:
+    /// as strict, but it publishes nothing, so it takes nothing up and an
+    /// unattached newer binding refuses it.
+    fn token_stored(&self) -> Result<Zeroizing<String>> {
+        self.token_with(false)
+    }
+    fn token_with(&self, take_up: bool) -> Result<Zeroizing<String>> {
         if let Some(token) = &self.token {
             if token.trim().is_empty() {
                 bail!("empty Discord credential override");
@@ -560,11 +571,18 @@ impl Discord {
         // Strict: a newer binding held in a foundation that is away would
         // otherwise leave the previous bot's still-valid token selected, and
         // the send would post as that bot. `auth status` reads what is here;
-        // choosing whom to post as does not. A strict session takes up what
-        // has arrived first, so only a binding that cannot be had refuses.
-        let secret = self
-            .storage()
-            .with_session(|session| discord_model::auth_status(&session.facts).selected())?;
+        // choosing whom to post as does not. A writer's strict session takes
+        // up what has arrived first, so only a binding that cannot be had
+        // refuses it; a reader's takes nothing up.
+        fn select(session: &mut DiscordSession<'_>) -> Result<Id> {
+            discord_model::auth_status(&session.facts).selected()
+        }
+        let storage = self.storage();
+        let secret = if take_up {
+            storage.with_session(select)?
+        } else {
+            storage.with_session_stored(select)?
+        };
         self.open_token(secret)
     }
     /// Post literal text, after proving collection WRITE admission, then persist the returned observation.
@@ -1130,7 +1148,7 @@ impl Discord {
         if let Some(guild) = guild {
             discord_model::validate_snowflake(guild)?;
         }
-        list_channels(&self.token()?, guild)
+        list_channels(&self.token_stored()?, guild)
     }
     /// Address the channel `channel_id` to the people `people` names (Relations
     /// labels, aliases or ids), the whole set: it replaces whoever the
@@ -1764,8 +1782,10 @@ impl DiscordStorage<'_> {
         Ok((facts, reader, unread))
     }
 
-    /// A session over the complete collection: refused when a foundation
-    /// cannot be loaded. Only for an answer absence would invalidate --
+    /// A writer's session over the complete collection: refused when a
+    /// foundation cannot be loaded. Only for an answer absence would
+    /// invalidate, in a caller that writes ([`Self::with_session_stored`] is
+    /// the same for one that does not) --
     /// replaying an unsettled say request, superseding a binding or an
     /// addressing it saw, choosing whom to post as. When its read leaves a
     /// foundation out, it takes up what has arrived and this key has not
@@ -1779,7 +1799,16 @@ impl DiscordStorage<'_> {
         &self,
         operation: impl FnOnce(&mut DiscordSession<'_>) -> Result<T>,
     ) -> Result<T> {
-        self.with_session_mode(true, operation)
+        self.with_session_mode(true, true, operation)
+    }
+
+    /// [`Self::with_session`] for a caller that publishes nothing: as
+    /// strict, but it takes nothing up, so it cannot write.
+    fn with_session_stored<T>(
+        &self,
+        operation: impl FnOnce(&mut DiscordSession<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.with_session_mode(true, false, operation)
     }
 
     /// A session over what this observation could load, naming the rest in
@@ -1788,12 +1817,13 @@ impl DiscordStorage<'_> {
         &self,
         operation: impl FnOnce(&mut DiscordSession<'_>) -> Result<T>,
     ) -> Result<T> {
-        self.with_session_mode(false, operation)
+        self.with_session_mode(false, false, operation)
     }
 
     fn with_session_mode<T>(
         &self,
         complete: bool,
+        take_up: bool,
         operation: impl FnOnce(&mut DiscordSession<'_>) -> Result<T>,
     ) -> Result<T> {
         self.storage.with_store(|store, signer, runtime| {
@@ -1814,21 +1844,36 @@ impl DiscordStorage<'_> {
                 let (mut maintained_rank9, mut store_snapshot, mut facts, mut unread) = read(pile)?;
                 // Only what this read leaves out costs a strict session an
                 // upkeep pass and a second read; a complete read pays nothing.
-                let mut taken_up = Ok(());
-                if complete && !unread.is_empty() {
-                    taken_up = runtime
-                        .block_on(crate::storage::ensure_downstream(pile, collection, signer))
-                        .map(drop);
+                let mut taken_up = None;
+                if complete && take_up && !unread.is_empty() {
+                    taken_up = Some(
+                        runtime
+                            .block_on(crate::storage::ensure_downstream(pile, collection, signer)),
+                    );
                     (maintained_rank9, store_snapshot, facts, unread) = read(pile)?;
                 }
                 if complete && !unread.is_empty() {
                     let error =
                         anyhow::Error::from(crate::storage::IncompleteAttachedRead { unread });
-                    let error = match taken_up {
-                        Err(upkeep) => error.context(format!(
-                            "taking up what arrived first failed too: {upkeep:#}"
-                        )),
-                        Ok(()) => error,
+                    // Only on refusal: the upkeep's own failures, whole or
+                    // per view, are named beside it.
+                    let failures = match &taken_up {
+                        Some(Err(upkeep)) => vec![format!("{upkeep:#}")],
+                        Some(Ok(report)) => report
+                            .failed_attached
+                            .iter()
+                            .map(|(_, why)| why.clone())
+                            .chain(report.failed.iter().map(|(_, why)| why.clone()))
+                            .collect(),
+                        None => Vec::new(),
+                    };
+                    let error = if failures.is_empty() {
+                        error
+                    } else {
+                        error.context(format!(
+                            "taking up what arrived first failed too: {}",
+                            failures.join("; ")
+                        ))
                     };
                     return Err(error.context("read maintained Discord fact collection"));
                 }
@@ -6034,6 +6079,21 @@ mod tests {
         let second = secrets.add("bot", b"synthetic-second-token").unwrap();
         let arrived =
             hex::encode(arrive(&storage, discord_model::auth_fragment(second, [revision])).raw);
+        let (status, notes) = operations.auth_status_read().unwrap();
+        assert_eq!(status.selected().unwrap(), first);
+        assert!(
+            notes.iter().any(|note| note.contains(&arrived)),
+            "{notes:?}"
+        );
+
+        // A caller that only reads, listing channels, takes nothing up: it
+        // refuses at the token choice, before any HTTP, and the binding is
+        // as unattached afterwards as before (Sol's review of 3eabdd76).
+        let refused = operations.token_stored().unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("read maintained Discord fact collection"),
+            "{refused:#}"
+        );
         let (status, notes) = operations.auth_status_read().unwrap();
         assert_eq!(status.selected().unwrap(), first);
         assert!(
