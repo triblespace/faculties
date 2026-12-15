@@ -113,11 +113,33 @@ fn scripted(
     Vec<(Id, String)>,
     Vec<serde_json::Value>,
 ) {
+    scripted_with(mode, None::<fn(&mut LaunchConfig)>)
+}
+
+/// [`scripted`] on a host whose launch settings `change` alters.
+fn scripted_with(
+    mode: &str,
+    change: Option<impl FnOnce(&mut LaunchConfig)>,
+) -> (
+    Fixture,
+    Launched,
+    FeedEnd,
+    Vec<(Id, String)>,
+    Vec<serde_json::Value>,
+) {
     let f = fixture();
+    let relaunched;
+    let spawn = match change {
+        Some(change) => {
+            relaunched = f.relaunch(change);
+            &relaunched
+        }
+        None => &f.spawn,
+    };
     let mut request = named(&f, "Scripted fed Codex", "codex-feed-test", true);
     request.provider = Provider::Codex;
-    let launched = f.spawn.run(&request).unwrap();
-    let home = hosted::codex_home(&f.spawn.launch.state_dir, &launched.name, launched.run);
+    let launched = spawn.run(&request).unwrap();
+    let home = hosted::codex_home(&spawn.launch.state_dir, &launched.name, launched.run);
     let fake = f.directory.path().join("codex");
     std::fs::write(&fake, FAKE).unwrap();
     let mut child = Command::new("/usr/bin/python3")
@@ -134,9 +156,9 @@ fn scripted(
     let mut input = child.stdin.take().unwrap();
     let stop = std::sync::atomic::AtomicBool::new(false);
     let mut seen = Vec::new();
-    let handoff = Handoff::new(&f.spawn.launch.state_dir, &launched.name);
+    let handoff = Handoff::new(&spawn.launch.state_dir, &launched.name);
     let run = launched.run;
-    let end = f.spawn.feed_until_observed(
+    let end = spawn.feed_until_observed(
         &FeedRequest {
             name: launched.name.clone(),
             run,
@@ -189,6 +211,34 @@ fn scripted(
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     (f, launched, end, seen, calls)
+}
+
+/// A host that asks for a raw context window gets it into the thread's
+/// configuration, beside the compaction limit; a host that asks for none
+/// leaves codex its catalog's default.
+#[test]
+fn codex_thread_start_asks_for_the_hosts_context_window() {
+    let start = |calls: &[serde_json::Value]| {
+        calls
+            .iter()
+            .find(|call| call["method"] == "thread/start")
+            .cloned()
+            .unwrap()
+    };
+    let (.., calls) = scripted_with(
+        "full",
+        Some(|launch: &mut LaunchConfig| launch.codex_context_window = Some(872_000)),
+    );
+    let config = &start(&calls)["params"]["config"];
+    assert_eq!(config["model_context_window"], 872_000, "{config}");
+    assert_eq!(
+        config["model_auto_compact_token_limit"],
+        i64::MAX,
+        "{config}"
+    );
+    let (.., calls) = scripted("full");
+    let config = &start(&calls)["params"]["config"];
+    assert!(config.get("model_context_window").is_none(), "{config}");
 }
 
 #[test]

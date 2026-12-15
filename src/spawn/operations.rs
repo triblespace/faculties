@@ -492,6 +492,13 @@ pub struct LaunchConfig {
     /// none: codex then picks its own default, and the run records that no
     /// model was configured rather than a model it cannot know.
     pub codex_model: Option<String>,
+    /// The raw context window codex zooids ask codex for, from
+    /// `SPAWN_CODEX_CONTEXT_WINDOW` (`model_context_window` in the thread's
+    /// configuration). `None` asks for none: codex uses its catalog's
+    /// default window. A host setting, not a zooid's wish: codex honours it
+    /// only up to the `max_context_window` the login's catalog lists, and
+    /// reports the effective window it then uses.
+    pub codex_context_window: Option<u64>,
     /// The files codex keeps this host's logins in, outside any run, the
     /// first being the one `--provider codex` runs on. A codex run gets its
     /// own `CODEX_HOME` holding only a link to one of them, so it reads none
@@ -689,6 +696,7 @@ impl LaunchConfig {
             model: "claude-opus-5-5".to_owned(),
             codex: PathBuf::from("codex"),
             codex_model: None,
+            codex_context_window: None,
             codex_auth: vec![home.join(".codex/auth.json")],
             vibe: PathBuf::from("vibe"),
             mistral_model: "mistral-large-4".to_owned(),
@@ -824,6 +832,15 @@ impl LaunchConfig {
                 .filter(|value| !value.is_empty())
         };
         self.codex_model = set("SPAWN_CODEX_MODEL");
+        self.codex_context_window = match set("SPAWN_CODEX_CONTEXT_WINDOW") {
+            None => None,
+            Some(window) => match window.parse::<u64>() {
+                Ok(tokens) if tokens > 0 => Some(tokens),
+                _ => bail!(
+                    "SPAWN_CODEX_CONTEXT_WINDOW {window:?} is not a positive whole number of tokens"
+                ),
+            },
+        };
         if let Some(auth) = set("SPAWN_CODEX_AUTH") {
             self.codex_auth = auth
                 .split(':')
@@ -9584,6 +9601,7 @@ mod tests {
             model: "claude-opus-5-5".to_owned(),
             codex: PathBuf::from("/fake/codex"),
             codex_model: None,
+            codex_context_window: None,
             codex_auth: vec![codex_auth],
             vibe: PathBuf::from("/fake/vibe"),
             mistral_model: "mistral-large-4".to_owned(),
@@ -11687,6 +11705,41 @@ mod tests {
         assert_eq!(cover.calibration.unwrap().chars_per_token, 4.061);
     }
 
+    /// A host that asks codex for a larger raw window is sized for the
+    /// window codex will then report: the request, up to the catalog's
+    /// `max_context_window`, at its effective percent. A named model and an
+    /// unnamed one alike; without a request nothing changes.
+    #[test]
+    fn a_requested_codex_window_is_planned_as_codex_will_report_it() {
+        let f = fixture();
+        std::fs::write(
+            f.directory.path().join("codex-models.json"),
+            r#"{"fetched_at":"2026-12-15T19:21:54Z","models":[
+                {"slug":"gpt-6.3-astra","context_window":272000,"max_context_window":872000,"effective_context_window_percent":95,"visibility":"list"}]}"#,
+        )
+        .unwrap();
+        let window = |model: Option<&str>, requested: Option<u64>| {
+            let spawn = f
+                .relaunch(|launch| {
+                    launch.codex_model = model.map(str::to_owned);
+                    launch.codex_context_window = requested;
+                })
+                .with_renderer(std::sync::Arc::new(filled(300_000)));
+            let mut request = covered(&f, "Codex, a larger window.", 50.0, None);
+            request.provider = Provider::Codex;
+            let cover = spawn.run(&request).unwrap().cover.unwrap();
+            (cover.window, cover.window_source)
+        };
+        for model in [Some("gpt-6.3-astra"), None] {
+            let (tokens, source) = window(model, Some(872_000));
+            assert_eq!(tokens, Some(828_400), "{model:?} {source}");
+            assert!(source.contains("872000"), "{source}");
+            // Codex clamps a request above the catalog's maximum.
+            assert_eq!(window(model, Some(1_000_000)).0, Some(828_400), "{model:?}");
+            assert_eq!(window(model, None).0, Some(258_400), "{model:?}");
+        }
+    }
+
     #[test]
     fn an_agy_launch_is_sized_at_the_agy_ratio() {
         let f = fixture_rendering(filled(300_000));
@@ -13206,7 +13259,20 @@ mod tests {
         let mut config = LaunchConfig::under_home(home);
         config.override_from(env(&[])).unwrap();
         assert_eq!(config.codex_model, None);
+        assert_eq!(config.codex_context_window, None);
         assert_eq!(config.codex_auth, [home.join(".codex/auth.json")]);
+        let mut window = LaunchConfig::under_home(home);
+        window
+            .override_from(env(&[("SPAWN_CODEX_CONTEXT_WINDOW", " 872000 ")]))
+            .unwrap();
+        assert_eq!(window.codex_context_window, Some(872_000));
+        for bad in [
+            &[("SPAWN_CODEX_CONTEXT_WINDOW", "0")][..],
+            &[("SPAWN_CODEX_CONTEXT_WINDOW", "872k")][..],
+        ] {
+            let mut config = LaunchConfig::under_home(home);
+            assert!(config.override_from(env(bad)).is_err());
+        }
         let mut config = LaunchConfig::under_home(home);
         config
             .override_from(env(&[
