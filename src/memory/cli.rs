@@ -1,6 +1,6 @@
 //! Tailored memory CLI grammar and host-only input/cache UX.
 use super::operations::{parse_tai_timestamp, parse_time_range};
-use super::{ChurnOptions, Memory};
+use super::{ChurnOptions, CorrectionAction, Memory};
 use crate::memory_cover::{CoverOpts, CoverReport, DEFAULT_SIM_THRESHOLD};
 use crate::out::Out;
 use anyhow::{anyhow, bail, Context, Result};
@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
              memory churn [--chars N] [--steps K] [--step-units U] — replay the recollection over the pile's own observation history (K diagnostic steps back, default 160): per step the fill, previous rendered prefix surviving, and any unselected stretch longer than one quarter of LIFE\n  \
              memory create [--tag <tag>]... [<range>] <summary> — create a memory chunk, optionally tagged\n  \
              memory respan <id> <from>..<to>  — the same memory over corrected time coordinates: a new chunk with the identical text supersedes the old one, which stands aside from the cover and stays readable by id\n  \
+             memory correct <id> <text...> | --withdraw | --restore — for a memory that should not be recalled as it stands (a full replacement, not a note beside it): recall presents <text> (a new memory at the original's exact span), nothing, or the original again in its place; the original stays readable by id, and concurrent corrections both stand until the next one settles them\n  \
              memory respan-instants [--dry-run] — give every zero-length memory the span its own text names, or a moment ending at its stamp; turn inverted ranges forward; one commit\n  \
              memory respan-seams [--dry-run]    — close one-second and one-minute seams between arcs written with rounded edges (an hour or wider): a coordinate correction, one commit\n  \
              memory image <when> <image-path> — create a WORDLESS image memory at a time-coordinate (`faculties maintain` places it beside text in `memory similar`)\n  \
@@ -204,6 +205,7 @@ fn execute_in(storage: &crate::storage::Storage, cli: Cli, out: &mut Out<'_>) ->
         }
         "create" => cmd_create(&memory, args, literal_from, out),
         "respan" => cmd_respan(&memory, args, out),
+        "correct" => cmd_correct(&memory, args, out),
         "respan-instants" => {
             memory.respan_instants(dry_run("usage: memory respan-instants [--dry-run]")?, out)
         }
@@ -407,6 +409,40 @@ fn cmd_respan(memory: &Memory, args: &[String], out: &mut Out<'_>) -> Result<()>
     memory
         .respan(&args[0], parse_time_range(&args[1])?)?
         .emit(out)
+}
+
+fn cmd_correct(memory: &Memory, args: &[String], out: &mut Out<'_>) -> Result<()> {
+    let usage = "usage: memory correct <id> <text...> | memory correct <id> --withdraw | memory correct <id> --restore\n\
+                 \n\
+                 For a memory that should not be recalled as it stands. <text> is a full\n\
+                 replacement, not a note: a \"Correction to <id>\" memory written with\n\
+                 `create` stays beside the original, and both are recalled; this verb\n\
+                 takes the original's place. <text> becomes a new memory at the original's exact\n\
+                 span, and recall (the cover, range lookup) presents it in the original's\n\
+                 place; --withdraw presents nothing there; --restore presents the original\n\
+                 again. The original stays in the journal, readable by id. Naming a\n\
+                 correction corrects its original again. Two corrections written at once\n\
+                 both stand, and the cover names the conflict; the next correction settles it.";
+    let [id, rest @ ..] = args else {
+        bail!("{usage}");
+    };
+    if rest.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
+        bail!("{usage}");
+    }
+    let writer = std::env::var("PERSONA")
+        .ok()
+        .filter(|persona| !persona.trim().is_empty());
+    let text;
+    let action = match rest {
+        [flag] if flag == "--withdraw" => CorrectionAction::Withdraw,
+        [flag] if flag == "--restore" => CorrectionAction::Restore,
+        _ if rest.iter().any(|a| a == "--withdraw" || a == "--restore") => bail!("{usage}"),
+        _ => {
+            text = literal_or_input(rest, "correction text")?;
+            CorrectionAction::Replace(&text)
+        }
+    };
+    memory.correct(id, action, writer.as_deref())?.emit(out)
 }
 
 fn cmd_image(memory: &Memory, args: &[String], out: &mut Out<'_>) -> Result<()> {

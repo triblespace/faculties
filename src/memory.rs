@@ -28,7 +28,9 @@ pub mod operations;
 #[cfg(test)]
 mod raw_tests;
 pub use crate::memory_cover::{CoverOpts, CoverReport};
-pub use operations::{ChurnOptions, CreatedMemory, Memory, RespanReceipt};
+pub use operations::{
+    ChurnOptions, CorrectionAction, CorrectionReceipt, CreatedMemory, Memory, RespanReceipt,
+};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -37,7 +39,10 @@ use triblespace::core::metadata;
 use triblespace::core::repo::BlobStoreGet;
 use triblespace::prelude::*;
 
-use crate::schemas::memory::{ctx, visual_impression, KIND_CHUNK_ID, KIND_VISUAL_IMPRESSION_NVFP4};
+use crate::schemas::memory::{
+    correction, ctx, visual_impression, KIND_CHUNK_ID, KIND_CORRECTION,
+    KIND_VISUAL_IMPRESSION_NVFP4,
+};
 
 pub type IntervalValue = Inline<inlineencodings::NsTAIInterval>;
 
@@ -174,6 +179,23 @@ pub fn tag_fragment(chunk: Id, name: &str) -> Result<Fragment> {
 pub fn author_fragment(chunk: Id, author: Id) -> Fragment {
     use crate::schemas::archive::archive;
     entity! { ExclusiveId::force_ref(&chunk) @ archive::author: author }
+}
+
+/// A correction record (see [`KIND_CORRECTION`]): recall presents `presents`
+/// in place of `of`, or nothing when it is `None`, following the records in
+/// `after`. Its id is intrinsic, so writing the same correction twice is one
+/// record.
+pub fn correction_fragment(of: Id, presents: Option<Id>, after: &BTreeSet<Id>) -> (Fragment, Id) {
+    let fragment = entity! {
+        metadata::tag: &KIND_CORRECTION,
+        correction::of: of,
+        correction::presents?: presents.as_ref(),
+        correction::after*: after.iter(),
+    };
+    let id = fragment
+        .root()
+        .expect("a correction record has one intrinsic root");
+    (fragment, id)
 }
 
 /// The edge a respan writes: `newer` is the same memory as `older`, over

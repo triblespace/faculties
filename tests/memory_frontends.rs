@@ -340,6 +340,88 @@ fn mcp_text_is_literal_and_only_cli_expands_host_input() {
 }
 
 #[test]
+fn correct_agrees_across_cli_and_mcp_and_the_original_stays_readable() {
+    let fixture = Fixture::new();
+    let first = receipt_id(&fixture.call(
+        "memory_create",
+        json!({"range":RANGE,"summary":"a scene composed awake"}),
+    ));
+    let second = receipt_id(&fixture.call(
+        "memory_create",
+        json!({"range":"2026-09-03T00:00:00..2026-09-04T00:00:00","summary":"another scene composed awake"}),
+    ));
+    let cli = text(&fixture.cli(&["correct", &first, "I", "wrote", "an", "imagined", "scene"]));
+    let mcp = text(&fixture.call(
+        "memory_correct",
+        json!({"id":second,"text":"I wrote another imagined scene"}),
+    ));
+    for (receipt, original) in [(&cli, &first), (&mcp, &second)] {
+        assert!(
+            receipt.contains(&format!("stands in the place of {original}")),
+            "{receipt}"
+        );
+    }
+    let cover = fixture
+        .memory()
+        .context(&CoverOpts::plain(10_000))
+        .unwrap()
+        .text;
+    assert!(!cover.contains("scene composed awake"), "{cover}");
+    assert!(cover.contains("I wrote an imagined scene"), "{cover}");
+    assert!(cover.contains("I wrote another imagined scene"), "{cover}");
+
+    let withdrew = text(&fixture.cli(&["correct", &first, "--withdraw"]));
+    assert!(
+        withdrew.starts_with(&format!("withdrew {first} ")),
+        "{withdrew}"
+    );
+    let restored = text(&fixture.call("memory_correct", json!({"id":first,"restore":true})));
+    assert!(
+        restored.starts_with(&format!("restored {first} ")),
+        "{restored}"
+    );
+    let cover = fixture
+        .memory()
+        .context(&CoverOpts::plain(10_000))
+        .unwrap()
+        .text;
+    assert!(cover.contains("a scene composed awake"), "{cover}");
+    assert_eq!(
+        text(&fixture.cli(&["raw", &second])),
+        "another scene composed awake"
+    );
+
+    // One action at a time, and a correction needs its words.
+    assert!(fixture
+        .adapter()
+        .call(
+            "memory_correct",
+            serde_json::to_vec(&json!({"id":first,"text":"both","withdraw":true}))
+                .unwrap()
+                .into(),
+            &mut Out::new(&mut |_| Ok(())),
+        )
+        .is_err());
+    let mut argv: Vec<String> = vec![
+        "memory".into(),
+        "--pile".into(),
+        fixture.pile.to_str().unwrap().into(),
+        "--key".into(),
+        fixture.key.to_str().unwrap().into(),
+    ];
+    argv.extend(["correct".to_owned(), first.clone()]);
+    let error = cli::execute(
+        cli::Cli::try_parse_from(argv).unwrap(),
+        &mut Out::new(&mut |_| Ok(())),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("usage: memory correct"),
+        "{error:#}"
+    );
+}
+
+#[test]
 fn create_tag_is_repeatable_and_tag_lists_agree_across_cli_and_mcp() {
     let fixture = Fixture::new();
     let cli = receipt_id(&fixture.cli(&[
@@ -626,7 +708,7 @@ fn mcp_has_only_explicit_resident_tools_and_rejects_argv_paths_and_duplicates() 
     let directory = tempfile::tempdir().unwrap();
     let adapter = mcp::Memory::new(directory.path().join("absent.pile"), None);
     let names: Vec<_> = adapter.tools().iter().map(|tool| tool.name).collect();
-    assert_eq!(names.len(), 24);
+    assert_eq!(names.len(), 25);
     assert!(!names.iter().any(|name| name.contains("cover_")));
     Server::new(&[&adapter]).unwrap();
     for (tool, arguments) in [

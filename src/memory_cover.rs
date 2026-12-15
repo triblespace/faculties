@@ -34,7 +34,7 @@ use triblespace_search::bm25::BM25Builder;
 use triblespace_search::tokens::hash_tokens;
 
 use crate::schemas::archive::archive;
-use crate::schemas::memory::{ctx, KIND_CHUNK_ID};
+use crate::schemas::memory::{correction, ctx, KIND_CHUNK_ID, KIND_CORRECTION};
 
 mod fill;
 
@@ -198,6 +198,132 @@ pub fn key_to_epoch(key: i128) -> Epoch {
 // cover helpers
 // ---------------------------------------------------------------------------
 
+/// What the correction register asks recall to present
+/// ([`crate::schemas::memory::KIND_CORRECTION`]).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Corrections {
+    /// Chunks that stand aside from recall.
+    pub aside: BTreeSet<Id>,
+    /// Originals whose register has more than one head, with those heads.
+    pub conflicts: Vec<(Id, Vec<Id>)>,
+}
+
+/// Read the correction register: for every original a record names, the
+/// heads (records no later record of the same original follows) decide what
+/// stands. The original, and every chunk any record of it presents, stand
+/// aside unless a head presents them; so does every respan of what stands
+/// aside, so moving a withdrawn memory in time cannot bring it back. Nothing
+/// is chosen by clock, length or id: concurrent heads all stand, and are
+/// named in `conflicts`.
+pub fn corrections<P: TriblePattern>(space: &P) -> Corrections {
+    let originals: BTreeSet<Id> = find!(
+        of: Id,
+        pattern!(space, [{ _?record @ metadata::tag: &KIND_CORRECTION, correction::of: ?of }])
+    )
+    .collect();
+    let mut register = Corrections::default();
+    if originals.is_empty() {
+        return register;
+    }
+    let presented = |record: Id| -> BTreeSet<Id> {
+        find!(chunk: Id, pattern!(space, [{ record @ correction::presents: ?chunk }])).collect()
+    };
+    let mut shown = BTreeSet::new();
+    for &of in &originals {
+        register.aside.insert(of);
+        let records: BTreeSet<Id> = find!(
+            record: Id,
+            pattern!(space, [{ ?record @ metadata::tag: &KIND_CORRECTION, correction::of: of }])
+        )
+        .collect();
+        for &record in &records {
+            register.aside.extend(presented(record));
+        }
+        let heads = correction_heads(space, of);
+        for &head in &heads {
+            shown.extend(presented(head));
+        }
+        if heads.len() > 1 {
+            register.conflicts.push((of, heads.into_iter().collect()));
+        }
+    }
+    register.aside.retain(|chunk| !shown.contains(chunk));
+    // A respan is the same memory over other coordinates.
+    let pairs = respan_pairs(space);
+    let mut frontier: Vec<Id> = register.aside.iter().copied().collect();
+    while let Some(older) = frontier.pop() {
+        for &(newer, _) in pairs.iter().filter(|(_, o)| *o == older) {
+            if register.aside.insert(newer) {
+                frontier.push(newer);
+            }
+        }
+    }
+    register
+}
+
+/// The records of `of`'s correction register that no later record of it
+/// follows: what recall presents for it now. Empty when it was never corrected.
+pub fn correction_heads<P: TriblePattern>(space: &P, of: Id) -> BTreeSet<Id> {
+    let records: BTreeSet<Id> = find!(
+        record: Id,
+        pattern!(space, [{ ?record @ metadata::tag: &KIND_CORRECTION, correction::of: of }])
+    )
+    .collect();
+    let followed: BTreeSet<Id> = find!(
+        earlier: Id,
+        pattern!(space, [{
+            _?later @ metadata::tag: &KIND_CORRECTION,
+            correction::of: of,
+            correction::after: ?earlier,
+        }])
+    )
+    .collect();
+    records.difference(&followed).copied().collect()
+}
+
+/// What a chunk says: its text, or its picture when it has no text. A respan
+/// is the same memory only when this is identical.
+fn chunk_content<P: TriblePattern>(space: &P, id: Id) -> Option<[u8; 32]> {
+    chunk_summary_handle(space, id)
+        .map(|h| h.raw)
+        .or_else(|| chunk_image_handle(space, id).map(|h| h.raw))
+}
+
+/// Every respan as `(newer, older)`: a chunk superseding another with the
+/// identical text or picture. Any other supersedes edge (a different text,
+/// the old comb's history) means nothing here.
+fn respan_pairs<P: TriblePattern>(space: &P) -> Vec<(Id, Id)> {
+    find!(
+        (newer: Id, older: Id),
+        pattern!(space, [{
+            ?newer @ metadata::tag: &KIND_CHUNK_ID,
+            metadata::supersedes: ?older,
+        }])
+    )
+    .filter(|(newer, older)| {
+        let newer = chunk_content(space, *newer);
+        newer.is_some() && newer == chunk_content(space, *older)
+    })
+    .collect()
+}
+
+/// `id`'s place in time as recall shows it: `id` itself, or the newest
+/// respan standing in for it.
+pub fn standing_respan<P: TriblePattern>(space: &P, id: Id) -> Id {
+    let pairs = respan_pairs(space);
+    let mut standing = id;
+    let mut seen = BTreeSet::from([id]);
+    while let Some(&(newer, _)) = pairs
+        .iter()
+        .filter(|(newer, older)| *older == standing && !seen.contains(newer))
+        .max()
+    {
+        seen.insert(newer);
+        standing = newer;
+    }
+    standing
+}
+
 /// Project every usable Memory span as `(start_key, end_key, id)`.
 ///
 /// Start/end observations remain additive: the raw projected tuple is the
@@ -225,26 +351,15 @@ pub fn collect_chunk_spans<P: TriblePattern>(space: &P) -> Vec<(i128, i128, Id)>
     // old chunk stays in the journal and answers by id. Any other supersedes
     // edge (a different text, the old comb's history) means nothing here: the
     // one thing an edge may move is where a memory sits in time.
-    let content_of = |id: Id| -> Option<[u8; 32]> {
-        chunk_summary_handle(space, id)
-            .map(|h| h.raw)
-            .or_else(|| chunk_image_handle(space, id).map(|h| h.raw))
-    };
-    let respanned: BTreeSet<Id> = find!(
-        (newer: Id, older: Id),
-        pattern!(space, [{
-            ?newer @ metadata::tag: &KIND_CHUNK_ID,
-            metadata::supersedes: ?older,
-        }])
-    )
-    .filter(|(newer, older)| {
-        let newer = content_of(*newer);
-        newer.is_some() && newer == content_of(*older)
-    })
-    .map(|(_, older)| older)
-    .collect();
-    if !respanned.is_empty() {
-        spans.retain(|(_, _, id)| !respanned.contains(id));
+    let respanned: BTreeSet<Id> = respan_pairs(space)
+        .into_iter()
+        .map(|(_, older)| older)
+        .collect();
+    // The correction register: what a correction stands in for, and what an
+    // earlier correction presented, stand aside the same way.
+    let aside = corrections(space).aside;
+    if !respanned.is_empty() || !aside.is_empty() {
+        spans.retain(|(_, _, id)| !respanned.contains(id) && !aside.contains(id));
     }
     spans
 }
@@ -1033,6 +1148,17 @@ where
     // the recall check below uses this whole projection, taken once here
     // rather than once per selected entry.
     let lookup_spans = raw_spans.clone();
+    for (of, heads) in corrections(space).conflicts {
+        diagnostics.push(format!(
+            "memory context — correction conflict on {of:x}: {} concurrent corrections ({}) all stand in its place; the next `memory correct {of:x}` settles it",
+            heads.len(),
+            heads
+                .iter()
+                .map(|id| format!("{id:x}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     // A memory whose summary bytes have not arrived is not a candidate. Commit
     // records travel ahead of their member blobs, so a chunk written on another
     // machine is visible here while its summary is still in flight (the standing
@@ -1975,6 +2101,194 @@ mod recollection_tests {
             ["an untagged later note"]
         );
         assert_eq!(scored.len(), 1);
+    }
+
+    /// The correction register: a record names an original by id and the
+    /// chunk recall presents in its place. Only the heads' chunks stand; the
+    /// original and every earlier presented chunk leave the journal the cover
+    /// samples, so the cover is byte for byte the one of a journal that never
+    /// held them. Correct, correct again, withdraw and restore each move the
+    /// head; a respan cannot bring a withdrawn text back; concurrent heads all
+    /// stand as alternatives and the cover names the conflict. Factual
+    /// siblings at the same span, exact or a fraction apart, are untouched.
+    #[test]
+    fn the_correction_register_presents_its_heads_in_the_originals_place() {
+        use triblespace::core::blob::MemoryBlobStore;
+        use triblespace::core::repo::SnapshotSource;
+        const O: Id = id_hex!("C2000000000000000000000000000001");
+        const B: Id = id_hex!("C2000000000000000000000000000002");
+        const F: Id = id_hex!("C2000000000000000000000000000003");
+        const D: Id = id_hex!("C2000000000000000000000000000004");
+        const C1: Id = id_hex!("C2000000000000000000000000000005");
+        const C2: Id = id_hex!("C2000000000000000000000000000006");
+        const C3: Id = id_hex!("C2000000000000000000000000000007");
+        const O2: Id = id_hex!("C2000000000000000000000000000008");
+        let point = |seconds: f64| {
+            let epoch = Epoch::from_tai_seconds(seconds);
+            (epoch, epoch).try_to_inline().unwrap()
+        };
+        let scene = "a scene composed awake at a lighthouse. ".repeat(20);
+        let text = |id: Id| -> String {
+            match id {
+                O | O2 => scene.clone(),
+                B => "what actually happened that evening".into(),
+                F => "a factual note a fraction of a second later".into(),
+                D => "rereading an old night from the archive".into(),
+                C1 => "first correction: I wrote an imagined scene that night".into(),
+                C2 => "second correction: the scene, quoted as fiction".into(),
+                C3 => "a concurrent correction from another host".into(),
+                _ => unreachable!(),
+            }
+        };
+        let span = |id: Id| match id {
+            F => (1.0e-7, 100.0 + 1.0e-7),
+            D => (200.0, 300.0),
+            O2 => (0.0, 50.0),
+            _ => (0.0, 100.0),
+        };
+        // A record by a local name, following earlier records by name.
+        #[derive(Clone, Copy, Debug)]
+        struct Record {
+            name: &'static str,
+            of: Id,
+            presents: Option<Id>,
+            after: &'static [&'static str],
+        }
+        let record = |name: &'static str,
+                      of: Id,
+                      presents: Option<Id>,
+                      after: &'static [&'static str]| Record {
+            name,
+            of,
+            presents,
+            after,
+        };
+        let journal = |chunks: &[Id], records: &[Record]| {
+            let mut blobs = MemoryBlobStore::new();
+            let mut facts = Fragment::empty();
+            for &id in chunks {
+                let handle = blobs.insert(text(id).to_blob());
+                let (from, to) = span(id);
+                facts += entity! {
+                    ExclusiveId::force_ref(&id) @
+                    metadata::tag: &KIND_CHUNK_ID,
+                    ctx::summary: handle,
+                    ctx::start_at: point(from),
+                    ctx::end_at: point(to),
+                };
+            }
+            if chunks.contains(&O2) {
+                facts += crate::memory::respan_edge(O2, O);
+            }
+            let mut ids: HashMap<&str, Id> = HashMap::new();
+            for record in records {
+                let after: BTreeSet<Id> = record.after.iter().map(|name| ids[name]).collect();
+                let (facts_of, id) =
+                    crate::memory::correction_fragment(record.of, record.presents, &after);
+                facts += facts_of;
+                ids.insert(record.name, id);
+            }
+            (
+                facts,
+                blobs.snapshot().expect("in-memory snapshot is infallible"),
+                ids,
+            )
+        };
+        let render = |chunks: &[Id], records: &[Record], options: &CoverOpts| {
+            let (facts, reader, _) = journal(chunks, records);
+            render_cover_report(facts.facts(), &reader, options, &mut |_| {
+                Ok(Some(HashMap::from([(C2, 0.9), (C3, 0.1)])))
+            })
+            .unwrap()
+        };
+        let lived = [B, F, D];
+        let with = |extra: &[Id]| -> Vec<Id> { lived.iter().chain(extra).copied().collect() };
+        let all = with(&[O, C1, C2]);
+        let same = |records: &[Record], shown: &[Id]| {
+            for budget in [150, 400, 10_000] {
+                let options = CoverOpts::plain(budget);
+                let corrected = render(&all, records, &options);
+                let plain = render(&with(shown), &[], &options);
+                assert_eq!(corrected.text, plain.text, "budget {budget}, {records:?}");
+                assert_eq!(corrected.entries, plain.entries, "budget {budget}");
+            }
+        };
+
+        // Uncorrected, the scene stands like any memory.
+        let text_of = |records: &[Record], chunks: &[Id]| {
+            render(chunks, records, &CoverOpts::plain(100_000)).text
+        };
+        assert!(text_of(&[], &with(&[O])).contains("a scene composed awake"));
+        // Correct.
+        let r1 = record("r1", O, Some(C1), &[]);
+        same(&[r1], &[C1]);
+        // Correct again: the first correction does not come back on its own.
+        let r2 = record("r2", O, Some(C2), &["r1"]);
+        same(&[r1, r2], &[C2]);
+        // Withdraw: nothing stands in the original's place.
+        let w = record("w", O, None, &["r2"]);
+        same(&[r1, r2, w], &[]);
+        // Restore: the original again, and neither correction.
+        let back = record("back", O, Some(O), &["w"]);
+        same(&[r1, r2, w, back], &[O]);
+        // A respan of the withdrawn original stays aside too.
+        let shown = text_of(&[r1, r2, w], &with(&[O, O2, C1, C2]));
+        assert!(!shown.contains("a scene composed awake"), "{shown}");
+        // The original and every correction stay in the journal, by id.
+        let (facts, _, _) = journal(&all, &[r1, r2, w]);
+        let held: BTreeSet<Id> = all_chunk_ids(facts.facts()).into_iter().collect();
+        assert!(held.is_superset(&BTreeSet::from([O, C1, C2])));
+        assert_eq!(
+            corrections(facts.facts()).aside,
+            BTreeSet::from([O, C1, C2])
+        );
+
+        // Two heads: both stand as alternatives in the original's slot, the
+        // original and the first correction stay out, and the cover says so.
+        let r3 = record("r3", O, Some(C3), &["r1"]);
+        let conflict = [r1, r2, r3];
+        let all = with(&[O, C1, C2, C3]);
+        let (facts, _, ids) = journal(&all, &conflict);
+        let register = corrections(facts.facts());
+        assert_eq!(register.aside, BTreeSet::from([O, C1]));
+        let mut heads = vec![ids["r2"], ids["r3"]];
+        heads.sort();
+        assert_eq!(register.conflicts, vec![(O, heads)]);
+        let report = render(&all, &conflict, &CoverOpts::plain(100_000));
+        assert!(
+            !report.text.contains("a scene composed awake"),
+            "{}",
+            report.text
+        );
+        assert!(!report.text.contains("first correction"), "{}", report.text);
+        assert!(
+            report.diagnostics.iter().any(
+                |line| line.contains("correction conflict") && line.contains(&format!("{O:x}"))
+            ),
+            "{:?}",
+            report.diagnostics
+        );
+        // Either head can be the one recalled: meaning chooses, as for any
+        // two tellings of one span.
+        let about = |favoured: Id| {
+            let mut options = CoverOpts::plain(100_000);
+            options.about = Some("zzqx".to_owned());
+            let (facts, reader, _) = journal(&all, &conflict);
+            render_cover_report(facts.facts(), &reader, &options, &mut |_| {
+                Ok(Some(HashMap::from([(favoured, 0.9), (B, 0.0)])))
+            })
+            .unwrap()
+            .text
+        };
+        assert!(about(C2).contains("the scene, quoted as fiction"));
+        assert!(about(C3).contains("a concurrent correction"));
+        // A correction and a withdrawal at once: the correction stands, the
+        // original stays out, and it is a conflict.
+        let wd = record("wd", O, None, &["r1"]);
+        let (facts, _, _) = journal(&all, &[r1, r2, wd]);
+        let register = corrections(facts.facts());
+        assert_eq!(register.aside, BTreeSet::from([O, C1]));
+        assert_eq!(register.conflicts.len(), 1);
     }
 
     #[test]
