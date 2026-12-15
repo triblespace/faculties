@@ -4221,18 +4221,18 @@ impl Spawn {
             // input as its prompt, exactly as it was given, and the wake the
             // parts hold beside it.
             //
-            // Fed Claude and fed Codex receive their first input as one JSON
-            // line on stdin. On 12 Dec 2026 a 1.5 MB single-line wake arrived
-            // truncated at 65,381 chars (one 64 KiB pipe buffer) while hooks
-            // delayed reading stdin. Splitting any fed wake past 32 KiB into
-            // part files keeps the initial stream-json event small, matching
-            // agy.
-            const FED_INLINE_PROMPT_BYTES: usize = 32_768;
+            // Claude's stream-json reader cut a large line at 65,381 characters.
+            // Codex app-server instead accepts up to 1,048,576 characters
+            // in turn/start (0.171.0 and 0.177.3). Give it the whole prompt
+            // whenever it fits: a tool result may be clipped in context.
             let wake_by_files = wake_by_files
                 || (fed
-                    && agy_resume.conversation.is_none()
                     && !wake.is_empty()
-                    && prompt.len() > FED_INLINE_PROMPT_BYTES);
+                    && match provider {
+                        Provider::Codex => prompt.chars().count() > 1_048_576,
+                        Provider::Claude => prompt.len() > 32_768,
+                        _ => false,
+                    });
             let preamble = if wake_by_files && provider != Provider::Agy {
                 super::preamble(
                     &name,

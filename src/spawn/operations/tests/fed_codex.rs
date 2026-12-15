@@ -418,6 +418,6 @@ fn codex_wake_uses_the_assembled_character_limit() {
             assert!(first.contains(&fixed));
         }
         assert_eq!(run.wake.is_empty(), inline);
-        assert_eq!(first.contains("part-01-of-"), !inline);
+        assert_eq!(spawn.launch.wake_dir(&launched.name).exists(), !inline);
     }
 }
