@@ -1700,6 +1700,272 @@ mod tests {
         assert_eq!(std::fs::read(&c.handoff.file).unwrap(), b"{\"offer\":");
     }
 
+    /// agy's record of a compaction: its provider summarised the
+    /// conversation and the context ended. The summary is a paraphrase; it
+    /// holds no offer's exact text or delivery line.
+    fn checkpoint(index: u64) -> String {
+        step(
+            index,
+            "SYSTEM",
+            "CHECKPOINT",
+            "# Resuming from a compaction\n\nA summary of the work so far.",
+        )
+    }
+
+    /// A tool's output that quotes `text`: not an ingress, but a second
+    /// place the offer's delivery line is in the record.
+    fn quoting_step(index: u64, text: &str) -> String {
+        step(index, "MODEL", "TOOL_RESULT", &format!("quoted: {text}"))
+    }
+
+    /// `c`'s offer handed off by `path` in its run, that run then fenced and
+    /// a successor in custody; returns the presented text.
+    fn handed_then_replaced(c: &Case, path: Path) -> String {
+        let run = c.offer.run;
+        c.handoff.open(run, c.offer.from).unwrap();
+        c.handoff.deliver(c.offer.clone()).unwrap();
+        if path == Path::Stdin {
+            c.handoff.stopped(run, true).unwrap();
+        }
+        let text = hand(c, run, path).unwrap();
+        c.handoff.close(run).unwrap();
+        c.handoff.open(*ufoid(), 0).unwrap();
+        text
+    }
+
+    /// The predecessor lookup of `c`'s offer, judged by `whole`.
+    fn replaced_lookup(c: &Case, whole: String) -> Answer {
+        c.handoff
+            .lookup(c.offer.binding, c.offer.delivery, true, move |_| Ok(whole))
+            .unwrap()
+    }
+
+    /// The hook injected the offer, and agy's very next step was a completed
+    /// CHECKPOINT: the context ended with no model call on the exact text.
+    /// Pending while the run is live; once it is fenced and replaced, the
+    /// predecessor lookup withdraws it (not_submitted), so the node offers it
+    /// again: a repeat is allowed, a false settle is not.
+    #[test]
+    fn a_hook_offer_cut_off_by_a_checkpoint_is_withdrawn_once_its_run_is_fenced() {
+        let c = case(0);
+        let run = c.offer.run;
+        c.handoff.open(run, 0).unwrap();
+        c.handoff.deliver(c.offer.clone()).unwrap();
+        let text = hand(&c, run, Path::Hook).unwrap();
+        let whole = lines(&[model(0), hook_step(1, &text), checkpoint(2), model(3)]);
+        let lookup = |predecessor: bool| {
+            let whole = whole.clone();
+            c.handoff
+                .lookup(c.offer.binding, c.offer.delivery, predecessor, move |_| {
+                    Ok(whole)
+                })
+                .unwrap()
+        };
+        let handing = OfferState::Handing(Path::Hook);
+        // Live: still pending, and a predecessor lookup of a live run held.
+        assert_eq!(lookup(false), Answer::Pending);
+        assert_eq!(lookup(true), Answer::Held);
+        assert_eq!(c.handoff.offer().unwrap().unwrap().state, handing);
+        // Fenced, with no successor yet: the shape is final, withdrawn.
+        c.handoff.close(run).unwrap();
+        // A lookup that is not the predecessor's never withdraws.
+        assert_eq!(lookup(false), Answer::Pending);
+        assert_eq!(c.handoff.offer().unwrap().unwrap().state, handing);
+        let successor = *ufoid();
+        c.handoff.open(successor, 0).unwrap();
+        assert_eq!(lookup(true), Answer::NotSubmitted);
+        assert_eq!(
+            c.handoff.offer().unwrap().unwrap().state,
+            OfferState::Withdrawn
+        );
+        // A replay answers as it stands, without reading the record again;
+        // the old run takes no custody again and hands nothing off.
+        assert_eq!(
+            c.handoff
+                .lookup(c.offer.binding, c.offer.delivery, true, no_transcript)
+                .unwrap(),
+            Answer::NotSubmitted
+        );
+        assert!(c.handoff.open(run, 0).is_err());
+        assert_eq!(hand(&c, run, Path::Hook), None);
+        // The successor's fresh delivery is prepared, handed off by its own
+        // hook, and accepted on its own presentation.
+        let next = Offer {
+            delivery: *ufoid(),
+            binding: *ufoid(),
+            run: successor,
+            ..c.offer.clone()
+        };
+        assert_eq!(c.handoff.deliver(next.clone()).unwrap(), Answer::Pending);
+        let again = hand(&c, successor, Path::Hook).unwrap();
+        assert_eq!(again, presented_text(next.delivery, &next.report));
+        let later = lines(&[hook_step(1, &again), model(2)]);
+        assert_eq!(
+            c.handoff
+                .lookup(next.binding, next.delivery, false, |_| Ok(later))
+                .unwrap(),
+            Answer::Accepted {
+                turn: "4a9cc36d:1".to_owned()
+            }
+        );
+    }
+
+    /// An exact presentation wins over a later checkpoint: the model call
+    /// read the text, and the summary after it changes nothing.
+    #[test]
+    fn a_presentation_before_a_checkpoint_is_accepted_as_before() {
+        let c = case(0);
+        let text = handed_then_replaced(&c, Path::Hook);
+        assert_eq!(
+            replaced_lookup(
+                &c,
+                lines(&[hook_step(1, &text), model(2), checkpoint(3), model(4)])
+            ),
+            Answer::Accepted {
+                turn: "4a9cc36d:1".to_owned()
+            }
+        );
+    }
+
+    /// Anything short of the exact shape stays held: a checkpoint that does
+    /// not come right after the ingress, one not done, a user event instead
+    /// of the hook, the text quoted or recorded twice, an ingress cut short,
+    /// evidence before the run's part, or no record.
+    #[test]
+    fn only_the_exact_hook_then_checkpoint_shape_withdraws() {
+        let held = |path: Path, whole: &dyn Fn(&str) -> String| {
+            let c = case(0);
+            let text = handed_then_replaced(&c, path);
+            let answer = replaced_lookup(&c, whole(&text));
+            let state = c.handoff.offer().unwrap().unwrap().state;
+            (answer, state)
+        };
+        let handing = |path| (Answer::Held, OfferState::Handing(path));
+        // Control: the exact shape is withdrawn.
+        assert_eq!(
+            held(Path::Hook, &|t| lines(&[hook_step(1, t), checkpoint(2)])),
+            (Answer::NotSubmitted, OfferState::Withdrawn)
+        );
+        // A step between them, or a gap in the step indices.
+        assert_eq!(
+            held(Path::Hook, &|t| lines(&[
+                hook_step(1, t),
+                step(2, "SYSTEM", "SYSTEM_MESSAGE", "x"),
+                checkpoint(3)
+            ])),
+            handing(Path::Hook)
+        );
+        assert_eq!(
+            held(Path::Hook, &|t| lines(&[hook_step(1, t), checkpoint(3)])),
+            handing(Path::Hook)
+        );
+        // The checkpoint before the ingress, or not done.
+        assert_eq!(
+            held(Path::Hook, &|t| lines(&[checkpoint(1), hook_step(2, t)])),
+            handing(Path::Hook)
+        );
+        assert_eq!(
+            held(Path::Hook, &|t| lines(&[
+                hook_step(1, t),
+                checkpoint(2).replace("\"DONE\"", "\"RUNNING\"")
+            ])),
+            handing(Path::Hook)
+        );
+        // Handed off on stdin: the same shape with a user event is held.
+        assert_eq!(
+            held(Path::Stdin, &|t| lines(&[input_step(1, t), checkpoint(2)])),
+            handing(Path::Stdin)
+        );
+        // A hook offer whose record shows a user event is not its hook.
+        assert_eq!(
+            held(Path::Hook, &|t| lines(&[input_step(1, t), checkpoint(2)])),
+            handing(Path::Hook)
+        );
+        // The text recorded twice, or quoted elsewhere in the run's part.
+        assert_eq!(
+            held(Path::Hook, &|t| lines(&[
+                hook_step(1, t),
+                checkpoint(2),
+                hook_step(3, t)
+            ])),
+            handing(Path::Hook)
+        );
+        assert_eq!(
+            held(Path::Hook, &|t| lines(&[
+                hook_step(1, t),
+                checkpoint(2),
+                quoting_step(3, t)
+            ])),
+            handing(Path::Hook)
+        );
+        // Two records under one step index.
+        assert_eq!(
+            held(Path::Hook, &|t| lines(&[
+                hook_step(1, t),
+                checkpoint(2),
+                model(2)
+            ])),
+            handing(Path::Hook)
+        );
+        // An ingress whose fields were cut short.
+        assert_eq!(
+            held(Path::Hook, &|t| {
+                let mut ingress: serde_json::Value =
+                    serde_json::from_str(&hook_step(1, t)).unwrap();
+                ingress["truncated_fields"] = serde_json::json!(["content"]);
+                lines(&[ingress.to_string(), checkpoint(2)])
+            }),
+            handing(Path::Hook)
+        );
+        // Nothing recorded, or no record at all.
+        assert_eq!(held(Path::Hook, &|_| String::new()), handing(Path::Hook));
+        let c = case(0);
+        handed_then_replaced(&c, Path::Hook);
+        assert_eq!(
+            c.handoff
+                .lookup(c.offer.binding, c.offer.delivery, true, |_| bail!("gone"))
+                .unwrap(),
+            Answer::Held
+        );
+    }
+
+    /// The shape recorded before the run's own part of a continued
+    /// conversation is the earlier context's: held.
+    #[test]
+    fn a_checkpoint_before_the_runs_part_withdraws_nothing() {
+        let c = case(0);
+        let text = presented_text(c.offer.delivery, &c.offer.report);
+        let earlier = lines(&[hook_step(1, &text), checkpoint(2)]);
+        let whole = format!("{earlier}{}", lines(&[model(3)]));
+        let run = c.offer.run;
+        c.handoff.open(run, earlier.len() as u64).unwrap();
+        c.handoff.deliver(c.offer.clone()).unwrap();
+        hand(&c, run, Path::Hook).unwrap();
+        c.handoff.close(run).unwrap();
+        c.handoff.open(*ufoid(), 0).unwrap();
+        assert_eq!(replaced_lookup(&c, whole), Answer::Held);
+    }
+
+    /// A run that left custody without being fenced (another run opened
+    /// over it) may still have a producer: its cut-off offer stays held.
+    #[test]
+    fn a_cut_off_offer_of_a_run_never_fenced_stays_held() {
+        let c = case(0);
+        let run = c.offer.run;
+        c.handoff.open(run, 0).unwrap();
+        c.handoff.deliver(c.offer.clone()).unwrap();
+        let text = hand(&c, run, Path::Hook).unwrap();
+        c.handoff.open(*ufoid(), 0).unwrap();
+        assert_eq!(
+            replaced_lookup(&c, lines(&[hook_step(1, &text), checkpoint(2)])),
+            Answer::Held
+        );
+        assert_eq!(
+            c.handoff.offer().unwrap().unwrap().state,
+            OfferState::Handing(Path::Hook)
+        );
+    }
+
     fn recipient(dir: &FsPath) -> (Recipient, PathBuf) {
         use std::os::unix::fs::PermissionsExt as _;
         let data = dir.join("profile");
@@ -1837,6 +2103,55 @@ mod tests {
         )
         .unwrap();
         assert!(Recipient::load(&data).is_err());
+    }
+
+    /// The production path: the node's lookup through the profile's
+    /// recipient file reads agy's transcript itself. A hook offer cut off by
+    /// a checkpoint is pending while its run is live and not_submitted, and
+    /// withdrawn, once that run is fenced and the lookup is the
+    /// predecessor's; the old run's replay answers the same.
+    #[test]
+    fn the_wire_withdraws_a_hook_offer_cut_off_by_a_checkpoint() {
+        let c = case(0);
+        let dir = c.handoff.lock.parent().unwrap().to_owned();
+        let (recipient, _data) = recipient(&dir);
+        let answer_of = |predecessor| {
+            answer(
+                &recipient,
+                Call::Lookup,
+                &request(&c.offer, None, Some(predecessor)),
+            )
+            .unwrap()["status"]
+                .clone()
+        };
+        let run = c.offer.run;
+        c.handoff.open(run, 0).unwrap();
+        answer(
+            &recipient,
+            Call::Deliver,
+            &request(&c.offer, Some(&c.offer.report), None),
+        )
+        .unwrap();
+        let text = hand(&c, run, Path::Hook).unwrap();
+        let logs = dir.join("home/.gemini/antigravity-cli/brain/4a9cc36d/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(
+            logs.join("transcript_full.jsonl"),
+            lines(&[model(0), hook_step(1, &text), checkpoint(2), model(3)]),
+        )
+        .unwrap();
+        assert_eq!(answer_of(false), "pending");
+        assert_eq!(answer_of(true), "held");
+        c.handoff.close(run).unwrap();
+        c.handoff.open(*ufoid(), 0).unwrap();
+        assert_eq!(answer_of(true), "not_submitted");
+        assert_eq!(
+            c.handoff.offer().unwrap().unwrap().state,
+            OfferState::Withdrawn
+        );
+        // The transcript gone, the replay answers as it stands.
+        std::fs::remove_file(logs.join("transcript_full.jsonl")).unwrap();
+        assert_eq!(answer_of(true), "not_submitted");
     }
 
     /// A Claude recipient's profile, its projects in `dir/projects`.
