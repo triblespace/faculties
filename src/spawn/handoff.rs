@@ -23,8 +23,9 @@
 //!   the explicitly replaced predecessor, `not_submitted` from a durable
 //!   `prepared` record, or from a hook offer of a fenced run that agy's record
 //!   shows cut off by a checkpoint before any model call read it
-//!   ([`interrupted_step`]); this call turns either `withdrawn` under the lock,
-//!   so no producer hands it off afterwards. `held` for anything else. So
+//!   ([`interrupted_step`]). A reaped Claude's matched quota refusal
+//!   also leaves a withdrawn offer for the successor. Each decision is
+//!   recorded under the lock. Other ambiguous offers stay held. So
 //!   `not_submitted` means the exact text never reached a model call, not that
 //!   it was never written: the node offers it again, which may repeat it.
 //!
@@ -74,9 +75,9 @@ pub enum OfferState {
     Prepared,
     /// The intent to hand it off was recorded; it may have been presented.
     Handing(Path),
-    /// A predecessor lookup fenced it: it was never handed off, or the hook
-    /// handed it off and agy's record shows a checkpoint cut it off before
-    /// any model call read it. Either way the node may offer it again.
+    /// The node may offer it again. It was never handed off, agy's
+    /// checkpoint interrupted the hook, or Claude's final transcript
+    /// ties a quota refusal to this input without a successful retry.
     Withdrawn,
     /// The provider's record shows it presented, at this turn.
     Accepted(String),
@@ -718,6 +719,40 @@ impl Handoff {
                 changed = true;
             }
             Ok(((), changed))
+        })
+    }
+
+    /// The recipient profile will point at the successor's provider. Save
+    /// the reaped Claude's own verdict while its transcript is still known.
+    /// Missing or ambiguous evidence cannot authorize a retry.
+    pub(super) fn finish_claude(&self, run: Id, projects: &FsPath, session: &str) -> Result<()> {
+        use super::claude_feed::{self, Delivery};
+        self.locked(|read| {
+            let Read::Found(sidecar) = read else {
+                return Ok(((), false));
+            };
+            let Some(offer) = sidecar.offer.as_mut() else {
+                return Ok(((), false));
+            };
+            if offer.run != run
+                || offer.conversation != session
+                || !sidecar.fenced.contains(&run)
+                || offer.state != OfferState::Handing(Path::Stdin)
+            {
+                return Ok(((), false));
+            }
+            let Some(path) = claude_feed::session_file(projects, session) else {
+                return Ok(((), false));
+            };
+            offer.state =
+                match claude_feed::scan(&path, offer.from, &delivery_line(offer.delivery), false) {
+                    Ok(Some(Delivery::Answered(at))) => {
+                        OfferState::Accepted(format!("{session}:{at}"))
+                    }
+                    Ok(Some(Delivery::QuotaRefused)) => OfferState::Withdrawn,
+                    _ => return Ok(((), false)),
+                };
+            Ok(((), true))
         })
     }
 

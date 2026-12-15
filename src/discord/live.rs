@@ -780,7 +780,6 @@ mod tests {
         let shared = crate::storage::Storage::shared_from_pile(
             pile_path.clone(),
             Some(key_path.clone()),
-            None,
             shared_pile.clone(),
             signer_vk,
         );
