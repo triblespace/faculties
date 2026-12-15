@@ -1307,12 +1307,28 @@ fn rust_nav_v2_scan_isolation_byte_identical_caller_across_v1_unique_ambiguous_a
     let rev1 = at("nav-demo@v1only00");
     let before = resolutions();
 
-    // Scan 1 (v1-only): NEVER sees v2 bindings from Scans 2/3/4!
+    // Scan 1 (v1-only): NEVER sees v2 bindings OR v2 method_definition direct edges from Scans 2/3/4!
     let d1 = code
         .definition(&select("src/caller.rs:4:7"), &rev1)
         .unwrap();
     assert!(!d1.v2_covered);
     assert_eq!(unresolved(&d1), "method");
+    let d1_def = code
+        .definition(&select("src/widget.rs:4:12"), &rev1)
+        .unwrap();
+    assert!(!d1_def.v2_covered);
+    assert!(
+        d1_def.spot.is_none() && d1_def.answers.is_empty(),
+        "v1-only scan must not see v2 method_definition direct edge on shared unit: {d1_def:?}"
+    );
+    let r1_def = code
+        .references(&select("src/widget.rs:4:12"), &rev1)
+        .unwrap();
+    assert!(
+        r1_def.references.is_empty(),
+        "v1-only scan must have no references for v2 method_definition: {:?}",
+        r1_def.references
+    );
 
     // Scan 2 (v2 unique): resolves to `src/widget.rs:4:12-4:16`, references include caller!
     let d2 = code

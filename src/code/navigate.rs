@@ -282,6 +282,23 @@ fn direct_reasons<P: TriblePattern + ?Sized>(facts: &P, entity: Id) -> Vec<TextH
     .collect()
 }
 
+fn has_role<P: TriblePattern + ?Sized>(facts: &P, occurrence: Id, role: TextHandle) -> bool {
+    find!((), pattern!(facts, [{ occurrence @ attrs::role: role }]))
+        .next()
+        .is_some()
+}
+
+/// Whether `occurrence` belongs exclusively to `rust-nav-v2` and must stay
+/// hidden on a `v1`-only scan that happens to share the same unit bytes.
+fn hidden_on_v1_scan<P: TriblePattern + ?Sized>(facts: &P, occurrence: Id) -> bool {
+    if has_role(facts, occurrence, code::text_handle("method_definition")) {
+        return true;
+    }
+    has_role(facts, occurrence, code::text_handle("method"))
+        && direct_reasons(facts, occurrence).is_empty()
+        && direct_targets(facts, occurrence).is_empty()
+}
+
 fn bindings_of<P: TriblePattern + ?Sized>(facts: &P, occurrence: Id) -> Vec<Id> {
     find!(
         binding: Id,
@@ -587,6 +604,9 @@ impl Reading<'_, '_> {
 
     /// Whether an occurrence binds to `target` in this revision.
     fn binds_to(&self, occurrence: Id, target: Id) -> bool {
+        if !covered_v2(self.facts, self.scan) && hidden_on_v1_scan(self.facts, occurrence) {
+            return false;
+        }
         if direct_targets(self.facts, occurrence).contains(&target) {
             return true;
         }
@@ -690,6 +710,10 @@ impl Reading<'_, '_> {
     /// this scan, `rust-nav-v1`'s generic own-file `Unresolved("method")`
     /// placeholder is superseded for this scan while staying intact on v1-only scans.
     fn answers(&mut self, occurrence: Id) -> Result<Vec<Answer>> {
+        let v2_covered = covered_v2(self.facts, self.scan);
+        if !v2_covered && hidden_on_v1_scan(self.facts, occurrence) {
+            return Ok(Vec::new());
+        }
         let mut direct = self.outcome(occurrence, None)?;
         let mut bound_answers = Vec::new();
         for binding in bindings_of(self.facts, occurrence) {
@@ -707,7 +731,7 @@ impl Reading<'_, '_> {
         // Under `rust-nav-v2`, `k == 0` method calls carry only `role: "method"`
         // on the occurrence (no v1 unresolved annotation stamped by v2, and no
         // per-scan binding written). Surface that absence honestly as `method`.
-        if direct.is_empty() && covered_v2(self.facts, self.scan) {
+        if direct.is_empty() && v2_covered {
             let is_method = occurrence_annotations(self.facts, occurrence)
                 .into_iter()
                 .any(|(role, _)| self.texts.get(role).ok().as_deref() == Some("method"));
@@ -983,6 +1007,7 @@ fn definition_in(
             code::units_in_scan(reading.facts, scan.id).len()
         );
     }
+    let v2_covered = covered_v2(reading.facts, scan.id);
     // Collect EVERY stored occurrence covering the selection (in deterministic
     // order) so open-world merges carrying distinct occurrence ids at one
     // position never silently drop an answer or pick an arbitrary winner.
@@ -990,6 +1015,9 @@ fn definition_in(
     let mut on_line = Vec::new();
     for unit in units {
         for (occurrence, range, spelling) in occurrences_in_unit(reading.facts, unit) {
+            if !v2_covered && hidden_on_v1_scan(reading.facts, occurrence) {
+                continue;
+            }
             let site = site_of(selection.path.clone(), range);
             if site.start.line != selection.line {
                 continue;
@@ -1016,7 +1044,6 @@ fn definition_in(
             }
         }
     }
-    let v2_covered = covered_v2(reading.facts, scan.id);
     let mut definition = Definition {
         scan,
         selection: selection.clone(),
