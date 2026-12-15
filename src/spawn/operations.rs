@@ -13274,13 +13274,24 @@ mod tests {
             .override_from(env(&[("SPAWN_CODEX_CONTEXT_WINDOW", " 872000 ")]))
             .unwrap();
         assert_eq!(window.codex_context_window, Some(872_000));
+        // codex reads the window as an i64: 2^63 and above are refused here,
+        // not by codex's thread/start.
         for bad in [
             &[("SPAWN_CODEX_CONTEXT_WINDOW", "0")][..],
             &[("SPAWN_CODEX_CONTEXT_WINDOW", "872k")][..],
+            &[("SPAWN_CODEX_CONTEXT_WINDOW", "9223372036854775808")][..],
         ] {
             let mut config = LaunchConfig::under_home(home);
-            assert!(config.override_from(env(bad)).is_err());
+            assert!(config.override_from(env(bad)).is_err(), "{bad:?}");
         }
+        let mut largest = LaunchConfig::under_home(home);
+        largest
+            .override_from(env(&[(
+                "SPAWN_CODEX_CONTEXT_WINDOW",
+                "9223372036854775807",
+            )]))
+            .unwrap();
+        assert_eq!(largest.codex_context_window, Some(i64::MAX as u64));
         let mut config = LaunchConfig::under_home(home);
         config
             .override_from(env(&[
