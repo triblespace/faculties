@@ -2831,7 +2831,15 @@ impl Spawn {
         let mut delivered = wake(budget)?;
         let mut prompt = assemble(&delivered);
         let mut estimate = cover::estimate_tokens(prompt.chars().count(), ratio, overhead);
-        let aim = cover::aim_tokens(window.tokens);
+        // The context ends before the window where spawn ends it (fed Codex,
+        // Claude); agy's ends only when agy compacts, at all of it.
+        let end_percent = match provider {
+            Provider::Codex => super::codex_feed::DEFAULT_CONTEXT_PERCENT,
+            Provider::Claude => self.launch.claude_context_percent,
+            _ => 100,
+        };
+        let end = cover::end_tokens(window.tokens, end_percent);
+        let aim = cover::aim_tokens(end);
         let mut reduction = None;
         if estimate > aim {
             let rendered = delivered.chars().count().saturating_sub(fixed);
@@ -2848,9 +2856,10 @@ impl Spawn {
             let again_estimate =
                 cover::estimate_tokens(again_prompt.chars().count(), ratio, overhead);
             let mut text = format!(
-                "the prompt was estimated at {estimate} tokens, above {aim} (W {} less {}% \
-                 headroom for the work), so the memory part was rendered once more: budget \
-                 {budget} -> {smaller} characters, estimate {again_estimate} tokens",
+                "the prompt was estimated at {estimate} tokens, above {aim} (the context ends \
+                 at {end}, {end_percent}% of W {}, less {}% headroom for the work), so the \
+                 memory part was rendered once more: budget {budget} -> {smaller} characters, \
+                 estimate {again_estimate} tokens",
                 window.tokens,
                 cover::HEADROOM * 100.0
             );

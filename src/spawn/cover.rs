@@ -27,10 +27,11 @@ pub const PLAIN_MEMORY_CHARS: usize = 240_000;
 /// down to nothing. A starting value, not settled policy.
 pub const MIN_MEMORY_CHARS: usize = 40_000;
 
-/// The fraction of `W` the launch leaves for the work: when the whole
-/// prompt is estimated above `W × (1 − HEADROOM)`, the memory part is
-/// rendered once more with a budget aimed at that line. A starting value,
-/// not settled policy; each run records the value it used.
+/// The fraction of the context the launch leaves for the work: when the
+/// whole prompt is estimated above `E × (1 − HEADROOM)`, `E` being where the
+/// context ends ([`end_tokens`]), the memory part is rendered once more with
+/// a budget aimed at that line. A starting value, not settled policy; each
+/// run records the value it used.
 pub const HEADROOM: f64 = 0.25;
 
 /// The context window spawn itself configures for a mistral run
@@ -235,9 +236,20 @@ pub fn estimate_tokens(chars: usize, chars_per_token: f64, overhead: u64) -> u64
     (chars as f64 / chars_per_token).ceil() as u64 + overhead
 }
 
-/// The estimate the launch aims the whole prompt at: `W × (1 − HEADROOM)`.
-pub fn aim_tokens(window: u64) -> u64 {
-    (window as f64 * (1.0 - HEADROOM)).floor() as u64
+/// Where a context of a `window` token window ends, when it ends at
+/// `percent` of it: spawn ends a fed Codex context at 85% of the window
+/// codex reports, before codex would compact it, and a fed Claude context at
+/// its context percent; an agy context ends only when agy compacts, at 100%.
+/// The window itself is kept as it was given; only the aim is planned from
+/// this.
+pub fn end_tokens(window: u64, percent: u8) -> u64 {
+    window * u64::from(percent) / 100
+}
+
+/// The estimate the launch aims the whole prompt at: a context ending at
+/// `end` tokens keeps [`HEADROOM`] of it for the work, `end × (1 − HEADROOM)`.
+pub fn aim_tokens(end: u64) -> u64 {
+    (end as f64 * (1.0 - HEADROOM)).floor() as u64
 }
 
 /// The memory budget of the one re-render: the memory characters actually
@@ -425,6 +437,18 @@ mod tests {
             overhead("mistral"),
             (DEFAULT_OVERHEAD_TOKENS, "assumed, not measured")
         );
+    }
+
+    #[test]
+    fn a_context_ends_at_its_providers_share_of_the_window() {
+        // Codex ends a fed context at 85% of the window codex reports;
+        // Claude at its context percent; agy only when agy compacts, at all
+        // of it.
+        assert_eq!(end_tokens(258_400, 85), 219_640);
+        assert_eq!(end_tokens(475_000, 85), 403_750);
+        assert_eq!(end_tokens(1_000_000, 90), 900_000);
+        assert_eq!(end_tokens(512_000, 100), 512_000);
+        assert_eq!(aim_tokens(end_tokens(258_400, 85)), 164_730);
     }
 
     /// A Codex wake of 15 Dec 2026, replayed through these functions: 50% of
