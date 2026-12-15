@@ -1494,3 +1494,288 @@ fn rust_nav_v2_v1_reuse_never_accepts_v2_binding_when_spelling_collides_with_top
 
     assert_eq!(resolutions(), before);
 }
+
+#[test]
+fn rust_nav_v2_explicit_qualified_receiver_mismatch_module_aliases_and_arity() {
+    // Regression test for Astra's `6236d792` finding + CC's arity finding (`ab8ccd09`):
+    // 1. `mod a { struct T; impl T { fn ping } }` vs `mod b { struct T; }` -> `f(x: b::T) { x.ping() }`
+    //    MUST stay UNRESOLVED (method), NEVER linking to `a::T::ping`.
+    // 2. Module-scoped `type Alias` in `mod x` (`a::T`) vs `mod y` (`b::T`) MUST stay scoped
+    //    to their defining modules.
+    // 3. `use crate::a::T as MyA;` resolves through `Resolver` to `a::T::ping`.
+    // 4. Wrong argument arity (`x.ping(1, 2)` against `fn ping(&self)`) stays UNRESOLVED (method).
+    let lib = r#"pub mod a {
+    pub struct T;
+    impl T {
+        pub fn ping(&self) -> u8 {
+            1
+        }
+    }
+}
+
+pub mod b {
+    pub struct T;
+}
+
+pub mod x {
+    pub type Alias = crate::a::T;
+    pub fn ok(v: Alias) -> u8 {
+        v.ping()
+    }
+}
+
+pub mod y {
+    pub type Alias = crate::b::T;
+    pub fn bad(v: Alias) -> u8 {
+        v.ping()
+    }
+}
+
+use crate::a::T as MyA;
+
+pub fn mismatch(v: b::T) -> u8 {
+    v.ping()
+}
+
+pub fn matched(v: a::T) -> u8 {
+    v.ping()
+}
+
+pub fn aliased_use(v: MyA) -> u8 {
+    v.ping()
+}
+
+pub fn wrong_arity(v: a::T) -> u8 {
+    v.ping(1, 2)
+}
+"#;
+
+    let fixture = Fixture::new(vec![
+        ("Cargo.toml", MANIFEST.to_owned()),
+        ("src/lib.rs", lib.to_owned()),
+    ]);
+    fixture.ingest();
+    let code = fixture.code();
+    let rev = fixture.at_head();
+    let before = resolutions();
+
+    // `a::T::ping` definition is at line 4, col 16-20.
+    let expected_def = "src/lib.rs:4:16-4:20";
+
+    // Positive matches: `x::ok` (line 17, col 11), `matched` (line 35, col 7), `aliased_use` (line 39, col 7).
+    assert_eq!(
+        bound(&code.definition(&select("src/lib.rs:17:11"), &rev).unwrap()),
+        expected_def
+    );
+    assert_eq!(
+        bound(&code.definition(&select("src/lib.rs:35:7"), &rev).unwrap()),
+        expected_def
+    );
+    assert_eq!(
+        bound(&code.definition(&select("src/lib.rs:39:7"), &rev).unwrap()),
+        expected_def
+    );
+
+    // Negative controls:
+    // - `y::bad` (line 24, col 11, `y::Alias = b::T`) MUST stay unresolved!
+    assert_eq!(
+        unresolved(&code.definition(&select("src/lib.rs:24:11"), &rev).unwrap()),
+        "method"
+    );
+    // - `mismatch` (line 31, col 7, explicit `b::T`) MUST stay unresolved!
+    assert_eq!(
+        unresolved(&code.definition(&select("src/lib.rs:31:7"), &rev).unwrap()),
+        "method"
+    );
+    // - `wrong_arity` (line 43, col 7, `v.ping(1, 2)` on `a::T`) MUST stay unresolved!
+    assert_eq!(
+        unresolved(&code.definition(&select("src/lib.rs:43:7"), &rev).unwrap()),
+        "method"
+    );
+
+    // References to `a::T::ping` MUST include ONLY def + the 3 positive callers,
+    // and list the 3 negative calls under `unbound["method"]`!
+    let refs = code.references(&select("src/lib.rs:4:16"), &rev).unwrap();
+    let ref_sites: Vec<String> = refs
+        .references
+        .iter()
+        .map(|r| r.spot.site.label())
+        .collect();
+    assert!(
+        ref_sites.contains(&"src/lib.rs:4:16-4:20".to_owned()),
+        "{ref_sites:?}"
+    );
+    assert!(
+        ref_sites.contains(&"src/lib.rs:17:11-17:15".to_owned()),
+        "{ref_sites:?}"
+    );
+    assert!(
+        ref_sites.contains(&"src/lib.rs:35:7-35:11".to_owned()),
+        "{ref_sites:?}"
+    );
+    assert!(
+        ref_sites.contains(&"src/lib.rs:39:7-39:11".to_owned()),
+        "{ref_sites:?}"
+    );
+    assert!(
+        !ref_sites.contains(&"src/lib.rs:24:11-24:15".to_owned()),
+        "{ref_sites:?}"
+    );
+    assert!(
+        !ref_sites.contains(&"src/lib.rs:31:7-31:11".to_owned()),
+        "{ref_sites:?}"
+    );
+    assert!(
+        !ref_sites.contains(&"src/lib.rs:43:7-43:11".to_owned()),
+        "{ref_sites:?}"
+    );
+    let unb: std::collections::HashMap<_, _> = refs.unbound.iter().cloned().collect();
+    assert_eq!(unb.get("method").map(Vec::len), Some(3), "{unb:?}");
+
+    assert_eq!(resolutions(), before);
+}
+
+#[test]
+fn rust_nav_v2_same_file_distinct_impls_chained_arity_assoc_exclusion_and_result_unit_err() {
+    // Regression tests for Sol's `04e0912e` static review findings:
+    // 1. Same-file `impl a::T { fn ping }` and `impl b::T { fn ping }` at root of `lib.rs`
+    //    must keep distinct defining-occurrence identities and disjoint references.
+    // 2. Arity check runs inside R5 BEFORE R6: `a.make().ping()` when `fn make(&self, n: u8) -> B`
+    //    must leave BOTH `make()` AND `.ping()` unresolved.
+    // 3. Non-self associated fns (`B::make_b()`) are excluded from dot calls (`b.make_b()`),
+    //    while `B::make_b().ping()` still resolves through the separate `assoc:` path.
+    // 4. `Result<(), B>` unwrap (`r?.ping()`) selects the first type arg `()` -> None,
+    //    NEVER unwrapping the error type `B`.
+    let lib = r#"pub mod a {
+    pub struct T;
+}
+
+pub mod b {
+    pub struct T;
+}
+
+impl a::T {
+    pub fn ping(&self) -> u8 {
+        1
+    }
+}
+
+impl b::T {
+    pub fn ping(&self) -> u8 {
+        2
+    }
+}
+
+pub struct Maker;
+pub struct Product;
+
+impl Maker {
+    pub fn make(&self, _n: u8) -> Product {
+        Product
+    }
+}
+
+impl Product {
+    pub fn make_product() -> Product {
+        Product
+    }
+
+    pub fn ping(&self) -> u8 {
+        3
+    }
+}
+
+pub fn both_impls(x: a::T, y: b::T) -> u8 {
+    x.ping() + y.ping()
+}
+
+pub fn bad_chain(m: Maker) -> u8 {
+    m.make().ping()
+}
+
+pub fn assoc_vs_dot(p: Product) -> u8 {
+    let _bad = p.make_product();
+    Product::make_product().ping()
+}
+
+pub fn result_unit_err(r: Result<(), Product>) -> Result<(), Product> {
+    r?.ping();
+    Ok(())
+}
+"#;
+
+    let fixture = Fixture::new(vec![
+        ("Cargo.toml", MANIFEST.to_owned()),
+        ("src/lib.rs", lib.to_owned()),
+    ]);
+    fixture.ingest();
+    let code = fixture.code();
+    let rev = fixture.at_head();
+    let before = resolutions();
+
+    // 1. Same-file `impl a::T { fn ping }` (line 10, col 12-16) vs `impl b::T { fn ping }` (line 16, col 12-16)
+    let def_a = "src/lib.rs:10:12-10:16";
+    let def_b = "src/lib.rs:16:12-16:16";
+    let def_p = "src/lib.rs:35:12-35:16";
+
+    assert_eq!(
+        bound(&code.definition(&select("src/lib.rs:41:7"), &rev).unwrap()),
+        def_a
+    );
+    assert_eq!(
+        bound(&code.definition(&select("src/lib.rs:41:18"), &rev).unwrap()),
+        def_b
+    );
+
+    let refs_a: Vec<String> = code
+        .references(&select("src/lib.rs:10:12"), &rev)
+        .unwrap()
+        .references
+        .iter()
+        .map(|r| r.spot.site.label())
+        .collect();
+    let refs_b: Vec<String> = code
+        .references(&select("src/lib.rs:16:12"), &rev)
+        .unwrap()
+        .references
+        .iter()
+        .map(|r| r.spot.site.label())
+        .collect();
+    assert_eq!(
+        refs_a,
+        vec![def_a.to_owned(), "src/lib.rs:41:7-41:11".to_owned()]
+    );
+    assert_eq!(
+        refs_b,
+        vec![def_b.to_owned(), "src/lib.rs:41:18-41:22".to_owned()]
+    );
+
+    // 2. Wrong-arity chain `m.make().ping()` (line 45: `make` col 7, `ping` col 14): BOTH unresolved!
+    assert_eq!(
+        unresolved(&code.definition(&select("src/lib.rs:45:7"), &rev).unwrap()),
+        "method"
+    );
+    assert_eq!(
+        unresolved(&code.definition(&select("src/lib.rs:45:14"), &rev).unwrap()),
+        "method"
+    );
+
+    // 3. Non-self associated fn excluded from dot call `p.make_product()` (line 49, col 18),
+    //    while `Product::make_product().ping()` (line 50, col 29) resolves to Product::ping!
+    assert_eq!(
+        unresolved(&code.definition(&select("src/lib.rs:49:18"), &rev).unwrap()),
+        "method"
+    );
+    assert_eq!(
+        bound(&code.definition(&select("src/lib.rs:50:29"), &rev).unwrap()),
+        def_p
+    );
+
+    // 4. `Result<(), Product>`: `r?.ping()` (line 54, col 8) MUST stay unresolved (never unwraps E)!
+    assert_eq!(
+        unresolved(&code.definition(&select("src/lib.rs:54:8"), &rev).unwrap()),
+        "method"
+    );
+
+    assert_eq!(resolutions(), before);
+}

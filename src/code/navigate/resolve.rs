@@ -688,6 +688,62 @@ impl<'s> Resolver<'s> {
         self.load(path).1
     }
 
+    /// Resolve a syntactic path in `(file, inline_module)` using this resolver's
+    /// full module/import/alias rules, returning the canonical in-revision
+    /// [`Target`] when uniquely resolved.
+    pub(crate) fn resolve_path_target(
+        &mut self,
+        file: &str,
+        module: &[String],
+        syn_path: &syn::Path,
+        role: Role,
+    ) -> Option<Target> {
+        let segments: Vec<String> = syn_path
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect();
+        self.resolve_segments_target(
+            file,
+            module,
+            &segments,
+            syn_path.leading_colon.is_some(),
+            role,
+        )
+    }
+
+    /// Like [`Self::resolve_path_target`], over explicit path segments.
+    pub(crate) fn resolve_segments_target(
+        &mut self,
+        file: &str,
+        module: &[String],
+        segments: &[String],
+        leading_colon: bool,
+        role: Role,
+    ) -> Option<Target> {
+        if segments.is_empty() {
+            return None;
+        }
+        let occ = Occurrence {
+            role,
+            segments: segments.to_vec(),
+            leading_colon,
+            site: Site {
+                path: file.to_owned(),
+                start: Pos { line: 1, column: 1 },
+                end: Pos { line: 1, column: 1 },
+            },
+            local: None,
+            module: module.to_vec(),
+            qualified_self: false,
+            binds: None,
+        };
+        match self.resolve(&occ) {
+            Binding::Item { target, .. } => Some(target),
+            _ => None,
+        }
+    }
+
     fn load(&mut self, path: &str) -> (bool, Option<Rc<Parsed>>) {
         if let Some((present, parsed)) = self.parsed.get(path) {
             return (*present, parsed.clone());

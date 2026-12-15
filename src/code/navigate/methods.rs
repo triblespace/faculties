@@ -3,8 +3,9 @@
 //! `syn::File` ASTs (`RESOLVER_RUST_NAV_V2`).
 //!
 //! Pure over parsed syntax: names no `Pile`, `Storage`, or `Collection` in any
-//! signature. Consumes the exact [`Parsed`] trees already memoised by
-//! [`super::resolve::Resolver`] during ingest, avoiding a second parse pass.
+//! signature. Consumes the exact [`Parsed`] trees and [`Resolver`] path/scope
+//! resolution already memoised during ingest — zero second `syn::parse_file`
+//! pass and zero bare short-name type/alias collisions across modules.
 //!
 //! Six positive rules (1 stratum, `max_construct_rank = 0`, verified
 //! `TerminationVerdict::WeaklyAcyclic` via `reactive::analysis::analyze`):
@@ -12,14 +13,16 @@
 //! 2. `field_type` — struct field access type propagation (`base.field`),
 //! 3. `unwrap` — `Option`/`Result` inner type propagation (`?`, `.unwrap()`, `.expect()`, `.context()`, `if let Some/Ok`),
 //! 4. `iter_elem` — iterator element type propagation (`for x in coll`, `.iter()`, `.into_iter()`),
-//! 5. `method_resolve` — `(recv_type, method_name)` -> in-revision `impl` method declaration,
+//! 5. `method_resolve` — `(canonical_recv_type, method_name)` -> in-revision `impl` method declaration,
 //! 6. `method_ret` — return-type propagation across chained method calls (`a.b().c()`).
 //!
-//! Epistemic boundary: a unique in-revision candidate (`k == 1`) is a syntactic
-//! candidate within this resolver's scope, NOT compiler-checked `rustc`
-//! dispatch (`cfg`, macro expansion, trait-bound generic inference, and external
-//! impls are outside the model). Competing candidates (`k >= 2`) yield
-//! [`MethodOutcome::Ambiguous`]; `k == 0` stays [`MethodOutcome::Unresolved`].
+//! Epistemic boundary: a unique in-revision candidate (`k == 1`, exact arity
+//! match on canonical resolved receiver identity) is a syntactic candidate
+//! within this resolver's scope, NOT compiler-checked `rustc` dispatch (`cfg`,
+//! macro expansion, trait-bound generic inference, and external impls are
+//! outside the model). Competing candidates (`k >= 2`) yield
+//! [`MethodOutcome::Ambiguous`]; `k == 0`, unresolvable receiver identities,
+//! or wrong-arity calls stay [`MethodOutcome::Unresolved`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -27,8 +30,8 @@ use anyhow::{anyhow, bail, Result};
 use syn::visit::{self, Visit};
 use syn::{
     Expr, ExprCall, ExprField, ExprIf, ExprLet, ExprMethodCall, ExprPath, ExprStruct, ExprTry,
-    Fields, FnArg, GenericArgument, ImplItem, ItemEnum, ItemFn, ItemImpl, ItemMod, ItemStruct,
-    ItemType, Local, Pat, PathArguments, ReturnType, Stmt, Type,
+    Fields, FnArg, GenericArgument, ImplItem, ItemFn, ItemImpl, ItemMod, ItemStruct, ItemType,
+    Local, Pat, PathArguments, ReturnType, Stmt, Type,
 };
 use triblespace::core::id::{ufoid, Id};
 use triblespace::core::reactive::analysis::{analyze, TerminationVerdict};
@@ -38,7 +41,7 @@ use triblespace::core::trible::{Trible, TribleSet};
 use triblespace::macros::id_hex;
 use triblespace::prelude::*;
 
-use super::resolve::{site_of, Parsed, Site};
+use super::resolve::{site_of, Parsed, Resolver, Role, Site, Target};
 
 /// Ephemeral Avalanche attribute IDs for intra-ingest method-call resolution.
 /// All 17 minted with `trible genid` on 2026-12-15.
@@ -67,13 +70,15 @@ pub struct MethodDef {
     pub(crate) eval_id: Id,
     pub path: String,
     pub module: String,
+    /// Canonical in-revision receiver type identity (`"{file}::{module}::{declared}"`).
+    pub owner_key: String,
     pub type_name: String,
     pub trait_name: Option<String>,
     pub method_name: String,
-    /// Stable declaration spelling within `KIND_DECLARATION`:
-    /// `"Type::method"` for inherent impls, `"<Type as Trait>::method"` for trait impls.
+    /// Stable display spelling within the defining impl (`"Type::method"` or `"<Type as Trait>::method"`).
     pub declared: String,
     pub site: Site,
+    pub has_self: bool,
     pub arg_arity: usize,
     pub(crate) ret_type: Option<TypeRef>,
 }
@@ -85,8 +90,8 @@ pub enum MethodOutcome {
     Unique(usize),
     /// Two or more competing in-revision `MethodDef`s matched.
     Ambiguous,
-    /// Zero in-revision candidates matched (receiver type unknown, external type,
-    /// or no matching method definition).
+    /// Zero in-revision candidates matched (receiver type unknown/external,
+    /// qualified receiver mismatch, wrong arity, or no matching method definition).
     Unresolved,
 }
 
@@ -109,6 +114,11 @@ pub struct MethodResolution {
     pub firings: usize,
 }
 
+/// Canonical type reference resolved through [`Resolver`].
+///
+/// Every non-wrapper type key (`head`, `inner_ok`, `inner_elem`) is a canonical
+/// in-revision target key (`"{file}::{module}::{declared}"`), never a bare
+/// short type name.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct TypeRef {
     head: String,
@@ -137,47 +147,120 @@ fn insert_edge(out: &mut TribleSet, s: Id, a: Id, o: Id) {
     out.insert(&Trible::force(&s, &a, &v));
 }
 
+fn canonical_key(target: &Target) -> String {
+    format!("{}::{}::{}", target.file, target.module, target.declared)
+}
+
+fn canonical_local_key(file: &str, module: &[String], name: &str) -> String {
+    format!("{file}::{}::{name}", module.join("::"))
+}
+
 fn last_segment_ident(path: &syn::Path) -> Option<String> {
     path.segments.last().map(|s| s.ident.to_string())
 }
 
-fn unwrap_type(
+/// Resolve a `syn::Type` strictly within `(file, module)` via [`Resolver`].
+///
+/// - Follows canonical in-revision `type` aliases (`aliases` keyed by canonical
+///   `"{file}::{module}::{declared}"`, never by bare name) with a depth cap.
+/// - Unwraps std/transparent smart pointers (`Box`/`Arc`/`Rc`/etc.) ONLY when
+///   `resolver` does not resolve the outer path to an in-revision type.
+/// - Unwraps `Option`/`Result` (`inner_ok`) and `Vec`/slices/iterators
+///   (`inner_elem`) ONLY when their inner type itself resolves to an in-revision
+///   type.
+/// - Returns `None` whenever the receiver's canonical in-revision identity
+///   cannot be established (preventing cross-module short-name collisions).
+fn resolve_type(
     ty: &Type,
-    self_ty: Option<&str>,
-    aliases: &HashMap<String, String>,
+    file: &str,
+    module: &[String],
+    self_ty_key: Option<&str>,
+    aliases: &HashMap<String, TypeRef>,
+    resolver: &mut Resolver<'_>,
 ) -> Option<TypeRef> {
     match ty {
-        Type::Reference(r) => unwrap_type(&r.elem, self_ty, aliases),
-        Type::Group(g) => unwrap_type(&g.elem, self_ty, aliases),
-        Type::Paren(p) => unwrap_type(&p.elem, self_ty, aliases),
-        Type::Ptr(p) => unwrap_type(&p.elem, self_ty, aliases),
+        Type::Reference(r) => resolve_type(&r.elem, file, module, self_ty_key, aliases, resolver),
+        Type::Group(g) => resolve_type(&g.elem, file, module, self_ty_key, aliases, resolver),
+        Type::Paren(p) => resolve_type(&p.elem, file, module, self_ty_key, aliases, resolver),
+        Type::Ptr(p) => resolve_type(&p.elem, file, module, self_ty_key, aliases, resolver),
         Type::Slice(s) => {
-            let elem = unwrap_type(&s.elem, self_ty, aliases).map(|t| t.head);
+            let elem = resolve_type(&s.elem, file, module, self_ty_key, aliases, resolver)
+                .map(|t| t.head)?;
             Some(TypeRef {
-                head: "Slice".to_owned(),
+                head: "@Slice".to_owned(),
                 inner_ok: None,
-                inner_elem: elem,
+                inner_elem: Some(elem),
             })
         }
         Type::Array(a) => {
-            let elem = unwrap_type(&a.elem, self_ty, aliases).map(|t| t.head);
+            let elem = resolve_type(&a.elem, file, module, self_ty_key, aliases, resolver)
+                .map(|t| t.head)?;
             Some(TypeRef {
-                head: "Array".to_owned(),
+                head: "@Array".to_owned(),
                 inner_ok: None,
-                inner_elem: elem,
+                inner_elem: Some(elem),
             })
         }
         Type::Path(tp) => {
+            if tp.qself.is_some() {
+                return None;
+            }
             let seg = tp.path.segments.last()?;
             let raw = seg.ident.to_string();
-            let head = if raw == "Self" {
-                self_ty?.to_owned()
-            } else {
-                aliases.get(&raw).cloned().unwrap_or(raw)
-            };
-            // Transparent smart-pointer / guard wrappers unwrap straight to their inner type.
+            if tp.path.segments.len() == 1 && tp.path.leading_colon.is_none() && raw == "Self" {
+                return Some(TypeRef {
+                    head: self_ty_key?.to_owned(),
+                    inner_ok: None,
+                    inner_elem: None,
+                });
+            }
+
+            // First try resolving the path through `Resolver` in `(file, module)`.
+            if let Some(target) = resolver.resolve_path_target(file, module, &tp.path, Role::Type) {
+                let mut key = canonical_key(&target);
+                if target.kind == "type" {
+                    // Follow canonical type alias chain (strictly keyed by canonical target).
+                    let mut depth = 0usize;
+                    while depth < 8 {
+                        if let Some(aliased) = aliases.get(&key) {
+                            if aliased.inner_ok.is_some() || aliased.inner_elem.is_some() {
+                                return Some(aliased.clone());
+                            }
+                            if aliased.head == key {
+                                break;
+                            }
+                            key = aliased.head.clone();
+                            depth += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    // If the alias resolved to a concrete non-alias target, return it;
+                    // otherwise return None rather than matching an external/unmodelled alias.
+                    if aliases.contains_key(&canonical_key(&target)) {
+                        return Some(TypeRef {
+                            head: key,
+                            inner_ok: None,
+                            inner_elem: None,
+                        });
+                    }
+                    return None;
+                }
+                if matches!(target.kind, "struct" | "enum" | "union") {
+                    return Some(TypeRef {
+                        head: key,
+                        inner_ok: None,
+                        inner_elem: None,
+                    });
+                }
+                return None;
+            }
+
+            // Not an in-revision type: allow std/external transparent smart pointers,
+            // Option/Result wrappers, and standard collections ONLY when their inner
+            // type resolves to a canonical in-revision type.
             if matches!(
-                head.as_str(),
+                raw.as_str(),
                 "Box"
                     | "Arc"
                     | "Rc"
@@ -193,24 +276,40 @@ fn unwrap_type(
                 if let PathArguments::AngleBracketed(ab) = &seg.arguments {
                     for arg in &ab.args {
                         if let GenericArgument::Type(inner) = arg {
-                            if let Some(res) = unwrap_type(inner, self_ty, aliases) {
+                            if let Some(res) =
+                                resolve_type(inner, file, module, self_ty_key, aliases, resolver)
+                            {
                                 return Some(res);
                             }
                         }
                     }
                 }
+                return None;
             }
-            let mut inner_ok = None;
-            let mut inner_elem = None;
             if let PathArguments::AngleBracketed(ab) = &seg.arguments {
-                let first_ty = ab.args.iter().find_map(|a| match a {
-                    GenericArgument::Type(t) => unwrap_type(t, self_ty, aliases).map(|tr| tr.head),
-                    _ => None,
-                });
-                if matches!(head.as_str(), "Result" | "Option") {
-                    inner_ok = first_ty;
-                } else if matches!(
-                    head.as_str(),
+                // Select the FIRST type argument strictly, THEN resolve it:
+                // `Result<(), E>` must inspect `()` -> None rather than skipping to `E`!
+                let first_ty = ab
+                    .args
+                    .iter()
+                    .find_map(|a| match a {
+                        GenericArgument::Type(t) => Some(t),
+                        _ => None,
+                    })
+                    .and_then(|t| {
+                        resolve_type(t, file, module, self_ty_key, aliases, resolver)
+                            .map(|tr| tr.head)
+                    });
+                if matches!(raw.as_str(), "Result" | "Option") {
+                    let inner = first_ty?;
+                    return Some(TypeRef {
+                        head: format!("@{raw}"),
+                        inner_ok: Some(inner),
+                        inner_elem: None,
+                    });
+                }
+                if matches!(
+                    raw.as_str(),
                     "Vec"
                         | "VecDeque"
                         | "BTreeSet"
@@ -222,14 +321,15 @@ fn unwrap_type(
                         | "IterMut"
                         | "Drain"
                 ) {
-                    inner_elem = first_ty;
+                    let elem = first_ty?;
+                    return Some(TypeRef {
+                        head: format!("@{raw}"),
+                        inner_ok: None,
+                        inner_elem: Some(elem),
+                    });
                 }
             }
-            Some(TypeRef {
-                head,
-                inner_ok,
-                inner_elem,
-            })
+            None
         }
         _ => None,
     }
@@ -251,17 +351,14 @@ fn register_type_ref(facts: &mut TribleSet, type_intern: &mut Interner, tr: &Typ
     }
 }
 
-struct DeclCollector<'a> {
+struct AliasCollector<'a, 's> {
     path: &'a str,
-    offset: u64,
     module: Vec<String>,
-    aliases: HashMap<String, String>,
-    fields: HashMap<(String, String), Vec<TypeRef>>,
-    methods: Vec<MethodDef>,
-    fn_rets: HashMap<String, Vec<TypeRef>>,
+    resolver: &'a mut Resolver<'s>,
+    aliases: &'a mut HashMap<String, TypeRef>,
 }
 
-impl<'ast> Visit<'ast> for DeclCollector<'_> {
+impl<'ast> Visit<'ast> for AliasCollector<'_, '_> {
     fn visit_item_mod(&mut self, node: &'ast ItemMod) {
         if let Some((_, items)) = &node.content {
             self.module.push(node.ident.to_string());
@@ -273,19 +370,58 @@ impl<'ast> Visit<'ast> for DeclCollector<'_> {
     }
 
     fn visit_item_type(&mut self, node: &'ast ItemType) {
-        if let Some(tr) = unwrap_type(&node.ty, None, &self.aliases) {
-            self.aliases.insert(node.ident.to_string(), tr.head);
+        let alias_key = canonical_local_key(self.path, &self.module, &node.ident.to_string());
+        let empty = HashMap::new();
+        if let Some(rhs) = resolve_type(
+            &node.ty,
+            self.path,
+            &self.module,
+            None,
+            &empty,
+            self.resolver,
+        ) {
+            self.aliases.insert(alias_key, rhs);
+        }
+    }
+}
+
+struct DeclCollector<'a, 's> {
+    path: &'a str,
+    offset: u64,
+    module: Vec<String>,
+    aliases: &'a HashMap<String, TypeRef>,
+    resolver: &'a mut Resolver<'s>,
+    fields: HashMap<(String, String), Vec<TypeRef>>,
+    methods: Vec<MethodDef>,
+    fn_rets: HashMap<String, TypeRef>,
+}
+
+impl<'ast> Visit<'ast> for DeclCollector<'_, '_> {
+    fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+        if let Some((_, items)) = &node.content {
+            self.module.push(node.ident.to_string());
+            for item in items {
+                self.visit_item(item);
+            }
+            self.module.pop();
         }
     }
 
     fn visit_item_struct(&mut self, node: &'ast ItemStruct) {
-        let sname = node.ident.to_string();
+        let struct_key = canonical_local_key(self.path, &self.module, &node.ident.to_string());
         if let Fields::Named(named) = &node.fields {
             for f in &named.named {
                 if let Some(ident) = &f.ident {
-                    if let Some(tr) = unwrap_type(&f.ty, Some(&sname), &self.aliases) {
+                    if let Some(tr) = resolve_type(
+                        &f.ty,
+                        self.path,
+                        &self.module,
+                        Some(&struct_key),
+                        self.aliases,
+                        self.resolver,
+                    ) {
                         self.fields
-                            .entry((sname.clone(), ident.to_string()))
+                            .entry((struct_key.clone(), ident.to_string()))
                             .or_default()
                             .push(tr);
                     }
@@ -294,26 +430,45 @@ impl<'ast> Visit<'ast> for DeclCollector<'_> {
         }
     }
 
-    fn visit_item_enum(&mut self, node: &'ast ItemEnum) {
-        let _ = node;
-    }
-
     fn visit_item_fn(&mut self, node: &'ast ItemFn) {
+        let fn_key = canonical_local_key(self.path, &self.module, &node.sig.ident.to_string());
         if let ReturnType::Type(_, ty) = &node.sig.output {
-            if let Some(tr) = unwrap_type(ty, None, &self.aliases) {
-                self.fn_rets
-                    .entry(node.sig.ident.to_string())
-                    .or_default()
-                    .push(tr);
+            if let Some(tr) = resolve_type(
+                ty,
+                self.path,
+                &self.module,
+                None,
+                self.aliases,
+                self.resolver,
+            ) {
+                self.fn_rets.insert(fn_key, tr);
             }
         }
     }
 
     fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
-        let Some(self_tr) = unwrap_type(&node.self_ty, None, &self.aliases) else {
+        let Some(self_tr) = resolve_type(
+            &node.self_ty,
+            self.path,
+            &self.module,
+            None,
+            self.aliases,
+            self.resolver,
+        ) else {
             return;
         };
-        let type_name = self_tr.head;
+        if self_tr.inner_ok.is_some()
+            || self_tr.inner_elem.is_some()
+            || self_tr.head.starts_with('@')
+        {
+            return;
+        }
+        let owner_key = self_tr.head;
+        let type_name = owner_key
+            .rsplit_once("::")
+            .map(|(_, t)| t)
+            .unwrap_or(&owner_key)
+            .to_owned();
         let trait_name = node
             .trait_
             .as_ref()
@@ -322,6 +477,7 @@ impl<'ast> Visit<'ast> for DeclCollector<'_> {
         for item in &node.items {
             if let ImplItem::Fn(m) = item {
                 let method_name = m.sig.ident.to_string();
+                let has_self = m.sig.inputs.iter().any(|a| matches!(a, FnArg::Receiver(_)));
                 let arg_arity = m
                     .sig
                     .inputs
@@ -330,7 +486,14 @@ impl<'ast> Visit<'ast> for DeclCollector<'_> {
                     .count();
                 let ret_type = match &m.sig.output {
                     ReturnType::Default => None,
-                    ReturnType::Type(_, ty) => unwrap_type(ty, Some(&type_name), &self.aliases),
+                    ReturnType::Type(_, ty) => resolve_type(
+                        ty,
+                        self.path,
+                        &self.module,
+                        Some(&owner_key),
+                        self.aliases,
+                        self.resolver,
+                    ),
                 };
                 let declared = match &trait_name {
                     Some(tr) => format!("<{type_name} as {tr}>::{method_name}"),
@@ -340,11 +503,13 @@ impl<'ast> Visit<'ast> for DeclCollector<'_> {
                     eval_id: *ufoid(),
                     path: self.path.to_owned(),
                     module: module.clone(),
+                    owner_key: owner_key.clone(),
                     type_name: type_name.clone(),
                     trait_name: trait_name.clone(),
                     method_name,
                     declared,
                     site: site_of(self.path, m.sig.ident.span(), self.offset),
+                    has_self,
                     arg_arity,
                     ret_type,
                 });
@@ -361,21 +526,23 @@ struct CallSiteRecord {
     arg_arity: usize,
 }
 
-struct BodyExtractor<'a> {
+struct BodyExtractor<'a, 's> {
     path: &'a str,
     offset: u64,
-    aliases: &'a HashMap<String, String>,
+    module: Vec<String>,
+    aliases: &'a HashMap<String, TypeRef>,
     fn_rets: &'a HashMap<String, TypeRef>,
     method_names: &'a HashSet<String>,
+    resolver: &'a mut Resolver<'s>,
     type_intern: &'a mut Interner,
     name_intern: &'a mut Interner,
     facts: &'a mut TribleSet,
     calls: &'a mut Vec<CallSiteRecord>,
     scopes: Vec<HashMap<String, Id>>,
-    enclosing_impl_type: Option<String>,
+    enclosing_impl_key: Option<String>,
 }
 
-impl BodyExtractor<'_> {
+impl BodyExtractor<'_, '_> {
     fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
     }
@@ -399,15 +566,48 @@ impl BodyExtractor<'_> {
         None
     }
 
+    fn resolve_alias_key(&self, key: &str) -> Option<TypeRef> {
+        let mut cur = key.to_owned();
+        let mut depth = 0usize;
+        while depth < 8 {
+            if let Some(aliased) = self.aliases.get(&cur) {
+                if aliased.inner_ok.is_some() || aliased.inner_elem.is_some() {
+                    return Some(aliased.clone());
+                }
+                if aliased.head == cur {
+                    break;
+                }
+                cur = aliased.head.clone();
+                depth += 1;
+            } else {
+                break;
+            }
+        }
+        if cur != key {
+            Some(TypeRef {
+                head: cur,
+                inner_ok: None,
+                inner_elem: None,
+            })
+        } else {
+            None
+        }
+    }
+
     fn bind_pat_typed(&mut self, pat: &Pat, ty: Option<&Type>, src_expr: Option<Id>) {
         match pat {
             Pat::Ident(pi) => {
                 let vid = *ufoid();
                 let name = pi.ident.to_string();
                 if let Some(t) = ty {
-                    if let Some(tr) =
-                        unwrap_type(t, self.enclosing_impl_type.as_deref(), self.aliases)
-                    {
+                    if let Some(tr) = resolve_type(
+                        t,
+                        self.path,
+                        &self.module,
+                        self.enclosing_impl_key.as_deref(),
+                        self.aliases,
+                        self.resolver,
+                    ) {
                         let tid = register_type_ref(self.facts, self.type_intern, &tr);
                         insert_edge(self.facts, vid, ATTR_EXPR_TYPE, tid);
                     }
@@ -420,7 +620,6 @@ impl BodyExtractor<'_> {
             Pat::Type(pt) => self.bind_pat_typed(&pt.pat, Some(&pt.ty), src_expr),
             Pat::Reference(pr) => self.bind_pat_typed(&pr.pat, ty, src_expr),
             Pat::TupleStruct(pts) => {
-                // `Some(x)` / `Ok(x)`: unwrap inner type of `src_expr` when present.
                 let last = last_segment_ident(&pts.path);
                 let is_wrap = matches!(last.as_deref(), Some("Some" | "Ok"));
                 let inner_src = if is_wrap {
@@ -562,13 +761,13 @@ impl BodyExtractor<'_> {
     }
 
     fn eval_path(&mut self, ep: &ExprPath) -> Id {
-        if ep.qself.is_none() && ep.path.segments.len() == 1 {
+        if ep.qself.is_none() && ep.path.segments.len() == 1 && ep.path.leading_colon.is_none() {
             let ident = ep.path.segments[0].ident.to_string();
             if ident == "self" {
                 if let Some(id) = self.lookup_var("self") {
                     return id;
                 }
-                if let Some(st) = &self.enclosing_impl_type {
+                if let Some(st) = &self.enclosing_impl_key {
                     let id = *ufoid();
                     let tid = self.type_intern.intern(st);
                     insert_edge(self.facts, id, ATTR_EXPR_TYPE, tid);
@@ -590,14 +789,28 @@ impl BodyExtractor<'_> {
             self.eval_expr(rest);
         }
         let id = *ufoid();
-        if let Some(raw) = last_segment_ident(&es.path) {
-            let tname = if raw == "Self" {
-                self.enclosing_impl_type.clone()
-            } else {
-                Some(self.aliases.get(&raw).cloned().unwrap_or(raw))
-            };
-            if let Some(tname) = tname {
-                let tid = self.type_intern.intern(&tname);
+        if es.path.segments.len() == 1
+            && es.path.leading_colon.is_none()
+            && es.path.segments[0].ident == "Self"
+        {
+            if let Some(st) = &self.enclosing_impl_key {
+                let tid = self.type_intern.intern(st);
+                insert_edge(self.facts, id, ATTR_EXPR_TYPE, tid);
+            }
+            return id;
+        }
+        if let Some(target) =
+            self.resolver
+                .resolve_path_target(self.path, &self.module, &es.path, Role::Type)
+        {
+            let key = canonical_key(&target);
+            if target.kind == "type" {
+                if let Some(tr) = self.resolve_alias_key(&key) {
+                    let tid = register_type_ref(self.facts, self.type_intern, &tr);
+                    insert_edge(self.facts, id, ATTR_EXPR_TYPE, tid);
+                }
+            } else if matches!(target.kind, "struct" | "enum" | "union") {
+                let tid = self.type_intern.intern(&key);
                 insert_edge(self.facts, id, ATTR_EXPR_TYPE, tid);
             }
         }
@@ -610,32 +823,63 @@ impl BodyExtractor<'_> {
         }
         let id = *ufoid();
         if let Expr::Path(ep) = &*ec.func {
+            if ep.qself.is_some() {
+                return id;
+            }
             let segs: Vec<String> = ep
                 .path
                 .segments
                 .iter()
                 .map(|s| s.ident.to_string())
                 .collect();
+            let leading = ep.path.leading_colon.is_some();
+            // 1. Free-function call (`make_worker()` or `crate::worker::make_worker()`).
+            if let Some(target) = self.resolver.resolve_segments_target(
+                self.path,
+                &self.module,
+                &segs,
+                leading,
+                Role::Call,
+            ) {
+                if target.kind == "fn" {
+                    if let Some(tr) = self.fn_rets.get(&canonical_key(&target)) {
+                        let tid = register_type_ref(self.facts, self.type_intern, tr);
+                        insert_edge(self.facts, id, ATTR_EXPR_TYPE, tid);
+                    }
+                    return id;
+                }
+            }
+            // 2. Associated method/constructor call (`Type::fn_seg(...)` or `mod::Type::fn_seg(...)`).
             if segs.len() >= 2 {
-                let type_seg = &segs[segs.len() - 2];
+                let prefix = &segs[..segs.len() - 1];
                 let fn_seg = &segs[segs.len() - 1];
-                let resolved_type = if type_seg == "Self" {
-                    self.enclosing_impl_type.clone()
-                } else if type_seg.chars().next().is_some_and(|c| c.is_uppercase()) {
-                    Some(
-                        self.aliases
-                            .get(type_seg)
-                            .cloned()
-                            .unwrap_or_else(|| type_seg.clone()),
-                    )
+                let owner_key = if prefix.len() == 1 && !leading && prefix[0] == "Self" {
+                    self.enclosing_impl_key.clone()
                 } else {
-                    None
+                    self.resolver
+                        .resolve_segments_target(
+                            self.path,
+                            &self.module,
+                            prefix,
+                            leading,
+                            Role::Type,
+                        )
+                        .and_then(|target| {
+                            let key = canonical_key(&target);
+                            if target.kind == "type" {
+                                self.resolve_alias_key(&key).map(|tr| tr.head)
+                            } else if matches!(target.kind, "struct" | "enum" | "union") {
+                                Some(key)
+                            } else {
+                                None
+                            }
+                        })
                 };
-                if let Some(tname) = resolved_type {
-                    // Constructor heuristic only for canonical constructors (`new`/`default`/`empty`/`from_*`/`open`/`with_*`)
-                    // OR an actual method call in the Avalanche graph (`Type::fn_seg`).
-                    let tid = self.type_intern.intern(&tname);
-                    let mn_id = self.name_intern.intern(fn_seg);
+                if let Some(owner_key) = owner_key {
+                    let tid = self.type_intern.intern(&owner_key);
+                    let mn_id = self
+                        .name_intern
+                        .intern(&format!("assoc:{fn_seg}/{}", ec.args.len()));
                     let fake_recv = *ufoid();
                     insert_edge(self.facts, fake_recv, ATTR_EXPR_TYPE, tid);
                     insert_edge(self.facts, id, ATTR_CALL_RECV, fake_recv);
@@ -643,11 +887,6 @@ impl BodyExtractor<'_> {
                     if matches!(fn_seg.as_str(), "new" | "default" | "empty") {
                         insert_edge(self.facts, id, ATTR_EXPR_TYPE, tid);
                     }
-                }
-            } else if segs.len() == 1 {
-                if let Some(tr) = self.fn_rets.get(&segs[0]) {
-                    let tid = register_type_ref(self.facts, self.type_intern, tr);
-                    insert_edge(self.facts, id, ATTR_EXPR_TYPE, tid);
                 }
             }
         } else {
@@ -681,11 +920,12 @@ impl BodyExtractor<'_> {
         }
         let call_id = *ufoid();
         let method_name = mc.method.to_string();
-        let mn_id = self.name_intern.intern(&method_name);
+        let mn_id = self
+            .name_intern
+            .intern(&format!("dot:{method_name}/{}", mc.args.len()));
         insert_edge(self.facts, call_id, ATTR_CALL_RECV, recv_id);
         insert_edge(self.facts, call_id, ATTR_CALL_METHOD, mn_id);
 
-        // Built-in wrapper / identity / iterator propagators (no type guess invented).
         match method_name.as_str() {
             "unwrap" | "expect" | "unwrap_or_default" | "unwrap_unchecked" => {
                 insert_edge(self.facts, call_id, ATTR_UNWRAP_OF, recv_id);
@@ -771,7 +1011,7 @@ impl BodyExtractor<'_> {
         for inp in &sig.inputs {
             match inp {
                 FnArg::Receiver(_) => {
-                    if let Some(st) = &self.enclosing_impl_type {
+                    if let Some(st) = &self.enclosing_impl_key {
                         let vid = *ufoid();
                         let tid = self.type_intern.intern(st);
                         insert_edge(self.facts, vid, ATTR_EXPR_TYPE, tid);
@@ -790,16 +1030,35 @@ impl BodyExtractor<'_> {
     }
 }
 
-impl<'ast> Visit<'ast> for BodyExtractor<'_> {
+impl<'ast> Visit<'ast> for BodyExtractor<'_, '_> {
+    fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+        if let Some((_, items)) = &node.content {
+            self.module.push(node.ident.to_string());
+            for item in items {
+                self.visit_item(item);
+            }
+            self.module.pop();
+        }
+    }
+
     fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
-        let prev = self.enclosing_impl_type.take();
-        self.enclosing_impl_type = unwrap_type(&node.self_ty, None, self.aliases).map(|tr| tr.head);
+        let prev = self.enclosing_impl_key.take();
+        self.enclosing_impl_key = resolve_type(
+            &node.self_ty,
+            self.path,
+            &self.module,
+            None,
+            self.aliases,
+            self.resolver,
+        )
+        .filter(|tr| tr.inner_ok.is_none() && tr.inner_elem.is_none() && !tr.head.starts_with('@'))
+        .map(|tr| tr.head);
         for item in &node.items {
             if let ImplItem::Fn(m) = item {
                 self.visit_fn_sig_and_body(&m.sig, &m.block);
             }
         }
-        self.enclosing_impl_type = prev;
+        self.enclosing_impl_key = prev;
     }
 
     fn visit_item_fn(&mut self, node: &'ast ItemFn) {
@@ -922,47 +1181,49 @@ fn build_avalanche_rules() -> Result<(TribleSet, Vec<Id>)> {
 }
 
 /// Run the six deterministic weakly-acyclic Avalanche method-resolution rules
-/// once over a revision's already-parsed Rust ASTs.
-pub(crate) fn resolve_methods(parsed_files: &[(&str, &Parsed)]) -> Result<MethodResolution> {
-    let mut aliases: HashMap<String, String> = HashMap::new();
+/// once over a revision's already-parsed Rust ASTs, resolving every receiver,
+/// alias, field, constructor, and free-function identity through `resolver`.
+pub(crate) fn resolve_methods(
+    parsed_files: &[(&str, &Parsed)],
+    resolver: &mut Resolver<'_>,
+) -> Result<MethodResolution> {
+    // Pass 1a: canonical type aliases scoped by `(file, module, name)`.
+    let mut aliases: HashMap<String, TypeRef> = HashMap::new();
+    for &(path, parsed) in parsed_files {
+        let mut ac = AliasCollector {
+            path,
+            module: Vec::new(),
+            resolver,
+            aliases: &mut aliases,
+        };
+        ac.visit_file(&parsed.file);
+    }
+
+    // Pass 1b: declarations (struct fields, free-fn return types, impl methods).
     let mut fields: HashMap<(String, String), Vec<TypeRef>> = HashMap::new();
     let mut methods: Vec<MethodDef> = Vec::new();
-    let mut fn_rets_all: HashMap<String, Vec<TypeRef>> = HashMap::new();
+    let mut fn_rets: HashMap<String, TypeRef> = HashMap::new();
 
-    // Pass 1: declarations (type aliases, struct fields, free-fn return types, impl methods).
     for &(path, parsed) in parsed_files {
         let mut dc = DeclCollector {
             path,
             offset: parsed.line_offset,
             module: Vec::new(),
-            aliases: HashMap::new(),
+            aliases: &aliases,
+            resolver,
             fields: HashMap::new(),
             methods: Vec::new(),
             fn_rets: HashMap::new(),
         };
         dc.visit_file(&parsed.file);
-        aliases.extend(dc.aliases);
         for (k, v) in dc.fields {
             fields.entry(k).or_default().extend(v);
         }
         methods.extend(dc.methods);
-        for (k, v) in dc.fn_rets {
-            fn_rets_all.entry(k).or_default().extend(v);
-        }
+        fn_rets.extend(dc.fn_rets);
     }
 
-    // Keep unambiguous free-function return types only.
-    let mut fn_rets: HashMap<String, TypeRef> = HashMap::new();
-    for (fname, trs) in fn_rets_all {
-        let mut heads: Vec<&str> = trs.iter().map(|t| t.head.as_str()).collect();
-        heads.sort_unstable();
-        heads.dedup();
-        if heads.len() == 1 {
-            fn_rets.insert(fname, trs.into_iter().next().expect("non-empty"));
-        }
-    }
-
-    // Sort method definitions deterministically by (path, site, declared) for stable indexing.
+    // Sort method definitions deterministically by (path, site, declared).
     methods.sort_by(|a, b| {
         a.path
             .cmp(&b.path)
@@ -988,28 +1249,34 @@ pub(crate) fn resolve_methods(parsed_files: &[(&str, &Parsed)]) -> Result<Method
     let mut name_intern = Interner::default();
     let mut facts = TribleSet::new();
 
-    // Seed unambiguous struct field types.
-    for ((sname, fname), trs) in &fields {
-        let mut heads: Vec<&str> = trs.iter().map(|t| t.head.as_str()).collect();
-        heads.sort_unstable();
-        heads.dedup();
-        if heads.len() == 1 {
-            let sid = type_intern.intern(sname);
+    // Seed unambiguous struct field types (keyed by canonical struct key).
+    for ((struct_key, fname), trs) in &fields {
+        let mut uniq: Vec<&TypeRef> = trs.iter().collect();
+        uniq.dedup();
+        if uniq.len() == 1 {
+            let sid = type_intern.intern(struct_key);
             let fid = *ufoid();
             let fn_id = name_intern.intern(fname);
-            let ft_id = register_type_ref(&mut facts, &mut type_intern, &trs[0]);
+            let ft_id = register_type_ref(&mut facts, &mut type_intern, uniq[0]);
             insert_edge(&mut facts, sid, ATTR_HAS_FIELD, fid);
             insert_edge(&mut facts, fid, ATTR_FIELD_NAME, fn_id);
             insert_edge(&mut facts, fid, ATTR_FIELD_TYPE, ft_id);
         }
     }
 
-    // Seed impl methods.
+    // Seed impl methods keyed by canonical receiver type identity (`m.owner_key`)
+    // AND exact `(call_kind, method_name, arg_arity)` directly in R5 so wrong-arity
+    // calls and non-self associated fns never fire R5 or R6!
     let mut method_idx_by_eval: HashMap<Id, usize> = HashMap::with_capacity(methods.len());
     for (idx, m) in methods.iter().enumerate() {
         method_idx_by_eval.insert(m.eval_id, idx);
-        let tid = type_intern.intern(&m.type_name);
-        let mn_id = name_intern.intern(&m.method_name);
+        let tid = type_intern.intern(&m.owner_key);
+        let sig_key = if m.has_self {
+            format!("dot:{}/{}", m.method_name, m.arg_arity)
+        } else {
+            format!("assoc:{}/{}", m.method_name, m.arg_arity)
+        };
+        let mn_id = name_intern.intern(&sig_key);
         insert_edge(&mut facts, m.eval_id, ATTR_METHOD_ON, tid);
         insert_edge(&mut facts, m.eval_id, ATTR_METHOD_NAME, mn_id);
         if let Some(tr) = &m.ret_type {
@@ -1024,15 +1291,17 @@ pub(crate) fn resolve_methods(parsed_files: &[(&str, &Parsed)]) -> Result<Method
         let mut be = BodyExtractor {
             path,
             offset: parsed.line_offset,
+            module: Vec::new(),
             aliases: &aliases,
             fn_rets: &fn_rets,
             method_names: &method_names,
+            resolver,
             type_intern: &mut type_intern,
             name_intern: &mut name_intern,
             facts: &mut facts,
             calls: &mut call_records,
             scopes: vec![HashMap::new()],
-            enclosing_impl_type: None,
+            enclosing_impl_key: None,
         };
         be.visit_file(&parsed.file);
     }
@@ -1078,24 +1347,14 @@ pub(crate) fn resolve_methods(parsed_files: &[(&str, &Parsed)]) -> Result<Method
         }
     }
 
-    // Decide unique syntactic candidate vs competing candidates vs unresolved per call site.
+    // Exact `(owner_key, dot/assoc, method_name, arg_arity)` matching already ran inside R5.
     let mut calls = Vec::with_capacity(call_records.len());
     for rec in call_records {
+        let _ = rec.arg_arity;
         let outcome = match resolved_map.get(&rec.call_id) {
             None => MethodOutcome::Unresolved,
-            Some(cands) if cands.is_empty() => MethodOutcome::Unresolved,
             Some(cands) => {
-                // Filter by call argument arity when matching arity candidates exist.
-                let arity_ok: Vec<usize> = cands
-                    .iter()
-                    .copied()
-                    .filter(|&idx| methods[idx].arg_arity == rec.arg_arity)
-                    .collect();
-                let finalists: Vec<usize> = if !arity_ok.is_empty() {
-                    arity_ok
-                } else {
-                    cands.iter().copied().collect()
-                };
+                let finalists: Vec<usize> = cands.iter().copied().collect();
                 match finalists.as_slice() {
                     [only] => MethodOutcome::Unique(*only),
                     [] => MethodOutcome::Unresolved,

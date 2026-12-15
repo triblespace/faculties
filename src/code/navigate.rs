@@ -704,6 +704,24 @@ impl Reading<'_, '_> {
             direct.retain(|a| !matches!(&a.bound, Bound::Unresolved(r) if r == "method"));
         }
         direct.extend(bound_answers);
+        // Under `rust-nav-v2`, `k == 0` method calls carry only `role: "method"`
+        // on the occurrence (no v1 unresolved annotation stamped by v2, and no
+        // per-scan binding written). Surface that absence honestly as `method`.
+        if direct.is_empty() && covered_v2(self.facts, self.scan) {
+            let is_method = occurrence_annotations(self.facts, occurrence)
+                .into_iter()
+                .any(|(role, _)| self.texts.get(role).ok().as_deref() == Some("method"));
+            if is_method {
+                direct.push(Answer {
+                    bound: Bound::Unresolved("method".to_owned()),
+                    binding: None,
+                    resolver: Some(RESOLVER_RUST_NAV_V2),
+                    reads: Vec::new(),
+                    present: Vec::new(),
+                    absent: Vec::new(),
+                });
+            }
+        }
         Ok(direct)
     }
 

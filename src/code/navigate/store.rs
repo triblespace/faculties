@@ -590,32 +590,19 @@ pub fn stage_scan<R: Recall>(
         .iter()
         .map(|(p, rc)| (*p, rc.as_ref()))
         .collect();
-    let method_res = resolve_methods(&parsed_refs)?;
+    let method_res = resolve_methods(&parsed_refs, &mut resolver)?;
 
-    // Stage method definitions (occurrence + declaration + direct binds).
-    let mut method_decl_ids: Vec<Id> = Vec::with_capacity(method_res.defs.len());
+    // Stage method definitions using the defining occurrence (`unit + range`)
+    // as identity (pure own-file facts only — zero environment-dependent owner
+    // names stamped onto a shared unit, and same-file `impl a::T` / `impl b::T`
+    // methods never collide).
+    let mut method_decl_ids: Vec<Option<Id>> = Vec::with_capacity(method_res.defs.len());
     let mut method_defs_frag = Fragment::empty();
     for def in &method_res.defs {
         let Some(&unit) = units.get(def.path.as_str()) else {
-            method_decl_ids
-                .push(Id::new([0; 16]).unwrap_or_else(|| *triblespace::core::id::ufoid()));
+            method_decl_ids.push(None);
             continue;
         };
-        let path_h = text(&mut method_defs_frag, &def.path);
-        let module_h = text(&mut method_defs_frag, &def.module);
-        let declared_h = text(&mut method_defs_frag, &def.declared);
-        let decl_core = declaration_core(path_h, module_h, declared_h);
-        let decl_id = decl_core
-            .root()
-            .expect("method declaration core has one root");
-        method_defs_frag += decl_core;
-        let kind_h = text(&mut method_defs_frag, "method");
-        let name_h = text(&mut method_defs_frag, &def.declared);
-        method_defs_frag += entity! { ExclusiveId::force_ref(&decl_id) @
-            attrs::kind: kind_h,
-            metadata::name: name_h,
-        };
-
         let range = range_of(&def.site);
         let occ_core = occurrence_core(unit, range);
         let occ_id = occ_core
@@ -624,20 +611,24 @@ pub fn stage_scan<R: Recall>(
         method_defs_frag += occ_core;
         let role_h = text(&mut method_defs_frag, "method_definition");
         let spell_h = text(&mut method_defs_frag, &def.method_name);
+        let kind_h = text(&mut method_defs_frag, "method");
         method_defs_frag += entity! { ExclusiveId::force_ref(&occ_id) @
             attrs::role: role_h,
             attrs::mentions: spell_h,
-            attrs::binds: &decl_id,
+            attrs::kind: kind_h,
+            metadata::name: spell_h,
+            attrs::binds: &occ_id,
         };
-        method_decl_ids.push(decl_id);
+        method_decl_ids.push(Some(occ_id));
     }
     if !method_defs_frag.facts().is_empty() {
         stage(method_defs_frag)?;
     }
 
-    // Stage method-call occurrences and scan-scoped `rust-nav-v2` bindings.
-    // Unique (`k == 1`) -> `attrs::binds`; competing (`k >= 2`) -> `attrs::unresolved: "method-ambiguous"`;
-    // `k == 0` -> no v2 binding (stays unresolved `"method"`).
+    // Stage method-call occurrences (role + mentions ONLY — never stamping v1's
+    // `attrs::unresolved: "method"` onto the occurrence entity from v2!) and
+    // scan-scoped `rust-nav-v2` bindings for Unique (`k == 1`) and Ambiguous (`k >= 2`).
+    // Unresolved (`k == 0`) emits no v2 binding and is read cleanly as `method` on v2 scans.
     let mut method_calls_frag = Fragment::empty();
     for call in &method_res.calls {
         let Some(&unit) = units.get(call.path.as_str()) else {
@@ -651,17 +642,17 @@ pub fn stage_scan<R: Recall>(
         method_calls_frag += occ_core;
         let role_h = text(&mut method_calls_frag, Role::Method.name());
         let spell_h = text(&mut method_calls_frag, &call.method_name);
-        let fallback_reason = text(&mut method_calls_frag, "method");
         method_calls_frag += entity! { ExclusiveId::force_ref(&occ_id) @
             attrs::role: role_h,
             attrs::mentions: spell_h,
-            attrs::unresolved: fallback_reason,
         };
 
         match call.outcome {
             MethodOutcome::Unique(def_idx) => {
+                let Some(target_decl) = method_decl_ids[def_idx] else {
+                    continue;
+                };
                 report.methods_resolved += 1;
-                let target_decl = method_decl_ids[def_idx];
                 let bind_core = entity! { _ @
                     metadata::tag: &KIND_BINDING,
                     attrs::occurrence: &occ_id,
