@@ -146,7 +146,10 @@ fn scripted(
         &stop,
         &mut |run, conversation| {
             seen.push((run, conversation.to_owned()));
-            if matches!(mode, "race" | "race-before" | "race-over" | "steered" | "idle") {
+            if matches!(
+                mode,
+                "race" | "race-before" | "race-over" | "steered" | "idle"
+            ) {
                 assert_eq!(
                     handoff.deliver(Offer {
                         delivery: byte_id(91),
@@ -379,6 +382,7 @@ fn codex_rejected_steer_on_context_over_turn_returns_to_prepared_before_closing(
     let answer = handoff
         .lookup_by(byte_id(92), byte_id(91), true, |offer| {
             crate::spawn::handoff::codex_turn(&f.spawn.launch.state_dir, &launched.name, offer)
+                .map(crate::spawn::handoff::Evidence::from)
         })
         .unwrap();
     assert_eq!(
