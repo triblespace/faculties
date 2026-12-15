@@ -11631,6 +11631,48 @@ mod tests {
         );
     }
 
+    /// Codex contexts were seen loading their wake's parts into JS or Python
+    /// and showing the model excerpts, so a Codex first input asks for one
+    /// whole part per tool result. Others keep the shared sentence. The wake
+    /// is over 1,048,576 characters, so it is read by files however small
+    /// wakes come to be delivered.
+    #[test]
+    fn a_codex_wake_is_read_one_whole_part_per_tool_result() {
+        let f = fixture();
+        let spawn = f
+            .relaunch(|launch| launch.parent_owned = true)
+            .with_renderer(std::sync::Arc::new(filled(1_100_000)));
+        let mut request = f.request("Codex reads its wake.");
+        request.provider = Provider::Codex;
+        let launched = spawn.run(&request).unwrap();
+        let first = std::fs::read_to_string(spawn.launch.file(&launched.name, "prompt")).unwrap();
+        assert!(first.contains("part-01-of-"), "{first}");
+        assert!(
+            first.contains("Return one part per tool result, in order, as its full text."),
+            "{first}"
+        );
+        assert!(
+            first.contains(
+                "Loading a file into JS or Python, printing headings or excerpts, or checking \
+                 lengths doesn't put its words in your context."
+            ),
+            "{first}"
+        );
+        assert!(!first.contains("several in one step"), "{first}");
+
+        let launched = spawn.run(&f.request("Claude reads its wake.")).unwrap();
+        let first = std::fs::read_to_string(spawn.launch.file(&launched.name, "prompt")).unwrap();
+        assert!(first.contains("part-01-of-"), "{first}");
+        assert!(
+            first.contains("you may read several in one step"),
+            "{first}"
+        );
+        assert!(
+            !first.contains("Return one part per tool result"),
+            "{first}"
+        );
+    }
+
     #[test]
     fn a_stray_file_among_claude_projects_is_not_a_project() {
         // A copied .DS_Store beside the project directories once failed every
