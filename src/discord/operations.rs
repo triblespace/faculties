@@ -560,7 +560,8 @@ impl Discord {
         // Strict: a newer binding held in a foundation that is away would
         // otherwise leave the previous bot's still-valid token selected, and
         // the send would post as that bot. `auth status` reads what is here;
-        // choosing whom to post as does not.
+        // choosing whom to post as does not. A strict session takes up what
+        // has arrived first, so only a binding that cannot be had refuses.
         let secret = self
             .storage()
             .with_session(|session| discord_model::auth_status(&session.facts).selected())?;
@@ -1766,7 +1767,14 @@ impl DiscordStorage<'_> {
     /// A session over the complete collection: refused when a foundation
     /// cannot be loaded. Only for an answer absence would invalidate --
     /// replaying an unsettled say request, superseding a binding or an
-    /// addressing it saw.
+    /// addressing it saw, choosing whom to post as. When its read leaves a
+    /// foundation out, it takes up what has arrived and this key has not
+    /// attached yet, fetching bytes that are not here, as a write does after
+    /// its commit, and reads once more
+    /// ([`crate::storage::ensure_downstream`]): on 15 December 2026 one line
+    /// another host's gateway wrote, here but not yet attached, refused
+    /// every reply until maintenance reached it. What cannot be had still
+    /// refuses, with the upkeep's own failure named beside it.
     fn with_session<T>(
         &self,
         operation: impl FnOnce(&mut DiscordSession<'_>) -> Result<T>,
@@ -1792,16 +1800,38 @@ impl DiscordStorage<'_> {
             let collection = self.open_collection(store, signer.verifying_key(), runtime)?;
             let pile = store;
             let result = (|| {
-                let maintained_succinct = pile.attach(collection, simple_to_succinct())?;
-                let maintained_rank9 =
-                    pile.attach(collection, raw_to_rank9(maintained_succinct))?;
-                let store_snapshot = AcquiringReader::new(
-                    pile.snapshot().context("freeze Discord fact collection")?,
-                    runtime.clone(),
-                );
-                let (facts, unread) =
-                    read_discord_facts(&store_snapshot, maintained_rank9, complete)
+                let read = |pile: &mut FacultyStore| -> Result<_> {
+                    let succinct = pile.attach(collection, simple_to_succinct())?;
+                    let rank9 = pile.attach(collection, raw_to_rank9(succinct))?;
+                    let reader = AcquiringReader::new(
+                        pile.snapshot().context("freeze Discord fact collection")?,
+                        runtime.clone(),
+                    );
+                    let (facts, unread) = read_discord_facts(&reader, rank9, false)
                         .context("read maintained Discord fact collection")?;
+                    Ok((rank9, reader, facts, unread))
+                };
+                let (mut maintained_rank9, mut store_snapshot, mut facts, mut unread) = read(pile)?;
+                // Only what this read leaves out costs a strict session an
+                // upkeep pass and a second read; a complete read pays nothing.
+                let mut taken_up = Ok(());
+                if complete && !unread.is_empty() {
+                    taken_up = runtime
+                        .block_on(crate::storage::ensure_downstream(pile, collection, signer))
+                        .map(drop);
+                    (maintained_rank9, store_snapshot, facts, unread) = read(pile)?;
+                }
+                if complete && !unread.is_empty() {
+                    let error =
+                        anyhow::Error::from(crate::storage::IncompleteAttachedRead { unread });
+                    let error = match taken_up {
+                        Err(upkeep) => error.context(format!(
+                            "taking up what arrived first failed too: {upkeep:#}"
+                        )),
+                        Ok(()) => error,
+                    };
+                    return Err(error.context("read maintained Discord fact collection"));
+                }
                 operation(&mut DiscordSession {
                     pile,
                     runtime,
@@ -5965,6 +5995,28 @@ mod tests {
         assert_eq!(sent.message_id, "100000000000000731");
         let (_, notes) = operations.auth_status_read().unwrap();
         assert!(notes.is_empty(), "{notes:?}");
+
+        // Every strict session takes up first: the voice path's look for
+        // unsettled say requests does not stall on the next arrived line.
+        let later = parse_messages(
+            vec![message_json(
+                "100000000000000732",
+                channel,
+                "another line from another host",
+                None,
+                json!([]),
+            )],
+            channel,
+        )
+        .unwrap();
+        arrive(
+            &storage,
+            build_ingest_fragment(&later, None, None, |_, _| {
+                unreachable!("no attachment to download")
+            })
+            .unwrap(),
+        );
+        assert!(operations.unsettled_speech(channel).unwrap().is_empty());
     }
 
     /// Sol's 27 November property, for a newer binding that has arrived
