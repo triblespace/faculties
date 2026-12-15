@@ -420,9 +420,9 @@ struct ModuleNames {
 }
 
 /// A parsed file, kept for one command only.
-struct Parsed {
-    file: syn::File,
-    line_offset: u64,
+pub(crate) struct Parsed {
+    pub(crate) file: syn::File,
+    pub(crate) line_offset: u64,
 }
 
 /// rustc's shebang rule, as in [`crate::code::extract`].
@@ -441,7 +441,7 @@ fn to_pos(at: LineColumn, offset: u64) -> Pos {
     }
 }
 
-fn site_of(path: &str, span: Span, offset: u64) -> Site {
+pub(crate) fn site_of(path: &str, span: Span, offset: u64) -> Site {
     Site {
         path: path.to_owned(),
         start: to_pos(span.start(), offset),
@@ -678,6 +678,13 @@ impl<'s> Resolver<'s> {
     /// from a file is recorded as the outcomes it read ([`Dep::Name`]) and
     /// the file's existence ([`Resolver::present`]).
     fn parse(&mut self, path: &str) -> Option<Rc<Parsed>> {
+        self.load(path).1
+    }
+
+    /// Borrow a file's already-memoised `syn::File` parse so sibling ingest
+    /// passes (such as [`super::methods`]) reuse the exact same parse without
+    /// reparsing source text.
+    pub(crate) fn parsed_file(&mut self, path: &str) -> Option<Rc<Parsed>> {
         self.load(path).1
     }
 

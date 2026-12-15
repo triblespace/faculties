@@ -17,6 +17,7 @@
 //! coverage mark for the resolution law is refused by name rather than
 //! answered as "no bindings".
 
+pub mod methods;
 pub mod render;
 pub mod resolve;
 pub mod store;
@@ -32,13 +33,17 @@ use super::operations::{read_facts, read_notes, select_scans, Code, Filter, Scan
 use crate::code::{self, SpanValue, TextHandle};
 use crate::schemas::code::{
     attrs, KIND_BINDING, KIND_DECLARATION, KIND_OCCURRENCE, KIND_RESOLUTION, RESOLVER_RUST_NAV_V1,
-    RESOLVER_RUST_NAV_V1_NAME,
+    RESOLVER_RUST_NAV_V1_NAME, RESOLVER_RUST_NAV_V2,
 };
 use crate::storage::FactArchive;
 use resolve::{Pos, Site};
 
 /// What every answer here rests on, said the same way everywhere.
 pub const EVIDENCE: &str = "stored syntactic Rust bindings (rust-nav-v1: module items, use/alias/re-export, crate/self/super, file-path module tree, local scopes), resolved at ingest; not compiler-checked: no macro expansion, cfg, trait or method dispatch";
+
+/// Evidence string when the scan also carries additive `rust-nav-v2` Avalanche
+/// method-call bindings.
+pub const EVIDENCE_V2: &str = "stored syntactic Rust bindings (rust-nav-v1 + rust-nav-v2: additive 6-rule Avalanche syntactic method-call candidates within this revision), resolved at ingest; not compiler-checked: no macro expansion, cfg, trait-bound generic inference, or external impls";
 
 /// A position in a file of the selected revision. Line and column are
 /// 1-based; the column counts characters, as rustc's diagnostics do.
@@ -104,8 +109,10 @@ pub enum Bound {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Answer {
     pub bound: Bound,
-    /// The binding entity, when the answer depended on other files.
+    /// The binding entity, when the answer depended on other files or a scan-scoped law.
     pub binding: Option<Id>,
+    /// The explicit resolver law tagged on the binding (e.g. [`RESOLVER_RUST_NAV_V2`]), if any.
+    pub resolver: Option<Id>,
     /// The name facts it relied on (`path module::name = outcome`), and the
     /// paths it needed present or absent.
     pub reads: Vec<String>,
@@ -135,6 +142,8 @@ pub struct Definition {
     /// chosen between) or none for this revision.
     pub answers: Vec<Answer>,
     pub catalogued: Option<Catalogued>,
+    /// Whether this scan carries a [`RESOLVER_RUST_NAV_V2`] coverage mark.
+    pub v2_covered: bool,
     pub notes: Vec<String>,
 }
 
@@ -192,6 +201,27 @@ fn covered<P: TriblePattern + ?Sized>(facts: &P, scan: Id) -> bool {
     )
     .next()
     .is_some()
+}
+
+fn covered_v2<P: TriblePattern + ?Sized>(facts: &P, scan: Id) -> bool {
+    find!(
+        mark: Id,
+        pattern!(facts, [{ ?mark @
+            metadata::tag: &KIND_RESOLUTION,
+            attrs::scan: scan,
+            attrs::resolver: &RESOLVER_RUST_NAV_V2,
+        }])
+    )
+    .next()
+    .is_some()
+}
+
+pub(crate) fn binding_resolvers<P: TriblePattern + ?Sized>(facts: &P, binding: Id) -> Vec<Id> {
+    find!(resolver: Id, pattern!(facts, [{ binding @ attrs::resolver: ?resolver }])).collect()
+}
+
+fn binding_scans<P: TriblePattern + ?Sized>(facts: &P, binding: Id) -> Vec<Id> {
+    find!(scan: Id, pattern!(facts, [{ binding @ attrs::scan: ?scan }])).collect()
 }
 
 fn units_at_path<P: TriblePattern + ?Sized>(facts: &P, scan: Id, path: TextHandle) -> Vec<Id> {
@@ -528,9 +558,19 @@ impl Reading<'_, '_> {
                 end: Pos { line: 1, column: 1 },
             }));
         }
-        let (spelling, role) = match declared_text.rsplit_once("::") {
-            Some((_, variant)) => (variant.to_owned(), "variant"),
-            None => (declared_text.clone(), "definition"),
+        let (kinds, _) = declaration_text(self.facts, declaration);
+        let is_method = self.first(kinds)?.as_deref() == Some("method");
+        let (spelling, role) = if is_method {
+            let bare = declared_text
+                .rsplit_once("::")
+                .map(|(_, method)| method)
+                .unwrap_or(&declared_text);
+            (bare.to_owned(), "method_definition")
+        } else {
+            match declared_text.rsplit_once("::") {
+                Some((_, variant)) => (variant.to_owned(), "variant"),
+                None => (declared_text.clone(), "definition"),
+            }
         };
         for (occurrence, range) in declaring_occurrences(
             self.facts,
@@ -564,9 +604,21 @@ impl Reading<'_, '_> {
             .count()
     }
 
-    /// Whether the scan holds every unit a binding read, every path it needed
-    /// present, and none it needed absent.
+    /// Whether the scan satisfies a binding.
+    ///
+    /// - Resolver-tagged scan-scoped bindings (`rust-nav-v2`) require the EXACT
+    ///   scan (`attrs::scan: self.scan`), the recognized resolver (`RESOLVER_RUST_NAV_V2`),
+    ///   and a matching `KIND_RESOLUTION` coverage mark on `self.scan` — never
+    ///   falling through to v1's empty-dependencies check.
+    /// - Plain `rust-nav-v1` environmental bindings require every relied name fact,
+    ///   present path, and absent path to hold in `self.scan`.
     fn satisfied(&self, binding: Id) -> bool {
+        let resolvers = binding_resolvers(self.facts, binding);
+        if !resolvers.is_empty() {
+            return resolvers.contains(&RESOLVER_RUST_NAV_V2)
+                && binding_scans(self.facts, binding).contains(&self.scan)
+                && covered_v2(self.facts, self.scan);
+        }
         if relied_held(self.facts, binding, self.scan) != relied(self.facts, binding) {
             return false;
         }
@@ -578,8 +630,16 @@ impl Reading<'_, '_> {
     }
 
     fn outcome(&mut self, entity: Id, binding: Option<Id>) -> Result<Vec<Answer>> {
+        let resolver = binding.and_then(|b| {
+            let rs = binding_resolvers(self.facts, b);
+            if rs.contains(&RESOLVER_RUST_NAV_V2) {
+                Some(RESOLVER_RUST_NAV_V2)
+            } else {
+                rs.into_iter().next()
+            }
+        });
         let (reads, present, absent) = match binding {
-            Some(binding) => {
+            Some(binding) if resolver.is_none() => {
                 let mut reads = Vec::new();
                 for (path, module, name, outcome) in relied_facts(self.facts, binding) {
                     let module = self.texts.get(module)?;
@@ -600,7 +660,7 @@ impl Reading<'_, '_> {
                 let absent = self.texts_of(absent_of(self.facts, binding))?;
                 (reads, present, absent)
             }
-            None => (Vec::new(), Vec::new(), Vec::new()),
+            _ => (Vec::new(), Vec::new(), Vec::new()),
         };
         let mut bounds = Vec::new();
         for target in direct_targets(self.facts, entity) {
@@ -616,6 +676,7 @@ impl Reading<'_, '_> {
             .map(|bound| Answer {
                 bound,
                 binding,
+                resolver,
                 reads: reads.clone(),
                 present: present.clone(),
                 absent: absent.clone(),
@@ -624,14 +685,26 @@ impl Reading<'_, '_> {
     }
 
     /// Every stored answer for one occurrence that holds in this scan.
+    ///
+    /// When a satisfied `rust-nav-v2` binding supplies a method-call answer for
+    /// this scan, `rust-nav-v1`'s generic own-file `Unresolved("method")`
+    /// placeholder is superseded for this scan while staying intact on v1-only scans.
     fn answers(&mut self, occurrence: Id) -> Result<Vec<Answer>> {
-        let mut answers = self.outcome(occurrence, None)?;
+        let mut direct = self.outcome(occurrence, None)?;
+        let mut bound_answers = Vec::new();
         for binding in bindings_of(self.facts, occurrence) {
             if self.satisfied(binding) {
-                answers.extend(self.outcome(binding, Some(binding))?);
+                bound_answers.extend(self.outcome(binding, Some(binding))?);
             }
         }
-        Ok(answers)
+        let has_v2_answer = bound_answers
+            .iter()
+            .any(|a| a.resolver == Some(RESOLVER_RUST_NAV_V2));
+        if has_v2_answer {
+            direct.retain(|a| !matches!(&a.bound, Bound::Unresolved(r) if r == "method"));
+        }
+        direct.extend(bound_answers);
+        Ok(direct)
     }
 
     /// The innermost catalogue placement holding a site, as `kind name`.
@@ -682,8 +755,13 @@ impl Reading<'_, '_> {
         .next() else {
             return Ok(None);
         };
+        let lookup_name = if declaration.kind == "method" {
+            name.rsplit_once("::").map(|(_, m)| m).unwrap_or(name)
+        } else {
+            name.as_str()
+        };
         let line = declaration.site.start.line;
-        let best = code::definitions_in_scan(self.facts, self.scan, code::text_handle(name))
+        let best = code::definitions_in_scan(self.facts, self.scan, code::text_handle(lookup_name))
             .into_iter()
             .filter(|located| located.unit == unit)
             .map(|located| {
@@ -772,7 +850,17 @@ fn references_to(
         }
     }
     let mut references = Vec::new();
-    let mut spellings: BTreeSet<String> = declaration.name.iter().cloned().collect();
+    let mut spellings: BTreeSet<String> = declaration
+        .name
+        .iter()
+        .map(|n| {
+            if declaration.kind == "method" {
+                n.rsplit_once("::").map(|(_, m)| m).unwrap_or(n).to_owned()
+            } else {
+                n.clone()
+            }
+        })
+        .collect();
     for occurrence in &occurrences {
         let Some(spot) = reading.spot(*occurrence)? else {
             continue;
@@ -910,6 +998,7 @@ fn definition_in(
             }
         }
     }
+    let v2_covered = covered_v2(reading.facts, scan.id);
     let mut definition = Definition {
         scan,
         selection: selection.clone(),
@@ -917,6 +1006,7 @@ fn definition_in(
         on_line,
         answers,
         catalogued: None,
+        v2_covered,
         notes,
     };
     if let Some(declaration) = definition.declaration().cloned() {

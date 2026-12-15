@@ -35,11 +35,13 @@ use triblespace::core::metadata;
 use triblespace::core::query::TriblePattern;
 use triblespace::prelude::*;
 
-use super::resolve::{Binding, Dep, Occurrence, Resolver, Role, Site, Sources};
+use super::methods::{resolve_methods, MethodOutcome};
+use super::resolve::{Binding, Dep, Occurrence, Parsed, Resolver, Role, Site, Sources};
 use crate::code::{self, SpanValue, TextHandle};
 use crate::schemas::code::{
     attrs, Language, KIND_BINDING, KIND_DECLARATION, KIND_NAME_FACT, KIND_OCCURRENCE,
     KIND_RESOLUTION, RESOLVER_RUST_NAV_V1, RESOLVER_RUST_NAV_V1_LAW, RESOLVER_RUST_NAV_V1_NAME,
+    RESOLVER_RUST_NAV_V2, RESOLVER_RUST_NAV_V2_LAW, RESOLVER_RUST_NAV_V2_NAME,
 };
 
 /// One scan's files, by repo-relative path, as ingest holds them.
@@ -82,6 +84,10 @@ pub struct BindingReport {
     pub parse: Duration,
     /// Deciding reuse and resolving the rest.
     pub resolve: Duration,
+    /// Method calls resolved to a unique syntactic candidate under `rust-nav-v2`.
+    pub methods_resolved: usize,
+    /// Method calls with competing in-revision candidates under `rust-nav-v2`.
+    pub methods_ambiguous: usize,
 }
 
 /// What earlier ingests stored, as a binding producer may consult it: the
@@ -220,6 +226,27 @@ pub fn law_fragment() -> Fragment {
     let law = fragment.put::<blobencodings::UTF8String, _>(RESOLVER_RUST_NAV_V1_LAW.to_owned());
     let name = fragment.put::<blobencodings::UTF8String, _>(RESOLVER_RUST_NAV_V1_NAME.to_owned());
     fragment += entity! { ExclusiveId::force_ref(&RESOLVER_RUST_NAV_V1) @
+        metadata::name: name,
+        metadata::description: law,
+    };
+    fragment
+}
+
+/// The v2 method-resolution coverage mark's core.
+pub fn resolution_v2_core(scan: Id) -> Fragment {
+    entity! { _ @
+        metadata::tag: &KIND_RESOLUTION,
+        attrs::scan: &scan,
+        attrs::resolver: &RESOLVER_RUST_NAV_V2,
+    }
+}
+
+/// The v2 method-resolution law, published beside v1.
+pub fn law_v2_fragment() -> Fragment {
+    let mut fragment = Fragment::empty();
+    let law = fragment.put::<blobencodings::UTF8String, _>(RESOLVER_RUST_NAV_V2_LAW.to_owned());
+    let name = fragment.put::<blobencodings::UTF8String, _>(RESOLVER_RUST_NAV_V2_NAME.to_owned());
+    fragment += entity! { ExclusiveId::force_ref(&RESOLVER_RUST_NAV_V2) @
         metadata::name: name,
         metadata::description: law,
     };
@@ -367,6 +394,12 @@ pub fn stage_scan<R: Recall>(
                 }
                 let mut satisfied: Vec<Vec<(Id, Fragment)>> = Vec::new();
                 for binding in super::bindings_of(facts, occ) {
+                    // Never let v1 reuse treat a scan-scoped resolver-tagged binding
+                    // (such as `rust-nav-v2`, whose relies/present/absent are empty)
+                    // as a satisfied v1 environmental binding.
+                    if !super::binding_resolvers(facts, binding).is_empty() {
+                        continue;
+                    }
                     if super::direct_targets(facts, binding).is_empty()
                         && super::direct_reasons(facts, binding).is_empty()
                     {
@@ -540,10 +573,135 @@ pub fn stage_scan<R: Recall>(
         stage(declares)?;
     }
 
+    // ── rust-nav-v2: additive Avalanche method-call resolution ────────────
+    // Reuses the exact `syn::File` parses already memoised in `resolver`
+    // (zero second parse pass), completely independent of v1's `declared`
+    // filter and `reused_own`/`reused_bindings` shortcuts.
+    let mut parsed_holders: Vec<(&str, std::rc::Rc<Parsed>)> = Vec::new();
+    for (path, _) in sources {
+        if Language::of_path(path) != Some(Language::Rust) {
+            continue;
+        }
+        if let Some(parsed) = resolver.parsed_file(path) {
+            parsed_holders.push((path.as_str(), parsed));
+        }
+    }
+    let parsed_refs: Vec<(&str, &Parsed)> = parsed_holders
+        .iter()
+        .map(|(p, rc)| (*p, rc.as_ref()))
+        .collect();
+    let method_res = resolve_methods(&parsed_refs)?;
+
+    // Stage method definitions (occurrence + declaration + direct binds).
+    let mut method_decl_ids: Vec<Id> = Vec::with_capacity(method_res.defs.len());
+    let mut method_defs_frag = Fragment::empty();
+    for def in &method_res.defs {
+        let Some(&unit) = units.get(def.path.as_str()) else {
+            method_decl_ids
+                .push(Id::new([0; 16]).unwrap_or_else(|| *triblespace::core::id::ufoid()));
+            continue;
+        };
+        let path_h = text(&mut method_defs_frag, &def.path);
+        let module_h = text(&mut method_defs_frag, &def.module);
+        let declared_h = text(&mut method_defs_frag, &def.declared);
+        let decl_core = declaration_core(path_h, module_h, declared_h);
+        let decl_id = decl_core
+            .root()
+            .expect("method declaration core has one root");
+        method_defs_frag += decl_core;
+        let kind_h = text(&mut method_defs_frag, "method");
+        let name_h = text(&mut method_defs_frag, &def.declared);
+        method_defs_frag += entity! { ExclusiveId::force_ref(&decl_id) @
+            attrs::kind: kind_h,
+            metadata::name: name_h,
+        };
+
+        let range = range_of(&def.site);
+        let occ_core = occurrence_core(unit, range);
+        let occ_id = occ_core
+            .root()
+            .expect("method def occurrence core has one root");
+        method_defs_frag += occ_core;
+        let role_h = text(&mut method_defs_frag, "method_definition");
+        let spell_h = text(&mut method_defs_frag, &def.method_name);
+        method_defs_frag += entity! { ExclusiveId::force_ref(&occ_id) @
+            attrs::role: role_h,
+            attrs::mentions: spell_h,
+            attrs::binds: &decl_id,
+        };
+        method_decl_ids.push(decl_id);
+    }
+    if !method_defs_frag.facts().is_empty() {
+        stage(method_defs_frag)?;
+    }
+
+    // Stage method-call occurrences and scan-scoped `rust-nav-v2` bindings.
+    // Unique (`k == 1`) -> `attrs::binds`; competing (`k >= 2`) -> `attrs::unresolved: "method-ambiguous"`;
+    // `k == 0` -> no v2 binding (stays unresolved `"method"`).
+    let mut method_calls_frag = Fragment::empty();
+    for call in &method_res.calls {
+        let Some(&unit) = units.get(call.path.as_str()) else {
+            continue;
+        };
+        let range = range_of(&call.site);
+        let occ_core = occurrence_core(unit, range);
+        let occ_id = occ_core
+            .root()
+            .expect("method call occurrence core has one root");
+        method_calls_frag += occ_core;
+        let role_h = text(&mut method_calls_frag, Role::Method.name());
+        let spell_h = text(&mut method_calls_frag, &call.method_name);
+        let fallback_reason = text(&mut method_calls_frag, "method");
+        method_calls_frag += entity! { ExclusiveId::force_ref(&occ_id) @
+            attrs::role: role_h,
+            attrs::mentions: spell_h,
+            attrs::unresolved: fallback_reason,
+        };
+
+        match call.outcome {
+            MethodOutcome::Unique(def_idx) => {
+                report.methods_resolved += 1;
+                let target_decl = method_decl_ids[def_idx];
+                let bind_core = entity! { _ @
+                    metadata::tag: &KIND_BINDING,
+                    attrs::occurrence: &occ_id,
+                    attrs::scan: &scan,
+                    attrs::resolver: &RESOLVER_RUST_NAV_V2,
+                };
+                let bind_id = bind_core.root().expect("v2 binding core has one root");
+                method_calls_frag += bind_core;
+                method_calls_frag += entity! { ExclusiveId::force_ref(&bind_id) @
+                    attrs::binds: &target_decl,
+                };
+            }
+            MethodOutcome::Ambiguous => {
+                report.methods_ambiguous += 1;
+                let bind_core = entity! { _ @
+                    metadata::tag: &KIND_BINDING,
+                    attrs::occurrence: &occ_id,
+                    attrs::scan: &scan,
+                    attrs::resolver: &RESOLVER_RUST_NAV_V2,
+                };
+                let bind_id = bind_core.root().expect("v2 binding core has one root");
+                method_calls_frag += bind_core;
+                let ambig_h = text(&mut method_calls_frag, "method-ambiguous");
+                method_calls_frag += entity! { ExclusiveId::force_ref(&bind_id) @
+                    attrs::unresolved: ambig_h,
+                };
+            }
+            MethodOutcome::Unresolved => {}
+        }
+    }
+    if !method_calls_frag.facts().is_empty() {
+        stage(method_calls_frag)?;
+    }
+
     report.resolve = started.elapsed();
 
     let mut mark = law_fragment();
     mark += resolution_core(scan);
+    mark += law_v2_fragment();
+    mark += resolution_v2_core(scan);
     stage(mark)?;
     Ok(report)
 }

@@ -138,6 +138,31 @@ inside function bodies. Stored occurrences: those whose spelling names a \
 declaration (item, module or enum variant) of the revision, or is the alias \
 of a renaming import.";
 
+/// Additive syntactic Rust method-call resolution law (`code::navigate::methods`)
+/// layered beside [`RESOLVER_RUST_NAV_V1`] using six deterministic weakly-acyclic
+/// positive Avalanche rules over the single ingest `syn::File` parse.
+///
+/// Minted with `trible genid` on 2026-12-15:
+/// `AE50634140F06951D28A9DF43D71A23E`.
+pub const RESOLVER_RUST_NAV_V2: Id = id_hex!("AE50634140F06951D28A9DF43D71A23E");
+
+/// Human-readable name of the v2 method-resolution law above.
+pub const RESOLVER_RUST_NAV_V2_NAME: &str = "rust-nav-v2";
+
+/// The v2 method-resolution law, published verbatim with its entity.
+pub const RESOLVER_RUST_NAV_V2_LAW: &str = "\
+Additive syntactic Rust method-call resolution over one revision's already-parsed \
+syn ASTs, no compiler: six weakly-acyclic positive Avalanche rules propagating \
+local/parameter/self/constructor types, struct field types, Option/Result unwrap \
+and ? inner types, iterator element types, receiver-to-impl method resolution \
+(filtered by call argument arity when unique), and method return types. \
+Bindings are scan-scoped (carrying scan and resolver). A single in-revision match \
+is a unique syntactic candidate within this resolver scope, not compiler-checked \
+rustc dispatch; competing in-revision candidates are marked method-ambiguous; \
+calls with no established in-revision candidate stay unresolved (method). \
+Not modelled: cfg selection, macro expansion, trait-bound generic inference, \
+or impls outside the ingested revision.";
+
 /// The extraction law: which declaration nodes become items, how their token
 /// stream is normalized, and what counts as a mention.
 ///

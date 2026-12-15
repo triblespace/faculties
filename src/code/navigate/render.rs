@@ -4,8 +4,9 @@
 use anyhow::Result;
 
 use super::resolve::Site;
-use super::{Answer, Bound, Definition, References, ScanSummary, EVIDENCE};
+use super::{Answer, Bound, Definition, References, ScanSummary, EVIDENCE, EVIDENCE_V2};
 use crate::out::Out;
+use crate::schemas::code::{RESOLVER_RUST_NAV_V2, RESOLVER_RUST_NAV_V2_NAME};
 
 /// `faculties@f18da9a3`, or `demo@worktree:1a2b3c4d5e6f` so two saved states differ.
 fn revision(scan: &ScanSummary) -> String {
@@ -30,14 +31,19 @@ fn spot_line(definition: &Definition, out: &mut Out<'_>) -> Result<()> {
     }
 }
 
-fn footer(scan: &ScanSummary, notes: &[String], out: &mut Out<'_>) -> Result<()> {
+fn footer(scan: &ScanSummary, v2_covered: bool, notes: &[String], out: &mut Out<'_>) -> Result<()> {
     out.notes(notes)?;
-    out.line(format!("revision {} · evidence {EVIDENCE}", revision(scan)))
+    let evidence = if v2_covered { EVIDENCE_V2 } else { EVIDENCE };
+    out.line(format!("revision {} · evidence {evidence}", revision(scan)))
 }
 
 fn environment(answer: &Answer, out: &mut Out<'_>) -> Result<()> {
     match answer.binding {
         None => out.line("  depends on this file alone"),
+        Some(binding) if answer.resolver == Some(RESOLVER_RUST_NAV_V2) => out.line(format!(
+            "  unique syntactic candidate in this revision ({RESOLVER_RUST_NAV_V2_NAME} Avalanche; binding {}, not compiler-checked)",
+            &format!("{binding:x}")[..8]
+        )),
         Some(binding) => {
             out.line(format!(
                 "  relies on (binding {}):",
@@ -66,7 +72,12 @@ fn environment(answer: &Answer, out: &mut Out<'_>) -> Result<()> {
 /// The verdict of a definition question.
 pub fn definition(definition: &Definition, out: &mut Out<'_>) -> Result<()> {
     verdict(definition, out)?;
-    footer(&definition.scan, &definition.notes, out)
+    footer(
+        &definition.scan,
+        definition.v2_covered,
+        &definition.notes,
+        out,
+    )
 }
 
 fn verdict(definition: &Definition, out: &mut Out<'_>) -> Result<()> {
@@ -150,6 +161,9 @@ fn verdict(definition: &Definition, out: &mut Out<'_>) -> Result<()> {
 fn reason_text(reason: &str) -> &'static str {
     match reason {
         "method" => "a method call: binding it needs the receiver's type",
+        "method-ambiguous" => {
+            "a method call with competing syntactic candidates in this revision (rust-nav-v2)"
+        }
         "macro" => "inside a macro invocation, which is not expanded",
         "ambiguous" => "more than one declaration fits (two globs, or two items of one name)",
         "glob" => "may come in through a glob import from outside this revision",
@@ -179,7 +193,12 @@ pub fn references(references: &References, limit: usize, out: &mut Out<'_>) -> R
     let Some(declaration) = definition.declaration() else {
         verdict(definition, out)?;
         out.line("no references: the selection does not bind to one declaration")?;
-        return footer(&definition.scan, &definition.notes, out);
+        return footer(
+            &definition.scan,
+            definition.v2_covered,
+            &definition.notes,
+            out,
+        );
     };
     out.line(format!(
         "{} reference(s) to {} {}  {}",
@@ -231,5 +250,10 @@ pub fn references(references: &References, limit: usize, out: &mut Out<'_>) -> R
         spellings.join(" or "),
         references.units_in_scan
     ))?;
-    footer(&definition.scan, &definition.notes, out)
+    footer(
+        &definition.scan,
+        definition.v2_covered,
+        &definition.notes,
+        out,
+    )
 }
