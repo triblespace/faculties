@@ -316,15 +316,97 @@ mod tests {
     }
 
     #[test]
-    fn only_claude_opus_5_5_is_calibrated() {
+    fn an_unmeasured_model_keeps_the_conservative_default() {
         let claude = calibration("claude", Some("claude-opus-5-5"));
         assert_eq!((claude.chars_per_token, claude.n), (2.423, Some(138)));
-        let codex = calibration("codex", Some("gpt-5.5"));
+        for (provider, model) in [
+            ("codex", Some("gpt-5.5")),
+            ("agy", Some("gemini-3-pro")),
+            ("mistral", None),
+            ("claude", None),
+        ] {
+            let unmeasured = calibration(provider, model);
+            assert_eq!(
+                (unmeasured.chars_per_token, unmeasured.n),
+                (DEFAULT_CHARS_PER_TOKEN, None),
+                "{provider} {model:?}"
+            );
+            assert!(unmeasured.basis.contains("no calibration"));
+        }
+    }
+
+    #[test]
+    fn codex_and_its_unnamed_default_have_the_measured_ratio() {
+        // A declaration that names no model runs codex's own default, which
+        // was one of these two models wherever it was observed.
+        for model in [None, Some("gpt-6.3-astra"), Some("gpt-6.2-sol")] {
+            let codex = calibration("codex", model);
+            assert_eq!(
+                (codex.chars_per_token, codex.n),
+                (4.061, Some(12)),
+                "{model:?}"
+            );
+            assert!(codex.basis.contains("p5"), "{}", codex.basis);
+        }
+    }
+
+    #[test]
+    fn agy_and_its_unnamed_default_have_the_measured_ratio() {
+        for model in [None, Some("gemini-4-neon-high")] {
+            let agy = calibration("agy", model);
+            assert_eq!(
+                (agy.chars_per_token, agy.n),
+                (3.146, Some(406)),
+                "{model:?}"
+            );
+            assert!(agy.basis.contains("p5"), "{}", agy.basis);
+        }
+    }
+
+    #[test]
+    fn codex_and_agy_overheads_are_measured() {
+        let (codex, basis) = overhead("codex");
+        assert_eq!(codex, 16_300);
+        assert!(!basis.contains("assumed"), "{basis}");
+        let (agy, basis) = overhead("agy");
+        assert_eq!(agy, 16_900);
+        assert!(!basis.contains("assumed"), "{basis}");
+        assert_eq!(overhead("claude").0, CLAUDE_OVERHEAD_TOKENS);
         assert_eq!(
-            (codex.chars_per_token, codex.n),
-            (DEFAULT_CHARS_PER_TOKEN, None)
+            overhead("mistral"),
+            (DEFAULT_OVERHEAD_TOKENS, "assumed, not measured")
         );
-        assert!(codex.basis.contains("no calibration"));
+    }
+
+    /// A Codex wake of 15 Dec 2026, replayed through these functions: 50% of
+    /// a 272,000 token window, 356,601 characters of fixed sections and
+    /// 5,661 of preamble and brief, journal and Knowledge readings rendered
+    /// to their budgets. At the default ratio the estimate went over the aim
+    /// and the journal was cut far below the minimum; at the measured ratio
+    /// the journal gets the target's remainder and the work keeps its quarter.
+    #[test]
+    fn a_measured_codex_wake_keeps_its_journal_and_its_room_to_work() {
+        use crate::knowledge::recall::readings_allowance;
+        let (window, fixed, preamble) = (272_000, 356_601, 5_661);
+        let prompt = |budget: usize| fixed + preamble + budget + readings_allowance(budget);
+        let aim = aim_tokens(window);
+
+        let ratio = DEFAULT_CHARS_PER_TOKEN;
+        let budget = memory_budget(target_chars(50.0, window, ratio), fixed);
+        assert_eq!(budget, MIN_MEMORY_CHARS);
+        let estimate = estimate_tokens(prompt(budget), ratio, DEFAULT_OVERHEAD_TOKENS);
+        assert!(estimate > aim, "{estimate}");
+        let rendered = budget + readings_allowance(budget);
+        let cut = journal_budget(reduced_budget(rendered, estimate, aim, ratio));
+        assert!(cut < MIN_MEMORY_CHARS / 3, "{cut}");
+
+        let codex = calibration("codex", None);
+        let (overhead, _) = overhead("codex");
+        let budget = memory_budget(target_chars(50.0, window, codex.chars_per_token), fixed);
+        assert_eq!(budget, 195_695);
+        let estimate = estimate_tokens(prompt(budget), codex.chars_per_token, overhead);
+        assert!(estimate <= aim, "{estimate}");
+        assert!(window - estimate >= window / 4, "{estimate}");
     }
 
     #[test]

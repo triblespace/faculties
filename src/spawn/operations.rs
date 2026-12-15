@@ -11588,6 +11588,50 @@ mod tests {
     }
 
     #[test]
+    fn a_codex_launch_that_names_no_model_is_sized_at_the_codex_ratio() {
+        let f = fixture_rendering(filled(300_000));
+        let mut request = covered(&f, "Codex unnamed.", 50.0, Some(272_000));
+        request.provider = Provider::Codex;
+        let cover = f.spawn.run(&request).unwrap().cover.unwrap();
+        let calibration = cover.calibration.unwrap();
+        assert_eq!(
+            (calibration.chars_per_token, calibration.n),
+            (4.061, Some(12))
+        );
+        // 50% of 272,000 tokens at 4.061 characters per token.
+        assert_eq!(cover.target_chars, Some(552_296));
+        assert_eq!(cover.memory_budget, 252_296);
+        assert!(cover.reduction.is_none(), "{:?}", cover.reduction);
+        assert!(
+            cover.summary.contains("16300 tokens of harness overhead"),
+            "{}",
+            cover.summary
+        );
+    }
+
+    #[test]
+    fn an_agy_launch_is_sized_at_the_agy_ratio() {
+        let f = fixture_rendering(filled(300_000));
+        let mut request = covered(&f, "Agy sized.", 50.0, Some(512_000));
+        request.provider = Provider::Agy;
+        let cover = f.spawn.run(&request).unwrap().cover.unwrap();
+        let calibration = cover.calibration.unwrap();
+        assert_eq!(
+            (calibration.chars_per_token, calibration.n),
+            (3.146, Some(406))
+        );
+        // 50% of 512,000 tokens at 3.146 characters per token.
+        assert_eq!(cover.target_chars, Some(805_376));
+        assert_eq!(cover.memory_budget, 505_376);
+        assert!(cover.reduction.is_none(), "{:?}", cover.reduction);
+        assert!(
+            cover.summary.contains("16900 tokens of harness overhead"),
+            "{}",
+            cover.summary
+        );
+    }
+
+    #[test]
     fn a_stray_file_among_claude_projects_is_not_a_project() {
         // A copied .DS_Store beside the project directories once failed every
         // settle's session search with "Not a directory". A session that is in
