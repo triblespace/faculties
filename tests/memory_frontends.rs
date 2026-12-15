@@ -159,6 +159,7 @@ fn distinct_reader_writes_nothing_fetches_no_cold_root_and_names_what_it_cannot_
                 about_archive_message: None,
                 observed_at: BTreeSet::from([end_at]),
                 aliases: BTreeSet::new(),
+                corrects: None,
             })?;
             let warm = pile.commit(source, owner, fragment)?;
             let warm = Handle::<blobencodings::SimpleArchive>::from_hash(warm.data());

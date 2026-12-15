@@ -1254,6 +1254,7 @@ mod tests {
             about_archive_message: None,
             observed_at: BTreeSet::from([point(start + 2.0)]),
             aliases: BTreeSet::new(),
+            corrects: None,
         })
         .unwrap()
     }

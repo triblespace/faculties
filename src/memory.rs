@@ -89,6 +89,11 @@ pub struct ChunkDraft {
     /// told from real times and stay as they are.
     pub observed_at: BTreeSet<IntervalValue>,
     pub aliases: BTreeSet<Id>,
+    /// The original this chunk was written to correct
+    /// (`memory correct`), in its identity core: a replacement is never the
+    /// same chunk as an independent memory that says the same over the same
+    /// span, and a respan keeps it.
+    pub corrects: Option<Id>,
 }
 
 fn point_bounds(field: &str, value: IntervalValue) -> Result<i128> {
@@ -110,6 +115,7 @@ fn chunk_core(
     about_exec_result: Option<Id>,
     about_archive_message: Option<Id>,
     predecessors: &BTreeSet<Id>,
+    corrects: Option<Id>,
 ) -> Fragment {
     let summary = match content {
         ChunkContent::Text(handle) | ChunkContent::TextWithImage(handle, _) => Some(handle),
@@ -129,6 +135,7 @@ fn chunk_core(
         ctx::about_exec_result?: about_exec_result.as_ref(),
         ctx::about_archive_message?: about_archive_message.as_ref(),
         metadata::supersedes*: predecessors.iter(),
+        correction::of?: corrects.as_ref(),
     }
 }
 
@@ -250,6 +257,7 @@ pub fn chunk_fragment(draft: ChunkDraft) -> Result<(Fragment, Id)> {
             draft.about_exec_result,
             draft.about_archive_message,
             &BTreeSet::new(),
+            draft.corrects,
         ),
         &draft.observed_at,
         &draft.aliases,
@@ -547,6 +555,7 @@ mod tests {
             about_archive_message: None,
             observed_at: BTreeSet::from([point(30.0)]),
             aliases: BTreeSet::new(),
+            corrects: None,
         }
     }
 
@@ -562,6 +571,7 @@ mod tests {
                 None,
                 None,
                 &predecessors,
+                None,
             ),
             &BTreeSet::from([point(30.0)]),
             &BTreeSet::new(),
@@ -777,6 +787,7 @@ mod tests {
             about_archive_message: None,
             observed_at: BTreeSet::from([point(120.0)]),
             aliases: BTreeSet::new(),
+            corrects: None,
         })
         .unwrap();
         let (with_img_frag, with_img_id) = chunk_fragment(ChunkDraft {
@@ -792,6 +803,7 @@ mod tests {
             about_archive_message: None,
             observed_at: BTreeSet::from([point(120.0)]),
             aliases: BTreeSet::new(),
+            corrects: None,
         })
         .unwrap();
         assert_ne!(

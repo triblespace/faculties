@@ -208,48 +208,48 @@ pub struct Corrections {
     pub conflicts: Vec<(Id, Vec<Id>)>,
 }
 
-/// Read the correction register: for every original a record names, the
-/// heads (records no later record of the same original follows) decide what
-/// stands. The original, and every chunk any record of it presents, stand
-/// aside unless a head presents them; so does every respan of what stands
-/// aside, so moving a withdrawn memory in time cannot bring it back. Nothing
-/// is chosen by clock, length or id: concurrent heads all stand, and are
-/// named in `conflicts`.
+/// Read the correction register. A register belongs to a memory, so it is
+/// keyed on the memory's respan root: a record naming any of its coordinates
+/// joins the same register. For each, the heads (records no later record of
+/// the same register follows) decide what stands. The memory, and every
+/// chunk any of its records presents, stand aside unless a head presents
+/// them; so does every respan of what stands aside, so moving a withdrawn
+/// memory in time cannot bring it back. Nothing is chosen by clock, length
+/// or id: concurrent heads all stand, and are named in `conflicts`.
 pub fn corrections<P: TriblePattern>(space: &P) -> Corrections {
-    let originals: BTreeSet<Id> = find!(
-        of: Id,
-        pattern!(space, [{ _?record @ metadata::tag: &KIND_CORRECTION, correction::of: ?of }])
-    )
-    .collect();
     let mut register = Corrections::default();
-    if originals.is_empty() {
+    let records = correction_records(space);
+    if records.is_empty() {
         return register;
     }
+    let pairs = respan_pairs(space);
+    let registers = registers(&pairs, &records);
     let presented = |record: Id| -> BTreeSet<Id> {
         find!(chunk: Id, pattern!(space, [{ record @ correction::presents: ?chunk }])).collect()
     };
     let mut shown = BTreeSet::new();
-    for &of in &originals {
-        register.aside.insert(of);
-        let records: BTreeSet<Id> = find!(
-            record: Id,
-            pattern!(space, [{ ?record @ metadata::tag: &KIND_CORRECTION, correction::of: of }])
-        )
-        .collect();
-        for &record in &records {
-            register.aside.extend(presented(record));
+    for (root, members) in &registers {
+        register.aside.insert(*root);
+        for &record in members {
+            for chunk in presented(record) {
+                register.aside.insert(respan_root_in(&pairs, chunk));
+            }
         }
-        let heads = correction_heads(space, of);
+        let heads = register_heads(space, members);
         for &head in &heads {
-            shown.extend(presented(head));
+            for chunk in presented(head) {
+                shown.insert(respan_root_in(&pairs, chunk));
+            }
         }
         if heads.len() > 1 {
-            register.conflicts.push((of, heads.into_iter().collect()));
+            register
+                .conflicts
+                .push((*root, heads.into_iter().collect()));
         }
     }
     register.aside.retain(|chunk| !shown.contains(chunk));
+    register.conflicts.sort();
     // A respan is the same memory over other coordinates.
-    let pairs = respan_pairs(space);
     let mut frontier: Vec<Id> = register.aside.iter().copied().collect();
     while let Some(older) = frontier.pop() {
         for &(newer, _) in pairs.iter().filter(|(_, o)| *o == older) {
@@ -261,24 +261,71 @@ pub fn corrections<P: TriblePattern>(space: &P) -> Corrections {
     register
 }
 
-/// The records of `of`'s correction register that no later record of it
-/// follows: what recall presents for it now. Empty when it was never corrected.
+/// The heads of the register `of` belongs to (its respan root's): what
+/// recall presents for that memory now. Empty when it was never corrected.
 pub fn correction_heads<P: TriblePattern>(space: &P, of: Id) -> BTreeSet<Id> {
-    let records: BTreeSet<Id> = find!(
-        record: Id,
-        pattern!(space, [{ ?record @ metadata::tag: &KIND_CORRECTION, correction::of: of }])
+    let pairs = respan_pairs(space);
+    let root = respan_root_in(&pairs, of);
+    let records = correction_records(space);
+    registers(&pairs, &records)
+        .get(&root)
+        .map(|members| register_heads(space, members))
+        .unwrap_or_default()
+}
+
+/// Every correction record and the original it names.
+fn correction_records<P: TriblePattern>(space: &P) -> Vec<(Id, Id)> {
+    find!(
+        (record: Id, of: Id),
+        pattern!(space, [{ ?record @ metadata::tag: &KIND_CORRECTION, correction::of: ?of }])
     )
-    .collect();
-    let followed: BTreeSet<Id> = find!(
-        earlier: Id,
-        pattern!(space, [{
-            _?later @ metadata::tag: &KIND_CORRECTION,
-            correction::of: of,
-            correction::after: ?earlier,
-        }])
-    )
-    .collect();
-    records.difference(&followed).copied().collect()
+    .collect()
+}
+
+/// The records grouped by the respan root of the original they name.
+fn registers(pairs: &[(Id, Id)], records: &[(Id, Id)]) -> HashMap<Id, BTreeSet<Id>> {
+    let mut registers: HashMap<Id, BTreeSet<Id>> = HashMap::new();
+    for &(record, of) in records {
+        registers
+            .entry(respan_root_in(pairs, of))
+            .or_default()
+            .insert(record);
+    }
+    registers
+}
+
+/// The members of one register that no other member follows.
+fn register_heads<P: TriblePattern>(space: &P, members: &BTreeSet<Id>) -> BTreeSet<Id> {
+    let followed: BTreeSet<Id> = members
+        .iter()
+        .flat_map(|&record| {
+            find!(earlier: Id, pattern!(space, [{ record @ correction::after: ?earlier }]))
+                .collect::<Vec<_>>()
+        })
+        .filter(|earlier| members.contains(earlier))
+        .collect();
+    members.difference(&followed).copied().collect()
+}
+
+/// The memory `id` is, before any respan moved it: follow identical-text
+/// respans back to a chunk that respans nothing (the least, if a merge
+/// left two).
+pub fn respan_root<P: TriblePattern>(space: &P, id: Id) -> Id {
+    respan_root_in(&respan_pairs(space), id)
+}
+
+fn respan_root_in(pairs: &[(Id, Id)], id: Id) -> Id {
+    let mut root = id;
+    let mut seen = BTreeSet::from([id]);
+    while let Some(&(_, older)) = pairs
+        .iter()
+        .filter(|(newer, older)| *newer == root && !seen.contains(older))
+        .min_by_key(|(_, older)| *older)
+    {
+        seen.insert(older);
+        root = older;
+    }
+    root
 }
 
 /// What a chunk says: its text, or its picture when it has no text. A respan
@@ -2465,6 +2512,7 @@ mod recollection_tests {
                 about_archive_message: None,
                 observed_at: BTreeSet::new(),
                 aliases: BTreeSet::new(),
+                corrects: None,
             })
             .unwrap();
             ids.push(id);
@@ -2548,6 +2596,7 @@ mod recollection_tests {
                     about_archive_message: None,
                     observed_at: BTreeSet::from([point(observed)]),
                     aliases: BTreeSet::new(),
+                    corrects: None,
                 })
                 .unwrap();
                 let (chunk_facts, chunk_blobs) = fragment.into_facts_and_blobs();
@@ -2636,6 +2685,7 @@ mod recollection_tests {
                 about_archive_message: None,
                 observed_at: BTreeSet::from([point(end)]),
                 aliases: BTreeSet::new(),
+                corrects: None,
             })
             .unwrap();
             let (chunk_facts, chunk_blobs) = fragment.into_facts_and_blobs();
@@ -2715,6 +2765,7 @@ mod recall_lookup_tests {
                 about_archive_message: None,
                 observed_at: BTreeSet::from([at(*end)]),
                 aliases: BTreeSet::new(),
+                corrects: None,
             })
             .unwrap();
             let (chunk_facts, chunk_blobs) = fragment.into_facts_and_blobs();
@@ -2915,6 +2966,7 @@ mod recall_lookup_tests {
             about_archive_message: None,
             observed_at: BTreeSet::from([point(1060.0)]),
             aliases: BTreeSet::new(),
+            corrects: None,
         })
         .unwrap();
         let model_a = Id::new([0xAA; 16]).unwrap();
@@ -3036,6 +3088,7 @@ mod recall_lookup_tests {
             about_archive_message: None,
             observed_at: BTreeSet::from([point(160.0)]),
             aliases: BTreeSet::new(),
+            corrects: None,
         })
         .unwrap();
         let (unsel_imp, _) = visual_impression_fragment(VisualImpressionDraft {

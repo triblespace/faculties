@@ -9003,6 +9003,7 @@ mod tests {
                     about_archive_message: None,
                     observed_at: Default::default(),
                     aliases: Default::default(),
+                    corrects: None,
                 })
                 .unwrap();
                 journal += chunk;
@@ -9524,6 +9525,7 @@ mod tests {
                 about_archive_message: None,
                 observed_at: Default::default(),
                 aliases: Default::default(),
+                corrects: None,
             })
             .unwrap();
             pile.commit(memory.source, &fixture.signer, chunk).unwrap();

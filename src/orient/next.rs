@@ -606,6 +606,7 @@ mod tests {
                     about_archive_message: None,
                     observed_at: Default::default(),
                     aliases: Default::default(),
+                    corrects: None,
                 })?;
                 store.commit(memory.source, signer, chunk)?;
                 Ok(())

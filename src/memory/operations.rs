@@ -296,7 +296,9 @@ impl Memory {
                 .context("resolve the correction's writer")?;
             let loaded = storage.load()?;
             let space = &loaded.memory.facts;
-            let named = resolve_chunk_id(&loaded, selector)?;
+            // A register belongs to a memory, whatever coordinates it was
+            // named at: its respan root. A replacement names its original.
+            let named = crate::memory_cover::respan_root(space, resolve_chunk_id(&loaded, selector)?);
             let originals: BTreeSet<Id> = find!(
                 of: Id,
                 pattern!(space, [{
@@ -305,6 +307,7 @@ impl Memory {
                     crate::schemas::memory::correction::of: ?of,
                 }])
             )
+            .map(|of| crate::memory_cover::respan_root(space, of))
             .filter(|of| *of != named)
             .collect();
             let of = match originals.len() {
@@ -340,10 +343,8 @@ impl Memory {
                         about_archive_message: None,
                         observed_at: BTreeSet::from([clock::point(clock::now()?)?]),
                         aliases: BTreeSet::new(),
+                        corrects: Some(of),
                     })?;
-                    if id == standing {
-                        bail!("the correction says what {of:x} says, over the same span");
-                    }
                     fragment += chunk;
                     if let Some(author) = author {
                         fragment += memory_model::author_fragment(id, author);
@@ -1450,6 +1451,14 @@ fn respan_fragment(
         about_archive_message: chunk_about_archive_message(space, old),
         observed_at: BTreeSet::new(),
         aliases: BTreeSet::new(),
+        corrects: find!(
+            of: Id,
+            pattern!(space, [{
+                old @ metadata::tag: &crate::schemas::memory::KIND_CHUNK_ID,
+                crate::schemas::memory::correction::of: ?of,
+            }])
+        )
+        .min(),
     })?;
     if moved == old {
         bail!(
@@ -1789,6 +1798,7 @@ fn publish_text_chunk(
         about_archive_message: None,
         observed_at: BTreeSet::from([observed_at]),
         aliases: BTreeSet::new(),
+        corrects: None,
     })?;
     let fragment = match author {
         Some(author) => fragment + memory_model::author_fragment(chunk_id, author),
@@ -1835,6 +1845,7 @@ fn create_image_chunk(
         about_archive_message: None,
         observed_at: BTreeSet::from([observed_at]),
         aliases: BTreeSet::new(),
+        corrects: None,
     })?;
     storage.publish_memory(fragment)?;
     Ok(chunk_id)
@@ -3614,6 +3625,127 @@ mod tests {
             .is_err());
     }
 
+    /// A register belongs to the memory, not to one of its coordinates: a
+    /// correction named through a respan (the id recall shows) and one named
+    /// through the id it was first written under are one register.
+    #[test]
+    fn a_correction_named_through_a_respan_joins_the_originals_register() {
+        let pile = TestPile::new();
+        let memory = Memory::with_storage(pile.storage.clone());
+        let range = |text: &str| parse_time_range(text).unwrap();
+        let context = || memory.context(&CoverOpts::plain(100_000)).unwrap().text;
+        let original = memory
+            .create(
+                "a scene composed awake about a lighthouse",
+                Some(range("2026-12-15T03:21:00..2026-12-15T03:23:00")),
+                &[],
+            )
+            .unwrap();
+        let shown = memory
+            .respan(
+                &format!("{:x}", original.id),
+                range("2026-12-15T03:20:00..2026-12-15T03:24:00"),
+            )
+            .unwrap()
+            .memory;
+        let withdrawn = memory
+            .correct(&format!("{:x}", shown.id), CorrectionAction::Withdraw, None)
+            .unwrap();
+        assert_eq!(
+            withdrawn.of, original.id,
+            "one register, keyed on the memory"
+        );
+        assert!(!context().contains("a lighthouse"));
+        let restored = memory
+            .correct(
+                &format!("{:x}", original.id),
+                CorrectionAction::Restore,
+                None,
+            )
+            .unwrap();
+        assert_eq!(restored.after, vec![withdrawn.record]);
+        assert!(context().contains("a lighthouse"));
+        let corrected = memory
+            .correct(
+                &format!("{:x}", original.id),
+                CorrectionAction::Replace("I wrote an imagined scene that night"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(corrected.after, vec![restored.record]);
+        let loaded = pile.storage().load().unwrap();
+        assert!(crate::memory_cover::corrections(&loaded.memory.facts)
+            .conflicts
+            .is_empty());
+        // The replacement sits where recall shows the memory now.
+        let replacement = corrected.replacement.unwrap();
+        assert_eq!(
+            (replacement.start, replacement.end),
+            (shown.start, shown.end)
+        );
+    }
+
+    /// A replacement is a correction of its original, by identity: it can
+    /// never be the same chunk as an independent memory that happens to say
+    /// the same over the same span, before or after, and a respan keeps that.
+    #[test]
+    fn a_replacement_never_shares_an_id_with_an_independent_memory() {
+        let pile = TestPile::new();
+        let memory = Memory::with_storage(pile.storage.clone());
+        let at = parse_time_range("2026-12-15T03:21:00..2026-12-15T03:23:00").unwrap();
+        let context = || memory.context(&CoverOpts::plain(100_000)).unwrap().text;
+        let scene = memory
+            .create("a scene composed awake about a lighthouse", Some(at), &[])
+            .unwrap();
+        let factual = memory
+            .create("what actually happened that evening", Some(at), &[])
+            .unwrap();
+        let corrected = memory
+            .correct(
+                &format!("{:x}", scene.id),
+                CorrectionAction::Replace("what actually happened that evening"),
+                None,
+            )
+            .unwrap();
+        let replacement = corrected.replacement.unwrap();
+        assert_ne!(replacement.id, factual.id);
+        memory
+            .correct(&format!("{:x}", scene.id), CorrectionAction::Withdraw, None)
+            .unwrap();
+        assert!(
+            context().contains("what actually happened that evening"),
+            "the independent memory stands"
+        );
+        assert!(memory
+            .correct(
+                &format!("{:x}", factual.id),
+                CorrectionAction::Restore,
+                None
+            )
+            .is_err());
+
+        // Moved in time, the replacement is still a correction of the scene.
+        let later = parse_time_range("2026-12-15T04:00:00..2026-12-15T04:05:00").unwrap();
+        let moved = memory
+            .respan(&format!("{:x}", replacement.id), later)
+            .unwrap()
+            .memory;
+        let independent = memory
+            .create("what actually happened that evening", Some(later), &[])
+            .unwrap();
+        assert_ne!(moved.id, independent.id);
+        let loaded = pile.storage().load().unwrap();
+        let moved_id = moved.id;
+        let of: Vec<Id> = find!(
+            of: Id,
+            pattern!(&loaded.memory.facts, [{
+                moved_id @ crate::schemas::memory::correction::of: ?of
+            }])
+        )
+        .collect();
+        assert_eq!(of, vec![scene.id]);
+    }
+
     /// A tag is only a tag: tagged memories, and memories written with the
     /// retired lens, sit in the timeline and the recollection like any other.
     /// The migration then tags the lens memory under its own id, append-only,
@@ -3892,6 +4024,7 @@ mod tests {
                 about_archive_message: None,
                 observed_at: BTreeSet::from([end]),
                 aliases: BTreeSet::new(),
+                corrects: None,
             })
             .unwrap();
             id
@@ -4015,6 +4148,7 @@ mod tests {
             about_archive_message: None,
             observed_at: BTreeSet::from([point(end)]),
             aliases: BTreeSet::new(),
+            corrects: None,
         }
     }
 
