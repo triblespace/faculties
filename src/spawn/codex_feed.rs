@@ -196,6 +196,11 @@ impl ReportReader {
                     self.turns.window = Some(window);
                 }
             }
+            // Newer app-servers report compaction as an item. Keep the
+            // completion even when the next usage update is small again.
+            Some("item/completed") if p["item"]["type"] == "contextCompaction" => {
+                self.turns.compacted = true;
+            }
             Some("thread/compacted") => self.turns.compacted = true,
             _ => {}
         }
