@@ -6166,6 +6166,29 @@ struct WaitSelection {
     task: tokio::task::JoinHandle<Result<OrientObservation>>,
 }
 
+impl WaitSelection {
+    fn start(
+        snapshot: FacultySnapshot,
+        sources: &OrientSources,
+        parent: Option<triblespace::core::repo::async_store::AcquiringReadControl>,
+    ) -> Self {
+        use triblespace::core::repo::async_store::AcquiringReadControl;
+        // The wait already races the frame against its absolute deadline.
+        // If the worker races that same timer, it can fail a descriptor read
+        // just before the owner cancels and joins it, turning a quiet timeout
+        // into a failed settlement. Keep cancellation shared across both.
+        let control = match parent {
+            Some(control) => control.without_deadline(),
+            None => AcquiringReadControl::new(None),
+        };
+        Self {
+            task: start_observation(snapshot.clone(), sources, true, Some(control.clone())),
+            snapshot,
+            control,
+        }
+    }
+}
+
 /// Test equipment: tells the test each time a selection starts, and holds the
 /// first one started after [`SelectionHold::arm`] until the test releases it.
 /// Its snapshot is already fixed when it is held, so a test can commit to the
@@ -6308,16 +6331,8 @@ async fn load_wait_frame(
 ) -> Result<WaitFrameLoad> {
     // The observation and polling baseline are the same immutable prefix.
     // Later selected-payload acquisition cannot swallow a concurrent append.
-    let selected = selection.get_or_insert_with(|| {
-        let control = pile.read_control().unwrap_or_else(|| {
-            triblespace::core::repo::async_store::AcquiringReadControl::new(None)
-        });
-        WaitSelection {
-            snapshot: snapshot.clone(),
-            task: start_observation(snapshot.clone(), sources, true, Some(control.clone())),
-            control,
-        }
-    });
+    let selected = selection
+        .get_or_insert_with(|| WaitSelection::start(snapshot, sources, pile.read_control()));
     let result = (&mut selected.task)
         .await
         .context("join frozen Orient wait selection");
@@ -10955,6 +10970,32 @@ mod tests {
                 { metadata::tag: &id(124) }
             ])));
             assert!(!watermark.contains_blob(handle).unwrap());
+        });
+    }
+
+    #[test]
+    fn wait_selection_shares_cancellation_but_not_the_outer_timer() {
+        use triblespace::core::repo::async_store::AcquiringReadControl;
+        runtime().unwrap().block_on(async {
+            let fixture = TestPile::new();
+            let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, true)
+                .await
+                .unwrap();
+            let snapshot = pile.snapshot().unwrap();
+            // The timer is ready, but the owner has not polled it yet. A
+            // descriptor fetch finishing first must still settle cleanly.
+            let parent = AcquiringReadControl::new(Some(Instant::now()));
+            let selected = WaitSelection::start(snapshot.clone(), &sources, Some(parent.clone()));
+            let result = selected.task.await.unwrap().map(|_| ());
+            finish_wait_selection(Ok(()), result).unwrap();
+            assert!(next::is_deadline(&parent.check().unwrap_err().into()));
+
+            parent.cancel();
+            let selected = WaitSelection::start(snapshot, &sources, Some(parent));
+            let error = selected.task.await.unwrap().err().expect("cancelled read");
+            assert!(next::is_cancelled(&error), "{error:#}");
+            pile.close().unwrap();
         });
     }
 
