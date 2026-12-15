@@ -281,7 +281,14 @@ impl Spawn {
             .provider
             .iter()
             .any(|provider| provider == Provider::Mistral.name());
-        Handoff::new(&self.launch.state_dir, name).close(run)?;
+        let handoff = Handoff::new(&self.launch.state_dir, name);
+        handoff.close(run)?;
+        if matches!(exit, ChildExit::Exited { .. }) && context.provider == [Provider::Claude.name()]
+        {
+            if let Some(projects) = &self.launch.claude_projects {
+                handoff.finish_claude(run, projects, &claude_session_for(run))?;
+            }
+        }
         if let ChildExit::NotStarted { error } = &exit {
             use std::io::Write as _;
             let note = format!("zooid: the node could not start run {run:x}: {error}\n");

@@ -947,3 +947,71 @@ fn a_context_started_for_a_lost_run_and_lost_before_its_first_turn_stays_down() 
         }
     }
 }
+
+/// A quota refusal can be the last line before the next provider replaces
+/// the Claude reader. That provider must not need a Claude transcript.
+#[test]
+fn reaped_claude_leaves_the_offer_verdict_for_a_different_provider() {
+    use crate::spawn::handoff::{delivery_line, Evidence};
+    for (ending, expected) in [
+        ("quota", "retry"),
+        ("retry", "accepted"),
+        ("other", "held"),
+        ("unrelated", "held"),
+        ("lost", "held"),
+        ("torn", "held"),
+    ] {
+        let f = fixture();
+        let node = node(&f, Path::new("/unused"));
+        let name = "claude-quota";
+        let mut req = named(&f, "Read my news.", name, true);
+        req.provider = Provider::Claude;
+        let run = committed(&node, &LaunchRequest::Run(req)).run;
+        let session = claude_session_for(run);
+        let offer = Offer {
+            conversation: session.clone(),
+            ..offer_of(run)
+        };
+        let handoff = Handoff::new(&node.launch.state_dir, name);
+        handoff.open(run, 0).unwrap();
+        handoff.deliver(offer.clone()).unwrap();
+        assert!(handoff.steer_from(run, 0, |_| Ok(())).unwrap());
+        let project = f.directory.path().join("claude-projects/-lane");
+        std::fs::create_dir_all(&project).unwrap();
+        let path = project.join(format!("{session}.jsonl"));
+        let user = serde_json::json!({"type":"user","uuid":"u","sessionId":session,
+            "message":{"role":"user","content":delivery_line(offer.delivery)}});
+        let refusal = serde_json::json!({"type":"assistant","uuid":"a","parentUuid":if ending == "unrelated" {"v"} else {"u"},"sessionId":session,
+            "isApiErrorMessage":true,"apiError":if ending=="other" {"unknown"} else {"usage_limit_reached"},
+            "message":{"role":"assistant","content":[]}});
+        let mut transcript = format!("{user}\n{refusal}\n");
+        if ending == "retry" {
+            transcript.push_str(
+                "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[]}}\n",
+            );
+        } else if ending == "torn" {
+            transcript.push_str("{\"type\":\"assistant\"");
+        }
+        std::fs::write(&path, transcript).unwrap();
+        let exit = if ending == "lost" {
+            ChildExit::Lost
+        } else {
+            ChildExit::Exited {
+                code: Some(1),
+                signal: None,
+            }
+        };
+        node.finish(name, run, exit).unwrap();
+        handoff.open(byte_id(42), 0).unwrap();
+        let status = handoff
+            .lookup_by(offer.binding, offer.delivery, true, |_| {
+                Ok(Evidence::Nothing)
+            })
+            .unwrap();
+        match expected {
+            "retry" => assert_eq!(status, Answer::NotSubmitted),
+            "accepted" => assert!(matches!(status, Answer::Accepted { .. })),
+            _ => assert_eq!(status, Answer::Held),
+        }
+    }
+}

@@ -423,7 +423,10 @@ pub fn presented(transcript: &Path, from: u64, nonce: &str) -> Result<bool> {
 /// [`presented`], and where: the byte at which the line that presented
 /// `nonce` starts, once an answer follows it.
 pub fn presented_at(transcript: &Path, from: u64, nonce: &str) -> Result<Option<u64>> {
-    scan(transcript, from, nonce, true)
+    Ok(match scan(transcript, from, nonce, false)? {
+        Some(Delivery::Answered(at)) => Some(at),
+        _ => None,
+    })
 }
 
 /// Whether the transcript, from byte `from` on, shows `nonce` taken in: the
@@ -432,12 +435,23 @@ pub fn presented_at(transcript: &Path, from: u64, nonce: &str) -> Result<Option<
 /// `queue-operation` receipt) is not: the turn whose result follows the
 /// write says nothing of it, and it is the next turn.
 pub fn taken_in(transcript: &Path, from: u64, nonce: &str) -> Result<bool> {
-    Ok(scan(transcript, from, nonce, false)?.is_some())
+    Ok(scan(transcript, from, nonce, true)?.is_some())
 }
 
-/// The line from byte `from` on that gives `nonce` to the model, and, if
-/// `answered`, only once a main-thread answer follows it.
-fn scan(transcript: &Path, from: u64, nonce: &str, answered: bool) -> Result<Option<u64>> {
+pub(super) enum Delivery {
+    Taken,
+    Answered(u64),
+    QuotaRefused,
+}
+
+/// Stop at ingress for the live feeder. A rejection is provisional until
+/// the process has exited: a subsequent successful retry wins.
+pub(super) fn scan(
+    transcript: &Path,
+    from: u64,
+    nonce: &str,
+    ingress_only: bool,
+) -> Result<Option<Delivery>> {
     let mut file = match std::fs::File::open(transcript) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -449,24 +463,33 @@ fn scan(transcript: &Path, from: u64, nonce: &str, answered: bool) -> Result<Opt
         .read_to_string(&mut text)
         .with_context(|| format!("read {}", transcript.display()))?;
     let mut seen = None;
+    let mut ingress = None;
+    let mut refused = false;
+    let mut complete = text.ends_with('\n');
     // Only whole lines: the last one may still be written.
     let whole = text.rfind('\n').map_or("", |end| &text[..end]);
     let mut at = from;
     for line in whole.split('\n') {
         let start = at;
         at += line.len() as u64 + 1;
-        if !line.contains(if seen.is_some() { "assistant" } else { nonce }) {
+        if seen.is_none() && !line.contains(nonce) {
             continue;
         }
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            complete = false;
             continue;
         };
         if value["isSidechain"] == true {
             continue;
         }
         if seen.is_some() {
-            if value["type"] == "assistant" && value["isApiErrorMessage"] != true {
-                return Ok(seen);
+            if value["type"] == "assistant" {
+                if value["isApiErrorMessage"] != true {
+                    return Ok(seen.map(Delivery::Answered));
+                }
+                refused = value["apiError"] == "usage_limit_reached"
+                    && ingress.is_some()
+                    && value["parentUuid"].as_str() == ingress.as_deref();
             }
         } else {
             let holds = match value["type"].as_str() {
@@ -481,12 +504,18 @@ fn scan(transcript: &Path, from: u64, nonce: &str, answered: bool) -> Result<Opt
                 _ => false,
             };
             seen = holds.then_some(start);
-            if holds && !answered {
-                return Ok(seen);
+            if holds {
+                if ingress_only {
+                    return Ok(Some(Delivery::Taken));
+                }
+                ingress = value["uuid"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
             }
         }
     }
-    Ok(None)
+    Ok((complete && refused).then_some(Delivery::QuotaRefused))
 }
 
 /// The transcript of Claude session `session` among `projects` (a
