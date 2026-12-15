@@ -13,16 +13,15 @@
 //! 2. `field_type` — struct field access type propagation (`base.field`),
 //! 3. `unwrap` — `Option`/`Result` inner type propagation (`?`, `.unwrap()`, `.expect()`, `.context()`, `if let Some/Ok`),
 //! 4. `iter_elem` — iterator element type propagation (`for x in coll`, `.iter()`, `.into_iter()`),
-//! 5. `method_resolve` — `(canonical_recv_type, method_name)` -> in-revision `impl` method declaration,
+//! 5. `method_resolve` — `(canonical_recv_type, call_kind:method/arity)` -> in-revision `impl` method declaration,
 //! 6. `method_ret` — return-type propagation across chained method calls (`a.b().c()`).
 //!
-//! Epistemic boundary: a unique in-revision candidate (`k == 1`, exact arity
-//! match on canonical resolved receiver identity) is a syntactic candidate
-//! within this resolver's scope, NOT compiler-checked `rustc` dispatch (`cfg`,
-//! macro expansion, trait-bound generic inference, and external impls are
-//! outside the model). Competing candidates (`k >= 2`) yield
-//! [`MethodOutcome::Ambiguous`]; `k == 0`, unresolvable receiver identities,
-//! or wrong-arity calls stay [`MethodOutcome::Unresolved`].
+//! Each derived positive candidate carries its exact causal [`Prov`] (every
+//! participating AST file plus every cross-file [`Dep`] read through
+//! [`Resolver`]), so storage can key `v2` bindings monotonically by what they
+//! depend on rather than by scan. Readers count distinct satisfied target
+//! declarations on a `v2`-covered scan (`1` = unique syntactic candidate,
+//! `>= 2` = `method-ambiguous`, `0` = unresolved `method`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -41,7 +40,7 @@ use triblespace::core::trible::{Trible, TribleSet};
 use triblespace::macros::id_hex;
 use triblespace::prelude::*;
 
-use super::resolve::{site_of, Parsed, Resolver, Role, Site, Target};
+use super::resolve::{site_of, Dep, Parsed, Resolver, Role, Site, Target};
 
 /// Ephemeral Avalanche attribute IDs for intra-ingest method-call resolution.
 /// All 17 minted with `trible genid` on 2026-12-15.
@@ -63,6 +62,42 @@ const ATTR_METHOD_NAME: Id = id_hex!("9930FC47B9347B9621D308F03838FE97");
 const ATTR_METHOD_RET: Id = id_hex!("9FBD3E044CCE5237D99F820E46640D90");
 const ATTR_RESOLVES_TO: Id = id_hex!("38BF990A00AC3851DDAEC09C15B39D61");
 
+/// Causal provenance of one positive `rust-nav-v2` derivation.
+///
+/// - `units`: repo-relative paths of other files whose AST declarations
+///   (impl blocks, intermediate `method_ret` impls, struct fields, free-fn
+///   returns, type aliases) participated in the derivation.
+/// - `deps`: cross-file [`Dep`]s (`Name`, `Present`, `Absent`) read through
+///   [`Resolver`] while resolving type/function paths along the derivation.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Prov {
+    pub units: BTreeSet<String>,
+    pub deps: BTreeSet<Dep>,
+}
+
+impl Prov {
+    fn merge(&mut self, other: &Prov) {
+        self.units.extend(other.units.iter().cloned());
+        self.deps.extend(other.deps.iter().cloned());
+    }
+
+    /// Normalize provenance relative to the caller's own file:
+    /// - The caller's unit is already pinned by the occurrence entity's core.
+    /// - Any `Dep::Name` or `Dep::Present` on a file already pinned by exact
+    ///   unit bytes (`caller_path` or `self.units`) is redundant and dropped;
+    ///   `Dep::Absent` is always retained.
+    fn normalize_for_caller(&mut self, caller_path: &str) {
+        self.units.remove(caller_path);
+        let pinned_units = &self.units;
+        self.deps.retain(|dep| match dep {
+            Dep::Absent(_) => true,
+            Dep::Name { path, .. } | Dep::Present(path) => {
+                path != caller_path && !pinned_units.contains(path)
+            }
+        });
+    }
+}
+
 /// One inherent or trait `impl` method definition discovered in a scan.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MethodDef {
@@ -81,18 +116,17 @@ pub struct MethodDef {
     pub has_self: bool,
     pub arg_arity: usize,
     pub(crate) ret_type: Option<TypeRef>,
+    pub(crate) self_prov: Prov,
+    pub(crate) ret_prov: Prov,
 }
 
-/// Resolution outcome for one `.method(...)` call site in this revision.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MethodOutcome {
-    /// Exactly one in-revision `MethodDef` matched (index into [`MethodResolution::defs`]).
-    Unique(usize),
-    /// Two or more competing in-revision `MethodDef`s matched.
-    Ambiguous,
-    /// Zero in-revision candidates matched (receiver type unknown/external,
-    /// qualified receiver mismatch, wrong arity, or no matching method definition).
-    Unresolved,
+/// One positive in-revision candidate derived for a `.method(...)` call site.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MethodCandidate {
+    /// Index into [`MethodResolution::defs`].
+    pub def_idx: usize,
+    /// Exact causal dependencies required for this candidate to hold in a scan.
+    pub prov: Prov,
 }
 
 /// One `.method(...)` call site evaluated by the v2 Avalanche pass.
@@ -101,7 +135,9 @@ pub struct MethodCallResolution {
     pub path: String,
     pub method_name: String,
     pub site: Site,
-    pub outcome: MethodOutcome,
+    /// All derived positive candidates (0 = unresolved, 1 = unique syntactic
+    /// candidate, >= 2 = competing / ambiguous).
+    pub candidates: Vec<MethodCandidate>,
 }
 
 /// Complete output of running the 6 deterministic Avalanche method rules over
@@ -124,6 +160,12 @@ pub(crate) struct TypeRef {
     head: String,
     inner_ok: Option<String>,
     inner_elem: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct AliasEntry {
+    ty: TypeRef,
+    prov: Prov,
 }
 
 #[derive(Default)]
@@ -159,47 +201,127 @@ fn last_segment_ident(path: &syn::Path) -> Option<String> {
     path.segments.last().map(|s| s.ident.to_string())
 }
 
-/// Resolve a `syn::Type` strictly within `(file, module)` via [`Resolver`].
-///
-/// - Follows canonical in-revision `type` aliases (`aliases` keyed by canonical
-///   `"{file}::{module}::{declared}"`, never by bare name) with a depth cap.
-/// - Unwraps std/transparent smart pointers (`Box`/`Arc`/`Rc`/etc.) ONLY when
-///   `resolver` does not resolve the outer path to an in-revision type.
-/// - Unwraps `Option`/`Result` (`inner_ok`) and `Vec`/slices/iterators
-///   (`inner_elem`) ONLY when their inner type itself resolves to an in-revision
-///   type.
-/// - Returns `None` whenever the receiver's canonical in-revision identity
-///   cannot be established (preventing cross-module short-name collisions).
+fn follow_alias_chain(
+    start_key: &str,
+    aliases: &HashMap<String, AliasEntry>,
+    prov: &mut Prov,
+) -> Option<TypeRef> {
+    let mut key = start_key.to_owned();
+    let mut followed = false;
+    let mut depth = 0usize;
+    while depth < 8 {
+        if let Some(entry) = aliases.get(&key) {
+            followed = true;
+            prov.merge(&entry.prov);
+            if entry.ty.inner_ok.is_some() || entry.ty.inner_elem.is_some() {
+                return Some(entry.ty.clone());
+            }
+            if entry.ty.head == key {
+                break;
+            }
+            key = entry.ty.head.clone();
+            depth += 1;
+        } else {
+            break;
+        }
+    }
+    if followed {
+        Some(TypeRef {
+            head: key,
+            inner_ok: None,
+            inner_elem: None,
+        })
+    } else {
+        None
+    }
+}
+
+/// Resolve a `syn::Type` strictly within `(file, module)` via [`Resolver`],
+/// returning both the canonical [`TypeRef`] and every AST file + [`Dep`] it
+/// relied on.
 fn resolve_type(
     ty: &Type,
     file: &str,
     module: &[String],
-    self_ty_key: Option<&str>,
-    aliases: &HashMap<String, TypeRef>,
+    self_ty: Option<(&str, &Prov)>,
+    aliases: &HashMap<String, AliasEntry>,
+    allow_unresolved_alias_target: bool,
     resolver: &mut Resolver<'_>,
-) -> Option<TypeRef> {
+) -> Option<(TypeRef, Prov)> {
     match ty {
-        Type::Reference(r) => resolve_type(&r.elem, file, module, self_ty_key, aliases, resolver),
-        Type::Group(g) => resolve_type(&g.elem, file, module, self_ty_key, aliases, resolver),
-        Type::Paren(p) => resolve_type(&p.elem, file, module, self_ty_key, aliases, resolver),
-        Type::Ptr(p) => resolve_type(&p.elem, file, module, self_ty_key, aliases, resolver),
+        Type::Reference(r) => resolve_type(
+            &r.elem,
+            file,
+            module,
+            self_ty,
+            aliases,
+            allow_unresolved_alias_target,
+            resolver,
+        ),
+        Type::Group(g) => resolve_type(
+            &g.elem,
+            file,
+            module,
+            self_ty,
+            aliases,
+            allow_unresolved_alias_target,
+            resolver,
+        ),
+        Type::Paren(p) => resolve_type(
+            &p.elem,
+            file,
+            module,
+            self_ty,
+            aliases,
+            allow_unresolved_alias_target,
+            resolver,
+        ),
+        Type::Ptr(p) => resolve_type(
+            &p.elem,
+            file,
+            module,
+            self_ty,
+            aliases,
+            allow_unresolved_alias_target,
+            resolver,
+        ),
         Type::Slice(s) => {
-            let elem = resolve_type(&s.elem, file, module, self_ty_key, aliases, resolver)
-                .map(|t| t.head)?;
-            Some(TypeRef {
-                head: "@Slice".to_owned(),
-                inner_ok: None,
-                inner_elem: Some(elem),
-            })
+            let (elem, prov) = resolve_type(
+                &s.elem,
+                file,
+                module,
+                self_ty,
+                aliases,
+                allow_unresolved_alias_target,
+                resolver,
+            )?;
+            Some((
+                TypeRef {
+                    head: "@Slice".to_owned(),
+                    inner_ok: None,
+                    inner_elem: Some(elem.head),
+                },
+                prov,
+            ))
         }
         Type::Array(a) => {
-            let elem = resolve_type(&a.elem, file, module, self_ty_key, aliases, resolver)
-                .map(|t| t.head)?;
-            Some(TypeRef {
-                head: "@Array".to_owned(),
-                inner_ok: None,
-                inner_elem: Some(elem),
-            })
+            let (elem, prov) = resolve_type(
+                &a.elem,
+                file,
+                module,
+                self_ty,
+                aliases,
+                allow_unresolved_alias_target,
+                resolver,
+            )?;
+            Some((
+                TypeRef {
+                    head: "@Array".to_owned(),
+                    inner_ok: None,
+                    inner_elem: Some(elem.head),
+                },
+                prov,
+            ))
         }
         Type::Path(tp) => {
             if tp.qself.is_some() {
@@ -208,57 +330,58 @@ fn resolve_type(
             let seg = tp.path.segments.last()?;
             let raw = seg.ident.to_string();
             if tp.path.segments.len() == 1 && tp.path.leading_colon.is_none() && raw == "Self" {
-                return Some(TypeRef {
-                    head: self_ty_key?.to_owned(),
-                    inner_ok: None,
-                    inner_elem: None,
-                });
+                let (key, sprov) = self_ty?;
+                return Some((
+                    TypeRef {
+                        head: key.to_owned(),
+                        inner_ok: None,
+                        inner_elem: None,
+                    },
+                    sprov.clone(),
+                ));
             }
 
             // First try resolving the path through `Resolver` in `(file, module)`.
-            if let Some(target) = resolver.resolve_path_target(file, module, &tp.path, Role::Type) {
-                let mut key = canonical_key(&target);
+            let (target_opt, outer_deps) =
+                resolver.resolve_path_target_scoped(file, module, &tp.path, Role::Type);
+            let mut prov = Prov::default();
+            prov.deps.extend(outer_deps);
+
+            if let Some(target) = target_opt {
+                let key = canonical_key(&target);
                 if target.kind == "type" {
-                    // Follow canonical type alias chain (strictly keyed by canonical target).
-                    let mut depth = 0usize;
-                    while depth < 8 {
-                        if let Some(aliased) = aliases.get(&key) {
-                            if aliased.inner_ok.is_some() || aliased.inner_elem.is_some() {
-                                return Some(aliased.clone());
-                            }
-                            if aliased.head == key {
-                                break;
-                            }
-                            key = aliased.head.clone();
-                            depth += 1;
-                        } else {
-                            break;
-                        }
+                    if let Some(resolved) = follow_alias_chain(&key, aliases, &mut prov) {
+                        return Some((resolved, prov));
                     }
-                    // If the alias resolved to a concrete non-alias target, return it;
-                    // otherwise return None rather than matching an external/unmodelled alias.
-                    if aliases.contains_key(&canonical_key(&target)) {
-                        return Some(TypeRef {
-                            head: key,
-                            inner_ok: None,
-                            inner_elem: None,
-                        });
+                    if allow_unresolved_alias_target {
+                        return Some((
+                            TypeRef {
+                                head: key,
+                                inner_ok: None,
+                                inner_elem: None,
+                            },
+                            prov,
+                        ));
                     }
                     return None;
                 }
                 if matches!(target.kind, "struct" | "enum" | "union") {
-                    return Some(TypeRef {
-                        head: key,
-                        inner_ok: None,
-                        inner_elem: None,
-                    });
+                    return Some((
+                        TypeRef {
+                            head: key,
+                            inner_ok: None,
+                            inner_elem: None,
+                        },
+                        prov,
+                    ));
                 }
                 return None;
             }
 
             // Not an in-revision type: allow std/external transparent smart pointers,
             // Option/Result wrappers, and standard collections ONLY when their inner
-            // type resolves to a canonical in-revision type.
+            // type resolves to a canonical in-revision type (keeping `outer_deps`
+            // so a later shadowing declaration invalidates the binding).
             if matches!(
                 raw.as_str(),
                 "Box"
@@ -276,10 +399,17 @@ fn resolve_type(
                 if let PathArguments::AngleBracketed(ab) = &seg.arguments {
                     for arg in &ab.args {
                         if let GenericArgument::Type(inner) = arg {
-                            if let Some(res) =
-                                resolve_type(inner, file, module, self_ty_key, aliases, resolver)
-                            {
-                                return Some(res);
+                            if let Some((res, inner_prov)) = resolve_type(
+                                inner,
+                                file,
+                                module,
+                                self_ty,
+                                aliases,
+                                allow_unresolved_alias_target,
+                                resolver,
+                            ) {
+                                prov.merge(&inner_prov);
+                                return Some((res, prov));
                             }
                         }
                     }
@@ -297,16 +427,27 @@ fn resolve_type(
                         _ => None,
                     })
                     .and_then(|t| {
-                        resolve_type(t, file, module, self_ty_key, aliases, resolver)
-                            .map(|tr| tr.head)
+                        resolve_type(
+                            t,
+                            file,
+                            module,
+                            self_ty,
+                            aliases,
+                            allow_unresolved_alias_target,
+                            resolver,
+                        )
                     });
                 if matches!(raw.as_str(), "Result" | "Option") {
-                    let inner = first_ty?;
-                    return Some(TypeRef {
-                        head: format!("@{raw}"),
-                        inner_ok: Some(inner),
-                        inner_elem: None,
-                    });
+                    let (inner, inner_prov) = first_ty?;
+                    prov.merge(&inner_prov);
+                    return Some((
+                        TypeRef {
+                            head: format!("@{raw}"),
+                            inner_ok: Some(inner.head),
+                            inner_elem: None,
+                        },
+                        prov,
+                    ));
                 }
                 if matches!(
                     raw.as_str(),
@@ -321,12 +462,16 @@ fn resolve_type(
                         | "IterMut"
                         | "Drain"
                 ) {
-                    let elem = first_ty?;
-                    return Some(TypeRef {
-                        head: format!("@{raw}"),
-                        inner_ok: None,
-                        inner_elem: Some(elem),
-                    });
+                    let (elem, inner_prov) = first_ty?;
+                    prov.merge(&inner_prov);
+                    return Some((
+                        TypeRef {
+                            head: format!("@{raw}"),
+                            inner_ok: None,
+                            inner_elem: Some(elem.head),
+                        },
+                        prov,
+                    ));
                 }
             }
             None
@@ -355,7 +500,7 @@ struct AliasCollector<'a, 's> {
     path: &'a str,
     module: Vec<String>,
     resolver: &'a mut Resolver<'s>,
-    aliases: &'a mut HashMap<String, TypeRef>,
+    aliases: &'a mut HashMap<String, AliasEntry>,
 }
 
 impl<'ast> Visit<'ast> for AliasCollector<'_, '_> {
@@ -372,15 +517,17 @@ impl<'ast> Visit<'ast> for AliasCollector<'_, '_> {
     fn visit_item_type(&mut self, node: &'ast ItemType) {
         let alias_key = canonical_local_key(self.path, &self.module, &node.ident.to_string());
         let empty = HashMap::new();
-        if let Some(rhs) = resolve_type(
+        if let Some((rhs, mut prov)) = resolve_type(
             &node.ty,
             self.path,
             &self.module,
             None,
             &empty,
+            true,
             self.resolver,
         ) {
-            self.aliases.insert(alias_key, rhs);
+            prov.units.insert(self.path.to_owned());
+            self.aliases.insert(alias_key, AliasEntry { ty: rhs, prov });
         }
     }
 }
@@ -389,11 +536,11 @@ struct DeclCollector<'a, 's> {
     path: &'a str,
     offset: u64,
     module: Vec<String>,
-    aliases: &'a HashMap<String, TypeRef>,
+    aliases: &'a HashMap<String, AliasEntry>,
     resolver: &'a mut Resolver<'s>,
-    fields: HashMap<(String, String), Vec<TypeRef>>,
+    fields: HashMap<(String, String), Vec<(TypeRef, Prov)>>,
     methods: Vec<MethodDef>,
-    fn_rets: HashMap<String, TypeRef>,
+    fn_rets: HashMap<String, (TypeRef, Prov)>,
 }
 
 impl<'ast> Visit<'ast> for DeclCollector<'_, '_> {
@@ -409,21 +556,25 @@ impl<'ast> Visit<'ast> for DeclCollector<'_, '_> {
 
     fn visit_item_struct(&mut self, node: &'ast ItemStruct) {
         let struct_key = canonical_local_key(self.path, &self.module, &node.ident.to_string());
+        let mut struct_prov = Prov::default();
+        struct_prov.units.insert(self.path.to_owned());
         if let Fields::Named(named) = &node.fields {
             for f in &named.named {
                 if let Some(ident) = &f.ident {
-                    if let Some(tr) = resolve_type(
+                    if let Some((tr, mut prov)) = resolve_type(
                         &f.ty,
                         self.path,
                         &self.module,
-                        Some(&struct_key),
+                        Some((&struct_key, &struct_prov)),
                         self.aliases,
+                        false,
                         self.resolver,
                     ) {
+                        prov.units.insert(self.path.to_owned());
                         self.fields
                             .entry((struct_key.clone(), ident.to_string()))
                             .or_default()
-                            .push(tr);
+                            .push((tr, prov));
                     }
                 }
             }
@@ -433,26 +584,29 @@ impl<'ast> Visit<'ast> for DeclCollector<'_, '_> {
     fn visit_item_fn(&mut self, node: &'ast ItemFn) {
         let fn_key = canonical_local_key(self.path, &self.module, &node.sig.ident.to_string());
         if let ReturnType::Type(_, ty) = &node.sig.output {
-            if let Some(tr) = resolve_type(
+            if let Some((tr, mut prov)) = resolve_type(
                 ty,
                 self.path,
                 &self.module,
                 None,
                 self.aliases,
+                false,
                 self.resolver,
             ) {
-                self.fn_rets.insert(fn_key, tr);
+                prov.units.insert(self.path.to_owned());
+                self.fn_rets.insert(fn_key, (tr, prov));
             }
         }
     }
 
     fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
-        let Some(self_tr) = resolve_type(
+        let Some((self_tr, mut self_prov)) = resolve_type(
             &node.self_ty,
             self.path,
             &self.module,
             None,
             self.aliases,
+            false,
             self.resolver,
         ) else {
             return;
@@ -463,6 +617,7 @@ impl<'ast> Visit<'ast> for DeclCollector<'_, '_> {
         {
             return;
         }
+        self_prov.units.insert(self.path.to_owned());
         let owner_key = self_tr.head;
         let type_name = owner_key
             .rsplit_once("::")
@@ -484,16 +639,23 @@ impl<'ast> Visit<'ast> for DeclCollector<'_, '_> {
                     .iter()
                     .filter(|a| matches!(a, FnArg::Typed(_)))
                     .count();
-                let ret_type = match &m.sig.output {
-                    ReturnType::Default => None,
-                    ReturnType::Type(_, ty) => resolve_type(
+                let (ret_type, ret_prov) = match &m.sig.output {
+                    ReturnType::Default => (None, Prov::default()),
+                    ReturnType::Type(_, ty) => match resolve_type(
                         ty,
                         self.path,
                         &self.module,
-                        Some(&owner_key),
+                        Some((&owner_key, &self_prov)),
                         self.aliases,
+                        false,
                         self.resolver,
-                    ),
+                    ) {
+                        Some((tr, mut rprov)) => {
+                            rprov.units.insert(self.path.to_owned());
+                            (Some(tr), rprov)
+                        }
+                        None => (None, Prov::default()),
+                    },
                 };
                 let declared = match &trait_name {
                     Some(tr) => format!("<{type_name} as {tr}>::{method_name}"),
@@ -512,6 +674,8 @@ impl<'ast> Visit<'ast> for DeclCollector<'_, '_> {
                     has_self,
                     arg_arity,
                     ret_type,
+                    self_prov: self_prov.clone(),
+                    ret_prov,
                 });
             }
         }
@@ -520,26 +684,37 @@ impl<'ast> Visit<'ast> for DeclCollector<'_, '_> {
 
 struct CallSiteRecord {
     call_id: Id,
+    recv_id: Id,
     path: String,
     method_name: String,
     site: Site,
-    arg_arity: usize,
+}
+
+#[derive(Default)]
+struct ExprGraph {
+    seeds: HashMap<Id, Vec<(Id, Prov)>>,
+    assigned_from: HashMap<Id, Vec<Id>>,
+    unwrap_of: HashMap<Id, Vec<Id>>,
+    iter_of: HashMap<Id, Vec<Id>>,
+    field_of: HashMap<Id, Vec<(Id, Id)>>,
+    call_recv: HashMap<Id, Id>,
 }
 
 struct BodyExtractor<'a, 's> {
     path: &'a str,
     offset: u64,
     module: Vec<String>,
-    aliases: &'a HashMap<String, TypeRef>,
-    fn_rets: &'a HashMap<String, TypeRef>,
+    aliases: &'a HashMap<String, AliasEntry>,
+    fn_rets: &'a HashMap<String, (TypeRef, Prov)>,
     method_names: &'a HashSet<String>,
     resolver: &'a mut Resolver<'s>,
     type_intern: &'a mut Interner,
     name_intern: &'a mut Interner,
     facts: &'a mut TribleSet,
+    graph: &'a mut ExprGraph,
     calls: &'a mut Vec<CallSiteRecord>,
     scopes: Vec<HashMap<String, Id>>,
-    enclosing_impl_key: Option<String>,
+    enclosing_impl: Option<(String, Prov)>,
 }
 
 impl BodyExtractor<'_, '_> {
@@ -566,32 +741,38 @@ impl BodyExtractor<'_, '_> {
         None
     }
 
-    fn resolve_alias_key(&self, key: &str) -> Option<TypeRef> {
-        let mut cur = key.to_owned();
-        let mut depth = 0usize;
-        while depth < 8 {
-            if let Some(aliased) = self.aliases.get(&cur) {
-                if aliased.inner_ok.is_some() || aliased.inner_elem.is_some() {
-                    return Some(aliased.clone());
-                }
-                if aliased.head == cur {
-                    break;
-                }
-                cur = aliased.head.clone();
-                depth += 1;
-            } else {
-                break;
-            }
-        }
-        if cur != key {
-            Some(TypeRef {
-                head: cur,
-                inner_ok: None,
-                inner_elem: None,
-            })
-        } else {
-            None
-        }
+    fn seed_expr(&mut self, expr_id: Id, tid: Id, prov: Prov) {
+        insert_edge(self.facts, expr_id, ATTR_EXPR_TYPE, tid);
+        self.graph
+            .seeds
+            .entry(expr_id)
+            .or_default()
+            .push((tid, prov));
+    }
+
+    fn add_assigned(&mut self, dst: Id, src: Id) {
+        insert_edge(self.facts, dst, ATTR_ASSIGNED_FROM, src);
+        self.graph.assigned_from.entry(dst).or_default().push(src);
+    }
+
+    fn add_unwrap(&mut self, dst: Id, src: Id) {
+        insert_edge(self.facts, dst, ATTR_UNWRAP_OF, src);
+        self.graph.unwrap_of.entry(dst).or_default().push(src);
+    }
+
+    fn add_iter(&mut self, dst: Id, src: Id) {
+        insert_edge(self.facts, dst, ATTR_ITER_OF, src);
+        self.graph.iter_of.entry(dst).or_default().push(src);
+    }
+
+    fn add_field(&mut self, dst: Id, base: Id, fn_id: Id) {
+        insert_edge(self.facts, dst, ATTR_FIELD_OF, base);
+        insert_edge(self.facts, dst, ATTR_ACCESS_NAME, fn_id);
+        self.graph
+            .field_of
+            .entry(dst)
+            .or_default()
+            .push((base, fn_id));
     }
 
     fn bind_pat_typed(&mut self, pat: &Pat, ty: Option<&Type>, src_expr: Option<Id>) {
@@ -600,20 +781,22 @@ impl BodyExtractor<'_, '_> {
                 let vid = *ufoid();
                 let name = pi.ident.to_string();
                 if let Some(t) = ty {
-                    if let Some(tr) = resolve_type(
+                    let self_ty = self.enclosing_impl.as_ref().map(|(k, p)| (k.as_str(), p));
+                    if let Some((tr, prov)) = resolve_type(
                         t,
                         self.path,
                         &self.module,
-                        self.enclosing_impl_key.as_deref(),
+                        self_ty,
                         self.aliases,
+                        false,
                         self.resolver,
                     ) {
                         let tid = register_type_ref(self.facts, self.type_intern, &tr);
-                        insert_edge(self.facts, vid, ATTR_EXPR_TYPE, tid);
+                        self.seed_expr(vid, tid, prov);
                     }
                 }
                 if let Some(src) = src_expr {
-                    insert_edge(self.facts, vid, ATTR_ASSIGNED_FROM, src);
+                    self.add_assigned(vid, src);
                 }
                 self.bind_var(&name, vid);
             }
@@ -625,7 +808,7 @@ impl BodyExtractor<'_, '_> {
                 let inner_src = if is_wrap {
                     src_expr.map(|s| {
                         let u = *ufoid();
-                        insert_edge(self.facts, u, ATTR_UNWRAP_OF, s);
+                        self.add_unwrap(u, s);
                         u
                     })
                 } else {
@@ -668,7 +851,7 @@ impl BodyExtractor<'_, '_> {
             Expr::ForLoop(fl) => {
                 let iter_id = self.eval_expr(&fl.expr);
                 let elem_id = *ufoid();
-                insert_edge(self.facts, elem_id, ATTR_ITER_OF, iter_id);
+                self.add_iter(elem_id, iter_id);
                 self.push_scope();
                 self.bind_pat_typed(&fl.pat, None, Some(elem_id));
                 for stmt in &fl.body.stmts {
@@ -704,7 +887,7 @@ impl BodyExtractor<'_, '_> {
                         self.eval_expr(guard);
                     }
                     let body_id = self.eval_expr(&arm.body);
-                    insert_edge(self.facts, out, ATTR_ASSIGNED_FROM, body_id);
+                    self.add_assigned(out, body_id);
                     self.pop_scope();
                 }
                 out
@@ -750,7 +933,7 @@ impl BodyExtractor<'_, '_> {
                 let base = self.eval_expr(&ei.expr);
                 self.eval_expr(&ei.index);
                 let elem = *ufoid();
-                insert_edge(self.facts, elem, ATTR_ITER_OF, base);
+                self.add_iter(elem, base);
                 elem
             }
             _ => {
@@ -767,10 +950,10 @@ impl BodyExtractor<'_, '_> {
                 if let Some(id) = self.lookup_var("self") {
                     return id;
                 }
-                if let Some(st) = &self.enclosing_impl_key {
+                if let Some((st, sprov)) = self.enclosing_impl.clone() {
                     let id = *ufoid();
-                    let tid = self.type_intern.intern(st);
-                    insert_edge(self.facts, id, ATTR_EXPR_TYPE, tid);
+                    let tid = self.type_intern.intern(&st);
+                    self.seed_expr(id, tid, sprov);
                     return id;
                 }
             }
@@ -793,25 +976,29 @@ impl BodyExtractor<'_, '_> {
             && es.path.leading_colon.is_none()
             && es.path.segments[0].ident == "Self"
         {
-            if let Some(st) = &self.enclosing_impl_key {
-                let tid = self.type_intern.intern(st);
-                insert_edge(self.facts, id, ATTR_EXPR_TYPE, tid);
+            if let Some((st, sprov)) = self.enclosing_impl.clone() {
+                let tid = self.type_intern.intern(&st);
+                self.seed_expr(id, tid, sprov);
             }
             return id;
         }
-        if let Some(target) =
+        let (target_opt, deps) =
             self.resolver
-                .resolve_path_target(self.path, &self.module, &es.path, Role::Type)
-        {
+                .resolve_path_target_scoped(self.path, &self.module, &es.path, Role::Type);
+        if let Some(target) = target_opt {
+            let mut prov = Prov {
+                units: BTreeSet::new(),
+                deps,
+            };
             let key = canonical_key(&target);
             if target.kind == "type" {
-                if let Some(tr) = self.resolve_alias_key(&key) {
+                if let Some(tr) = follow_alias_chain(&key, self.aliases, &mut prov) {
                     let tid = register_type_ref(self.facts, self.type_intern, &tr);
-                    insert_edge(self.facts, id, ATTR_EXPR_TYPE, tid);
+                    self.seed_expr(id, tid, prov);
                 }
             } else if matches!(target.kind, "struct" | "enum" | "union") {
                 let tid = self.type_intern.intern(&key);
-                insert_edge(self.facts, id, ATTR_EXPR_TYPE, tid);
+                self.seed_expr(id, tid, prov);
             }
         }
         id
@@ -834,17 +1021,23 @@ impl BodyExtractor<'_, '_> {
                 .collect();
             let leading = ep.path.leading_colon.is_some();
             // 1. Free-function call (`make_worker()` or `crate::worker::make_worker()`).
-            if let Some(target) = self.resolver.resolve_segments_target(
+            let (fn_target_opt, fn_deps) = self.resolver.resolve_segments_target_scoped(
                 self.path,
                 &self.module,
                 &segs,
                 leading,
                 Role::Call,
-            ) {
+            );
+            if let Some(target) = fn_target_opt {
                 if target.kind == "fn" {
-                    if let Some(tr) = self.fn_rets.get(&canonical_key(&target)) {
+                    if let Some((tr, ret_prov)) = self.fn_rets.get(&canonical_key(&target)) {
+                        let mut prov = Prov {
+                            units: BTreeSet::new(),
+                            deps: fn_deps,
+                        };
+                        prov.merge(ret_prov);
                         let tid = register_type_ref(self.facts, self.type_intern, tr);
-                        insert_edge(self.facts, id, ATTR_EXPR_TYPE, tid);
+                        self.seed_expr(id, tid, prov);
                     }
                     return id;
                 }
@@ -853,39 +1046,45 @@ impl BodyExtractor<'_, '_> {
             if segs.len() >= 2 {
                 let prefix = &segs[..segs.len() - 1];
                 let fn_seg = &segs[segs.len() - 1];
-                let owner_key = if prefix.len() == 1 && !leading && prefix[0] == "Self" {
-                    self.enclosing_impl_key.clone()
-                } else {
-                    self.resolver
-                        .resolve_segments_target(
+                let owner_resolved: Option<(String, Prov)> =
+                    if prefix.len() == 1 && !leading && prefix[0] == "Self" {
+                        self.enclosing_impl.clone()
+                    } else {
+                        let (target_opt, deps) = self.resolver.resolve_segments_target_scoped(
                             self.path,
                             &self.module,
                             prefix,
                             leading,
                             Role::Type,
-                        )
-                        .and_then(|target| {
+                        );
+                        target_opt.and_then(|target| {
+                            let mut prov = Prov {
+                                units: BTreeSet::new(),
+                                deps,
+                            };
                             let key = canonical_key(&target);
                             if target.kind == "type" {
-                                self.resolve_alias_key(&key).map(|tr| tr.head)
+                                follow_alias_chain(&key, self.aliases, &mut prov)
+                                    .map(|tr| (tr.head, prov))
                             } else if matches!(target.kind, "struct" | "enum" | "union") {
-                                Some(key)
+                                Some((key, prov))
                             } else {
                                 None
                             }
                         })
-                };
-                if let Some(owner_key) = owner_key {
+                    };
+                if let Some((owner_key, owner_prov)) = owner_resolved {
                     let tid = self.type_intern.intern(&owner_key);
                     let mn_id = self
                         .name_intern
                         .intern(&format!("assoc:{fn_seg}/{}", ec.args.len()));
                     let fake_recv = *ufoid();
-                    insert_edge(self.facts, fake_recv, ATTR_EXPR_TYPE, tid);
+                    self.seed_expr(fake_recv, tid, owner_prov.clone());
                     insert_edge(self.facts, id, ATTR_CALL_RECV, fake_recv);
                     insert_edge(self.facts, id, ATTR_CALL_METHOD, mn_id);
+                    self.graph.call_recv.insert(id, fake_recv);
                     if matches!(fn_seg.as_str(), "new" | "default" | "empty") {
-                        insert_edge(self.facts, id, ATTR_EXPR_TYPE, tid);
+                        self.seed_expr(id, tid, owner_prov);
                     }
                 }
             }
@@ -900,8 +1099,7 @@ impl BodyExtractor<'_, '_> {
         let id = *ufoid();
         if let syn::Member::Named(ident) = &ef.member {
             let fn_id = self.name_intern.intern(&ident.to_string());
-            insert_edge(self.facts, id, ATTR_FIELD_OF, base);
-            insert_edge(self.facts, id, ATTR_ACCESS_NAME, fn_id);
+            self.add_field(id, base, fn_id);
         }
         id
     }
@@ -909,7 +1107,7 @@ impl BodyExtractor<'_, '_> {
     fn eval_try(&mut self, et: &ExprTry) -> Id {
         let inner = self.eval_expr(&et.expr);
         let id = *ufoid();
-        insert_edge(self.facts, id, ATTR_UNWRAP_OF, inner);
+        self.add_unwrap(id, inner);
         id
     }
 
@@ -925,17 +1123,18 @@ impl BodyExtractor<'_, '_> {
             .intern(&format!("dot:{method_name}/{}", mc.args.len()));
         insert_edge(self.facts, call_id, ATTR_CALL_RECV, recv_id);
         insert_edge(self.facts, call_id, ATTR_CALL_METHOD, mn_id);
+        self.graph.call_recv.insert(call_id, recv_id);
 
         match method_name.as_str() {
             "unwrap" | "expect" | "unwrap_or_default" | "unwrap_unchecked" => {
-                insert_edge(self.facts, call_id, ATTR_UNWRAP_OF, recv_id);
+                self.add_unwrap(call_id, recv_id);
             }
             "clone" | "to_owned" | "as_ref" | "as_mut" | "deref" | "borrow" | "context"
             | "with_context" | "ok" | "iter" | "iter_mut" | "into_iter" => {
-                insert_edge(self.facts, call_id, ATTR_ASSIGNED_FROM, recv_id);
+                self.add_assigned(call_id, recv_id);
             }
             "next" | "first" | "last" | "pop" | "get" => {
-                insert_edge(self.facts, call_id, ATTR_ITER_OF, recv_id);
+                self.add_iter(call_id, recv_id);
             }
             _ => {}
         }
@@ -943,10 +1142,10 @@ impl BodyExtractor<'_, '_> {
         if self.method_names.contains(&method_name) {
             self.calls.push(CallSiteRecord {
                 call_id,
+                recv_id,
                 path: self.path.to_owned(),
                 method_name,
                 site: site_of(self.path, mc.method.span(), self.offset),
-                arg_arity: mc.args.len(),
             });
         }
         call_id
@@ -961,12 +1160,12 @@ impl BodyExtractor<'_, '_> {
             last = self.eval_stmt(stmt);
         }
         if let Some(l) = last {
-            insert_edge(self.facts, out, ATTR_ASSIGNED_FROM, l);
+            self.add_assigned(out, l);
         }
         self.pop_scope();
         if let Some((_, else_expr)) = &ei.else_branch {
             let e_id = self.eval_expr(else_expr);
-            insert_edge(self.facts, out, ATTR_ASSIGNED_FROM, e_id);
+            self.add_assigned(out, e_id);
         }
         out
     }
@@ -1011,10 +1210,10 @@ impl BodyExtractor<'_, '_> {
         for inp in &sig.inputs {
             match inp {
                 FnArg::Receiver(_) => {
-                    if let Some(st) = &self.enclosing_impl_key {
+                    if let Some((st, sprov)) = self.enclosing_impl.clone() {
                         let vid = *ufoid();
-                        let tid = self.type_intern.intern(st);
-                        insert_edge(self.facts, vid, ATTR_EXPR_TYPE, tid);
+                        let tid = self.type_intern.intern(&st);
+                        self.seed_expr(vid, tid, sprov);
                         self.bind_var("self", vid);
                     }
                 }
@@ -1042,23 +1241,26 @@ impl<'ast> Visit<'ast> for BodyExtractor<'_, '_> {
     }
 
     fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
-        let prev = self.enclosing_impl_key.take();
-        self.enclosing_impl_key = resolve_type(
+        let prev = self.enclosing_impl.take();
+        self.enclosing_impl = resolve_type(
             &node.self_ty,
             self.path,
             &self.module,
             None,
             self.aliases,
+            false,
             self.resolver,
         )
-        .filter(|tr| tr.inner_ok.is_none() && tr.inner_elem.is_none() && !tr.head.starts_with('@'))
-        .map(|tr| tr.head);
+        .filter(|(tr, _)| {
+            tr.inner_ok.is_none() && tr.inner_elem.is_none() && !tr.head.starts_with('@')
+        })
+        .map(|(tr, prov)| (tr.head, prov));
         for item in &node.items {
             if let ImplItem::Fn(m) = item {
                 self.visit_fn_sig_and_body(&m.sig, &m.block);
             }
         }
-        self.enclosing_impl_key = prev;
+        self.enclosing_impl = prev;
     }
 
     fn visit_item_fn(&mut self, node: &'ast ItemFn) {
@@ -1180,15 +1382,114 @@ fn build_avalanche_rules() -> Result<(TribleSet, Vec<Id>)> {
     Ok((facts, revs))
 }
 
+struct ProvWalkCtx<'a> {
+    graph: &'a ExprGraph,
+    expr_types: &'a HashMap<Id, HashSet<Id>>,
+    inner_ok_rev: &'a HashMap<Id, Vec<Id>>,
+    inner_elem_rev: &'a HashMap<Id, Vec<Id>>,
+    field_provs: &'a HashMap<(Id, Id, Id), Prov>,
+    call_resolves: &'a BTreeMap<Id, BTreeSet<usize>>,
+    methods: &'a [MethodDef],
+    method_owner_tids: &'a [Id],
+    method_ret_tids: &'a [Option<Id>],
+}
+
+impl ProvWalkCtx<'_> {
+    fn collect_expr_prov(
+        &self,
+        expr_id: Id,
+        tid: Id,
+        visited: &mut HashSet<(Id, Id)>,
+        out: &mut Prov,
+    ) {
+        if !visited.insert((expr_id, tid)) {
+            return;
+        }
+        if let Some(seeds) = self.graph.seeds.get(&expr_id) {
+            for (seed_tid, seed_prov) in seeds {
+                if *seed_tid == tid {
+                    out.merge(seed_prov);
+                }
+            }
+        }
+        if let Some(srcs) = self.graph.assigned_from.get(&expr_id) {
+            for &src in srcs {
+                if self
+                    .expr_types
+                    .get(&src)
+                    .is_some_and(|ts| ts.contains(&tid))
+                {
+                    self.collect_expr_prov(src, tid, visited, out);
+                }
+            }
+        }
+        if let Some(fields) = self.graph.field_of.get(&expr_id) {
+            for &(base, fname_id) in fields {
+                if let Some(base_tids) = self.expr_types.get(&base) {
+                    for &base_tid in base_tids {
+                        if let Some(fprov) = self.field_provs.get(&(base_tid, fname_id, tid)) {
+                            out.merge(fprov);
+                            self.collect_expr_prov(base, base_tid, visited, out);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(srcs) = self.graph.unwrap_of.get(&expr_id) {
+            if let Some(wrappers) = self.inner_ok_rev.get(&tid) {
+                for &src in srcs {
+                    if let Some(src_tids) = self.expr_types.get(&src) {
+                        for &wt in wrappers {
+                            if src_tids.contains(&wt) {
+                                self.collect_expr_prov(src, wt, visited, out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(srcs) = self.graph.iter_of.get(&expr_id) {
+            if let Some(wrappers) = self.inner_elem_rev.get(&tid) {
+                for &src in srcs {
+                    if let Some(src_tids) = self.expr_types.get(&src) {
+                        for &wt in wrappers {
+                            if src_tids.contains(&wt) {
+                                self.collect_expr_prov(src, wt, visited, out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(sub_cands) = self.call_resolves.get(&expr_id) {
+            for &sub_idx in sub_cands {
+                if self.method_ret_tids[sub_idx] == Some(tid) {
+                    out.merge(&self.methods[sub_idx].self_prov);
+                    out.merge(&self.methods[sub_idx].ret_prov);
+                    if let Some(&sub_recv) = self.graph.call_recv.get(&expr_id) {
+                        self.collect_expr_prov(
+                            sub_recv,
+                            self.method_owner_tids[sub_idx],
+                            visited,
+                            out,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Run the six deterministic weakly-acyclic Avalanche method-resolution rules
 /// once over a revision's already-parsed Rust ASTs, resolving every receiver,
-/// alias, field, constructor, and free-function identity through `resolver`.
+/// alias, field, constructor, and free-function identity through `resolver`
+/// and returning exact causal provenance for every derived candidate.
 pub(crate) fn resolve_methods(
     parsed_files: &[(&str, &Parsed)],
     resolver: &mut Resolver<'_>,
 ) -> Result<MethodResolution> {
     // Pass 1a: canonical type aliases scoped by `(file, module, name)`.
-    let mut aliases: HashMap<String, TypeRef> = HashMap::new();
+    let mut aliases: HashMap<String, AliasEntry> = HashMap::new();
     for &(path, parsed) in parsed_files {
         let mut ac = AliasCollector {
             path,
@@ -1200,9 +1501,9 @@ pub(crate) fn resolve_methods(
     }
 
     // Pass 1b: declarations (struct fields, free-fn return types, impl methods).
-    let mut fields: HashMap<(String, String), Vec<TypeRef>> = HashMap::new();
+    let mut fields: HashMap<(String, String), Vec<(TypeRef, Prov)>> = HashMap::new();
     let mut methods: Vec<MethodDef> = Vec::new();
-    let mut fn_rets: HashMap<String, TypeRef> = HashMap::new();
+    let mut fn_rets: HashMap<String, (TypeRef, Prov)> = HashMap::new();
 
     for &(path, parsed) in parsed_files {
         let mut dc = DeclCollector {
@@ -1248,19 +1549,25 @@ pub(crate) fn resolve_methods(
     let mut type_intern = Interner::default();
     let mut name_intern = Interner::default();
     let mut facts = TribleSet::new();
+    let mut field_provs: HashMap<(Id, Id, Id), Prov> = HashMap::new();
 
     // Seed unambiguous struct field types (keyed by canonical struct key).
-    for ((struct_key, fname), trs) in &fields {
-        let mut uniq: Vec<&TypeRef> = trs.iter().collect();
-        uniq.dedup();
-        if uniq.len() == 1 {
+    for ((struct_key, fname), entries) in &fields {
+        let mut uniq_types: Vec<&TypeRef> = entries.iter().map(|(tr, _)| tr).collect();
+        uniq_types.dedup();
+        if uniq_types.len() == 1 {
             let sid = type_intern.intern(struct_key);
             let fid = *ufoid();
             let fn_id = name_intern.intern(fname);
-            let ft_id = register_type_ref(&mut facts, &mut type_intern, uniq[0]);
+            let ft_id = register_type_ref(&mut facts, &mut type_intern, uniq_types[0]);
             insert_edge(&mut facts, sid, ATTR_HAS_FIELD, fid);
             insert_edge(&mut facts, fid, ATTR_FIELD_NAME, fn_id);
             insert_edge(&mut facts, fid, ATTR_FIELD_TYPE, ft_id);
+            let mut merged_prov = Prov::default();
+            for (_, p) in entries {
+                merged_prov.merge(p);
+            }
+            field_provs.insert((sid, fn_id, ft_id), merged_prov);
         }
     }
 
@@ -1268,9 +1575,12 @@ pub(crate) fn resolve_methods(
     // AND exact `(call_kind, method_name, arg_arity)` directly in R5 so wrong-arity
     // calls and non-self associated fns never fire R5 or R6!
     let mut method_idx_by_eval: HashMap<Id, usize> = HashMap::with_capacity(methods.len());
+    let mut method_owner_tids: Vec<Id> = Vec::with_capacity(methods.len());
+    let mut method_ret_tids: Vec<Option<Id>> = Vec::with_capacity(methods.len());
     for (idx, m) in methods.iter().enumerate() {
         method_idx_by_eval.insert(m.eval_id, idx);
         let tid = type_intern.intern(&m.owner_key);
+        method_owner_tids.push(tid);
         let sig_key = if m.has_self {
             format!("dot:{}/{}", m.method_name, m.arg_arity)
         } else {
@@ -1279,13 +1589,18 @@ pub(crate) fn resolve_methods(
         let mn_id = name_intern.intern(&sig_key);
         insert_edge(&mut facts, m.eval_id, ATTR_METHOD_ON, tid);
         insert_edge(&mut facts, m.eval_id, ATTR_METHOD_NAME, mn_id);
-        if let Some(tr) = &m.ret_type {
+        let rtid = if let Some(tr) = &m.ret_type {
             let rt_id = register_type_ref(&mut facts, &mut type_intern, tr);
             insert_edge(&mut facts, m.eval_id, ATTR_METHOD_RET, rt_id);
-        }
+            Some(rt_id)
+        } else {
+            None
+        };
+        method_ret_tids.push(rtid);
     }
 
     // Pass 2: walk bodies once on the already-parsed ASTs.
+    let mut graph = ExprGraph::default();
     let mut call_records: Vec<CallSiteRecord> = Vec::new();
     for &(path, parsed) in parsed_files {
         let mut be = BodyExtractor {
@@ -1299,9 +1614,10 @@ pub(crate) fn resolve_methods(
             type_intern: &mut type_intern,
             name_intern: &mut name_intern,
             facts: &mut facts,
+            graph: &mut graph,
             calls: &mut call_records,
             scopes: vec![HashMap::new()],
-            enclosing_impl_key: None,
+            enclosing_impl: None,
         };
         be.visit_file(&parsed.file);
     }
@@ -1335,38 +1651,67 @@ pub(crate) fn resolve_methods(
     }
     let derived = env.facts();
 
-    // Collect derived `call_id -> {method_idx}` bindings.
+    // Collect derived `call_id -> {method_idx}`, `expr_id -> {tid}`, and wrapper maps.
     let mut resolved_map: BTreeMap<Id, BTreeSet<usize>> = BTreeMap::new();
+    let mut expr_types: HashMap<Id, HashSet<Id>> = HashMap::new();
+    let mut inner_ok_rev: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut inner_elem_rev: HashMap<Id, Vec<Id>> = HashMap::new();
     for trible in derived.iter() {
-        if *trible.a() == ATTR_RESOLVES_TO {
-            if let Ok(m_id) = trible.v::<inlineencodings::GenId>().try_from_inline::<Id>() {
-                if let Some(&m_idx) = method_idx_by_eval.get(&m_id) {
-                    resolved_map.entry(*trible.e()).or_default().insert(m_idx);
-                }
+        let a = *trible.a();
+        let Ok(obj) = trible.v::<inlineencodings::GenId>().try_from_inline::<Id>() else {
+            continue;
+        };
+        if a == ATTR_RESOLVES_TO {
+            if let Some(&m_idx) = method_idx_by_eval.get(&obj) {
+                resolved_map.entry(*trible.e()).or_default().insert(m_idx);
             }
+        } else if a == ATTR_EXPR_TYPE {
+            expr_types.entry(*trible.e()).or_default().insert(obj);
+        } else if a == ATTR_INNER_OK_TYPE {
+            inner_ok_rev.entry(obj).or_default().push(*trible.e());
+        } else if a == ATTR_INNER_ELEM_TYPE {
+            inner_elem_rev.entry(obj).or_default().push(*trible.e());
         }
     }
 
-    // Exact `(owner_key, dot/assoc, method_name, arg_arity)` matching already ran inside R5.
+    let walk_ctx = ProvWalkCtx {
+        graph: &graph,
+        expr_types: &expr_types,
+        inner_ok_rev: &inner_ok_rev,
+        inner_elem_rev: &inner_elem_rev,
+        field_provs: &field_provs,
+        call_resolves: &resolved_map,
+        methods: &methods,
+        method_owner_tids: &method_owner_tids,
+        method_ret_tids: &method_ret_tids,
+    };
+
     let mut calls = Vec::with_capacity(call_records.len());
     for rec in call_records {
-        let _ = rec.arg_arity;
-        let outcome = match resolved_map.get(&rec.call_id) {
-            None => MethodOutcome::Unresolved,
-            Some(cands) => {
-                let finalists: Vec<usize> = cands.iter().copied().collect();
-                match finalists.as_slice() {
-                    [only] => MethodOutcome::Unique(*only),
-                    [] => MethodOutcome::Unresolved,
-                    _ => MethodOutcome::Ambiguous,
-                }
+        let mut candidates = Vec::new();
+        if let Some(cands) = resolved_map.get(&rec.call_id) {
+            for &m_idx in cands {
+                let mut prov = Prov::default();
+                prov.merge(&methods[m_idx].self_prov);
+                let mut visited = HashSet::new();
+                walk_ctx.collect_expr_prov(
+                    rec.recv_id,
+                    method_owner_tids[m_idx],
+                    &mut visited,
+                    &mut prov,
+                );
+                prov.normalize_for_caller(&rec.path);
+                candidates.push(MethodCandidate {
+                    def_idx: m_idx,
+                    prov,
+                });
             }
-        };
+        }
         calls.push(MethodCallResolution {
             path: rec.path,
             method_name: rec.method_name,
             site: rec.site,
-            outcome,
+            candidates,
         });
     }
 

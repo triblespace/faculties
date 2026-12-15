@@ -155,11 +155,13 @@ Additive syntactic Rust method-call resolution over one revision's already-parse
 syn ASTs, no compiler: six weakly-acyclic positive Avalanche rules propagating \
 local/parameter/self/constructor types, struct field types, Option/Result unwrap \
 and ? inner types, iterator element types, receiver-to-impl method resolution \
-(filtered by call argument arity when unique), and method return types. \
-Bindings are scan-scoped (carrying scan and resolver). A single in-revision match \
-is a unique syntactic candidate within this resolver scope, not compiler-checked \
-rustc dispatch; competing in-revision candidates are marked method-ambiguous; \
-calls with no established in-revision candidate stay unresolved (method). \
+(matching call kind and exact argument arity), and method return types. \
+Each stored v2 binding is a monotone positive candidate derivation keyed by \
+the occurrence, target method definition, resolver, and exact causal dependencies \
+(relied units plus Resolver name/present/absent facts), never by scan; readers \
+count distinct satisfied target declarations on a v2-covered scan so 1 is a \
+unique syntactic candidate within this resolver scope (not compiler-checked \
+rustc dispatch), >=2 is method-ambiguous, and 0 stays unresolved (method). \
 Not modelled: cfg selection, macro expansion, trait-bound generic inference, \
 or impls outside the ingested revision.";
 
@@ -412,6 +414,13 @@ pub mod attrs {
         ///
         /// Minted with `trible genid` on 2026-12-01.
         "A111646743296A8D6C205C0992BCA587" as relies: inlineencodings::GenId;
+
+        /// A unit whose exact bytes a binding relied on (satisfied in a scan
+        /// iff `scan @ holds: unit`). Part of a `rust-nav-v2` binding's core.
+        ///
+        /// Minted with `trible genid` on 2026-12-15:
+        /// `A0BF77259AA82E637FEC0171A94D1E56`.
+        "A0BF77259AA82E637FEC0171A94D1E56" as relies_unit: inlineencodings::GenId;
 
         /// A name fact this unit's bytes make true.
         ///

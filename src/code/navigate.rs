@@ -220,8 +220,25 @@ pub(crate) fn binding_resolvers<P: TriblePattern + ?Sized>(facts: &P, binding: I
     find!(resolver: Id, pattern!(facts, [{ binding @ attrs::resolver: ?resolver }])).collect()
 }
 
-fn binding_scans<P: TriblePattern + ?Sized>(facts: &P, binding: Id) -> Vec<Id> {
-    find!(scan: Id, pattern!(facts, [{ binding @ attrs::scan: ?scan }])).collect()
+fn relied_units<P: TriblePattern + ?Sized>(facts: &P, binding: Id) -> BTreeSet<Id> {
+    find!(unit: Id, pattern!(facts, [{ binding @ attrs::relies_unit: ?unit }])).collect()
+}
+
+fn relied_units_held<P: TriblePattern + ?Sized>(facts: &P, binding: Id, scan: Id) -> BTreeSet<Id> {
+    find!(
+        unit: Id,
+        pattern!(facts, [
+            { binding @ attrs::relies_unit: ?unit },
+            { scan @ attrs::holds: ?unit },
+        ])
+    )
+    .collect()
+}
+
+fn scan_holds_unit<P: TriblePattern + ?Sized>(facts: &P, scan: Id, unit: Id) -> bool {
+    find!((), pattern!(facts, [{ scan @ attrs::holds: unit }]))
+        .next()
+        .is_some()
 }
 
 fn units_at_path<P: TriblePattern + ?Sized>(facts: &P, scan: Id, path: TextHandle) -> Vec<Id> {
@@ -602,6 +619,39 @@ impl Reading<'_, '_> {
         Ok(None)
     }
 
+    /// Distinct satisfied `rust-nav-v2` target declarations for `occurrence`
+    /// in `self.scan` (counting distinct targets, not supporting proof count),
+    /// mapped to one deterministic supporting binding ID per target.
+    fn v2_satisfied_targets(&self, occurrence: Id) -> BTreeMap<Id, Id> {
+        let mut targets: BTreeMap<Id, Id> = BTreeMap::new();
+        if !covered_v2(self.facts, self.scan) {
+            return targets;
+        }
+        let mut bindings = bindings_of(self.facts, occurrence);
+        bindings.sort();
+        for binding in bindings {
+            let resolvers = binding_resolvers(self.facts, binding);
+            if !resolvers.contains(&RESOLVER_RUST_NAV_V2) || !self.satisfied(binding) {
+                continue;
+            }
+            for target in direct_targets(self.facts, binding) {
+                targets.entry(target).or_insert(binding);
+            }
+        }
+        targets
+    }
+
+    /// The unique satisfied `rust-nav-v2` target declaration for `occurrence`
+    /// in `self.scan`, or `None` when zero or competing targets (`>= 2`) match.
+    fn v2_unique_target(&self, occurrence: Id) -> Option<Id> {
+        let targets = self.v2_satisfied_targets(occurrence);
+        if targets.len() == 1 {
+            targets.into_keys().next()
+        } else {
+            None
+        }
+    }
+
     /// Whether an occurrence binds to `target` in this revision.
     fn binds_to(&self, occurrence: Id, target: Id) -> bool {
         if !covered_v2(self.facts, self.scan) && hidden_on_v1_scan(self.facts, occurrence) {
@@ -610,10 +660,15 @@ impl Reading<'_, '_> {
         if direct_targets(self.facts, occurrence).contains(&target) {
             return true;
         }
+        if self.v2_unique_target(occurrence) == Some(target) {
+            return true;
+        }
         bindings_of(self.facts, occurrence)
             .into_iter()
             .any(|binding| {
-                direct_targets(self.facts, binding).contains(&target) && self.satisfied(binding)
+                binding_resolvers(self.facts, binding).is_empty()
+                    && direct_targets(self.facts, binding).contains(&target)
+                    && self.satisfied(binding)
             })
     }
 
@@ -626,18 +681,36 @@ impl Reading<'_, '_> {
 
     /// Whether the scan satisfies a binding.
     ///
-    /// - Resolver-tagged scan-scoped bindings (`rust-nav-v2`) require the EXACT
-    ///   scan (`attrs::scan: self.scan`), the recognized resolver (`RESOLVER_RUST_NAV_V2`),
-    ///   and a matching `KIND_RESOLUTION` coverage mark on `self.scan` — never
-    ///   falling through to v1's empty-dependencies check.
-    /// - Plain `rust-nav-v1` environmental bindings require every relied name fact,
+    /// - `rust-nav-v2` monotone positive candidate bindings require
+    ///   `RESOLVER_RUST_NAV_V2`, a matching `KIND_RESOLUTION` coverage mark on
+    ///   `self.scan`, every relied unit (`attrs::relies_unit`) and target
+    ///   defining unit to be held by `self.scan`, PLUS every relied name fact,
     ///   present path, and absent path to hold in `self.scan`.
+    /// - Plain `rust-nav-v1` environmental bindings require every relied name
+    ///   fact, present path, and absent path to hold in `self.scan`.
     fn satisfied(&self, binding: Id) -> bool {
         let resolvers = binding_resolvers(self.facts, binding);
         if !resolvers.is_empty() {
-            return resolvers.contains(&RESOLVER_RUST_NAV_V2)
-                && binding_scans(self.facts, binding).contains(&self.scan)
-                && covered_v2(self.facts, self.scan);
+            if !resolvers.contains(&RESOLVER_RUST_NAV_V2) || !covered_v2(self.facts, self.scan) {
+                return false;
+            }
+            let units = relied_units(self.facts, binding);
+            if relied_units_held(self.facts, binding, self.scan) != units {
+                return false;
+            }
+            for target in direct_targets(self.facts, binding) {
+                let target_units: BTreeSet<Id> = located(self.facts, target)
+                    .into_iter()
+                    .map(|(u, _)| u)
+                    .collect();
+                if target_units.is_empty()
+                    || !target_units
+                        .iter()
+                        .all(|&u| scan_holds_unit(self.facts, self.scan, u))
+                {
+                    return false;
+                }
+            }
         }
         if relied_held(self.facts, binding, self.scan) != relied(self.facts, binding) {
             return false;
@@ -715,22 +788,48 @@ impl Reading<'_, '_> {
             return Ok(Vec::new());
         }
         let mut direct = self.outcome(occurrence, None)?;
-        let mut bound_answers = Vec::new();
+        let mut v1_bound = Vec::new();
         for binding in bindings_of(self.facts, occurrence) {
-            if self.satisfied(binding) {
-                bound_answers.extend(self.outcome(binding, Some(binding))?);
+            if binding_resolvers(self.facts, binding).is_empty() && self.satisfied(binding) {
+                v1_bound.extend(self.outcome(binding, Some(binding))?);
             }
         }
-        let has_v2_answer = bound_answers
-            .iter()
-            .any(|a| a.resolver == Some(RESOLVER_RUST_NAV_V2));
-        if has_v2_answer {
+        let v2_targets = self.v2_satisfied_targets(occurrence);
+        let mut v2_answers = Vec::new();
+        match v2_targets.len() {
+            0 => {}
+            1 => {
+                let (target_id, bind_id) = v2_targets.into_iter().next().expect("one v2 target");
+                if let Some(declaration) = self.declaration(target_id)? {
+                    v2_answers.push(Answer {
+                        bound: Bound::Declaration(declaration),
+                        binding: Some(bind_id),
+                        resolver: Some(RESOLVER_RUST_NAV_V2),
+                        reads: Vec::new(),
+                        present: Vec::new(),
+                        absent: Vec::new(),
+                    });
+                }
+            }
+            _ => {
+                v2_answers.push(Answer {
+                    bound: Bound::Unresolved("method-ambiguous".to_owned()),
+                    binding: None,
+                    resolver: Some(RESOLVER_RUST_NAV_V2),
+                    reads: Vec::new(),
+                    present: Vec::new(),
+                    absent: Vec::new(),
+                });
+            }
+        }
+        if !v2_answers.is_empty() {
             direct.retain(|a| !matches!(&a.bound, Bound::Unresolved(r) if r == "method"));
         }
-        direct.extend(bound_answers);
+        direct.extend(v1_bound);
+        direct.extend(v2_answers);
         // Under `rust-nav-v2`, `k == 0` method calls carry only `role: "method"`
         // on the occurrence (no v1 unresolved annotation stamped by v2, and no
-        // per-scan binding written). Surface that absence honestly as `method`.
+        // v2 candidate written). Surface that absence honestly as `method`.
         if direct.is_empty() && v2_covered {
             let is_method = occurrence_annotations(self.facts, occurrence)
                 .into_iter()
@@ -887,7 +986,14 @@ fn references_to(
         .into_iter()
         .collect();
     for (binding, occurrence) in environmental_references(facts, reading.scan, declaration.id) {
-        if reading.satisfied(binding) {
+        let resolvers = binding_resolvers(facts, binding);
+        if !resolvers.is_empty() {
+            if resolvers.contains(&RESOLVER_RUST_NAV_V2)
+                && reading.v2_unique_target(occurrence) == Some(declaration.id)
+            {
+                occurrences.insert(occurrence);
+            }
+        } else if reading.satisfied(binding) {
             occurrences.insert(occurrence);
         }
     }

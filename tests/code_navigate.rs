@@ -764,6 +764,7 @@ fn attribute_growth_by_record_type() {
         (attrs::unresolved.id(), "unresolved"),
         (attrs::occurrence.id(), "occurrence"),
         (attrs::relies.id(), "relies"),
+        (attrs::relies_unit.id(), "relies_unit"),
         (attrs::declares.id(), "declares"),
         (attrs::present.id(), "present"),
         (attrs::absent.id(), "absent"),
@@ -1345,7 +1346,8 @@ fn rust_nav_v2_scan_isolation_byte_identical_caller_across_v1_unique_ambiguous_a
         "{r2_sites:?}"
     );
 
-    // Scan 3 (v2 competing): MUST be `method-ambiguous` and `references` on `widget.rs` MUST drop caller!
+    // Scan 3 (v2 competing): MUST be `method-ambiguous` and `references` on BOTH
+    // `widget.rs` AND `extra.rs` MUST drop caller and list it under `method-ambiguous`!
     let d3 = code
         .definition(&select("src/caller.rs:4:7"), &rev3)
         .unwrap();
@@ -1357,13 +1359,31 @@ fn rust_nav_v2_scan_isolation_byte_identical_caller_across_v1_unique_ambiguous_a
     let r3_sites: Vec<String> = r3.references.iter().map(|r| r.spot.site.label()).collect();
     assert!(
         !r3_sites.contains(&"src/caller.rs:4:7-4:11".to_owned()),
-        "ambiguous scan 3 must not bind caller in references: {r3_sites:?}"
+        "ambiguous scan 3 must not bind caller in widget.rs references: {r3_sites:?}"
     );
     let r3_unb: HashMap<_, _> = r3.unbound.iter().cloned().collect();
     assert_eq!(
         r3_unb.get("method-ambiguous").map(Vec::len),
         Some(1),
         "{r3_unb:?}"
+    );
+    let r3_extra = code
+        .references(&select("src/extra.rs:4:12"), &rev3)
+        .unwrap();
+    let r3_extra_sites: Vec<String> = r3_extra
+        .references
+        .iter()
+        .map(|r| r.spot.site.label())
+        .collect();
+    assert!(
+        !r3_extra_sites.contains(&"src/caller.rs:4:7-4:11".to_owned()),
+        "ambiguous scan 3 must not bind caller in extra.rs references: {r3_extra_sites:?}"
+    );
+    let r3_extra_unb: HashMap<_, _> = r3_extra.unbound.iter().cloned().collect();
+    assert_eq!(
+        r3_extra_unb.get("method-ambiguous").map(Vec::len),
+        Some(1),
+        "{r3_extra_unb:?}"
     );
 
     // Scan 4 (v2 recovered): resolves cleanly to `src/widget.rs:4:12-4:16` again!
@@ -1412,6 +1432,74 @@ fn rust_nav_v2_scan_isolation_byte_identical_caller_across_v1_unique_ambiguous_a
         before,
         "multi-scan queries must never re-run the resolver"
     );
+
+    // Clean single-revision parity (Sol a55a2b1d): fresh single-revision ingests
+    // of Scan 2 (unique) and Scan 3 (ambiguous) MUST agree identically with the
+    // multi-revision shared pile on both `definition` and `references`.
+    let clean_unique = Fixture::new(vec![
+        ("Cargo.toml", MANIFEST.to_owned()),
+        ("src/lib.rs", lib_base.to_owned()),
+        ("src/widget.rs", widget.to_owned()),
+        ("src/caller.rs", caller.to_owned()),
+    ]);
+    clean_unique.ingest();
+    let cu_code = clean_unique.code();
+    let cu_rev = clean_unique.at_head();
+    assert_eq!(
+        bound(
+            &cu_code
+                .definition(&select("src/caller.rs:4:7"), &cu_rev)
+                .unwrap()
+        ),
+        bound(
+            &code
+                .definition(&select("src/caller.rs:4:7"), &rev2)
+                .unwrap()
+        )
+    );
+    let cu_refs: Vec<String> = cu_code
+        .references(&select("src/widget.rs:4:12"), &cu_rev)
+        .unwrap()
+        .references
+        .iter()
+        .map(|r| r.spot.site.label())
+        .collect();
+    assert_eq!(cu_refs, r2_sites);
+
+    let clean_ambig = Fixture::new(vec![
+        ("Cargo.toml", MANIFEST.to_owned()),
+        ("src/lib.rs", lib_with_extra.to_owned()),
+        ("src/widget.rs", widget.to_owned()),
+        ("src/extra.rs", extra_conflict.to_owned()),
+        ("src/caller.rs", caller.to_owned()),
+    ]);
+    clean_ambig.ingest();
+    let ca_code = clean_ambig.code();
+    let ca_rev = clean_ambig.at_head();
+    assert_eq!(
+        unresolved(
+            &ca_code
+                .definition(&select("src/caller.rs:4:7"), &ca_rev)
+                .unwrap()
+        ),
+        "method-ambiguous"
+    );
+    let ca_refs: Vec<String> = ca_code
+        .references(&select("src/widget.rs:4:12"), &ca_rev)
+        .unwrap()
+        .references
+        .iter()
+        .map(|r| r.spot.site.label())
+        .collect();
+    assert_eq!(ca_refs, r3_sites);
+    let ca_extra_refs: Vec<String> = ca_code
+        .references(&select("src/extra.rs:4:12"), &ca_rev)
+        .unwrap()
+        .references
+        .iter()
+        .map(|r| r.spot.site.label())
+        .collect();
+    assert_eq!(ca_extra_refs, r3_extra_sites);
 }
 
 #[test]
@@ -1794,4 +1882,235 @@ pub fn result_unit_err(r: Result<(), Product>) -> Result<(), Product> {
     );
 
     assert_eq!(resolutions(), before);
+}
+
+#[test]
+fn rust_nav_v2_rebind_import_alias_and_chain_return_type_with_byte_identical_caller() {
+    // Decisive cross-revision provenance fixture (Astra 5bda106a + CC 3f5fad52 + Sol a55a2b1d):
+    // 1. Byte-identical caller + BOTH `alpha.rs` and `beta.rs` stay present and byte-identical;
+    //    only `middle.rs` rebinds `pub use` and `pub type Alias` from `alpha::T` to `beta::T`.
+    //    Check `definition` and `references` in BOTH directions across BOTH revisions.
+    // 2. Intermediate `method_ret` chain (`a.make().ping()`): `caller.rs` and `b.rs` stay
+    //    byte-identical; only `maker.rs` changes `fn make(&self) -> B` to `-> C`.
+    //    Old `b::B::ping` candidate MUST stop being satisfied in Rev 2 while staying intact in Rev 1.
+    // 3. Compare Rev 1 and Rev 2 against clean single-revision ingests.
+    fn commit_tree(repo_dir: &Path, msg: &str) {
+        let repo = git2::Repository::open(repo_dir).unwrap();
+        let mut index = repo.index().unwrap();
+        index
+            .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let parent = repo.head().unwrap().peel_to_commit().unwrap();
+        let sig = git2::Signature::new(
+            "fixture",
+            "fixture@example.invalid",
+            &git2::Time::new(7200, 0),
+        )
+        .unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, msg, &tree, &[&parent])
+            .unwrap();
+    }
+
+    let lib = "pub mod a;\npub mod alpha;\npub mod b;\npub mod beta;\npub mod c;\npub mod caller;\npub mod maker;\npub mod middle;\n";
+    let alpha = "pub struct T;\nimpl T {\n    pub fn ping(&self) -> u8 { 1 }\n}\n";
+    let beta = "pub struct T;\nimpl T {\n    pub fn ping(&self) -> u8 { 2 }\n}\n";
+    let mod_a = "pub struct A;\n";
+    let mod_b = "pub struct B;\nimpl B {\n    pub fn ping(&self) -> u8 { 3 }\n}\n";
+    let mod_c = "pub struct C;\n";
+    let middle_v1 = "pub use crate::alpha::T;\npub type Alias = crate::alpha::T;\n";
+    let middle_v2 = "pub use crate::beta::T;\npub type Alias = crate::beta::T;\n";
+    let maker_v1 =
+        "use crate::a::A;\nuse crate::b::B;\nimpl A {\n    pub fn make(&self) -> B { B }\n}\n";
+    let maker_v2 =
+        "use crate::a::A;\nuse crate::c::C;\nimpl A {\n    pub fn make(&self) -> C { C }\n}\n";
+    let caller = "\
+use crate::a::A;
+use crate::middle::{Alias, T};
+
+pub fn via_use(x: T) -> u8 {
+    x.ping()
+}
+
+pub fn via_alias(y: Alias) -> u8 {
+    y.ping()
+}
+
+pub fn via_chain(a: A) -> u8 {
+    a.make().ping()
+}
+";
+
+    let fixture = Fixture::new(vec![
+        ("Cargo.toml", MANIFEST.to_owned()),
+        ("src/lib.rs", lib.to_owned()),
+        ("src/alpha.rs", alpha.to_owned()),
+        ("src/beta.rs", beta.to_owned()),
+        ("src/a.rs", mod_a.to_owned()),
+        ("src/b.rs", mod_b.to_owned()),
+        ("src/c.rs", mod_c.to_owned()),
+        ("src/middle.rs", middle_v1.to_owned()),
+        ("src/maker.rs", maker_v1.to_owned()),
+        ("src/caller.rs", caller.to_owned()),
+    ]);
+    fixture.ingest();
+    let rev1 = fixture.at_head();
+
+    // Rev 2: rebind `middle.rs` (alpha -> beta) AND edit `maker.rs` return type (B -> C);
+    // `caller.rs`, `alpha.rs`, `beta.rs`, and `b.rs` are ALL untouched and byte-identical!
+    fs::write(fixture.repo.join("src/middle.rs"), middle_v2).unwrap();
+    fs::write(fixture.repo.join("src/maker.rs"), maker_v2).unwrap();
+    commit_tree(&fixture.repo, "rebind middle to beta and maker to C");
+    fixture.ingest();
+    let rev2 = fixture.at_head();
+
+    let code = fixture.code();
+    let before = resolutions();
+
+    let alpha_def = "src/alpha.rs:3:12-3:16";
+    let beta_def = "src/beta.rs:3:12-3:16";
+    let b_def = "src/b.rs:3:12-3:16";
+
+    let refs_of = |c: &Code, pos: &str, r: &Filter| -> Vec<String> {
+        c.references(&select(pos), r)
+            .unwrap()
+            .references
+            .iter()
+            .map(|x| x.spot.site.label())
+            .collect()
+    };
+
+    // Rev 1 (queried AFTER Rev 2 landed):
+    // - `via_use` (line 5, col 7) and `via_alias` (line 9, col 7) bind to `alpha.rs`
+    // - `via_chain` `ping` (line 13, col 14) binds to `b.rs`
+    assert_eq!(
+        bound(
+            &code
+                .definition(&select("src/caller.rs:5:7"), &rev1)
+                .unwrap()
+        ),
+        alpha_def
+    );
+    assert_eq!(
+        bound(
+            &code
+                .definition(&select("src/caller.rs:9:7"), &rev1)
+                .unwrap()
+        ),
+        alpha_def
+    );
+    assert_eq!(
+        bound(
+            &code
+                .definition(&select("src/caller.rs:13:14"), &rev1)
+                .unwrap()
+        ),
+        b_def
+    );
+
+    let r1_alpha = refs_of(&code, "src/alpha.rs:3:12", &rev1);
+    let r1_beta = refs_of(&code, "src/beta.rs:3:12", &rev1);
+    let r1_b = refs_of(&code, "src/b.rs:3:12", &rev1);
+    assert_eq!(
+        r1_alpha,
+        vec![
+            alpha_def.to_owned(),
+            "src/caller.rs:5:7-5:11".to_owned(),
+            "src/caller.rs:9:7-9:11".to_owned(),
+        ]
+    );
+    assert_eq!(r1_beta, vec![beta_def.to_owned()]);
+    assert_eq!(
+        r1_b,
+        vec![b_def.to_owned(), "src/caller.rs:13:14-13:18".to_owned()]
+    );
+
+    // Rev 2:
+    // - `via_use` and `via_alias` bind strictly to `beta.rs` (NOT stale `alpha.rs`!)
+    // - `via_chain` `ping` is UNRESOLVED `method` (NOT stale `b.rs`!)
+    assert_eq!(
+        bound(
+            &code
+                .definition(&select("src/caller.rs:5:7"), &rev2)
+                .unwrap()
+        ),
+        beta_def
+    );
+    assert_eq!(
+        bound(
+            &code
+                .definition(&select("src/caller.rs:9:7"), &rev2)
+                .unwrap()
+        ),
+        beta_def
+    );
+    assert_eq!(
+        unresolved(
+            &code
+                .definition(&select("src/caller.rs:13:14"), &rev2)
+                .unwrap()
+        ),
+        "method"
+    );
+
+    let r2_alpha = refs_of(&code, "src/alpha.rs:3:12", &rev2);
+    let r2_beta = refs_of(&code, "src/beta.rs:3:12", &rev2);
+    let r2_b = refs_of(&code, "src/b.rs:3:12", &rev2);
+    assert_eq!(r2_alpha, vec![alpha_def.to_owned()]);
+    assert_eq!(
+        r2_beta,
+        vec![
+            beta_def.to_owned(),
+            "src/caller.rs:5:7-5:11".to_owned(),
+            "src/caller.rs:9:7-9:11".to_owned(),
+        ]
+    );
+    assert_eq!(r2_b, vec![b_def.to_owned()]);
+
+    assert_eq!(resolutions(), before);
+
+    // Clean single-revision parity on Rev 2!
+    let clean_r2 = Fixture::new(vec![
+        ("Cargo.toml", MANIFEST.to_owned()),
+        ("src/lib.rs", lib.to_owned()),
+        ("src/alpha.rs", alpha.to_owned()),
+        ("src/beta.rs", beta.to_owned()),
+        ("src/a.rs", mod_a.to_owned()),
+        ("src/b.rs", mod_b.to_owned()),
+        ("src/c.rs", mod_c.to_owned()),
+        ("src/middle.rs", middle_v2.to_owned()),
+        ("src/maker.rs", maker_v2.to_owned()),
+        ("src/caller.rs", caller.to_owned()),
+    ]);
+    clean_r2.ingest();
+    let cr2_code = clean_r2.code();
+    let cr2_rev = clean_r2.at_head();
+    assert_eq!(
+        bound(
+            &cr2_code
+                .definition(&select("src/caller.rs:5:7"), &cr2_rev)
+                .unwrap()
+        ),
+        beta_def
+    );
+    assert_eq!(
+        bound(
+            &cr2_code
+                .definition(&select("src/caller.rs:9:7"), &cr2_rev)
+                .unwrap()
+        ),
+        beta_def
+    );
+    assert_eq!(
+        unresolved(
+            &cr2_code
+                .definition(&select("src/caller.rs:13:14"), &cr2_rev)
+                .unwrap()
+        ),
+        "method"
+    );
+    assert_eq!(refs_of(&cr2_code, "src/alpha.rs:3:12", &cr2_rev), r2_alpha);
+    assert_eq!(refs_of(&cr2_code, "src/beta.rs:3:12", &cr2_rev), r2_beta);
+    assert_eq!(refs_of(&cr2_code, "src/b.rs:3:12", &cr2_rev), r2_b);
 }

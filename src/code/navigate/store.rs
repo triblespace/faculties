@@ -27,7 +27,7 @@
 //! - A coverage mark `{scan, resolver}`, staged last: a reader trusts an
 //!   absence of bindings only in a scan that carries it.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -35,7 +35,7 @@ use triblespace::core::metadata;
 use triblespace::core::query::TriblePattern;
 use triblespace::prelude::*;
 
-use super::methods::{resolve_methods, MethodOutcome};
+use super::methods::resolve_methods;
 use super::resolve::{Binding, Dep, Occurrence, Parsed, Resolver, Role, Site, Sources};
 use crate::code::{self, SpanValue, TextHandle};
 use crate::schemas::code::{
@@ -592,27 +592,30 @@ pub fn stage_scan<R: Recall>(
         .collect();
     let method_res = resolve_methods(&parsed_refs, &mut resolver)?;
 
-    // Stage method definitions using the defining occurrence (`unit + range`)
-    // as identity (pure own-file facts only — zero environment-dependent owner
-    // names stamped onto a shared unit, and same-file `impl a::T` / `impl b::T`
-    // methods never collide).
+    // Stage method definitions per file using the defining occurrence
+    // (`unit + range`) as identity (pure own-file facts only — zero
+    // environment-dependent owner names stamped onto a shared unit, and
+    // same-file `impl a::T` / `impl b::T` methods never collide).
     let mut method_decl_ids: Vec<Option<Id>> = Vec::with_capacity(method_res.defs.len());
-    let mut method_defs_frag = Fragment::empty();
+    let mut method_defs_by_file: BTreeMap<&str, Fragment> = BTreeMap::new();
     for def in &method_res.defs {
         let Some(&unit) = units.get(def.path.as_str()) else {
             method_decl_ids.push(None);
             continue;
         };
+        let frag = method_defs_by_file
+            .entry(def.path.as_str())
+            .or_insert_with(Fragment::empty);
         let range = range_of(&def.site);
         let occ_core = occurrence_core(unit, range);
         let occ_id = occ_core
             .root()
             .expect("method def occurrence core has one root");
-        method_defs_frag += occ_core;
-        let role_h = text(&mut method_defs_frag, "method_definition");
-        let spell_h = text(&mut method_defs_frag, &def.method_name);
-        let kind_h = text(&mut method_defs_frag, "method");
-        method_defs_frag += entity! { ExclusiveId::force_ref(&occ_id) @
+        *frag += occ_core;
+        let role_h = text(frag, "method_definition");
+        let spell_h = text(frag, &def.method_name);
+        let kind_h = text(frag, "method");
+        *frag += entity! { ExclusiveId::force_ref(&occ_id) @
             attrs::role: role_h,
             attrs::mentions: spell_h,
             attrs::kind: kind_h,
@@ -621,70 +624,120 @@ pub fn stage_scan<R: Recall>(
         };
         method_decl_ids.push(Some(occ_id));
     }
-    if !method_defs_frag.facts().is_empty() {
-        stage(method_defs_frag)?;
+    for (_, frag) in method_defs_by_file {
+        if !frag.facts().is_empty() {
+            stage(frag)?;
+        }
     }
 
     // Stage method-call occurrences (role + mentions ONLY — never stamping v1's
     // `attrs::unresolved: "method"` onto the occurrence entity from v2!) and
-    // scan-scoped `rust-nav-v2` bindings for Unique (`k == 1`) and Ambiguous (`k >= 2`).
-    // Unresolved (`k == 0`) emits no v2 binding and is read cleanly as `method` on v2 scans.
-    let mut method_calls_frag = Fragment::empty();
+    // monotone dependency-keyed `rust-nav-v2` positive candidate bindings per
+    // caller file (zero `attrs::scan` in the binding core!). Unchanged files
+    // re-derive the exact same entity IDs so incremental ingests grow only for
+    // files whose dependencies actually changed.
+    let mut method_calls_by_file: BTreeMap<&str, Fragment> = BTreeMap::new();
+    let mut v2_declarations: BTreeMap<Id, Fragment> = BTreeMap::new();
     for call in &method_res.calls {
         let Some(&unit) = units.get(call.path.as_str()) else {
             continue;
         };
+        let frag = method_calls_by_file
+            .entry(call.path.as_str())
+            .or_insert_with(Fragment::empty);
         let range = range_of(&call.site);
         let occ_core = occurrence_core(unit, range);
         let occ_id = occ_core
             .root()
             .expect("method call occurrence core has one root");
-        method_calls_frag += occ_core;
-        let role_h = text(&mut method_calls_frag, Role::Method.name());
-        let spell_h = text(&mut method_calls_frag, &call.method_name);
-        method_calls_frag += entity! { ExclusiveId::force_ref(&occ_id) @
+        *frag += occ_core;
+        let role_h = text(frag, Role::Method.name());
+        let spell_h = text(frag, &call.method_name);
+        *frag += entity! { ExclusiveId::force_ref(&occ_id) @
             attrs::role: role_h,
             attrs::mentions: spell_h,
         };
 
-        match call.outcome {
-            MethodOutcome::Unique(def_idx) => {
-                let Some(target_decl) = method_decl_ids[def_idx] else {
-                    continue;
-                };
-                report.methods_resolved += 1;
-                let bind_core = entity! { _ @
-                    metadata::tag: &KIND_BINDING,
-                    attrs::occurrence: &occ_id,
-                    attrs::scan: &scan,
-                    attrs::resolver: &RESOLVER_RUST_NAV_V2,
-                };
-                let bind_id = bind_core.root().expect("v2 binding core has one root");
-                method_calls_frag += bind_core;
-                method_calls_frag += entity! { ExclusiveId::force_ref(&bind_id) @
-                    attrs::binds: &target_decl,
-                };
+        let mut distinct_targets: BTreeSet<Id> = BTreeSet::new();
+        for cand in &call.candidates {
+            let Some(target_decl) = method_decl_ids[cand.def_idx] else {
+                continue;
+            };
+            let mut relied_units: Vec<Id> = Vec::with_capacity(cand.prov.units.len());
+            let mut missing_unit = false;
+            for dep_path in &cand.prov.units {
+                if let Some(&dep_unit) = units.get(dep_path.as_str()) {
+                    relied_units.push(dep_unit);
+                } else {
+                    missing_unit = true;
+                    break;
+                }
             }
-            MethodOutcome::Ambiguous => {
-                report.methods_ambiguous += 1;
-                let bind_core = entity! { _ @
-                    metadata::tag: &KIND_BINDING,
-                    attrs::occurrence: &occ_id,
-                    attrs::scan: &scan,
-                    attrs::resolver: &RESOLVER_RUST_NAV_V2,
-                };
-                let bind_id = bind_core.root().expect("v2 binding core has one root");
-                method_calls_frag += bind_core;
-                let ambig_h = text(&mut method_calls_frag, "method-ambiguous");
-                method_calls_frag += entity! { ExclusiveId::force_ref(&bind_id) @
-                    attrs::unresolved: ambig_h,
-                };
+            if missing_unit {
+                continue;
             }
-            MethodOutcome::Unresolved => {}
+            let mut relies: Vec<Id> = Vec::new();
+            let mut present: Vec<TextHandle> = Vec::new();
+            let mut absent: Vec<TextHandle> = Vec::new();
+            for dep in &cand.prov.deps {
+                match dep {
+                    Dep::Name {
+                        path,
+                        module,
+                        name,
+                        outcome,
+                    } => {
+                        let mut fact_fragment = Fragment::empty();
+                        let path_handle = text(&mut fact_fragment, path);
+                        let module = text(&mut fact_fragment, module);
+                        let name = text(&mut fact_fragment, name);
+                        let outcome = text(&mut fact_fragment, outcome);
+                        let core = name_fact_core(path_handle, module, name, outcome);
+                        let fact = core.root().expect("name fact core has one root");
+                        fact_fragment += core;
+                        if let Some(declaring) = units.get(path.as_str()) {
+                            let declares = v2_declarations
+                                .entry(*declaring)
+                                .or_insert_with(Fragment::empty);
+                            *declares += fact_fragment.clone();
+                            *declares += entity! { ExclusiveId::force_ref(declaring) @
+                                attrs::declares: &fact,
+                            };
+                        }
+                        *frag += fact_fragment;
+                        relies.push(fact);
+                    }
+                    Dep::Present(path) => present.push(text(frag, path)),
+                    Dep::Absent(path) => absent.push(text(frag, path)),
+                }
+            }
+            *frag += entity! { _ @
+                metadata::tag: &KIND_BINDING,
+                attrs::occurrence: &occ_id,
+                attrs::resolver: &RESOLVER_RUST_NAV_V2,
+                attrs::binds: &target_decl,
+                attrs::relies_unit*: relied_units.iter(),
+                attrs::relies*: relies.iter(),
+                attrs::present*: present,
+                attrs::absent*: absent,
+            };
+            distinct_targets.insert(target_decl);
+        }
+        match distinct_targets.len() {
+            0 => {}
+            1 => report.methods_resolved += 1,
+            _ => report.methods_ambiguous += 1,
         }
     }
-    if !method_calls_frag.facts().is_empty() {
-        stage(method_calls_frag)?;
+    for (_, frag) in method_calls_by_file {
+        if !frag.facts().is_empty() {
+            stage(frag)?;
+        }
+    }
+    for (_, declares) in v2_declarations {
+        if !declares.facts().is_empty() {
+            stage(declares)?;
+        }
     }
 
     report.resolve = started.elapsed();
