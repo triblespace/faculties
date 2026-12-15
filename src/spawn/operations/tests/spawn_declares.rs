@@ -619,6 +619,29 @@ fn a_context_ended_by_a_despawn_is_not_resumed_and_one_only_interrupted_is() {
 }
 
 #[test]
+fn changing_the_declared_provider_keeps_only_the_cover_share() {
+    let f = fixture();
+    f.existing_named("Change providers.", "decl-switch");
+    let mut request = wish(
+        Some("Change providers."),
+        Some("decl-switch"),
+        PlaceWish::Here,
+    );
+    request.declare.launch.provider = Some(Provider::Claude);
+    request.declare.cover = CoverWish {
+        percent: Some(75.0),
+        window: Some(1_000_000),
+    };
+    f.spawn.spawn(&request).unwrap();
+    let mut realise = realising(&f, "decl-switch");
+    realise.provider = Some(Provider::Agy);
+    let cover = started(f.spawn.realise(&realise).unwrap()).cover.unwrap();
+    assert_eq!(cover.percent, 75.0);
+    assert_eq!(cover.window, Some(f.spawn.launch.agy_window));
+    assert_ne!(cover.window_source, "--window");
+}
+
+#[test]
 fn declaration_cover_and_window_drive_first_realise_and_deduplicate_cleanly() {
     let f = fixture();
     let wish = CoverWish {

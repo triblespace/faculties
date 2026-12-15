@@ -18,6 +18,8 @@ const TOOLS: &[Tool] = &[
         input_schema: r#"{"type":"object","properties":{"channel_id":{"type":"string"},"fetch_limit":{"type":"integer","minimum":1,"maximum":100,"default":100},"reconcile_limit":{"type":"integer","minimum":1,"maximum":100,"default":50}},"additionalProperties":false}"# },
     Tool { name: "discord_send", description: "Send literal text and/or attachments as the workspace's Secrets-backed Discord bot after collection WRITE admission, then store the returned observation and attachment bytes. With reply_to, the message is posted as a Discord reply to that stored message. At most 10 files and 20 MiB decoded bytes total; transport request limits may be smaller. An uncertain send or post-send retention failure must not be retried automatically.",
         input_schema: r#"{"type":"object","properties":{"channel_id":{"type":"string"},"text":{"type":"string","maxLength":2000,"description":"Optional literal message body. @file and @- never expand to host input."},"reply_to":{"type":"string","pattern":"^[1-9][0-9]{0,19}$","description":"Optional Discord message id to reply to, as discord_read shows it (id=...). It must be a message stored in this channel; otherwise nothing is sent."},"attachments":{"type":"array","maxItems":10,"items":{"type":"object","properties":{"filename":{"type":"string","minLength":1,"maxLength":255,"description":"Leaf filename, without path separators or control characters."},"media_type":{"type":"string","maxLength":255,"description":"MIME type, e.g. image/png or application/pdf."},"file_id":{"type":"string","pattern":"^[0-9a-fA-F]{32}$","description":"Exact 32-hex Files entity ID or single-file import ID in this workspace, resolved as files_get. Use the Entity or Import ID from files_show or files_add, not a content Hash. A folder import is refused."},"path":{"type":"string","description":"Absolute path of the file on the MCP server's host, read with the server process's permissions, which are a capability, not authority: pass only paths the user or task authorizes, and workspace selection authorizes none."}},"required":["filename","media_type"],"oneOf":[{"required":["file_id"],"not":{"required":["path"]}},{"required":["path"],"not":{"required":["file_id"]}}],"additionalProperties":false}}},"required":["channel_id"],"additionalProperties":false}"# },
+    Tool { name: "discord_say", description: "Queue one literal line for the Discord voice speaker joined to channel_id. Requires Discord collection WRITE. Uses the workspace's storage without opening a second store or loading speech models. A request ID confirms publication only. Playback depends on a connected speaker and, across hosts, sync. Do not retry an uncertain call automatically.",
+        input_schema: r#"{"type":"object","properties":{"channel_id":{"type":"string","pattern":"^[1-9][0-9]{0,19}$","description":"Discord voice channel ID."},"text":{"type":"string","minLength":1,"description":"Words to speak. @file and @- are literal."},"persona":{"type":"string","minLength":1,"description":"Name of the requesting persona."},"guild":{"type":"string","pattern":"^[1-9][0-9]{0,19}$","description":"Optional Discord guild ID to record."},"options":{"type":"object","properties":{"direction":{"type":"string","minLength":1,"description":"Delivery instruction, separate from spoken words. Omit to inherit the speaker's direction."},"clear_direction":{"type":"boolean","description":"Clear the inherited direction. Incompatible with direction or a non-unit cfg_scale."},"cfg_scale":{"type":"number","exclusiveMinimum":0,"description":"Breeze guidance strength."}},"additionalProperties":false}},"required":["channel_id","text","persona"],"additionalProperties":false}"# },
     Tool { name: "discord_channels_list", description: "List the guilds and channels visible to the workspace's Secrets-backed Discord bot through a finite REST query.",
         input_schema: r#"{"type":"object","properties":{"guild":{"type":"string","description":"Optional exact canonical Discord guild snowflake."}},"additionalProperties":false}"# },
     Tool { name: "discord_exclusive_request", description: "Ask for exclusive voice notifications in a Discord voice channel for yourself (persona). Voice notifies every reader by default; for the period asked for, what discord live hears, half-hears or sees there notifies only you, and orient notifies nobody else of it (others get one line that the channel is exclusive to you and one when it is shared again, never what was said). A line keeps the recipients it was published with; what is said after the period is shared again. It is pending until discord live applies it (wait_secs waits for that); discord_exclusive_status shows it requested, active (applied, by which publisher, since when) or ended and counts its lines. One period stands in a channel at a time: a channel already requested refuses another. Notification routing only: Discord membership, discord_read and the pile are the same for every reader. Default length 2h.",
@@ -61,6 +63,16 @@ struct Pull {
     fetch_limit: u32,
     #[serde(default = "reconcile_limit")]
     reconcile_limit: u32,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Say {
+    channel_id: String,
+    text: String,
+    persona: String,
+    guild: Option<String>,
+    #[serde(default)]
+    options: crate::voice::options::SpeechOptions,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -261,6 +273,28 @@ impl Faculty for Discord {
                     )?,
                     out,
                 )
+            }
+            "discord_say" => {
+                let args: Say = decode_arguments(arguments)?;
+                super::validate_snowflake(&args.channel_id).map_err(invalid_arguments)?;
+                if let Some(guild) = &args.guild {
+                    super::validate_snowflake(guild).map_err(invalid_arguments)?;
+                }
+                if args.text.trim().is_empty() || args.persona.trim().is_empty() {
+                    return Err(invalid_arguments("text and persona must not be blank"));
+                }
+                args.options.validate().map_err(invalid_arguments)?;
+                let request = self.operations.request_speech(
+                    args.guild.as_deref(),
+                    &args.channel_id,
+                    &args.text,
+                    &args.options,
+                    Some(&args.persona),
+                )?;
+                out.line(format!(
+                    "queued say request {request:X} for voice channel {}",
+                    args.channel_id
+                ))
             }
             "discord_channels_list" => {
                 let args: Channels = decode_arguments(arguments)?;

@@ -260,6 +260,59 @@ fn selected_history_does_not_acquire_unselected_cold_message_body() {
 }
 
 #[test]
+fn say_queues_literal_speech_for_the_running_owner_without_bot_credentials() -> Result<()> {
+    use faculties::storage::{open_pile_signed, SharedPile, Storage};
+    use triblespace::core::repo::StorageClose;
+
+    let fixture = Fixture::new();
+    let (pile, signer) = open_pile_signed(&fixture.pile, Some(&fixture.key))?;
+    let owner = SharedPile::new(pile);
+    let borrow = || {
+        Storage::shared_local_from_pile(
+            fixture.pile.clone(),
+            Some(fixture.key.clone()),
+            owner.clone(),
+            signer.verifying_key(),
+        )
+    };
+    let writer = borrow();
+    let speaker = borrow();
+    let mcp = discord::mcp::Discord::with_storage(writer.clone());
+    let ops = Discord::with_storage(speaker.clone());
+    let result = call(
+        &mcp,
+        "discord_say",
+        json!({"channel_id":CHANNEL,"persona":"test-speaker","text":"@-",
+            "options":{"direction":"Gently","cfg_scale":2.0}}),
+    )?;
+    let pending = ops.unsettled_speech(CHANNEL)?;
+    assert_eq!(pending.len(), 1);
+    let say = &pending[0];
+    assert_eq!(say.text, "@-");
+    assert_eq!(say.options.direction.as_deref(), Some("Gently"));
+    assert_eq!(say.options.cfg_scale, Some(2.0));
+    assert!(say.started_at.is_none());
+    assert!(result.contains(&format!("{:X}", say.request)));
+    assert!(result.contains("queued"));
+    assert!(ops.unsettled_speech("2")?.is_empty());
+    ops.record_speech(say.request, discord::SayOutcome::Played)?;
+    assert!(ops.unsettled_speech(CHANNEL)?.is_empty());
+    call(
+        &mcp,
+        "discord_say",
+        json!({"channel_id":CHANNEL,"persona":"test-speaker","text":"Hello","guild":"3"}),
+    )?;
+    let next = ops.unsettled_speech(CHANNEL)?;
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].text, "Hello");
+    assert!(next[0].options.is_default());
+    writer.close()?;
+    speaker.close()?;
+    owner.close()?;
+    Ok(())
+}
+
+#[test]
 fn decoder_rejects_bad_ids_numeric_types_duplicates_and_host_fields_without_storage() {
     let directory = tempfile::tempdir().unwrap();
     let pile = directory.path().join("absent.pile");
@@ -277,6 +330,7 @@ fn decoder_rejects_bad_ids_numeric_types_duplicates_and_host_fields_without_stor
             "discord_read",
             "discord_pull",
             "discord_send",
+            "discord_say",
             "discord_channels_list",
             "discord_exclusive_request",
             "discord_exclusive_end",
@@ -319,6 +373,35 @@ fn decoder_rejects_bad_ids_numeric_types_duplicates_and_host_fields_without_stor
         (
             "discord_channels_list",
             r#"{"guild":"18446744073709551616"}"#,
+        ),
+        (
+            "discord_say",
+            r#"{"channel_id":"01","text":"hi","persona":"p"}"#,
+        ),
+        (
+            "discord_say",
+            r#"{"channel_id":"1","text":"hi","persona":"p","guild":"0"}"#,
+        ),
+        (
+            "discord_say",
+            r#"{"channel_id":"1","text":" ","persona":"p"}"#,
+        ),
+        (
+            "discord_say",
+            r#"{"channel_id":"1","text":"hi","persona":" "}"#,
+        ),
+        ("discord_say", r#"{"channel_id":"1","text":"hi"}"#),
+        (
+            "discord_say",
+            r#"{"channel_id":"1","text":"hi","persona":"p","path":"local"}"#,
+        ),
+        (
+            "discord_say",
+            r#"{"channel_id":"1","text":"hi","persona":"p","options":{"direction":"soft","clear_direction":true}}"#,
+        ),
+        (
+            "discord_say",
+            r#"{"channel_id":"1","text":"hi","persona":"p","options":{"cfg_scale":0}}"#,
         ),
         ("discord_channels_list", r#"{"guild":"1","guild":"2"}"#),
     ] {

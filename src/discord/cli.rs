@@ -1,7 +1,6 @@
 //! Discord CLI host input and sync-then-read workflow, and the resident
 //! process (`live`) and the say requests it plays (`say`).
-use super::intake::{self, Intake};
-use super::live::{self, Live, StateDir};
+use super::live::{self, LiveOptions};
 use super::{operations::*, render};
 use crate::out::Out;
 use anyhow::{anyhow, bail, Context, Result};
@@ -9,24 +8,6 @@ use clap::error::ErrorKind;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use std::num::NonZeroU64;
 use std::{fs, io::Read, path::PathBuf};
-
-/// What `discord live --voice-channel` answers in a build without voice.
-#[cfg(not(feature = "discord-voice"))]
-const NO_VOICE: &str =
-    "voice is not built into this discord binary; build it with the discord-voice feature";
-
-/// What `discord live --hear` answers in a build without hearing.
-#[cfg(not(feature = "discord-hearing"))]
-const NO_HEARING: &str = "hearing is not built into this discord binary; build it with the \
-     discord-hearing feature";
-
-/// What `discord live` answers when given nothing to run: only what this
-/// build can run.
-#[cfg(feature = "discord-voice")]
-const NOTHING_TO_RUN: &str = "nothing to run: give --guild and --voice-channel to join a voice \
-     channel, or --intake-channel or --intake-dms for intake";
-#[cfg(not(feature = "discord-voice"))]
-const NOTHING_TO_RUN: &str = "nothing to run: give --intake-channel or --intake-dms for intake";
 
 #[derive(Parser)]
 #[command(
@@ -187,21 +168,6 @@ struct LiveArgs {
         requires = "hear"
     )]
     hear_voice_messages_from: Vec<NonZeroU64>,
-    /// Borrow Discord collection reads and writes from a running Erlkonig
-    /// owner's loopback HTTP endpoint instead of holding the pile open in this
-    /// process. Needs --erlkonig-data-dir and --erlkonig-workspace.
-    #[arg(
-        long,
-        value_name = "URL",
-        requires_all = ["erlkonig_data_dir", "erlkonig_workspace"]
-    )]
-    erlkonig_url: Option<String>,
-    /// Data directory holding the running Erlkonig owner's `mcp.token`.
-    #[arg(long, value_name = "DIR", requires = "erlkonig_url")]
-    erlkonig_data_dir: Option<PathBuf>,
-    /// Exact workspace revision ID (32 hex chars) on the running Erlkonig owner.
-    #[arg(long, value_name = "WORKSPACE_ID", requires = "erlkonig_url")]
-    erlkonig_workspace: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -604,7 +570,15 @@ fn selected_storage(cli: &Cli) -> Result<Option<crate::storage::Storage>> {
 }
 
 pub fn run() -> Result<()> {
-    let mut cli = Cli::parse();
+    run_from(std::env::args_os())
+}
+
+pub fn run_from<I, T>(args: I) -> Result<()>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let mut cli = Cli::parse_from(args);
     match cli.command.take() {
         None => {
             Cli::command().print_help()?;
@@ -641,169 +615,35 @@ fn run_live(cli: &Cli, args: LiveArgs) -> Result<()> {
             .with_writer(std::io::stderr)
             .try_init();
     }
-    let LiveArgs {
-        state,
-        guild,
-        voice_channel,
-        announce,
-        greeting,
-        intake_channels,
-        intake_dms,
-        hear,
-        hear_voice_messages_from,
-        erlkonig_url,
-        erlkonig_data_dir,
-        erlkonig_workspace,
-    } = args;
-    // clap asks for --guild and --voice-channel together.
-    let voice = guild.zip(voice_channel);
-    #[cfg(not(feature = "discord-voice"))]
-    {
-        if voice.is_some() {
-            bail!(NO_VOICE);
+    let storage = selected_storage(cli)?.map(|storage| storage.retained());
+    let token_override = cli_token(cli)?;
+    let options = LiveOptions {
+        state_dir: args.state.state_dir,
+        guild: args.guild,
+        voice_channel: args.voice_channel,
+        announce: args.announce,
+        greeting: args.greeting,
+        intake_channels: args.intake_channels,
+        intake_dms: args.intake_dms,
+        hear: args.hear,
+        hear_voice_messages_from: args.hear_voice_messages_from,
+        voice_env: std::collections::BTreeMap::new(),
+        gateway_url: None,
+    };
+    let live = match live::prepare(storage.clone(), token_override, options) {
+        Ok(live) => live,
+        Err(error) => {
+            return match storage {
+                Some(storage) => storage.finish(Err(error)),
+                None => Err(error),
+            };
         }
-        let _ = (announce, greeting);
-    }
-    #[cfg(not(feature = "discord-hearing"))]
-    if hear {
-        bail!(NO_HEARING);
-    }
-    #[cfg(not(feature = "discord-hearing"))]
-    let _ = hear_voice_messages_from;
-    // What is heard is stored through intake, which hearing therefore runs.
-    let wants_intake = !intake_channels.is_empty() || intake_dms || hear;
-    if voice.is_none() && !wants_intake {
-        bail!(NOTHING_TO_RUN);
-    }
-    let owner_client = match (erlkonig_url, erlkonig_data_dir, erlkonig_workspace) {
-        (Some(url), Some(data_dir), Some(workspace)) => {
-            Some(super::live_bridge::OwnerDiscordClient::connect(
-                &url, &data_dir, workspace,
-            )?)
-        }
-        (None, None, None) => None,
-        _ => bail!("--erlkonig-url, --erlkonig-data-dir, and --erlkonig-workspace must be passed together"),
-    };
-    let storage = if owner_client.is_some() {
-        None
-    } else {
-        selected_storage(cli)?.map(|storage| storage.retained())
-    };
-    if voice.is_some() || hear {
-        if let Some(storage) = &storage {
-            storage.require_ambient_models("discord live voice/hearing")?;
-        }
-    }
-    let state = StateDir::resolve(state.state_dir)?;
-    // What was asked for or begun before now is judged by
-    // `crate::discord::say_turn`, never blindly played.
-    #[cfg(feature = "discord-voice")]
-    let speaker_started = crate::discord::moment(crate::clock::now()?);
-    // The voice plays the say requests of the discord collection and records
-    // their outcomes there: it needs either an owner bridge or a writable pile.
-    #[cfg(feature = "discord-voice")]
-    if voice.is_some() && owner_client.is_none() && cli.pile.is_none() {
-        bail!("the voice plays say requests from the pile; pass --pile or set PILE");
-    }
-    // Either borrow the running Erlkonig owner (zero persistent pile FD) or
-    // share one local retained store for the life of the process.
-    let local_discord = storage
-        .as_ref()
-        .map(|storage| Discord::with_storage(storage.clone()));
-    let discord = match (&owner_client, &local_discord) {
-        (Some(client), _) => Some(super::live_bridge::LiveDiscord::Owner(client.clone())),
-        (None, Some(local)) => Some(super::live_bridge::LiveDiscord::Local(local.clone())),
-        (None, None) => None,
-    };
-    #[cfg(feature = "discord-voice")]
-    if let (Some(_), Some(discord)) = (voice, &discord) {
-        discord.preflight_write().context(
-            "the voice records say request outcomes in the discord collection, which cannot be \
-             written",
-        )?;
-    }
-    let token = match (&owner_client, cli_token(cli)?) {
-        (_, Some(token)) if !token.is_empty() => token,
-        (_, Some(_)) => bail!("empty Discord token"),
-        (Some(client), None) => client.bot_token()?,
-        (None, None) => require_token(cli, local_discord.as_ref())?,
-    };
-    // Intake that cannot write is off, loudly, and a voice connection runs
-    // either way; without one, nothing is left to run.
-    let off = |reason: String| -> Result<Option<Intake>> {
-        if voice.is_none() {
-            bail!("intake cannot run: {reason}");
-        }
-        eprintln!("[discord] intake is off: {reason}");
-        Ok(None)
-    };
-    let intake = match (wants_intake, discord.clone()) {
-        (false, _) => None,
-        (true, None) => off("it needs a pile (--pile or PILE)".to_owned())?,
-        (true, Some(discord)) => {
-            let mut intake = Intake::new(
-                discord,
-                Box::new(Rest::new(token.clone())),
-                intake_channels,
-                intake_dms,
-                state.intake(),
-                intake::floor_at(std::time::SystemTime::now()),
-            );
-            // The voice channel this process joins is the one it publishes,
-            // so it applies that channel's exclusive voice periods.
-            if let Some((_, channel)) = voice {
-                intake.apply_exclusive_voice_in(channel);
-            }
-            match intake.preflight() {
-                Ok(()) => Some(intake),
-                Err(error) => off(format!(
-                    "the discord collection cannot be written: {error:#}"
-                ))?,
-            }
-        }
-    };
-    // The model is the pile's: hearing reads Voxtral out of its model
-    // collection, so it needs the pile as much as intake does.
-    #[cfg(feature = "discord-hearing")]
-    let hearing = match (hear, cli.pile.clone()) {
-        (false, _) => None,
-        (true, None) => bail!("hearing needs a pile (--pile or PILE)"),
-        (true, Some(pile)) => Some(super::hearing::Config {
-            pile,
-            unstored: state.intake().join(intake::UNSTORED_SPEECH),
-            // Wired to intake by `live::run`.
-            voice_messages: None,
-            voice_messages_from: hear_voice_messages_from
-                .iter()
-                .map(|user| user.get())
-                .collect(),
-        }),
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("start the async runtime")?;
-    let outcome = runtime.block_on(live::run(Live {
-        token,
-        intake,
-        #[cfg(feature = "discord-voice")]
-        voice: voice.map(|(guild, channel)| super::voice::Config {
-            guild,
-            channel,
-            announce,
-            greeting,
-            #[cfg(feature = "discord-hearing")]
-            hearing,
-            requests: super::say::SayQueue::new(
-                discord
-                    .clone()
-                    .expect("the voice was refused without a pile"),
-                channel,
-                speaker_started,
-            ),
-            pile: cli.pile.clone(),
-        }),
-    }));
+    let outcome = runtime.block_on(live::run(live));
     // Whatever is still running (a download, say) does not hold the process
     // up past its own bounded shutdown.
     runtime.shutdown_timeout(std::time::Duration::from_secs(1));
@@ -902,7 +742,7 @@ fn warm(pile: Option<&std::path::Path>, text: &str, hear: bool, out: &mut Out<'_
 
 #[cfg(not(feature = "discord-voice"))]
 fn warm(_: Option<&std::path::Path>, _: &str, _: bool, _: &mut Out<'_>) -> Result<()> {
-    bail!(NO_VOICE)
+    bail!(live::NO_VOICE)
 }
 
 /// `discord warm --hear`: the hearing model loaded as `live --hear` loads
@@ -1572,7 +1412,7 @@ mod tests {
                 "--voice-channel",
                 "2",
             ]);
-            assert_eq!(voice, NO_VOICE);
+            assert_eq!(voice, live::NO_VOICE);
         }
         #[cfg(feature = "discord-voice")]
         {

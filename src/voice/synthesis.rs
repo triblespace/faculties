@@ -23,11 +23,15 @@ pub enum ModelSources {
     Invalid(String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct BreezeSources {
     /// The pile whose model collection (`TRIBLESPACE_COLLECTION_MODELS`)
     /// holds Breeze's `nvfp4` root. Every weight is copied to the device.
     pub pile: PathBuf,
+    /// Optional already-open shared storage (for in-process hosts such as
+    /// `erlkonig-owner`) so Breeze reads both `files:` references and the
+    /// workspace's `models` collection through the host's single open pile.
+    pub storage: Option<crate::storage::Storage>,
     pub reference_wav: ReferenceSource,
     pub reference_text: ReferenceSource,
     /// Where the clip's encoded codes are kept between starts, so a start
@@ -43,6 +47,20 @@ pub struct BreezeSources {
     pub reference_cache: Option<PathBuf>,
     pub direction: Option<String>,
     pub cfg_scale: f32,
+}
+
+impl std::fmt::Debug for BreezeSources {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BreezeSources")
+            .field("pile", &self.pile)
+            .field("storage", &self.storage.is_some())
+            .field("reference_wav", &self.reference_wav)
+            .field("reference_text", &self.reference_text)
+            .field("reference_cache", &self.reference_cache)
+            .field("direction", &self.direction)
+            .field("cfg_scale", &self.cfg_scale)
+            .finish()
+    }
 }
 
 /// Where a Breeze reference input is read from: a host path, or a Files
@@ -87,10 +105,10 @@ impl BreezeSources {
             .iter()
             .any(|source| matches!(source, ReferenceSource::Files(_)))
             .then(|| {
-                crate::files::operations::Files::with_storage(crate::storage::Storage::shared(
-                    self.pile.clone(),
-                    None,
-                ))
+                let storage = self.storage.clone().unwrap_or_else(|| {
+                    crate::storage::Storage::shared(self.pile.clone(), None)
+                });
+                crate::files::operations::Files::with_storage(storage)
             });
         let read = |source: &ReferenceSource, what: &str| -> Result<anybytes::Bytes> {
             match source {
@@ -141,6 +159,36 @@ impl ModelSources {
     pub fn from_environment(pile: Option<&Path>) -> Self {
         Self::from_lookup(&|name| std::env::var_os(name), &crate::model_dir(), pile)
             .unwrap_or_else(|error| Self::Invalid(error.to_string()))
+    }
+
+    /// Capture launcher configuration from explicit `overrides` (falling back
+    /// to process environment) and optional already-open `storage`, without
+    /// mutating `std::env` or opening any file or device.
+    pub fn from_settings(
+        overrides: &std::collections::BTreeMap<String, String>,
+        pile: Option<&Path>,
+        storage: Option<crate::storage::Storage>,
+    ) -> Self {
+        let model_dir = overrides
+            .get("FACULTIES_MODEL_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(crate::model_dir);
+        let effective_pile = pile.or_else(|| storage.as_ref().map(|s| s.path()));
+        let mut parsed = Self::from_lookup(
+            &|name| {
+                overrides
+                    .get(name)
+                    .map(OsString::from)
+                    .or_else(|| std::env::var_os(name))
+            },
+            &model_dir,
+            effective_pile,
+        )
+        .unwrap_or_else(|error| Self::Invalid(error.to_string()));
+        if let Self::Breeze(ref mut breeze) = parsed {
+            breeze.storage = storage;
+        }
+        parsed
     }
 
     fn from_lookup(
@@ -213,6 +261,7 @@ impl ModelSources {
                 };
                 Ok(Self::Breeze(BreezeSources {
                     pile,
+                    storage: None,
                     reference_wav: reference("FACULTIES_BREEZE_REFERENCE_WAV")?,
                     reference_text: reference("FACULTIES_BREEZE_REFERENCE_TEXT")?,
                     reference_cache,
@@ -514,9 +563,14 @@ impl Synthesizer {
             },
         };
         config.validate()?;
-        let models = crate::model_storage::models(&source.pile)?;
         // Every weight is copied to the device; nothing stays aliased.
-        let session = mary::speak::Synthesizer::spawn_breeze(models, config)?;
+        let session = if let Some(storage) = &source.storage {
+            let models = crate::model_storage::models_from_storage(storage)?;
+            mary::speak::Synthesizer::spawn_breeze(models, config)?
+        } else {
+            let models = crate::model_storage::models(&source.pile)?;
+            mary::speak::Synthesizer::spawn_breeze(models, config)?
+        };
         Ok(Resident {
             session,
             reference_seconds,
@@ -988,6 +1042,7 @@ mod tests {
     fn sources(pile: &Path, wav: ReferenceSource, text: ReferenceSource) -> BreezeSources {
         BreezeSources {
             pile: pile.to_path_buf(),
+            storage: None,
             reference_wav: wav,
             reference_text: text,
             reference_cache: None,

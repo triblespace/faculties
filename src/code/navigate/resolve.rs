@@ -420,9 +420,9 @@ struct ModuleNames {
 }
 
 /// A parsed file, kept for one command only.
-struct Parsed {
-    file: syn::File,
-    line_offset: u64,
+pub(crate) struct Parsed {
+    pub(crate) file: syn::File,
+    pub(crate) line_offset: u64,
 }
 
 /// rustc's shebang rule, as in [`crate::code::extract`].
@@ -441,7 +441,7 @@ fn to_pos(at: LineColumn, offset: u64) -> Pos {
     }
 }
 
-fn site_of(path: &str, span: Span, offset: u64) -> Site {
+pub(crate) fn site_of(path: &str, span: Span, offset: u64) -> Site {
     Site {
         path: path.to_owned(),
         start: to_pos(span.start(), offset),
@@ -679,6 +679,75 @@ impl<'s> Resolver<'s> {
     /// the file's existence ([`Resolver::present`]).
     fn parse(&mut self, path: &str) -> Option<Rc<Parsed>> {
         self.load(path).1
+    }
+
+    /// Borrow a file's already-memoised `syn::File` parse so sibling ingest
+    /// passes (such as [`super::methods`]) reuse the exact same parse without
+    /// reparsing source text.
+    pub(crate) fn parsed_file(&mut self, path: &str) -> Option<Rc<Parsed>> {
+        self.load(path).1
+    }
+
+    /// Resolve a syntactic path in `(file, inline_module)` using this resolver's
+    /// full module/import/alias rules, returning the canonical in-revision
+    /// [`Target`] when uniquely resolved.
+    /// Resolve a syntactic `syn::Path` in `(file, module)` using this
+    /// resolver's exact module-tree, `use`-alias, re-export, and glob scope,
+    /// returning both the target (if an in-revision item) and every cross-file
+    /// [`Dep`] read during that lookup.
+    pub(crate) fn resolve_path_target_scoped(
+        &mut self,
+        file: &str,
+        module: &[String],
+        syn_path: &syn::Path,
+        role: Role,
+    ) -> (Option<Target>, BTreeSet<Dep>) {
+        let segments: Vec<String> = syn_path
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect();
+        self.resolve_segments_target_scoped(
+            file,
+            module,
+            &segments,
+            syn_path.leading_colon.is_some(),
+            role,
+        )
+    }
+
+    /// Like [`Self::resolve_path_target_scoped`], over explicit path segments.
+    pub(crate) fn resolve_segments_target_scoped(
+        &mut self,
+        file: &str,
+        module: &[String],
+        segments: &[String],
+        leading_colon: bool,
+        role: Role,
+    ) -> (Option<Target>, BTreeSet<Dep>) {
+        if segments.is_empty() {
+            return (None, BTreeSet::new());
+        }
+        let occ = Occurrence {
+            role,
+            segments: segments.to_vec(),
+            leading_colon,
+            site: Site {
+                path: file.to_owned(),
+                start: Pos { line: 1, column: 1 },
+                end: Pos { line: 1, column: 1 },
+            },
+            local: None,
+            module: module.to_vec(),
+            qualified_self: false,
+            binds: None,
+        };
+        let (binding, deps) = self.resolve_scoped(&occ);
+        let target = match binding {
+            Binding::Item { target, .. } => Some(target),
+            _ => None,
+        };
+        (target, deps)
     }
 
     fn load(&mut self, path: &str) -> (bool, Option<Rc<Parsed>>) {

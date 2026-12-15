@@ -525,9 +525,107 @@ fn a_context_its_node_stopped_comes_back_with_the_node() {
     }
 }
 
+/// CC, 14 Dec 2026 (goal e0473dcb): a next context of a zooid `auto` put on
+/// one codex account goes on drawing on that account, through this host's
+/// login for it, not the host's default login. When the host has no login
+/// for it, the default runs and the reason says so.
+#[test]
+fn a_next_context_goes_on_with_its_predecessors_codex_account() {
+    use crate::schemas::quota::{PROVIDER_CLAUDE, PROVIDER_CODEX};
+    let f = fixture();
+    let (spent_login, spent) = codex_login(f.directory.path(), "spent.json", "acct-spent");
+    let (free_login, free) = codex_login(f.directory.path(), "free.json", "acct-free");
+    let node = f.relaunch(|launch| {
+        launch.parent_owned = true;
+        launch.codex_auth = vec![spent_login.clone(), free_login.clone()];
+    });
+    read_quota(&f, PROVIDER_CLAUDE, "claude-account", 50.0);
+    read_quota(&f, PROVIDER_CODEX, &spent, 100.0);
+    read_quota(&f, PROVIDER_CODEX, &free, 0.0);
+    let mut request = named(&f, "Codex resident on accounts.", "account-test", true);
+    request.provider = Provider::Auto;
+    let first = committed(&node, &LaunchRequest::Run(request));
+    assert_eq!(
+        run_of(&node, "account-test", first.run).account,
+        [free.clone()]
+    );
+    node.parent_stopped("account-test", first.run).unwrap();
+    node.finish(
+        "account-test",
+        first.run,
+        ChildExit::Exited {
+            code: Some(0),
+            signal: None,
+        },
+    )
+    .unwrap();
+    let second = committed(
+        &node,
+        &LaunchRequest::Next {
+            name: "account-test".to_owned(),
+            after: first.run,
+        },
+    );
+    let run = run_of(&node, "account-test", second.run);
+    assert_eq!(run.provider, ["codex"]);
+    assert_eq!(run.account, [free.clone()]);
+    let home = hosted::codex_home(&node.launch.state_dir, "account-test", second.run);
+    assert_eq!(
+        std::fs::read_link(home.join("auth.json")).unwrap(),
+        free_login
+    );
+
+    // A host without a login for that account doesn't fall back to its
+    // default login, which is the spent one here: it scores its own codex
+    // logins as auto does and runs on the one with headroom.
+    let (other_login, other) = codex_login(f.directory.path(), "other.json", "acct-other");
+    read_quota(&f, PROVIDER_CODEX, &other, 20.0);
+    let elsewhere = f.relaunch(|launch| {
+        launch.parent_owned = true;
+        launch.codex_auth = vec![spent_login.clone(), other_login.clone()];
+    });
+    elsewhere
+        .parent_stopped("account-test", second.run)
+        .unwrap();
+    elsewhere
+        .finish(
+            "account-test",
+            second.run,
+            ChildExit::Exited {
+                code: Some(0),
+                signal: None,
+            },
+        )
+        .unwrap();
+    let third = committed(
+        &elsewhere,
+        &LaunchRequest::Next {
+            name: "account-test".to_owned(),
+            after: second.run,
+        },
+    );
+    let run = run_of(&elsewhere, "account-test", third.run);
+    assert_eq!(run.account, [other.clone()]);
+    assert!(
+        run.provider_reason[0].contains(&format!(
+            "account {} has no codex login on this host, so it chose codex account {}",
+            &free[..8],
+            &other[..8]
+        )),
+        "{:?}",
+        run.provider_reason
+    );
+    let home = hosted::codex_home(&elsewhere.launch.state_dir, "account-test", third.run);
+    assert_eq!(
+        std::fs::read_link(home.join("auth.json")).unwrap(),
+        other_login
+    );
+}
+
 /// Without the node's record, an end the node did not say it caused keeps
-/// its meaning: a signal, an exit 0 short of the limit, and a lost run each
-/// leave the zooid down, as before.
+/// its meaning: a signal, an exit 0 short of the limit, and a lost run of a
+/// zooid no declaration stands for each leave the zooid down, as before (a
+/// standing zooid's lost run comes back: see the tests below).
 #[test]
 fn an_end_its_node_did_not_record_stopping_still_starts_nothing() {
     let f = fixture();
@@ -662,4 +760,190 @@ fn only_a_live_run_of_this_node_can_be_recorded_as_stopped_by_it() {
     assert!(!run_of(&node, "ended-test", first.run).parent_stopped);
     let unit = f.spawn.run(&agy_request(&f, "unit-stopped-test")).unwrap();
     assert!(node.parent_stopped("unit-stopped-test", unit.run).is_err());
+}
+
+/// A first-only realisation of `name`'s standing declaration on agy, as a
+/// node's placement pass asks for it.
+fn first_only(f: &Fixture, name: &str) -> crate::spawn::RealiseRequest {
+    crate::spawn::RealiseRequest {
+        name: name.to_owned(),
+        workdir: Some(f.directory.path().join("lane")),
+        effort: None,
+        provider: Some(Provider::Agy),
+        cover: CoverWish::default(),
+        resident: false,
+        spawner: None,
+        declaration: None,
+        first_only: true,
+        occurrence: None,
+        workdir_root: None,
+    }
+}
+
+/// A zooid declared on this host and realised by its node, whose transcript
+/// holds a live conversation: what an owner crash leaves behind.
+fn standing(node: &Spawn, f: &Fixture, name: &str) -> Launched {
+    let brief = format!("Standing {name}.");
+    f.existing_named(&brief, name);
+    f.spawn
+        .spawn(&crate::spawn::SpawnRequest {
+            brief: Some(brief),
+            name: Some(name.to_owned()),
+            place: crate::spawn::PlaceWish::Here,
+            declare: crate::spawn::DeclareWish::default(),
+            spawner: "agent-cc".to_owned(),
+            occurrence: None,
+        })
+        .unwrap();
+    let launched = committed(node, &LaunchRequest::Realise(first_only(f, name)));
+    let _ = std::fs::remove_file(&launched.report);
+    converse(f, name, 2);
+    launched
+}
+
+/// `name`'s agy conversation `c-1`, now `steps` calls long.
+fn converse(f: &Fixture, name: &str, steps: u64) {
+    let lines: Vec<String> = (0..steps)
+        .map(|step| agy_line(step, step * 50_000))
+        .collect();
+    let path = agy_transcript(&agy_home_of(f, name), "c-1", &lines, "");
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(std::time::SystemTime::now() + Duration::from_secs(steps))
+        .unwrap();
+}
+
+/// Goal ad12ea7f (JP, 14 Dec 2026): a standing zooid whose run its own node
+/// lost (the owner crashed, or could not record stopping it) comes back by
+/// itself, as one its node stopped does. Recovery's finish still starts
+/// nothing; the node's next placement pass, refused a first context, finds
+/// the next one due.
+#[test]
+fn a_standing_zooids_lost_run_comes_back_with_its_node() {
+    let f = fixture();
+    let (agy, _) = fake_agy(&f, "standing-lost");
+    let node = node(&f, &agy);
+    let host = node.local_host().unwrap();
+    let name = "standing-lost-test";
+    let first = standing(&node, &f, name);
+    let finished = node.finish(name, first.run, ChildExit::Lost).unwrap();
+    assert!(finished.next.is_none(), "a lost finish starts nothing");
+    assert!(matches!(
+        node.commit(&LaunchRequest::Realise(first_only(&f, name)))
+            .unwrap(),
+        Commit::Refused(crate::spawn::Refusal::AlreadyRealised { run }) if run == first.run
+    ));
+    let view = node.show(name).unwrap();
+    let (_, cause) = next_context_due_with_cause(&view, first.run, host)
+        .unwrap_or_else(|why| panic!("not due: {why}"));
+    assert_eq!(cause, NextContextCause::Lost);
+    let second = committed(
+        &node,
+        &LaunchRequest::Next {
+            name: name.to_owned(),
+            after: first.run,
+        },
+    );
+    assert_eq!(
+        run_of(&node, name, second.run).previous_context,
+        [first.run]
+    );
+    assert_eq!(
+        second.agy_resume.conversation.as_deref(),
+        Some("c-1"),
+        "agy goes on in its own conversation ({})",
+        second.agy_resume.reason
+    );
+}
+
+/// A lost run is its own node's to bring back, and only while its zooid
+/// stands there: at rest it stays at rest, and once declared on another
+/// host neither node starts it (JP, 13 Dec: a copy of a zooid on two hosts
+/// is reconciled at rollover, but none is started for a run another host
+/// owns).
+#[test]
+fn a_lost_run_stays_down_at_rest_or_once_its_zooid_lives_elsewhere() {
+    let f = fixture();
+    let (agy, _) = fake_agy(&f, "lost-down");
+    let node = node(&f, &agy);
+    let host = node.local_host().unwrap();
+
+    let rested = standing(&node, &f, "lost-rested-test");
+    node.finish("lost-rested-test", rested.run, ChildExit::Lost)
+        .unwrap();
+    f.spawn
+        .despawn(&crate::spawn::DespawnRequest {
+            name: "lost-rested-test".to_owned(),
+            persona: "agent-cc".to_owned(),
+            report: None,
+            reason: Some("done".to_owned()),
+        })
+        .unwrap();
+    let view = node.show("lost-rested-test").unwrap();
+    let why = next_context_due(&view, rested.run, host).unwrap_err();
+    assert!(why.contains("rest") || why.contains("despawn"), "{why}");
+
+    let moved = standing(&node, &f, "lost-moved-test");
+    node.finish("lost-moved-test", moved.run, ChildExit::Lost)
+        .unwrap();
+    let far: HostKey = Inline::new([42; 32]);
+    f.spawn
+        .spawn(&crate::spawn::SpawnRequest {
+            brief: None,
+            name: Some("lost-moved-test".to_owned()),
+            place: crate::spawn::PlaceWish::At(crate::spawn::Place::Host(far)),
+            declare: crate::spawn::DeclareWish::default(),
+            spawner: "agent-cc".to_owned(),
+            occurrence: None,
+        })
+        .unwrap();
+    let view = node.show("lost-moved-test").unwrap();
+    let here = next_context_due(&view, moved.run, host).unwrap_err();
+    assert!(here.contains("lives on"), "{here}");
+    let there = next_context_due(&view, moved.run, far).unwrap_err();
+    assert!(there.contains("another host"), "{there}");
+}
+
+/// No crash loop, by structure, not by a timer: a context started for a
+/// lost run that is itself lost before its first turn (nothing of its own
+/// part of the conversation, no reply, no capacity end) does not start
+/// another; it is left for a person. One that lived first comes back again.
+#[test]
+fn a_context_started_for_a_lost_run_and_lost_before_its_first_turn_stays_down() {
+    let f = fixture();
+    let (agy, _) = fake_agy(&f, "lost-loop");
+    let node = node(&f, &agy);
+    let host = node.local_host().unwrap();
+    for (name, lives) in [("lost-twice-test", false), ("lost-lived-test", true)] {
+        let first = standing(&node, &f, name);
+        node.finish(name, first.run, ChildExit::Lost).unwrap();
+        let second = committed(
+            &node,
+            &LaunchRequest::Next {
+                name: name.to_owned(),
+                after: first.run,
+            },
+        );
+        let _ = std::fs::remove_file(&second.report);
+        if lives {
+            converse(&f, name, 3);
+        }
+        node.finish(name, second.run, ChildExit::Lost).unwrap();
+        let view = node.show(name).unwrap();
+        let due = next_context_due_with_cause(&view, second.run, host);
+        if lives {
+            let (_, cause) = due.unwrap_or_else(|why| panic!("{name}: not due: {why}"));
+            assert_eq!(cause, NextContextCause::Lost, "{name}");
+        } else {
+            let why = due.unwrap_err();
+            assert!(why.contains("first turn"), "{name}: {why}");
+            assert!(
+                node.commit(&LaunchRequest::Next {
+                    name: name.to_owned(),
+                    after: second.run,
+                })
+                .is_err(),
+                "{name}"
+            );
+        }
+    }
 }

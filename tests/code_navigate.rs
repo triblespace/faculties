@@ -114,6 +114,26 @@ impl Fixture {
     }
 }
 
+fn commit_tree(dir: &Path, msg: &str) {
+    let repo = git2::Repository::open(dir).unwrap();
+    let mut index = repo.index().unwrap();
+    index.remove_all(["*"], None).unwrap();
+    index
+        .add_all(["."], git2::IndexAddOption::DEFAULT, None)
+        .unwrap();
+    index.write().unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let parent = repo.head().unwrap().peel_to_commit().unwrap();
+    let sig = git2::Signature::new(
+        "fixture",
+        "fixture@example.invalid",
+        &git2::Time::new(7200, 0),
+    )
+    .unwrap();
+    repo.commit(Some("HEAD"), &sig, &sig, msg, &tree, &[&parent])
+        .unwrap();
+}
+
 fn head(repo: &Path) -> String {
     git2::Repository::open(repo)
         .unwrap()
@@ -764,6 +784,7 @@ fn attribute_growth_by_record_type() {
         (attrs::unresolved.id(), "unresolved"),
         (attrs::occurrence.id(), "occurrence"),
         (attrs::relies.id(), "relies"),
+        (attrs::relies_unit.id(), "relies_unit"),
         (attrs::declares.id(), "declares"),
         (attrs::present.id(), "present"),
         (attrs::absent.id(), "absent"),
@@ -988,5 +1009,1141 @@ fn attribute_growth_by_record_type() {
             "pile growth {label}: initial {} · no-op {} · leaf {} · root comment {}",
             steps[0], steps[1], steps[2], steps[3]
         );
+    }
+}
+
+#[test]
+fn rust_nav_v2_six_avalanche_rules_resolve_methods_and_references_without_query_parse() {
+    let lib = "pub mod engine;\npub mod worker;\npub mod caller;\n";
+    let engine = r#"pub struct Engine;
+
+impl Engine {
+    pub fn step(&self) -> usize {
+        1
+    }
+}
+"#;
+    let worker = r#"use crate::engine::Engine;
+
+pub struct Worker {
+    pub engine: Engine,
+}
+
+impl Worker {
+    pub fn make_engine(&self) -> Engine {
+        Engine
+    }
+
+    pub fn ping(&self) -> usize {
+        self.engine.step()
+    }
+}
+"#;
+    let caller = r#"use crate::engine::Engine;
+use crate::worker::Worker;
+
+pub fn drive(
+    w: Worker,
+    opt: Option<Worker>,
+    res: Result<Engine, ()>,
+    items: Vec<Worker>,
+    unknown: UnknownExt,
+) -> Result<usize, ()> {
+    let alias = w;
+    let a = alias.ping();
+    let b = opt.unwrap().ping();
+    let c = res?.step();
+    let d = alias.make_engine().step();
+    let mut e = 0;
+    for item in items {
+        e += item.ping();
+    }
+    let _u = unknown.ping();
+    Ok(a + b + c + d + e)
+}
+"#;
+
+    let fixture = Fixture::new(vec![
+        ("Cargo.toml", MANIFEST.to_owned()),
+        ("src/lib.rs", lib.to_owned()),
+        ("src/engine.rs", engine.to_owned()),
+        ("src/worker.rs", worker.to_owned()),
+        ("src/caller.rs", caller.to_owned()),
+    ]);
+    fixture.ingest();
+    let code = fixture.code();
+    let rev = fixture.at_head();
+
+    let before = resolutions();
+
+    // R1 local_type (`alias.ping()` on line 12, col 19)
+    let def_local = code
+        .definition(&select("src/caller.rs:12:19"), &rev)
+        .unwrap();
+    assert_eq!(bound(&def_local), "src/worker.rs:12:12-12:16");
+    assert!(def_local.v2_covered);
+    let rendered = collect(|out| navigate::render::definition(&def_local, out));
+    assert!(rendered.contains("rust-nav-v2"), "{rendered}");
+    assert!(
+        rendered.contains("unique syntactic candidate"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("not compiler-checked"), "{rendered}");
+
+    // R2 field_type (`self.engine.step()` on worker.rs line 13, col 21)
+    let def_field = code
+        .definition(&select("src/worker.rs:13:21"), &rev)
+        .unwrap();
+    assert_eq!(bound(&def_field), "src/engine.rs:4:12-4:16");
+
+    // R3 unwrap (`opt.unwrap().ping()` line 13, col 26 and `res?.step()` line 14, col 18)
+    let def_unwrap = code
+        .definition(&select("src/caller.rs:13:26"), &rev)
+        .unwrap();
+    assert_eq!(bound(&def_unwrap), "src/worker.rs:12:12-12:16");
+    let def_try = code
+        .definition(&select("src/caller.rs:14:18"), &rev)
+        .unwrap();
+    assert_eq!(bound(&def_try), "src/engine.rs:4:12-4:16");
+
+    // R6 method_ret chain (`alias.make_engine().step()` line 15, col 33)
+    let def_chain = code
+        .definition(&select("src/caller.rs:15:33"), &rev)
+        .unwrap();
+    assert_eq!(bound(&def_chain), "src/engine.rs:4:12-4:16");
+
+    // R4 iter_elem (`for item in items { item.ping() }` line 18, col 19)
+    let def_iter = code
+        .definition(&select("src/caller.rs:18:19"), &rev)
+        .unwrap();
+    assert_eq!(bound(&def_iter), "src/worker.rs:12:12-12:16");
+
+    // k == 0 unknown receiver (`unknown.ping()` line 20, col 22) MUST stay unresolved!
+    let def_unknown = code
+        .definition(&select("src/caller.rs:20:22"), &rev)
+        .unwrap();
+    assert_eq!(unresolved(&def_unknown), "method");
+
+    // References starting from the method definition site (`worker.rs:12:12` `ping`)
+    let refs_ping = code
+        .references(&select("src/worker.rs:12:12"), &rev)
+        .unwrap();
+    let sites: Vec<String> = refs_ping
+        .references
+        .iter()
+        .map(|r| r.spot.site.label())
+        .collect();
+    assert!(
+        sites.contains(&"src/worker.rs:12:12-12:16".to_owned()),
+        "{sites:?}"
+    );
+    assert!(
+        sites.contains(&"src/caller.rs:12:19-12:23".to_owned()),
+        "{sites:?}"
+    );
+    assert!(
+        sites.contains(&"src/caller.rs:13:26-13:30".to_owned()),
+        "{sites:?}"
+    );
+    assert!(
+        sites.contains(&"src/caller.rs:18:19-18:23".to_owned()),
+        "{sites:?}"
+    );
+    assert!(
+        !sites.contains(&"src/caller.rs:20:22-20:26".to_owned()),
+        "{sites:?}"
+    );
+    let unbound_map: std::collections::HashMap<_, _> = refs_ping.unbound.iter().cloned().collect();
+    assert_eq!(
+        unbound_map.get("method").map(Vec::len),
+        Some(1),
+        "{unbound_map:?}"
+    );
+
+    // References starting from a method call site (`caller.rs:15:33` `step`)
+    let refs_step = code
+        .references(&select("src/caller.rs:15:33"), &rev)
+        .unwrap();
+    let step_sites: Vec<String> = refs_step
+        .references
+        .iter()
+        .map(|r| r.spot.site.label())
+        .collect();
+    assert!(
+        step_sites.contains(&"src/engine.rs:4:12-4:16".to_owned()),
+        "{step_sites:?}"
+    );
+    assert!(
+        step_sites.contains(&"src/worker.rs:13:21-13:25".to_owned()),
+        "{step_sites:?}"
+    );
+    assert!(
+        step_sites.contains(&"src/caller.rs:14:18-14:22".to_owned()),
+        "{step_sites:?}"
+    );
+    assert!(
+        step_sites.contains(&"src/caller.rs:15:33-15:37".to_owned()),
+        "{step_sites:?}"
+    );
+
+    // Zero query-time parsing!
+    assert_eq!(
+        resolutions(),
+        before,
+        "queries must never re-run the resolver"
+    );
+}
+
+#[test]
+fn rust_nav_v2_scan_isolation_byte_identical_caller_across_v1_unique_ambiguous_and_recovered_scans()
+{
+    use faculties::code as catalogue;
+    use faculties::code::extract;
+    use faculties::code::ingest::CodeImportWriter;
+    use faculties::schemas::code::{
+        attrs, Language, KIND_OCCURRENCE, KIND_RESOLUTION, RESOLVER_RUST_NAV_V1,
+    };
+    use std::collections::HashMap;
+    use triblespace::core::metadata;
+    use triblespace::prelude::blobencodings::UTF8String;
+    use triblespace::prelude::*;
+
+    // Byte-identical caller across ALL FOUR scans in one shared pile!
+    let caller =
+        "use crate::widget::Widget;\n\npub fn call_ping(w: Widget) -> usize {\n    w.ping()\n}\n";
+    let widget = "pub struct Widget;\n\nimpl Widget {\n    pub fn ping(&self) -> usize {\n        1\n    }\n}\n";
+    let extra_conflict = "use crate::widget::Widget;\n\nimpl Widget {\n    pub fn ping(&self) -> usize {\n        2\n    }\n}\n";
+    let lib_base = "pub mod caller;\npub mod widget;\n";
+    let lib_with_extra = "pub mod caller;\npub mod extra;\npub mod widget;\n";
+
+    let fixture = Fixture::new(vec![
+        ("Cargo.toml", MANIFEST.to_owned()),
+        ("src/lib.rs", lib_base.to_owned()),
+        ("src/widget.rs", widget.to_owned()),
+        ("src/caller.rs", caller.to_owned()),
+    ]);
+
+    // Scan 1: Pre-v2 `v1`-only scan staged manually into the SAME pile (only RESOLVER_RUST_NAV_V1 mark,
+    // plus the v1 `occ @ unresolved: "method"` on `w.ping()` — zero v2 bindings!).
+    {
+        let mut writer = CodeImportWriter::open(&fixture.pile, Some(&fixture.key)).unwrap();
+        let scan_core = catalogue::scan_core(
+            catalogue::text_handle("nav-demo"),
+            catalogue::text_handle("v1only00"),
+        );
+        let scan = scan_core.root().unwrap();
+        let mut frag = scan_core;
+        frag += catalogue::scan_annotation(scan, faculties::clock::point_now().unwrap(), "commit");
+        let _ = frag.put::<UTF8String, _>("nav-demo".to_owned());
+        let _ = frag.put::<UTF8String, _>("v1only00".to_owned());
+        writer.stage_fragment(frag).unwrap();
+        let files = [
+            ("Cargo.toml", MANIFEST),
+            ("src/lib.rs", lib_base),
+            ("src/widget.rs", widget),
+            ("src/caller.rs", caller),
+        ];
+        let mut caller_unit = None;
+        for (path, text) in files {
+            let lang = Language::of_path(path).unwrap();
+            let extracted = extract::extract(text, lang);
+            let (ufrag, unit) =
+                catalogue::unit_fragment("nav-demo", path, lang, text.as_bytes(), &extracted);
+            writer.stage_fragment(ufrag).unwrap();
+            writer
+                .stage_fragment(catalogue::scan_holds(scan, unit))
+                .unwrap();
+            if path == "src/caller.rs" {
+                caller_unit = Some(unit);
+            }
+        }
+        // Stage v1 occurrence for `w.ping()` (`src/caller.rs:4:7-4:11`, 0-based col 6..10) + v1 mark.
+        let cunit = caller_unit.unwrap();
+        let range: faculties::code::SpanValue = (4u64, 6u64, 4u64, 10u64).to_inline();
+        let mut v1_frag = Fragment::empty();
+        let occ_core = entity! { _ @
+            metadata::tag: &KIND_OCCURRENCE,
+            attrs::unit: &cunit,
+            attrs::source_range: range,
+        };
+        let occ = occ_core.root().unwrap();
+        v1_frag += occ_core;
+        let role_h = v1_frag.put::<UTF8String, _>("method".to_owned());
+        let spell_h = v1_frag.put::<UTF8String, _>("ping".to_owned());
+        let reason_h = v1_frag.put::<UTF8String, _>("method".to_owned());
+        v1_frag += entity! { ExclusiveId::force_ref(&occ) @
+            attrs::role: role_h,
+            attrs::mentions: spell_h,
+            attrs::unresolved: reason_h,
+        };
+        v1_frag += entity! { _ @
+            metadata::tag: &KIND_RESOLUTION,
+            attrs::scan: &scan,
+            attrs::resolver: &RESOLVER_RUST_NAV_V1,
+        };
+        writer.stage_fragment(v1_frag).unwrap();
+        writer.commit_unit().unwrap();
+        writer.close(Ok(())).unwrap();
+    }
+
+    // Scan 2: `v2` unique candidate (`widget.rs` only, caller byte-identical!).
+    fixture.ingest();
+    let rev2 = fixture.at_head();
+
+    // Scan 3: `v2` competing candidate appears in `src/extra.rs` while `src/caller.rs` is UNTOUCHED!
+    fs::write(fixture.repo.join("src/lib.rs"), lib_with_extra).unwrap();
+    fs::write(fixture.repo.join("src/extra.rs"), extra_conflict).unwrap();
+    commit_tree(&fixture.repo, "add competing Widget::ping in extra.rs");
+    fixture.ingest();
+    let rev3 = fixture.at_head();
+
+    // Scan 4: `v2` competing candidate disappears again while `src/caller.rs` stays UNTOUCHED!
+    fs::remove_file(fixture.repo.join("src/extra.rs")).unwrap();
+    fs::write(fixture.repo.join("src/lib.rs"), lib_base).unwrap();
+    commit_tree(&fixture.repo, "remove competing Widget::ping");
+    fixture.ingest();
+    let rev4 = fixture.at_head();
+
+    let code = fixture.code();
+    let rev1 = at("nav-demo@v1only00");
+    let before = resolutions();
+
+    // Scan 1 (v1-only): NEVER sees v2 bindings OR v2 method_definition direct edges from Scans 2/3/4!
+    let d1 = code
+        .definition(&select("src/caller.rs:4:7"), &rev1)
+        .unwrap();
+    assert!(!d1.v2_covered);
+    assert_eq!(unresolved(&d1), "method");
+    let d1_def = code
+        .definition(&select("src/widget.rs:4:12"), &rev1)
+        .unwrap();
+    assert!(!d1_def.v2_covered);
+    assert!(
+        d1_def.spot.is_none() && d1_def.answers.is_empty(),
+        "v1-only scan must not see v2 method_definition direct edge on shared unit: {d1_def:?}"
+    );
+    let r1_def = code
+        .references(&select("src/widget.rs:4:12"), &rev1)
+        .unwrap();
+    assert!(
+        r1_def.references.is_empty(),
+        "v1-only scan must have no references for v2 method_definition: {:?}",
+        r1_def.references
+    );
+
+    // Scan 2 (v2 unique): resolves to `src/widget.rs:4:12-4:16`, references include caller!
+    let d2 = code
+        .definition(&select("src/caller.rs:4:7"), &rev2)
+        .unwrap();
+    assert!(d2.v2_covered);
+    assert_eq!(bound(&d2), "src/widget.rs:4:12-4:16");
+    let r2 = code
+        .references(&select("src/widget.rs:4:12"), &rev2)
+        .unwrap();
+    let r2_sites: Vec<String> = r2.references.iter().map(|r| r.spot.site.label()).collect();
+    assert!(
+        r2_sites.contains(&"src/caller.rs:4:7-4:11".to_owned()),
+        "{r2_sites:?}"
+    );
+
+    // Scan 3 (v2 competing): MUST be `method-ambiguous` and `references` on BOTH
+    // `widget.rs` AND `extra.rs` MUST drop caller and list it under `method-ambiguous`!
+    let d3 = code
+        .definition(&select("src/caller.rs:4:7"), &rev3)
+        .unwrap();
+    assert!(d3.v2_covered);
+    assert_eq!(unresolved(&d3), "method-ambiguous");
+    let r3 = code
+        .references(&select("src/widget.rs:4:12"), &rev3)
+        .unwrap();
+    let r3_sites: Vec<String> = r3.references.iter().map(|r| r.spot.site.label()).collect();
+    assert!(
+        !r3_sites.contains(&"src/caller.rs:4:7-4:11".to_owned()),
+        "ambiguous scan 3 must not bind caller in widget.rs references: {r3_sites:?}"
+    );
+    let r3_unb: HashMap<_, _> = r3.unbound.iter().cloned().collect();
+    assert_eq!(
+        r3_unb.get("method-ambiguous").map(Vec::len),
+        Some(1),
+        "{r3_unb:?}"
+    );
+    let r3_extra = code
+        .references(&select("src/extra.rs:4:12"), &rev3)
+        .unwrap();
+    let r3_extra_sites: Vec<String> = r3_extra
+        .references
+        .iter()
+        .map(|r| r.spot.site.label())
+        .collect();
+    assert!(
+        !r3_extra_sites.contains(&"src/caller.rs:4:7-4:11".to_owned()),
+        "ambiguous scan 3 must not bind caller in extra.rs references: {r3_extra_sites:?}"
+    );
+    let r3_extra_unb: HashMap<_, _> = r3_extra.unbound.iter().cloned().collect();
+    assert_eq!(
+        r3_extra_unb.get("method-ambiguous").map(Vec::len),
+        Some(1),
+        "{r3_extra_unb:?}"
+    );
+
+    // Scan 4 (v2 recovered): resolves cleanly to `src/widget.rs:4:12-4:16` again!
+    let d4 = code
+        .definition(&select("src/caller.rs:4:7"), &rev4)
+        .unwrap();
+    assert!(d4.v2_covered);
+    assert_eq!(bound(&d4), "src/widget.rs:4:12-4:16");
+    let r4 = code
+        .references(&select("src/widget.rs:4:12"), &rev4)
+        .unwrap();
+    let r4_sites: Vec<String> = r4.references.iter().map(|r| r.spot.site.label()).collect();
+    assert!(
+        r4_sites.contains(&"src/caller.rs:4:7-4:11".to_owned()),
+        "{r4_sites:?}"
+    );
+
+    // Re-check Scan 2 & Scan 3 after Scan 4 landed: zero cross-scan bleed in either direction!
+    assert_eq!(
+        bound(
+            &code
+                .definition(&select("src/caller.rs:4:7"), &rev2)
+                .unwrap()
+        ),
+        "src/widget.rs:4:12-4:16"
+    );
+    assert_eq!(
+        unresolved(
+            &code
+                .definition(&select("src/caller.rs:4:7"), &rev3)
+                .unwrap()
+        ),
+        "method-ambiguous"
+    );
+    assert_eq!(
+        unresolved(
+            &code
+                .definition(&select("src/caller.rs:4:7"), &rev1)
+                .unwrap()
+        ),
+        "method"
+    );
+
+    assert_eq!(
+        resolutions(),
+        before,
+        "multi-scan queries must never re-run the resolver"
+    );
+
+    // Clean single-revision parity (Sol a55a2b1d): fresh single-revision ingests
+    // of Scan 2 (unique) and Scan 3 (ambiguous) MUST agree identically with the
+    // multi-revision shared pile on both `definition` and `references`.
+    let clean_unique = Fixture::new(vec![
+        ("Cargo.toml", MANIFEST.to_owned()),
+        ("src/lib.rs", lib_base.to_owned()),
+        ("src/widget.rs", widget.to_owned()),
+        ("src/caller.rs", caller.to_owned()),
+    ]);
+    clean_unique.ingest();
+    let cu_code = clean_unique.code();
+    let cu_rev = clean_unique.at_head();
+    assert_eq!(
+        bound(
+            &cu_code
+                .definition(&select("src/caller.rs:4:7"), &cu_rev)
+                .unwrap()
+        ),
+        bound(
+            &code
+                .definition(&select("src/caller.rs:4:7"), &rev2)
+                .unwrap()
+        )
+    );
+    let cu_refs: Vec<String> = cu_code
+        .references(&select("src/widget.rs:4:12"), &cu_rev)
+        .unwrap()
+        .references
+        .iter()
+        .map(|r| r.spot.site.label())
+        .collect();
+    assert_eq!(cu_refs, r2_sites);
+
+    let clean_ambig = Fixture::new(vec![
+        ("Cargo.toml", MANIFEST.to_owned()),
+        ("src/lib.rs", lib_with_extra.to_owned()),
+        ("src/widget.rs", widget.to_owned()),
+        ("src/extra.rs", extra_conflict.to_owned()),
+        ("src/caller.rs", caller.to_owned()),
+    ]);
+    clean_ambig.ingest();
+    let ca_code = clean_ambig.code();
+    let ca_rev = clean_ambig.at_head();
+    assert_eq!(
+        unresolved(
+            &ca_code
+                .definition(&select("src/caller.rs:4:7"), &ca_rev)
+                .unwrap()
+        ),
+        "method-ambiguous"
+    );
+    let ca_refs: Vec<String> = ca_code
+        .references(&select("src/widget.rs:4:12"), &ca_rev)
+        .unwrap()
+        .references
+        .iter()
+        .map(|r| r.spot.site.label())
+        .collect();
+    assert_eq!(ca_refs, r3_sites);
+    let ca_extra_refs: Vec<String> = ca_code
+        .references(&select("src/extra.rs:4:12"), &ca_rev)
+        .unwrap()
+        .references
+        .iter()
+        .map(|r| r.spot.site.label())
+        .collect();
+    assert_eq!(ca_extra_refs, r3_extra_sites);
+}
+
+#[test]
+fn rust_nav_v2_v1_reuse_never_accepts_v2_binding_when_spelling_collides_with_top_level_fn() {
+    // Regression test for Sol's `store.rs:340-369` reuse trap:
+    // `helper` is BOTH a top-level fn (tracked by v1) AND an impl method on `Boxer` (resolved by v2).
+    // Across two scans where `reexport.rs` rebinds top-level `helper` from `alpha` to `beta`
+    // while `caller.rs` stays byte-identical, v1 reuse must NEVER accept the scan-scoped v2 binding
+    // as an empty-dep v1 binding, and both the free call and the method call must stay exact.
+    let lib = "pub mod alpha;\npub mod beta;\npub mod boxer;\npub mod reexport;\npub mod caller;\n";
+    let boxer = "pub struct Boxer;\n\nimpl Boxer {\n    pub fn helper(&self) -> u8 {\n        7\n    }\n}\n";
+    let reexport_a = "pub use crate::alpha::helper;\n";
+    let reexport_b = "pub use crate::beta::helper;\n";
+    let caller = "use crate::boxer::Boxer;\nuse crate::reexport::helper;\n\npub fn both(b: Boxer, x: u8) -> u8 {\n    helper(x) + b.helper()\n}\n";
+
+    let fixture = Fixture::new(vec![
+        ("Cargo.toml", MANIFEST.to_owned()),
+        ("src/lib.rs", lib.to_owned()),
+        ("src/alpha.rs", ALPHA.to_owned()),
+        ("src/beta.rs", BETA.to_owned()),
+        ("src/boxer.rs", boxer.to_owned()),
+        ("src/reexport.rs", reexport_a.to_owned()),
+        ("src/caller.rs", caller.to_owned()),
+    ]);
+    fixture.ingest();
+    let rev_a = fixture.at_head();
+
+    // Flip reexport from alpha -> beta while keeping caller.rs byte-identical!
+    fs::write(fixture.repo.join("src/reexport.rs"), reexport_b).unwrap();
+    {
+        let repo = git2::Repository::open(&fixture.repo).unwrap();
+        let mut index = repo.index().unwrap();
+        index
+            .add_all(["."], git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let parent = repo.head().unwrap().peel_to_commit().unwrap();
+        let sig = git2::Signature::new(
+            "fixture",
+            "fixture@example.invalid",
+            &git2::Time::new(7200, 0),
+        )
+        .unwrap();
+        repo.commit(
+            Some("HEAD"),
+            &sig,
+            &sig,
+            "rebind reexport::helper to beta",
+            &tree,
+            &[&parent],
+        )
+        .unwrap();
+    }
+    fixture.ingest();
+    let rev_b = fixture.at_head();
+
+    let code = fixture.code();
+    let before = resolutions();
+
+    // Free call `helper(x)` (line 5, col 5): alpha in rev_a, beta in rev_b!
+    assert_eq!(
+        bound(
+            &code
+                .definition(&select("src/caller.rs:5:5"), &rev_a)
+                .unwrap()
+        ),
+        "src/alpha.rs:2:8-2:14"
+    );
+    assert_eq!(
+        bound(
+            &code
+                .definition(&select("src/caller.rs:5:5"), &rev_b)
+                .unwrap()
+        ),
+        "src/beta.rs:2:8-2:14"
+    );
+
+    // Method call `b.helper()` (line 5, col 19): Boxer::helper in BOTH rev_a and rev_b!
+    assert_eq!(
+        bound(
+            &code
+                .definition(&select("src/caller.rs:5:19"), &rev_a)
+                .unwrap()
+        ),
+        "src/boxer.rs:4:12-4:18"
+    );
+    assert_eq!(
+        bound(
+            &code
+                .definition(&select("src/caller.rs:5:19"), &rev_b)
+                .unwrap()
+        ),
+        "src/boxer.rs:4:12-4:18"
+    );
+
+    assert_eq!(resolutions(), before);
+}
+
+#[test]
+fn rust_nav_v2_explicit_qualified_receiver_mismatch_module_aliases_and_arity() {
+    // Regression test for Astra's `6236d792` finding + CC's arity finding (`ab8ccd09`):
+    // 1. `mod a { struct T; impl T { fn ping } }` vs `mod b { struct T; }` -> `f(x: b::T) { x.ping() }`
+    //    MUST stay UNRESOLVED (method), NEVER linking to `a::T::ping`.
+    // 2. Module-scoped `type Alias` in `mod x` (`a::T`) vs `mod y` (`b::T`) MUST stay scoped
+    //    to their defining modules.
+    // 3. `use crate::a::T as MyA;` resolves through `Resolver` to `a::T::ping`.
+    // 4. Wrong argument arity (`x.ping(1, 2)` against `fn ping(&self)`) stays UNRESOLVED (method).
+    let lib = r#"pub mod a {
+    pub struct T;
+    impl T {
+        pub fn ping(&self) -> u8 {
+            1
+        }
+    }
+}
+
+pub mod b {
+    pub struct T;
+}
+
+pub mod x {
+    pub type Alias = crate::a::T;
+    pub fn ok(v: Alias) -> u8 {
+        v.ping()
+    }
+}
+
+pub mod y {
+    pub type Alias = crate::b::T;
+    pub fn bad(v: Alias) -> u8 {
+        v.ping()
+    }
+}
+
+use crate::a::T as MyA;
+
+pub fn mismatch(v: b::T) -> u8 {
+    v.ping()
+}
+
+pub fn matched(v: a::T) -> u8 {
+    v.ping()
+}
+
+pub fn aliased_use(v: MyA) -> u8 {
+    v.ping()
+}
+
+pub fn wrong_arity(v: a::T) -> u8 {
+    v.ping(1, 2)
+}
+"#;
+
+    let fixture = Fixture::new(vec![
+        ("Cargo.toml", MANIFEST.to_owned()),
+        ("src/lib.rs", lib.to_owned()),
+    ]);
+    fixture.ingest();
+    let code = fixture.code();
+    let rev = fixture.at_head();
+    let before = resolutions();
+
+    // `a::T::ping` definition is at line 4, col 16-20.
+    let expected_def = "src/lib.rs:4:16-4:20";
+
+    // Positive matches: `x::ok` (line 17, col 11), `matched` (line 35, col 7), `aliased_use` (line 39, col 7).
+    assert_eq!(
+        bound(&code.definition(&select("src/lib.rs:17:11"), &rev).unwrap()),
+        expected_def
+    );
+    assert_eq!(
+        bound(&code.definition(&select("src/lib.rs:35:7"), &rev).unwrap()),
+        expected_def
+    );
+    assert_eq!(
+        bound(&code.definition(&select("src/lib.rs:39:7"), &rev).unwrap()),
+        expected_def
+    );
+
+    // Negative controls:
+    // - `y::bad` (line 24, col 11, `y::Alias = b::T`) MUST stay unresolved!
+    assert_eq!(
+        unresolved(&code.definition(&select("src/lib.rs:24:11"), &rev).unwrap()),
+        "method"
+    );
+    // - `mismatch` (line 31, col 7, explicit `b::T`) MUST stay unresolved!
+    assert_eq!(
+        unresolved(&code.definition(&select("src/lib.rs:31:7"), &rev).unwrap()),
+        "method"
+    );
+    // - `wrong_arity` (line 43, col 7, `v.ping(1, 2)` on `a::T`) MUST stay unresolved!
+    assert_eq!(
+        unresolved(&code.definition(&select("src/lib.rs:43:7"), &rev).unwrap()),
+        "method"
+    );
+
+    // References to `a::T::ping` MUST include ONLY def + the 3 positive callers,
+    // and list the 3 negative calls under `unbound["method"]`!
+    let refs = code.references(&select("src/lib.rs:4:16"), &rev).unwrap();
+    let ref_sites: Vec<String> = refs
+        .references
+        .iter()
+        .map(|r| r.spot.site.label())
+        .collect();
+    assert!(
+        ref_sites.contains(&"src/lib.rs:4:16-4:20".to_owned()),
+        "{ref_sites:?}"
+    );
+    assert!(
+        ref_sites.contains(&"src/lib.rs:17:11-17:15".to_owned()),
+        "{ref_sites:?}"
+    );
+    assert!(
+        ref_sites.contains(&"src/lib.rs:35:7-35:11".to_owned()),
+        "{ref_sites:?}"
+    );
+    assert!(
+        ref_sites.contains(&"src/lib.rs:39:7-39:11".to_owned()),
+        "{ref_sites:?}"
+    );
+    assert!(
+        !ref_sites.contains(&"src/lib.rs:24:11-24:15".to_owned()),
+        "{ref_sites:?}"
+    );
+    assert!(
+        !ref_sites.contains(&"src/lib.rs:31:7-31:11".to_owned()),
+        "{ref_sites:?}"
+    );
+    assert!(
+        !ref_sites.contains(&"src/lib.rs:43:7-43:11".to_owned()),
+        "{ref_sites:?}"
+    );
+    let unb: std::collections::HashMap<_, _> = refs.unbound.iter().cloned().collect();
+    assert_eq!(unb.get("method").map(Vec::len), Some(3), "{unb:?}");
+
+    assert_eq!(resolutions(), before);
+}
+
+#[test]
+fn rust_nav_v2_same_file_distinct_impls_chained_arity_assoc_exclusion_and_result_unit_err() {
+    // Regression tests for Sol's `04e0912e` static review findings:
+    // 1. Same-file `impl a::T { fn ping }` and `impl b::T { fn ping }` at root of `lib.rs`
+    //    must keep distinct defining-occurrence identities and disjoint references.
+    // 2. Arity check runs inside R5 BEFORE R6: `a.make().ping()` when `fn make(&self, n: u8) -> B`
+    //    must leave BOTH `make()` AND `.ping()` unresolved.
+    // 3. Non-self associated fns (`B::make_b()`) are excluded from dot calls (`b.make_b()`),
+    //    while `B::make_b().ping()` still resolves through the separate `assoc:` path.
+    // 4. `Result<(), B>` unwrap (`r?.ping()`) selects the first type arg `()` -> None,
+    //    NEVER unwrapping the error type `B`.
+    let lib = r#"pub mod a {
+    pub struct T;
+}
+
+pub mod b {
+    pub struct T;
+}
+
+impl a::T {
+    pub fn ping(&self) -> u8 {
+        1
+    }
+}
+
+impl b::T {
+    pub fn ping(&self) -> u8 {
+        2
+    }
+}
+
+pub struct Maker;
+pub struct Product;
+
+impl Maker {
+    pub fn make(&self, _n: u8) -> Product {
+        Product
+    }
+}
+
+impl Product {
+    pub fn make_product() -> Product {
+        Product
+    }
+
+    pub fn ping(&self) -> u8 {
+        3
+    }
+}
+
+pub fn both_impls(x: a::T, y: b::T) -> u8 {
+    x.ping() + y.ping()
+}
+
+pub fn bad_chain(m: Maker) -> u8 {
+    m.make().ping()
+}
+
+pub fn assoc_vs_dot(p: Product) -> u8 {
+    let _bad = p.make_product();
+    Product::make_product().ping()
+}
+
+pub fn result_unit_err(r: Result<(), Product>) -> Result<(), Product> {
+    r?.ping();
+    Ok(())
+}
+"#;
+
+    let fixture = Fixture::new(vec![
+        ("Cargo.toml", MANIFEST.to_owned()),
+        ("src/lib.rs", lib.to_owned()),
+    ]);
+    fixture.ingest();
+    let code = fixture.code();
+    let rev = fixture.at_head();
+    let before = resolutions();
+
+    // 1. Same-file `impl a::T { fn ping }` (line 10, col 12-16) vs `impl b::T { fn ping }` (line 16, col 12-16)
+    let def_a = "src/lib.rs:10:12-10:16";
+    let def_b = "src/lib.rs:16:12-16:16";
+    let def_p = "src/lib.rs:35:12-35:16";
+
+    assert_eq!(
+        bound(&code.definition(&select("src/lib.rs:41:7"), &rev).unwrap()),
+        def_a
+    );
+    assert_eq!(
+        bound(&code.definition(&select("src/lib.rs:41:18"), &rev).unwrap()),
+        def_b
+    );
+
+    let refs_a: Vec<String> = code
+        .references(&select("src/lib.rs:10:12"), &rev)
+        .unwrap()
+        .references
+        .iter()
+        .map(|r| r.spot.site.label())
+        .collect();
+    let refs_b: Vec<String> = code
+        .references(&select("src/lib.rs:16:12"), &rev)
+        .unwrap()
+        .references
+        .iter()
+        .map(|r| r.spot.site.label())
+        .collect();
+    assert_eq!(
+        refs_a,
+        vec![def_a.to_owned(), "src/lib.rs:41:7-41:11".to_owned()]
+    );
+    assert_eq!(
+        refs_b,
+        vec![def_b.to_owned(), "src/lib.rs:41:18-41:22".to_owned()]
+    );
+
+    // 2. Wrong-arity chain `m.make().ping()` (line 45: `make` col 7, `ping` col 14): BOTH unresolved!
+    assert_eq!(
+        unresolved(&code.definition(&select("src/lib.rs:45:7"), &rev).unwrap()),
+        "method"
+    );
+    assert_eq!(
+        unresolved(&code.definition(&select("src/lib.rs:45:14"), &rev).unwrap()),
+        "method"
+    );
+
+    // 3. Non-self associated fn excluded from dot call `p.make_product()` (line 49, col 18),
+    //    while `Product::make_product().ping()` (line 50, col 29) resolves to Product::ping!
+    assert_eq!(
+        unresolved(&code.definition(&select("src/lib.rs:49:18"), &rev).unwrap()),
+        "method"
+    );
+    assert_eq!(
+        bound(&code.definition(&select("src/lib.rs:50:29"), &rev).unwrap()),
+        def_p
+    );
+
+    // 4. `Result<(), Product>`: `r?.ping()` (line 54, col 8) MUST stay unresolved (never unwraps E)!
+    assert_eq!(
+        unresolved(&code.definition(&select("src/lib.rs:54:8"), &rev).unwrap()),
+        "method"
+    );
+
+    assert_eq!(resolutions(), before);
+}
+
+#[test]
+fn rust_nav_v2_rebind_import_alias_and_chain_return_type_with_byte_identical_caller() {
+    // Decisive cross-revision provenance fixture (Astra 5bda106a + CC 3f5fad52 + Sol a55a2b1d):
+    // 1. Byte-identical caller + BOTH `alpha.rs` and `beta.rs` stay present and byte-identical;
+    //    only `middle.rs` rebinds `pub use` and `pub type Alias` from `alpha::T` to `beta::T`.
+    //    Check `definition` and `references` in BOTH directions across BOTH revisions.
+    // 2. Intermediate `method_ret` chain (`a.make().ping()`): `caller.rs` and `b.rs` stay
+    //    byte-identical; only `maker.rs` changes `fn make(&self) -> B` to `-> C`.
+    //    Old `b::B::ping` candidate MUST stop being satisfied in Rev 2 while staying intact in Rev 1.
+    // 3. Compare Rev 1 and Rev 2 against clean single-revision ingests.
+    let lib = "pub mod a;\npub mod alpha;\npub mod b;\npub mod beta;\npub mod c;\npub mod caller;\npub mod maker;\npub mod middle;\n";
+    let alpha = "pub struct T;\nimpl T {\n    pub fn ping(&self) -> u8 { 1 }\n}\n";
+    let beta = "pub struct T;\nimpl T {\n    pub fn ping(&self) -> u8 { 2 }\n}\n";
+    let mod_a = "pub struct A;\n";
+    let mod_b = "pub struct B;\nimpl B {\n    pub fn ping(&self) -> u8 { 3 }\n}\n";
+    let mod_c = "pub struct C;\n";
+    let middle_v1 = "pub use crate::alpha::T;\npub type Alias = crate::alpha::T;\n";
+    let middle_v2 = "pub use crate::beta::T;\npub type Alias = crate::beta::T;\n";
+    let maker_v1 =
+        "use crate::a::A;\nuse crate::b::B;\nimpl A {\n    pub fn make(&self) -> B { B }\n}\n";
+    let maker_v2 =
+        "use crate::a::A;\nuse crate::c::C;\nimpl A {\n    pub fn make(&self) -> C { C }\n}\n";
+    let caller = "\
+use crate::a::A;
+use crate::middle::{Alias, T};
+
+pub fn via_use(x: T) -> u8 {
+    x.ping()
+}
+
+pub fn via_alias(y: Alias) -> u8 {
+    y.ping()
+}
+
+pub fn via_chain(a: A) -> u8 {
+    a.make().ping()
+}
+";
+
+    let fixture = Fixture::new(vec![
+        ("Cargo.toml", MANIFEST.to_owned()),
+        ("src/lib.rs", lib.to_owned()),
+        ("src/alpha.rs", alpha.to_owned()),
+        ("src/beta.rs", beta.to_owned()),
+        ("src/a.rs", mod_a.to_owned()),
+        ("src/b.rs", mod_b.to_owned()),
+        ("src/c.rs", mod_c.to_owned()),
+        ("src/middle.rs", middle_v1.to_owned()),
+        ("src/maker.rs", maker_v1.to_owned()),
+        ("src/caller.rs", caller.to_owned()),
+    ]);
+    fixture.ingest();
+    let rev1 = fixture.at_head();
+
+    // Rev 2: rebind `middle.rs` (alpha -> beta) AND edit `maker.rs` return type (B -> C);
+    // `caller.rs`, `alpha.rs`, `beta.rs`, and `b.rs` are ALL untouched and byte-identical!
+    fs::write(fixture.repo.join("src/middle.rs"), middle_v2).unwrap();
+    fs::write(fixture.repo.join("src/maker.rs"), maker_v2).unwrap();
+    commit_tree(&fixture.repo, "rebind middle to beta and maker to C");
+    fixture.ingest();
+    let rev2 = fixture.at_head();
+
+    let code = fixture.code();
+    let before = resolutions();
+
+    let alpha_def = "src/alpha.rs:3:12-3:16";
+    let beta_def = "src/beta.rs:3:12-3:16";
+    let b_def = "src/b.rs:3:12-3:16";
+
+    let refs_of = |c: &Code, pos: &str, r: &Filter| -> Vec<String> {
+        c.references(&select(pos), r)
+            .unwrap()
+            .references
+            .iter()
+            .map(|x| x.spot.site.label())
+            .collect()
+    };
+
+    // Rev 1 (queried AFTER Rev 2 landed):
+    // - `via_use` (line 5, col 7) and `via_alias` (line 9, col 7) bind to `alpha.rs`
+    // - `via_chain` `ping` (line 13, col 14) binds to `b.rs`
+    assert_eq!(
+        bound(
+            &code
+                .definition(&select("src/caller.rs:5:7"), &rev1)
+                .unwrap()
+        ),
+        alpha_def
+    );
+    assert_eq!(
+        bound(
+            &code
+                .definition(&select("src/caller.rs:9:7"), &rev1)
+                .unwrap()
+        ),
+        alpha_def
+    );
+    assert_eq!(
+        bound(
+            &code
+                .definition(&select("src/caller.rs:13:14"), &rev1)
+                .unwrap()
+        ),
+        b_def
+    );
+
+    let r1_alpha = refs_of(&code, "src/alpha.rs:3:12", &rev1);
+    let r1_beta = refs_of(&code, "src/beta.rs:3:12", &rev1);
+    let r1_b = refs_of(&code, "src/b.rs:3:12", &rev1);
+    assert_eq!(
+        r1_alpha,
+        vec![
+            alpha_def.to_owned(),
+            "src/caller.rs:5:7-5:11".to_owned(),
+            "src/caller.rs:9:7-9:11".to_owned(),
+        ]
+    );
+    assert_eq!(r1_beta, vec![beta_def.to_owned()]);
+    assert_eq!(
+        r1_b,
+        vec![b_def.to_owned(), "src/caller.rs:13:14-13:18".to_owned()]
+    );
+
+    // Rev 2:
+    // - `via_use` and `via_alias` bind strictly to `beta.rs` (NOT stale `alpha.rs`!)
+    // - `via_chain` `ping` is UNRESOLVED `method` (NOT stale `b.rs`!)
+    assert_eq!(
+        bound(
+            &code
+                .definition(&select("src/caller.rs:5:7"), &rev2)
+                .unwrap()
+        ),
+        beta_def
+    );
+    assert_eq!(
+        bound(
+            &code
+                .definition(&select("src/caller.rs:9:7"), &rev2)
+                .unwrap()
+        ),
+        beta_def
+    );
+    assert_eq!(
+        unresolved(
+            &code
+                .definition(&select("src/caller.rs:13:14"), &rev2)
+                .unwrap()
+        ),
+        "method"
+    );
+
+    let r2_alpha = refs_of(&code, "src/alpha.rs:3:12", &rev2);
+    let r2_beta = refs_of(&code, "src/beta.rs:3:12", &rev2);
+    let r2_b = refs_of(&code, "src/b.rs:3:12", &rev2);
+    assert_eq!(r2_alpha, vec![alpha_def.to_owned()]);
+    assert_eq!(
+        r2_beta,
+        vec![
+            beta_def.to_owned(),
+            "src/caller.rs:5:7-5:11".to_owned(),
+            "src/caller.rs:9:7-9:11".to_owned(),
+        ]
+    );
+    assert_eq!(r2_b, vec![b_def.to_owned()]);
+
+    assert_eq!(resolutions(), before);
+
+    // Clean single-revision parity on Rev 2!
+    let clean_r2 = Fixture::new(vec![
+        ("Cargo.toml", MANIFEST.to_owned()),
+        ("src/lib.rs", lib.to_owned()),
+        ("src/alpha.rs", alpha.to_owned()),
+        ("src/beta.rs", beta.to_owned()),
+        ("src/a.rs", mod_a.to_owned()),
+        ("src/b.rs", mod_b.to_owned()),
+        ("src/c.rs", mod_c.to_owned()),
+        ("src/middle.rs", middle_v2.to_owned()),
+        ("src/maker.rs", maker_v2.to_owned()),
+        ("src/caller.rs", caller.to_owned()),
+    ]);
+    clean_r2.ingest();
+    let cr2_code = clean_r2.code();
+    let cr2_rev = clean_r2.at_head();
+    assert_eq!(
+        bound(
+            &cr2_code
+                .definition(&select("src/caller.rs:5:7"), &cr2_rev)
+                .unwrap()
+        ),
+        beta_def
+    );
+    assert_eq!(
+        bound(
+            &cr2_code
+                .definition(&select("src/caller.rs:9:7"), &cr2_rev)
+                .unwrap()
+        ),
+        beta_def
+    );
+    assert_eq!(
+        unresolved(
+            &cr2_code
+                .definition(&select("src/caller.rs:13:14"), &cr2_rev)
+                .unwrap()
+        ),
+        "method"
+    );
+    assert_eq!(refs_of(&cr2_code, "src/alpha.rs:3:12", &cr2_rev), r2_alpha);
+    assert_eq!(refs_of(&cr2_code, "src/beta.rs:3:12", &cr2_rev), r2_beta);
+    assert_eq!(refs_of(&cr2_code, "src/b.rs:3:12", &cr2_rev), r2_b);
+}
+
+#[test]
+fn shared_impl_sites_survive_receiver_resolution_changes() {
+    let ext = "use crate::Widget;
+pub trait Local { fn ping(&self); }
+impl Local for Widget {
+    fn ping(&self) {}
+}
+pub fn run(x: Widget) {
+    x.ping();
+}
+";
+    let resolved = "pub mod ext;\npub struct Widget;\n";
+    let primitive = "pub mod ext;\npub type Widget = u32;\n";
+    let def = select("src/ext.rs:4:8");
+    let call = select("src/ext.rs:7:7");
+    let check = |fixture: &Fixture, rev: &Filter, resolves: bool| {
+        let code = fixture.code();
+        let method = code.definition(&def, rev).unwrap();
+        assert_eq!(bound(&method), "src/ext.rs:4:8-4:12");
+        let invocation = code.definition(&call, rev).unwrap();
+        if resolves {
+            assert_eq!(bound(&invocation), "src/ext.rs:4:8-4:12");
+        } else {
+            assert_eq!(unresolved(&invocation), "method");
+        }
+        let refs = code.references(&def, rev).unwrap();
+        assert_eq!(
+            refs.references
+                .iter()
+                .any(|r| r.spot.site.label() == "src/ext.rs:7:7-7:11"),
+            resolves
+        );
+    };
+    // Only the imported receiver changes. Check each revision in isolation,
+    // after its opposite and again after the other revision has been added.
+    for (first, second, resolves) in [(resolved, primitive, true), (primitive, resolved, false)] {
+        let fixture = Fixture::new(vec![
+            ("Cargo.toml", MANIFEST.to_owned()),
+            ("src/lib.rs", first.to_owned()),
+            ("src/ext.rs", ext.to_owned()),
+        ]);
+        fixture.ingest();
+        let rev = fixture.at_head();
+        check(&fixture, &rev, resolves);
+        fs::write(fixture.repo.join("src/lib.rs"), second).unwrap();
+        commit_tree(&fixture.repo, "change only the receiver type");
+        fixture.ingest();
+        check(&fixture, &fixture.at_head(), !resolves);
+        check(&fixture, &rev, resolves);
     }
 }

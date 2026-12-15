@@ -15,8 +15,11 @@
 //! lane that wrote this): a message written mid-turn is logged on receipt as
 //! a `queue-operation` line, and reaches the model only after the running
 //! tool ends, as a `queued_command` attachment, answered in the same turn.
-//! The feeder writes only between turns, so it is written as a turn's own
-//! `user` line; both count as presented.
+//! A message written between turns is that turn's own `user` line. Both
+//! count as presented. An unclaimed feeder writes only between turns; a
+//! claimed one also writes mid-turn, between two steps, as the old windows
+//! heard news ([`super::operations::Spawn::feed`]). One the CLI holds queued
+//! past its turn's last step is the next turn ([`taken_in`]).
 
 use std::io::{Read as _, Seek as _};
 use std::path::{Path, PathBuf};
@@ -78,6 +81,101 @@ impl Turns {
     }
 }
 
+/// One allowance window as Claude reported it in a `rate_limit_event`:
+/// the provider's own reading of the account's quota, which a headless run
+/// writes to its report after its calls. Only the windows of
+/// [`RATE_LIMIT_WINDOWS`] are read; anything else the event carries
+/// (`fastWeeklyPace`, overage) is not a window this build knows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RateLimit {
+    pub window_secs: u64,
+    /// Percent of the window's allowance used: Claude's `utilization`, a
+    /// fraction given to two places, times 100 and rounded to six places,
+    /// so 0.29 is 29, not 28.999999999999996.
+    pub used_percent: f64,
+    /// Unix seconds.
+    pub resets_at: i64,
+    /// Unix seconds: when the CLI wrote the event (`written_at`), if it
+    /// says.
+    pub observed_at: Option<i64>,
+}
+
+/// The windows of `rate_limit_info.unifiedWindows` recorded, by Claude's
+/// name, with their length in seconds.
+pub const RATE_LIMIT_WINDOWS: [(&str, u64); 2] = [("five_hour", 18_000), ("seven_day", 604_800)];
+
+/// The windows one `rate_limit_event` reports. A window without a
+/// utilization or a reset time is not a reading, and none is made up.
+fn rate_limits(value: &serde_json::Value) -> Vec<RateLimit> {
+    let observed_at = value["written_at"]
+        .as_str()
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .map(|at| at.timestamp());
+    let windows = &value["rate_limit_info"]["unifiedWindows"];
+    RATE_LIMIT_WINDOWS
+        .iter()
+        .filter_map(|&(name, window_secs)| {
+            let window = &windows[name];
+            let used = window["utilization"].as_f64()?;
+            let resets_at = window["resetsAt"].as_i64()?;
+            (used.is_finite() && used >= 0.0 && resets_at > 0).then(|| RateLimit {
+                window_secs,
+                used_percent: (used * 100e6).round() / 1e6,
+                resets_at,
+                observed_at,
+            })
+        })
+        .collect()
+}
+
+/// Which of a feeder's latest readings are worth a quota record: a window
+/// first seen, one whose reading changed, or one whose last record is an
+/// hour old ([`QUOTA_REFRESH_SECS`]), as the interactive status line did.
+/// A busy zooid then writes a record per change, not one per event. Other
+/// feeders reading the same account record the same readings; they
+/// converge in the collection, and nothing here coordinates them.
+#[derive(Debug, Default)]
+pub struct QuotaWatch {
+    /// Per window: the reading last recorded and when it was observed.
+    last: std::collections::BTreeMap<u64, (f64, i64, i64)>,
+}
+
+/// A reading that has not changed is recorded again after this long, so
+/// its observed time stays fresh.
+pub const QUOTA_REFRESH_SECS: i64 = 3_600;
+
+impl QuotaWatch {
+    /// The readings of `latest` due now, each with its observed time:
+    /// the event's own, or `now` (unix seconds) when it names none.
+    pub fn due(&self, latest: &[RateLimit], now: i64) -> Vec<(RateLimit, i64)> {
+        latest
+            .iter()
+            .map(|reading| (reading.clone(), reading.observed_at.unwrap_or(now)))
+            .filter(
+                |(reading, observed)| match self.last.get(&reading.window_secs) {
+                    None => true,
+                    Some(&(used, resets_at, at)) => {
+                        used != reading.used_percent
+                            || resets_at != reading.resets_at
+                            || observed - at >= QUOTA_REFRESH_SECS
+                    }
+                },
+            )
+            .collect()
+    }
+
+    /// `readings` were recorded, or tried: a failed record is tried again
+    /// on the next change or after [`QUOTA_REFRESH_SECS`], not per event.
+    pub fn mark(&mut self, readings: &[(RateLimit, i64)]) {
+        for (reading, observed) in readings {
+            self.last.insert(
+                reading.window_secs,
+                (reading.used_percent, reading.resets_at, *observed),
+            );
+        }
+    }
+}
+
 /// A reader of a fed Claude run's report that keeps only its place and a
 /// line not yet whole. A report that names another file, or shrinks, is a
 /// new start: the script truncates it as the agent starts, and the feeder
@@ -92,6 +190,8 @@ pub struct ReportReader {
     read: u64,
     partial: Vec<u8>,
     turns: Turns,
+    /// The latest reading per window from this run's `rate_limit_event`s.
+    rate_limits: Vec<RateLimit>,
 }
 
 impl ReportReader {
@@ -104,7 +204,13 @@ impl ReportReader {
             read: 0,
             partial: Vec::new(),
             turns: Turns::default(),
+            rate_limits: Vec::new(),
         }
+    }
+
+    /// The latest quota reading per window that this run's report holds.
+    pub fn rate_limits(&self) -> &[RateLimit] {
+        &self.rate_limits
     }
 
     /// The bytes read so far: where the next event the agent writes starts,
@@ -142,6 +248,7 @@ impl ReportReader {
             self.partial.clear();
             self.model = None;
             self.turns = Turns::default();
+            self.rate_limits.clear();
         }
         let Some((file, _)) = self.file.as_mut() else {
             return Ok(&self.turns);
@@ -179,9 +286,18 @@ impl ReportReader {
             } else {
                 self.turns.started = false;
             }
+            self.rate_limits.clear();
             return;
         }
         if !self.turns.started {
+            return;
+        }
+        if kind == "rate_limit_event" {
+            for reading in rate_limits(&value) {
+                self.rate_limits
+                    .retain(|known| known.window_secs != reading.window_secs);
+                self.rate_limits.push(reading);
+            }
             return;
         }
         // A subagent's events are inside a turn of the main thread, and
@@ -307,6 +423,21 @@ pub fn presented(transcript: &Path, from: u64, nonce: &str) -> Result<bool> {
 /// [`presented`], and where: the byte at which the line that presented
 /// `nonce` starts, once an answer follows it.
 pub fn presented_at(transcript: &Path, from: u64, nonce: &str) -> Result<Option<u64>> {
+    scan(transcript, from, nonce, true)
+}
+
+/// Whether the transcript, from byte `from` on, shows `nonce` taken in: the
+/// line that gives it to the model ([`presented`]), answered or not. A
+/// message written mid-turn that the CLI still holds queued (only its
+/// `queue-operation` receipt) is not: the turn whose result follows the
+/// write says nothing of it, and it is the next turn.
+pub fn taken_in(transcript: &Path, from: u64, nonce: &str) -> Result<bool> {
+    Ok(scan(transcript, from, nonce, false)?.is_some())
+}
+
+/// The line from byte `from` on that gives `nonce` to the model, and, if
+/// `answered`, only once a main-thread answer follows it.
+fn scan(transcript: &Path, from: u64, nonce: &str, answered: bool) -> Result<Option<u64>> {
     let mut file = match std::fs::File::open(transcript) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -350,6 +481,9 @@ pub fn presented_at(transcript: &Path, from: u64, nonce: &str) -> Result<Option<
                 _ => false,
             };
             seen = holds.then_some(start);
+            if holds && !answered {
+                return Ok(seen);
+            }
         }
     }
     Ok(None)
@@ -517,6 +651,111 @@ mod tests {
         assert!(reader.advance().unwrap().idle_since(written_at));
     }
 
+    /// A `rate_limit_event` as claude 2.1.346 writes it, copied from a fed
+    /// run's report on sky (14 Dec 2026, its uuid replaced), with
+    /// `unifiedWindows` and `written_at` as given. A five-hour window never appeared in the 121 events stored
+    /// then; its shape here is assumed to match the seven-day one.
+    fn rate_event(windows: serde_json::Value, written_at: &str) -> String {
+        format!(
+            "{}\n",
+            serde_json::json!({"type":"rate_limit_event","rate_limit_info":{
+                "status":"allowed","resetsAt":1797678000,"rateLimitType":"seven_day",
+                "overageStatus":"rejected","overageDisabledReason":"out_of_credits",
+                "isUsingOverage":false,"unifiedWindows":windows,
+                "fastWeeklyPace":{"utilization":0.51,"resetsAt":1797678000}},
+                "uuid":"00000000-0000-4000-8000-000000000001","session_id":SESSION,
+                "written_at":written_at})
+        )
+    }
+
+    #[test]
+    fn rate_limit_events_are_read_as_the_latest_reading_per_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report");
+        let week = |used: f64| {
+            serde_json::json!({"seven_day":{"utilization":used,"resetsAt":1797678000,
+                "status":"allowed"}})
+        };
+        // Before the run's own init, an event is another run's.
+        append(&path, &rate_event(week(0.99), "2026-12-14T19:00:00.000Z"));
+        let mut reader = ReportReader::new(path.clone(), SESSION.to_owned());
+        reader.advance().unwrap();
+        assert_eq!(reader.rate_limits(), &[]);
+        std::fs::write(&path, init()).unwrap();
+        append(&path, &rate_event(week(0.36), "2026-12-13T23:15:39.988Z"));
+        append(&path, &assistant(10));
+        let both = serde_json::json!({
+            "seven_day":{"utilization":0.29,"resetsAt":1797678000,"status":"allowed"},
+            "five_hour":{"utilization":0.05,"resetsAt":1797300000,"status":"allowed"},
+            "opus_weekly":{"utilization":0.9,"resetsAt":1797678000,"status":"allowed"}});
+        append(&path, &rate_event(both, "2026-12-13T23:20:00Z"));
+        let turns = reader.advance().unwrap().clone();
+        assert!(!turns.after_result, "a rate limit says nothing of a turn");
+        let at = 1_797_204_000; // 2026-12-13T23:20:00Z
+        assert_eq!(
+            reader.rate_limits(),
+            &[
+                RateLimit {
+                    window_secs: 18_000,
+                    used_percent: 5.0,
+                    resets_at: 1_797_300_000,
+                    observed_at: Some(at),
+                },
+                RateLimit {
+                    window_secs: 604_800,
+                    used_percent: 29.0,
+                    resets_at: 1_797_678_000,
+                    observed_at: Some(at),
+                },
+            ],
+            "the latest per known window, utilization as a percent (0.29 is 29, not \
+             28.999999999999996); fastWeeklyPace and unknown windows are not readings"
+        );
+        // A window without its reset is not a reading; the other stands.
+        append(
+            &path,
+            &rate_event(
+                serde_json::json!({"seven_day":{"utilization":0.5}}),
+                "bad time",
+            ),
+        );
+        reader.advance().unwrap();
+        let week: Vec<_> = reader
+            .rate_limits()
+            .iter()
+            .filter(|reading| reading.window_secs == 604_800)
+            .map(|reading| reading.used_percent)
+            .collect();
+        assert_eq!(week, [29.0]);
+        assert_eq!(reader.rate_limits().len(), 2);
+    }
+
+    #[test]
+    fn a_reading_is_due_when_new_changed_or_an_hour_old() {
+        let reading = |used: f64, at: Option<i64>| RateLimit {
+            window_secs: 604_800,
+            used_percent: used,
+            resets_at: 1_797_678_000,
+            observed_at: at,
+        };
+        let mut watch = QuotaWatch::default();
+        let first = watch.due(&[reading(36.0, Some(1_000))], 5);
+        assert_eq!(first, [(reading(36.0, Some(1_000)), 1_000)]);
+        watch.mark(&first);
+        assert_eq!(watch.due(&[reading(36.0, Some(1_000 + 3_599))], 5), []);
+        assert_eq!(
+            watch.due(&[reading(37.0, Some(1_060))], 5).len(),
+            1,
+            "changed"
+        );
+        let hour = watch.due(&[reading(36.0, Some(1_000 + 3_600))], 5);
+        assert_eq!(hour.len(), 1, "an hour old");
+        // No event time: the clock's.
+        assert_eq!(watch.due(&[reading(38.0, None)], 77)[0].1, 77);
+        // Due is only asked; nothing changes until marked.
+        assert_eq!(watch.due(&[reading(37.0, Some(1_060))], 5).len(), 1);
+    }
+
     #[test]
     fn another_sessions_report_counts_for_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -556,7 +795,7 @@ mod tests {
     }
 
     #[test]
-    fn presented_needs_the_text_and_then_an_answer() {
+    fn presented_needs_the_text_and_then_an_answer_taken_in_only_the_text() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.jsonl");
         let nonce = "feed 0123abcd";
@@ -585,6 +824,10 @@ mod tests {
             &line(serde_json::json!({"type":"assistant","message":{}})),
         );
         assert!(!presented(&path, 0, nonce).unwrap());
+        assert!(
+            !taken_in(&path, 0, nonce).unwrap(),
+            "a receipt is not taken in"
+        );
         let from = std::fs::metadata(&path).unwrap().len();
         append(
             &path,
@@ -592,6 +835,10 @@ mod tests {
             {"type":"text","text": format!("[{nonce}] news")}]}})),
         );
         assert!(!presented(&path, from, nonce).unwrap(), "not answered yet");
+        assert!(
+            taken_in(&path, from, nonce).unwrap(),
+            "taken in, answered or not"
+        );
         append(
             &path,
             &line(serde_json::json!({"type":"assistant","message":{}})),
@@ -613,6 +860,10 @@ mod tests {
             ),
         );
         assert!(!presented(&path, 0, nonce).unwrap());
+        assert!(
+            taken_in(&path, 0, nonce).unwrap(),
+            "given to the call that failed"
+        );
         // Read mid-turn: a queued command, then the answer.
         let path = dir.path().join("q.jsonl");
         append(
@@ -620,12 +871,14 @@ mod tests {
             &line(serde_json::json!({"type":"attachment","attachment":{
             "type":"queued_command","prompt":[{"type":"text","text": nonce}]}})),
         );
+        assert!(taken_in(&path, 0, nonce).unwrap());
         append(
             &path,
             &line(serde_json::json!({"type":"assistant","message":{}})),
         );
         assert!(presented(&path, 0, nonce).unwrap());
         assert!(!presented(&dir.path().join("none"), 0, nonce).unwrap());
+        assert!(!taken_in(&dir.path().join("none"), 0, nonce).unwrap());
     }
 
     #[test]

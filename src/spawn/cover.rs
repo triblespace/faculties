@@ -27,10 +27,11 @@ pub const PLAIN_MEMORY_CHARS: usize = 240_000;
 /// down to nothing. A starting value, not settled policy.
 pub const MIN_MEMORY_CHARS: usize = 40_000;
 
-/// The fraction of `W` the launch leaves for the work: when the whole
-/// prompt is estimated above `W × (1 − HEADROOM)`, the memory part is
-/// rendered once more with a budget aimed at that line. A starting value,
-/// not settled policy; each run records the value it used.
+/// The fraction of the context the launch leaves for the work: when the
+/// whole prompt is estimated above `E × (1 − HEADROOM)`, `E` being where the
+/// context ends ([`end_tokens`]), the memory part is rendered once more with
+/// a budget aimed at that line. A starting value, not settled policy; each
+/// run records the value it used.
 pub const HEADROOM: f64 = 0.25;
 
 /// The context window spawn itself configures for a mistral run
@@ -48,6 +49,19 @@ pub const DEFAULT_CHARS_PER_TOKEN: f64 = 2.0;
 /// what it was, so taking them for the harness alone is an assumption.
 pub const CLAUDE_OVERHEAD_TOKENS: u64 = 13_100;
 
+/// An estimate of codex's fixed overhead: over 33 Codex contexts whose first
+/// call saw only the first input (CLI 0.169 to 0.177.3, 12 to 15 Dec 2026),
+/// the first call's input tokens less that input at the Codex ratio, 11,577
+/// to 16,285. Builds differ (about 11.7k on one host, 14.3k to 16.3k on two
+/// others), so the largest is taken.
+pub const CODEX_OVERHEAD_TOKENS: u64 = 16_300;
+
+/// An estimate of agy's fixed overhead, the same way: 243 agy contexts whose
+/// first planner call saw only the first input, 16,290 at the median and
+/// 16,809 at most. First calls that also carried a message delivered by hook
+/// (up to 27,534) are news, not harness, and are left out.
+pub const AGY_OVERHEAD_TOKENS: u64 = 16_900;
+
 /// Harness overhead assumed for a provider with no measurement.
 pub const DEFAULT_OVERHEAD_TOKENS: u64 = 16_000;
 
@@ -60,16 +74,44 @@ pub struct Calibration {
     pub basis: String,
 }
 
-/// The ratio for a provider and model. Measured: claude-opus-5-5, the p5 of
-/// prompt characters over first-call uncached input tokens across 138 spawn
-/// runs (median 2.709, p95 2.742). The low tail is used so an estimate errs
-/// toward more tokens. Anything else gets [`DEFAULT_CHARS_PER_TOKEN`].
+/// The ratio for a provider and model. The low tail is used so an estimate
+/// errs toward more tokens. Measured:
+///
+/// - claude-opus-5-5: the p5 of prompt characters over first-call uncached
+///   input tokens across 138 spawn runs (median 2.709, p95 2.742).
+/// - codex: in the measured Codex contexts the wake came through tool calls,
+///   so the first call did not see it. Each complete read of a wake part is
+///   paired with the next model call, and its characters set against the
+///   growth in input tokens, cached included, read wrappers and all. Over 12
+///   contexts with at least half their parts read so, the p5 is 4.061
+///   (median 4.114; five read whole, 4.094 to 4.116). They ran gpt-6.3-astra
+///   and gpt-6.2-sol, codex's own default where the declaration named none,
+///   so no model gets the ratio too.
+/// - agy: the same pairing with planner calls (input plus cache-read tokens),
+///   over 406 wakes read whole by gemini-4-neon-high, agy's default: p5 3.146,
+///   median 3.299.
+///
+/// Anything else gets [`DEFAULT_CHARS_PER_TOKEN`].
 pub fn calibration(provider: &str, model: Option<&str>) -> Calibration {
     match (provider, model) {
         ("claude", Some("claude-opus-5-5")) => Calibration {
             chars_per_token: 2.423,
             n: Some(138),
             basis: "estimate: p5 of 138 claude-opus-5-5 spawn runs, 16-20 Nov 2026 (median 2.709)"
+                .to_owned(),
+        },
+        ("codex", None | Some("gpt-6.3-astra") | Some("gpt-6.2-sol")) => Calibration {
+            chars_per_token: 4.061,
+            n: Some(12),
+            basis: "estimate: p5 of 12 codex contexts' wake reads, gpt-6.3-astra and gpt-6.2-sol \
+                    (codex's default when none is named), 12-15 Dec 2026 (median 4.114)"
+                .to_owned(),
+        },
+        ("agy", None | Some("gemini-4-neon-high")) => Calibration {
+            chars_per_token: 3.146,
+            n: Some(406),
+            basis: "estimate: p5 of 406 agy wakes read whole by gemini-4-neon-high \
+                    (agy's default), 26 Nov-15 Dec 2026 (median 3.299)"
                 .to_owned(),
         },
         _ => Calibration {
@@ -91,6 +133,14 @@ pub fn overhead(provider: &str) -> (u64, &'static str) {
             CLAUDE_OVERHEAD_TOKENS,
             "estimated from first-call cache reads",
         ),
+        "codex" => (
+            CODEX_OVERHEAD_TOKENS,
+            "estimated from first calls less their first input",
+        ),
+        "agy" => (
+            AGY_OVERHEAD_TOKENS,
+            "estimated from first calls less their first input",
+        ),
         _ => (DEFAULT_OVERHEAD_TOKENS, "assumed, not measured"),
     }
 }
@@ -102,10 +152,51 @@ pub struct Window {
     pub source: String,
 }
 
-/// codex's own model catalog (`models_cache.json`): the model's
-/// `context_window` × `effective_context_window_percent`. `Err` says why the
-/// catalog gives none.
-pub fn codex_catalog_window(path: &Path, model: &str) -> Result<Window, String> {
+/// One catalog entry's window, as codex will report it: the raw window, the
+/// host's `requested` one up to the entry's `max_context_window` (codex
+/// clamps a larger request there) or else its `context_window`, times its
+/// `effective_context_window_percent`. Returns the effective window, the raw
+/// one and the percent, or `None` when the entry names no window.
+fn catalog_entry_window(
+    entry: &serde_json::Value,
+    requested: Option<u64>,
+) -> Option<(u64, u64, u64)> {
+    let default = entry["context_window"]
+        .as_u64()
+        .filter(|window| *window > 0)?;
+    let raw = match requested {
+        Some(requested) => {
+            let max = entry["max_context_window"]
+                .as_u64()
+                .filter(|max| *max > 0)
+                .unwrap_or(default);
+            requested.min(max)
+        }
+        None => default,
+    };
+    let percent = entry["effective_context_window_percent"]
+        .as_u64()
+        .filter(|percent| (1..=100).contains(percent))
+        .unwrap_or(100);
+    Some((raw * percent / 100, raw, percent))
+}
+
+/// How a window source names a host's request, if any.
+fn asked(requested: Option<u64>) -> String {
+    requested
+        .map(|tokens| format!(", {tokens} asked for (SPAWN_CODEX_CONTEXT_WINDOW)"))
+        .unwrap_or_default()
+}
+
+/// codex's own model catalog (`models_cache.json`): the model's window as
+/// codex will report it ([`catalog_entry_window`]), with the host's
+/// `requested` raw window when it asks for one. `Err` says why the catalog
+/// gives none.
+pub fn codex_catalog_window(
+    path: &Path,
+    model: &str,
+    requested: Option<u64>,
+) -> Result<Window, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| format!("codex model catalog {}: {error}", path.display()))?;
     let value: serde_json::Value = serde_json::from_str(&text)
@@ -114,19 +205,51 @@ pub fn codex_catalog_window(path: &Path, model: &str) -> Result<Window, String> 
         .as_array()
         .and_then(|models| models.iter().find(|entry| entry["slug"] == model))
         .ok_or_else(|| format!("codex model catalog {} has no {model}", path.display()))?;
-    let window = entry["context_window"]
-        .as_u64()
-        .filter(|window| *window > 0)
+    let (tokens, window, percent) = catalog_entry_window(entry, requested)
         .ok_or_else(|| format!("codex model catalog names no context_window for {model}"))?;
-    let percent = entry["effective_context_window_percent"]
-        .as_u64()
-        .filter(|percent| (1..=100).contains(percent))
-        .unwrap_or(100);
     Ok(Window {
-        tokens: window * percent / 100,
+        tokens,
         source: format!(
-            "codex model catalog {} ({model}: {window} x {percent}%, fetched {})",
+            "codex model catalog {} ({model}: {window} x {percent}%{}, fetched {})",
             path.display(),
+            asked(requested),
+            value["fetched_at"].as_str().unwrap_or("at an unknown time")
+        ),
+    })
+}
+
+/// The window a codex run that names no model is sized for. codex's catalog
+/// names no default, and the model codex chose without one has differed
+/// between runs (gpt-6.3-astra, once gpt-6.2-sol), so the smallest effective
+/// window among the models the catalog lists (`visibility` "list", or none
+/// given), each as codex will report it with the host's `requested` window
+/// ([`catalog_entry_window`]). A conservative estimate, not a guarantee: the
+/// launcher reads the host's catalog, which can list other models than the
+/// profile codex then loads.
+pub fn codex_catalog_least_window(path: &Path, requested: Option<u64>) -> Result<Window, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("codex model catalog {}: {error}", path.display()))?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| format!("codex model catalog {}: {error}", path.display()))?;
+    let least = value["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["visibility"].as_str().is_none_or(|v| v == "list"))
+        .filter_map(|entry| {
+            let (effective, window, percent) = catalog_entry_window(entry, requested)?;
+            Some((effective, entry["slug"].as_str()?, window, percent))
+        })
+        .min_by_key(|(effective, ..)| *effective)
+        .ok_or_else(|| format!("codex model catalog {} lists no model", path.display()))?;
+    let (tokens, slug, window, percent) = least;
+    Ok(Window {
+        tokens,
+        source: format!(
+            "codex model catalog {} (no model named: the smallest listed window, {slug}: \
+             {window} x {percent}%{}, fetched {})",
+            path.display(),
+            asked(requested),
             value["fetched_at"].as_str().unwrap_or("at an unknown time")
         ),
     })
@@ -186,9 +309,20 @@ pub fn estimate_tokens(chars: usize, chars_per_token: f64, overhead: u64) -> u64
     (chars as f64 / chars_per_token).ceil() as u64 + overhead
 }
 
-/// The estimate the launch aims the whole prompt at: `W × (1 − HEADROOM)`.
-pub fn aim_tokens(window: u64) -> u64 {
-    (window as f64 * (1.0 - HEADROOM)).floor() as u64
+/// Where a context of a `window` token window ends, when it ends at
+/// `percent` of it: spawn ends a fed Codex context at 85% of the window
+/// codex reports, before codex would compact it, and a fed Claude context at
+/// its context percent; an agy context ends only when agy compacts, at 100%.
+/// The window itself is kept as it was given; only the aim is planned from
+/// this.
+pub fn end_tokens(window: u64, percent: u8) -> u64 {
+    window * u64::from(percent) / 100
+}
+
+/// The estimate the launch aims the whole prompt at: a context ending at
+/// `end` tokens keeps [`HEADROOM`] of it for the work, `end × (1 − HEADROOM)`.
+pub fn aim_tokens(end: u64) -> u64 {
+    (end as f64 * (1.0 - HEADROOM)).floor() as u64
 }
 
 /// The memory budget of the one re-render: the memory characters actually
@@ -316,15 +450,109 @@ mod tests {
     }
 
     #[test]
-    fn only_claude_opus_5_5_is_calibrated() {
+    fn an_unmeasured_model_keeps_the_conservative_default() {
         let claude = calibration("claude", Some("claude-opus-5-5"));
         assert_eq!((claude.chars_per_token, claude.n), (2.423, Some(138)));
-        let codex = calibration("codex", Some("gpt-5.5"));
+        for (provider, model) in [
+            ("codex", Some("gpt-5.5")),
+            ("agy", Some("gemini-3-pro")),
+            ("mistral", None),
+            ("claude", None),
+        ] {
+            let unmeasured = calibration(provider, model);
+            assert_eq!(
+                (unmeasured.chars_per_token, unmeasured.n),
+                (DEFAULT_CHARS_PER_TOKEN, None),
+                "{provider} {model:?}"
+            );
+            assert!(unmeasured.basis.contains("no calibration"));
+        }
+    }
+
+    #[test]
+    fn codex_and_its_unnamed_default_have_the_measured_ratio() {
+        // A declaration that names no model runs codex's own default, which
+        // was one of these two models wherever it was observed.
+        for model in [None, Some("gpt-6.3-astra"), Some("gpt-6.2-sol")] {
+            let codex = calibration("codex", model);
+            assert_eq!(
+                (codex.chars_per_token, codex.n),
+                (4.061, Some(12)),
+                "{model:?}"
+            );
+            assert!(codex.basis.contains("p5"), "{}", codex.basis);
+        }
+    }
+
+    #[test]
+    fn agy_and_its_unnamed_default_have_the_measured_ratio() {
+        for model in [None, Some("gemini-4-neon-high")] {
+            let agy = calibration("agy", model);
+            assert_eq!(
+                (agy.chars_per_token, agy.n),
+                (3.146, Some(406)),
+                "{model:?}"
+            );
+            assert!(agy.basis.contains("p5"), "{}", agy.basis);
+        }
+    }
+
+    #[test]
+    fn codex_and_agy_overheads_are_measured() {
+        let (codex, basis) = overhead("codex");
+        assert_eq!(codex, 16_300);
+        assert!(!basis.contains("assumed"), "{basis}");
+        let (agy, basis) = overhead("agy");
+        assert_eq!(agy, 16_900);
+        assert!(!basis.contains("assumed"), "{basis}");
+        assert_eq!(overhead("claude").0, CLAUDE_OVERHEAD_TOKENS);
         assert_eq!(
-            (codex.chars_per_token, codex.n),
-            (DEFAULT_CHARS_PER_TOKEN, None)
+            overhead("mistral"),
+            (DEFAULT_OVERHEAD_TOKENS, "assumed, not measured")
         );
-        assert!(codex.basis.contains("no calibration"));
+    }
+
+    #[test]
+    fn a_context_ends_at_its_providers_share_of_the_window() {
+        // Codex ends a fed context at 85% of the window codex reports;
+        // Claude at its context percent; agy only when agy compacts, at all
+        // of it.
+        assert_eq!(end_tokens(258_400, 85), 219_640);
+        assert_eq!(end_tokens(475_000, 85), 403_750);
+        assert_eq!(end_tokens(1_000_000, 90), 900_000);
+        assert_eq!(end_tokens(512_000, 100), 512_000);
+        assert_eq!(aim_tokens(end_tokens(258_400, 85)), 164_730);
+    }
+
+    /// A Codex wake of 15 Dec 2026, replayed through these functions: 50% of
+    /// a 272,000 token window, 356,601 characters of fixed sections and
+    /// 5,661 of preamble and brief, journal and Knowledge readings rendered
+    /// to their budgets. At the default ratio the estimate went over the aim
+    /// and the journal was cut far below the minimum; at the measured ratio
+    /// the journal gets the target's remainder and the work keeps its quarter.
+    #[test]
+    fn a_measured_codex_wake_keeps_its_journal_and_its_room_to_work() {
+        use crate::knowledge::recall::readings_allowance;
+        let (window, fixed, preamble) = (272_000, 356_601, 5_661);
+        let prompt = |budget: usize| fixed + preamble + budget + readings_allowance(budget);
+        let aim = aim_tokens(window);
+
+        let ratio = DEFAULT_CHARS_PER_TOKEN;
+        let budget = memory_budget(target_chars(50.0, window, ratio), fixed);
+        assert_eq!(budget, MIN_MEMORY_CHARS);
+        let estimate = estimate_tokens(prompt(budget), ratio, DEFAULT_OVERHEAD_TOKENS);
+        assert!(estimate > aim, "{estimate}");
+        let rendered = budget + readings_allowance(budget);
+        let cut = journal_budget(reduced_budget(rendered, estimate, aim, ratio));
+        assert!(cut < MIN_MEMORY_CHARS / 3, "{cut}");
+
+        let codex = calibration("codex", None);
+        let (overhead, _) = overhead("codex");
+        let budget = memory_budget(target_chars(50.0, window, codex.chars_per_token), fixed);
+        assert_eq!(budget, 195_695);
+        let estimate = estimate_tokens(prompt(budget), codex.chars_per_token, overhead);
+        assert!(estimate <= aim, "{estimate}");
+        assert!(window - estimate >= window / 4, "{estimate}");
     }
 
     #[test]
@@ -337,11 +565,11 @@ mod tests {
                 {"slug":"gpt-5.5","context_window":272000,"effective_context_window_percent":95}]}"#,
         )
         .unwrap();
-        let window = codex_catalog_window(&path, "gpt-5.5").unwrap();
+        let window = codex_catalog_window(&path, "gpt-5.5", None).unwrap();
         assert_eq!(window.tokens, 258_400);
         assert!(window.source.contains("fetched 2026-10-02"));
-        assert!(codex_catalog_window(&path, "gpt-9").is_err());
-        assert!(codex_catalog_window(&dir.path().join("missing"), "gpt-5.5").is_err());
+        assert!(codex_catalog_window(&path, "gpt-9", None).is_err());
+        assert!(codex_catalog_window(&dir.path().join("missing"), "gpt-5.5", None).is_err());
     }
 
     #[test]

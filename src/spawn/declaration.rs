@@ -1989,7 +1989,12 @@ impl Spawn {
             (None, None, Some(name)) => Provider::parse(&name)?,
             (None, None, None) => Provider::Claude,
         };
-        let declared_cover = head.cover()?;
+        let mut declared_cover = head.cover()?;
+        // A host overriding the declared provider needs its own capacity.
+        // An explicit cover on this realisation still takes precedence.
+        if launch.provider.is_some_and(|declared| declared != provider) {
+            declared_cover.window = None;
+        }
         let cover = match (
             request.cover.percent.is_some() || request.cover.window.is_some(),
             declared_cover.percent.is_some() || declared_cover.window.is_some(),
@@ -1997,7 +2002,7 @@ impl Spawn {
         ) {
             (true, _, _) => request.cover,
             (false, true, _) => declared_cover,
-            (false, false, Some(run)) => super::operations::inherited_cover(run)?,
+            (false, false, Some(run)) => super::operations::inherited_cover(run, provider)?,
             (false, false, None) => super::CoverWish::default(),
         };
         let relations = Relations::with_storage(self.storage().clone());
@@ -2041,6 +2046,7 @@ impl Spawn {
                     first_only: request.first_only && occurrence.is_none(),
                     occurrence: occurrence.map(|o| o.id),
                     provider_switch: None,
+                    account: None,
                 },
             },
             goal,

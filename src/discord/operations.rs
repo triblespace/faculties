@@ -550,7 +550,18 @@ impl Discord {
         }
         Ok(Zeroizing::new(token.to_owned()))
     }
+    /// The token to post with, for a caller that writes (send, pull, live):
+    /// a strict session that takes up what has arrived first.
     pub(crate) fn token(&self) -> Result<Zeroizing<String>> {
+        self.token_with(true)
+    }
+    /// The token for a caller that only reads, such as listing channels:
+    /// as strict, but it publishes nothing, so it takes nothing up and an
+    /// unattached newer binding refuses it.
+    fn token_stored(&self) -> Result<Zeroizing<String>> {
+        self.token_with(false)
+    }
+    fn token_with(&self, take_up: bool) -> Result<Zeroizing<String>> {
         if let Some(token) = &self.token {
             if token.trim().is_empty() {
                 bail!("empty Discord credential override");
@@ -560,10 +571,18 @@ impl Discord {
         // Strict: a newer binding held in a foundation that is away would
         // otherwise leave the previous bot's still-valid token selected, and
         // the send would post as that bot. `auth status` reads what is here;
-        // choosing whom to post as does not.
-        let secret = self
-            .storage()
-            .with_session(|session| discord_model::auth_status(&session.facts).selected())?;
+        // choosing whom to post as does not. A writer's strict session takes
+        // up what has arrived first, so only a binding that cannot be had
+        // refuses it; a reader's takes nothing up.
+        fn select(session: &mut DiscordSession<'_>) -> Result<Id> {
+            discord_model::auth_status(&session.facts).selected()
+        }
+        let storage = self.storage();
+        let secret = if take_up {
+            storage.with_session(select)?
+        } else {
+            storage.with_session_stored(select)?
+        };
         self.open_token(secret)
     }
     /// Post literal text, after proving collection WRITE admission, then persist the returned observation.
@@ -1121,33 +1140,6 @@ impl Discord {
         self.storage
             .with_store(|store, _, _| store.snapshot().context("freeze the store"))
     }
-    /// Content digest of the Discord collection's current cover (source +
-    /// attached Rank9 frontier), used by a remote `SayQueue` to skip unchanged
-    /// polls without reading facts or blobs.
-    pub fn speech_stamp(&self) -> Result<String> {
-        let storage = self.storage();
-        storage.storage.with_store(|pile, signer, runtime| {
-            let collection = storage.open_collection(pile, signer.verifying_key(), runtime)?;
-            let (_, rank9) = crate::storage::attach_fact_indexes(pile, collection)?;
-            let snapshot = pile
-                .snapshot()
-                .context("freeze Discord collection for stamp")?;
-            let mut hasher = blake3::Hasher::new();
-            hasher.update(b"source:");
-            if let Ok(observed) = snapshot.collection(collection) {
-                for member in observed.cover().members() {
-                    hasher.update(&member.raw);
-                }
-            }
-            hasher.update(b"rank9:");
-            if let Ok(observed) = snapshot.collection(rank9) {
-                for member in observed.cover().members() {
-                    hasher.update(&member.raw);
-                }
-            }
-            Ok(hasher.finalize().to_hex().to_string())
-        })
-    }
     /// Prove that this process can publish to the Discord collection.
     pub fn preflight_write(&self) -> Result<()> {
         self.storage().preflight_write()
@@ -1156,7 +1148,7 @@ impl Discord {
         if let Some(guild) = guild {
             discord_model::validate_snowflake(guild)?;
         }
-        list_channels(&self.token()?, guild)
+        list_channels(&self.token_stored()?, guild)
     }
     /// Address the channel `channel_id` to the people `people` names (Relations
     /// labels, aliases or ids), the whole set: it replaces whoever the
@@ -1790,15 +1782,33 @@ impl DiscordStorage<'_> {
         Ok((facts, reader, unread))
     }
 
-    /// A session over the complete collection: refused when a foundation
-    /// cannot be loaded. Only for an answer absence would invalidate --
+    /// A writer's session over the complete collection: refused when a
+    /// foundation cannot be loaded. Only for an answer absence would
+    /// invalidate, in a caller that writes ([`Self::with_session_stored`] is
+    /// the same for one that does not) --
     /// replaying an unsettled say request, superseding a binding or an
-    /// addressing it saw.
+    /// addressing it saw, choosing whom to post as. When its read leaves a
+    /// foundation out, it takes up what has arrived and this key has not
+    /// attached yet, fetching bytes that are not here, as a write does after
+    /// its commit, and reads once more
+    /// ([`crate::storage::ensure_downstream`]): on 15 December 2026 one line
+    /// another host's gateway wrote, here but not yet attached, refused
+    /// every reply until maintenance reached it. What cannot be had still
+    /// refuses, with the upkeep's own failure named beside it.
     fn with_session<T>(
         &self,
         operation: impl FnOnce(&mut DiscordSession<'_>) -> Result<T>,
     ) -> Result<T> {
-        self.with_session_mode(true, operation)
+        self.with_session_mode(true, true, operation)
+    }
+
+    /// [`Self::with_session`] for a caller that publishes nothing: as
+    /// strict, but it takes nothing up, so it cannot write.
+    fn with_session_stored<T>(
+        &self,
+        operation: impl FnOnce(&mut DiscordSession<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.with_session_mode(true, false, operation)
     }
 
     /// A session over what this observation could load, naming the rest in
@@ -1807,28 +1817,66 @@ impl DiscordStorage<'_> {
         &self,
         operation: impl FnOnce(&mut DiscordSession<'_>) -> Result<T>,
     ) -> Result<T> {
-        self.with_session_mode(false, operation)
+        self.with_session_mode(false, false, operation)
     }
 
     fn with_session_mode<T>(
         &self,
         complete: bool,
+        take_up: bool,
         operation: impl FnOnce(&mut DiscordSession<'_>) -> Result<T>,
     ) -> Result<T> {
         self.storage.with_store(|store, signer, runtime| {
             let collection = self.open_collection(store, signer.verifying_key(), runtime)?;
             let pile = store;
             let result = (|| {
-                let maintained_succinct = pile.attach(collection, simple_to_succinct())?;
-                let maintained_rank9 =
-                    pile.attach(collection, raw_to_rank9(maintained_succinct))?;
-                let store_snapshot = AcquiringReader::new(
-                    pile.snapshot().context("freeze Discord fact collection")?,
-                    runtime.clone(),
-                );
-                let (facts, unread) =
-                    read_discord_facts(&store_snapshot, maintained_rank9, complete)
+                let read = |pile: &mut FacultyStore| -> Result<_> {
+                    let succinct = pile.attach(collection, simple_to_succinct())?;
+                    let rank9 = pile.attach(collection, raw_to_rank9(succinct))?;
+                    let reader = AcquiringReader::new(
+                        pile.snapshot().context("freeze Discord fact collection")?,
+                        runtime.clone(),
+                    );
+                    let (facts, unread) = read_discord_facts(&reader, rank9, false)
                         .context("read maintained Discord fact collection")?;
+                    Ok((rank9, reader, facts, unread))
+                };
+                let (mut maintained_rank9, mut store_snapshot, mut facts, mut unread) = read(pile)?;
+                // Only what this read leaves out costs a strict session an
+                // upkeep pass and a second read; a complete read pays nothing.
+                let mut taken_up = None;
+                if complete && take_up && !unread.is_empty() {
+                    taken_up = Some(
+                        runtime
+                            .block_on(crate::storage::ensure_downstream(pile, collection, signer)),
+                    );
+                    (maintained_rank9, store_snapshot, facts, unread) = read(pile)?;
+                }
+                if complete && !unread.is_empty() {
+                    let error =
+                        anyhow::Error::from(crate::storage::IncompleteAttachedRead { unread });
+                    // Only on refusal: the upkeep's own failures, whole or
+                    // per view, are named beside it.
+                    let failures = match &taken_up {
+                        Some(Err(upkeep)) => vec![format!("{upkeep:#}")],
+                        Some(Ok(report)) => report
+                            .failed_attached
+                            .iter()
+                            .map(|(_, why)| why.clone())
+                            .chain(report.failed.iter().map(|(_, why)| why.clone()))
+                            .collect(),
+                        None => Vec::new(),
+                    };
+                    let error = if failures.is_empty() {
+                        error
+                    } else {
+                        error.context(format!(
+                            "taking up what arrived first failed too: {}",
+                            failures.join("; ")
+                        ))
+                    };
+                    return Err(error.context("read maintained Discord fact collection"));
+                }
                 operation(&mut DiscordSession {
                     pile,
                     runtime,
@@ -5912,6 +5960,318 @@ mod tests {
             "{error:#}"
         );
         assert!(!format!("{error:#}").contains("synthetic-first-token"));
+    }
+
+    /// A foundation that arrived here, bytes and all, and that this host's
+    /// key has not attached yet: what another host's gateway writes looks
+    /// like this here until upkeep takes it up. Its handle.
+    fn arrive(
+        storage: &crate::storage::Storage,
+        fragment: Fragment,
+    ) -> Inline<triblespace::core::inline::encodings::hash::Handle<SimpleArchive>> {
+        // A read over what is here: what arrived before stays unattached.
+        let collection = test_storage(storage)
+            .with_session_read(|session| Ok(session.collection))
+            .unwrap();
+        storage
+            .with_pile(|pile, signer| {
+                let commit = pile.commit(collection, signer, fragment)?;
+                Ok(triblespace::core::inline::encodings::hash::Handle::<
+                    SimpleArchive,
+                >::from_hash(commit.data()))
+            })
+            .unwrap()
+    }
+
+    /// 15 December 2026 (goal 9f560d75): replies to JP were refused before
+    /// posting, on sky and on the Mac, because one Discord line from
+    /// another host had arrived but was not attached here yet. Choosing the
+    /// bot takes up what arrived first, then reads as strictly as before:
+    /// the reply posts, with the bound bot.
+    #[test]
+    fn an_arrived_unattached_message_line_never_refuses_a_send() {
+        let directory = tempfile::tempdir().unwrap();
+        let (pile, key) = fresh_storage(&directory);
+        let storage = crate::storage::Storage::shared(pile, Some(key));
+        let operations = Discord::with_storage(storage.clone());
+        let secrets = crate::secrets::Secrets::with_storage(storage.clone());
+        let bot = secrets.add("bot", b"synthetic-bot-token").unwrap();
+        operations.auth_set(bot).unwrap();
+        let channel = "100000000000000703";
+        let messages = parse_messages(
+            vec![message_json(
+                "100000000000000730",
+                channel,
+                "a line from another host",
+                None,
+                json!([]),
+            )],
+            channel,
+        )
+        .unwrap();
+        let line = build_ingest_fragment(&messages, None, None, |_, _| {
+            unreachable!("no attachment to download")
+        })
+        .unwrap();
+        let arrived = hex::encode(arrive(&storage, line).raw);
+        // The live shape: an ordinary read names it as not loaded.
+        let (_, notes) = operations.auth_status_read().unwrap();
+        assert!(
+            notes.iter().any(|note| note.contains(&arrived)),
+            "{notes:?}"
+        );
+
+        let sent = operations
+            .send_using(
+                channel,
+                "reply",
+                &[],
+                Some("100000000000000730"),
+                |token, channel, body, _, _| {
+                    assert_eq!(token, "synthetic-bot-token");
+                    let mut reply =
+                        message_json("100000000000000731", channel, body, None, json!([]));
+                    reply["message_reference"] =
+                        json!({ "message_id": "100000000000000730", "channel_id": channel });
+                    Ok(reply)
+                },
+            )
+            .unwrap();
+        assert_eq!(sent.message_id, "100000000000000731");
+        let (_, notes) = operations.auth_status_read().unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+
+        // Every strict session takes up first: the voice path's look for
+        // unsettled say requests does not stall on the next arrived line.
+        let later = parse_messages(
+            vec![message_json(
+                "100000000000000732",
+                channel,
+                "another line from another host",
+                None,
+                json!([]),
+            )],
+            channel,
+        )
+        .unwrap();
+        arrive(
+            &storage,
+            build_ingest_fragment(&later, None, None, |_, _| {
+                unreachable!("no attachment to download")
+            })
+            .unwrap(),
+        );
+        assert!(operations.unsettled_speech(channel).unwrap().is_empty());
+    }
+
+    /// Sol's 27 November property, for a newer binding that has arrived
+    /// but is not attached yet: it is taken up and posted with, never
+    /// passed over for the previous bot's still-valid token.
+    #[test]
+    fn an_arrived_unattached_newer_binding_is_the_one_posted_with() {
+        let directory = tempfile::tempdir().unwrap();
+        let (pile, key) = fresh_storage(&directory);
+        let storage = crate::storage::Storage::shared(pile, Some(key));
+        let operations = Discord::with_storage(storage.clone());
+        let secrets = crate::secrets::Secrets::with_storage(storage.clone());
+        let first = secrets.add("bot", b"synthetic-first-token").unwrap();
+        let revision = operations.auth_set(first).unwrap();
+        let second = secrets.add("bot", b"synthetic-second-token").unwrap();
+        let arrived =
+            hex::encode(arrive(&storage, discord_model::auth_fragment(second, [revision])).raw);
+        let (status, notes) = operations.auth_status_read().unwrap();
+        assert_eq!(status.selected().unwrap(), first);
+        assert!(
+            notes.iter().any(|note| note.contains(&arrived)),
+            "{notes:?}"
+        );
+
+        // A caller that only reads, listing channels, takes nothing up: it
+        // refuses at the token choice, before any HTTP, and the binding is
+        // as unattached afterwards as before (Sol's review of 3eabdd76).
+        let refused = operations.token_stored().unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("read maintained Discord fact collection"),
+            "{refused:#}"
+        );
+        let (status, notes) = operations.auth_status_read().unwrap();
+        assert_eq!(status.selected().unwrap(), first);
+        assert!(
+            notes.iter().any(|note| note.contains(&arrived)),
+            "{notes:?}"
+        );
+
+        assert_eq!(
+            operations.token().unwrap().as_str(),
+            "synthetic-second-token"
+        );
+    }
+
+    /// Measurement for goal 9f560d75, not a gate (run with --ignored): what
+    /// taking up arrived foundations costs a send, on a Discord collection
+    /// of `JANOJ_LINES` lines (default 35,000, about sky's), each its own
+    /// commit, carried and attached once as the maintenance daemon leaves
+    /// it. Prints medians of `JANOJ_REPS` runs (default 7) for: today's
+    /// strict read alone, the upkeep alone, `token()`, and a whole send
+    /// through a fake transport; then the same with three lines arrived
+    /// and not attached.
+    #[test]
+    #[ignore]
+    fn measure_send_take_up_on_a_sky_sized_collection() {
+        use std::time::Instant;
+        let lines: u64 = std::env::var("JANOJ_LINES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(35_000);
+        let reps: usize = std::env::var("JANOJ_REPS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(7);
+        let directory = tempfile::tempdir().unwrap();
+        let (pile, key) = fresh_storage(&directory);
+        let storage = crate::storage::Storage::shared(pile.clone(), Some(key));
+        let operations = Discord::with_storage(storage.clone());
+        let secrets = crate::secrets::Secrets::with_storage(storage.clone());
+        let bot = secrets.add("bot", b"synthetic-bot-token").unwrap();
+        operations.auth_set(bot).unwrap();
+        let channel = "100000000000000704";
+        let line = |n: u64| {
+            let id = (100000000000100000_u64 + n).to_string();
+            let messages = parse_messages(
+                vec![message_json(
+                    &id,
+                    channel,
+                    &format!("line {n}"),
+                    None,
+                    json!([]),
+                )],
+                channel,
+            )
+            .unwrap();
+            build_ingest_fragment(&messages, None, None, |_, _| unreachable!()).unwrap()
+        };
+        let collection = discord_collection(&storage);
+        let started = Instant::now();
+        storage
+            .with_pile(|pile, signer| {
+                for n in 0..lines {
+                    pile.commit(collection, signer, line(n))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        eprintln!("fixture: {lines} commits in {:?}", started.elapsed());
+        let started = Instant::now();
+        storage
+            .with_store(|store, signer, runtime| {
+                runtime
+                    .block_on(crate::storage::maintain_downstream(
+                        store, collection, signer,
+                    ))
+                    .map(drop)
+            })
+            .unwrap();
+        eprintln!("fixture: maintained in {:?}", started.elapsed());
+        // Sky's collection also has its word and trigram search covers
+        // attached and maintained, so a strict session's upkeep feeds them
+        // too.
+        let started = Instant::now();
+        let docs = crate::discord::index::index(&storage).unwrap();
+        eprintln!(
+            "fixture: search covers maintained in {:?}, docs {docs:?}",
+            started.elapsed()
+        );
+        let (_, notes) = operations.auth_status_read().unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        eprintln!("pile {} bytes", std::fs::metadata(&pile).unwrap().len());
+
+        let median = |label: &str, mut run: Box<dyn FnMut() -> Duration + '_>| {
+            let mut times: Vec<Duration> = (0..reps).map(|_| run()).collect();
+            times.sort();
+            eprintln!(
+                "{label}: median {:?} (min {:?}, max {:?}, n={reps})",
+                times[reps / 2],
+                times[0],
+                times[reps - 1]
+            );
+        };
+        let timed = |work: &dyn Fn()| {
+            let started = Instant::now();
+            work();
+            started.elapsed()
+        };
+        let strict_read = || {
+            operations
+                .storage()
+                .with_session(|session| discord_model::auth_status(&session.facts).selected())
+                .unwrap();
+        };
+        let read_session = || {
+            operations
+                .storage()
+                .with_session_read(|session| Ok(drop(session.facts.clone())))
+                .unwrap()
+        };
+        let token = || drop(operations.token().unwrap());
+        let mut sent = 0_u64;
+        let mut send = || {
+            sent += 1;
+            let id = (100000000000900000_u64 + sent).to_string();
+            let started = Instant::now();
+            operations
+                .send_using(channel, "reply", &[], None, |_, channel, body, _, _| {
+                    Ok(message_json(&id, channel, body, None, json!([])))
+                })
+                .unwrap();
+            started.elapsed()
+        };
+        let store_entry = || storage.with_store(|_, _, _| Ok(())).unwrap();
+        let open = || {
+            let discord = operations.storage();
+            storage
+                .with_store(|store, signer, runtime| {
+                    discord
+                        .open_collection(store, signer.verifying_key(), runtime)
+                        .map(drop)
+                })
+                .unwrap()
+        };
+        eprintln!("-- nothing arrived");
+        median("store entry alone", Box::new(|| timed(&store_entry)));
+        median("open the collection alone", Box::new(|| timed(&open)));
+        median(
+            "strict session (take up, then read)",
+            Box::new(|| timed(&strict_read)),
+        );
+        median(
+            "read session (no take up)",
+            Box::new(|| timed(&read_session)),
+        );
+        median("token()", Box::new(|| timed(&token)));
+        median("whole send", Box::new(&mut send));
+
+        eprintln!("-- three lines arrived, not attached, before each run");
+        let mut arrived = 0_u64;
+        let mut arrive_three = || {
+            for _ in 0..3 {
+                arrived += 1;
+                arrive(&storage, line(lines + arrived));
+            }
+        };
+        median(
+            "token()",
+            Box::new(|| {
+                arrive_three();
+                timed(&token)
+            }),
+        );
+        median(
+            "whole send",
+            Box::new(|| {
+                arrive_three();
+                send()
+            }),
+        );
     }
 
     /// 26 November 2026: five foundations written on another host stranded

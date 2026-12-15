@@ -1681,6 +1681,7 @@ impl Fixture {
                 about_archive_message: None,
                 observed_at: BTreeSet::from([wake_at(end)]),
                 aliases: BTreeSet::new(),
+                corrects: None,
             })
             .unwrap()
             .0
@@ -2120,6 +2121,7 @@ fn every_recall_and_belief_pair_resolves_to_exactly_what_it_shows() {
             about_archive_message: None,
             observed_at: BTreeSet::from([wake_at_fraction(end)]),
             aliases: BTreeSet::new(),
+            corrects: None,
         })
         .unwrap()
         .0
@@ -2254,6 +2256,7 @@ fn wake_about_chooses_among_equal_span_recollections_by_bm25() {
             about_archive_message: None,
             observed_at: BTreeSet::from([wake_at(30_100)]),
             aliases: BTreeSet::new(),
+            corrects: None,
         })
         .unwrap()
         .0

@@ -37,6 +37,41 @@ pub const KIND_CHUNK_ID: Id = id_hex!("40E6004417F9B767AFF1F138DE3D3AAC");
 /// interprets it.
 pub const KIND_RETRACTION: Id = id_hex!("89ACC4C9A8B961A529CC5DB19C2D393B");
 
+/// A correction record: what recall presents in place of a faulty memory.
+///
+/// The journal keeps every memory, the faulty one included, readable by id.
+/// A record says, for one original (`correction::of`), which chunk recall
+/// shows instead (`correction::presents`; none withdraws it from recall, the
+/// original itself restores it), and which earlier records of the same
+/// original it follows (`correction::after`). Readers present the heads: the
+/// records no later record follows. Concurrent heads all stand, as a conflict
+/// a reader names rather than settles. This is new vocabulary on purpose: the
+/// retired revision DAG above (`LEGACY_DAG_SCOPE_ID`, `KIND_RETRACTION`,
+/// `ctx::supersedes`) stays inert, because old chunks carry those edges in
+/// their identity cores and giving them meaning would retract history.
+///
+/// Minted with `trible genid` on 2026-12-15: `E7EF9C470527CF6A4F1CD90ACECCF12F`.
+pub const KIND_CORRECTION: Id = id_hex!("E7EF9C470527CF6A4F1CD90ACECCF12F");
+
+/// Attributes of a correction record ([`KIND_CORRECTION`]), all in its
+/// intrinsic identity: the same correction written twice is one record.
+///
+/// Anchors minted with `trible genid` on 2026-12-15.
+pub mod correction {
+    use super::*;
+    attributes! {
+        /// The original memory chunk this record corrects: its immutable id,
+        /// never a span, since equal-looking spans can differ below a second.
+        "D7763445FF279DB2521AB19028F9166E" as of: GenId;
+        /// The chunk recall presents in the original's place: a new chunk
+        /// written at the original's span, or the original itself (a
+        /// restore). Absent: the original is withdrawn from recall.
+        "A8705428581783F8D371CA7F0774123F" as presents: GenId;
+        /// An earlier record of the same original that this one follows.
+        "8B84F6851DFAD44D9BBE48DBA5A5DD49" as after: GenId;
+    }
+}
+
 pub const KIND_EXEC_RESULT: Id = id_hex!("DF7165210F066E84D93E9A430BB0D4BD");
 
 pub const KIND_ARCHIVE_MESSAGE: Id = id_hex!("1A0841C92BBDA0A26EA9A8252D6ECD9B");

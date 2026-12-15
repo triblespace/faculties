@@ -521,7 +521,7 @@ fn every_outward_action_checks_presentation_before_authentication() {
     }
     let error = fixture
         .operations()
-        .send("", "chat", "literal")
+        .send("", "chat", "literal", &[])
         .unwrap_err();
     assert!(format!("{error:#}").contains("--as Bulti"));
     // Supplying the right presentation reaches auth resolution, but this fixture has no credentials.

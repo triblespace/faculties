@@ -57,6 +57,10 @@ for line in sys.stdin:
                 output()
                 if mode == 'record': key.rename(key.with_suffix('.away'))
                 if mode == 'compact': notify('thread/compacted', turnId=t1)
+                if mode == 'compact-item':
+                    item = dict(type='contextCompaction', id='compaction-1')
+                    notify('item/started', turnId=t1, item=item)
+                    notify('item/completed', turnId=t1, item=item)
                 notify('thread/tokenUsage/updated', turnId=t1, tokenUsage=dict(last=dict(totalTokens=851 if mode in ('full','record') else 10), total=dict(totalTokens=99999), modelContextWindow=1000))
                 complete(t1, dict(message='scripted provider failure', codex_error_info={'failed':'usage_limit_exceeded','limit':'context_window_exceeded','other':'other'}[mode]) if mode in ('failed','limit','other') else None)
                 if mode == 'record':
@@ -109,11 +113,33 @@ fn scripted(
     Vec<(Id, String)>,
     Vec<serde_json::Value>,
 ) {
+    scripted_with(mode, None::<fn(&mut LaunchConfig)>)
+}
+
+/// [`scripted`] on a host whose launch settings `change` alters.
+fn scripted_with(
+    mode: &str,
+    change: Option<impl FnOnce(&mut LaunchConfig)>,
+) -> (
+    Fixture,
+    Launched,
+    FeedEnd,
+    Vec<(Id, String)>,
+    Vec<serde_json::Value>,
+) {
     let f = fixture();
+    let relaunched;
+    let spawn = match change {
+        Some(change) => {
+            relaunched = f.relaunch(change);
+            &relaunched
+        }
+        None => &f.spawn,
+    };
     let mut request = named(&f, "Scripted fed Codex", "codex-feed-test", true);
     request.provider = Provider::Codex;
-    let launched = f.spawn.run(&request).unwrap();
-    let home = hosted::codex_home(&f.spawn.launch.state_dir, &launched.name, launched.run);
+    let launched = spawn.run(&request).unwrap();
+    let home = hosted::codex_home(&spawn.launch.state_dir, &launched.name, launched.run);
     let fake = f.directory.path().join("codex");
     std::fs::write(&fake, FAKE).unwrap();
     let mut child = Command::new("/usr/bin/python3")
@@ -130,9 +156,9 @@ fn scripted(
     let mut input = child.stdin.take().unwrap();
     let stop = std::sync::atomic::AtomicBool::new(false);
     let mut seen = Vec::new();
-    let handoff = Handoff::new(&f.spawn.launch.state_dir, &launched.name);
+    let handoff = Handoff::new(&spawn.launch.state_dir, &launched.name);
     let run = launched.run;
-    let end = f.spawn.feed_until_observed(
+    let end = spawn.feed_until_observed(
         &FeedRequest {
             name: launched.name.clone(),
             run,
@@ -146,7 +172,10 @@ fn scripted(
         &stop,
         &mut |run, conversation| {
             seen.push((run, conversation.to_owned()));
-            if matches!(mode, "race" | "race-before" | "race-over" | "steered" | "idle") {
+            if matches!(
+                mode,
+                "race" | "race-before" | "race-over" | "steered" | "idle"
+            ) {
                 assert_eq!(
                     handoff.deliver(Offer {
                         delivery: byte_id(91),
@@ -182,6 +211,34 @@ fn scripted(
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     (f, launched, end, seen, calls)
+}
+
+/// A host that asks for a raw context window gets it into the thread's
+/// configuration, beside the compaction limit; a host that asks for none
+/// leaves codex its catalog's default.
+#[test]
+fn codex_thread_start_asks_for_the_hosts_context_window() {
+    let start = |calls: &[serde_json::Value]| {
+        calls
+            .iter()
+            .find(|call| call["method"] == "thread/start")
+            .cloned()
+            .unwrap()
+    };
+    let (.., calls) = scripted_with(
+        "full",
+        Some(|launch: &mut LaunchConfig| launch.codex_context_window = Some(872_000)),
+    );
+    let config = &start(&calls)["params"]["config"];
+    assert_eq!(config["model_context_window"], 872_000, "{config}");
+    assert_eq!(
+        config["model_auto_compact_token_limit"],
+        i64::MAX,
+        "{config}"
+    );
+    let (.., calls) = scripted("full");
+    let config = &start(&calls)["params"]["config"];
+    assert!(config.get("model_context_window").is_none(), "{config}");
 }
 
 #[test]
@@ -224,7 +281,7 @@ fn codex_stale_steer_is_reoffered_once_as_a_turn_and_proven_in_rollout() {
 
 #[test]
 fn codex_rollover_records_last_occupancy_or_compaction_after_a_turn() {
-    for mode in ["full", "compact"] {
+    for mode in ["full", "compact", "compact-item"] {
         let (f, launched, end, _, _) = scripted(mode);
         assert_eq!(end, FeedEnd::ContextOver, "{mode}");
         let run = newest_run(&f.spawn, &launched);
@@ -250,6 +307,19 @@ fn codex_rollover_records_last_occupancy_or_compaction_after_a_turn() {
         assert!(reached_its_limit(&ended).is_ok(), "{ended:?}");
         assert!(ended_clean(&ended, false), "{ended:?}");
         assert_eq!(ended.report_text.as_deref(), Some("scripted answer"));
+        let told = f.told("codex-feed-test");
+        if mode == "full" {
+            assert!(
+                told.contains("851 tokens, past its context limit of 850"),
+                "{told}"
+            );
+        } else {
+            assert!(told.contains("provider summarised"), "{told}");
+            assert!(
+                told.contains("10 tokens, with a context limit of 850"),
+                "{told}"
+            );
+        }
         assert_eq!(f.launcher.waiters.lock().unwrap().len(), 1);
     }
 }
@@ -379,6 +449,7 @@ fn codex_rejected_steer_on_context_over_turn_returns_to_prepared_before_closing(
     let answer = handoff
         .lookup_by(byte_id(92), byte_id(91), true, |offer| {
             crate::spawn::handoff::codex_turn(&f.spawn.launch.state_dir, &launched.name, offer)
+                .map(crate::spawn::handoff::Evidence::from)
         })
         .unwrap();
     assert_eq!(
@@ -386,4 +457,38 @@ fn codex_rejected_steer_on_context_over_turn_returns_to_prepared_before_closing(
         Answer::NotSubmitted,
         "rejected steer before close must not be fenced as Held"
     );
+}
+
+#[test]
+fn codex_wake_uses_the_assembled_character_limit() {
+    // The limit counts Unicode characters, including the surrounding prompt.
+    for parent_owned in [true, false] {
+        let preamble =
+            crate::spawn::preamble("codex-wake", "agent-cc", false, parent_owned, false, None);
+        let base = crate::spawn::assemble_prompt("STUB-WAKE about Reading.", &preamble, "Reading.");
+        for (count, inline) in [(1_048_576, true), (1_048_577, false)] {
+            let fixed = "🌌".repeat(count - base.chars().count());
+            let f = fixture();
+            let spawn = f
+                .relaunch(|launch| launch.parent_owned = parent_owned)
+                .with_renderer(Arc::new(StubRenderer {
+                    fixed: fixed.clone(),
+                    ..Default::default()
+                }));
+            let mut request = named(&f, "Reading.", "codex-wake", true);
+            request.provider = Provider::Codex;
+            let launched = spawn.run(&request).unwrap();
+            assert_eq!(launched.child.as_ref().is_some_and(|c| c.fed), parent_owned);
+            let first = std::fs::read_to_string(launched.report.with_extension("prompt")).unwrap();
+            let run = &f.spawn.show("codex-wake").unwrap().runs[0];
+            assert_eq!(run.prompt, [crate::spawn::text_handle(&first)]);
+            if inline {
+                assert_eq!(first.chars().count(), count);
+                assert!(first.contains(&fixed));
+            }
+            assert!(first.chars().count() <= 1_048_576);
+            assert_eq!(run.wake.is_empty(), inline);
+            assert_eq!(spawn.launch.wake_dir(&launched.name).exists(), !inline);
+        }
+    }
 }

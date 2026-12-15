@@ -480,6 +480,21 @@ process began and never settled (a crash between playing and recording), is
 failed with that reason instead of played. There is no spool directory; an old
 `say/`, `said/` or `failed/` in the state directory is neither read nor removed.
 
+For an MCP caller, `discord_say` publishes the same request through the
+workspace's Discord collection. A hosted caller uses the node's open store.
+Pass the requesting persona explicitly. For example, the arguments for one
+line with the speaker's default delivery are
+
+```json
+{"channel_id":"200000000000000201","persona":"kit","text":"The report is ready."}
+```
+
+The optional `guild` records a guild ID. An optional `options` object accepts
+`direction`, `clear_direction` and `cfg_scale` as above. The returned request
+ID confirms queueing only. The speaker must be connected to the specified
+voice channel and able to read the request. Cross-host sync can delay playback.
+An automatic retry after a timeout could make the same line play twice.
+
 Voice in a Discord channel is shared: what `discord live` hears there
 notifies every reader's Orient. A zooid can ask, for a while, for exclusive
 voice notifications for itself, so a conversation it is having stays in its

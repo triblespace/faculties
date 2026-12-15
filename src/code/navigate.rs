@@ -17,6 +17,7 @@
 //! coverage mark for the resolution law is refused by name rather than
 //! answered as "no bindings".
 
+pub mod methods;
 pub mod render;
 pub mod resolve;
 pub mod store;
@@ -32,13 +33,17 @@ use super::operations::{read_facts, read_notes, select_scans, Code, Filter, Scan
 use crate::code::{self, SpanValue, TextHandle};
 use crate::schemas::code::{
     attrs, KIND_BINDING, KIND_DECLARATION, KIND_OCCURRENCE, KIND_RESOLUTION, RESOLVER_RUST_NAV_V1,
-    RESOLVER_RUST_NAV_V1_NAME,
+    RESOLVER_RUST_NAV_V1_NAME, RESOLVER_RUST_NAV_V2,
 };
 use crate::storage::FactArchive;
 use resolve::{Pos, Site};
 
 /// What every answer here rests on, said the same way everywhere.
 pub const EVIDENCE: &str = "stored syntactic Rust bindings (rust-nav-v1: module items, use/alias/re-export, crate/self/super, file-path module tree, local scopes), resolved at ingest; not compiler-checked: no macro expansion, cfg, trait or method dispatch";
+
+/// Evidence string when the scan also carries additive `rust-nav-v2` Avalanche
+/// method-call bindings.
+pub const EVIDENCE_V2: &str = "stored syntactic Rust bindings (rust-nav-v1 + rust-nav-v2: additive 6-rule Avalanche syntactic method-call candidates within this revision), resolved at ingest; not compiler-checked: no macro expansion, cfg, trait-bound generic inference, or external impls";
 
 /// A position in a file of the selected revision. Line and column are
 /// 1-based; the column counts characters, as rustc's diagnostics do.
@@ -104,8 +109,10 @@ pub enum Bound {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Answer {
     pub bound: Bound,
-    /// The binding entity, when the answer depended on other files.
+    /// The binding entity, when the answer depended on other files or a scan-scoped law.
     pub binding: Option<Id>,
+    /// The explicit resolver law tagged on the binding (e.g. [`RESOLVER_RUST_NAV_V2`]), if any.
+    pub resolver: Option<Id>,
     /// The name facts it relied on (`path module::name = outcome`), and the
     /// paths it needed present or absent.
     pub reads: Vec<String>,
@@ -135,6 +142,8 @@ pub struct Definition {
     /// chosen between) or none for this revision.
     pub answers: Vec<Answer>,
     pub catalogued: Option<Catalogued>,
+    /// Whether this scan carries a [`RESOLVER_RUST_NAV_V2`] coverage mark.
+    pub v2_covered: bool,
     pub notes: Vec<String>,
 }
 
@@ -194,6 +203,44 @@ fn covered<P: TriblePattern + ?Sized>(facts: &P, scan: Id) -> bool {
     .is_some()
 }
 
+fn covered_v2<P: TriblePattern + ?Sized>(facts: &P, scan: Id) -> bool {
+    find!(
+        mark: Id,
+        pattern!(facts, [{ ?mark @
+            metadata::tag: &KIND_RESOLUTION,
+            attrs::scan: scan,
+            attrs::resolver: &RESOLVER_RUST_NAV_V2,
+        }])
+    )
+    .next()
+    .is_some()
+}
+
+pub(crate) fn binding_resolvers<P: TriblePattern + ?Sized>(facts: &P, binding: Id) -> Vec<Id> {
+    find!(resolver: Id, pattern!(facts, [{ binding @ attrs::resolver: ?resolver }])).collect()
+}
+
+fn relied_units<P: TriblePattern + ?Sized>(facts: &P, binding: Id) -> BTreeSet<Id> {
+    find!(unit: Id, pattern!(facts, [{ binding @ attrs::relies_unit: ?unit }])).collect()
+}
+
+fn relied_units_held<P: TriblePattern + ?Sized>(facts: &P, binding: Id, scan: Id) -> BTreeSet<Id> {
+    find!(
+        unit: Id,
+        pattern!(facts, [
+            { binding @ attrs::relies_unit: ?unit },
+            { scan @ attrs::holds: ?unit },
+        ])
+    )
+    .collect()
+}
+
+fn scan_holds_unit<P: TriblePattern + ?Sized>(facts: &P, scan: Id, unit: Id) -> bool {
+    find!((), pattern!(facts, [{ scan @ attrs::holds: unit }]))
+        .next()
+        .is_some()
+}
+
 fn units_at_path<P: TriblePattern + ?Sized>(facts: &P, scan: Id, path: TextHandle) -> Vec<Id> {
     find!(
         unit: Id,
@@ -250,6 +297,23 @@ fn direct_reasons<P: TriblePattern + ?Sized>(facts: &P, entity: Id) -> Vec<TextH
         pattern!(facts, [{ entity @ attrs::unresolved: ?reason }])
     )
     .collect()
+}
+
+fn has_role<P: TriblePattern + ?Sized>(facts: &P, occurrence: Id, role: TextHandle) -> bool {
+    find!((), pattern!(facts, [{ occurrence @ attrs::role: role }]))
+        .next()
+        .is_some()
+}
+
+/// Whether `occurrence` belongs exclusively to `rust-nav-v2` and must stay
+/// hidden on a `v1`-only scan that happens to share the same unit bytes.
+fn hidden_on_v1_scan<P: TriblePattern + ?Sized>(facts: &P, occurrence: Id) -> bool {
+    if has_role(facts, occurrence, code::text_handle("method_definition")) {
+        return true;
+    }
+    has_role(facts, occurrence, code::text_handle("method"))
+        && direct_reasons(facts, occurrence).is_empty()
+        && direct_targets(facts, occurrence).is_empty()
 }
 
 fn bindings_of<P: TriblePattern + ?Sized>(facts: &P, occurrence: Id) -> Vec<Id> {
@@ -528,9 +592,19 @@ impl Reading<'_, '_> {
                 end: Pos { line: 1, column: 1 },
             }));
         }
-        let (spelling, role) = match declared_text.rsplit_once("::") {
-            Some((_, variant)) => (variant.to_owned(), "variant"),
-            None => (declared_text.clone(), "definition"),
+        let (kinds, _) = declaration_text(self.facts, declaration);
+        let is_method = self.first(kinds)?.as_deref() == Some("method");
+        let (spelling, role) = if is_method {
+            let bare = declared_text
+                .rsplit_once("::")
+                .map(|(_, method)| method)
+                .unwrap_or(&declared_text);
+            (bare.to_owned(), "method_definition")
+        } else {
+            match declared_text.rsplit_once("::") {
+                Some((_, variant)) => (variant.to_owned(), "variant"),
+                None => (declared_text.clone(), "definition"),
+            }
         };
         for (occurrence, range) in declaring_occurrences(
             self.facts,
@@ -545,15 +619,56 @@ impl Reading<'_, '_> {
         Ok(None)
     }
 
+    /// Distinct satisfied `rust-nav-v2` target declarations for `occurrence`
+    /// in `self.scan` (counting distinct targets, not supporting proof count),
+    /// mapped to one deterministic supporting binding ID per target.
+    fn v2_satisfied_targets(&self, occurrence: Id) -> BTreeMap<Id, Id> {
+        let mut targets: BTreeMap<Id, Id> = BTreeMap::new();
+        if !covered_v2(self.facts, self.scan) {
+            return targets;
+        }
+        let mut bindings = bindings_of(self.facts, occurrence);
+        bindings.sort();
+        for binding in bindings {
+            let resolvers = binding_resolvers(self.facts, binding);
+            if !resolvers.contains(&RESOLVER_RUST_NAV_V2) || !self.satisfied(binding) {
+                continue;
+            }
+            for target in direct_targets(self.facts, binding) {
+                targets.entry(target).or_insert(binding);
+            }
+        }
+        targets
+    }
+
+    /// The unique satisfied `rust-nav-v2` target declaration for `occurrence`
+    /// in `self.scan`, or `None` when zero or competing targets (`>= 2`) match.
+    fn v2_unique_target(&self, occurrence: Id) -> Option<Id> {
+        let targets = self.v2_satisfied_targets(occurrence);
+        if targets.len() == 1 {
+            targets.into_keys().next()
+        } else {
+            None
+        }
+    }
+
     /// Whether an occurrence binds to `target` in this revision.
     fn binds_to(&self, occurrence: Id, target: Id) -> bool {
+        if !covered_v2(self.facts, self.scan) && hidden_on_v1_scan(self.facts, occurrence) {
+            return false;
+        }
         if direct_targets(self.facts, occurrence).contains(&target) {
+            return true;
+        }
+        if self.v2_unique_target(occurrence) == Some(target) {
             return true;
         }
         bindings_of(self.facts, occurrence)
             .into_iter()
             .any(|binding| {
-                direct_targets(self.facts, binding).contains(&target) && self.satisfied(binding)
+                binding_resolvers(self.facts, binding).is_empty()
+                    && direct_targets(self.facts, binding).contains(&target)
+                    && self.satisfied(binding)
             })
     }
 
@@ -564,9 +679,39 @@ impl Reading<'_, '_> {
             .count()
     }
 
-    /// Whether the scan holds every unit a binding read, every path it needed
-    /// present, and none it needed absent.
+    /// Whether the scan satisfies a binding.
+    ///
+    /// - `rust-nav-v2` monotone positive candidate bindings require
+    ///   `RESOLVER_RUST_NAV_V2`, a matching `KIND_RESOLUTION` coverage mark on
+    ///   `self.scan`, every relied unit (`attrs::relies_unit`) and target
+    ///   defining unit to be held by `self.scan`, PLUS every relied name fact,
+    ///   present path, and absent path to hold in `self.scan`.
+    /// - Plain `rust-nav-v1` environmental bindings require every relied name
+    ///   fact, present path, and absent path to hold in `self.scan`.
     fn satisfied(&self, binding: Id) -> bool {
+        let resolvers = binding_resolvers(self.facts, binding);
+        if !resolvers.is_empty() {
+            if !resolvers.contains(&RESOLVER_RUST_NAV_V2) || !covered_v2(self.facts, self.scan) {
+                return false;
+            }
+            let units = relied_units(self.facts, binding);
+            if relied_units_held(self.facts, binding, self.scan) != units {
+                return false;
+            }
+            for target in direct_targets(self.facts, binding) {
+                let target_units: BTreeSet<Id> = located(self.facts, target)
+                    .into_iter()
+                    .map(|(u, _)| u)
+                    .collect();
+                if target_units.is_empty()
+                    || !target_units
+                        .iter()
+                        .all(|&u| scan_holds_unit(self.facts, self.scan, u))
+                {
+                    return false;
+                }
+            }
+        }
         if relied_held(self.facts, binding, self.scan) != relied(self.facts, binding) {
             return false;
         }
@@ -578,8 +723,16 @@ impl Reading<'_, '_> {
     }
 
     fn outcome(&mut self, entity: Id, binding: Option<Id>) -> Result<Vec<Answer>> {
+        let resolver = binding.and_then(|b| {
+            let rs = binding_resolvers(self.facts, b);
+            if rs.contains(&RESOLVER_RUST_NAV_V2) {
+                Some(RESOLVER_RUST_NAV_V2)
+            } else {
+                rs.into_iter().next()
+            }
+        });
         let (reads, present, absent) = match binding {
-            Some(binding) => {
+            Some(binding) if resolver.is_none() => {
                 let mut reads = Vec::new();
                 for (path, module, name, outcome) in relied_facts(self.facts, binding) {
                     let module = self.texts.get(module)?;
@@ -600,7 +753,7 @@ impl Reading<'_, '_> {
                 let absent = self.texts_of(absent_of(self.facts, binding))?;
                 (reads, present, absent)
             }
-            None => (Vec::new(), Vec::new(), Vec::new()),
+            _ => (Vec::new(), Vec::new(), Vec::new()),
         };
         let mut bounds = Vec::new();
         for target in direct_targets(self.facts, entity) {
@@ -616,6 +769,7 @@ impl Reading<'_, '_> {
             .map(|bound| Answer {
                 bound,
                 binding,
+                resolver,
                 reads: reads.clone(),
                 present: present.clone(),
                 absent: absent.clone(),
@@ -624,14 +778,74 @@ impl Reading<'_, '_> {
     }
 
     /// Every stored answer for one occurrence that holds in this scan.
+    ///
+    /// When a satisfied `rust-nav-v2` binding supplies a method-call answer for
+    /// this scan, `rust-nav-v1`'s generic own-file `Unresolved("method")`
+    /// placeholder is superseded for this scan while staying intact on v1-only scans.
     fn answers(&mut self, occurrence: Id) -> Result<Vec<Answer>> {
-        let mut answers = self.outcome(occurrence, None)?;
+        let v2_covered = covered_v2(self.facts, self.scan);
+        if !v2_covered && hidden_on_v1_scan(self.facts, occurrence) {
+            return Ok(Vec::new());
+        }
+        let mut direct = self.outcome(occurrence, None)?;
+        let mut v1_bound = Vec::new();
         for binding in bindings_of(self.facts, occurrence) {
-            if self.satisfied(binding) {
-                answers.extend(self.outcome(binding, Some(binding))?);
+            if binding_resolvers(self.facts, binding).is_empty() && self.satisfied(binding) {
+                v1_bound.extend(self.outcome(binding, Some(binding))?);
             }
         }
-        Ok(answers)
+        let v2_targets = self.v2_satisfied_targets(occurrence);
+        let mut v2_answers = Vec::new();
+        match v2_targets.len() {
+            0 => {}
+            1 => {
+                let (target_id, bind_id) = v2_targets.into_iter().next().expect("one v2 target");
+                if let Some(declaration) = self.declaration(target_id)? {
+                    v2_answers.push(Answer {
+                        bound: Bound::Declaration(declaration),
+                        binding: Some(bind_id),
+                        resolver: Some(RESOLVER_RUST_NAV_V2),
+                        reads: Vec::new(),
+                        present: Vec::new(),
+                        absent: Vec::new(),
+                    });
+                }
+            }
+            _ => {
+                v2_answers.push(Answer {
+                    bound: Bound::Unresolved("method-ambiguous".to_owned()),
+                    binding: None,
+                    resolver: Some(RESOLVER_RUST_NAV_V2),
+                    reads: Vec::new(),
+                    present: Vec::new(),
+                    absent: Vec::new(),
+                });
+            }
+        }
+        if !v2_answers.is_empty() {
+            direct.retain(|a| !matches!(&a.bound, Bound::Unresolved(r) if r == "method"));
+        }
+        direct.extend(v1_bound);
+        direct.extend(v2_answers);
+        // Under `rust-nav-v2`, `k == 0` method calls carry only `role: "method"`
+        // on the occurrence (no v1 unresolved annotation stamped by v2, and no
+        // v2 candidate written). Surface that absence honestly as `method`.
+        if direct.is_empty() && v2_covered {
+            let is_method = occurrence_annotations(self.facts, occurrence)
+                .into_iter()
+                .any(|(role, _)| self.texts.get(role).ok().as_deref() == Some("method"));
+            if is_method {
+                direct.push(Answer {
+                    bound: Bound::Unresolved("method".to_owned()),
+                    binding: None,
+                    resolver: Some(RESOLVER_RUST_NAV_V2),
+                    reads: Vec::new(),
+                    present: Vec::new(),
+                    absent: Vec::new(),
+                });
+            }
+        }
+        Ok(direct)
     }
 
     /// The innermost catalogue placement holding a site, as `kind name`.
@@ -682,8 +896,13 @@ impl Reading<'_, '_> {
         .next() else {
             return Ok(None);
         };
+        let lookup_name = if declaration.kind == "method" {
+            name.rsplit_once("::").map(|(_, m)| m).unwrap_or(name)
+        } else {
+            name.as_str()
+        };
         let line = declaration.site.start.line;
-        let best = code::definitions_in_scan(self.facts, self.scan, code::text_handle(name))
+        let best = code::definitions_in_scan(self.facts, self.scan, code::text_handle(lookup_name))
             .into_iter()
             .filter(|located| located.unit == unit)
             .map(|located| {
@@ -767,12 +986,29 @@ fn references_to(
         .into_iter()
         .collect();
     for (binding, occurrence) in environmental_references(facts, reading.scan, declaration.id) {
-        if reading.satisfied(binding) {
+        let resolvers = binding_resolvers(facts, binding);
+        if !resolvers.is_empty() {
+            if resolvers.contains(&RESOLVER_RUST_NAV_V2)
+                && reading.v2_unique_target(occurrence) == Some(declaration.id)
+            {
+                occurrences.insert(occurrence);
+            }
+        } else if reading.satisfied(binding) {
             occurrences.insert(occurrence);
         }
     }
     let mut references = Vec::new();
-    let mut spellings: BTreeSet<String> = declaration.name.iter().cloned().collect();
+    let mut spellings: BTreeSet<String> = declaration
+        .name
+        .iter()
+        .map(|n| {
+            if declaration.kind == "method" {
+                n.rsplit_once("::").map(|(_, m)| m).unwrap_or(n).to_owned()
+            } else {
+                n.clone()
+            }
+        })
+        .collect();
     for occurrence in &occurrences {
         let Some(spot) = reading.spot(*occurrence)? else {
             continue;
@@ -877,6 +1113,7 @@ fn definition_in(
             code::units_in_scan(reading.facts, scan.id).len()
         );
     }
+    let v2_covered = covered_v2(reading.facts, scan.id);
     // Collect EVERY stored occurrence covering the selection (in deterministic
     // order) so open-world merges carrying distinct occurrence ids at one
     // position never silently drop an answer or pick an arbitrary winner.
@@ -884,6 +1121,9 @@ fn definition_in(
     let mut on_line = Vec::new();
     for unit in units {
         for (occurrence, range, spelling) in occurrences_in_unit(reading.facts, unit) {
+            if !v2_covered && hidden_on_v1_scan(reading.facts, occurrence) {
+                continue;
+            }
             let site = site_of(selection.path.clone(), range);
             if site.start.line != selection.line {
                 continue;
@@ -917,6 +1157,7 @@ fn definition_in(
         on_line,
         answers,
         catalogued: None,
+        v2_covered,
         notes,
     };
     if let Some(declaration) = definition.declaration().cloned() {

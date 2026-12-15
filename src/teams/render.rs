@@ -165,6 +165,24 @@ pub fn auth_set(receipt: &AuthSet, out: &mut Out<'_>) -> Result<()> {
     out.line(format!("auth_profile: {:x}", receipt.profile))
 }
 
+pub fn sent(receipt: &SentMessage, out: &mut Out<'_>) -> Result<()> {
+    if let Some(id) = &receipt.message_id {
+        out.line(format!("message_id: {id}"))?;
+    }
+    out.line(format!("sent_to: {}", receipt.chat_id))?;
+    for attachment in &receipt.attachments {
+        out.line(format!(
+            "attachment: {} id={} drive_item={} shared_with={} url={}",
+            attachment.filename,
+            attachment.attachment_id,
+            attachment.drive_item_id,
+            attachment.shared_with.join(","),
+            attachment.content_url,
+        ))?;
+    }
+    Ok(())
+}
+
 pub fn login(receipt: &LoginReceipt, out: &mut Out<'_>) -> Result<()> {
     out.line(format!("auth_profile: {:x}", receipt.profile))?;
     out.line(format!(

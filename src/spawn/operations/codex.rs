@@ -92,7 +92,14 @@ impl Spawn {
                         }
                         if setup == 0 {
                             rpc::write(out, &rpc::initialized())?;
-                            rpc::write(out, &rpc::thread_start(Path::new(cwd), model))?;
+                            rpc::write(
+                                out,
+                                &rpc::thread_start(
+                                    Path::new(cwd),
+                                    model,
+                                    self.launch.codex_context_window,
+                                ),
+                            )?;
                             setup = 1;
                         } else {
                             let thread = reader

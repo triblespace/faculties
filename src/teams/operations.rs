@@ -17,7 +17,7 @@ use crate::storage::open_secrets_collection;
 #[cfg(test)]
 use crate::storage::{load_signer, open_pile_strict};
 use crate::storage::{AcquiringReader, FactArchive, FacultySnapshot, FacultyStore, Noted, Storage};
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
 use hifitime::{Epoch, TimeScale};
 use reqwest::blocking::Client;
@@ -73,10 +73,37 @@ pub struct PullReceipt {
     pub pages: Vec<Id>,
     pub observations: usize,
 }
+/// Maximum number of file attachments per Teams message.
+pub const MAX_SEND_ATTACHMENTS: usize = 10;
+/// Maximum total raw bytes across all attachments in one Teams message (20 MiB).
+pub const MAX_SEND_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+/// Microsoft Graph simple `PUT .../content` upload ceiling (4 MiB).
+const SIMPLE_UPLOAD_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Microsoft Graph resumable upload chunk size (exact multiple of 320 KiB: 3.2 MiB).
+const UPLOAD_CHUNK_BYTES: usize = 10 * 320 * 1024;
+/// OneDrive folder used by Teams for chat file attachments.
+const TEAMS_CHAT_FILES_FOLDER: &str = "Microsoft%20Teams%20Chat%20Files";
+
+#[derive(Clone, Debug)]
+pub struct SendAttachment {
+    pub filename: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SentAttachment {
+    pub filename: String,
+    pub attachment_id: String,
+    pub drive_item_id: String,
+    pub content_url: String,
+    pub shared_with: Vec<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct SentMessage {
     pub chat_id: String,
     pub message_id: Option<String>,
+    pub attachments: Vec<SentAttachment>,
 }
 #[derive(Clone, Debug)]
 pub struct InvitedMember {
@@ -282,6 +309,10 @@ impl Teams {
         self
     }
 
+    pub(crate) fn storage(&self) -> &Storage {
+        &self.config.storage
+    }
+
     fn archive<T>(
         &self,
         access: ArchiveAccess,
@@ -336,9 +367,11 @@ impl Teams {
         present_as: &str,
         chat_id: &str,
         text: &str,
+        attachments: &[SendAttachment],
     ) -> Result<Activity<SentMessage>> {
+        validate_send(chat_id, text, attachments)?;
         with_teams_context(&self.config, Some(present_as), true, |runtime, session| {
-            send_message(runtime, session, chat_id, text)
+            send_message(runtime, session, chat_id, text, attachments)
         })
     }
     pub fn users_list(
@@ -1063,6 +1096,7 @@ pub fn default_scopes() -> String {
         "ChatMessage.Send",
         "Chat.Create",
         "ChatMember.ReadWrite",
+        "Files.ReadWrite",
     ]
     .join(" ")
 }
@@ -2111,22 +2145,542 @@ fn url_without_query(url: &str) -> &str {
     url.split_once('?').map_or(url, |(base, _)| base)
 }
 
+pub fn validate_send_filename(filename: &str) -> Result<()> {
+    if filename.is_empty() || filename.len() > 255 {
+        bail!("attachment filename must be 1..=255 bytes");
+    }
+    if filename == "." || filename == ".." {
+        bail!("attachment filename must not be '.' or '..'");
+    }
+    if filename.starts_with(' ') || filename.ends_with(' ') || filename.ends_with('.') {
+        bail!("attachment filename {filename:?} must not start/end with space or end with '.'");
+    }
+    if filename
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '/' | '\\' | '"' | '*' | ':' | '<' | '>' | '?' | '|'))
+    {
+        bail!(
+            "attachment filename {filename:?} contains characters forbidden by OneDrive/Teams"
+        );
+    }
+    Ok(())
+}
+
+pub fn validate_send(chat_id: &str, text: &str, attachments: &[SendAttachment]) -> Result<()> {
+    if chat_id.trim().is_empty() {
+        bail!("chat_id must not be empty");
+    }
+    if text.trim().is_empty() && attachments.is_empty() {
+        bail!("Teams message requires non-empty text or at least one attachment");
+    }
+    if attachments.len() > MAX_SEND_ATTACHMENTS {
+        bail!("at most {MAX_SEND_ATTACHMENTS} attachments per Teams message");
+    }
+    let mut total_bytes: usize = 0;
+    for attachment in attachments {
+        validate_send_filename(&attachment.filename)?;
+        total_bytes = total_bytes
+            .checked_add(attachment.bytes.len())
+            .ok_or_else(|| anyhow!("attachment byte size overflow"))?;
+        if total_bytes > MAX_SEND_ATTACHMENT_BYTES {
+            bail!("attachments exceed the 20 MiB total upload limit");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ChatRecipient {
+    email: Option<String>,
+    object_id: Option<String>,
+    label: String,
+}
+
+impl ChatRecipient {
+    fn to_drive_recipient(&self) -> JsonValue {
+        if let Some(email) = &self.email {
+            json!({
+                "@odata.type": "microsoft.graph.driveRecipient",
+                "email": email,
+            })
+        } else if let Some(object_id) = &self.object_id {
+            json!({
+                "@odata.type": "microsoft.graph.driveRecipient",
+                "objectId": object_id,
+            })
+        } else {
+            json!({
+                "@odata.type": "microsoft.graph.driveRecipient",
+            })
+        }
+    }
+}
+
+fn encode_graph_path_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.as_bytes() {
+        let safe = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if safe {
+            out.push(*byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            '\n' => out.push_str("<br>"),
+            '\r' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Extract a canonical lowercase 36-character UUID from a OneDrive/SharePoint
+/// `driveItem.eTag` (e.g. `"\"{D0AC524A-A974-4F2E-99C0-1244EF79DA86},1\""`).
+fn extract_etag_guid(etag: &str) -> Result<String> {
+    let bytes = etag.as_bytes();
+    if bytes.len() >= 36 {
+        for start in 0..=bytes.len() - 36 {
+            let slice = &etag[start..start + 36];
+            let is_uuid = slice.as_bytes().iter().enumerate().all(|(idx, b)| {
+                if matches!(idx, 8 | 13 | 18 | 23) {
+                    *b == b'-'
+                } else {
+                    b.is_ascii_hexdigit()
+                }
+            });
+            if is_uuid {
+                return Ok(slice.to_ascii_lowercase());
+            }
+        }
+    }
+    bail!("OneDrive driveItem eTag {etag:?} does not contain a reference attachment UUID")
+}
+
+fn same_origin(base: &str, candidate: &str) -> bool {
+    match (reqwest::Url::parse(base), reqwest::Url::parse(candidate)) {
+        (Ok(a), Ok(b)) => {
+            a.scheme() == b.scheme()
+                && a.host_str() == b.host_str()
+                && a.port_or_known_default() == b.port_or_known_default()
+        }
+        _ => false,
+    }
+}
+
+fn resolve_chat_recipients(
+    client: &Client,
+    token: &str,
+    graph_base: &str,
+    chat_id: &str,
+    self_user_id: &str,
+) -> Result<Vec<ChatRecipient>> {
+    let encoded_chat = encode_graph_path_segment(chat_id);
+    let mut next_url = Some(format!("{graph_base}/chats/{encoded_chat}/members"));
+    let mut recipients: Vec<ChatRecipient> = Vec::new();
+    let mut seen_keys = std::collections::BTreeSet::new();
+    let self_norm = self_user_id.trim().to_ascii_lowercase();
+    let mut pages = 0usize;
+
+    while let Some(url) = next_url.take() {
+        pages += 1;
+        if pages > 20 {
+            bail!("chat {chat_id} member list exceeded pagination bound");
+        }
+        let resp = client
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .with_context(|| format!("GET chat members for {chat_id}"))?;
+        let status = resp.status();
+        let body = resp.text().unwrap_or_default();
+        if !status.is_success() {
+            bail!("read chat members failed: status={status} body={body}");
+        }
+        let parsed: JsonValue =
+            serde_json::from_str(&body).context("parse chat members JSON")?;
+        if let Some(items) = parsed.get("value").and_then(JsonValue::as_array) {
+            for member in items {
+                let user_id = member
+                    .get("userId")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned);
+                if let Some(uid) = &user_id {
+                    if uid.to_ascii_lowercase() == self_norm {
+                        continue;
+                    }
+                }
+                let email = member
+                    .get("email")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned);
+                let dedup_key = match (&email, &user_id) {
+                    (Some(mail), _) => format!("email:{}", mail.to_ascii_lowercase()),
+                    (None, Some(uid)) => format!("id:{}", uid.to_ascii_lowercase()),
+                    (None, None) => continue,
+                };
+                if seen_keys.insert(dedup_key) {
+                    let label = email
+                        .clone()
+                        .or_else(|| user_id.clone())
+                        .expect("non-empty recipient");
+                    recipients.push(ChatRecipient {
+                        email,
+                        object_id: user_id,
+                        label,
+                    });
+                }
+            }
+        }
+        if let Some(link) = parsed
+            .get("@odata.nextLink")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            if !same_origin(graph_base, link) {
+                bail!("refusing chat members nextLink outside Graph origin: {link:?}");
+            }
+            next_url = Some(link.to_owned());
+        }
+    }
+
+    if recipients.is_empty() {
+        bail!(
+            "cannot share attachment: chat {chat_id} has no other identifiable recipients besides sender {self_user_id}"
+        );
+    }
+    Ok(recipients)
+}
+
+struct UploadedDriveItem {
+    drive_item_id: String,
+    filename: String,
+    attachment_id: String,
+    content_url: String,
+}
+
+fn upload_error_hint(status: reqwest::StatusCode) -> &'static str {
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        " (ensure delegated OAuth token includes Files.ReadWrite scope)"
+    } else {
+        ""
+    }
+}
+
+fn parse_drive_item_response(body: &str, fallback_name: &str) -> Result<(String, String, Option<String>, Option<String>, Option<String>)> {
+    let parsed: JsonValue = serde_json::from_str(body).context("parse OneDrive driveItem JSON")?;
+    let item_id = parsed
+        .get("id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| anyhow!("OneDrive upload response missing driveItem id: {body}"))?
+        .to_owned();
+    let name = parsed
+        .get("name")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(fallback_name)
+        .to_owned();
+    let etag = parsed
+        .get("eTag")
+        .and_then(JsonValue::as_str)
+        .map(str::to_owned);
+    let web_dav_url = parsed
+        .get("webDavUrl")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+    let web_url = parsed
+        .get("webUrl")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+    Ok((item_id, name, etag, web_dav_url, web_url))
+}
+
+fn upload_chat_attachment(
+    client: &Client,
+    token: &str,
+    graph_base: &str,
+    attachment: &SendAttachment,
+) -> Result<UploadedDriveItem> {
+    let encoded_name = encode_graph_path_segment(&attachment.filename);
+    let upload_body = if attachment.bytes.len() <= SIMPLE_UPLOAD_MAX_BYTES {
+        let url = format!(
+            "{graph_base}/me/drive/root:/{TEAMS_CHAT_FILES_FOLDER}/{encoded_name}:/content?@microsoft.graph.conflictBehavior=rename"
+        );
+        let resp = client
+            .put(&url)
+            .bearer_auth(token)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(attachment.bytes.clone())
+            .send()
+            .with_context(|| format!("PUT OneDrive attachment {}", attachment.filename))?;
+        let status = resp.status();
+        let body = resp.text().unwrap_or_default();
+        if !status.is_success() {
+            bail!(
+                "OneDrive upload failed for {}: status={status}{} body={body}",
+                attachment.filename,
+                upload_error_hint(status)
+            );
+        }
+        body
+    } else {
+        let session_url = format!(
+            "{graph_base}/me/drive/root:/{TEAMS_CHAT_FILES_FOLDER}/{encoded_name}:/createUploadSession"
+        );
+        let session_resp = client
+            .post(&session_url)
+            .bearer_auth(token)
+            .json(&json!({
+                "item": {
+                    "@microsoft.graph.conflictBehavior": "rename"
+                }
+            }))
+            .send()
+            .with_context(|| format!("POST OneDrive createUploadSession for {}", attachment.filename))?;
+        let session_status = session_resp.status();
+        let session_body = session_resp.text().unwrap_or_default();
+        if !session_status.is_success() {
+            bail!(
+                "OneDrive createUploadSession failed for {}: status={session_status}{} body={session_body}",
+                attachment.filename,
+                upload_error_hint(session_status)
+            );
+        }
+        let session_json: JsonValue =
+            serde_json::from_str(&session_body).context("parse upload session JSON")?;
+        let upload_url = session_json
+            .get("uploadUrl")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| anyhow!("upload session missing uploadUrl: {session_body}"))?
+            .to_owned();
+        let total = attachment.bytes.len();
+        let mut offset = 0usize;
+        let mut final_body = String::new();
+        while offset < total {
+            let end = (offset + UPLOAD_CHUNK_BYTES).min(total);
+            let chunk = attachment.bytes[offset..end].to_vec();
+            let content_range = format!("bytes {offset}-{}/{total}", end - 1);
+            let chunk_resp = client
+                .put(&upload_url)
+                .header(reqwest::header::CONTENT_LENGTH, chunk.len())
+                .header(reqwest::header::CONTENT_RANGE, content_range)
+                .body(chunk)
+                .send()
+                .with_context(|| format!("PUT OneDrive upload chunk for {}", attachment.filename))?;
+            let chunk_status = chunk_resp.status();
+            let chunk_body = chunk_resp.text().unwrap_or_default();
+            if !chunk_status.is_success() {
+                bail!(
+                    "OneDrive chunk upload failed for {} at byte {offset}: status={chunk_status} body={chunk_body}",
+                    attachment.filename
+                );
+            }
+            offset = end;
+            if offset == total {
+                final_body = chunk_body;
+            }
+        }
+        final_body
+    };
+
+    let (drive_item_id, mut filename, mut etag, mut web_dav_url, mut web_url) =
+        parse_drive_item_response(&upload_body, &attachment.filename)?;
+
+    if web_dav_url.is_none() || etag.is_none() {
+        let meta_url = format!(
+            "{graph_base}/me/drive/items/{}?$select=id,name,eTag,webUrl,webDavUrl",
+            encode_graph_path_segment(&drive_item_id)
+        );
+        let meta_resp = client
+            .get(&meta_url)
+            .bearer_auth(token)
+            .send()
+            .with_context(|| format!("GET OneDrive item metadata {drive_item_id}"))?;
+        let meta_status = meta_resp.status();
+        let meta_body = meta_resp.text().unwrap_or_default();
+        if !meta_status.is_success() {
+            bail!(
+                "OneDrive metadata read failed for item {drive_item_id}: status={meta_status} body={meta_body}"
+            );
+        }
+        let (_, meta_name, meta_etag, meta_web_dav, meta_web_url) =
+            parse_drive_item_response(&meta_body, &filename)?;
+        filename = meta_name;
+        if meta_etag.is_some() {
+            etag = meta_etag;
+        }
+        if meta_web_dav.is_some() {
+            web_dav_url = meta_web_dav;
+        }
+        if meta_web_url.is_some() {
+            web_url = meta_web_url;
+        }
+    }
+
+    let attachment_id = extract_etag_guid(
+        etag.as_deref()
+            .ok_or_else(|| anyhow!("OneDrive item {drive_item_id} missing eTag"))?,
+    )?;
+    let content_url = web_dav_url
+        .or(web_url)
+        .ok_or_else(|| anyhow!("OneDrive item {drive_item_id} missing webDavUrl and webUrl"))?;
+
+    Ok(UploadedDriveItem {
+        drive_item_id,
+        filename,
+        attachment_id,
+        content_url,
+    })
+}
+
+fn invite_chat_recipients(
+    client: &Client,
+    token: &str,
+    graph_base: &str,
+    drive_item_id: &str,
+    recipients: &[ChatRecipient],
+) -> Result<()> {
+    let invite_url = format!(
+        "{graph_base}/me/drive/items/{}/invite",
+        encode_graph_path_segment(drive_item_id)
+    );
+    let body = json!({
+        "requireSignIn": true,
+        "sendInvitation": false,
+        "roles": ["read"],
+        "recipients": recipients.iter().map(ChatRecipient::to_drive_recipient).collect::<Vec<_>>(),
+    });
+    let resp = client
+        .post(&invite_url)
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .with_context(|| format!("POST OneDrive recipient invite for item {drive_item_id}"))?;
+    let status = resp.status();
+    let response_body = resp.text().unwrap_or_default();
+    if !status.is_success() {
+        bail!(
+            "granting recipient-only read access failed for OneDrive item {drive_item_id} \
+             (message NOT sent; item remains private in sender OneDrive): status={status}{} body={response_body}",
+            upload_error_hint(status)
+        );
+    }
+    Ok(())
+}
+
 fn send_message(
     config: &TeamsBridgeConfig,
     session: &mut TeamsSession,
     chat_id: &str,
     text: &str,
+    attachments: &[SendAttachment],
 ) -> Result<SentMessage> {
     let token = get_delegated_token(config, session)?;
-    let url = format!("https://graph.microsoft.com/v1.0/chats/{chat_id}/messages");
-    let body = json!({
-        "body": {
-            "contentType": "text",
-            "content": text
-        }
-    });
+    send_message_with_base(
+        "https://graph.microsoft.com/v1.0",
+        &token,
+        &config.user_id,
+        chat_id,
+        text,
+        attachments,
+    )
+}
 
+fn send_message_with_base(
+    graph_base: &str,
+    token: &str,
+    self_user_id: &str,
+    chat_id: &str,
+    text: &str,
+    attachments: &[SendAttachment],
+) -> Result<SentMessage> {
+    validate_send(chat_id, text, attachments)?;
     let client = Client::new();
+    let encoded_chat = encode_graph_path_segment(chat_id);
+    let url = format!("{graph_base}/chats/{encoded_chat}/messages");
+
+    let (body, sent_attachments) = if attachments.is_empty() {
+        (
+            json!({
+                "body": {
+                    "contentType": "text",
+                    "content": text,
+                }
+            }),
+            Vec::new(),
+        )
+    } else {
+        let recipients = resolve_chat_recipients(&client, token, graph_base, chat_id, self_user_id)?;
+        let shared_labels: Vec<String> = recipients.iter().map(|r| r.label.clone()).collect();
+        let mut uploaded = Vec::with_capacity(attachments.len());
+        for attachment in attachments {
+            let item = upload_chat_attachment(&client, token, graph_base, attachment)?;
+            invite_chat_recipients(&client, token, graph_base, &item.drive_item_id, &recipients)?;
+            uploaded.push(item);
+        }
+        let mut html = escape_html(text);
+        let mut graph_attachments = Vec::with_capacity(uploaded.len());
+        let mut receipts = Vec::with_capacity(uploaded.len());
+        for item in uploaded {
+            if !html.is_empty() {
+                html.push_str("<br>");
+            }
+            html.push_str(&format!(
+                "<attachment id=\"{}\"></attachment>",
+                item.attachment_id
+            ));
+            graph_attachments.push(json!({
+                "id": item.attachment_id,
+                "contentType": "reference",
+                "contentUrl": item.content_url,
+                "name": item.filename,
+            }));
+            receipts.push(SentAttachment {
+                filename: item.filename,
+                attachment_id: item.attachment_id,
+                drive_item_id: item.drive_item_id,
+                content_url: item.content_url,
+                shared_with: shared_labels.clone(),
+            });
+        }
+        (
+            json!({
+                "body": {
+                    "contentType": "html",
+                    "content": html,
+                },
+                "attachments": graph_attachments,
+            }),
+            receipts,
+        )
+    };
+
     let resp = client
         .post(url)
         .bearer_auth(token)
@@ -2149,6 +2703,7 @@ fn send_message(
     Ok(SentMessage {
         chat_id: chat_id.to_owned(),
         message_id,
+        attachments: sent_attachments,
     })
 }
 
@@ -6129,5 +6684,400 @@ mod tests {
             body.contains("unparsed raw forward fallback"),
             "non-JSON forward content must survive as fallback, got: {body:?}"
         );
+    }
+
+    #[derive(Debug)]
+    struct RecordedRequest {
+        method: String,
+        path: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    struct GraphMock {
+        address: std::net::SocketAddr,
+        responses: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<(u16, String)>>>,
+        server: std::thread::JoinHandle<Vec<RecordedRequest>>,
+    }
+
+    impl GraphMock {
+        fn start(responses: Vec<(u16, JsonValue)>) -> Self {
+            use std::io::{BufRead, BufReader, Read, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let queue = std::sync::Arc::new(std::sync::Mutex::new(
+                responses
+                    .into_iter()
+                    .map(|(code, body)| (code, body.to_string()))
+                    .collect::<std::collections::VecDeque<_>>(),
+            ));
+            let queue_bg = std::sync::Arc::clone(&queue);
+            let server = std::thread::spawn(move || {
+                let mut recorded = Vec::new();
+                loop {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    reader.read_line(&mut req_line).unwrap();
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_owned();
+                    let path = parts.next().unwrap_or("").to_owned();
+                    let mut headers = Vec::new();
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = trimmed.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
+                        }
+                    }
+                    let mut body = vec![0u8; content_len];
+                    if content_len > 0 {
+                        reader.read_exact(&mut body).unwrap();
+                    }
+                    if path == "/__stop" {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                        );
+                        return recorded;
+                    }
+                    recorded.push(RecordedRequest {
+                        method,
+                        path,
+                        headers,
+                        body,
+                    });
+                    let (status, resp_body) = queue_bg
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or((500, r#"{"error":"unexpected request"}"#.to_owned()));
+                    write!(
+                        stream,
+                        "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    )
+                    .unwrap();
+                }
+            });
+            Self {
+                address,
+                responses: queue,
+                server,
+            }
+        }
+
+        fn base_url(&self) -> String {
+            format!("http://{}", self.address)
+        }
+
+        fn finish(self) -> Vec<RecordedRequest> {
+            let _ = Client::new()
+                .get(format!("http://{}/__stop", self.address))
+                .send();
+            assert!(
+                self.responses.lock().unwrap().is_empty(),
+                "unconsumed mock Graph responses remained"
+            );
+            self.server.join().unwrap()
+        }
+    }
+
+    #[test]
+    fn extract_etag_guid_and_filename_validation() {
+        assert_eq!(
+            extract_etag_guid("\"{D0AC524A-A974-4F2E-99C0-1244EF79DA86},1\"").unwrap(),
+            "d0ac524a-a974-4f2e-99c0-1244ef79da86"
+        );
+        assert_eq!(
+            extract_etag_guid("W/\"{153fa47d-18c9-4179-be08-9879815a9f90},3\"").unwrap(),
+            "153fa47d-18c9-4179-be08-9879815a9f90"
+        );
+        assert!(extract_etag_guid("no-guid-here").is_err());
+
+        assert!(validate_send_filename("Scan 2026-12 (1).pdf").is_ok());
+        for bad in ["", ".", "..", "a/b.pdf", "a\\b.pdf", "a:b.pdf", "lead ", "trail.", "a\nb.pdf"]
+        {
+            assert!(validate_send_filename(bad).is_err(), "expected err for {bad:?}");
+        }
+        assert_eq!(
+            escape_html("Hi <team> & \"friends\"\nline 2"),
+            "Hi &lt;team&gt; &amp; &quot;friends&quot;<br>line 2"
+        );
+    }
+
+    #[test]
+    fn send_with_attachment_uploads_invites_only_other_chat_members_and_posts_reference() {
+        let pdf_bytes = b"%PDF-1.4\n%example scan payload\n".to_vec();
+        let mock = GraphMock::start(vec![
+            // 1. GET /chats/{chat_id}/members
+            (
+                200,
+                json!({
+                    "value": [
+                        { "userId": "self-user-id", "email": "bot@example.test" },
+                        { "userId": "recipient-guid-1", "email": "colleague@example.test" }
+                    ]
+                }),
+            ),
+            // 2. PUT /me/drive/root:/Microsoft%20Teams%20Chat%20Files/scan.pdf:/content
+            (
+                201,
+                json!({
+                    "id": "drive-item-001",
+                    "name": "scan 1.pdf",
+                    "eTag": "\"{D0AC524A-A974-4F2E-99C0-1244EF79DA86},1\"",
+                    "webUrl": "https://example.sharepoint.com/personal/bot/Documents/Microsoft%20Teams%20Chat%20Files/scan%201.pdf"
+                }),
+            ),
+            // 3. GET /me/drive/items/drive-item-001?$select=...
+            (
+                200,
+                json!({
+                    "id": "drive-item-001",
+                    "name": "scan 1.pdf",
+                    "eTag": "\"{D0AC524A-A974-4F2E-99C0-1244EF79DA86},1\"",
+                    "webUrl": "https://example.sharepoint.com/personal/bot/Documents/Microsoft%20Teams%20Chat%20Files/scan%201.pdf",
+                    "webDavUrl": "https://example.sharepoint.com/personal/bot/Documents/Microsoft%20Teams%20Chat%20Files/scan%201.pdf"
+                }),
+            ),
+            // 4. POST /me/drive/items/drive-item-001/invite
+            (200, json!({ "value": [{ "id": "perm-1", "roles": ["read"] }] })),
+            // 5. POST /chats/{chat_id}/messages
+            (201, json!({ "id": "teams-msg-42" })),
+        ]);
+
+        let sent = send_message_with_base(
+            &mock.base_url(),
+            "test-token",
+            "self-user-id",
+            "19:chat-one@thread.v2",
+            "Hier ist der Scan <pdf> & Bericht.",
+            &[SendAttachment {
+                filename: "scan.pdf".to_owned(),
+                bytes: pdf_bytes.clone(),
+            }],
+        )
+        .unwrap();
+
+        let requests = mock.finish();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(requests[0].method, "GET");
+        assert!(requests[0].path.starts_with("/chats/19%3Achat-one%40thread.v2/members"));
+        assert_eq!(requests[1].method, "PUT");
+        assert_eq!(
+            requests[1].path,
+            "/me/drive/root:/Microsoft%20Teams%20Chat%20Files/scan.pdf:/content?@microsoft.graph.conflictBehavior=rename"
+        );
+        assert_eq!(requests[1].body, pdf_bytes);
+        assert_eq!(requests[2].method, "GET");
+        assert_eq!(
+            requests[2].path,
+            "/me/drive/items/drive-item-001?$select=id,name,eTag,webUrl,webDavUrl"
+        );
+        assert_eq!(requests[3].method, "POST");
+        assert_eq!(requests[3].path, "/me/drive/items/drive-item-001/invite");
+        let invite_json: JsonValue = serde_json::from_slice(&requests[3].body).unwrap();
+        assert_eq!(invite_json["requireSignIn"], true);
+        assert_eq!(invite_json["sendInvitation"], false);
+        assert_eq!(invite_json["roles"], json!(["read"]));
+        assert_eq!(
+            invite_json["recipients"],
+            json!([{
+                "@odata.type": "microsoft.graph.driveRecipient",
+                "email": "colleague@example.test"
+            }])
+        );
+        assert_eq!(requests[4].method, "POST");
+        assert_eq!(requests[4].path, "/chats/19%3Achat-one%40thread.v2/messages");
+        let msg_json: JsonValue = serde_json::from_slice(&requests[4].body).unwrap();
+        assert_eq!(msg_json["body"]["contentType"], "html");
+        assert_eq!(
+            msg_json["body"]["content"],
+            "Hier ist der Scan &lt;pdf&gt; &amp; Bericht.<br><attachment id=\"d0ac524a-a974-4f2e-99c0-1244ef79da86\"></attachment>"
+        );
+        assert_eq!(
+            msg_json["attachments"],
+            json!([{
+                "id": "d0ac524a-a974-4f2e-99c0-1244ef79da86",
+                "contentType": "reference",
+                "contentUrl": "https://example.sharepoint.com/personal/bot/Documents/Microsoft%20Teams%20Chat%20Files/scan%201.pdf",
+                "name": "scan 1.pdf"
+            }])
+        );
+
+        assert_eq!(sent.message_id.as_deref(), Some("teams-msg-42"));
+        assert_eq!(sent.attachments.len(), 1);
+        assert_eq!(sent.attachments[0].filename, "scan 1.pdf");
+        assert_eq!(sent.attachments[0].drive_item_id, "drive-item-001");
+        assert_eq!(
+            sent.attachments[0].attachment_id,
+            "d0ac524a-a974-4f2e-99c0-1244ef79da86"
+        );
+        assert_eq!(sent.attachments[0].shared_with, vec!["colleague@example.test"]);
+    }
+
+    #[test]
+    fn send_with_attachment_fails_closed_when_no_other_recipients_or_invite_refused() {
+        // 1. Chat containing only self must stop before uploading anything to OneDrive.
+        let mock_solo = GraphMock::start(vec![(
+            200,
+            json!({ "value": [{ "userId": "self-user-id", "email": "bot@example.test" }] }),
+        )]);
+        let err = send_message_with_base(
+            &mock_solo.base_url(),
+            "test-token",
+            "self-user-id",
+            "19:solo@thread.v2",
+            "hello",
+            &[SendAttachment {
+                filename: "scan.pdf".to_owned(),
+                bytes: b"pdf".to_vec(),
+            }],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("no other identifiable recipients"), "{err:#}");
+        let solo_reqs = mock_solo.finish();
+        assert_eq!(solo_reqs.len(), 1, "must not upload if no recipients exist");
+
+        // 2. Invite failure must stop before posting any chat message and name the drive item.
+        let mock_invite_fail = GraphMock::start(vec![
+            (
+                200,
+                json!({ "value": [{ "userId": "other-user", "email": "other@example.test" }] }),
+            ),
+            (
+                201,
+                json!({
+                    "id": "drive-item-999",
+                    "name": "scan.pdf",
+                    "eTag": "\"{153FA47D-18C9-4179-BE08-9879815A9F90},1\"",
+                    "webDavUrl": "https://example.sharepoint.com/scan.pdf"
+                }),
+            ),
+            (403, json!({ "error": { "code": "accessDenied" } })),
+        ]);
+        let err = send_message_with_base(
+            &mock_invite_fail.base_url(),
+            "test-token",
+            "self-user-id",
+            "19:chat@thread.v2",
+            "hello",
+            &[SendAttachment {
+                filename: "scan.pdf".to_owned(),
+                bytes: b"pdf".to_vec(),
+            }],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("drive-item-999"), "{err:#}");
+        assert!(err.to_string().contains("Files.ReadWrite"), "{err:#}");
+        let fail_reqs = mock_invite_fail.finish();
+        assert_eq!(fail_reqs.len(), 3, "must not POST /messages when invite fails");
+    }
+
+    #[test]
+    fn send_large_attachment_uses_chunked_upload_session_and_text_only_skips_onedrive() {
+        // 1. Text-only send must only call POST /chats/{chat_id}/messages with contentType=text.
+        let mock_text = GraphMock::start(vec![(201, json!({ "id": "text-msg-1" }))]);
+        let sent = send_message_with_base(
+            &mock_text.base_url(),
+            "test-token",
+            "self-user-id",
+            "19:chat@thread.v2",
+            "plain text",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(sent.message_id.as_deref(), Some("text-msg-1"));
+        assert!(sent.attachments.is_empty());
+        let text_reqs = mock_text.finish();
+        assert_eq!(text_reqs.len(), 1);
+        let text_body: JsonValue = serde_json::from_slice(&text_reqs[0].body).unwrap();
+        assert_eq!(text_body["body"]["contentType"], "text");
+
+        // 2. > 4 MiB file uses createUploadSession + 320 KiB-aligned Content-Range chunks.
+        let payload = vec![0x42u8; SIMPLE_UPLOAD_MAX_BYTES + 100];
+        let big_mock = GraphMock::start(vec![
+            (
+                200,
+                json!({ "value": [{ "userId": "recipient-guid-only" }] }),
+            ),
+            (
+                200,
+                json!({ "uploadUrl": "PLACEHOLDER" }),
+            ),
+            (202, json!({ "nextExpectedRanges": ["3276800-"] })),
+            (
+                201,
+                json!({
+                    "id": "big-item-1",
+                    "name": "large.pdf",
+                    "eTag": "\"{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE},1\"",
+                    "webDavUrl": "https://example.sharepoint.com/large.pdf"
+                }),
+            ),
+            (200, json!({ "value": [] })),
+            (201, json!({ "id": "big-msg-1" })),
+        ]);
+        // Patch the queued createUploadSession response with the actual loopback uploadUrl.
+        {
+            let mut q = big_mock.responses.lock().unwrap();
+            q[1].1 = json!({
+                "uploadUrl": format!("{}/upload-session/abc", big_mock.base_url())
+            })
+            .to_string();
+        }
+        let sent_big = send_message_with_base(
+            &big_mock.base_url(),
+            "test-token",
+            "self-user-id",
+            "19:chat@thread.v2",
+            "",
+            &[SendAttachment {
+                filename: "large.pdf".to_owned(),
+                bytes: payload.clone(),
+            }],
+        )
+        .unwrap();
+        let big_reqs = big_mock.finish();
+        assert_eq!(big_reqs.len(), 6);
+        assert_eq!(big_reqs[1].method, "POST");
+        assert!(big_reqs[1].path.ends_with(":/createUploadSession"));
+        assert_eq!(big_reqs[2].method, "PUT");
+        assert_eq!(big_reqs[2].path, "/upload-session/abc");
+        assert!(
+            big_reqs[2].headers.iter().any(|(k, v)| k == "content-range"
+                && v == &format!("bytes 0-{}/{}", UPLOAD_CHUNK_BYTES - 1, payload.len())),
+            "headers: {:?}",
+            big_reqs[2].headers
+        );
+        assert!(
+            !big_reqs[2].headers.iter().any(|(k, _)| k == "authorization"),
+            "pre-authenticated uploadUrl must not receive Bearer token"
+        );
+        assert_eq!(big_reqs[3].method, "PUT");
+        assert_eq!(
+            big_reqs[2].body.len() + big_reqs[3].body.len(),
+            payload.len()
+        );
+        // Recipient without email falls back to Entra objectId.
+        let invite_body: JsonValue = serde_json::from_slice(&big_reqs[4].body).unwrap();
+        assert_eq!(
+            invite_body["recipients"],
+            json!([{
+                "@odata.type": "microsoft.graph.driveRecipient",
+                "objectId": "recipient-guid-only"
+            }])
+        );
+        assert_eq!(sent_big.message_id.as_deref(), Some("big-msg-1"));
+        assert_eq!(sent_big.attachments[0].shared_with, vec!["recipient-guid-only"]);
     }
 }

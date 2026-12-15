@@ -69,6 +69,11 @@ static TOOLS: &[Tool] = &[
         input_schema: r#"{"type":"object","properties":{"id":{"type":"string"},"range":{"type":"string"}},"required":["id","range"],"additionalProperties":false}"#,
     },
     Tool {
+        name: "memory_correct",
+        description: "Correct a memory that should not be recalled as it stands; the text is a full replacement, not a note (a note written with memory_create stays beside the original). With text, a new memory at the original's exact span stands in its place in recall (cover and range lookup); withdraw presents nothing there; restore presents the original again. The original stays readable by id; naming a correction corrects its original again; concurrent corrections both stand until the next one settles them. An explicit persona records who wrote the replacement.",
+        input_schema: r#"{"type":"object","properties":{"id":{"type":"string","minLength":1},"text":{"type":"string","minLength":1},"withdraw":{"type":"boolean","default":false},"restore":{"type":"boolean","default":false},"persona":{"type":"string","minLength":1}},"required":["id"],"additionalProperties":false}"#,
+    },
+    Tool {
         name: "memory_respan_instants",
         description: "Repair zero/inverted text coordinates from their own prose or a journal moment; one publication, or dry-run report.",
         input_schema: r#"{"type":"object","properties":{"dry_run":{"type":"boolean","default":false}},"required":[],"additionalProperties":false}"#,
@@ -177,6 +182,7 @@ arguments!(Respan {
     range: String
 });
 arguments!(Repair { dry_run: Option<bool> });
+arguments!(Correct { id: String, text: Option<String>, withdraw: Option<bool>, restore: Option<bool>, persona: Option<String> });
 arguments!(ContextArgs { budget_chars: Option<usize>, chunk_overhead: Option<usize>, about: Option<String>, filter: Option<String>, remove: Option<String>, sim_threshold: Option<f32>, tags: Option<Vec<String>>, without_tags: Option<Vec<String>> });
 arguments!(SearchQuery {
     query: String,
@@ -273,6 +279,26 @@ impl Faculty for Memory {
                     "({} image bytes stored; `faculties maintain` places it in the WeMM space)",
                     bytes.len()
                 ))
+            }
+            "memory_correct" => {
+                let args: Correct = decode_arguments(arguments)?;
+                let action = match (
+                    args.text.as_deref(),
+                    args.withdraw.unwrap_or(false),
+                    args.restore.unwrap_or(false),
+                ) {
+                    (Some(text), false, false) => super::CorrectionAction::Replace(text),
+                    (None, true, false) => super::CorrectionAction::Withdraw,
+                    (None, false, true) => super::CorrectionAction::Restore,
+                    _ => {
+                        return Err(invalid_arguments(
+                            "memory_correct takes exactly one of text, withdraw or restore",
+                        ))
+                    }
+                };
+                memory
+                    .correct(&args.id, action, args.persona.as_deref())?
+                    .emit(out)
             }
             "memory_respan" => {
                 let args: Respan = decode_arguments(arguments)?;

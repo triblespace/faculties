@@ -136,8 +136,9 @@ pub struct Config {
     /// The say requests of the voice channel, read from the discord
     /// collection.
     pub requests: SayQueue,
-    /// The bot's pile, whose model collection the Breeze voice reads.
-    pub pile: Option<std::path::PathBuf>,
+    /// Speech backend sources (captured up front without touching `std::env`
+    /// inside the voice task; shares the host's open `Storage` when present).
+    pub sources: ModelSources,
     /// What the channel is heard with; nobody is heard without it.
     #[cfg(feature = "discord-hearing")]
     pub hearing: Option<super::hearing::Config>,
@@ -178,7 +179,7 @@ async fn run(
         announce,
         greeting,
         requests,
-        pile,
+        sources,
         #[cfg(feature = "discord-hearing")]
         hearing,
     } = config;
@@ -203,7 +204,7 @@ async fn run(
     let mut link = Link::new(connected, interruptions.clone());
     let greet = announce.map(|channel| (token, channel, greeting));
     let mut speaker = tokio::spawn(speak_queue(
-        SpeechWorker::start(ModelSources::from_environment(pile.as_deref())),
+        SpeechWorker::start(sources),
         requests,
         Voice {
             driver: driver.clone(),

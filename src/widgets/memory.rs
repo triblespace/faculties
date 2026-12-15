@@ -541,6 +541,7 @@ mod tests {
             about_archive_message: None,
             observed_at: BTreeSet::new(),
             aliases: BTreeSet::new(),
+            corrects: None,
         })
         .unwrap()
     }

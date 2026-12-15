@@ -45,11 +45,12 @@ pub use operations::parent::{
     ChildExit, ChildSpec, Commit, Finished, LaunchRequest, UnfinishedRun,
 };
 pub use operations::{
-    choose_provider, context_span, inbox_failure, next_context_due, AgentEnd, AgentWatch,
-    CoverWish, FeedEnd, FeedRequest, GoalRequest, HostedMcp, InboxAnswer, InboxHook, InboxRequest,
-    LaunchConfig, Launched, Launcher, LibraryRenderer, NewsItem, NewsSource, NextContext,
-    OrientNews, Provider, Renderer, RequestView, RunRequest, RunView, SettleRequest, Settled,
-    Spawn, SpawnView, SystemdLauncher, UnitSpec, WaiterSpec, ZooidWish,
+    choose_fallback_provider, choose_provider, context_span, inbox_failure, login_account,
+    next_context_due, AgentEnd, AgentWatch, Choice, CoverWish, FeedEnd, FeedRequest, GoalRequest,
+    HostedMcp, InboxAnswer, InboxHook, InboxRequest, LaunchConfig, Launched, Launcher,
+    LibraryRenderer, NewsItem, NewsSource, NextContext, Offer, OrientNews, Provider, Renderer,
+    RequestView, RunRequest, RunView, SettleRequest, Settled, Spawn, SpawnView, SystemdLauncher,
+    UnitSpec, WaiterSpec, ZooidWish,
 };
 pub use rebrief::{BriefRequest, BriefRevision, Briefed, Briefing};
 
@@ -62,6 +63,7 @@ use triblespace::prelude::*;
 use crate::schemas::archive::archive as archive_attrs;
 use crate::schemas::blockdag;
 use crate::schemas::imagine::imagine as imagine_attrs;
+use crate::schemas::quota::quota as quota_attrs;
 use crate::schemas::spawn::{spawn as attrs, KIND_RUN, KIND_SPAWN, TAG_RESIDENT_RUN};
 
 pub type TextHandle = Inline<Handle<UTF8String>>;
@@ -212,6 +214,10 @@ pub struct RunFacts {
     pub wake: Option<String>,
     pub provider: String,
     pub provider_reason: String,
+    /// The quota account the run's login draws on, the opaque digest the
+    /// quota faculty records for it (`quota::account`); `None` when the
+    /// login names none here. A next context runs on the same account.
+    pub account: Option<String>,
     /// The model the agent was told to use; `None` when none was configured.
     pub model: Option<String>,
     /// Why no model was named, when `model` is `None`.
@@ -263,6 +269,10 @@ pub fn run_fragment(run: &RunFacts) -> (Fragment, Id) {
         .model_unset
         .as_ref()
         .map(|text| fragment.put::<UTF8String, _>(text.clone()));
+    let account = run
+        .account
+        .as_ref()
+        .map(|text| fragment.put::<UTF8String, _>(text.clone()));
     fragment += entity! { ExclusiveId::force_ref(&id) @
         attrs::persona: run.persona,
         archive_attrs::author: run.spawner,
@@ -273,6 +283,7 @@ pub fn run_fragment(run: &RunFacts) -> (Fragment, Id) {
         attrs::wake?: wake,
         attrs::provider: provider,
         attrs::provider_reason: provider_reason,
+        quota_attrs::account?: account,
         attrs::untinted?: untinted,
         attrs::model?: model,
         attrs::model_unset?: model_unset,
@@ -518,7 +529,8 @@ pub fn settlement_fragment(
 /// The fixed preamble that tells a zooid who it is. There are no kinds of
 /// zooid (JP, 29 Nov 2026: "none are special in that sense"): every hosted
 /// zooid is told the same lifecycle, and only what its provider can do
-/// differs. `fed`: news arrives between turns, from the feeder.
+/// differs. `fed`: news arrives from the feeder or the node, between turns or
+/// between two steps of one.
 /// `wake_by_files`: its wake is not above but in files it reads
 /// ([`wake_files`]). `previous`: the context this one follows, when it is a
 /// next context ([`previous_context_text`]).
@@ -535,7 +547,8 @@ pub fn preamble(
     }
     let news = if fed {
         "Colony news addressed to you (messages, and Discord lines in the channels that are \
-         yours) arrives as a user turn between your turns. You need not poll for it. A \
+         yours) arrives as a user message between your turns, or between two steps of one, \
+         never inside a step. You need not poll for it. A \
          message comes at least once, now and then twice, and stays unread until you \
          `message_ack` it; anything else is shown as Orient sees it when the news is read."
             .to_owned()
@@ -589,6 +602,9 @@ pub struct ProviderSwitch {
     pub error_reason: String,
     pub to_provider: String,
     pub choice_reason: String,
+    /// The quota account chosen, when its login names one; the launch runs
+    /// on this host's login for it.
+    pub to_account: Option<String>,
 }
 
 /// The context a zooid's next context follows: its run, the conversation the run
@@ -1478,7 +1494,7 @@ mod tests {
         assert!(!by_files.contains("The wake above"));
         let fed = preamble("lusab-babad", "tutor", false, true, true, None);
         assert!(
-            fed.contains("arrives as a user turn between your turns"),
+            fed.contains("arrives as a user message between your turns, or between two steps"),
             "{fed}"
         );
         assert!(!fed.contains("orient_poll"), "{fed}");
@@ -1879,13 +1895,11 @@ mod tests {
         for bad in ["/a b", "/a%h", "/a$X", "/a\"", ""] {
             assert!(require_unit_safe("dir", bad).is_err(), "{bad}");
         }
-        assert!(
-            require_shell_path(
-                "hosted MCP credential dir",
-                "/Users/example/Library/Application Support/Erlkonig/hosted-mcp",
-            )
-            .is_ok()
-        );
+        assert!(require_shell_path(
+            "hosted MCP credential dir",
+            "/Users/example/Library/Application Support/Erlkonig/hosted-mcp",
+        )
+        .is_ok());
         for bad in ["", "/a\nb", "/a\0b"] {
             assert!(require_shell_path("dir", bad).is_err(), "{bad:?}");
         }

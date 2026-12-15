@@ -30,12 +30,19 @@ pub fn initialized() -> Value {
     json!({"method":"initialized"})
 }
 
-pub fn thread_start(cwd: &Path, model: Option<&str>) -> Value {
+/// The thread a fed Codex context runs in. `context_window` is the raw
+/// window the host asks codex for (`SPAWN_CODEX_CONTEXT_WINDOW`); codex
+/// honours it up to the `max_context_window` its catalog lists for the model,
+/// and reports the effective window it then uses. `None` asks for none.
+pub fn thread_start(cwd: &Path, model: Option<&str>, context_window: Option<u64>) -> Value {
     let mut params = json!({"cwd":cwd,"approvalPolicy":"never","sandbox":"danger-full-access",
         // Spawn ends the context between turns, before Codex compacts it.
         "config":{"model_auto_compact_token_limit":i64::MAX}});
     if let Some(model) = model {
         params["model"] = model.into();
+    }
+    if let Some(window) = context_window {
+        params["config"]["model_context_window"] = window.into();
     }
     json!({"id":THREAD_START,"method":"thread/start","params":params})
 }
@@ -195,6 +202,11 @@ impl ReportReader {
                 if let Some(window) = p["tokenUsage"]["modelContextWindow"].as_u64() {
                     self.turns.window = Some(window);
                 }
+            }
+            // Newer app-servers report compaction as an item. Keep the
+            // completion even when the next usage update is small again.
+            Some("item/completed") if p["item"]["type"] == "contextCompaction" => {
+                self.turns.compacted = true;
             }
             Some("thread/compacted") => self.turns.compacted = true,
             _ => {}
@@ -433,6 +445,30 @@ mod tests {
         assert!(reader.turns.over(85));
         std::fs::write(path, "").unwrap();
         assert!(reader.advance().is_err());
+    }
+    #[test]
+    fn only_a_completed_compaction_on_the_bound_thread_counts() {
+        let mut reader = ReportReader::new("unused".into());
+        reader.turns.thread_id = Some("main".into());
+        reader.turns.turn_id = Some("active".into());
+        let item = |method: &str, thread: &str, kind: &str| {
+            line(json!({"method":method,"params":{
+                "threadId":thread,"turnId":"active","item":{"type":kind,"id":"i"}
+            }}))
+        };
+        for event in [
+            item("item/started", "main", "contextCompaction"),
+            item("item/completed", "other", "contextCompaction"),
+            item("item/completed", "main", "agentMessage"),
+        ] {
+            reader.line(0, event.as_bytes()).unwrap();
+            assert!(!reader.turns.compacted);
+        }
+        let done = item("item/completed", "main", "contextCompaction");
+        reader.line(0, done.as_bytes()).unwrap();
+        assert!(reader.turns.over(85));
+        assert_eq!(reader.turns.turn_id.as_deref(), Some("active"));
+        assert!(!reader.turns.idle_since(0));
     }
     #[test]
     fn locator_refuses_traversal_and_ambiguous_rollouts() {

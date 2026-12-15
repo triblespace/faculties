@@ -28,7 +28,9 @@ pub mod operations;
 #[cfg(test)]
 mod raw_tests;
 pub use crate::memory_cover::{CoverOpts, CoverReport};
-pub use operations::{ChurnOptions, CreatedMemory, Memory, RespanReceipt};
+pub use operations::{
+    ChurnOptions, CorrectionAction, CorrectionReceipt, CreatedMemory, Memory, RespanReceipt,
+};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -37,7 +39,10 @@ use triblespace::core::metadata;
 use triblespace::core::repo::BlobStoreGet;
 use triblespace::prelude::*;
 
-use crate::schemas::memory::{ctx, visual_impression, KIND_CHUNK_ID, KIND_VISUAL_IMPRESSION_NVFP4};
+use crate::schemas::memory::{
+    correction, ctx, visual_impression, KIND_CHUNK_ID, KIND_CORRECTION,
+    KIND_VISUAL_IMPRESSION_NVFP4,
+};
 
 pub type IntervalValue = Inline<inlineencodings::NsTAIInterval>;
 
@@ -84,6 +89,11 @@ pub struct ChunkDraft {
     /// told from real times and stay as they are.
     pub observed_at: BTreeSet<IntervalValue>,
     pub aliases: BTreeSet<Id>,
+    /// The original this chunk was written to correct
+    /// (`memory correct`), in its identity core: a replacement is never the
+    /// same chunk as an independent memory that says the same over the same
+    /// span, and a respan keeps it.
+    pub corrects: Option<Id>,
 }
 
 fn point_bounds(field: &str, value: IntervalValue) -> Result<i128> {
@@ -105,6 +115,7 @@ fn chunk_core(
     about_exec_result: Option<Id>,
     about_archive_message: Option<Id>,
     predecessors: &BTreeSet<Id>,
+    corrects: Option<Id>,
 ) -> Fragment {
     let summary = match content {
         ChunkContent::Text(handle) | ChunkContent::TextWithImage(handle, _) => Some(handle),
@@ -124,6 +135,7 @@ fn chunk_core(
         ctx::about_exec_result?: about_exec_result.as_ref(),
         ctx::about_archive_message?: about_archive_message.as_ref(),
         metadata::supersedes*: predecessors.iter(),
+        correction::of?: corrects.as_ref(),
     }
 }
 
@@ -174,6 +186,23 @@ pub fn tag_fragment(chunk: Id, name: &str) -> Result<Fragment> {
 pub fn author_fragment(chunk: Id, author: Id) -> Fragment {
     use crate::schemas::archive::archive;
     entity! { ExclusiveId::force_ref(&chunk) @ archive::author: author }
+}
+
+/// A correction record (see [`KIND_CORRECTION`]): recall presents `presents`
+/// in place of `of`, or nothing when it is `None`, following the records in
+/// `after`. Its id is intrinsic, so writing the same correction twice is one
+/// record.
+pub fn correction_fragment(of: Id, presents: Option<Id>, after: &BTreeSet<Id>) -> (Fragment, Id) {
+    let fragment = entity! {
+        metadata::tag: &KIND_CORRECTION,
+        correction::of: of,
+        correction::presents?: presents.as_ref(),
+        correction::after*: after.iter(),
+    };
+    let id = fragment
+        .root()
+        .expect("a correction record has one intrinsic root");
+    (fragment, id)
 }
 
 /// The edge a respan writes: `newer` is the same memory as `older`, over
@@ -228,6 +257,7 @@ pub fn chunk_fragment(draft: ChunkDraft) -> Result<(Fragment, Id)> {
             draft.about_exec_result,
             draft.about_archive_message,
             &BTreeSet::new(),
+            draft.corrects,
         ),
         &draft.observed_at,
         &draft.aliases,
@@ -525,6 +555,7 @@ mod tests {
             about_archive_message: None,
             observed_at: BTreeSet::from([point(30.0)]),
             aliases: BTreeSet::new(),
+            corrects: None,
         }
     }
 
@@ -540,6 +571,7 @@ mod tests {
                 None,
                 None,
                 &predecessors,
+                None,
             ),
             &BTreeSet::from([point(30.0)]),
             &BTreeSet::new(),
@@ -755,6 +787,7 @@ mod tests {
             about_archive_message: None,
             observed_at: BTreeSet::from([point(120.0)]),
             aliases: BTreeSet::new(),
+            corrects: None,
         })
         .unwrap();
         let (with_img_frag, with_img_id) = chunk_fragment(ChunkDraft {
@@ -770,6 +803,7 @@ mod tests {
             about_archive_message: None,
             observed_at: BTreeSet::from([point(120.0)]),
             aliases: BTreeSet::new(),
+            corrects: None,
         })
         .unwrap();
         assert_ne!(

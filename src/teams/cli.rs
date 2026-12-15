@@ -2,7 +2,7 @@
 use super::{operations::*, render};
 use crate::out::Out;
 use crate::schemas::teams::DEFAULT_DELTA_URL;
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use std::{
     fs,
@@ -74,11 +74,14 @@ enum CommandMode {
     /// Register Teams' BM25 search covers and bring them up to date over what
     /// the pile holds; later Teams commits keep them current.
     Index,
-    /// Send a message into a Teams chat.
+    /// Send a message (and optional file attachments) into a Teams chat.
     Send {
         chat_id: String,
-        #[arg(help = "Message text. Use @path for file input or @- for stdin.")]
-        text: String,
+        #[arg(help = "Optional message text. Use @path for file input or @- for stdin.")]
+        text: Option<String>,
+        /// Attach a local file (repeatable, at most 10; 20 MiB total).
+        #[arg(long = "file", value_name = "PATH")]
+        files: Vec<PathBuf>,
     },
     /// Users directory commands.
     Users {
@@ -400,10 +403,19 @@ pub fn execute(mut cli: Cli, out: &mut Out<'_>) -> Result<()> {
             )?);
             render::messages(&value, out)
         }
-        CommandMode::Send { chat_id, text } => {
-            let text = crate::text_arg(&text, "message text")?;
-            host_activity(operations.send(present_as, &chat_id, &text)?);
-            Ok(())
+        CommandMode::Send {
+            chat_id,
+            text,
+            files,
+        } => {
+            let text = text
+                .as_deref()
+                .map(|raw| crate::text_arg(raw, "message text"))
+                .transpose()?
+                .unwrap_or_default();
+            let attachments = load_send_attachments(&files)?;
+            let sent = host_activity(operations.send(present_as, &chat_id, &text, &attachments)?);
+            render::sent(&sent, out)
         }
         CommandMode::Users {
             command: UsersCommand::List { prefix, limit },
@@ -697,6 +709,40 @@ fn infer_extension(media_type: Option<&str>) -> Option<&'static str> {
     }
 }
 
+fn load_send_attachments(paths: &[PathBuf]) -> Result<Vec<SendAttachment>> {
+    if paths.len() > MAX_SEND_ATTACHMENTS {
+        bail!("at most {MAX_SEND_ATTACHMENTS} attachments per Teams message");
+    }
+    let mut remaining = MAX_SEND_ATTACHMENT_BYTES;
+    let mut attachments = Vec::with_capacity(paths.len());
+    for path in paths {
+        let filename = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| anyhow!("attachment path {} has no valid UTF-8 filename", path.display()))?
+            .to_owned();
+        validate_send_filename(&filename)?;
+        let metadata = fs::metadata(path)
+            .with_context(|| format!("inspect attachment {}", path.display()))?;
+        if !metadata.is_file() {
+            bail!("attachment {} is not a regular file", path.display());
+        }
+        let len = usize::try_from(metadata.len())
+            .map_err(|_| anyhow!("attachment {} exceeds upload size limit", path.display()))?;
+        if len > remaining {
+            bail!("attachments exceed the 20 MiB total upload limit");
+        }
+        let bytes = fs::read(path)
+            .with_context(|| format!("read attachment {}", path.display()))?;
+        if bytes.len() > remaining {
+            bail!("attachments exceed the 20 MiB total upload limit");
+        }
+        remaining -= bytes.len();
+        attachments.push(SendAttachment { filename, bytes });
+    }
+    Ok(attachments)
+}
+
 fn load_value_or_file(raw: &str, label: &str) -> Result<String> {
     if let Some(path) = raw.strip_prefix('@') {
         if path == "-" {
@@ -834,5 +880,36 @@ mod tests {
             access(&["export", TEST_ID, "--sync"]),
             ArchiveAccess::Synchronize
         );
+    }
+
+    #[test]
+    fn send_parses_optional_text_and_repeatable_files() {
+        let cli = Cli::try_parse_from([
+            "teams",
+            "--pile",
+            TEST_PILE,
+            "send",
+            "19:chat@thread.v2",
+            "--file",
+            "/tmp/a.pdf",
+            "--file",
+            "/tmp/b.png",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(CommandMode::Send {
+                chat_id,
+                text,
+                files,
+            }) => {
+                assert_eq!(chat_id, "19:chat@thread.v2");
+                assert_eq!(text, None);
+                assert_eq!(
+                    files,
+                    vec![PathBuf::from("/tmp/a.pdf"), PathBuf::from("/tmp/b.png")]
+                );
+            }
+            _ => unreachable!(),
+        }
     }
 }
