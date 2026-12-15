@@ -48,6 +48,19 @@ pub const DEFAULT_CHARS_PER_TOKEN: f64 = 2.0;
 /// what it was, so taking them for the harness alone is an assumption.
 pub const CLAUDE_OVERHEAD_TOKENS: u64 = 13_100;
 
+/// An estimate of codex's fixed overhead: over 33 Codex contexts whose first
+/// call saw only the first input (CLI 0.169 to 0.177.3, 12 to 15 Dec 2026),
+/// the first call's input tokens less that input at the Codex ratio, 11,577
+/// to 16,285. Builds differ (about 11.7k on one host, 14.3k to 16.3k on two
+/// others), so the largest is taken.
+pub const CODEX_OVERHEAD_TOKENS: u64 = 16_300;
+
+/// An estimate of agy's fixed overhead, the same way: 243 agy contexts whose
+/// first planner call saw only the first input, 16,290 at the median and
+/// 16,809 at most. First calls that also carried a message delivered by hook
+/// (up to 27,534) are news, not harness, and are left out.
+pub const AGY_OVERHEAD_TOKENS: u64 = 16_900;
+
 /// Harness overhead assumed for a provider with no measurement.
 pub const DEFAULT_OVERHEAD_TOKENS: u64 = 16_000;
 
@@ -60,16 +73,44 @@ pub struct Calibration {
     pub basis: String,
 }
 
-/// The ratio for a provider and model. Measured: claude-opus-5-5, the p5 of
-/// prompt characters over first-call uncached input tokens across 138 spawn
-/// runs (median 2.709, p95 2.742). The low tail is used so an estimate errs
-/// toward more tokens. Anything else gets [`DEFAULT_CHARS_PER_TOKEN`].
+/// The ratio for a provider and model. The low tail is used so an estimate
+/// errs toward more tokens. Measured:
+///
+/// - claude-opus-5-5: the p5 of prompt characters over first-call uncached
+///   input tokens across 138 spawn runs (median 2.709, p95 2.742).
+/// - codex: in the measured Codex contexts the wake came through tool calls,
+///   so the first call did not see it. Each complete read of a wake part is
+///   paired with the next model call, and its characters set against the
+///   growth in input tokens, cached included, read wrappers and all. Over 12
+///   contexts with at least half their parts read so, the p5 is 4.061
+///   (median 4.114; five read whole, 4.094 to 4.116). They ran gpt-6.3-astra
+///   and gpt-6.2-sol, codex's own default where the declaration named none,
+///   so no model gets the ratio too.
+/// - agy: the same pairing with planner calls (input plus cache-read tokens),
+///   over 406 wakes read whole by gemini-4-neon-high, agy's default: p5 3.146,
+///   median 3.299.
+///
+/// Anything else gets [`DEFAULT_CHARS_PER_TOKEN`].
 pub fn calibration(provider: &str, model: Option<&str>) -> Calibration {
     match (provider, model) {
         ("claude", Some("claude-opus-5-5")) => Calibration {
             chars_per_token: 2.423,
             n: Some(138),
             basis: "estimate: p5 of 138 claude-opus-5-5 spawn runs, 16-20 Nov 2026 (median 2.709)"
+                .to_owned(),
+        },
+        ("codex", None | Some("gpt-6.3-astra") | Some("gpt-6.2-sol")) => Calibration {
+            chars_per_token: 4.061,
+            n: Some(12),
+            basis: "estimate: p5 of 12 codex contexts' wake reads, gpt-6.3-astra and gpt-6.2-sol \
+                    (codex's default when none is named), 12-15 Dec 2026 (median 4.114)"
+                .to_owned(),
+        },
+        ("agy", None | Some("gemini-4-neon-high")) => Calibration {
+            chars_per_token: 3.146,
+            n: Some(406),
+            basis: "estimate: p5 of 406 agy wakes read whole by gemini-4-neon-high \
+                    (agy's default), 26 Nov-15 Dec 2026 (median 3.299)"
                 .to_owned(),
         },
         _ => Calibration {
@@ -90,6 +131,14 @@ pub fn overhead(provider: &str) -> (u64, &'static str) {
         "claude" => (
             CLAUDE_OVERHEAD_TOKENS,
             "estimated from first-call cache reads",
+        ),
+        "codex" => (
+            CODEX_OVERHEAD_TOKENS,
+            "estimated from first calls less their first input",
+        ),
+        "agy" => (
+            AGY_OVERHEAD_TOKENS,
+            "estimated from first calls less their first input",
         ),
         _ => (DEFAULT_OVERHEAD_TOKENS, "assumed, not measured"),
     }
