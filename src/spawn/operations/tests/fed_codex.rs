@@ -307,6 +307,19 @@ fn codex_rollover_records_last_occupancy_or_compaction_after_a_turn() {
         assert!(reached_its_limit(&ended).is_ok(), "{ended:?}");
         assert!(ended_clean(&ended, false), "{ended:?}");
         assert_eq!(ended.report_text.as_deref(), Some("scripted answer"));
+        let told = f.told("codex-feed-test");
+        if mode == "full" {
+            assert!(
+                told.contains("851 tokens, past its context limit of 850"),
+                "{told}"
+            );
+        } else {
+            assert!(told.contains("provider summarised"), "{told}");
+            assert!(
+                told.contains("10 tokens, with a context limit of 850"),
+                "{told}"
+            );
+        }
         assert_eq!(f.launcher.waiters.lock().unwrap().len(), 1);
     }
 }

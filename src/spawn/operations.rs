@@ -5123,10 +5123,17 @@ impl Spawn {
                                 ""
                             };
                             match (view.context_occupancy.first(), view.context_limit.first()) {
-                                (Some(occupancy), Some(limit)) => format!(
-                                " At its end its context held {occupancy} tokens, past its context \
-                                 limit of {limit}.{summarised}"
-                            ),
+                                (Some(occupancy), Some(limit)) => {
+                                    let relation = if occupancy > limit {
+                                        "past its"
+                                    } else {
+                                        "with a"
+                                    };
+                                    format!(
+                                        " At its end its context held {occupancy} tokens, \
+                                         {relation} context limit of {limit}.{summarised}"
+                                    )
+                                }
                                 _ => summarised.to_owned(),
                             }
                         }
