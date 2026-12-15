@@ -15,8 +15,11 @@ use crate::schemas::message::{local, DEFAULT_SCOPE_ID, KIND_MESSAGE_ID, KIND_REA
 use crate::schemas::relations::{
     group as relation_group, DEFAULT_SCOPE_ID as DEFAULT_RELATIONS_SCOPE_ID,
 };
-use crate::storage::{self, FactArchive, FacultySnapshot, FacultyStore, Storage};
+use crate::storage::{
+    self, Authored, FactArchive, FacultySnapshot, FacultyStore, NodeKey, Storage,
+};
 use anyhow::{Context, Result};
+#[cfg(test)]
 use ed25519_dalek::SigningKey;
 use itertools::Itertools;
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
@@ -216,9 +219,8 @@ impl Message {
 /// raw COMMIT is never mixed into these facts.
 type MessageFacts = FactArchive;
 
-struct MessageStorage<'a> {
-    pile: &'a mut FacultyStore,
-    signer: &'a SigningKey,
+struct MessageStorage<'a, 'key> {
+    writer: &'a mut Authored<'key>,
     collection: Collection<SimpleArchive>,
     reader: &'a FacultySnapshot,
     messages: &'a MessageFacts,
@@ -246,7 +248,7 @@ fn with_notes(error: anyhow::Error, notes: &[String]) -> anyhow::Error {
         .fold(error, |error, note| error.context(note.clone()))
 }
 
-impl MessageStorage<'_> {
+impl MessageStorage<'_, '_> {
     /// Publish at most one locally constructed typed fragment.
     async fn update<T>(
         &mut self,
@@ -255,31 +257,37 @@ impl MessageStorage<'_> {
     ) -> Result<T> {
         let (fragment, value) = operation(self.messages, self.relations)?;
         if let Some(mut fragment) = fragment {
-            let snapshot = self
-                .pile
-                .snapshot()
-                .context("freeze Message publication authority")?;
-            let collection = self.collection;
-            let subject = self.signer.verifying_key();
-            let runtime = tokio::runtime::Handle::current();
-            let admitted = tokio::task::spawn_blocking(move || {
-                let reader = storage::AcquiringReader::with_handle(snapshot, runtime);
-                collection
-                    .writer_is_admitted_acquiring(&reader, subject)
-                    .context("check Message source WRITE admission")
-            })
-            .await
-            .context("join Message WRITE admission")??;
-            anyhow::ensure!(
-                admitted,
-                "publishing a Message fragment requires source collection WRITE"
-            );
+            // Legacy publication needs acquiring admission here. Keyed
+            // publication checks the destination inside Authored::commit.
+            if let NodeKey::Legacy(key) = self.writer.key() {
+                let snapshot = self
+                    .writer
+                    .store()
+                    .snapshot()
+                    .context("freeze Message publication authority")?;
+                let collection = self.collection;
+                let subject = key.verifying_key();
+                let runtime = tokio::runtime::Handle::current();
+                let admitted = tokio::task::spawn_blocking(move || {
+                    let reader = storage::AcquiringReader::with_handle(snapshot, runtime);
+                    collection
+                        .writer_is_admitted_acquiring(&reader, subject)
+                        .context("check Message source WRITE admission")
+                })
+                .await
+                .context("join Message WRITE admission")??;
+                anyhow::ensure!(
+                    admitted,
+                    "publishing a Message fragment requires source collection WRITE"
+                );
+            }
             fragment.describe_with(entity! { metadata::description: description });
-            self.pile
-                .commit(self.collection, self.signer, fragment)
+            self.writer
+                .commit(self.collection, fragment)
                 .context("commit authored Message fragment")?;
             drop(
-                crate::storage::ensure_downstream(self.pile, self.collection, self.signer)
+                self.writer
+                    .ensure_downstream_report(self.collection)
                     .await
                     .context(
                         "Message fragment was committed, but ensuring its derived views failed",
@@ -545,9 +553,12 @@ where
     }
 }
 
-async fn send(storage: &mut MessageStorage<'_>, options: &SendOptions<'_>) -> Result<SentMessage> {
+async fn send(
+    storage: &mut MessageStorage<'_, '_>,
+    options: &SendOptions<'_>,
+) -> Result<SentMessage> {
     let relation_facts = storage.relations;
-    let (from_id, recipient) = storage::read(storage.pile, storage.reader, |reader| {
+    let (from_id, recipient) = storage::read(storage.writer.store(), storage.reader, |reader| {
         let from_id = message::resolve_person(reader, relation_facts, options.from)?
             .require_unique("active person", options.from)?;
         let recipient = message::resolve_recipient(reader, relation_facts, options.to)?
@@ -574,9 +585,9 @@ async fn send(storage: &mut MessageStorage<'_>, options: &SendOptions<'_>) -> Re
         .await
 }
 
-async fn ack(storage: &mut MessageStorage<'_>, id: &str, by: &str) -> Result<Acknowledgement> {
+async fn ack(storage: &mut MessageStorage<'_, '_>, id: &str, by: &str) -> Result<Acknowledgement> {
     let relation_facts = storage.relations;
-    let reader_id = storage::read(storage.pile, storage.reader, |reader| {
+    let reader_id = storage::read(storage.writer.store(), storage.reader, |reader| {
         message::resolve_person(reader, relation_facts, by)?.require_unique("active person", by)
     })
     .await
@@ -624,11 +635,11 @@ async fn ack(storage: &mut MessageStorage<'_>, id: &str, by: &str) -> Result<Ack
 }
 
 async fn ack_all(
-    storage: &mut MessageStorage<'_>,
+    storage: &mut MessageStorage<'_, '_>,
     options: &AckAllOptions<'_>,
 ) -> Result<AcknowledgedMessages> {
     let relation_facts = storage.relations;
-    let (reader_id, from) = storage::read(storage.pile, storage.reader, |reader| {
+    let (reader_id, from) = storage::read(storage.writer.store(), storage.reader, |reader| {
         let reader_id = message::resolve_person(reader, relation_facts, options.by)?
             .require_unique("active person", options.by)?;
         let from = options
@@ -676,10 +687,13 @@ async fn ack_all(
         .await
 }
 
-async fn list(storage: &mut MessageStorage<'_>, options: &ListOptions<'_>) -> Result<MessageList> {
+async fn list(
+    storage: &mut MessageStorage<'_, '_>,
+    options: &ListOptions<'_>,
+) -> Result<MessageList> {
     let message_facts = storage.messages;
     let relation_facts = storage.relations;
-    let reader_id = storage::read(storage.pile, storage.reader, |reader| {
+    let reader_id = storage::read(storage.writer.store(), storage.reader, |reader| {
         message::resolve_person(reader, relation_facts, options.reader)?
             .require_unique("active person", options.reader)
     })
@@ -718,9 +732,15 @@ async fn list(storage: &mut MessageStorage<'_>, options: &ListOptions<'_>) -> Re
         if options.unread && !(incoming && !read) {
             continue;
         }
-        let from_label = person_label(storage.pile, relation_facts, from).await?;
-        let to_label =
-            recipient_label(storage.pile, relation_facts, id, to, delivered_through).await?;
+        let from_label = person_label(storage.writer.store(), relation_facts, from).await?;
+        let to_label = recipient_label(
+            storage.writer.store(),
+            relation_facts,
+            id,
+            to,
+            delivered_through,
+        )
+        .await?;
         let status = if incoming {
             if read {
                 MessageStatus::Read
@@ -734,7 +754,7 @@ async fn list(storage: &mut MessageStorage<'_>, options: &ListOptions<'_>) -> Re
         } else {
             MessageStatus::Sent
         };
-        let body = observe_text(storage.pile, body)
+        let body = observe_text(storage.writer.store(), body)
             .await
             .with_context(|| format!("read body of Message {id:x}"))?;
         entries.push(MessageObservation {
@@ -761,31 +781,30 @@ async fn list(storage: &mut MessageStorage<'_>, options: &ListOptions<'_>) -> Re
 fn with_storage<T>(
     capability: &Message,
     read: MessageRead,
-    operation: impl FnOnce(&mut MessageStorage<'_>, &tokio::runtime::Runtime) -> Result<T>,
+    operation: impl FnOnce(&mut MessageStorage<'_, '_>, &tokio::runtime::Runtime) -> Result<T>,
 ) -> Result<T> {
-    capability.storage.with_store(|pile, signer, runtime| {
-        let relations_source = capability.storage.open_collection_read(
-            pile,
+    capability.storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let relations_source = capability.storage.open_collection_read_as(
+            writer.store(),
             DEFAULT_RELATIONS_SCOPE_ID,
-            signer.verifying_key(),
+            &node,
             runtime,
         )?;
-        let message_source = capability.storage.open_collection_read(
-            pile,
+        let message_source = capability.storage.open_collection_read_as(
+            writer.store(),
             DEFAULT_SCOPE_ID,
-            signer.verifying_key(),
+            &node,
             runtime,
         )?;
         let (reader, relation_facts, message_facts, notes) = runtime.block_on(message_views(
-            pile,
-            signer,
+            writer.store(),
             relations_source,
             message_source,
             read,
         ))?;
         let mut storage = MessageStorage {
-            pile,
-            signer,
+            writer,
             collection: message_source,
             reader: &reader,
             messages: &message_facts,
@@ -798,7 +817,6 @@ fn with_storage<T>(
 
 async fn message_views(
     pile: &mut FacultyStore,
-    _signer: &SigningKey,
     relations_source: Collection<SimpleArchive>,
     message_source: Collection<SimpleArchive>,
     read: MessageRead,
@@ -1093,7 +1111,6 @@ mod tests {
             let (snapshot, relation_facts, message_facts, notes) = runtime
                 .block_on(message_views(
                     &mut pile,
-                    &observer,
                     relations_source,
                     message_source,
                     MessageRead::Resident,
@@ -1104,9 +1121,9 @@ mod tests {
                 false
             );
             assert_eq!(notes.is_empty(), !grown);
+            let node = NodeKey::Legacy(observer.clone());
             let mut input = MessageStorage {
-                pile: &mut pile,
-                signer: &observer,
+                writer: &mut Authored::new(&mut pile, &node),
                 collection: message_source,
                 reader: &snapshot,
                 messages: &message_facts,
@@ -1140,15 +1157,14 @@ mod tests {
         let (snapshot, relation_facts, message_facts, _) = runtime
             .block_on(message_views(
                 &mut pile,
-                &observer,
                 relations_source,
                 message_source,
                 MessageRead::Resident,
             ))
             .unwrap();
+        let node = NodeKey::Legacy(observer.clone());
         let mut input = MessageStorage {
-            pile: &mut pile,
-            signer: &observer,
+            writer: &mut Authored::new(&mut pile, &node),
             collection: message_source,
             reader: &snapshot,
             messages: &message_facts,
@@ -1181,15 +1197,14 @@ mod tests {
         let (snapshot, relation_facts, message_facts, _) = runtime
             .block_on(message_views(
                 &mut pile,
-                &owner,
                 relations_source,
                 message_source,
                 MessageRead::Resident,
             ))
             .unwrap();
+        let node = NodeKey::Legacy(owner.clone());
         let mut input = MessageStorage {
-            pile: &mut pile,
-            signer: &owner,
+            writer: &mut Authored::new(&mut pile, &node),
             collection: message_source,
             reader: &snapshot,
             messages: &message_facts,
@@ -1205,16 +1220,15 @@ mod tests {
         let (snapshot, relation_facts, message_facts, _) = runtime
             .block_on(message_views(
                 &mut pile,
-                &owner,
                 relations_source,
                 message_source,
                 MessageRead::Resident,
             ))
             .unwrap();
         let before_noop = pile.snapshot().unwrap().select_records(&selectors).unwrap();
+        let node = NodeKey::Legacy(owner.clone());
         let mut input = MessageStorage {
-            pile: &mut pile,
-            signer: &owner,
+            writer: &mut Authored::new(&mut pile, &node),
             collection: message_source,
             reader: &snapshot,
             messages: &message_facts,
@@ -1234,15 +1248,14 @@ mod tests {
         let (snapshot, relation_facts, message_facts, _) = runtime
             .block_on(message_views(
                 &mut pile,
-                &owner,
                 relations_source,
                 message_source,
                 MessageRead::Resident,
             ))
             .unwrap();
+        let node = NodeKey::Legacy(owner.clone());
         let mut input = MessageStorage {
-            pile: &mut pile,
-            signer: &owner,
+            writer: &mut Authored::new(&mut pile, &node),
             collection: message_source,
             reader: &snapshot,
             messages: &message_facts,
@@ -1325,7 +1338,6 @@ mod tests {
             runtime
                 .block_on(message_views(
                     &mut pile,
-                    &sender,
                     relations_source,
                     message_source,
                     MessageRead::Resident,
@@ -1360,7 +1372,6 @@ mod tests {
         let (snapshot, relation_facts, message_facts, _) = runtime
             .block_on(message_views(
                 &mut pile,
-                &sender,
                 relations_source,
                 message_source,
                 MessageRead::Resident,
@@ -1369,9 +1380,9 @@ mod tests {
         assert!(message_source
             .writer_is_admitted(&snapshot, sender.verifying_key())
             .unwrap());
+        let node = NodeKey::Legacy(sender.clone());
         let mut input = MessageStorage {
-            pile: &mut pile,
-            signer: &sender,
+            writer: &mut Authored::new(&mut pile, &node),
             collection: message_source,
             reader: &snapshot,
             messages: &message_facts,
@@ -1424,15 +1435,14 @@ mod tests {
         let (snapshot, relation_facts, message_facts, pending_notes) = runtime
             .block_on(message_views(
                 &mut pile,
-                &owner,
                 relations_source,
                 message_source,
                 MessageRead::Resident,
             ))
             .unwrap();
+        let node = NodeKey::Legacy(owner.clone());
         let mut input = MessageStorage {
-            pile: &mut pile,
-            signer: &owner,
+            writer: &mut Authored::new(&mut pile, &node),
             collection: message_source,
             reader: &snapshot,
             messages: &message_facts,
@@ -1453,15 +1463,14 @@ mod tests {
         let (snapshot, relation_facts, message_facts, _) = runtime
             .block_on(message_views(
                 &mut pile,
-                &owner,
                 relations_source,
                 message_source,
                 MessageRead::Resident,
             ))
             .unwrap();
+        let node = NodeKey::Legacy(owner.clone());
         let mut input = MessageStorage {
-            pile: &mut pile,
-            signer: &owner,
+            writer: &mut Authored::new(&mut pile, &node),
             collection: message_source,
             reader: &snapshot,
             messages: &message_facts,
@@ -1500,7 +1509,6 @@ mod tests {
         let (_, _, _, notes) = runtime
             .block_on(message_views(
                 &mut pile,
-                &owner,
                 relations_source,
                 message_source,
                 MessageRead::Resident,
@@ -1514,7 +1522,6 @@ mod tests {
         assert!(runtime
             .block_on(message_views(
                 &mut pile,
-                &owner,
                 relations_source,
                 message_source,
                 MessageRead::Resident,
@@ -1524,7 +1531,6 @@ mod tests {
         runtime
             .block_on(message_views(
                 &mut pile,
-                &owner,
                 relations_source,
                 message_source,
                 MessageRead::Skip,
@@ -1578,15 +1584,14 @@ mod tests {
         let (snapshot, relation_facts, message_facts, _) = runtime
             .block_on(message_views(
                 &mut pile,
-                &owner,
                 relations_source,
                 message_source,
                 MessageRead::Resident,
             ))
             .unwrap();
+        let node = NodeKey::Legacy(owner.clone());
         let mut input = MessageStorage {
-            pile: &mut pile,
-            signer: &owner,
+            writer: &mut Authored::new(&mut pile, &node),
             collection: message_source,
             reader: &snapshot,
             messages: &message_facts,
@@ -1638,7 +1643,6 @@ mod tests {
         let (snapshot, relation_facts, message_facts, notes) = runtime
             .block_on(message_views(
                 &mut pile,
-                &owner,
                 relations_source,
                 message_source,
                 MessageRead::Resident,
@@ -1647,9 +1651,9 @@ mod tests {
         assert_eq!(notes.len(), 2, "{notes:?}");
         assert!(notes[0].contains(&hex::encode(missing[0].raw)), "{notes:?}");
         assert!(notes[1].contains(&hex::encode(missing[1].raw)), "{notes:?}");
+        let node = NodeKey::Legacy(owner.clone());
         let mut input = MessageStorage {
-            pile: &mut pile,
-            signer: &owner,
+            writer: &mut Authored::new(&mut pile, &node),
             collection: message_source,
             reader: &snapshot,
             messages: &message_facts,
@@ -1699,16 +1703,15 @@ mod tests {
         let (snapshot, relation_facts, message_facts, notes) = runtime
             .block_on(message_views(
                 &mut pile,
-                &owner,
                 relations_source,
                 message_source,
                 MessageRead::Skip,
             ))
             .unwrap();
         assert_eq!(notes.len(), 1, "{notes:?}");
+        let node = NodeKey::Legacy(owner.clone());
         let mut input = MessageStorage {
-            pile: &mut pile,
-            signer: &owner,
+            writer: &mut Authored::new(&mut pile, &node),
             collection: message_source,
             reader: &snapshot,
             messages: &message_facts,
@@ -1812,7 +1815,6 @@ mod tests {
         let (_, relation_facts, message_facts, notes) = runtime
             .block_on(message_views(
                 &mut pile,
-                &message_owner,
                 relations_source,
                 message_source,
                 MessageRead::Resident,
@@ -1832,7 +1834,6 @@ mod tests {
         let (_, relation_facts, message_facts, _) = runtime
             .block_on(message_views(
                 &mut pile,
-                &message_owner,
                 relations_source,
                 message_source,
                 MessageRead::Resident,
@@ -2267,15 +2268,14 @@ mod tests {
         let (snapshot, relation_facts, message_facts, _) = runtime
             .block_on(message_views(
                 &mut pile,
-                &owner,
                 relations_source,
                 message_source,
                 MessageRead::Resident,
             ))
             .unwrap();
+        let node = NodeKey::Legacy(owner.clone());
         let mut input = MessageStorage {
-            pile: &mut pile,
-            signer: &owner,
+            writer: &mut Authored::new(&mut pile, &node),
             collection: message_source,
             reader: &snapshot,
             messages: &message_facts,
@@ -2498,7 +2498,6 @@ mod tests {
         let (_old_reader, old_relations, old_messages, _) = runtime
             .block_on(message_views(
                 &mut pile,
-                &owner,
                 relations_source,
                 message_source,
                 MessageRead::Resident,
@@ -2536,7 +2535,6 @@ mod tests {
         let (_, relation_facts, message_facts, notes) = runtime
             .block_on(message_views(
                 &mut pile,
-                &owner,
                 relations_source,
                 message_source,
                 MessageRead::Resident,
@@ -2582,7 +2580,6 @@ mod tests {
         let (_, relation_facts, message_facts, _) = runtime
             .block_on(message_views(
                 &mut pile,
-                &owner,
                 relations_source,
                 message_source,
                 MessageRead::Resident,
@@ -2604,6 +2601,113 @@ mod tests {
         );
         assert_eq!(std::fs::metadata(file.path()).unwrap().len(), bytes_after);
         pile.close().unwrap();
+    }
+
+    #[test]
+    fn switched_message_reads_legacy_and_writes_only_as_the_new_author() -> Result<()> {
+        use triblespace::core::{
+            repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44, signing_key_file,
+        };
+        let dir = tempfile::tempdir()?;
+        let pile = dir.path().join("message.pile");
+        let key = dir.path().join("self.key");
+        std::fs::File::create(&pile)?;
+        storage::initialize_signer(&pile, Some(&key))?;
+        let storage = Storage::new(pile, Some(key.clone()));
+        let (people, old) = storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let people = storage.open_collection_write_as(
+                writer.store(),
+                DEFAULT_RELATIONS_SCOPE_ID,
+                &node,
+                runtime,
+            )?;
+            let old = storage.open_collection_write_as(
+                writer.store(),
+                DEFAULT_SCOPE_ID,
+                &node,
+                runtime,
+            )?;
+            register_fact_chain(writer.store(), people, "Relations")?;
+            let mut names = Fragment::empty();
+            for (id, label) in [(test_id(81), "sender"), (test_id(82), "reader")] {
+                names += relations::person_fragment(
+                    id,
+                    relations::ProfileInput {
+                        label: label.into(),
+                        ..Default::default()
+                    },
+                )?
+                .0;
+            }
+            writer.commit(people, names)?;
+            runtime.block_on(writer.ensure_downstream_report(people))?;
+            Ok((people.handle(), old.handle()))
+        })?;
+        let options = SendOptions {
+            from: "sender",
+            to: "reader",
+            text: "before",
+        };
+        let before = Message::with_storage(storage.clone()).send(&options)?;
+        std::fs::rename(
+            &key,
+            key.with_file_name(signing_key_file::switch::RETIRED_NAME),
+        )?;
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let route = |messages| {
+            Message::with_storage(
+                storage.clone().with_collections(
+                    [
+                        (DEFAULT_RELATIONS_SCOPE_ID, people),
+                        (DEFAULT_SCOPE_ID, messages),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
+            )
+        };
+        let stale = route(old);
+        let inbox = ListOptions::new("reader");
+        assert_eq!(stale.list(&inbox)?.entries[0].id, before.id);
+        for err in [
+            stale.send(&options).unwrap_err(),
+            stale.ack(&fmt_id(before.id), "reader").unwrap_err(),
+        ] {
+            assert!(
+                err.downcast_ref::<storage::KeyedWriteRefused>().is_some(),
+                "{err:#}"
+            );
+        }
+        let current = storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            Ok(storage
+                .open_collection_write_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?
+                .handle())
+        })?;
+        assert_ne!(old, current);
+        let messages = route(current);
+        let sent = messages.send(&SendOptions {
+            text: "after",
+            ..options
+        })?;
+        let id = fmt_id(sent.id);
+        assert!(!messages.ack(&id, "reader")?.already_read);
+        assert!(messages.ack(&id, "reader")?.already_read);
+        assert_eq!(
+            messages.list(&inbox)?.entries[0].status,
+            MessageStatus::Read
+        );
+        storage.with_authored(|writer, _| {
+            let storage::Author::Keyed(author) = writer.author() else {
+                panic!("expected switched key")
+            };
+            let snapshot = writer.store().snapshot()?;
+            let commits = snapshot.keyed_commits(current)?;
+            assert_eq!(commits.len(), 2);
+            assert!(commits.iter().all(|commit| commit.public_key() == author));
+            Ok(())
+        })
     }
 
     #[test]
@@ -2645,15 +2749,14 @@ mod tests {
         let (snapshot, relation_facts, message_facts, _) = runtime
             .block_on(message_views(
                 &mut pile,
-                &owner,
                 relations_source,
                 message_source,
                 MessageRead::Resident,
             ))
             .unwrap();
+        let node = NodeKey::Legacy(owner.clone());
         let mut input = MessageStorage {
-            pile: &mut pile,
-            signer: &owner,
+            writer: &mut Authored::new(&mut pile, &node),
             collection: message_source,
             reader: &snapshot,
             messages: &message_facts,
@@ -2677,7 +2780,7 @@ mod tests {
             );
             // This is a passive target query, not another faculty call that
             // could repair an incomplete send before the assertion.
-            let after = input.pile.snapshot().unwrap();
+            let after = input.writer.store().snapshot().unwrap();
             let selected = after.attached(rank9).unwrap();
             let facts = selected.facts().unwrap();
             assert_eq!(visible(&facts), sent.iter().copied().collect());
@@ -2691,15 +2794,14 @@ mod tests {
         let (snapshot, relation_facts, message_facts, _) = runtime
             .block_on(message_views(
                 &mut pile,
-                &owner,
                 relations_source,
                 message_source,
                 MessageRead::Resident,
             ))
             .unwrap();
+        let node = NodeKey::Legacy(owner.clone());
         let mut input = MessageStorage {
-            pile: &mut pile,
-            signer: &owner,
+            writer: &mut Authored::new(&mut pile, &node),
             collection: message_source,
             reader: &snapshot,
             messages: &message_facts,
@@ -2710,7 +2812,7 @@ mod tests {
             .block_on(ack(&mut input, &fmt_id(sent[0]), "reader"))
             .unwrap();
         assert!(!acknowledged.already_read);
-        let after = input.pile.snapshot().unwrap();
+        let after = input.writer.store().snapshot().unwrap();
         let selected = after.attached(rank9).unwrap();
         let facts = selected.facts().unwrap();
         assert!(read_by(&facts, sent[0], &[recipient]));
@@ -2720,15 +2822,14 @@ mod tests {
         let (snapshot, relation_facts, message_facts, _) = runtime
             .block_on(message_views(
                 &mut pile,
-                &owner,
                 relations_source,
                 message_source,
                 MessageRead::Resident,
             ))
             .unwrap();
+        let node = NodeKey::Legacy(owner.clone());
         let mut input = MessageStorage {
-            pile: &mut pile,
-            signer: &owner,
+            writer: &mut Authored::new(&mut pile, &node),
             collection: message_source,
             reader: &snapshot,
             messages: &message_facts,
@@ -2745,7 +2846,7 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(acknowledged.message_ids, vec![sent[1]]);
-        let after = input.pile.snapshot().unwrap();
+        let after = input.writer.store().snapshot().unwrap();
         let selected = after.attached(rank9).unwrap();
         let facts = selected.facts().unwrap();
         assert!(sent.iter().all(|id| read_by(&facts, *id, &[recipient])));
@@ -2773,7 +2874,6 @@ mod tests {
         let (snapshot, relation_facts, message_facts, _) = runtime
             .block_on(message_views(
                 &mut pile,
-                &owner,
                 relations_source,
                 message_source,
                 MessageRead::Resident,
@@ -2800,9 +2900,9 @@ mod tests {
             "the committed message survives its maintenance failure",
             clock::point_now().unwrap(),
         );
+        let node = NodeKey::Legacy(owner.clone());
         let mut input = MessageStorage {
-            pile: &mut pile,
-            signer: &owner,
+            writer: &mut Authored::new(&mut pile, &node),
             collection: message_source,
             reader: &snapshot,
             messages: &message_facts,
