@@ -834,10 +834,14 @@ impl LaunchConfig {
         self.codex_model = set("SPAWN_CODEX_MODEL");
         self.codex_context_window = match set("SPAWN_CODEX_CONTEXT_WINDOW") {
             None => None,
-            Some(window) => match window.parse::<u64>() {
-                Ok(tokens) if tokens > 0 => Some(tokens),
+            // codex reads model_context_window as an i64 and refuses a
+            // thread/start with anything larger.
+            Some(window) => match window.parse::<i64>() {
+                Ok(tokens) if tokens > 0 => Some(tokens as u64),
                 _ => bail!(
-                    "SPAWN_CODEX_CONTEXT_WINDOW {window:?} is not a positive whole number of tokens"
+                    "SPAWN_CODEX_CONTEXT_WINDOW {window:?} is not a positive whole number of tokens \
+                     up to {}",
+                    i64::MAX
                 ),
             },
         };
