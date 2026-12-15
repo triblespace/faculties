@@ -57,6 +57,10 @@ for line in sys.stdin:
                 output()
                 if mode == 'record': key.rename(key.with_suffix('.away'))
                 if mode == 'compact': notify('thread/compacted', turnId=t1)
+                if mode == 'compact-item':
+                    item = dict(type='contextCompaction', id='compaction-1')
+                    notify('item/started', turnId=t1, item=item)
+                    notify('item/completed', turnId=t1, item=item)
                 notify('thread/tokenUsage/updated', turnId=t1, tokenUsage=dict(last=dict(totalTokens=851 if mode in ('full','record') else 10), total=dict(totalTokens=99999), modelContextWindow=1000))
                 complete(t1, dict(message='scripted provider failure', codex_error_info={'failed':'usage_limit_exceeded','limit':'context_window_exceeded','other':'other'}[mode]) if mode in ('failed','limit','other') else None)
                 if mode == 'record':
@@ -227,7 +231,7 @@ fn codex_stale_steer_is_reoffered_once_as_a_turn_and_proven_in_rollout() {
 
 #[test]
 fn codex_rollover_records_last_occupancy_or_compaction_after_a_turn() {
-    for mode in ["full", "compact"] {
+    for mode in ["full", "compact", "compact-item"] {
         let (f, launched, end, _, _) = scripted(mode);
         assert_eq!(end, FeedEnd::ContextOver, "{mode}");
         let run = newest_run(&f.spawn, &launched);
