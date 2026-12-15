@@ -3088,6 +3088,9 @@ impl Spawn {
                 if let Some(model) = &self.launch.codex_model {
                     argv.extend(["-m".to_owned(), model.clone()]);
                 }
+                if let Some(window) = self.launch.codex_context_window {
+                    argv.extend(["-c".to_owned(), format!("model_context_window={window}")]);
+                }
                 argv.extend([
                     "-c".to_owned(),
                     format!("model_reasoning_effort={effort}"),
@@ -4268,12 +4271,11 @@ impl Spawn {
             // parts hold beside it.
             //
             // Claude's stream-json reader cut a large line at 65,381 characters.
-            // Codex app-server instead accepts up to 1,048,576 characters
-            // in turn/start (0.171.0 and 0.177.3). Give it the whole prompt
-            // whenever it fits: a tool result may be clipped in context.
+            // Both Codex exec and app-server limit the first input to
+            // 1,048,576 characters. Keep it inline whenever it fits:
+            // a tool result may be clipped in context.
             let wake_by_files = wake_by_files
-                || (fed
-                    && !wake.is_empty()
+                || (!wake.is_empty()
                     && match provider {
                         Provider::Codex => prompt.chars().count() > 1_048_576,
                         Provider::Claude => prompt.len() > 32_768,
@@ -5609,7 +5611,7 @@ impl Spawn {
                 effort: one("efforts", &context.effort)?,
                 spawner,
                 provider: next_provider,
-                cover: inherited_cover(context)?,
+                cover: inherited_cover(context, next_provider)?,
                 zooid: ZooidWish {
                     name: Some(name.to_owned()),
                     // The predecessor's historical flag, carried as it was;
@@ -7990,10 +7992,10 @@ pub fn context_span(view: &SpawnView, run: Id) -> Option<(i128, i128)> {
 }
 
 /// The cover a next context asks for: what its predecessor asked for. The
-/// same share, and the window only when the predecessor named it
-/// (`--window`): a window found in a provider's configuration is found
-/// again. A predecessor that sized no cover passes none on.
-pub(super) fn inherited_cover(context: &RunView) -> Result<CoverWish> {
+/// same share, but an explicit window belongs to the provider that used
+/// it. A switch looks up the new provider's capacity, just as a run without
+/// an explicit window does.
+pub(super) fn inherited_cover(context: &RunView, provider: Provider) -> Result<CoverWish> {
     let percent = match context.cover_percent.as_slice() {
         [] => return Ok(CoverWish::default()),
         [percent] => *percent,
@@ -8003,10 +8005,11 @@ pub(super) fn inherited_cover(context: &RunView) -> Result<CoverWish> {
             several.len()
         ),
     };
-    let named = context
-        .window_source
-        .iter()
-        .any(|source| source == "--window");
+    let named = context.provider == [provider.name()]
+        && context
+            .window_source
+            .iter()
+            .any(|source| source == "--window");
     let window = match (named, context.window.as_slice()) {
         (false, _) => None,
         (true, [window]) => Some(*window),
@@ -13238,14 +13241,17 @@ mod tests {
             .is_none());
 
         // A configured codex model is passed and recorded.
-        let spawn = f.relaunch(|launch| launch.codex_model = Some("gpt-test".to_owned()));
+        let spawn = f.relaunch(|launch| {
+            launch.codex_model = Some("gpt-test".to_owned());
+            launch.codex_context_window = Some(872_000);
+        });
         let mut request = f.request("Codex task with a model.");
         request.provider = Provider::Codex;
         std::fs::write(f.directory.path().join("codex-auth.json"), "fake login\n").unwrap();
         let launched = spawn.run(&request).unwrap();
         let script = f.script(1);
         assert!(
-            script.contains("--skip-git-repo-check -m gpt-test -c model_reasoning_effort="),
+            script.contains("--skip-git-repo-check -m gpt-test -c model_context_window=872000 -c model_reasoning_effort="),
             "{script}"
         );
         let run = &spawn.show(&launched.name).unwrap().runs[0];

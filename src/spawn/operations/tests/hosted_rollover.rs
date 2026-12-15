@@ -667,7 +667,17 @@ fn auth_error_excludes_failed_provider_even_when_its_quota_headroom_is_highest()
     record_fresh_quota(&f, PROVIDER_CLAUDE, 10.0);
     record_fresh_quota(&f, PROVIDER_CODEX, 60.0);
 
-    let mut request = f.request("A Claude zooid whose auth expired while quota is high.");
+    std::fs::write(
+        f.directory.path().join("codex-models.json"),
+        r#"{"models":[{"slug":"gpt-test","context_window":272000,"effective_context_window_percent":95}]}"#,
+    )
+    .unwrap();
+    let mut request = covered(
+        &f,
+        "A Claude zooid whose auth expired while quota is high.",
+        75.0,
+        Some(1_000_000),
+    );
     request.provider = Provider::Claude;
     let first = f.spawn.run(&request).unwrap();
     let session = claude_session_in_script(&f, &first).unwrap();
@@ -685,6 +695,10 @@ fn auth_error_excludes_failed_provider_even_when_its_quota_headroom_is_highest()
         Provider::Codex,
         "must exclude the failed provider even when its quota reading is highest"
     );
+    let cover = second.cover.unwrap();
+    assert_eq!(cover.percent, 75.0);
+    assert_eq!(cover.window, Some(258_400));
+    assert!(cover.window_source.contains("codex model catalog"));
 }
 
 /// JP, 14 Dec 2026 (goal e0473dcb): accounts are a flat list. A codex run

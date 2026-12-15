@@ -462,29 +462,33 @@ fn codex_rejected_steer_on_context_over_turn_returns_to_prepared_before_closing(
 #[test]
 fn codex_wake_uses_the_assembled_character_limit() {
     // The limit counts Unicode characters, including the surrounding prompt.
-    let preamble = crate::spawn::preamble("codex-wake", "agent-cc", false, true, false, None);
-    let base = crate::spawn::assemble_prompt("STUB-WAKE about Reading.", &preamble, "Reading.");
-    for (count, inline) in [(1_048_576, true), (1_048_577, false)] {
-        let fixed = "🌌".repeat(count - base.chars().count());
-        let f = fixture();
-        let spawn = f
-            .relaunch(|launch| launch.parent_owned = true)
-            .with_renderer(Arc::new(StubRenderer {
-                fixed: fixed.clone(),
-                ..Default::default()
-            }));
-        let mut request = named(&f, "Reading.", "codex-wake", true);
-        request.provider = Provider::Codex;
-        let launched = spawn.run(&request).unwrap();
-        assert!(launched.child.as_ref().unwrap().fed);
-        let first = std::fs::read_to_string(launched.report.with_extension("prompt")).unwrap();
-        let run = &f.spawn.show("codex-wake").unwrap().runs[0];
-        assert_eq!(run.prompt, [crate::spawn::text_handle(&first)]);
-        if inline {
-            assert_eq!(first.chars().count(), count);
-            assert!(first.contains(&fixed));
+    for parent_owned in [true, false] {
+        let preamble =
+            crate::spawn::preamble("codex-wake", "agent-cc", false, parent_owned, false, None);
+        let base = crate::spawn::assemble_prompt("STUB-WAKE about Reading.", &preamble, "Reading.");
+        for (count, inline) in [(1_048_576, true), (1_048_577, false)] {
+            let fixed = "🌌".repeat(count - base.chars().count());
+            let f = fixture();
+            let spawn = f
+                .relaunch(|launch| launch.parent_owned = parent_owned)
+                .with_renderer(Arc::new(StubRenderer {
+                    fixed: fixed.clone(),
+                    ..Default::default()
+                }));
+            let mut request = named(&f, "Reading.", "codex-wake", true);
+            request.provider = Provider::Codex;
+            let launched = spawn.run(&request).unwrap();
+            assert_eq!(launched.child.as_ref().is_some_and(|c| c.fed), parent_owned);
+            let first = std::fs::read_to_string(launched.report.with_extension("prompt")).unwrap();
+            let run = &f.spawn.show("codex-wake").unwrap().runs[0];
+            assert_eq!(run.prompt, [crate::spawn::text_handle(&first)]);
+            if inline {
+                assert_eq!(first.chars().count(), count);
+                assert!(first.contains(&fixed));
+            }
+            assert!(first.chars().count() <= 1_048_576);
+            assert_eq!(run.wake.is_empty(), inline);
+            assert_eq!(spawn.launch.wake_dir(&launched.name).exists(), !inline);
         }
-        assert_eq!(run.wake.is_empty(), inline);
-        assert_eq!(spawn.launch.wake_dir(&launched.name).exists(), !inline);
     }
 }
