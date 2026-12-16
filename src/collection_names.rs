@@ -780,6 +780,26 @@ where
     )
 }
 
+/// Check an explicit publication route on a frozen observation. An active
+/// typed writer never borrows the historical identity for WRITE.
+pub fn open_workspace_write_as<S>(
+    snapshot: &S,
+    node: &crate::storage::NodeId,
+    handle: CollectionHandle,
+) -> anyhow::Result<Collection<SimpleArchive>>
+where
+    S: StoreSnapshot + BlobStoreGet + CapabilityProofRead + triblespace::core::repo::KeyedProofRead,
+{
+    match node {
+        crate::storage::NodeId::Legacy(key) => open_workspace_write_in(snapshot, *key, handle),
+        crate::storage::NodeId::Keyed { public, .. } => {
+            let collection = open_workspace_in(snapshot, handle)?;
+            crate::storage::decide_keyed_write_for(snapshot, collection, public.get_handle())?;
+            Ok(collection)
+        }
+    }
+}
+
 pub fn open_workspace_write_in<S>(
     snapshot: &S,
     subject: VerifyingKey,

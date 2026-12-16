@@ -123,6 +123,7 @@ pub use triblespace::core::repo::async_store::AcquiringReader;
 mod authored;
 mod borrowed;
 mod shared_pile;
+pub(crate) use authored::decide_keyed_write_for;
 pub use authored::{Author, Authored, Commit, Host, KeyedNode, KeyedWriteRefused, NodeId, NodeKey};
 #[cfg(test)]
 pub(crate) use borrowed::registration_test;

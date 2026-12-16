@@ -402,6 +402,38 @@ impl Authored<'_> {
     }
 }
 
+/// Decide exact WRITE on frozen evidence, without adding any missing key blobs.
+pub(crate) fn decide_keyed_write_for<R: triblespace::core::repo::BlobStoreGet + KeyedProofRead>(
+    snapshot: &R,
+    collection: Collection<SimpleArchive>,
+    author: Principal,
+) -> Result<()> {
+    let proofs = snapshot
+        .keyed_proofs(CapabilityResource::from(collection.handle()))
+        .map_err(|error| anyhow!("read the collection's keyed proofs: {error:?}"))?;
+    match decide_keyed_writer(snapshot, collection.handle(), author, &proofs) {
+        QuorumOutcome::Met => {}
+        QuorumOutcome::Unmet => {
+            return Err(KeyedWriteRefused {
+                collection: collection.handle(),
+                author,
+                missing: Vec::new(),
+            }
+            .into());
+        }
+        QuorumOutcome::Undefined(missing) => {
+            return Err(KeyedWriteRefused {
+                collection: collection.handle(),
+                author,
+                missing,
+            }
+            .into());
+        }
+    }
+
+    Ok(())
+}
+
 impl<S> Authored<'_, S>
 where
     S: triblespace::core::repo::Store + KeyedCommitStoreExt,
@@ -422,30 +454,7 @@ where
             .store
             .snapshot()
             .context("freeze keyed WRITE evidence")?;
-        let proofs = snapshot
-            .keyed_proofs(CapabilityResource::from(collection.handle()))
-            .map_err(|error| anyhow!("read the collection's keyed proofs: {error:?}"))?;
-        match decide_keyed_writer(&snapshot, collection.handle(), node.handle(), &proofs) {
-            QuorumOutcome::Met => {}
-            QuorumOutcome::Unmet => {
-                return Err(KeyedWriteRefused {
-                    collection: collection.handle(),
-                    author: node.handle(),
-                    missing: Vec::new(),
-                }
-                .into())
-            }
-            QuorumOutcome::Undefined(missing) => {
-                return Err(KeyedWriteRefused {
-                    collection: collection.handle(),
-                    author: node.handle(),
-                    missing,
-                }
-                .into())
-            }
-        }
-
-        Ok(())
+        decide_keyed_write_for(&snapshot, collection, node.handle())
     }
 
     /// Sign `fragment` into `collection` as the node.
@@ -645,7 +654,7 @@ where
     }
 
     /// Keep individual view failures for callers diagnosing an incomplete read.
-    pub(crate) async fn ensure_downstream_report(
+    pub async fn ensure_downstream_report(
         &mut self,
         collection: Collection<SimpleArchive>,
     ) -> Result<Vec<String>> {
