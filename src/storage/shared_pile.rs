@@ -14,7 +14,7 @@ use triblespace::core::{
     budget::{Budget, Progress},
     capability::{CapabilityProof, keyed::KeyedCapabilityProof},
     collection::{
-        CollectionHandle, CollectionRecord, KeyedCommit,
+        CollectionHandle, CollectionRecord, KeyedFoundation,
         held::{HeldStore, HeldWork},
         store::CollectionStore,
     },
@@ -232,14 +232,14 @@ impl KeyedProofStore for SharedPile {
 impl KeyedCommitStore for SharedPile {
     type KeyedCommitInsertError = <Pile as KeyedCommitStore>::KeyedCommitInsertError;
 
-    fn insert_keyed_commit(
+    fn insert_keyed_foundation(
         &mut self,
-        commit: &KeyedCommit,
+        claim: &KeyedFoundation,
     ) -> Result<(), Self::KeyedCommitInsertError> {
         self.0
             .lock()
             .expect("shared pile mutex poisoned")
-            .insert_keyed_commit(commit)
+            .insert_keyed_foundation(claim)
     }
 }
 
@@ -358,6 +358,32 @@ mod tests {
         metadata,
     };
     use triblespace::prelude::*;
+
+    #[test]
+    fn shared_pile_retains_the_exact_signed_derived_leaf_once() {
+        use triblespace::core::collection::{KeyedDerive, SourceLocator};
+        use triblespace::core::repo::KeyedCommitRead;
+
+        let path = tempfile::NamedTempFile::new().unwrap();
+        let mut shared = SharedPile::new(Pile::open(path.path()).unwrap());
+        let signer = Signer::ml_dsa_44_from_seed(&[81; 32]).unwrap();
+        let target = Inline::new([82; 32]);
+        let (derive, _, _) = KeyedDerive::sign(
+            &signer,
+            target,
+            SourceLocator::of([83; 32]),
+            Inline::new([84; 32]),
+        )
+        .unwrap();
+        let claim = KeyedFoundation::Derive(derive);
+        shared.insert_keyed_foundation(&claim).unwrap();
+        shared.insert_keyed_foundation(&claim).unwrap();
+        let view = shared.snapshot().unwrap();
+        assert_eq!(view.keyed_foundations(target).unwrap(), [claim]);
+        assert!(view.keyed_commits(target).unwrap().is_empty());
+        drop(view);
+        shared.close().unwrap();
+    }
 
     #[test]
     fn shared_pile_close_refuses_while_second_handle_is_still_live() {
