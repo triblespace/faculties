@@ -95,10 +95,8 @@ impl CheckedWorkspace {
 pub(crate) struct BorrowedStore {
     storage: Storage,
     checked: Option<CheckedWorkspace>,
-    /// The node every borrow runs as, and its compatibility signer (goal
-    /// 5924d7ad), read once at [`Self::open`].
+    /// The node every borrow runs as, read once at [`Self::open`].
     host: Host,
-    signer: SigningKey,
     control: AcquiringReadControl,
     prepared: Arc<AtomicBool>,
     runtime: Arc<tokio::runtime::Runtime>,
@@ -138,20 +136,14 @@ impl BorrowedStore {
         storage: Storage,
         control: AcquiringReadControl,
         prepared: Arc<AtomicBool>,
-    ) -> Result<(Self, SigningKey, Arc<tokio::runtime::Runtime>)> {
+    ) -> Result<(Self, NodeKey, Arc<tokio::runtime::Runtime>)> {
         let mut checked = None;
         // The signer is read once here and held: every later borrow uses it.
         let key = storage.node_key()?;
         let host = key.id().host();
-        let signer = storage.compat_signer(&key)?;
-        let remote = borrow(
-            &storage,
-            &mut checked,
-            host,
-            &signer,
-            &control,
-            |store, _, _| Ok(store.acquires_remotely()),
-        )?;
+        let remote = borrow(&storage, &mut checked, host, &control, |store| {
+            Ok(store.acquires_remotely())
+        })?;
         // Each borrowed observer drives its own current-thread Tokio runtime so
         // concurrent daemons, `orient next`, and `present()` sharing one
         // `Storage` never serialize or deadlock on `Session`'s reactor.
@@ -161,7 +153,6 @@ impl BorrowedStore {
                 storage,
                 checked,
                 host,
-                signer: signer.clone(),
                 control,
                 prepared,
                 runtime: runtime.clone(),
@@ -171,7 +162,7 @@ impl BorrowedStore {
                 #[cfg(test)]
                 cancel_in: None,
             },
-            signer,
+            key,
             runtime,
         ))
     }
@@ -199,9 +190,8 @@ impl BorrowedStore {
             &self.storage,
             &mut self.checked,
             self.host,
-            &self.signer,
             &control,
-            |store, _, _| operation(store),
+            operation,
         )
     }
 }
@@ -210,19 +200,16 @@ fn borrow<T>(
     storage: &Storage,
     checked: &mut Option<CheckedWorkspace>,
     host: Host,
-    signer: &SigningKey,
     control: &AcquiringReadControl,
-    operation: impl FnOnce(&mut FacultyStore, &SigningKey, &Arc<tokio::runtime::Runtime>) -> Result<T>,
+    operation: impl FnOnce(&mut FacultyStore) -> Result<T>,
 ) -> Result<T> {
     let mut operation = Some(operation);
     loop {
         control.check()?;
-        if let Some(value) =
-            storage.try_with_workspace(checked, host, signer, |store, signer, runtime| {
-                control.check()?;
-                operation.take().expect("a borrow executes at most once")(store, signer, runtime)
-            })?
-        {
+        if let Some(value) = storage.try_with_workspace(checked, host, |store, _| {
+            control.check()?;
+            operation.take().expect("a borrow executes at most once")(store)
+        })? {
             return Ok(value);
         }
         // Called only by the owned blocking worker. A busy shared owner does
@@ -258,6 +245,21 @@ impl CollectionStore for BorrowedStore {
     type InsertError = BorrowError;
     fn insert(&mut self, record: CollectionRecord) -> std::result::Result<(), BorrowError> {
         self.local(|store| Ok(CollectionStore::insert(store, record)?))
+            .map_err(BorrowError)
+    }
+}
+
+impl triblespace::core::repo::KeyedAttachStore for BorrowedStore {
+    type KeyedAttachError = BorrowError;
+
+    fn attach_keyed(
+        &mut self,
+        signer: &Signer,
+        attached: CollectionHandle,
+        node: triblespace::core::collection::CollectionData,
+        attachment: triblespace::core::collection::CollectionData,
+    ) -> std::result::Result<triblespace::core::collection::KeyedAttach, BorrowError> {
+        self.local(|store| Ok(store.attach_keyed(signer, attached, node, attachment)?))
             .map_err(BorrowError)
     }
 }
@@ -300,9 +302,8 @@ impl AsyncBlobStoreAcquire for BorrowedStore {
             &self.storage,
             &mut checked,
             self.host,
-            &self.signer,
             &self.control(),
-            |store, _, _| Ok(store.explain_miss(handle)),
+            |store| Ok(store.explain_miss(handle)),
         )
         .ok()
         .flatten()

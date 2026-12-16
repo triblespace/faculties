@@ -400,7 +400,7 @@ where
     S: triblespace::core::repo::Store + KeyedCommitStoreExt,
     S::Snapshot: KeyedProofRead,
 {
-    fn check_keyed_write(
+    pub(crate) fn check_keyed_write(
         &mut self,
         collection: Collection<SimpleArchive>,
         node: &KeyedNode,
@@ -591,7 +591,13 @@ where
     }
 }
 
-impl Authored<'_> {
+impl<S> Authored<'_, S>
+where
+    S: triblespace::core::repo::Store
+        + triblespace::core::repo::async_store::AsyncBlobStoreAcquire
+        + triblespace::core::repo::KeyedAttachStore
+        + Send,
+{
     /// Ensure `collection`'s downstream views after a write, as the node.
     /// Keyed: Succinct, Rank9 and existing BM25 indexes by keyed ATTACH. Any other attached
     /// or derived view is reported not maintained, never signed with a

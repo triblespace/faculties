@@ -252,9 +252,11 @@ impl Orient {
         record_presented: bool,
         out: &mut Out<'_>,
     ) -> Result<()> {
-        self.storage.with_store(|pile, signer, runtime| {
+        self.storage.with_authored(|writer, runtime| {
+            let signer = writer.key();
             // Quota acquires through the runtime, so it is read before entering it.
-            let quota = quota_section(&self.storage, pile, signer, runtime);
+            let quota = quota_section(&self.storage, writer, runtime);
+            let pile = writer.store();
             runtime.block_on(cmd_show(
                 &self.storage,
                 pile,
@@ -298,7 +300,9 @@ impl Orient {
         record_presented: bool,
         out: &mut Out<'_>,
     ) -> Result<()> {
-        self.storage.with_store(|pile, signer, runtime| {
+        self.storage.with_authored(|writer, runtime| {
+            let signer = writer.key();
+            let pile = writer.store();
             runtime.block_on(cmd_wake(
                 &self.storage,
                 pile,
@@ -388,7 +392,9 @@ impl Orient {
     }
     /// `orient goals`: the Goals and Horizons sections of the wake, alone.
     pub fn goals(&self, doing_limit: usize, todo_limit: usize, out: &mut Out<'_>) -> Result<()> {
-        self.storage.with_store(|pile, signer, runtime| {
+        self.storage.with_authored(|writer, runtime| {
+            let signer = writer.key();
+            let pile = writer.store();
             runtime.block_on(cmd_goals(
                 &self.storage,
                 pile,
@@ -400,7 +406,9 @@ impl Orient {
         })
     }
     pub fn poll(&self, persona: &str, peek: bool, out: &mut Out<'_>) -> Result<()> {
-        self.storage.with_store(|pile, signer, runtime| {
+        self.storage.with_authored(|writer, runtime| {
+            let signer = writer.key();
+            let pile = writer.store();
             runtime.block_on(cmd_poll(
                 &self.storage,
                 pile,
@@ -425,7 +433,9 @@ impl Orient {
         out: &mut Out<'_>,
         claim: &mut dyn FnMut(&PresentationClaim) -> Result<()>,
     ) -> Result<()> {
-        self.storage.with_store(|pile, signer, runtime| {
+        self.storage.with_authored(|writer, runtime| {
+            let signer = writer.key();
+            let pile = writer.store();
             runtime.block_on(cmd_poll_claimed(
                 &self.storage,
                 pile,
@@ -482,12 +492,16 @@ impl Orient {
     /// behind one signing key never consume each other's news. `None` while
     /// a source is still being prepared or the persona is not known yet.
     pub fn attention(&self, persona: &str) -> Result<Option<Vec<AttentionItem>>> {
-        self.storage.with_store(|pile, signer, runtime| {
+        self.storage.with_authored(|writer, runtime| {
+            let signer = writer.key();
+            let pile = writer.store();
             runtime.block_on(cmd_attention(&self.storage, pile, signer, persona))
         })
     }
     pub fn baseline(&self, persona: &str) -> Result<BaselineReceipt> {
-        self.storage.with_store(|pile, signer, runtime| {
+        self.storage.with_authored(|writer, runtime| {
+            let signer = writer.key();
+            let pile = writer.store();
             runtime.block_on(cmd_baseline(
                 &self.storage,
                 pile,
@@ -502,7 +516,9 @@ impl Orient {
     /// the selected receipt source (signer-private for CLI storage). It never
     /// baselines unseen events. Workspaces must configure both receipt roles.
     pub fn import_receipts(&self, legacy_persona: &str) -> Result<usize> {
-        self.storage.with_store(|pile, signer, runtime| {
+        self.storage.with_authored(|writer, runtime| {
+            let signer = writer.key();
+            let pile = writer.store();
             runtime.block_on(receipt_import::import(
                 &self.storage,
                 pile,
@@ -514,7 +530,9 @@ impl Orient {
     /// One-shot wait. It returns after the first complete news report or timeout.
     /// No permanent process or competing observer is started by constructing Orient.
     pub fn wait(&self, persona: &str, options: &WaitOptions, out: &mut Out<'_>) -> Result<()> {
-        self.storage.with_store(|pile, signer, runtime| {
+        self.storage.with_authored(|writer, runtime| {
+            let signer = writer.key();
+            let pile = writer.store();
             runtime.block_on(cmd_wait(
                 &self.storage,
                 pile,
@@ -644,7 +662,9 @@ impl Orient {
         if let Some(id) = Id::from_hex(selector.trim()) {
             return Ok(id);
         }
-        self.storage.with_store(|pile, signer, runtime| {
+        self.storage.with_authored(|writer, runtime| {
+            let signer = writer.key();
+            let pile = writer.store();
             runtime.block_on(async {
                 let relations = OrientSource::open(
                     &self.storage,
@@ -667,7 +687,7 @@ impl Orient {
     }
 }
 
-use crate::collection_names::{open_configured, open_exact_in, open_workspace_read_in};
+use crate::collection_names::{open_configured, open_exact_in, open_workspace_read_as};
 use crate::memory_cover::{render_cover_report, CoverOpts};
 use crate::out::Out;
 use crate::schemas::archive::archive;
@@ -703,6 +723,7 @@ use crate::storage::FacultySnapshot;
 #[cfg(test)]
 use crate::storage::{open_store, open_store_as, runtime};
 use crate::storage::{read, FactArchive, FacultyAccess, FacultyStore, Storage};
+use crate::storage::{Authored, NodeKey};
 use crate::{
     clock, discord as discord_model, goals, habits, knowledge as knowledge_model,
     mail as mail_model, message, orient as orient_model, relations, teams as teams_model,
@@ -1130,24 +1151,29 @@ impl OrientSource {
     async fn open(
         routing: &Storage,
         pile: &mut impl FacultyAccess,
-        signer: &SigningKey,
+        signer: &NodeKey,
         scope: Id,
         label: &'static str,
     ) -> Result<Self> {
-        let authority = signer.verifying_key();
+        let node = signer.id();
         let explicit = routing.collection_routes().is_some();
         let source = if let Some(handle) = routing.collection_handle(scope)? {
             let snapshot = pile.snapshot()?;
             read(pile, &snapshot, |reader| {
                 if explicit {
-                    open_workspace_read_in(reader, authority, handle)
+                    open_workspace_read_as(reader, &node, handle)
                 } else {
                     open_exact_in(reader, scope, handle)
                 }
             })
             .await?
         } else {
-            open_configured(pile, scope, authority)?
+            match signer {
+                NodeKey::Legacy(key) => open_configured(pile, scope, key.verifying_key())?,
+                NodeKey::Keyed(key) => {
+                    Storage::register_keyed_private(pile, scope, key.public_key())?
+                }
+            }
         };
         Self::register(pile, source, label)
     }
@@ -1241,7 +1267,7 @@ impl ReceiptSource {
     async fn open(
         routing: &Storage,
         pile: &mut impl FacultyAccess,
-        signer: &SigningKey,
+        signer: &NodeKey,
     ) -> Result<Self> {
         if routing.collection_routes().is_none() {
             return Self::register(pile, signer);
@@ -1263,12 +1289,18 @@ impl ReceiptSource {
 
     /// The standalone CLI retains its signer-owned receipt collection.
     /// Explicit workspaces reach their exact receipt root through `open`.
-    fn register<S: CollectionStoreExt>(pile: &mut S, signer: &SigningKey) -> Result<Self> {
-        let policy = crate::collection_names::private_policy(signer.verifying_key());
-        let source = pile.collection(
-            crate::schemas::orient::RECEIPT_COLLECTION_NAME,
-            policy.clone(),
-        )?;
+    fn register<S: CollectionStoreExt>(pile: &mut S, signer: &NodeKey) -> Result<Self> {
+        let source = match signer {
+            NodeKey::Legacy(key) => pile.collection(
+                crate::schemas::orient::RECEIPT_COLLECTION_NAME,
+                crate::collection_names::private_policy(key.verifying_key()),
+            )?,
+            NodeKey::Keyed(key) => Storage::register_keyed_private(
+                pile,
+                crate::schemas::orient::RECEIPTS_SCOPE_ID,
+                key.public_key(),
+            )?,
+        };
         let succinct = pile.attach(source, simple_to_succinct())?;
         let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
         Ok(Self {
@@ -1366,7 +1398,7 @@ impl OrientSources {
     async fn open(
         routing: &Storage,
         pile: &mut impl FacultyAccess,
-        signer: &SigningKey,
+        signer: &NodeKey,
         habits: impl Into<HabitSelection>,
     ) -> Result<Self> {
         let messages =
@@ -1868,6 +1900,11 @@ fn topic_in(
                     control.clone(),
                     std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 )?;
+                // The resident WeMM request path still requires a legacy writer.
+                // Never ask it to publish using a retired key.
+                let NodeKey::Legacy(signer) = signer else {
+                    bail!("keyed WeMM requests are not available");
+                };
                 crate::wemm::score_wake(storage, &mut store, &signer, &runtime, about, &mut tint)
             })
         }));
@@ -1937,7 +1974,7 @@ impl GoalsSources {
     async fn prepare(
         routing: &Storage,
         store: &mut impl FacultyAccess,
-        signer: &SigningKey,
+        signer: &NodeKey,
     ) -> Result<Self> {
         let facts = OrientSource::open(routing, store, signer, GOALS_SCOPE_ID, "Goals").await?;
         // Stored views only: Goals writers and the host's maintainer keep them.
@@ -4961,22 +4998,30 @@ fn load_attention_view(query: &OrientQuery<'_>, persona_id: Id) -> Result<Attent
 
 fn presentation_collection_for_write(
     pile: &mut impl FacultyAccess,
-    signer: &SigningKey,
+    signer: &NodeKey,
     collection: Collection<SimpleArchive>,
 ) -> Result<Collection<SimpleArchive>> {
     // Retain the root selected for this observation; never re-resolve a
     // private default at the point of presentation.
-    require_presentation_write(&pile.snapshot()?, collection, signer)?;
+    require_presentation_write(pile, collection, signer)?;
     Ok(collection)
 }
 
 fn require_presentation_write(
-    snapshot: &FacultySnapshot,
+    pile: &mut impl FacultyAccess,
     collection: Collection<SimpleArchive>,
-    signer: &SigningKey,
+    signer: &NodeKey,
 ) -> Result<()> {
+    let key = match signer {
+        NodeKey::Legacy(key) => key,
+        NodeKey::Keyed(node) => {
+            return pile.with_local(|local| {
+                Authored::new(local, signer).check_keyed_write(collection, node)
+            })
+        }
+    };
     if !collection
-        .writer_is_admitted(snapshot, signer.verifying_key())
+        .writer_is_admitted(&pile.snapshot()?, key.verifying_key())
         .context("check Orient presentation WRITE admission")?
     {
         bail!("Orient presentation collection requires WRITE to record Presented receipts");
@@ -4986,7 +5031,7 @@ fn require_presentation_write(
 
 fn save_presentations(
     pile: &mut impl FacultyAccess,
-    signer: &SigningKey,
+    signer: &NodeKey,
     collection: Collection<SimpleArchive>,
     recipient: Id,
     events: impl IntoIterator<Item = Id>,
@@ -5014,17 +5059,18 @@ fn save_presentations(
 /// ([`crate::storage::ensure_downstream`]); that host's maintainer does.
 pub(super) fn commit_ensured(
     pile: &mut impl FacultyAccess,
-    signer: &SigningKey,
+    signer: &NodeKey,
     collection: Collection<SimpleArchive>,
     fragment: Fragment,
     what: &str,
 ) -> Result<()> {
     pile.with_local(|local| {
-        local
-            .commit(collection, signer, fragment)
-            .map_err(|error| anyhow!("commit {what}: {error}"))?;
-        pollster::block_on(crate::storage::ensure_downstream(local, collection, signer))
-            .map(drop)
+        let mut writer = Authored::new(local, signer);
+        writer
+            .commit(collection, fragment)
+            .with_context(|| format!("commit {what}"))?;
+        writer
+            .ensure_downstream(collection)
             .with_context(|| format!("{what} committed, but ensuring its derived views failed"))
     })
 }
@@ -5032,7 +5078,7 @@ pub(super) fn commit_ensured(
 async fn cmd_baseline(
     routing: &Storage,
     pile: &mut impl FacultyAccess,
-    signer: &SigningKey,
+    signer: &NodeKey,
     persona: Option<&str>,
     health_max_age: Duration,
     service_events_collection: Option<CollectionHandle>,
@@ -5081,7 +5127,7 @@ async fn cmd_baseline(
 async fn cmd_show(
     routing: &Storage,
     pile: &mut impl FacultyAccess,
-    signer: &SigningKey,
+    signer: &NodeKey,
     place: &habits::ConditionPlace,
     persona: Option<&str>,
     message_limit: usize,
@@ -5214,16 +5260,15 @@ async fn cmd_show(
 /// a failed read is one line rather than a failed overview.
 fn quota_section(
     routing: &Storage,
-    pile: &mut impl FacultyAccess,
-    signer: &SigningKey,
+    writer: &mut Authored<'_>,
     runtime: &std::sync::Arc<tokio::runtime::Runtime>,
 ) -> String {
     if !matches!(routing.collection_handle(QUOTA_SCOPE_ID), Ok(Some(_))) {
         return String::new();
     }
-    match clock::tai_nanoseconds_now()
-        .and_then(|now| crate::quota::operations::observe_at(routing, pile, signer, runtime, now))
-    {
+    match clock::tai_nanoseconds_now().and_then(|now| {
+        crate::quota::operations::Quota::with_storage(routing.clone()).show_in(writer, runtime, now)
+    }) {
         Ok(view) => crate::quota::render::section(&view),
         Err(error) => format!("Quota:\n- (unreadable: {error:#})\n"),
     }
@@ -5773,7 +5818,7 @@ fn prepare_news_once(query: &OrientQuery<'_>, persona_id: Id) -> Result<News> {
 /// events it just displayed, so a rearmed watcher does not display them again.
 fn commit_habit_receipts(
     pile: &mut impl FacultyAccess,
-    signer: &SigningKey,
+    signer: &NodeKey,
     collection: Collection<SimpleArchive>,
     recipient: Id,
     due: &[(Id, i64)],
@@ -5828,14 +5873,14 @@ impl<'a> HabitPrefix<'a> {
 
 async fn apply_prepared_news<S: FacultyAccess>(
     pile: &mut S,
-    signer: &SigningKey,
+    signer: &NodeKey,
     collection: Collection<SimpleArchive>,
     peek: bool,
     prepared: &News,
     prefix: &str,
     form: NewsForm,
     output: &mut Out<'_>,
-    on_delivery: &mut dyn FnMut(&mut S, &SigningKey, super::delivery::DeliveryNotice),
+    on_delivery: &mut dyn FnMut(&mut S, &NodeKey, super::delivery::DeliveryNotice),
 ) -> Result<()> {
     apply_prepared_news_claimed(
         pile,
@@ -5868,14 +5913,14 @@ async fn apply_prepared_news<S: FacultyAccess>(
 #[allow(clippy::too_many_arguments)]
 async fn apply_prepared_news_claimed<S: FacultyAccess>(
     pile: &mut S,
-    signer: &SigningKey,
+    signer: &NodeKey,
     collection: Collection<SimpleArchive>,
     peek: bool,
     prepared: &News,
     habits: HabitPrefix<'_>,
     form: NewsForm,
     output: &mut Out<'_>,
-    on_delivery: &mut dyn FnMut(&mut S, &SigningKey, super::delivery::DeliveryNotice),
+    on_delivery: &mut dyn FnMut(&mut S, &NodeKey, super::delivery::DeliveryNotice),
     mut on_claim: Option<&mut dyn FnMut(&PresentationClaim) -> Result<()>>,
     host_records: bool,
 ) -> Result<()> {
@@ -5968,7 +6013,7 @@ async fn apply_prepared_news_claimed<S: FacultyAccess>(
 async fn cmd_poll(
     routing: &Storage,
     pile: &mut impl FacultyAccess,
-    signer: &SigningKey,
+    signer: &NodeKey,
     persona: Option<&str>,
     peek: bool,
     health_max_age: Duration,
@@ -5993,7 +6038,7 @@ async fn cmd_poll(
 async fn cmd_poll_claimed(
     routing: &Storage,
     pile: &mut impl FacultyAccess,
-    signer: &SigningKey,
+    signer: &NodeKey,
     persona: Option<&str>,
     peek: bool,
     health_max_age: Duration,
@@ -6086,7 +6131,7 @@ pub struct AttentionItem {
 async fn cmd_attention(
     routing: &Storage,
     pile: &mut impl FacultyAccess,
-    signer: &SigningKey,
+    signer: &NodeKey,
     input: &str,
 ) -> Result<Option<Vec<AttentionItem>>> {
     let sources = OrientSources::open(routing, pile, signer, false).await?;
@@ -6640,7 +6685,7 @@ async fn wait_timeout_deadline(timeout_at: Option<tokio::time::Instant>) {
 async fn cmd_wait(
     routing: &Storage,
     pile: &mut impl FacultyAccess,
-    signer: &SigningKey,
+    signer: &NodeKey,
     place: &habits::ConditionPlace,
     persona: Option<&str>,
     options: &WaitOptions,
@@ -6671,7 +6716,7 @@ async fn cmd_wait(
 async fn cmd_observe(
     routing: &Storage,
     pile: &mut impl FacultyAccess,
-    signer: &SigningKey,
+    signer: &NodeKey,
     place: &habits::ConditionPlace,
     persona: Option<&str>,
     options: &WaitOptions,
@@ -6710,7 +6755,7 @@ async fn cmd_observe(
 async fn observe_wait(
     routing: &Storage,
     pile: &mut impl FacultyAccess,
-    signer: &SigningKey,
+    signer: &NodeKey,
     place: &habits::ConditionPlace,
     persona: Option<&str>,
     options: &WaitOptions,
@@ -7713,13 +7758,38 @@ struct WakeSelection {
     presented: Option<(Collection<SimpleArchive>, Id, Vec<Id>)>,
 }
 
+async fn maintain_wake_source(
+    source: &OrientSource,
+    store: &mut (impl FacultyAccess + triblespace::core::repo::KeyedAttachStore),
+    signer: &NodeKey,
+) -> Result<()> {
+    match signer {
+        NodeKey::Legacy(key) => source.maintain(store, key).await,
+        NodeKey::Keyed(key) => {
+            // Rank9 depends on this same foundation's Succinct image.
+            crate::storage::tolerate_own_lag(
+                store
+                    .ensure_attached_keyed(source.succinct, key.signer())
+                    .await,
+            )
+            .with_context(|| format!("maintain {} Succinct collection", source.label))?;
+            crate::storage::tolerate_own_lag(
+                store
+                    .ensure_attached_keyed(source.rank9, key.signer())
+                    .await,
+            )
+            .with_context(|| format!("maintain {} Rank9 collection", source.label))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn wake_selection(
     routing: &Storage,
-    storage: &mut impl FacultyAccess,
-    signer: &SigningKey,
+    storage: &mut (impl FacultyAccess + triblespace::core::repo::KeyedAttachStore),
+    signer: &NodeKey,
     persona: Option<&str>,
-    mut cover_opts: CoverOpts,
+    cover_opts: CoverOpts,
     tint: Option<&WakeTint>,
     doing_limit: usize,
     todo_limit: usize,
@@ -7743,7 +7813,7 @@ async fn wake_selection(
         !cue.is_empty() && cover_opts.budget_chars > knowledge_model::recall::HEADING.len() * 2
     });
     let topic_wanted = topic.is_some();
-    memory_collection.maintain(storage, signer).await?;
+    maintain_wake_source(&memory_collection, storage, signer).await?;
     // A worker can recall its journal in a workspace without a Knowledge role.
     // When a role is present its exact READ admission still applies.
     let knowledge_omitted = cover_opts.about.is_some()
@@ -7757,15 +7827,24 @@ async fn wake_selection(
             OrientSource::open(routing, storage, signer, KNOWLEDGE_SCOPE_ID, "Knowledge").await?;
         let latest = knowledge_model::latest_for_source(storage, knowledge.source)
             .context("register Knowledge supersession index")?;
-        knowledge.maintain(storage, signer).await?;
-        crate::storage::tolerate_own_lag(storage.maintain_attached(latest, signer).await)
-            .context("maintain Knowledge supersession index")?;
+        maintain_wake_source(&knowledge, storage, signer).await?;
+        crate::storage::tolerate_own_lag(match signer {
+            NodeKey::Legacy(key) => storage.maintain_attached(latest, key).await,
+            NodeKey::Keyed(key) => storage.ensure_attached_keyed(latest, key.signer()).await,
+        })
+        .context("maintain Knowledge supersession index")?;
         // Explicit bounded upkeep publishes before the shared wake snapshot.
         // A failed or non-host upkeep never contributes ephemeral index data.
         let index = if topic.is_some() {
             Some(
                 async {
                     let target = knowledge_model::recall::topic_index(storage, knowledge.source)?;
+                    // Deferred, byte-bounded BM25 publication in core accepts
+                    // legacy keys only. Keep the budget intact and use the host's
+                    // stored index on keyed nodes. Residuals are reported below.
+                    let NodeKey::Legacy(signer) = signer else {
+                        return Ok(target);
+                    };
                     let selected = storage.snapshot()?;
                     let writer = signer.clone();
                     let runtime = tokio::runtime::Handle::current();
@@ -7849,7 +7928,7 @@ async fn wake_selection(
                     unread_order,
                 ));
             }
-            // Only stored ATTACHes from the explicit upkeep above are queried.
+            // Query only stored ATTACHes, including those from host upkeep.
             let topic_read = topic_index.map(|target| -> Result<_> {
                 let selected = reader.attached_acquiring(target?)?;
                 let index = selected.view::<knowledge_model::recall::TopicIndex>()?;
@@ -7877,6 +7956,10 @@ async fn wake_selection(
     if knowledge_omitted {
         diagnostics
             .push("Knowledge recall unavailable: this workspace has no Knowledge role".to_owned());
+    }
+    if topic_wanted && !knowledge_omitted && matches!(signer, NodeKey::Keyed(_)) {
+        diagnostics
+            .push("Knowledge topic index: using stored attachments on this keyed node".into());
     }
     let semantic = tint.and_then(|t| t.knowledge_contents.as_deref());
     let lexical = match (topic, topic_read) {
@@ -8055,7 +8138,7 @@ async fn wake_selection(
 async fn cmd_wake(
     routing: &Storage,
     storage: &mut FacultyStore,
-    signer: &SigningKey,
+    signer: &NodeKey,
     persona: Option<&str>,
     options: &WakeOptions,
     record_presented: bool,
@@ -8308,8 +8391,8 @@ fn serialize_wake_pair(pair: &WakePair) -> serde_json::Value {
 /// neither the pairs nor stdout.
 async fn cmd_wake_pairs(
     routing: &Storage,
-    storage: &mut impl FacultyAccess,
-    signer: &SigningKey,
+    storage: &mut (impl FacultyAccess + triblespace::core::repo::KeyedAttachStore),
+    signer: &NodeKey,
     options: &WakePairsOptions,
     tint: Option<&WakeTint>,
     output: &mut Out<'_>,
@@ -8358,7 +8441,7 @@ async fn cmd_wake_pairs(
 async fn cmd_goals(
     routing: &Storage,
     storage: &mut FacultyStore,
-    signer: &SigningKey,
+    signer: &NodeKey,
     doing_limit: usize,
     todo_limit: usize,
     output: &mut Out<'_>,
@@ -8392,12 +8475,13 @@ fn save_test_presentations(
 ) -> Result<()> {
     // Receipts naming no recipient: they count for every persona, which is
     // what each test using this helper relied on before receipts named one.
-    let collection = ReceiptSource::register(pile, signer)?.source;
+    let collection = ReceiptSource::register(pile, &NodeKey::Legacy(signer.clone()))?.source;
     let fragment = tests::unscoped_receipt_fragment(events, clock::point_now()?);
     if fragment.facts().is_empty() {
         return Ok(());
     }
-    let collection = presentation_collection_for_write(pile, signer, collection)?;
+    let collection =
+        presentation_collection_for_write(pile, &NodeKey::Legacy(signer.clone()), collection)?;
     pile.commit(collection, signer, fragment)
         .map_err(|error| anyhow!("commit Orient presentation facts: {error}"))?;
     Ok(())
@@ -8903,10 +8987,10 @@ mod tests {
             writer.flush()?;
             Ok(())
         };
-        let collection = ReceiptSource::register(pile, signer)?.source;
+        let collection = ReceiptSource::register(pile, &NodeKey::Legacy(signer.clone()))?.source;
         pollster::block_on(apply_prepared_news(
             pile,
-            signer,
+            &NodeKey::Legacy(signer.clone()),
             collection,
             peek,
             news,
@@ -8926,6 +9010,10 @@ mod tests {
     }
 
     impl TestPile {
+        fn node(&self) -> NodeKey {
+            NodeKey::Legacy(self.signer.clone())
+        }
+
         fn new() -> Self {
             // Run isolated tests with collection override environment cleared by the runner.
             let nonce = SystemTime::now()
@@ -8970,13 +9058,24 @@ mod tests {
             let mut pile = open_store_as(&fixture.path, signer.verifying_key()).unwrap();
             let routing = test_storage();
             let signer = &signer;
-            let memory = OrientSource::open(&routing, &mut pile, signer, MEMORY_SCOPE_ID, "Memory")
-                .await
-                .unwrap();
-            let knowledge =
-                OrientSource::open(&routing, &mut pile, signer, KNOWLEDGE_SCOPE_ID, "Knowledge")
-                    .await
-                    .unwrap();
+            let memory = OrientSource::open(
+                &routing,
+                &mut pile,
+                &NodeKey::Legacy(signer.clone()),
+                MEMORY_SCOPE_ID,
+                "Memory",
+            )
+            .await
+            .unwrap();
+            let knowledge = OrientSource::open(
+                &routing,
+                &mut pile,
+                &NodeKey::Legacy(signer.clone()),
+                KNOWLEDGE_SCOPE_ID,
+                "Knowledge",
+            )
+            .await
+            .unwrap();
             let own = *ufoid();
             let other = *ufoid();
             let other_writer = other;
@@ -9027,10 +9126,15 @@ mod tests {
                 }
             }
             pile.commit(memory.source, signer, journal).unwrap();
-            let people_source =
-                OrientSource::open(&routing, &mut pile, signer, RELATIONS_SCOPE_ID, "Relations")
-                    .await
-                    .unwrap();
+            let people_source = OrientSource::open(
+                &routing,
+                &mut pile,
+                &NodeKey::Legacy(signer.clone()),
+                RELATIONS_SCOPE_ID,
+                "Relations",
+            )
+            .await
+            .unwrap();
             let mut people = Fragment::empty();
             for (person, label) in [(own, "astrolabe-keeper"), (other, "instrument-peer")] {
                 people += relations::person_fragment(
@@ -9105,7 +9209,7 @@ mod tests {
                 cmd_wake(
                     &routing,
                     &mut pile,
-                    signer,
+                    &NodeKey::Legacy(signer.clone()),
                     None,
                     &WakeOptions {
                         chars: 2_000,
@@ -9377,7 +9481,7 @@ mod tests {
                 routes.insert(scope, collection.handle());
             }
             let routing = test_storage().with_collections(routes.clone());
-            let sources = OrientSources::open(&routing, &mut pile, &fixture.signer, true)
+            let sources = OrientSources::open(&routing, &mut pile, &fixture.node(), true)
                 .await
                 .unwrap();
             for (scope, source) in [
@@ -9401,10 +9505,10 @@ mod tests {
             );
 
             let receipts = sources.presentations.source;
-            save_presentations(&mut pile, &fixture.signer, receipts, anyone(), [id(91)]).unwrap();
+            save_presentations(&mut pile, &fixture.node(), receipts, anyone(), [id(91)]).unwrap();
             commit_habit_receipts(
                 &mut pile,
-                &fixture.signer,
+                &fixture.node(),
                 receipts,
                 anyone(),
                 &[(id(92), 100)],
@@ -9412,7 +9516,7 @@ mod tests {
             .unwrap();
             apply_prepared_news(
                 &mut pile,
-                &fixture.signer,
+                &fixture.node(),
                 receipts,
                 false,
                 &News::Report {
@@ -9445,7 +9549,7 @@ mod tests {
             let knowledge = OrientSource::open(
                 &routing,
                 &mut pile,
-                &fixture.signer,
+                &fixture.node(),
                 KNOWLEDGE_SCOPE_ID,
                 "Knowledge",
             )
@@ -9495,7 +9599,7 @@ mod tests {
             cmd_wake(
                 &routing,
                 &mut pile,
-                &fixture.signer,
+                &fixture.node(),
                 None,
                 &WakeOptions {
                     chars: 2048,
@@ -9522,7 +9626,7 @@ mod tests {
             let memory = OrientSource::open(
                 &routing,
                 &mut pile,
-                &fixture.signer,
+                &fixture.node(),
                 MEMORY_SCOPE_ID,
                 "Memory",
             )
@@ -9581,7 +9685,7 @@ mod tests {
             let diagnostics = cmd_wake_pairs(
                 &missing,
                 &mut pile,
-                &fixture.signer,
+                &fixture.node(),
                 &options,
                 None,
                 &mut Out::new(&mut capture_text(&mut emitted)),
@@ -9607,7 +9711,7 @@ mod tests {
             cmd_goals(
                 &missing,
                 &mut pile,
-                &fixture.signer,
+                &fixture.node(),
                 5,
                 5,
                 &mut Out::new(&mut |part| {
@@ -9639,7 +9743,7 @@ mod tests {
             let denial = wake_selection(
                 &test_storage().with_collections(routes),
                 &mut pile,
-                &fixture.signer,
+                &fixture.node(),
                 None,
                 options,
                 None,
@@ -9699,7 +9803,7 @@ mod tests {
             let source = OrientSource::open(
                 &routing,
                 &mut pile,
-                &fixture.signer,
+                &fixture.node(),
                 MESSAGE_SCOPE_ID,
                 "Message",
             )
@@ -9709,7 +9813,7 @@ mod tests {
             let error = OrientSource::open(
                 &routing,
                 &mut pile,
-                &fixture.signer,
+                &fixture.node(),
                 RELATIONS_SCOPE_ID,
                 "Relations",
             )
@@ -9717,12 +9821,12 @@ mod tests {
             .err()
             .expect("WRITE does not imply READ");
             assert!(format!("{error:#}").contains("READ"));
-            let receipts = ReceiptSource::open(&routing, &mut pile, &fixture.signer)
+            let receipts = ReceiptSource::open(&routing, &mut pile, &fixture.node())
                 .await
                 .unwrap();
             let error = save_presentations(
                 &mut pile,
-                &fixture.signer,
+                &fixture.node(),
                 receipts.source,
                 anyone(),
                 [id(94)],
@@ -9734,7 +9838,7 @@ mod tests {
             let error = OrientSource::open(
                 &missing,
                 &mut pile,
-                &fixture.signer,
+                &fixture.node(),
                 MESSAGE_SCOPE_ID,
                 "Message",
             )
@@ -9742,7 +9846,7 @@ mod tests {
             .err()
             .expect("an omitted role stays unconfigured");
             assert!(format!("{error:#}").contains("unconfigured"));
-            let error = ReceiptSource::open(&missing, &mut pile, &fixture.signer)
+            let error = ReceiptSource::open(&missing, &mut pile, &fixture.node())
                 .await
                 .err()
                 .expect("no implicit private receipt root");
@@ -9759,7 +9863,7 @@ mod tests {
         test_block_on(async {
             let fixture = TestPile::new();
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
                 .await
                 .unwrap();
             let persona = id(200);
@@ -9902,7 +10006,7 @@ mod tests {
         test_block_on(async {
             let fixture = TestPile::new();
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
                 .await
                 .unwrap();
             let persona = id(200);
@@ -10019,13 +10123,18 @@ mod tests {
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
             // External Relations are owned elsewhere; notification receipts
             // remain this local writer's collection.
-            let mut sources = OrientSources::open(&test_storage(), &mut pile, &reader_key, false)
-                .await
-                .unwrap();
+            let mut sources = OrientSources::open(
+                &test_storage(),
+                &mut pile,
+                &NodeKey::Legacy(reader_key.clone()),
+                false,
+            )
+            .await
+            .unwrap();
             sources.relations = OrientSource::open(
                 &test_storage(),
                 &mut pile,
-                &fixture.signer,
+                &fixture.node(),
                 RELATIONS_SCOPE_ID,
                 "Relations",
             )
@@ -10124,10 +10233,15 @@ mod tests {
             let fixture = TestPile::new();
             let reader_key = SigningKey::from_bytes(&[73; 32]);
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let mut sources = OrientSources::open(&test_storage(), &mut pile, &reader_key, false)
-                .await
-                .unwrap();
-            sources.presentations = ReceiptSource::register(&mut pile, &fixture.signer).unwrap();
+            let mut sources = OrientSources::open(
+                &test_storage(),
+                &mut pile,
+                &NodeKey::Legacy(reader_key.clone()),
+                false,
+            )
+            .await
+            .unwrap();
+            sources.presentations = ReceiptSource::register(&mut pile, &fixture.node()).unwrap();
             pile.commit(
                 sources.presentations.source,
                 &fixture.signer,
@@ -10167,14 +10281,185 @@ mod tests {
     }
 
     #[test]
+    fn typed_only_overview_reads_quota_and_both_wakes_read_a_fresh_memory() -> Result<()> {
+        use triblespace::core::{signing::SCHEME_ML_DSA_44, signing_key_file};
+        let fixture = TestPile::new();
+        let key = fixture.dir.join("self.key");
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let storage = Storage::new(fixture.path.clone(), Some(key));
+        let now = crate::quota::tai_ns_to_unix(clock::tai_nanoseconds_now()?);
+        let quota = crate::quota::Quota::with_storage(storage.clone()).record(
+            crate::quota::Observation {
+                provider: crate::schemas::quota::PROVIDER_CLAUDE,
+                account: "a1b2c3d4".to_owned(),
+                window_secs: 3600,
+                used_percent: 41.0,
+                resets_at: now + 600,
+                observed_at: now,
+                host: "sky".to_owned(),
+                bucket: None,
+            },
+        )?;
+        let routes = storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let mut routes = std::collections::BTreeMap::new();
+            routes.insert(QUOTA_SCOPE_ID, quota.commit.collection());
+            for scope in [
+                MESSAGE_SCOPE_ID,
+                MAIL_SCOPE_ID,
+                TEAMS_SCOPE_ID,
+                DISCORD_SCOPE_ID,
+                GOALS_SCOPE_ID,
+                RELATIONS_SCOPE_ID,
+                HABIT_SCOPE_ID,
+                MEMORY_SCOPE_ID,
+                KNOWLEDGE_SCOPE_ID,
+                crate::schemas::orient::RECEIPTS_SCOPE_ID,
+                crate::schemas::swarm_health::DEFAULT_SCOPE_ID,
+                crate::schemas::spawn::DEFAULT_SCOPE_ID,
+            ] {
+                let root =
+                    storage.open_collection_write_as(writer.store(), scope, &node, runtime)?;
+                routes.insert(scope, root.handle());
+                if scope == MEMORY_SCOPE_ID {
+                    let (chunk, _) = crate::memory::chunk_fragment(crate::memory::ChunkDraft {
+                        content: crate::memory::ChunkDraftContent::Text(
+                            "Willowherb in bloom".into(),
+                        ),
+                        start_at: mention_moment(1.0),
+                        end_at: mention_moment(2.0),
+                        tags: Default::default(),
+                        references: Default::default(),
+                        about_exec_result: None,
+                        about_archive_message: None,
+                        observed_at: Default::default(),
+                        aliases: Default::default(),
+                        corrects: None,
+                    })?;
+                    // Leave the new memory unindexed. The borrowed wake must attach it itself.
+                    writer.commit(root, chunk)?;
+                }
+            }
+            Ok(routes)
+        })?;
+        let orient = Orient::with_storage(storage.with_collections(routes.into_iter().collect()));
+        let mut report = String::new();
+        let mut capture = |part| {
+            if let crate::out::Part::Text { text } = part {
+                report.push_str(&text);
+            }
+            Ok(())
+        };
+        orient.show_unpresented(
+            None,
+            &ShowOptions {
+                evaluate_habits: false,
+                ..Default::default()
+            },
+            &mut Out::new(&mut capture),
+        )?;
+        assert!(report.contains("41% used"), "{report}");
+        for pairs in [true, false] {
+            let mut text = String::new();
+            let mut capture = |part| {
+                if let crate::out::Part::Text { text: line } = part {
+                    text.push_str(&line);
+                }
+                Ok(())
+            };
+            let mut out = Out::new(&mut capture);
+            if pairs {
+                orient.wake_pairs(
+                    &WakePairsOptions {
+                        about: Some("willowherb".into()),
+                        ..Default::default()
+                    },
+                    &mut out,
+                )?;
+            } else {
+                orient.wake_unpresented(None, &WakeOptions::default(), &mut out)?;
+            }
+            assert!(text.contains("Willowherb in bloom"), "{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn presentation_after_switch_obeys_the_route_and_signs_as_the_active_node() -> Result<()> {
+        use crate::storage::{Author, KeyedWriteRefused};
+        use triblespace::core::{
+            repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44, signing_key_file,
+        };
+        let fixture = TestPile::new();
+        let key = fixture.dir.join("self.key");
+        signing_key_file::init(&key)?;
+        let storage = Storage::new(fixture.path.clone(), Some(key.clone()));
+        let root = || {
+            storage.with_authored(|writer, _| {
+                let node = writer.key();
+                Ok(ReceiptSource::register(writer.store(), node)?
+                    .source
+                    .handle())
+            })
+        };
+        let old = root()?;
+        let mut claim = PresentationClaim {
+            observer: id(77),
+            collection: old,
+            events: vec![id(78)],
+            habits: Vec::new(),
+        };
+        Orient::with_storage(storage.clone()).present(&claim)?;
+        let retired = key.with_file_name(signing_key_file::switch::RETIRED_NAME);
+        fs::rename(&key, &retired)?;
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        claim.events = vec![id(79)];
+        let historic = storage.clone().with_collections(
+            [(crate::schemas::orient::RECEIPTS_SCOPE_ID, old)]
+                .into_iter()
+                .collect(),
+        );
+        let err = Orient::with_storage(historic).present(&claim).unwrap_err();
+        assert!(err.downcast_ref::<KeyedWriteRefused>().is_some(), "{err:#}");
+        let orient = Orient::with_storage(storage.clone());
+        let err = orient.present(&claim).unwrap_err();
+        assert!(
+            err.downcast_ref::<ReceiptRouteWithdrawn>().is_some(),
+            "{err:#}"
+        );
+        fs::rename(retired, fixture.dir.join("offline.key"))?;
+        claim.collection = root()?;
+        assert_ne!(old, claim.collection);
+        orient.present(&claim)?;
+        storage.with_authored(|writer, _| {
+            let node = writer.key();
+            let receipts = ReceiptSource::register(writer.store(), node)?;
+            let snapshot = writer.store().snapshot()?;
+            let commits = snapshot.keyed_commits(claim.collection)?;
+            assert_eq!(commits.len(), 1);
+            assert_eq!(writer.author(), Author::Keyed(commits[0].public_key()));
+            assert_eq!(
+                receipts.observe(&snapshot)?.presented_events(),
+                BTreeSet::from([id(79)])
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
     fn a_fresh_one_shot_sees_its_receipts_through_the_stored_projection() {
         test_block_on(async {
             let fixture = TestPile::new();
             let reader = SigningKey::from_bytes(&[73; 32]);
             let mut pile = open_store_as(&fixture.path, reader.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &reader, false)
-                .await
-                .unwrap();
+            let sources = OrientSources::open(
+                &test_storage(),
+                &mut pile,
+                &NodeKey::Legacy(reader.clone()),
+                false,
+            )
+            .await
+            .unwrap();
             let persona = id(77);
             let event = id(78);
             let news = News::Report {
@@ -10191,9 +10476,14 @@ mod tests {
             // A fresh one-shot sees the same signer-owned receipt descriptors,
             // and the receipt through their projection, which its writer
             // ensured. Observing itself publishes nothing.
-            let restarted = OrientSources::open(&test_storage(), &mut pile, &reader, false)
-                .await
-                .unwrap();
+            let restarted = OrientSources::open(
+                &test_storage(),
+                &mut pile,
+                &NodeKey::Legacy(reader.clone()),
+                false,
+            )
+            .await
+            .unwrap();
             assert_eq!(restarted.presentations.source, sources.presentations.source);
             assert_eq!(restarted.presentations.rank9, sources.presentations.rank9);
             let before = pile.snapshot().unwrap();
@@ -10226,7 +10516,8 @@ mod tests {
 
             // Routing aliases do not split one zooid's receipt authority.
             save_test_presentations(&mut pile, &reader, [id(80)]).unwrap();
-            let aliases = ReceiptSource::register(&mut pile, &reader).unwrap();
+            let aliases =
+                ReceiptSource::register(&mut pile, &NodeKey::Legacy(reader.clone())).unwrap();
             assert_eq!(aliases.source, restarted.presentations.source);
             assert_eq!(aliases.rank9, restarted.presentations.rank9);
             aliases.maintain(&mut pile, &reader).await.unwrap();
@@ -10244,7 +10535,7 @@ mod tests {
         runtime().unwrap().block_on(async {
             let fixture = TestPile::new();
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
                 .await
                 .unwrap();
             let persona = id(86);
@@ -10289,7 +10580,7 @@ mod tests {
                 empty_metadata_handle(),
             );
             pile.insert(CollectionRecord::Commit(arriving)).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
                 .await
                 .unwrap();
             let before = sources
@@ -10308,7 +10599,7 @@ mod tests {
             cmd_wake(
                 &test_storage(),
                 &mut pile,
-                &fixture.signer,
+                &fixture.node(),
                 Some("wake-reader"),
                 &WakeOptions {
                     chars: 0,
@@ -10363,7 +10654,7 @@ mod tests {
             let fixture = TestPile::new();
             let copy = TestPile::new();
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
                 .await
                 .unwrap();
             let mut omitted = BTreeSet::new();
@@ -10432,11 +10723,12 @@ mod tests {
         let fixture = TestPile::new();
         let stranger = SigningKey::from_bytes(&[73; 32]);
         let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-        let source = ReceiptSource::register(&mut pile, &fixture.signer)
+        let source = ReceiptSource::register(&mut pile, &fixture.node())
             .unwrap()
             .source;
         let snapshot = pile.snapshot().unwrap();
-        let error = require_presentation_write(&snapshot, source, &stranger).unwrap_err();
+        let error =
+            require_presentation_write(&mut pile, source, &NodeKey::Legacy(stranger)).unwrap_err();
         assert!(format!("{error:#}").contains("requires WRITE"));
         assert!(!is_preparation_pending(&error));
         assert!(snapshot.records().unwrap().next().is_none());
@@ -10447,7 +10739,7 @@ mod tests {
     fn cold_receipts_do_not_fetch_history_while_persona_is_pending() {
         let fixture = TestPile::new();
         let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-        let source = ReceiptSource::register(&mut pile, &fixture.signer)
+        let source = ReceiptSource::register(&mut pile, &fixture.node())
             .unwrap()
             .source;
         let fragment = unscoped_receipt_fragment([id(85)], clock::point_now().unwrap());
@@ -10481,7 +10773,7 @@ mod tests {
                 cmd_wait(
                     &test_storage(),
                     &mut pile,
-                    &fixture.signer,
+                    &fixture.node(),
                     &habits::ConditionPlace::ambient(&fixture.path),
                     Some("waiting-reader"),
                     &options,
@@ -10521,7 +10813,7 @@ mod tests {
         };
         let fixture = TestPile::new();
         let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-        let receipts = ReceiptSource::register(&mut pile, &fixture.signer).unwrap();
+        let receipts = ReceiptSource::register(&mut pile, &fixture.node()).unwrap();
         let control = match interruption {
             AcquiringReadInterrupted::Cancelled => {
                 let control = AcquiringReadControl::new(None);
@@ -10634,7 +10926,7 @@ mod tests {
 
         let fixture = TestPile::new();
         let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-        let receipts = ReceiptSource::register(&mut pile, &fixture.signer).unwrap();
+        let receipts = ReceiptSource::register(&mut pile, &fixture.node()).unwrap();
         let status = goals::status_register_for_source(&mut pile, receipts.source).unwrap();
         let snapshot = pile.snapshot().unwrap();
         let rt = std::sync::Arc::new(crate::storage::runtime().unwrap());
@@ -10795,7 +11087,7 @@ mod tests {
         test_block_on(async {
             let fixture = TestPile::new();
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, true)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), true)
                 .await
                 .unwrap();
             let observation = observe_current_sources(&mut pile, &sources).unwrap();
@@ -10878,7 +11170,7 @@ mod tests {
         test_block_on(async {
             let fixture = TestPile::new();
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
                 .await
                 .unwrap();
             let cold_tag = id(122);
@@ -10945,7 +11237,7 @@ mod tests {
         test_block_on(async {
             let fixture = TestPile::new();
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
                 .await
                 .unwrap();
             let cold = entity! { metadata::tag: &id(124) };
@@ -10979,7 +11271,7 @@ mod tests {
         runtime().unwrap().block_on(async {
             let fixture = TestPile::new();
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, true)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), true)
                 .await
                 .unwrap();
             let snapshot = pile.snapshot().unwrap();
@@ -11008,7 +11300,7 @@ mod tests {
             // Register the real sources afterward; no network mock is needed
             // because exact acquisition also handles newly resident bytes.
             let watermark = pile.snapshot().unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, true)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), true)
                 .await
                 .unwrap();
             // This older application time was still cooling. Once preparation
@@ -11090,7 +11382,7 @@ mod tests {
         runtime().unwrap().block_on(async {
             let fixture = TestPile::new();
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, true)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), true)
                 .await
                 .unwrap();
             let unrelated = pile
@@ -11789,7 +12081,7 @@ mod tests {
         test_block_on(async {
             let fixture = TestPile::new();
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, true)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), true)
                 .await
                 .unwrap();
             let gpt = id(19);
@@ -11901,7 +12193,7 @@ mod tests {
                 cmd_wait(
                     &test_storage(),
                     pile,
-                    &fixture.signer,
+                    &fixture.node(),
                     &habits::ConditionPlace::ambient(&fixture.path),
                     Some(persona),
                     &options,
@@ -11931,7 +12223,7 @@ mod tests {
             .block_on(cmd_poll(
                 &test_storage(),
                 pile,
-                &fixture.signer,
+                &fixture.node(),
                 Some("eager-reader"),
                 peek,
                 Duration::from_secs(180),
@@ -11949,7 +12241,7 @@ mod tests {
         let sources = test_block_on(OrientSources::open(
             &test_storage(),
             &mut pile,
-            &fixture.signer,
+            &fixture.node(),
             false,
         ))
         .unwrap();
@@ -12034,7 +12326,7 @@ mod tests {
         test_block_on(async {
             let fixture = TestPile::new();
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
                 .await
                 .unwrap();
             let persona = id(101);
@@ -12089,7 +12381,7 @@ mod tests {
         let sources = test_block_on(OrientSources::open(
             &test_storage(),
             &mut pile,
-            &fixture.signer,
+            &fixture.node(),
             false,
         ))
         .unwrap();
@@ -12171,7 +12463,7 @@ mod tests {
                 cmd_wait(
                     &test_storage(),
                     &mut pile,
-                    &fixture.signer,
+                    &fixture.node(),
                     &habits::ConditionPlace::ambient(&fixture.path),
                     Some("stored-reader"),
                     &options,
@@ -12241,7 +12533,7 @@ mod tests {
             let sources = test_block_on(OrientSources::open(
                 &test_storage(),
                 &mut pile,
-                &fixture.signer,
+                &fixture.node(),
                 false,
             ))
             .unwrap();
@@ -12316,7 +12608,7 @@ mod tests {
                     cmd_observe(
                         &test_storage(),
                         &mut pile,
-                        &fixture.signer,
+                        &fixture.node(),
                         &habits::ConditionPlace::ambient(&fixture.path),
                         Some("exit-reader"),
                         &options,
@@ -12334,7 +12626,7 @@ mod tests {
             let health = test_block_on(OrientSource::open(
                 &test_storage(),
                 &mut pile,
-                &fixture.signer,
+                &fixture.node(),
                 DEFAULT_SCOPE_ID,
                 "Swarm health",
             ))
@@ -12414,7 +12706,7 @@ mod tests {
         let sources = test_block_on(OrientSources::open(
             &test_storage(),
             &mut pile,
-            &fixture.signer,
+            &fixture.node(),
             false,
         ))
         .unwrap();
@@ -12492,7 +12784,7 @@ mod tests {
                 cmd_observe(
                     &test_storage(),
                     &mut pile,
-                    &fixture.signer,
+                    &fixture.node(),
                     &habits::ConditionPlace::ambient(&fixture.path),
                     Some("stream-reader"),
                     &options,
@@ -12539,7 +12831,7 @@ mod tests {
         let sources = test_block_on(OrientSources::open(
             &test_storage(),
             &mut pile,
-            &fixture.signer,
+            &fixture.node(),
             true,
         ))
         .unwrap();
@@ -12652,7 +12944,7 @@ mod tests {
         let sources = test_block_on(OrientSources::open(
             &test_storage(),
             &mut pile,
-            &fixture.signer,
+            &fixture.node(),
             true,
         ))
         .unwrap();
@@ -12733,7 +13025,7 @@ mod tests {
         let sources = test_block_on(OrientSources::open(
             &test_storage(),
             &mut pile,
-            &fixture.signer,
+            &fixture.node(),
             true,
         ))
         .unwrap();
@@ -12814,7 +13106,7 @@ mod tests {
         let sources = test_block_on(OrientSources::open(
             &test_storage(),
             &mut pile,
-            &fixture.signer,
+            &fixture.node(),
             true,
         ))
         .unwrap();
@@ -12883,7 +13175,7 @@ mod tests {
             )],
             clock::point_now().unwrap(),
         );
-        let receipts = ReceiptSource::register(&mut pile, &fixture.signer)
+        let receipts = ReceiptSource::register(&mut pile, &fixture.node())
             .unwrap()
             .source;
         pile.commit(receipts, &fixture.signer, seen_probe).unwrap();
@@ -12942,7 +13234,9 @@ mod tests {
 
     /// Habit due occurrences this signer holds receipts for, as `(habit, due)`.
     fn stored_habit_presentations(pile: &mut FacultyStore, signer: &SigningKey) -> BTreeSet<Id> {
-        let collection = ReceiptSource::register(pile, signer).unwrap().source;
+        let collection = ReceiptSource::register(pile, &NodeKey::Legacy(signer.clone()))
+            .unwrap()
+            .source;
         let snapshot = pile.snapshot().unwrap();
         let facts = snapshot
             .collection(collection)
@@ -13186,7 +13480,7 @@ mod tests {
                 runtime.block_on(observe_wait(
                     &storage,
                     &mut pile,
-                    signer,
+                    &NodeKey::Legacy(signer.clone()),
                     &place,
                     Some(&persona),
                     &options,
@@ -13457,7 +13751,7 @@ mod tests {
         let fixture = TestPile::new();
         let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
         test_block_on(async {
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, true)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), true)
                 .await
                 .unwrap();
             let persona = id(28);
@@ -13550,7 +13844,7 @@ mod tests {
             // newer pending frame can see its receipt.
             commit_habit_receipts(
                 &mut pile,
-                &fixture.signer,
+                &fixture.node(),
                 sources.presentations.source,
                 persona,
                 &[(probe_id, 0)],
@@ -13702,7 +13996,7 @@ mod tests {
         let sources = test_block_on(OrientSources::open(
             &test_storage(),
             &mut pile,
-            &fixture.signer,
+            &fixture.node(),
             true,
         ))
         .unwrap();
@@ -13810,7 +14104,9 @@ mod tests {
     ) -> BTreeSet<Id> {
         // Inspect committed receipt facts, not the asynchronously maintained
         // projection. Routing aliases share the signing zooid's source.
-        let collection = ReceiptSource::register(pile, signer).unwrap().source;
+        let collection = ReceiptSource::register(pile, &NodeKey::Legacy(signer.clone()))
+            .unwrap()
+            .source;
         let snapshot = pile.snapshot().unwrap();
         let facts = snapshot
             .collection(collection)
@@ -13840,7 +14136,7 @@ mod tests {
         test_block_on(async {
             let fixture = TestPile::new();
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
                 .await
                 .unwrap();
             let goal = id(46);
@@ -13949,7 +14245,7 @@ mod tests {
         test_block_on(async {
             let fixture = TestPile::new();
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
                 .await
                 .unwrap();
             let at = |seconds| clock::point(Epoch::from_tai_seconds(seconds)).unwrap();
@@ -14006,7 +14302,7 @@ mod tests {
         test_block_on(async {
             let fixture = TestPile::new();
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
                 .await
                 .unwrap();
             let at = clock::point(Epoch::from_tai_seconds(1.0)).unwrap();
@@ -14067,7 +14363,7 @@ mod tests {
         test_block_on(async {
             let fixture = TestPile::new();
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
                 .await
                 .unwrap();
             let at = |seconds: f64| clock::point(Epoch::from_tai_seconds(seconds)).unwrap();
@@ -14167,7 +14463,7 @@ mod tests {
         test_block_on(async {
             let fixture = TestPile::new();
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
                 .await
                 .unwrap();
             let day = |y: i32, m: u8, d: u8| {
@@ -14272,7 +14568,7 @@ mod tests {
 
         let fixture = TestPile::new();
         let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-        let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, true)
+        let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), true)
             .await
             .unwrap();
         let persona = id(42);
@@ -14508,7 +14804,7 @@ mod tests {
         test_block_on(async {
             let fixture = TestPile::new();
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, true)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), true)
                 .await
                 .unwrap();
             let persona = id(43);
@@ -14664,7 +14960,7 @@ mod tests {
     async fn a_missing_persona_preserves_the_wait_watermark_async() {
         let fixture = TestPile::new();
         let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-        let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, true)
+        let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), true)
             .await
             .unwrap();
         let watermark = pile.snapshot().unwrap();
@@ -14725,7 +15021,7 @@ mod tests {
         use super::super::delivery::DeliveryNotice;
         let fixture = TestPile::new();
         let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-        let collection = ReceiptSource::register(&mut pile, &fixture.signer)
+        let collection = ReceiptSource::register(&mut pile, &fixture.node())
             .unwrap()
             .source;
         let event = id(4);
@@ -14744,15 +15040,15 @@ mod tests {
         };
         pollster::block_on(apply_prepared_news(
             &mut pile,
-            &fixture.signer,
+            &fixture.node(),
             collection,
             false,
             &news,
             "",
             NewsForm::Report,
             &mut Out::new(&mut emit),
-            &mut |owned, signer, notice| {
-                assert!(stored_presentations(owned, signer, id(3)).is_empty());
+            &mut |owned, _, notice| {
+                assert!(stored_presentations(owned, &fixture.signer, id(3)).is_empty());
                 notices.push(notice);
             },
         ))
@@ -14783,7 +15079,7 @@ mod tests {
         };
         let fixture = TestPile::new();
         let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-        let collection = ReceiptSource::register(&mut pile, &fixture.signer)
+        let collection = ReceiptSource::register(&mut pile, &fixture.node())
             .unwrap()
             .source;
         let news = News::Report {
@@ -14801,7 +15097,7 @@ mod tests {
             .unwrap()
             .block_on(apply_prepared_news(
                 &mut pile,
-                &fixture.signer,
+                &fixture.node(),
                 collection,
                 false,
                 &news,
@@ -14914,7 +15210,7 @@ mod tests {
         runtime().unwrap().block_on(async {
             let fixture = TestPile::new();
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
                 .await
                 .unwrap();
             let reader_id = id(92);
@@ -15068,7 +15364,7 @@ mod tests {
         runtime().unwrap().block_on(async {
             let fixture = TestPile::new();
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
                 .await
                 .unwrap();
             let reader_id = id(90);
@@ -15210,7 +15506,7 @@ mod tests {
         runtime().unwrap().block_on(async {
             let fixture = TestPile::new();
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
                 .await
                 .unwrap();
             pile.commit(sources.relations.source, &fixture.signer, relations)
@@ -15448,7 +15744,7 @@ mod tests {
             use serde_json::json;
             let fixture = TestPile::new();
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
                 .await
                 .unwrap();
             let reader_id = id(91);
@@ -15565,7 +15861,7 @@ mod tests {
             use serde_json::json;
             let fixture = TestPile::new();
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
                 .await
                 .unwrap();
             let reader_id = id(90);
@@ -15657,7 +15953,7 @@ mod tests {
             use serde_json::json;
             let fixture = TestPile::new();
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
                 .await
                 .unwrap();
             let reader_id = id(90);
@@ -15802,7 +16098,7 @@ mod tests {
             use crate::discord::operations::unix_millisecond;
             let fixture = TestPile::new();
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
                 .await
                 .unwrap();
             let reader_id = id(90);
@@ -15921,7 +16217,7 @@ mod tests {
             use serde_json::json;
             let fixture = TestPile::new();
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
                 .await
                 .unwrap();
             let reader_id = id(91);
@@ -15998,7 +16294,7 @@ mod tests {
             use serde_json::json;
             let fixture = TestPile::new();
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
                 .await
                 .unwrap();
             let reader_id = id(92);
@@ -16147,9 +16443,14 @@ mod tests {
     /// watcher takes it: reported, then presented.
     async fn take_news(path: &Path, signer: &SigningKey, reader: Id) -> News {
         let mut pile = open_store_as(path, signer.verifying_key()).unwrap();
-        let sources = OrientSources::open(&test_storage(), &mut pile, signer, false)
-            .await
-            .unwrap();
+        let sources = OrientSources::open(
+            &test_storage(),
+            &mut pile,
+            &NodeKey::Legacy(signer.clone()),
+            false,
+        )
+        .await
+        .unwrap();
         maintain_sources(&mut pile, signer, &sources).await.unwrap();
         let observation = observe_current_sources(&mut pile, &sources).unwrap();
         let news = read(&mut pile, &observation.snapshot, |view| {
@@ -16199,9 +16500,14 @@ mod tests {
         let reader_id = id(93);
         runtime.block_on(async {
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &signer, false)
-                .await
-                .unwrap();
+            let sources = OrientSources::open(
+                &test_storage(),
+                &mut pile,
+                &NodeKey::Legacy(signer.clone()),
+                false,
+            )
+            .await
+            .unwrap();
             let (profile, _, _) = relations::person_fragment(
                 reader_id,
                 relations::ProfileInput {
@@ -16403,9 +16709,14 @@ mod tests {
         let reader_id = id(94);
         runtime.block_on(async {
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &signer, false)
-                .await
-                .unwrap();
+            let sources = OrientSources::open(
+                &test_storage(),
+                &mut pile,
+                &NodeKey::Legacy(signer.clone()),
+                false,
+            )
+            .await
+            .unwrap();
             let (profile, _, _) = relations::person_fragment(
                 reader_id,
                 relations::ProfileInput {
@@ -16463,9 +16774,14 @@ mod tests {
 
         let (handles, audio) = runtime.block_on(async {
             let mut pile = open_store_as(&fixture.path, signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &signer, false)
-                .await
-                .unwrap();
+            let sources = OrientSources::open(
+                &test_storage(),
+                &mut pile,
+                &NodeKey::Legacy(signer.clone()),
+                false,
+            )
+            .await
+            .unwrap();
             maintain_sources(&mut pile, &signer, &sources)
                 .await
                 .unwrap();
@@ -16522,9 +16838,14 @@ mod tests {
             runtime.block_on(async {
                 let mut pile =
                     open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-                let sources = OrientSources::open(&test_storage(), &mut pile, &signer, false)
-                    .await
-                    .unwrap();
+                let sources = OrientSources::open(
+                    &test_storage(),
+                    &mut pile,
+                    &NodeKey::Legacy(signer.clone()),
+                    false,
+                )
+                .await
+                .unwrap();
                 let (profile, _, _) = relations::person_fragment(
                     reader,
                     relations::ProfileInput {
@@ -16745,7 +17066,7 @@ mod tests {
             use serde_json::json;
             let fixture = TestPile::new();
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
                 .await
                 .unwrap();
             pile.commit(sources.relations.source, &fixture.signer, cast.relations)
@@ -16931,7 +17252,7 @@ mod tests {
         runtime().unwrap().block_on(async {
             let fixture = TestPile::new();
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.signer, false)
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
                 .await
                 .unwrap();
             pile.commit(sources.relations.source, &fixture.signer, cast.relations)

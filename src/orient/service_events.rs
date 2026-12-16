@@ -6,12 +6,12 @@ use triblespace_net::{health_record, telemetry};
 
 pub(super) async fn open(
     pile: &mut impl FacultyAccess,
-    signer: &SigningKey,
+    signer: &NodeKey,
     handle: CollectionHandle,
 ) -> Result<OrientSource> {
     let snapshot = pile.snapshot()?;
     let source = read(pile, &snapshot, |reader| {
-        crate::collection_names::open_workspace_read_in(reader, signer.verifying_key(), handle)
+        crate::collection_names::open_workspace_read_as(reader, &signer.id(), handle)
     })
     .await
     .context("open explicitly selected service-events root")?;
@@ -126,12 +126,16 @@ mod tests {
                 HealthSources::open(
                     &test_storage(),
                     &mut store,
-                    &signer,
+                    &NodeKey::Legacy(signer.clone()),
                     Duration::from_secs(60),
                 )
                 .await
                 .unwrap()
-                .with_service_events(&mut store, &signer, selected.then_some(metrics.handle()))
+                .with_service_events(
+                    &mut store,
+                    &NodeKey::Legacy(signer.clone()),
+                    selected.then_some(metrics.handle()),
+                )
                 .await
                 .unwrap()
             });
@@ -258,12 +262,16 @@ mod tests {
             HealthSources::open(
                 &test_storage(),
                 &mut f.store,
-                &f.signer,
+                &NodeKey::Legacy(f.signer.clone()),
                 Duration::from_secs(60),
             )
             .await
             .unwrap()
-            .with_service_events(&mut f.store, &f.signer, Some(f.metrics.handle()))
+            .with_service_events(
+                &mut f.store,
+                &NodeKey::Legacy(f.signer.clone()),
+                Some(f.metrics.handle()),
+            )
             .await
             .unwrap()
         });
@@ -284,7 +292,12 @@ mod tests {
     #[test]
     fn an_exact_service_root_requires_read_admission() {
         let mut f = Fixture::new(false);
-        let source = test_block_on(open(&mut f.store, &f.signer, f.metrics.handle())).unwrap();
+        let source = test_block_on(open(
+            &mut f.store,
+            &NodeKey::Legacy(f.signer.clone()),
+            f.metrics.handle(),
+        ))
+        .unwrap();
         assert_eq!(source.source.handle(), f.metrics.handle());
         let other = SigningKey::from_bytes(&[79; 32]);
         let denied = f
@@ -299,7 +312,7 @@ mod tests {
             .unwrap();
         let error = test_block_on(f.sources.with_service_events(
             &mut f.store,
-            &f.signer,
+            &NodeKey::Legacy(f.signer.clone()),
             Some(denied.handle()),
         ))
         .err()
@@ -427,7 +440,7 @@ mod tests {
         let mut failed_parts = Vec::new();
         let error = test_block_on(apply_prepared_news(
             &mut f.store,
-            &f.signer,
+            &NodeKey::Legacy(f.signer.clone()),
             f.sources.presentations.source,
             false,
             &news,
@@ -452,7 +465,7 @@ mod tests {
         let mut accepted = Vec::new();
         test_block_on(apply_prepared_news(
             &mut f.store,
-            &f.signer,
+            &NodeKey::Legacy(f.signer.clone()),
             f.sources.presentations.source,
             false,
             &news,
@@ -526,7 +539,7 @@ mod tests {
         let mut output = Vec::new();
         test_block_on(apply_prepared_news(
             &mut f.store,
-            &f.signer,
+            &NodeKey::Legacy(f.signer.clone()),
             f.sources.presentations.source,
             false,
             &news,
@@ -656,7 +669,7 @@ mod tests {
         let sources = test_block_on(HealthSources::open(
             &test_storage(),
             &mut reopened,
-            &f.signer,
+            &NodeKey::Legacy(f.signer.clone()),
             Duration::from_secs(60),
         ))
         .unwrap();

@@ -553,10 +553,6 @@ impl Storage {
         }
     }
 
-    fn load_signer(&self) -> Result<SigningKey> {
-        self.compat_signer(&self.node_key()?)
-    }
-
     /// The pin: the key file must still name the node the workspace was
     /// resolved for.
     fn check_expected_node(&self, found: &NodeId) -> Result<()> {
@@ -702,6 +698,14 @@ impl Storage {
                 crate::collection_names::open_exact_in(&*snapshot, scope, handle)
             };
         }
+        Self::register_keyed_private(store, scope, public)
+    }
+
+    pub(crate) fn register_keyed_private(
+        store: &mut impl CollectionStoreExt,
+        scope: Id,
+        public: &Blob<SigningPublicKey>,
+    ) -> Result<Collection<SimpleArchive>> {
         let name = crate::collection_names::require_name(scope);
         let descriptor =
             triblespace::core::collection::successor::keyed_private_descriptor(name, public)
@@ -1105,23 +1109,19 @@ impl Storage {
     ) -> Result<Option<T>> {
         let key = self.node_key()?;
         let signer = self.compat_signer(&key)?;
-        self.try_with_workspace(&mut None, key.id().host(), &signer, operation)
+        self.try_with_workspace(&mut None, key.id().host(), |store, runtime| {
+            operation(store, &signer, runtime)
+        })
     }
 
-    /// [`Self::try_with_store`] as the node `host` with the compatibility
-    /// signer `signer`, both of which the caller loaded once: an observer
+    /// [`Self::try_with_store`] as the node `host` loaded once: an observer
     /// borrows many times a second, and reading the key file on every borrow
     /// is work no borrow needs.
     fn try_with_workspace<T>(
         &self,
         checked: &mut Option<borrowed::CheckedWorkspace>,
         host: Host,
-        signer: &SigningKey,
-        operation: impl FnOnce(
-            &mut FacultyStore,
-            &SigningKey,
-            &Arc<tokio::runtime::Runtime>,
-        ) -> Result<T>,
+        operation: impl FnOnce(&mut FacultyStore, &Arc<tokio::runtime::Runtime>) -> Result<T>,
     ) -> Result<Option<T>> {
         let shared = self
             .shared
@@ -1141,7 +1141,6 @@ impl Storage {
             }
             operation(
                 session.store.as_mut().expect("open store"),
-                signer,
                 &session.runtime,
             )
         })

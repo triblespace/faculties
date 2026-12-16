@@ -42,6 +42,10 @@ impl Fixture {
         let event = envelope.root().unwrap();
         fragment += envelope;
         store.commit(messages, &signer, fragment).unwrap();
+        // The daemon reads stored views. This scratch writer has no host
+        // maintainer to attach the people and message on its behalf.
+        super::owner_tests::ensured(&mut store, people, &signer);
+        super::owner_tests::ensured(&mut store, messages, &signer);
         store.close().unwrap();
         fs::write(dir.path().join("attempts"), "").unwrap();
         fs::write(dir.path().join("callback.sh"), r#"set -eu

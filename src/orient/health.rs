@@ -47,7 +47,7 @@ impl HealthSources {
     pub(super) async fn open(
         routing: &Storage,
         pile: &mut impl FacultyAccess,
-        signer: &SigningKey,
+        signer: &NodeKey,
         max_age: Duration,
     ) -> Result<Self> {
         let health = OrientSource::open(
@@ -89,7 +89,7 @@ impl HealthSources {
     pub(super) async fn with_service_events(
         mut self,
         pile: &mut impl FacultyAccess,
-        signer: &SigningKey,
+        signer: &NodeKey,
         handle: Option<CollectionHandle>,
     ) -> Result<Self> {
         if let Some(handle) = handle {
@@ -244,7 +244,7 @@ impl HealthSources {
     pub(super) async fn poll(
         &mut self,
         pile: &mut impl FacultyAccess,
-        signer: &SigningKey,
+        signer: &NodeKey,
         input: &str,
         peek: bool,
         output: &mut Out<'_>,
@@ -257,7 +257,7 @@ impl HealthSources {
     pub(super) async fn poll_in(
         &mut self,
         pile: &mut impl FacultyAccess,
-        signer: &SigningKey,
+        signer: &NodeKey,
         input: &str,
         peek: bool,
         form: NewsForm,
@@ -274,7 +274,7 @@ impl HealthSources {
     pub(super) async fn poll_in_claimed(
         &mut self,
         pile: &mut impl FacultyAccess,
-        signer: &SigningKey,
+        signer: &NodeKey,
         input: &str,
         peek: bool,
         form: NewsForm,
@@ -307,7 +307,7 @@ impl HealthSources {
     pub(super) fn prepare(
         &mut self,
         pile: &mut impl FacultyAccess,
-        signer: &SigningKey,
+        signer: &NodeKey,
         input: &str,
         output: &mut Out<'_>,
     ) -> Result<(News, Option<Epoch>)> {
@@ -554,7 +554,7 @@ pub(super) struct NewsPathTarget {
 /// seam with the store it already owns; writes nothing else and polls nothing.
 pub(super) fn record_news_path_retry(
     store: &mut impl FacultyAccess,
-    signer: &SigningKey,
+    signer: &NodeKey,
     path: &NewsPathTarget,
     attempt: u64,
     reason: &str,
@@ -607,7 +607,7 @@ pub(super) enum NewsPathNotice<'a> {
 /// one of the two record functions.
 pub(super) fn on_delivery_notice(
     store: &mut impl FacultyAccess,
-    signer: &SigningKey,
+    signer: &NodeKey,
     path: &NewsPathTarget,
     notice: NewsPathNotice<'_>,
 ) -> Result<()> {
@@ -627,9 +627,9 @@ pub(super) fn on_delivery_notice(
 /// that cannot be written is noted on stderr. No news path, no records.
 pub(super) fn path_observer<S: FacultyAccess>(
     target: Option<NewsPathTarget>,
-) -> impl FnMut(&mut S, &SigningKey, crate::orient::delivery::DeliveryNotice) {
+) -> impl FnMut(&mut S, &NodeKey, crate::orient::delivery::DeliveryNotice) {
     use crate::orient::delivery::DeliveryNotice;
-    move |store: &mut S, signer: &SigningKey, notice: DeliveryNotice| {
+    move |store: &mut S, signer: &NodeKey, notice: DeliveryNotice| {
         let Some(target) = target.as_ref() else {
             return;
         };
@@ -651,7 +651,7 @@ pub(super) fn path_observer<S: FacultyAccess>(
 /// session, or the first after a retry. Any complete accepted report counts.
 pub(super) fn record_news_path_delivered(
     store: &mut impl FacultyAccess,
-    signer: &SigningKey,
+    signer: &NodeKey,
     path: &NewsPathTarget,
 ) -> Result<()> {
     let mut delivery = path
@@ -680,15 +680,17 @@ pub(super) fn record_news_path_delivered(
 /// to WRITE: a record readers would ignore is not a publication.
 fn publish(
     store: &mut impl FacultyAccess,
-    signer: &SigningKey,
+    signer: &NodeKey,
     collection: Collection<SimpleArchive>,
     record: Fragment,
 ) -> Result<()> {
-    if !collection
-        .writer_is_admitted(&store.snapshot()?, signer.verifying_key())
-        .context("check news-path WRITE admission")?
-    {
-        bail!("this key is not admitted to WRITE the swarm-health collection");
+    if let NodeKey::Legacy(key) = signer {
+        if !collection
+            .writer_is_admitted(&store.snapshot()?, key.verifying_key())
+            .context("check news-path WRITE admission")?
+        {
+            bail!("this key is not admitted to WRITE the swarm-health collection");
+        }
     }
     // Commit and ensure in one borrow, as every writer does, so readers that
     // do no upkeep read the record and a stop cannot split the two. An
@@ -726,7 +728,7 @@ impl HealthSources {
     pub(super) fn record_exit(
         &self,
         pile: &mut impl FacultyAccess,
-        signer: &SigningKey,
+        signer: &NodeKey,
         error: &anyhow::Error,
         output: &mut Out<'_>,
     ) {
@@ -761,7 +763,7 @@ impl HealthSources {
     fn beat_if_due(
         &mut self,
         pile: &mut impl FacultyAccess,
-        signer: &SigningKey,
+        signer: &NodeKey,
         input: &str,
         now: Epoch,
         output: &mut Out<'_>,
@@ -2489,7 +2491,7 @@ mod tests {
             peek: bool,
             output: &mut Out<'_>,
         ) -> Result<(bool, Option<Epoch>)> {
-            test_block_on(self.poll(pile, signer, input, peek, output))
+            test_block_on(self.poll(pile, &NodeKey::Legacy(signer.clone()), input, peek, output))
         }
     }
     use schema::{Component, Condition, Evidence, Measurement, Recorder, State};
@@ -2528,10 +2530,14 @@ mod tests {
                 routes.insert(scope, source.handle());
             }
             let routing = test_storage().with_collections(routes.clone());
-            let sources =
-                HealthSources::open(&routing, &mut store, &signer, Duration::from_secs(60))
-                    .await
-                    .unwrap();
+            let sources = HealthSources::open(
+                &routing,
+                &mut store,
+                &NodeKey::Legacy(signer.clone()),
+                Duration::from_secs(60),
+            )
+            .await
+            .unwrap();
             assert_eq!(
                 sources.health.source.handle(),
                 routes[&schema::DEFAULT_SCOPE_ID]
@@ -2576,7 +2582,7 @@ mod tests {
             let sources = test_block_on(HealthSources::open(
                 &test_storage(),
                 &mut store,
-                &signer,
+                &NodeKey::Legacy(signer.clone()),
                 Duration::from_secs(60),
             ))
             .unwrap();
@@ -2996,7 +3002,13 @@ mod tests {
 
         // Only an acceptance in the new session clears it.
         let path = f.sources.news_path_target().expect("persona resolved");
-        on_delivery_notice(&mut f.store, &f.signer, &path, NewsPathNotice::Accepted).unwrap();
+        on_delivery_notice(
+            &mut f.store,
+            &NodeKey::Legacy(f.signer.clone()),
+            &path,
+            NewsPathNotice::Accepted,
+        )
+        .unwrap();
         let observed = f.observe().unwrap();
         let (text, _) = news_text(observed.news(*fucid(), &observed.attention()))
             .expect("acceptance in the new session is news");
@@ -3060,7 +3072,13 @@ mod tests {
 
         // An acceptance in D resolves it; the next session follows nothing.
         let path = f.sources.news_path_target().expect("persona resolved");
-        on_delivery_notice(&mut f.store, &f.signer, &path, NewsPathNotice::Accepted).unwrap();
+        on_delivery_notice(
+            &mut f.store,
+            &NodeKey::Legacy(f.signer.clone()),
+            &path,
+            NewsPathNotice::Accepted,
+        )
+        .unwrap();
         f.sources.start_beating();
         f.sources
             .poll_test(&mut f.store, &f.signer, &input, false, &mut out)
@@ -3265,7 +3283,13 @@ mod tests {
             present(&mut f, events);
             let path = f.sources.news_path_target().expect("persona resolved");
             for attempt in 1..=2 {
-                on_delivery_notice(&mut f.store, &f.signer, &path, deferred(attempt)).unwrap();
+                on_delivery_notice(
+                    &mut f.store,
+                    &NodeKey::Legacy(f.signer.clone()),
+                    &path,
+                    deferred(attempt),
+                )
+                .unwrap();
                 let observed = f.observe().unwrap();
                 assert!(
                     matches!(observed.news(reader, &observed.attention()), News::Quiet),
@@ -3284,13 +3308,25 @@ mod tests {
 
         // An acceptance in C ends the stretch; the next deferral is new.
         let path = f.sources.news_path_target().expect("persona resolved");
-        on_delivery_notice(&mut f.store, &f.signer, &path, NewsPathNotice::Accepted).unwrap();
+        on_delivery_notice(
+            &mut f.store,
+            &NodeKey::Legacy(f.signer.clone()),
+            &path,
+            NewsPathNotice::Accepted,
+        )
+        .unwrap();
         let observed = f.observe().unwrap();
         let (text, events) = news_text(observed.news(reader, &observed.attention()))
             .expect("the acceptance is news");
         assert!(text.contains("callback accepting again"), "{text}");
         present(&mut f, events);
-        on_delivery_notice(&mut f.store, &f.signer, &path, deferred(1)).unwrap();
+        on_delivery_notice(
+            &mut f.store,
+            &NodeKey::Legacy(f.signer.clone()),
+            &path,
+            deferred(1),
+        )
+        .unwrap();
         let observed = f.observe().unwrap();
         let (text, events) = news_text(observed.news(reader, &observed.attention()))
             .expect("a deferral after an acceptance is a new episode");
@@ -4018,12 +4054,24 @@ mod tests {
         let path = f.sources.news_path_target().expect("persona resolved");
 
         // Report A accepted, then accepted again: one transition.
-        on_delivery_notice(&mut f.store, &f.signer, &path, NewsPathNotice::Accepted).unwrap();
-        on_delivery_notice(&mut f.store, &f.signer, &path, NewsPathNotice::Accepted).unwrap();
+        on_delivery_notice(
+            &mut f.store,
+            &NodeKey::Legacy(f.signer.clone()),
+            &path,
+            NewsPathNotice::Accepted,
+        )
+        .unwrap();
+        on_delivery_notice(
+            &mut f.store,
+            &NodeKey::Legacy(f.signer.clone()),
+            &path,
+            NewsPathNotice::Accepted,
+        )
+        .unwrap();
         // Report B deferred once, then accepted: a second transition.
         on_delivery_notice(
             &mut f.store,
-            &f.signer,
+            &NodeKey::Legacy(f.signer.clone()),
             &path,
             NewsPathNotice::Retry {
                 attempt: 1,
@@ -4032,7 +4080,13 @@ mod tests {
             },
         )
         .unwrap();
-        on_delivery_notice(&mut f.store, &f.signer, &path, NewsPathNotice::Accepted).unwrap();
+        on_delivery_notice(
+            &mut f.store,
+            &NodeKey::Legacy(f.signer.clone()),
+            &path,
+            NewsPathNotice::Accepted,
+        )
+        .unwrap();
 
         let observed = f.observe().unwrap();
         let facts = observed.facts.view();
@@ -4093,11 +4147,23 @@ mod tests {
         // A key the health collection does not admit: this publication fails.
         let stranger = SigningKey::from_bytes(&[74; 32]);
         f.sources
-            .beat_if_due(&mut f.store, &stranger, &input, now, &mut out)
+            .beat_if_due(
+                &mut f.store,
+                &NodeKey::Legacy(stranger.clone()),
+                &input,
+                now,
+                &mut out,
+            )
             .unwrap();
         let later = now + hifitime::Duration::from_seconds(6.0 * 60.0);
         f.sources
-            .beat_if_due(&mut f.store, &f.signer, &input, later, &mut out)
+            .beat_if_due(
+                &mut f.store,
+                &NodeKey::Legacy(f.signer.clone()),
+                &input,
+                later,
+                &mut out,
+            )
             .unwrap();
 
         let observed = f.observe().unwrap();
@@ -4152,7 +4218,7 @@ mod tests {
 
         f.sources.record_exit(
             &mut f.store,
-            &f.signer,
+            &NodeKey::Legacy(f.signer.clone()),
             &anyhow!("Orient delivery callback failed (exit status: 1)"),
             &mut out,
         );
@@ -4178,7 +4244,7 @@ mod tests {
         let mut next = test_block_on(HealthSources::open(
             &test_storage(),
             &mut f.store,
-            &f.signer,
+            &NodeKey::Legacy(f.signer.clone()),
             Duration::from_secs(60),
         ))
         .unwrap();
@@ -4227,7 +4293,7 @@ mod tests {
         // external, read-only input for this signing principal.
         f.sources.presentations = {
             let mut local = f.store.store();
-            ReceiptSource::register(&mut *local, &reader_key).unwrap()
+            ReceiptSource::register(&mut *local, &NodeKey::Legacy(reader_key.clone())).unwrap()
         };
         let before = f.store.snapshot().unwrap();
         let records: Vec<_> = before.records().unwrap().map(Result::unwrap).collect();
@@ -4343,7 +4409,7 @@ mod tests {
         let reader_key = f.signer.clone();
         f.sources.presentations = {
             let mut local = f.store.store();
-            ReceiptSource::register(&mut *local, &reader_key).unwrap()
+            ReceiptSource::register(&mut *local, &NodeKey::Legacy(reader_key.clone())).unwrap()
         };
         f.store
             .commit(
@@ -4580,7 +4646,7 @@ mod tests {
         let mut rearmed = test_block_on(HealthSources::open(
             &test_storage(),
             &mut f.store,
-            &f.signer,
+            &NodeKey::Legacy(f.signer.clone()),
             Duration::from_secs(60),
         ))
         .unwrap();
@@ -4662,7 +4728,7 @@ mod tests {
         let mut rearmed = test_block_on(HealthSources::open(
             &test_storage(),
             &mut f.store,
-            &f.signer,
+            &NodeKey::Legacy(f.signer.clone()),
             Duration::from_secs(60),
         ))
         .unwrap();
@@ -4784,7 +4850,7 @@ mod tests {
     fn present_health(f: &mut Fixture, reader: Id, events: Vec<Id>) {
         super::super::save_presentations(
             &mut f.store,
-            &f.signer,
+            &NodeKey::Legacy(f.signer.clone()),
             f.sources.presentations.source,
             reader,
             events,

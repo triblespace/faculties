@@ -13,7 +13,6 @@ use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
 use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use anyhow::{Context, Result};
-use ed25519_dalek::SigningKey;
 use triblespace::core::collection::{Collection, CollectionStoreExt};
 use triblespace::core::metadata;
 use triblespace::core::repo::BlobStoreGet;
@@ -222,10 +221,19 @@ impl Quota {
 
     /// [`Self::show`] evaluated at an explicit instant.
     pub fn show_at(&self, now: i128) -> Result<QuotaView> {
-        self.storage.with_authored(|writer, runtime| {
-            let (facts, snapshot, _) = self.read(writer, runtime, true)?;
-            view_at(&facts, &snapshot, now)
-        })
+        self.storage
+            .with_authored(|writer, runtime| self.show_in(writer, runtime, now))
+    }
+
+    /// The same strict view inside Orient's existing store borrow.
+    pub(crate) fn show_in(
+        &self,
+        writer: &mut Authored<'_>,
+        runtime: &Arc<tokio::runtime::Runtime>,
+        now: i128,
+    ) -> Result<QuotaView> {
+        let (facts, snapshot, _) = self.read(writer, runtime, true)?;
+        view_at(&facts, &snapshot, now)
     }
 
     /// [`Self::show`] over what is here, for display: the notes name each
@@ -260,41 +268,6 @@ impl Quota {
                 .open_collection_read_as(pile, DEFAULT_SCOPE_ID, &node, runtime)?;
         read_root(pile, source, runtime, complete)
     }
-}
-
-/// [`Quota::show_at`] on a store the caller already holds open, so another
-/// faculty's report (Orient's) can carry the same view. Run it outside any
-/// async runtime: the read acquires through `runtime`.
-pub fn observe_at(
-    storage: &crate::storage::Storage,
-    pile: &mut impl FacultyAccess,
-    signer: &SigningKey,
-    runtime: &Arc<tokio::runtime::Runtime>,
-    now: i128,
-) -> Result<QuotaView> {
-    let source = if let (Some(control), Some(handle)) = (
-        pile.read_control(),
-        storage.collection_handle(DEFAULT_SCOPE_ID)?,
-    ) {
-        // The borrowed Orient caller must keep its one acquisition deadline
-        // and cancellation through exact descriptor/proof reads too. The
-        // frozen reader runs outside the shared store's short local borrow.
-        let reader =
-            AcquiringReader::new(pile.snapshot()?, Arc::clone(runtime)).with_control(control);
-        if storage.collection_routes().is_some() {
-            crate::collection_names::open_workspace_read_in(
-                &reader,
-                signer.verifying_key(),
-                handle,
-            )?
-        } else {
-            crate::collection_names::open_exact_in(&reader, DEFAULT_SCOPE_ID, handle)?
-        }
-    } else {
-        storage.open_collection_read(pile, DEFAULT_SCOPE_ID, signer.verifying_key(), runtime)?
-    };
-    let (facts, snapshot, _) = read_root(pile, source, runtime, true)?;
-    view_at(&facts, &snapshot, now)
 }
 
 /// The latest observation per group in `facts`, at `now`.
@@ -1210,8 +1183,8 @@ mod tests {
         let error = quota.show_at(now()).unwrap_err();
         assert!(refuses_incomplete(&error, &pending), "{error:#}");
         storage
-            .with_store(|pile, signer, runtime| {
-                let error = observe_at(&storage, pile, signer, runtime, now()).unwrap_err();
+            .with_authored(|writer, runtime| {
+                let error = quota.show_in(writer, runtime, now()).unwrap_err();
                 assert!(refuses_incomplete(&error, &pending), "{error:#}");
                 Ok(())
             })

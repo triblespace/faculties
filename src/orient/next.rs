@@ -571,7 +571,7 @@ mod tests {
                 runtime.block_on(cmd_wake_pairs(
                     storage,
                     store,
-                    signer,
+                    &NodeKey::Legacy(signer.clone()),
                     options,
                     tint.as_ref(),
                     out,
@@ -591,7 +591,7 @@ mod tests {
                 let memory = runtime.block_on(OrientSource::open(
                     storage,
                     store,
-                    signer,
+                    &NodeKey::Legacy(signer.clone()),
                     MEMORY_SCOPE_ID,
                     "Memory",
                 ))?;
@@ -769,8 +769,12 @@ mod tests {
         fixture
             .storage
             .with_store(|store, signer, runtime| {
-                let sources =
-                    runtime.block_on(OrientSources::open(&fixture.storage, store, signer, true))?;
+                let sources = runtime.block_on(OrientSources::open(
+                    &fixture.storage,
+                    store,
+                    &NodeKey::Legacy(signer.clone()),
+                    true,
+                ))?;
                 let (person, _, _) = relations::person_fragment(
                     quiet_persona,
                     crate::relations::ProfileInput {
@@ -839,7 +843,11 @@ mod tests {
             .storage
             .with_store(|store, signer, runtime| {
                 let source = runtime
-                    .block_on(ReceiptSource::open(&fixture.storage, store, signer))?
+                    .block_on(ReceiptSource::open(
+                        &fixture.storage,
+                        store,
+                        &NodeKey::Legacy(signer.clone()),
+                    ))?
                     .source;
                 let facts = store.snapshot()?.collection(source)?.view::<TribleSet>()?;
                 assert!(!exists!(
@@ -1013,7 +1021,12 @@ mod tests {
         let sources = fixture
             .storage
             .with_store(|store, signer, runtime| {
-                runtime.block_on(OrientSources::open(&fixture.storage, store, signer, true))
+                runtime.block_on(OrientSources::open(
+                    &fixture.storage,
+                    store,
+                    &NodeKey::Legacy(signer.clone()),
+                    true,
+                ))
             })
             .unwrap();
         let mut operations = std::collections::BTreeSet::new();
@@ -1029,6 +1042,9 @@ mod tests {
                     Arc::new(AtomicBool::new(false)),
                 )
                 .unwrap();
+                let NodeKey::Legacy(signer) = signer else {
+                    panic!("legacy fixture")
+                };
                 store.cancel_in = Some(std::sync::atomic::AtomicUsize::new(borrow));
                 let Err(error) = runtime.block_on(sources.relations.maintain(&mut store, &signer))
                 else {
@@ -1142,8 +1158,12 @@ mod tests {
         fixture
             .storage
             .with_store(|store, signer, runtime| {
-                let sources =
-                    runtime.block_on(OrientSources::open(&fixture.storage, store, signer, true))?;
+                let sources = runtime.block_on(OrientSources::open(
+                    &fixture.storage,
+                    store,
+                    &NodeKey::Legacy(signer.clone()),
+                    true,
+                ))?;
                 let (person, _, _) = relations::person_fragment(
                     quiet_persona,
                     crate::relations::ProfileInput {
@@ -1212,7 +1232,11 @@ mod tests {
             .storage
             .with_store(|store, signer, runtime| {
                 let source = runtime
-                    .block_on(ReceiptSource::open(&fixture.storage, store, signer))?
+                    .block_on(ReceiptSource::open(
+                        &fixture.storage,
+                        store,
+                        &NodeKey::Legacy(signer.clone()),
+                    ))?
                     .source;
                 let facts = store.snapshot()?.collection(source)?.view::<TribleSet>()?;
                 assert!(!exists!(
@@ -1486,8 +1510,12 @@ mod tests {
             let sender = genid().id;
             let event = storage
                 .with_store(|store, signer, runtime| {
-                    let sources =
-                        runtime.block_on(OrientSources::open(&storage, store, signer, true))?;
+                    let sources = runtime.block_on(OrientSources::open(
+                        &storage,
+                        store,
+                        &NodeKey::Legacy(signer.clone()),
+                        true,
+                    ))?;
                     for (person, label) in [(persona, "isolated-zooid"), (sender, "sender")] {
                         let (fragment, _, _) = relations::person_fragment(
                             person,
@@ -1553,7 +1581,11 @@ mod tests {
             self.storage
                 .try_with_store(|store, signer, runtime| {
                     let source = runtime
-                        .block_on(ReceiptSource::open(&self.storage, store, signer))?
+                        .block_on(ReceiptSource::open(
+                            &self.storage,
+                            store,
+                            &NodeKey::Legacy(signer.clone()),
+                        ))?
                         .source;
                     let facts = store.snapshot()?.collection(source)?.view::<TribleSet>()?;
                     Ok(
@@ -1583,7 +1615,7 @@ mod tests {
                     let sources = runtime.block_on(OrientSources::open(
                         &fixture.storage,
                         store,
-                        signer,
+                        &NodeKey::Legacy(signer.clone()),
                         true,
                     ))?;
                     let (fragment, goal) = goals::goal_fragment(
@@ -1864,8 +1896,12 @@ mod tests {
         fixture
             .storage
             .with_store(|store, signer, runtime| {
-                let sources =
-                    runtime.block_on(OrientSources::open(&fixture.storage, store, signer, true))?;
+                let sources = runtime.block_on(OrientSources::open(
+                    &fixture.storage,
+                    store,
+                    &NodeKey::Legacy(signer.clone()),
+                    true,
+                ))?;
                 let (person, _, _) = relations::person_fragment(
                     quiet_persona,
                     crate::relations::ProfileInput {

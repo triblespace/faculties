@@ -8,7 +8,7 @@ use super::*;
 pub(super) async fn import(
     routing: &Storage,
     pile: &mut FacultyStore,
-    signer: &SigningKey,
+    signer: &NodeKey,
     legacy_persona: &str,
 ) -> Result<usize> {
     let legacy = OrientSource::open(
@@ -55,7 +55,7 @@ pub(super) async fn import(
         return Ok(0);
     }
 
-    require_presentation_write(&pile.snapshot()?, destination.source, signer)?;
+    require_presentation_write(pile, destination.source, signer)?;
     commit_ensured(
         pile,
         signer,
@@ -89,7 +89,7 @@ mod tests {
             let legacy = OrientSource::open(
                 &test_storage(),
                 &mut store,
-                &signer,
+                &NodeKey::Legacy(signer.clone()),
                 crate::schemas::orient::DEFAULT_SCOPE_ID,
                 "Legacy Orient",
             )
@@ -98,13 +98,14 @@ mod tests {
             let relations = OrientSource::open(
                 &test_storage(),
                 &mut store,
-                &signer,
+                &NodeKey::Legacy(signer.clone()),
                 RELATIONS_SCOPE_ID,
                 "Relations",
             )
             .await
             .unwrap();
-            let destination = ReceiptSource::register(&mut store, &signer).unwrap();
+            let destination =
+                ReceiptSource::register(&mut store, &NodeKey::Legacy(signer.clone())).unwrap();
             Self {
                 store,
                 signer,
@@ -164,9 +165,14 @@ mod tests {
             ]);
             let routing = test_storage().with_collections(routes.clone());
             assert_eq!(
-                import(&routing, &mut f.store, &f.signer, &fmt_id(*persona))
-                    .await
-                    .unwrap(),
+                import(
+                    &routing,
+                    &mut f.store,
+                    &NodeKey::Legacy(f.signer.clone()),
+                    &fmt_id(*persona)
+                )
+                .await
+                .unwrap(),
                 1
             );
             let facts = f
@@ -196,7 +202,7 @@ mod tests {
             let error = import(
                 &test_storage().with_collections(missing_legacy),
                 &mut f.store,
-                &f.signer,
+                &NodeKey::Legacy(f.signer.clone()),
                 &fmt_id(*persona),
             )
             .await
@@ -267,9 +273,14 @@ mod tests {
                 .unwrap();
 
             assert_eq!(
-                import(&test_storage(), &mut f.store, &f.signer, "legacy-alias")
-                    .await
-                    .unwrap(),
+                import(
+                    &test_storage(),
+                    &mut f.store,
+                    &NodeKey::Legacy(f.signer.clone()),
+                    "legacy-alias"
+                )
+                .await
+                .unwrap(),
                 2
             );
             let expected = entity! { &receipt @
@@ -324,17 +335,27 @@ mod tests {
             .await;
             let selector = fmt_id(*persona);
             assert_eq!(
-                import(&test_storage(), &mut f.store, &f.signer, &selector)
-                    .await
-                    .unwrap(),
+                import(
+                    &test_storage(),
+                    &mut f.store,
+                    &NodeKey::Legacy(f.signer.clone()),
+                    &selector
+                )
+                .await
+                .unwrap(),
                 1
             );
             let once = f.imported();
             let before = f.store.snapshot().unwrap();
             assert_eq!(
-                import(&test_storage(), &mut f.store, &f.signer, &selector)
-                    .await
-                    .unwrap(),
+                import(
+                    &test_storage(),
+                    &mut f.store,
+                    &NodeKey::Legacy(f.signer.clone()),
+                    &selector
+                )
+                .await
+                .unwrap(),
                 1
             );
             assert_eq!(f.imported(), once);
@@ -379,9 +400,14 @@ mod tests {
             .unwrap();
             let before = f.store.snapshot().unwrap();
             assert_eq!(
-                import(&test_storage(), &mut f.store, &f.signer, &fmt_id(*persona))
-                    .await
-                    .unwrap(),
+                import(
+                    &test_storage(),
+                    &mut f.store,
+                    &NodeKey::Legacy(f.signer.clone()),
+                    &fmt_id(*persona)
+                )
+                .await
+                .unwrap(),
                 0
             );
             assert!(f.imported().is_empty());
@@ -405,7 +431,7 @@ impl Orient {
                 let legacy = OrientSource::open(
                     &self.storage,
                     pile,
-                    signer,
+                    &NodeKey::Legacy(signer.clone()),
                     crate::schemas::orient::DEFAULT_SCOPE_ID,
                     "Legacy Orient",
                 )
