@@ -1,11 +1,8 @@
 //! Staging and publication for the Code collection.
 //!
-//! This is a near-verbatim copy of `ArchiveImportWriter` with the Archive scope
-//! replaced by the Code scope and the block-DAG vocabulary replaced by the
-//! extraction law. The helper it needs from `archive_collection.rs`
-//! (`fact_archive_contains`) is private there, so it is copied rather than
-//! widened. Generalizing both writers into one `CollectionImportWriter<S>` is
-//! the follow-up.
+//! Both owned and hosted imports use the node's active key for the source
+//! and its attachments. Staging compares facts before signing, so a replay
+//! never asks for a fresh randomized signature for an unchanged unit.
 //!
 //! Commit granularity is one COMMIT per repository per run, never one per file.
 //! `ArchiveImportWriter`'s own measurement is the reason: ~9.3 s of pile-opening
@@ -15,29 +12,29 @@
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
-use ed25519_dalek::SigningKey;
+use std::borrow::BorrowMut;
 use triblespace::core::blob::encodings::{simplearchive::SimpleArchive, UnknownBlob};
 use triblespace::core::blob::Blob;
-use triblespace::core::collection::{
-    Collection, CollectionCommit, CollectionSnapshotExt, CollectionStoreExt,
-};
+use triblespace::core::collection::Collection;
 use triblespace::core::inline::encodings::UnknownInline;
 use triblespace::core::query::TriblePattern;
-use triblespace::core::repo::async_store::{AsyncBlobStoreAcquire, AsyncBlobStoreGet};
-use triblespace::core::repo::{BlobStorePut, SnapshotSource, StorageClose, Store};
+use triblespace::core::repo::async_store::AsyncBlobStoreGet;
+use triblespace::core::repo::{BlobStorePut, SnapshotSource, StorageClose};
 use triblespace::prelude::*;
 
 use crate::schemas::code::DEFAULT_SCOPE_ID;
-use crate::storage::{AcquiringReader, FactArchive, FacultyStore};
+use crate::storage::{
+    AcquiringReader, Authored, Commit, FactArchive, FacultySnapshot, FacultyStore, NodeKey, Storage,
+};
 
 /// Stage Code fragments for commit-last publication.
-pub struct CodeImportWriter<P: SnapshotSource = FacultyStore> {
+pub struct CodeImportWriter<P = FacultyStore> {
     pile: P,
     collection: Collection<SimpleArchive>,
-    signer: SigningKey,
+    key: NodeKey,
     current: FactArchive,
     /// The open-time observation, for the texts `current`'s facts name.
-    reader: AcquiringReader<P::Snapshot>,
+    reader: AcquiringReader<FacultySnapshot>,
     delta: Fragment,
     runtime: Arc<tokio::runtime::Runtime>,
 }
@@ -46,16 +43,17 @@ impl CodeImportWriter {
     /// Open a synchronous import session. Async callers run the complete
     /// open/stage/close lifetime on a blocking worker, not inside their runtime.
     pub fn open(pile_path: &std::path::Path, key_path: Option<&std::path::Path>) -> Result<Self> {
-        let signer = crate::storage::load_signer(pile_path, key_path)?;
+        let storage = Storage::new(pile_path.to_owned(), key_path.map(ToOwned::to_owned));
+        let key = storage.node_key()?;
         let runtime = Arc::new(crate::storage::runtime()?);
-        let mut pile = crate::storage::open_store_as(pile_path, signer.verifying_key())?;
-        let result = Self::prepare(&mut pile, &signer, &runtime, None);
+        let mut pile = storage.open_owned_store(key.id().host())?;
+        let result = Self::prepare(&mut Authored::new(&mut pile, &key), &runtime, &storage);
         match result {
             Ok((collection, current, reader)) => {
                 let mut writer = Self {
                     pile,
                     collection,
-                    signer,
+                    key,
                     current,
                     reader,
                     delta: Fragment::empty(),
@@ -79,41 +77,18 @@ impl CodeImportWriter {
     }
 }
 
-impl<P> CodeImportWriter<P>
-where
-    P: Store + AsyncBlobStoreAcquire + Send,
-    P::Snapshot: AsyncBlobStoreGet,
-{
-    /// Borrow the full caller-owned store; no local-backend guard spans I/O.
-    pub fn from_store(
-        pile: P,
-        signer: &SigningKey,
+impl<'s> CodeImportWriter<&'s mut FacultyStore> {
+    /// Borrow the caller's store and key for this exact workspace.
+    pub fn selected(
+        author: &'s mut Authored<'_>,
         runtime: Arc<tokio::runtime::Runtime>,
+        storage: &Storage,
     ) -> Result<Self> {
-        Self::from_store_selected(pile, signer, runtime, None)
-    }
-
-    /// Import into the exact immutable workspace selection.
-    pub fn from_store_with_storage(
-        pile: P,
-        signer: &SigningKey,
-        runtime: Arc<tokio::runtime::Runtime>,
-        storage: &crate::storage::Storage,
-    ) -> Result<Self> {
-        Self::from_store_selected(pile, signer, runtime, Some(storage))
-    }
-
-    fn from_store_selected(
-        mut pile: P,
-        signer: &SigningKey,
-        runtime: Arc<tokio::runtime::Runtime>,
-        storage: Option<&crate::storage::Storage>,
-    ) -> Result<Self> {
-        let (source, current, reader) = Self::prepare(&mut pile, signer, &runtime, storage)?;
+        let (collection, current, reader) = Self::prepare(author, &runtime, storage)?;
         let mut writer = Self {
-            pile,
-            collection: source,
-            signer: signer.clone(),
+            key: author.key().clone(),
+            pile: author.store(),
+            collection,
             current,
             reader,
             delta: Fragment::empty(),
@@ -122,46 +97,32 @@ where
         writer.stage_fragment(crate::code::law_fragment())?;
         Ok(writer)
     }
+}
 
+impl<P: BorrowMut<FacultyStore>> CodeImportWriter<P> {
     fn prepare(
-        pile: &mut P,
-        signer: &SigningKey,
+        author: &mut Authored<'_>,
         runtime: &Arc<tokio::runtime::Runtime>,
-        storage: Option<&crate::storage::Storage>,
+        storage: &Storage,
     ) -> Result<(
         Collection<SimpleArchive>,
         FactArchive,
-        AcquiringReader<P::Snapshot>,
+        AcquiringReader<FacultySnapshot>,
     )> {
-        let source = match storage {
-            Some(storage) => {
-                storage.open_collection_read(
-                    pile,
-                    DEFAULT_SCOPE_ID,
-                    signer.verifying_key(),
-                    runtime,
-                )?;
-                storage.open_collection_write(
-                    pile,
-                    DEFAULT_SCOPE_ID,
-                    signer.verifying_key(),
-                    runtime,
-                )?
-            }
-            None => crate::collection_names::open_configured_acquiring(
-                pile,
-                DEFAULT_SCOPE_ID,
-                signer.verifying_key(),
-                runtime,
-            )?,
-        };
-        let (succinct, rank9) = crate::storage::attach_fact_indexes(pile, source)?;
-        runtime
-            .block_on(async {
-                crate::storage::tolerate_own_lag(pile.maintain_attached(succinct, signer).await)?;
-                crate::storage::tolerate_own_lag(pile.maintain_attached(rank9, signer).await)
-            })
-            .context("maintain Code import facts")?;
+        let id = author.key().id();
+        storage.open_collection_read_as(author.store(), DEFAULT_SCOPE_ID, &id, runtime)?;
+        let source =
+            storage.open_collection_write_as(author.store(), DEFAULT_SCOPE_ID, &id, runtime)?;
+        // A historical route may still be readable after the switch. Refuse
+        // it before staging blobs or publishing any attachments. Legacy
+        // imports retain their acquiring admission check at publication.
+        if matches!(author.key(), NodeKey::Keyed(_)) {
+            author.preflight_write(source, runtime)?;
+        }
+        let (succinct, rank9) = crate::storage::attach_fact_indexes(author.store(), source)?;
+        author.maintain_attached(succinct, runtime)?;
+        author.maintain_attached(rank9, runtime)?;
+        let pile = author.store();
         let reader = crate::storage::AcquiringReader::new(pile.snapshot()?, runtime.clone());
         // Read completely: what is already catalogued decides what is parsed
         // and staged, and whether a scan gets its first observation time, so
@@ -207,7 +168,7 @@ where
     /// producer recalls it: the facts, and their texts as of this writer's
     /// opening (a text published since reads as absent, which only means the
     /// answer needing it is resolved afresh).
-    pub fn catalogued(&self) -> Catalogued<P::Snapshot> {
+    pub fn catalogued(&self) -> Catalogued<FacultySnapshot> {
         Catalogued {
             facts: self.current.clone(),
             reader: self.reader.clone(),
@@ -234,7 +195,7 @@ where
         // stay semantically unreachable until a signed COMMIT names the facts
         // referencing them.
         let embedded = embedded_blobs(blobs);
-        stage_embedded_blobs(&mut self.pile, embedded)?;
+        stage_embedded_blobs(self.pile.borrow_mut(), embedded)?;
 
         self.delta += Fragment::from_parts(facts, metafacts, Default::default());
         Ok(())
@@ -248,23 +209,25 @@ where
     ///
     /// `current` MUST absorb what was just published, or the next unit's
     /// idempotence check would re-stage facts this commit already carries.
-    pub fn commit_unit(&mut self) -> Result<Option<CollectionCommit>> {
+    pub fn commit_unit(&mut self) -> Result<Option<Commit>> {
         if self.delta.facts().is_empty() {
             return Ok(None);
         }
         let fragment = std::mem::replace(&mut self.delta, Fragment::empty());
         let published = fragment.facts().clone();
-        crate::collection_names::require_command_write_admission_acquiring(
-            &mut self.pile,
-            self.collection,
-            &self.signer,
-            "Code",
-            "code find",
-            &self.runtime,
-        )?;
-        let commit = self
-            .pile
-            .commit(self.collection, &self.signer, fragment)
+        let mut author = Authored::new(self.pile.borrow_mut(), &self.key);
+        if let NodeKey::Legacy(signer) = &self.key {
+            crate::collection_names::require_command_write_admission_acquiring(
+                author.store(),
+                self.collection,
+                signer,
+                "Code",
+                "code find",
+                &self.runtime,
+            )?;
+        }
+        let commit = author
+            .commit(self.collection, fragment)
             .context("commit authored Code projection unit")?;
         self.current = extend_archive(&self.current, &published);
         // What every faculty write does: attach the new frontier into each
@@ -273,11 +236,7 @@ where
         // take stored attachments only, see this commit.
         drop(
             self.runtime
-                .block_on(crate::storage::ensure_downstream(
-                    &mut self.pile,
-                    self.collection,
-                    &self.signer,
-                ))
+                .block_on(author.ensure_downstream_report(self.collection))
                 .context("Code unit was committed, but ensuring its attachments failed")?,
         );
         Ok(Some(commit))

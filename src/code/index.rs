@@ -150,32 +150,25 @@ impl Code {
     /// Register both lexical covers and bring them up to date. After that,
     /// each `code ingest` keeps them current; reads never do.
     pub fn index(&self) -> Result<IndexReport> {
-        self.storage().with_store(|store, signer, runtime| {
-            let source = self.storage().open_collection_read(
-                store,
-                DEFAULT_SCOPE_ID,
-                signer.verifying_key(),
-                runtime,
-            )?;
+        self.storage().with_authored(|author, runtime| {
+            let id = author.key().id();
+            let store = author.store();
+            let source =
+                self.storage()
+                    .open_collection_read_as(store, DEFAULT_SCOPE_ID, &id, runtime)?;
             let doc_target = register(store, source, attrs::doc.id())?;
             let text_target = register(store, source, attrs::source_tokens.id())?;
-            let (doc_snapshot, text_snapshot) = runtime.block_on(async {
-                let doc_snapshot = store
-                    .maintain_attached(doc_target, signer)
-                    .await
-                    .context("maintain Code prose BM25 cover")?;
-                let text_snapshot = store
-                    .maintain_attached(text_target, signer)
-                    .await
-                    .context("maintain Code token BM25 cover")?;
-                Ok::<_, anyhow::Error>((doc_snapshot, text_snapshot))
-            })?;
-            let doc_snapshot = AcquiringReader::new(doc_snapshot, runtime.clone());
-            let text_snapshot = AcquiringReader::new(text_snapshot, runtime.clone());
+            author
+                .maintain_attached(doc_target, runtime)
+                .context("maintain Code prose BM25 cover")?;
+            author
+                .maintain_attached(text_target, runtime)
+                .context("maintain Code token BM25 cover")?;
+            let reader = AcquiringReader::new(author.store().snapshot()?, runtime.clone());
             // Counted over what each cover could read; the notes name the
             // rest. Maintenance above is what writes the covers.
             let mut notes = Vec::new();
-            let doc_selected = doc_snapshot.attached_acquiring(doc_target)?;
+            let doc_selected = reader.attached_acquiring(doc_target)?;
             let doc_view = doc_selected.view::<CodeBM25View>()?;
             let doc_unread = doc_selected.residual();
             notes.extend(crate::storage::unread_foundations_note(
@@ -187,7 +180,7 @@ impl Code {
                 .iter()
                 .map(|index| index.doc_count())
                 .sum();
-            let text_selected = text_snapshot.attached_acquiring(text_target)?;
+            let text_selected = reader.attached_acquiring(text_target)?;
             let text_view = text_selected.view::<CodeBM25View>()?;
             let text_unread = text_selected.residual();
             notes.extend(crate::storage::unread_foundations_note(
@@ -199,7 +192,7 @@ impl Code {
                 .iter()
                 .map(|index| index.doc_count())
                 .sum();
-            let source_elements = text_snapshot.collection(source)?.support()?.len();
+            let source_elements = reader.collection(source)?.support()?.len();
             Ok(IndexReport {
                 doc_documents,
                 text_documents,
@@ -340,7 +333,8 @@ impl Code {
     /// over the fact archive it already holds for placing the hits.
     fn bm25_scores(&self, query: &str, tier: Tier) -> Result<(TextScores, Vec<Support>)> {
         let targets = self.lexical_targets()?;
-        self.storage().with_store(|store, _, runtime| {
+        self.storage().with_authored(|author, runtime| {
+            let store = author.store();
             let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
             score_texts(&reader, targets, query, tier)
         })
@@ -349,13 +343,12 @@ impl Code {
     /// Register the existing mappings before taking the operation's observation.
     /// This does not maintain either lexical cover.
     pub(crate) fn lexical_targets(&self) -> Result<[Collection<PortableBM25Blob>; 2]> {
-        self.storage().with_store(|store, signer, runtime| {
-            let source = self.storage().open_collection_read(
-                store,
-                DEFAULT_SCOPE_ID,
-                signer.verifying_key(),
-                runtime,
-            )?;
+        self.storage().with_authored(|author, runtime| {
+            let id = author.key().id();
+            let store = author.store();
+            let source =
+                self.storage()
+                    .open_collection_read_as(store, DEFAULT_SCOPE_ID, &id, runtime)?;
             Ok([
                 register(store, source, attrs::doc.id())?,
                 register(store, source, attrs::source_tokens.id())?,

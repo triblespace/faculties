@@ -539,3 +539,96 @@ fn a_lagging_attachment_is_named_by_the_read_not_rebuilt() {
     );
     storage.close().unwrap();
 }
+
+#[test]
+fn switched_code_ingest_indexes_and_replays_without_the_retired_key() -> anyhow::Result<()> {
+    use crate::code::index::Tier;
+    use triblespace::core::{
+        collection::{attached_to, CollectionRead},
+        repo::{KeyedCommitRead, SnapshotSource},
+        signing::SCHEME_ML_DSA_44,
+        signing_key_file,
+    };
+    let f = Fixture::new();
+    let key = f.directory.path().join("code.key");
+    let pile = f.directory.path().join("code.pile");
+    let storage = f.code.storage();
+    let old = storage.with_authored(|writer, runtime| {
+        let id = writer.key().id();
+        Ok(storage
+            .open_collection_write_as(writer.store(), DEFAULT_SCOPE_ID, &id, runtime)?
+            .handle())
+    })?;
+    let retired = key.with_file_name(signing_key_file::switch::RETIRED_NAME);
+    fs::rename(&key, &retired)?;
+    signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+    let (root, author) = storage.with_authored(|writer, runtime| {
+        let crate::storage::NodeKey::Keyed(node) = writer.key() else {
+            unreachable!()
+        };
+        let id = writer.key().id();
+        let source =
+            storage.open_collection_write_as(writer.store(), DEFAULT_SCOPE_ID, &id, runtime)?;
+        Ok((source.handle(), node.handle()))
+    })?;
+    let dir = f.repo(
+        "garden",
+        &[("lib.rs", "/// First bloom\npub fn freesia() {}\n")],
+    );
+    let stale = Code::with_storage(
+        storage
+            .clone()
+            .with_collections([(DEFAULT_SCOPE_ID, old)].into_iter().collect()),
+    );
+    let error = stale
+        .ingest(std::slice::from_ref(&dir), &IngestOptions::default())
+        .unwrap_err();
+    assert!(
+        error
+            .downcast_ref::<crate::storage::KeyedWriteRefused>()
+            .is_some(),
+        "{error:#}"
+    );
+    let report = f.code.index()?;
+    assert!(report.doc_documents > 0 && report.text_documents > 0);
+    fs::rename(retired, f.directory.path().join("put-away.key"))?;
+    fs::write(
+        dir.join("lib.rs"),
+        "/// Second bloom\npub fn foxglove() {}\n",
+    )?;
+    commit(&dir);
+    for _ in 0..2 {
+        f.code
+            .ingest(std::slice::from_ref(&dir), &IngestOptions::default())?;
+    }
+    assert_eq!(f.code.find("foxglove", &Filter::default())?.hits.len(), 1);
+    let search = f
+        .code
+        .search("foxglove", Tier::Text, 5, &Filter::default())?;
+    assert!(search.stale.is_none() && !search.groups.is_empty());
+    let mut owned = crate::code::ingest::CodeImportWriter::open(&pile, Some(&key))?;
+    assert!(owned.commit_unit()?.is_none());
+    owned.close(Ok(()))?;
+    let mut store = crate::storage::open_pile_strict_as_keyed(&pile, author)?;
+    let snapshot = store.snapshot()?;
+    assert_eq!(snapshot.records()?.count(), 0, "legacy records");
+    let claims = snapshot.keyed_commits(root)?;
+    assert_eq!(claims.len(), 2, "one per revision, none for replay");
+    for claim in claims {
+        assert_eq!(claim.public_key(), author);
+        claim.verify(&snapshot)?;
+    }
+    let indexes = attached_to(&snapshot, root)?;
+    assert_eq!(indexes.len(), 4, "Succinct, Rank9 and two lexical indexes");
+    for target in indexes {
+        let records = snapshot.inner().keyed_attaches(target.handle)?;
+        assert_eq!(records.len(), 2);
+        for record in records {
+            assert_eq!(record.public_key(), author);
+            record.verify(&snapshot)?;
+        }
+    }
+    drop(snapshot);
+    store.close()?;
+    Ok(())
+}

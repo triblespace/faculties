@@ -408,7 +408,7 @@ impl Storage {
         storage
     }
 
-    fn open_owned_store(&self, host: Host) -> Result<FacultyStore> {
+    pub(crate) fn open_owned_store(&self, host: Host) -> Result<FacultyStore> {
         let pile = match host {
             Host::Legacy(key) => open_pile_strict_as(&self.pile, key)?,
             Host::Keyed(handle) => open_pile_strict_as_keyed(&self.pile, handle)?,

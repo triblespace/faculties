@@ -12,8 +12,8 @@ use anybytes::View;
 use anyhow::{anyhow, bail, Context, Result};
 use hifitime::Epoch;
 use triblespace::core::blob::encodings::succinctarchive::Rank9AcceleratedSuccinctArchiveBlob;
+use triblespace::core::collection::CollectionSnapshotExt;
 use triblespace::core::collection::{AttachedSnapshot, Support};
-use triblespace::core::collection::{CollectionSnapshotExt, CollectionStoreExt};
 use triblespace::core::query::TriblePattern;
 use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
 #[allow(unused_imports)]
@@ -322,11 +322,13 @@ impl Code {
     /// rest. A foundation no stored attachment reaches stays out of the facts
     /// and is named beside the answer ([`read_notes`]), never rebuilt here.
     pub(crate) fn observe(&self) -> Result<Observed> {
-        self.storage.with_store(|store, signer, runtime| {
-            let source = self.storage.open_collection_read(
+        self.storage.with_authored(|author, runtime| {
+            let id = author.key().id();
+            let store = author.store();
+            let source = self.storage.open_collection_read_as(
                 store,
                 crate::schemas::code::DEFAULT_SCOPE_ID,
-                signer.verifying_key(),
+                &id,
                 runtime,
             )?;
             let (_, rank9) = crate::storage::attach_fact_indexes(store, source)?;
@@ -381,13 +383,9 @@ impl Code {
             return Ok(report);
         }
 
-        report.repos = self.storage.with_store(|store, signer, runtime| {
-            let mut writer = ingest::CodeImportWriter::from_store_with_storage(
-                store,
-                signer,
-                runtime.clone(),
-                &self.storage,
-            )?;
+        report.repos = self.storage.with_authored(|author, runtime| {
+            let mut writer =
+                ingest::CodeImportWriter::selected(author, runtime.clone(), &self.storage)?;
             let mut rows = Vec::new();
             for plan in plans {
                 rows.push(ingest_repository(
@@ -910,17 +908,11 @@ pub fn worktree_commit(sources: &[(String, Vec<u8>)]) -> String {
     format!("worktree:{}", hasher.finalize().to_hex())
 }
 
-fn ingest_repository<P>(
-    writer: &mut ingest::CodeImportWriter<P>,
+fn ingest_repository(
+    writer: &mut ingest::CodeImportWriter<&mut crate::storage::FacultyStore>,
     plan: RepoPlan,
     fresh_bindings: bool,
-) -> Result<RepoIngest>
-where
-    P: triblespace::core::repo::Store
-        + triblespace::core::repo::async_store::AsyncBlobStoreAcquire
-        + Send,
-    P::Snapshot: triblespace::core::repo::async_store::AsyncBlobStoreGet,
-{
+) -> Result<RepoIngest> {
     let repo_handle = code::text_handle(&plan.repo);
     let commit_handle = code::text_handle(&plan.commit);
 
