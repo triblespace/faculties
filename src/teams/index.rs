@@ -592,9 +592,5 @@ pub fn derive_wemm(
     storage: &crate::storage::Storage,
     session: &crate::wemm::Session,
 ) -> Result<crate::wemm::Derived> {
-    storage.with_store(|store, signer, runtime| {
-        let collection =
-            storage.open_collection_local(store, DEFAULT_SCOPE_ID, signer.verifying_key())?;
-        session.derive(store, collection, &text_attributes(), signer, runtime)
-    })
+    session.derive_scope(storage, DEFAULT_SCOPE_ID, &text_attributes())
 }

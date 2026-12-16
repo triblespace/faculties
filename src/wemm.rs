@@ -1115,6 +1115,29 @@ impl Session {
         register_index(store, source, attributes, self.identity, reader)
     }
 
+    /// Bootstrap the selected source's index with the same node that
+    /// opens it. A typed node never loads the retired signing secret.
+    pub(crate) fn derive_scope(
+        &self,
+        storage: &crate::storage::Storage,
+        scope: Id,
+        attributes: &[Id],
+    ) -> Result<Derived> {
+        storage.with_authored(|writer, runtime| {
+            let key = writer.key();
+            let store = writer.store();
+            let source = storage.open_collection_read_as(store, scope, &key.id(), runtime)?;
+            match key {
+                crate::storage::NodeKey::Legacy(signer) => {
+                    self.derive(store, source, attributes, signer, runtime)
+                }
+                crate::storage::NodeKey::Keyed(node) => {
+                    self.derive(store, source, attributes, node, runtime)
+                }
+            }
+        })
+    }
+
     /// Derive rows for every foundation of `source` that has none, naming
     /// each derived foundation on stderr. A rerun derives only what is still
     /// missing; a foundation is published as soon as it is done, so stopping
@@ -1124,7 +1147,7 @@ impl Session {
         store: &mut FacultyStore,
         source: Collection<SimpleArchive>,
         attributes: &[Id],
-        signer: &SigningKey,
+        signer: &impl Backfill<FacultyStore>,
         runtime: &Arc<tokio::runtime::Runtime>,
     ) -> Result<Derived> {
         let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
@@ -1141,7 +1164,7 @@ impl Session {
         store: &mut FacultyStore,
         source: Collection<SimpleArchive>,
         target: Target,
-        signer: &SigningKey,
+        signer: &impl Backfill<FacultyStore>,
         runtime: &Arc<tokio::runtime::Runtime>,
     ) -> Result<Derived> {
         let started = std::time::Instant::now();
@@ -1165,7 +1188,7 @@ impl Session {
     /// installed around each poll (so whichever thread polls it computes
     /// with this model), and nothing counted or logged beyond the per
     /// foundation progress lines. `budget` bounds the call
-    /// (`maintain_limited_with`): the rest is left owed and the call
+    /// through [`Backfill`]. The rest is left owed and the call
     /// reports `Partial`; `Full` derives the whole backlog. What
     /// [`Self::maintain`] and a maintenance registration
     /// ([`declared::Registration`]) run.
@@ -1174,7 +1197,7 @@ impl Session {
         pile: &'a mut S,
         target: Target,
         backlog: usize,
-        signer: &'a SigningKey,
+        signer: &'a impl Backfill<S>,
         budget: triblespace::core::budget::Budget,
     ) -> Derivation<'a, S>
     where
@@ -1187,7 +1210,7 @@ impl Session {
         PROGRESS.with(|progress| progress.set((0, backlog)));
         Box::pin(InRuntime {
             runtime: Arc::clone(&self.runtime),
-            inner: Box::pin(pile.maintain_limited_with::<Progress>(target, signer, budget)),
+            inner: signer.backfill::<Progress>(pile, target, budget),
         })
     }
 
@@ -1446,6 +1469,38 @@ impl Drop for Session {
     }
 }
 
+/// Select the leaf publisher without changing how a model is bound or scheduled.
+pub trait Backfill<S: Store>: Sync {
+    fn backfill<'a, M: DeriveMapping<Target = NvFp4CosineSet<Embedding>>>(
+        &'a self,
+        pile: &'a mut S,
+        target: Target,
+        budget: triblespace::core::budget::Budget,
+    ) -> Derivation<'a, S>;
+}
+
+impl<S: Store + AsyncBlobStoreAcquire + Send> Backfill<S> for SigningKey {
+    fn backfill<'a, M: DeriveMapping<Target = NvFp4CosineSet<Embedding>>>(
+        &'a self,
+        pile: &'a mut S,
+        target: Target,
+        budget: triblespace::core::budget::Budget,
+    ) -> Derivation<'a, S> {
+        Box::pin(pile.maintain_limited_with::<M>(target, self, budget))
+    }
+}
+
+impl Backfill<FacultyStore> for crate::storage::KeyedNode {
+    fn backfill<'a, M: DeriveMapping<Target = NvFp4CosineSet<Embedding>>>(
+        &'a self,
+        pile: &'a mut FacultyStore,
+        target: Target,
+        budget: triblespace::core::budget::Budget,
+    ) -> Derivation<'a, FacultyStore> {
+        Box::pin(pile.backfill_derived_keyed_with::<M>(target, self.signer(), budget))
+    }
+}
+
 /// A bounded derivation of a WeMM index: the snapshot after it, and whether
 /// its budget left foundations owed.
 pub type Derivation<'a, S> = std::pin::Pin<
@@ -1465,12 +1520,12 @@ pub type Derivation<'a, S> = std::pin::Pin<
 
 /// A future polled with a WeMM runtime installed in this thread's slot for
 /// the duration of each poll, and removed between polls.
-struct InRuntime<F> {
+struct InRuntime<F: ?Sized> {
     runtime: Arc<Mutex<WemmRuntime>>,
     inner: std::pin::Pin<Box<F>>,
 }
 
-impl<F, T> std::future::Future for InRuntime<F>
+impl<F: ?Sized, T> std::future::Future for InRuntime<F>
 where
     F: std::future::Future<Output = std::result::Result<T, CollectionRealizationError>>,
 {

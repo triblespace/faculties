@@ -391,7 +391,7 @@ fn run_upkeep<D, A>(
     between: impl Fn(&faculties::storage::Storage, &faculties::maintenance::Upkeep<D, A>),
 ) -> Result<()>
 where
-    D: triblespace::core::collection::Mappings,
+    D: faculties::maintenance::NodeMappings,
     A: triblespace::core::collection::Mappings,
 {
     let storage = faculties::storage::Storage::shared(pile.to_path_buf(), key);

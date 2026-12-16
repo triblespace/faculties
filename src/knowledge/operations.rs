@@ -310,7 +310,11 @@ impl Knowledge {
     /// Writing a fragment never embeds.
     #[cfg(feature = "wemm")]
     pub fn derive_wemm(&self, session: &crate::wemm::Session) -> Result<crate::wemm::Derived> {
-        derive_wemm(self.storage(), session)
+        session.derive_scope(
+            &self.storage,
+            schema::DEFAULT_SCOPE_ID,
+            &content_attributes(),
+        )
     }
     /// Rank current revisions by meaning under the model the environment
     /// names, as the resident maintainer embeds the query
@@ -3199,22 +3203,6 @@ fn cmd_batch_import(storage: KnowledgeStorage<'_>, imports: Vec<(Id, String)>) -
 #[cfg(feature = "wemm")]
 fn content_attributes() -> [Id; 1] {
     [schema::attrs::content.id()]
-}
-
-#[cfg(feature = "wemm")]
-fn derive_wemm(
-    storage: KnowledgeStorage<'_>,
-    session: &crate::wemm::Session,
-) -> Result<crate::wemm::Derived> {
-    storage.with_pile(|pile, signer, runtime| {
-        let source = storage.storage.open_collection_read(
-            pile,
-            schema::DEFAULT_SCOPE_ID,
-            signer.verifying_key(),
-            runtime,
-        )?;
-        session.derive(pile, source, &content_attributes(), signer, runtime)
-    })
 }
 
 /// Current revisions ranked by their best WeMM cosine: the index joined at

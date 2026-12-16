@@ -21,7 +21,7 @@
 //! maintains what its own records name.
 
 use crate::archive_bm25::{ArchiveTextBm25Mapping, ARCHIVE_TEXT_BM25_MAPPING_V3};
-use crate::storage::{NodeKey, Storage};
+use crate::storage::{FacultySnapshot, FacultyStore, KeyedNode, NodeKey, Storage};
 use anyhow::Result;
 use std::sync::Arc;
 use std::time::Instant;
@@ -30,6 +30,36 @@ use triblespace::core::collection::{
     Mappings as _,
 };
 use triblespace::core::repo::SnapshotSource;
+
+/// Extra registrations the faculty daemon can maintain as a typed node.
+/// The generic Driver still supplies an Ed25519 key through Mappings.
+pub trait NodeMappings: triblespace::core::collection::Mappings {
+    fn maintain_keyed<'a>(
+        &'a self,
+        store: &'a mut FacultyStore,
+        snapshot: &FacultySnapshot,
+        index: CollectionHandle,
+        node: &'a KeyedNode,
+    ) -> triblespace::core::collection::Maintenance<'a, FacultyStore>;
+}
+
+impl NodeMappings for () {
+    fn maintain_keyed<'a>(
+        &'a self,
+        _: &'a mut FacultyStore,
+        _: &FacultySnapshot,
+        _: CollectionHandle,
+        _: &'a KeyedNode,
+    ) -> triblespace::core::collection::Maintenance<'a, FacultyStore> {
+        Box::pin(async {
+            Err(
+                triblespace::core::collection::CollectionRealizationError::resolution(
+                    "no registered mapping",
+                ),
+            )
+        })
+    }
+}
 
 /// The attached mappings faculties defines.
 pub type Mappings = AttachedMapping<ArchiveTextBm25Mapping>;
@@ -83,7 +113,7 @@ impl<D: triblespace::core::collection::Mappings> Upkeep<D, ()> {
 
 impl<D, A> Upkeep<D, A>
 where
-    D: triblespace::core::collection::Mappings,
+    D: NodeMappings,
     A: triblespace::core::collection::Mappings,
 {
     /// The registration beside faculties' attached mappings.
@@ -98,10 +128,8 @@ where
     /// next pass is due even if the pile does not grow. Only a failure to
     /// read the store at all is an error.
     ///
-    /// Typed nodes publish Archive ATTACHes without a parent MERGE. Other
-    /// registrations (currently WeMM DERIVE) have no keyed maintenance path.
-    /// Report outstanding work and keep serving queries without signing
-    /// anything with the retired key.
+    /// Typed nodes publish Archive ATTACHes and registered DERIVE leaves
+    /// without local MERGEs or access to a retired signing key.
     pub fn pass(&mut self, storage: &Storage) -> Result<Option<Instant>> {
         let (registered, sink) = (&self.registered, &self.sink);
         storage.with_authored(|writer, runtime| {
@@ -140,6 +168,9 @@ where
                             target, node.signer(),
                         ))
                     }
+                    NodeKey::Keyed(node) if !attached => runtime.block_on(
+                        registered.1.maintain_keyed(store, &snapshot, index, node),
+                    ),
                     NodeKey::Keyed(_) => {
                         sink(&format!(
                             "maintain: index {} not maintained: no keyed maintenance for {algorithm:X} ({pending} pending)",
@@ -161,7 +192,7 @@ where
                         ));
                     }
                     Ok(_) => {}
-                    Err(error) => sink(&format!("maintain: {kind} {} failed: {error}", short(index))),
+                    Err(error) => sink(&format!("maintain: {kind} {} failed: {error} ({pending} pending)", short(index))),
                 }
             }
             Ok(())

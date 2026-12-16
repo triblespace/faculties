@@ -79,12 +79,12 @@ struct TestBinder {
 
 /// A future polled with the stand-in's model bound on the polling thread,
 /// as the runtime is installed around each poll.
-struct WithBound<F> {
+struct WithBound<F: ?Sized> {
     model: WemmIdentity,
     inner: std::pin::Pin<Box<F>>,
 }
 
-impl<F: std::future::Future> std::future::Future for WithBound<F> {
+impl<F: std::future::Future + ?Sized> std::future::Future for WithBound<F> {
     type Output = F::Output;
 
     fn poll(
@@ -123,7 +123,7 @@ impl Binder for TestBinder {
         pile: &'a mut S,
         target: Target,
         _backlog: usize,
-        signer: &'a SigningKey,
+        signer: &'a impl Backfill<S>,
         budget: Budget,
     ) -> Derivation<'a, S>
     where
@@ -133,7 +133,7 @@ impl Binder for TestBinder {
         let (log, model) = (self.log.clone(), *model);
         let inner = WithBound {
             model,
-            inner: Box::pin(pile.maintain_limited_with::<StandIn>(target, signer, budget)),
+            inner: signer.backfill::<StandIn>(pile, target, budget),
         };
         Box::pin(async move {
             let after = inner.await?;
@@ -1737,7 +1737,7 @@ fn switched_pass_reports_owed_leaves_without_binding_the_retired_writer() -> Res
         pass.lines
             .iter()
             .any(|line| line.contains(&short(index.handle()))
-                && line.contains("no keyed maintenance")
+                && line.contains("check index WRITE")
                 && line.contains("1 pending")),
         "{:?}",
         pass.lines
@@ -1794,4 +1794,89 @@ fn typed_archive_pass_attaches_the_next_fact_without_a_legacy_secret() -> Result
     storage.close()?;
     assert_eq!(lag()?, 0, "{:?}", lines.lock().unwrap());
     Ok(())
+}
+
+#[test]
+fn keyed_daemon_resumes_a_declared_index_without_a_legacy_secret() -> Result<()> {
+    use triblespace::core::{
+        collection::KeyedFoundation, repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44,
+        signing_key_file,
+    };
+    let dir = tempfile::tempdir()?;
+    let pile = dir.path().join("declared.pile");
+    std::fs::File::create(&pile)?;
+    let key = dir.path().join("self.key");
+    signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+    let storage = Storage::shared_local(pile, Some(key));
+    let model = identity(2, GB10_NATIVE_BF16_PROFILE);
+    let (source, target) = storage.with_authored(|writer, runtime| {
+        let crate::storage::NodeKey::Keyed(node) = writer.key() else {
+            unreachable!()
+        };
+        let id = writer.key().id();
+        let source = storage.open_collection_read_as(
+            writer.store(),
+            crate::schemas::memory::DEFAULT_SCOPE_ID,
+            &id,
+            runtime,
+        )?;
+        writer.commit(source, entity! { _ @ metadata::name: "one" })?;
+        let before = writer.store().snapshot()?;
+        let (_, target) = super::super::register_index(
+            writer.store(),
+            source,
+            &[metadata::name.id()],
+            model,
+            &before,
+        )?;
+        // A first signed leaf makes the descriptor discoverable.
+        let (_, progress) = runtime.block_on(WithBound {
+            model,
+            inner: node.backfill::<StandIn>(writer.store(), target, Budget::Full),
+        })?;
+        assert_eq!(progress, Progress::Complete);
+        for name in ["two", "three"] {
+            writer.commit(source, entity! { _ @ metadata::name: name })?;
+        }
+        Ok((source, target))
+    })?;
+    let check = |missing| {
+        storage.with_authored(|writer, _| {
+            let snapshot = writer.store().snapshot()?;
+            assert_eq!(underived(&snapshot, source, target)?, missing);
+            let crate::storage::NodeKey::Keyed(node) = writer.key() else {
+                unreachable!()
+            };
+            let leaves = snapshot.keyed_foundations(target.handle())?;
+            assert_eq!(leaves.len(), 3 - missing);
+            for leaf in leaves {
+                let KeyedFoundation::Derive(leaf) = leaf else {
+                    panic!("expected only DERIVE records")
+                };
+                assert_eq!(leaf.public_key(), node.handle());
+                leaf.verify(&*snapshot)?;
+            }
+            Ok(())
+        })
+    };
+    let mut daemon = Daemon::new(
+        storage.clone(),
+        TestBinder {
+            log: Default::default(),
+            unbindable: vec![],
+            keeps_every_bind: false,
+            bind_takes: Duration::ZERO,
+            maintain_takes: Duration::ZERO,
+        },
+        config(1, &[model]),
+    );
+    check(2)?;
+    let pass = daemon.pass()?;
+    assert!(pass.retry_at.is_some(), "{:?}", pass.lines);
+    check(1)?;
+    storage.close()?;
+    assert!(daemon.pass()?.retry_at.is_none());
+    check(0)?;
+    assert!(daemon.pass()?.retry_at.is_none());
+    check(0)
 }

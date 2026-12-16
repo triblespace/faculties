@@ -405,7 +405,7 @@ impl Authored<'_> {
 /// Decide exact WRITE on frozen evidence, without adding any missing key blobs.
 pub(crate) fn decide_keyed_write_for<R: triblespace::core::repo::BlobStoreGet + KeyedProofRead>(
     snapshot: &R,
-    collection: Collection<SimpleArchive>,
+    collection: Collection<impl triblespace::core::collection::CollectionEncoding>,
     author: Principal,
 ) -> Result<()> {
     let proofs = snapshot

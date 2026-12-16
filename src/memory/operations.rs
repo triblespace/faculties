@@ -264,16 +264,7 @@ impl Memory {
     /// pile grows. Writing a memory never embeds.
     #[cfg(feature = "wemm")]
     pub fn derive_wemm(&self, session: &crate::wemm::Session) -> Result<crate::wemm::Derived> {
-        self.with_operation(|storage| {
-            storage.with_store(&[MEMORY_SCOPE_ID], |pile, signer, runtime| {
-                let source = storage.storage.open_collection_local(
-                    pile,
-                    MEMORY_SCOPE_ID,
-                    signer.verifying_key(),
-                )?;
-                session.derive(pile, source, &content_attributes(), signer, runtime)
-            })
-        })
+        session.derive_scope(&self.storage, MEMORY_SCOPE_ID, &content_attributes())
     }
     /// `memory correct <id>`: write the next record of `<id>`'s correction
     /// register, following its current heads. A replacement is an ordinary

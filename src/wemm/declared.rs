@@ -49,7 +49,7 @@
 //! copies of its weights) and both derive its indexes (the same leaves,
 //! twice).
 
-use super::{Derivation, Derived, Session, Target};
+use super::{Backfill, Derivation, Derived, Session, Target};
 use crate::maintenance::Sink;
 use crate::storage::{underived, Authored};
 use anyhow::{Context, Result};
@@ -333,7 +333,7 @@ pub trait Binder: Send {
         pile: &'a mut S,
         target: Target,
         backlog: usize,
-        signer: &'a SigningKey,
+        signer: &'a impl Backfill<S>,
         budget: Budget,
     ) -> Derivation<'a, S>
     where
@@ -413,7 +413,7 @@ impl Binder for SessionBinder {
         pile: &'a mut S,
         target: Target,
         backlog: usize,
-        signer: &'a SigningKey,
+        signer: &'a impl Backfill<S>,
         budget: Budget,
     ) -> Derivation<'a, S>
     where
@@ -767,6 +767,113 @@ fn names(members: &[Member]) -> String {
         .join(",")
 }
 
+impl<B: Binder> crate::maintenance::NodeMappings for Registration<B> {
+    fn maintain_keyed<'a>(
+        &'a self,
+        store: &'a mut crate::storage::FacultyStore,
+        snapshot: &crate::storage::FacultySnapshot,
+        index: CollectionHandle,
+        node: &'a crate::storage::KeyedNode,
+    ) -> Maintenance<'a, crate::storage::FacultyStore> {
+        // Skip a legacy or inaccessible target before binding a costly model.
+        // Core checks WRITE again on the actual publication frontier.
+        let admitted = Target::open(snapshot, index)
+            .map_err(|e| resolution("open the index", e))
+            .and_then(|target| {
+                crate::storage::decide_keyed_write_for(snapshot, target, node.handle())
+                    .map_err(|e| resolution("check index WRITE", e))
+            });
+        if let Err(error) = admitted {
+            return Box::pin(async move { Err(error) });
+        }
+        self.maintain_as(store, snapshot, index, node)
+    }
+}
+
+impl<B: Binder> Registration<B> {
+    /// Bind the index's model if it has work and is not bound (or say why
+    /// not), then derive its backlog with it until [`DERIVE_BUDGET`] has
+    /// passed, and stop at the next foundation if more are owed. A
+    /// foundation can take seconds and a backlog hours, and the daemon
+    /// answers queries only between passes ([`Self::serve_queries`]), so a
+    /// call that stopped leaves the next pass due at once
+    /// ([`Mappings::due`]): a query waits for about the budget or one
+    /// foundation, whichever is longer, per index with work, and indexes
+    /// with work take turns. With WeMM's foundations a call derives one.
+    fn maintain_as<'a, S>(
+        &'a self,
+        pile: &'a mut S,
+        snapshot: &S::Snapshot,
+        handle: CollectionHandle,
+        signer: &'a impl Backfill<S>,
+    ) -> Maintenance<'a, S>
+    where
+        S: Store + AsyncBlobStoreAcquire + Send,
+    {
+        let opened = |source| -> Result<_, CollectionRealizationError> {
+            let source = Collection::<SimpleArchive>::open(snapshot, source)
+                .map_err(|e| resolution("open the index's source", e))?;
+            let target =
+                Target::open(snapshot, handle).map_err(|e| resolution("open the index", e))?;
+            Ok((source, target))
+        };
+        let work = {
+            let mut state = self.state();
+            match Self::found(&state, handle) {
+                Some((identity, (_, source, Some(backlog)))) if backlog > 0 => {
+                    self.ensure_bound(&mut state, identity).map(|slot| {
+                        state.bound[slot].served = state.passes;
+                        (
+                            identity,
+                            opened(source),
+                            backlog,
+                            state.bound[slot].model.clone(),
+                        )
+                    })
+                }
+                _ => None,
+            }
+        };
+        Box::pin(async move {
+            let Some((identity, opened, backlog, model)) = work else {
+                return pile
+                    .snapshot()
+                    .map_err(|e| resolution("observe the index", e));
+            };
+            let started = Instant::now();
+            let (source, target) = opened?;
+            let budget = Budget::Time(self.config.derive_budget);
+            let future = self
+                .state()
+                .binder
+                .maintain(&model, &mut *pile, target, backlog, signer, budget);
+            let result = future.await;
+            // The call stopped with foundations owed.
+            if matches!(result, Ok((_, Progress::Partial))) {
+                self.state().stopped = true;
+            }
+            let after = pile
+                .snapshot()
+                .map_err(|e| resolution("observe the index", e))?;
+            let derived = Derived::observe(&after, source, target, backlog, started)
+                .map_err(|e| resolution("count the index's backlog", e))?;
+            match result {
+                Ok(_) if derived.derived > 0 || derived.missing > 0 => self.log(format!(
+                    "maintain: {derived} (model {})",
+                    model_name(&identity)
+                )),
+                Ok(_) => {}
+                Err(error) => self.log(format!(
+                    "maintain: index {} (model {}) failed: {error}",
+                    short(handle),
+                    model_name(&identity)
+                )),
+            }
+            Ok(after)
+        })
+    }
+}
+
 impl<B: Binder> Mappings for Registration<B> {
     fn runs(&self, algorithm: Id) -> bool {
         algorithm == WEMM_CONTENT_WINDOWS_TO_NVFP4
@@ -882,15 +989,6 @@ impl<B: Binder> Mappings for Registration<B> {
             .unwrap_or(0))
     }
 
-    /// Bind the index's model if it has work and is not bound (or say why
-    /// not), then derive its backlog with it until [`DERIVE_BUDGET`] has
-    /// passed, and stop at the next foundation if more are owed. A
-    /// foundation can take seconds and a backlog hours, and the daemon
-    /// answers queries only between passes ([`Self::serve_queries`]), so a
-    /// call that stopped leaves the next pass due at once
-    /// ([`Mappings::due`]): a query waits for about the budget or one
-    /// foundation, whichever is longer, per index with work, and indexes
-    /// with work take turns. With WeMM's foundations a call derives one.
     fn maintain<'a, S>(
         &'a self,
         pile: &'a mut S,
@@ -902,67 +1000,7 @@ impl<B: Binder> Mappings for Registration<B> {
     where
         S: Store + AsyncBlobStoreAcquire + Send,
     {
-        let opened = |source| -> Result<_, CollectionRealizationError> {
-            let source = Collection::<SimpleArchive>::open(snapshot, source)
-                .map_err(|e| resolution("open the index's source", e))?;
-            let target =
-                Target::open(snapshot, handle).map_err(|e| resolution("open the index", e))?;
-            Ok((source, target))
-        };
-        let work = {
-            let mut state = self.state();
-            match Self::found(&state, handle) {
-                Some((identity, (_, source, Some(backlog)))) if backlog > 0 => {
-                    self.ensure_bound(&mut state, identity).map(|slot| {
-                        state.bound[slot].served = state.passes;
-                        (
-                            identity,
-                            opened(source),
-                            backlog,
-                            state.bound[slot].model.clone(),
-                        )
-                    })
-                }
-                _ => None,
-            }
-        };
-        Box::pin(async move {
-            let Some((identity, opened, backlog, model)) = work else {
-                return pile
-                    .snapshot()
-                    .map_err(|e| resolution("observe the index", e));
-            };
-            let started = Instant::now();
-            let (source, target) = opened?;
-            let budget = Budget::Time(self.config.derive_budget);
-            let future = self
-                .state()
-                .binder
-                .maintain(&model, &mut *pile, target, backlog, signer, budget);
-            let result = future.await;
-            // The call stopped with foundations owed.
-            if matches!(result, Ok((_, Progress::Partial))) {
-                self.state().stopped = true;
-            }
-            let after = pile
-                .snapshot()
-                .map_err(|e| resolution("observe the index", e))?;
-            let derived = Derived::observe(&after, source, target, backlog, started)
-                .map_err(|e| resolution("count the index's backlog", e))?;
-            match result {
-                Ok(_) if derived.derived > 0 || derived.missing > 0 => self.log(format!(
-                    "maintain: {derived} (model {})",
-                    model_name(&identity)
-                )),
-                Ok(_) => {}
-                Err(error) => self.log(format!(
-                    "maintain: index {} (model {}) failed: {error}",
-                    short(handle),
-                    model_name(&identity)
-                )),
-            }
-            Ok(after)
-        })
+        self.maintain_as(pile, snapshot, handle, signer)
     }
 
     /// The next attempt of every failed model that still has work, also one

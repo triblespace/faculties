@@ -2249,9 +2249,7 @@ impl Files {
     /// whenever the pile grows. Saving never embeds.
     #[cfg(feature = "wemm")]
     pub fn derive_wemm(&self, session: &crate::wemm::Session) -> Result<crate::wemm::Derived> {
-        with_files_store(&self.storage, |store, collection, signer, runtime| {
-            session.derive(store, collection, &content_attributes(), signer, runtime)
-        })
+        session.derive_scope(&self.storage, DEFAULT_SCOPE_ID, &content_attributes())
     }
 
     pub fn imports(&self) -> Result<Noted<String>> {
