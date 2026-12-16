@@ -1995,18 +1995,15 @@ fn author_prepared_priority(
 /// workspace before entry and cancels stale intent at the final publication gate.
 pub async fn prioritize_in(
     pile: &mut triblespace::core::repo::pile::Pile,
-    signer: &ed25519_dalek::SigningKey,
+    signer: &NodeKey,
     collection: triblespace::core::collection::CollectionHandle,
     higher: Id,
     lower: Id,
     before_commit: impl FnOnce() -> Result<()>,
 ) -> Result<PriorityChange> {
     let snapshot = pile.snapshot()?;
-    let source = crate::collection_names::open_workspace_read_in(
-        &snapshot,
-        signer.verifying_key(),
-        collection,
-    )?;
+    let source =
+        crate::collection_names::open_workspace_read_as(&snapshot, &signer.id(), collection)?;
     let succinct = pile.attach(source, simple_to_succinct())?;
     let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
     let reader = pile.snapshot()?;
@@ -2014,13 +2011,7 @@ pub async fn prioritize_in(
     let prepared = prepare_priority(&facts, &reader, &fmt_id(higher), &fmt_id(lower), None)?;
     let (fragment, value) = author_prepared_priority(prepared)?;
     if let Some(fragment) = fragment {
-        crate::collection_names::open_workspace_write_in(
-            &pile.snapshot()?,
-            signer.verifying_key(),
-            collection,
-        )?;
-        before_commit()?;
-        publish_goals(pile, source, signer, fragment).await?;
+        publish_goals(pile, source, signer, fragment, before_commit).await?;
     }
     Ok(value)
 }
@@ -2057,7 +2048,7 @@ fn author_tagged_review_note(
 
 async fn publish_tagged_review_note_in(
     pile: &mut triblespace::core::repo::pile::Pile,
-    signer: &ed25519_dalek::SigningKey,
+    signer: &NodeKey,
     collection: triblespace::core::collection::CollectionHandle,
     goal: Id,
     body: &str,
@@ -2066,24 +2057,15 @@ async fn publish_tagged_review_note_in(
     before_commit: impl FnOnce() -> Result<()>,
 ) -> Result<AddedNote> {
     let snapshot = pile.snapshot()?;
-    let source = crate::collection_names::open_workspace_read_in(
-        &snapshot,
-        signer.verifying_key(),
-        collection,
-    )?;
+    let source =
+        crate::collection_names::open_workspace_read_as(&snapshot, &signer.id(), collection)?;
     let succinct = pile.attach(source, simple_to_succinct())?;
     let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
     let reader = pile.snapshot()?;
     let facts = storage::acquire_facts(&reader, rank9)?;
     let goal = resolve_task_id(&fmt_id(goal), &facts)?;
     let (fragment, note) = author_tagged_review_note(goal, body, tag, by)?;
-    crate::collection_names::open_workspace_write_in(
-        &pile.snapshot()?,
-        signer.verifying_key(),
-        collection,
-    )?;
-    before_commit()?;
-    publish_goals(pile, source, signer, fragment).await?;
+    publish_goals(pile, source, signer, fragment, before_commit).await?;
     Ok(note)
 }
 
@@ -2095,7 +2077,7 @@ async fn publish_tagged_review_note_in(
 /// the final publication gate.
 pub async fn mark_unclear_in(
     pile: &mut triblespace::core::repo::pile::Pile,
-    signer: &ed25519_dalek::SigningKey,
+    signer: &NodeKey,
     collection: triblespace::core::collection::CollectionHandle,
     goal: Id,
     by: Option<Id>,
@@ -2119,7 +2101,7 @@ pub async fn mark_unclear_in(
 /// no status change.
 pub async fn mark_recheck_in(
     pile: &mut triblespace::core::repo::pile::Pile,
-    signer: &ed25519_dalek::SigningKey,
+    signer: &NodeKey,
     collection: triblespace::core::collection::CollectionHandle,
     goal: Id,
     by: Option<Id>,
@@ -2138,25 +2120,27 @@ pub async fn mark_recheck_in(
     .await
 }
 
-async fn publish_goals<S>(
-    pile: &mut S,
+async fn publish_goals(
+    pile: &mut triblespace::core::repo::pile::Pile,
     source: triblespace::core::collection::Collection<blobencodings::SimpleArchive>,
-    signer: &ed25519_dalek::SigningKey,
+    signer: &NodeKey,
     fragment: Fragment,
-) -> Result<()>
-where
-    S: triblespace::core::repo::Store
-        + triblespace::core::collection::CollectionStoreExt
-        + triblespace::core::repo::async_store::AsyncBlobStoreAcquire
-        + Send,
-{
-    pile.commit(source, signer, fragment)
+    before_commit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if let NodeKey::Legacy(key) = signer {
+        crate::collection_names::open_workspace_write_in(
+            &pile.snapshot()?,
+            key.verifying_key(),
+            source.handle(),
+        )?;
+    }
+    let mut writer = storage::Authored::new(pile, signer);
+    writer
+        .commit_after(source, fragment, before_commit)
         .context("commit Goals collection fragment")?;
     async {
-        let status = goals::status_register_for_source(pile, source)?;
-        storage::seed_attached(pile, status, signer).await?;
-        storage::ensure_downstream(pile, source, signer).await?;
-        Ok::<_, anyhow::Error>(())
+        let status = goals::status_register_for_source(writer.store(), source)?;
+        writer.ensure_downstream_with(source, status).await
     }
     .await
     .context("Goals fragment was committed, but ensuring its derived views failed")
@@ -2319,7 +2303,7 @@ mod tests {
         pile.commit(source, &signer, fragment).unwrap();
         let pending = pollster::block_on(prioritize_in(
             &mut pile,
-            &signer,
+            &NodeKey::Legacy(signer.clone()),
             source.handle(),
             higher,
             lower,
@@ -2347,7 +2331,7 @@ mod tests {
         let before = count(&mut pile);
         assert!(pollster::block_on(prioritize_in(
             &mut pile,
-            &signer,
+            &NodeKey::Legacy(signer.clone()),
             source.handle(),
             higher,
             lower,
@@ -2357,7 +2341,7 @@ mod tests {
         assert_eq!(count(&mut pile), before);
         let change = pollster::block_on(prioritize_in(
             &mut pile,
-            &signer,
+            &NodeKey::Legacy(signer.clone()),
             source.handle(),
             higher,
             lower,
@@ -2371,7 +2355,7 @@ mod tests {
         assert_eq!(count(&mut pile), before + 1);
         assert!(pollster::block_on(prioritize_in(
             &mut pile,
-            &signer,
+            &NodeKey::Legacy(signer.clone()),
             source.handle(),
             higher,
             higher,
@@ -2381,7 +2365,7 @@ mod tests {
         let denied = SigningKey::from_bytes(&[23; 32]);
         assert!(pollster::block_on(prioritize_in(
             &mut pile,
-            &denied,
+            &NodeKey::Legacy(denied.clone()),
             source.handle(),
             lower,
             higher,
@@ -2415,7 +2399,7 @@ mod tests {
         pile.commit(source, &signer, fragment).unwrap();
         let pending = pollster::block_on(mark_unclear_in(
             &mut pile,
-            &signer,
+            &NodeKey::Legacy(signer.clone()),
             source.handle(),
             goal,
             None,
@@ -2455,7 +2439,7 @@ mod tests {
         let before = count(&mut pile);
         assert!(pollster::block_on(mark_unclear_in(
             &mut pile,
-            &signer,
+            &NodeKey::Legacy(signer.clone()),
             source.handle(),
             goal,
             None,
@@ -2466,7 +2450,7 @@ mod tests {
 
         let added = pollster::block_on(mark_unclear_in(
             &mut pile,
-            &signer,
+            &NodeKey::Legacy(signer.clone()),
             source.handle(),
             goal,
             None,
@@ -2498,7 +2482,14 @@ mod tests {
         .unwrap();
         // These later notes model ordinary Goals writes, whose publication
         // boundary maintains stored views before returning.
-        pollster::block_on(publish_goals(&mut pile, source, &signer, progress)).unwrap();
+        pollster::block_on(publish_goals(
+            &mut pile,
+            source,
+            &NodeKey::Legacy(signer.clone()),
+            progress,
+            || Ok(()),
+        ))
+        .unwrap();
         assert_eq!(
             goals::unclear_goals(&facts(&mut pile)),
             BTreeSet::from([goal])
@@ -2514,12 +2505,19 @@ mod tests {
             point(4.1e9),
         )
         .unwrap();
-        pollster::block_on(publish_goals(&mut pile, source, &signer, explanation)).unwrap();
+        pollster::block_on(publish_goals(
+            &mut pile,
+            source,
+            &NodeKey::Legacy(signer.clone()),
+            explanation,
+            || Ok(()),
+        ))
+        .unwrap();
         assert!(goals::unclear_goals(&facts(&mut pile)).is_empty());
 
         assert!(pollster::block_on(mark_unclear_in(
             &mut pile,
-            &signer,
+            &NodeKey::Legacy(signer.clone()),
             source.handle(),
             other,
             None,
@@ -2529,7 +2527,7 @@ mod tests {
         let denied = SigningKey::from_bytes(&[25; 32]);
         assert!(pollster::block_on(mark_unclear_in(
             &mut pile,
-            &denied,
+            &NodeKey::Legacy(denied.clone()),
             source.handle(),
             goal,
             None,
@@ -2581,7 +2579,7 @@ mod tests {
         let person = *genid();
         let added = pollster::block_on(mark_recheck_in(
             &mut pile,
-            &signer,
+            &NodeKey::Legacy(signer.clone()),
             source.handle(),
             goal,
             Some(person),
@@ -2610,7 +2608,14 @@ mod tests {
             point(2e9),
         )
         .unwrap();
-        pollster::block_on(publish_goals(&mut pile, source, &signer, review)).unwrap();
+        pollster::block_on(publish_goals(
+            &mut pile,
+            source,
+            &NodeKey::Legacy(signer.clone()),
+            review,
+            || Ok(()),
+        ))
+        .unwrap();
         assert!(goals::recheck_goals(&facts(&mut pile)).is_empty());
         pile.close().unwrap();
     }
@@ -3146,6 +3151,127 @@ mod tests {
             crate::schemas::compass::text_handle("todo"),
             "previously selected views remain immutable"
         );
+    }
+
+    #[test]
+    fn switched_viewer_reads_history_but_only_publishes_to_the_active_goals_route() -> Result<()> {
+        use triblespace::core::{
+            repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44, signing_key_file,
+        };
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("viewer.pile");
+        let key = dir.path().join("self.key");
+        std::fs::File::create(&path)?;
+        initialize_signer(&path, Some(&key))?;
+        let storage = Storage::new(path.clone(), Some(key.clone()));
+        let faculty = Goals::with_storage(storage.clone());
+        let route = || {
+            storage.with_authored(|writer, runtime| {
+                let node = writer.key().id();
+                Ok(storage
+                    .open_collection_read_as(writer.store(), GOALS_SCOPE_ID, &node, runtime)?
+                    .handle())
+            })
+        };
+        let old_goal = faculty.add("old", AddOptions::default())?.goal;
+        let old = route()?;
+        std::fs::rename(
+            &key,
+            key.with_file_name(signing_key_file::switch::RETIRED_NAME),
+        )?;
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let higher = faculty.add("higher", AddOptions::default())?.goal;
+        let lower = faculty.add("lower", AddOptions::default())?.goal;
+        let current = route()?;
+        let signer = NodeKey::load(&path, Some(&key))?;
+        let NodeKey::Keyed(node) = &signer else {
+            panic!("expected switched key")
+        };
+        let mut pile =
+            storage::open_pile_strict_as_switched(&path, node.place().unwrap(), node.handle())?;
+        #[cfg(feature = "widgets")]
+        for (root, expected) in [(old, old_goal), (current, higher)] {
+            use crate::widgets::storage::{SourceKey, WorkspaceObservation};
+            let routes = [(GOALS_SCOPE_ID, root)].into_iter().collect();
+            let view = pollster::block_on(WorkspaceObservation::observe_tracked_as(
+                &mut pile,
+                &signer,
+                &routes,
+                Default::default(),
+            ))
+            .map_err(anyhow::Error::msg)?;
+            let dataset = view
+                .loaded_context()
+                .dataset(SourceKey::Goals)
+                .expect("Goals visible");
+            assert!(all_goal_ids(dataset.facts).contains(&expected));
+        }
+        let denied = pollster::block_on(mark_unclear_in(
+            &mut pile,
+            &signer,
+            old,
+            old_goal,
+            None,
+            || panic!("denied writer reached publication"),
+        ))
+        .unwrap_err();
+        assert!(
+            denied
+                .downcast_ref::<storage::KeyedWriteRefused>()
+                .is_some(),
+            "{denied:#}"
+        );
+        let cancelled = pollster::block_on(mark_recheck_in(
+            &mut pile,
+            &signer,
+            current,
+            higher,
+            None,
+            || bail!("cancelled fixture"),
+        ))
+        .unwrap_err();
+        assert_eq!(cancelled.root_cause().to_string(), "cancelled fixture");
+        assert_eq!(pile.snapshot()?.keyed_commits(current)?.len(), 2);
+        let change = pollster::block_on(prioritize_in(
+            &mut pile,
+            &signer,
+            current,
+            higher,
+            lower,
+            || Ok(()),
+        ))?;
+        assert!(change.active);
+        pollster::block_on(mark_unclear_in(
+            &mut pile,
+            &signer,
+            current,
+            higher,
+            None,
+            || Ok(()),
+        ))?;
+        pollster::block_on(mark_recheck_in(
+            &mut pile,
+            &signer,
+            current,
+            lower,
+            None,
+            || Ok(()),
+        ))?;
+        let snapshot = pile.snapshot()?;
+        assert!(snapshot.keyed_commits(old)?.is_empty());
+        let commits = snapshot.keyed_commits(current)?;
+        assert_eq!(commits.len(), 5);
+        assert!(commits
+            .iter()
+            .all(|commit| commit.public_key() == node.handle()));
+        drop(snapshot);
+        pile.close()?;
+        for goal in [higher, lower] {
+            let read = faculty.reading(&fmt_id(goal))?;
+            assert_eq!(read.status.unwrap().1, "todo");
+            assert_eq!(read.notes.len(), 1);
+        }
+        Ok(())
     }
 
     #[test]

@@ -750,6 +750,36 @@ where
     Ok(collection)
 }
 
+/// Read an exact viewer route as the active node. Only a historical
+/// descriptor can use the retained public identity.
+pub fn open_workspace_read_as<S>(
+    snapshot: &S,
+    node: &crate::storage::NodeId,
+    handle: CollectionHandle,
+) -> anyhow::Result<Collection<SimpleArchive>>
+where
+    S: StoreSnapshot
+        + BlobStoreGet
+        + BlobStoreList
+        + CapabilityProofRead
+        + triblespace::core::repo::KeyedProofRead,
+{
+    if let crate::storage::NodeId::Keyed { public, .. } = node {
+        let facts: TribleSet = snapshot.get(handle).context("read workspace descriptor")?;
+        if triblespace::core::collection::successor::links_ml_dsa_44_quorum(&facts) {
+            let collection = open_workspace_in(snapshot, handle)?;
+            crate::storage::decide_keyed_read_for(snapshot, collection, public.get_handle())?;
+            return Ok(collection);
+        }
+    }
+    open_workspace_read_in(
+        snapshot,
+        node.place()
+            .context("no legacy identity for this workspace route")?,
+        handle,
+    )
+}
+
 pub fn open_workspace_write_in<S>(
     snapshot: &S,
     subject: VerifyingKey,

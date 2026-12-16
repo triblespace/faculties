@@ -507,6 +507,23 @@ impl WorkspaceObservation {
         routes: &CollectionRoutes,
         tracker: DependencyTracker,
     ) -> Result<Self, String> {
+        Self::observe_tracked_as(
+            pile,
+            &crate::storage::NodeKey::Legacy(signer.clone()),
+            routes,
+            tracker,
+        )
+        .await
+    }
+
+    /// Observe the owner's exact routes under its active identity.
+    pub async fn observe_tracked_as(
+        pile: &mut Pile,
+        signer: &crate::storage::NodeKey,
+        routes: &CollectionRoutes,
+        tracker: DependencyTracker,
+    ) -> Result<Self, String> {
+        let node = signer.id();
         let mut observed = ObservedStore::with_tracker(pile, tracker);
         let pile = &mut observed;
         let mut sources = source_closure(SourceKey::ALL);
@@ -514,12 +531,8 @@ impl WorkspaceObservation {
         let mut unavailable = BTreeSet::new();
         let admitted = pile.snapshot().map_err(|error| error.to_string())?;
         for (scope, _) in collection_scopes(&sources) {
-            if crate::collection_names::open_workspace_read_in(
-                &admitted,
-                signer.verifying_key(),
-                routes[&scope],
-            )
-            .is_err()
+            if crate::collection_names::open_workspace_read_as(&admitted, &node, routes[&scope])
+                .is_err()
             {
                 unavailable.extend(remove_scope(&mut sources, scope));
             }
@@ -535,8 +548,16 @@ impl WorkspaceObservation {
                     routes[&crate::secrets::DEFAULT_SCOPE_ID],
                 )?;
                 let collection = secret_storage::SecretsCollection::from_source(pile, source)?;
-                let snapshot =
-                    secret_storage::ensure_and_snapshot(pile, collection, signer).await?;
+                let snapshot = match signer {
+                    crate::storage::NodeKey::Legacy(key) => {
+                        secret_storage::ensure_and_snapshot(pile, collection, key).await?
+                    }
+                    // Delivered envelopes remain visible from resident views.
+                    // Never sign upkeep with the retained key on a switched node.
+                    crate::storage::NodeKey::Keyed(_) => {
+                        secret_storage::snapshot(pile.snapshot()?, collection)?
+                    }
+                };
                 Ok::<_, anyhow::Error>((collection, snapshot))
             }
             .await;
@@ -1640,6 +1661,36 @@ mod tests {
         let routes = CollectionRoutes::from([(crate::secrets::DEFAULT_SCOPE_ID, source.handle())]);
         let observed =
             pollster::block_on(WorkspaceObservation::observe(&mut pile, &signer, &routes)).unwrap();
+        assert_eq!(
+            observed
+                .loaded_context()
+                .secrets()
+                .unwrap()
+                .snapshot
+                .open(secret, &signer)
+                .unwrap(),
+            b"fixture only"
+        );
+        drop(observed);
+        pile.close().unwrap();
+
+        // A switch changes the writer. It cannot revoke an already delivered wrap.
+        let place = signer.verifying_key();
+        let node = crate::storage::KeyedNode::new(
+            triblespace::core::signing::Signer::ml_dsa_44_from_seed(&[21; 32]).unwrap(),
+            Some(place),
+        )
+        .unwrap();
+        let mut pile =
+            crate::storage::open_pile_strict_as_switched(file.path(), place, node.handle())
+                .unwrap();
+        let observed = pollster::block_on(WorkspaceObservation::observe_tracked_as(
+            &mut pile,
+            &crate::storage::NodeKey::Keyed(node),
+            &routes,
+            Default::default(),
+        ))
+        .unwrap();
         assert_eq!(
             observed
                 .loaded_context()

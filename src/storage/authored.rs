@@ -24,7 +24,7 @@ use triblespace::core::collection::{
     Collection, CollectionCommit, CollectionHandle, CollectionStoreExt, KeyedCommit,
     KeyedCommitStoreExt,
 };
-use triblespace::core::repo::{BlobStorePut, KeyedProofRead, SnapshotSource};
+use triblespace::core::repo::{KeyedProofRead, SnapshotSource};
 use triblespace::core::signing::{Signer, SigningPublicKey, SCHEME_ED25519, SCHEME_ML_DSA_44};
 use triblespace::core::signing_key_file::switch::{NEXT_NAME, RETIRED_NAME};
 use triblespace::core::signing_key_file::{self, LoadedKey};
@@ -41,7 +41,7 @@ pub enum NodeKey {
 
 /// A node whose `self.key` is a typed ML-DSA-44 key.
 pub struct KeyedNode {
-    signer: Signer,
+    signer: std::sync::Arc<Signer>,
     public: Blob<SigningPublicKey>,
     place: Option<VerifyingKey>,
 }
@@ -50,7 +50,11 @@ impl KeyedNode {
     /// The only constructor: refuses any scheme but ML-DSA-44, because core's
     /// `Signer` admits Ed25519 too and no other scheme may author a keyed
     /// write.
-    pub fn new(signer: Signer, place: Option<VerifyingKey>) -> Result<Self> {
+    pub fn new(
+        signer: impl Into<std::sync::Arc<Signer>>,
+        place: Option<VerifyingKey>,
+    ) -> Result<Self> {
+        let signer = signer.into();
         if signer.scheme() != SCHEME_ML_DSA_44 {
             bail!(
                 "a keyed node signs with ML-DSA-44; this key's scheme is {:X}",
@@ -343,18 +347,18 @@ impl std::fmt::Display for KeyedWriteRefused {
 impl std::error::Error for KeyedWriteRefused {}
 
 /// The store of one `with_authored` operation and the node key it writes as.
-pub struct Authored<'a> {
-    store: &'a mut super::FacultyStore,
+pub struct Authored<'a, S = super::FacultyStore> {
+    store: &'a mut S,
     key: &'a NodeKey,
 }
 
-impl<'a> Authored<'a> {
-    pub(crate) fn new(store: &'a mut super::FacultyStore, key: &'a NodeKey) -> Self {
+impl<'a, S> Authored<'a, S> {
+    pub(crate) fn new(store: &'a mut S, key: &'a NodeKey) -> Self {
         Self { store, key }
     }
 
     /// The store, for reads and helpers that take one. It signs nothing.
-    pub fn store(&mut self) -> &mut super::FacultyStore {
+    pub fn store(&mut self) -> &mut S {
         self.store
     }
 
@@ -367,7 +371,9 @@ impl<'a> Authored<'a> {
     pub fn author(&self) -> Author {
         self.key.author()
     }
+}
 
+impl Authored<'_> {
     /// Check WRITE before an external effect. This grants no lease on the
     /// evidence: a keyed commit always checks the destination again.
     pub fn preflight_write(
@@ -389,7 +395,13 @@ impl<'a> Authored<'a> {
             }
         }
     }
+}
 
+impl<S> Authored<'_, S>
+where
+    S: triblespace::core::repo::Store + KeyedCommitStoreExt,
+    S::Snapshot: KeyedProofRead,
+{
     fn check_keyed_write(
         &mut self,
         collection: Collection<SimpleArchive>,
@@ -441,22 +453,36 @@ impl<'a> Authored<'a> {
         collection: Collection<SimpleArchive>,
         fragment: Fragment,
     ) -> Result<Commit> {
+        self.commit_after(collection, fragment, || Ok(()))
+    }
+
+    /// The desktop can still cancel after admission, just before publication.
+    pub(crate) fn commit_after(
+        &mut self,
+        collection: Collection<SimpleArchive>,
+        fragment: Fragment,
+        before_commit: impl FnOnce() -> Result<()>,
+    ) -> Result<Commit> {
+        if let NodeKey::Keyed(node) = self.key {
+            self.check_keyed_write(collection, node)?;
+        }
+        before_commit()?;
         match self.key {
             NodeKey::Legacy(key) => self
                 .store
                 .commit(collection, key, fragment)
                 .map(Commit::Legacy)
                 .context("commit as the legacy node key"),
-            NodeKey::Keyed(node) => {
-                self.check_keyed_write(collection, node)?;
-                self.store
-                    .commit_keyed_fragment(collection, node.signer(), fragment)
-                    .map(Commit::Keyed)
-                    .map_err(|error| anyhow!("commit as the keyed node key: {error}"))
-            }
+            NodeKey::Keyed(node) => self
+                .store
+                .commit_keyed_fragment(collection, node.signer(), fragment)
+                .map(Commit::Keyed)
+                .map_err(|error| anyhow!("commit as the keyed node key: {error}")),
         }
     }
+}
 
+impl Authored<'_> {
     /// Bring `attached`'s cover up to its root's frontier as the node: a
     /// legacy node's ATTACH, as the compatibility path does, or a keyed
     /// node's keyed ATTACH by H, the only attachments its store believes.
@@ -483,7 +509,15 @@ impl<'a> Authored<'a> {
             )),
         }
     }
+}
 
+impl<S> Authored<'_, S>
+where
+    S: triblespace::core::repo::Store
+        + triblespace::core::repo::async_store::AsyncBlobStoreAcquire
+        + triblespace::core::repo::KeyedAttachStore
+        + Send,
+{
     /// Advance a faculty-specific attachment alongside the standard fact indexes.
     /// Legacy upkeep discovers the attachment once seeded. Keyed upkeep needs
     /// the concrete mapping on every write, so advance it here each time.
@@ -515,7 +549,9 @@ impl<'a> Authored<'a> {
         }
         Ok(())
     }
+}
 
+impl Authored<'_> {
     /// Ensure `collection`'s downstream views after a write, as the node.
     /// Keyed: Succinct, Rank9 and existing BM25 indexes by keyed ATTACH. Any other attached
     /// or derived view is reported not maintained, never signed with a
