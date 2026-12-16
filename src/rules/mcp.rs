@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use anybytes::Bytes;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
-use triblespace::core::collection::{CollectionSnapshotExt, CollectionStoreExt};
-use triblespace::core::repo::{SnapshotSource, StorageFlush};
+use triblespace::core::collection::CollectionSnapshotExt;
+use triblespace::core::repo::SnapshotSource;
 use triblespace::prelude::*;
 
 use super::view as mv;
@@ -151,17 +151,7 @@ impl Faculty for Rules {
                     }
                 };
                 let compiled = mv::compile_view_revision(view_name, &source, None)?;
-                self.storage.with_store(|store, signer, runtime| {
-                    let root = self.storage.open_collection_write(
-                        store,
-                        RULES_SCOPE_ID,
-                        signer.verifying_key(),
-                        runtime,
-                    )?;
-                    store.commit(root, signer, compiled.fragment.clone())?;
-                    store.flush()?;
-                    Ok(())
-                })?;
+                super::publish_view(&self.storage, compiled.fragment)?;
                 output.line(format!(
                     "seeded {view_name} view_revision={:x} ({} rule(s), WeaklyAcyclic)",
                     compiled.view_revision,
@@ -170,16 +160,8 @@ impl Faculty for Rules {
             }
             "rules_view_list" => {
                 let _args: EmptyArguments = decode_arguments(arguments)?;
-                let views = self.storage.with_store(|store, signer, runtime| {
-                    let root = self.storage.open_collection_read(
-                        store,
-                        RULES_SCOPE_ID,
-                        signer.verifying_key(),
-                        runtime,
-                    )?;
-                    let snapshot = store.snapshot()?;
-                    let facts: TribleSet = snapshot.collection(root)?.view()?;
-                    Ok(mv::list_views(&facts, Some(&snapshot)))
+                let views = super::read_scope(&self.storage, RULES_SCOPE_ID, |facts, snapshot| {
+                    Ok(mv::list_views(&facts, Some(snapshot)))
                 })?;
                 if views.is_empty() {
                     output.line("no malleable views stored")
@@ -199,15 +181,7 @@ impl Faculty for Rules {
             "rules_view_show" => {
                 let args: ShowArguments = decode_arguments(arguments)?;
                 let rev = parse_id("view revision", &args.revision)?;
-                let source = self.storage.with_store(|store, signer, runtime| {
-                    let root = self.storage.open_collection_read(
-                        store,
-                        RULES_SCOPE_ID,
-                        signer.verifying_key(),
-                        runtime,
-                    )?;
-                    let snapshot = store.snapshot()?;
-                    let facts: TribleSet = snapshot.collection(root)?.view()?;
+                let source = super::read_scope(&self.storage, RULES_SCOPE_ID, |facts, _| {
                     mv::render_view_source(&facts, rev)
                 })?;
                 output.text(source)
@@ -220,17 +194,7 @@ impl Faculty for Rules {
                     .map(|raw| parse_id("supersedes", raw))
                     .transpose()?;
                 let compiled = mv::compile_view_revision(&args.name, &args.source, supersedes)?;
-                self.storage.with_store(|store, signer, runtime| {
-                    let root = self.storage.open_collection_write(
-                        store,
-                        RULES_SCOPE_ID,
-                        signer.verifying_key(),
-                        runtime,
-                    )?;
-                    store.commit(root, signer, compiled.fragment.clone())?;
-                    store.flush()?;
-                    Ok(())
-                })?;
+                super::publish_view(&self.storage, compiled.fragment)?;
                 output.line(format!(
                     "published {:?} view_revision={:x} ({} rule(s), WeaklyAcyclic)",
                     args.name,
@@ -264,17 +228,19 @@ impl Faculty for Rules {
                     None => crate::clock::point_now()?,
                 };
                 let (rules_facts, readings_facts, extra_facts) =
-                    self.storage.with_store(|store, signer, runtime| {
-                        let rules_root = self.storage.open_collection_read(
+                    self.storage.with_authored(|writer, runtime| {
+                        let node = writer.key().id();
+                        let store = writer.store();
+                        let rules_root = self.storage.open_collection_read_as(
                             store,
                             RULES_SCOPE_ID,
-                            signer.verifying_key(),
+                            &node,
                             runtime,
                         )?;
-                        let readings_root = self.storage.open_collection_read(
+                        let readings_root = self.storage.open_collection_read_as(
                             store,
                             readings_scope,
-                            signer.verifying_key(),
+                            &node,
                             runtime,
                         )?;
                         let snapshot = store.snapshot()?;
@@ -322,6 +288,108 @@ mod tests {
         let mut out = Out::new(&mut collect);
         faculty.call(tool, Bytes::from(args.to_string().into_bytes()), &mut out)?;
         Ok(text)
+    }
+
+    #[test]
+    fn switched_views_sign_new_revisions_and_evaluate_legacy_readings() -> Result<()> {
+        use crate::storage::{Author, KeyedWriteRefused};
+        use serde_json::json;
+        use triblespace::core::{
+            repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44, signing_key_file,
+        };
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rules.pile");
+        let key = dir.path().join("self.key");
+        std::fs::File::create(&path)?;
+        crate::storage::initialize_signer(&path, Some(&key))?;
+        let storage = Storage::new(path.clone(), Some(key.clone()));
+        let route = |scope| {
+            storage.with_authored(|writer, runtime| {
+                let node = writer.key().id();
+                Ok(storage
+                    .open_collection_read_as(writer.store(), scope, &node, runtime)?
+                    .handle())
+            })
+        };
+        let rules = Rules::with_storage(storage.clone());
+        invoke(&rules, "rules_view_seed", json!({"view":"habit-due"}))?;
+        let old = route(RULES_SCOPE_ID)?;
+        let reading = invoke(
+            &QuotaMcp::with_storage(storage.clone()),
+            "quota_record",
+            json!({
+                "provider":"claude", "account":"test", "window_secs":1000, "used":41.0,
+                "resets_at":1765501000, "observed_at":1765500330, "host":"sky"
+            }),
+        )?;
+        let target = reading
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .trim_end_matches(':');
+        let quota = route(schemas::quota::DEFAULT_SCOPE_ID)?;
+        std::fs::rename(
+            &key,
+            key.with_file_name(signing_key_file::switch::RETIRED_NAME),
+        )?;
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let pinned = |root| {
+            Rules::with_storage(
+                storage.clone().with_collections(
+                    [
+                        (RULES_SCOPE_ID, root),
+                        (schemas::quota::DEFAULT_SCOPE_ID, quota),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
+            )
+        };
+        let legacy = pinned(old);
+        let before = invoke(&legacy, "rules_view_list", json!({}))?;
+        assert!(before.contains("habit-due"));
+        let err = invoke(&legacy, "rules_view_seed", json!({})).unwrap_err();
+        assert!(err.downcast_ref::<KeyedWriteRefused>().is_some(), "{err:#}");
+        assert_eq!(invoke(&legacy, "rules_view_list", json!({}))?, before);
+
+        let seeded = invoke(&rules, "rules_view_seed", json!({}))?;
+        let rev = seeded
+            .split_once("view_revision=")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap();
+        let current = route(RULES_SCOPE_ID)?;
+        assert_ne!(old, current);
+        let switched = pinned(current);
+        let source = invoke(&switched, "rules_view_show", json!({"revision":rev}))?;
+        invoke(
+            &switched,
+            "rules_view_publish",
+            json!({
+                "name":"edited", "source":source, "supersedes":rev
+            }),
+        )?;
+        let bytes = std::fs::metadata(&path)?.len();
+        let result = invoke(
+            &switched,
+            "rules_view_run",
+            json!({
+                "revision":rev, "targets":[target], "as_of":1765500330
+            }),
+        )?;
+        assert!(result.contains("used=41.00%"), "{result}");
+        assert_eq!(std::fs::metadata(&path)?.len(), bytes);
+        storage.with_authored(|writer, _| {
+            let Author::Keyed(author) = writer.author() else {
+                panic!("expected switched key")
+            };
+            let commits = writer.store().snapshot()?.keyed_commits(current)?;
+            assert_eq!(commits.len(), 2);
+            assert!(commits.iter().all(|commit| commit.public_key() == author));
+            Ok(())
+        })
     }
 
     #[test]

@@ -36,7 +36,7 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use triblespace::core::collection::observed_store::ObservedStore;
-use triblespace::core::collection::{Collection, CollectionStore};
+use triblespace::core::collection::{Collection, CollectionSnapshotExt, CollectionStore};
 use triblespace::core::metadata;
 use triblespace::core::query::register::{sole, ObservationOrder, Resolution};
 use triblespace::core::reactive::analysis::{
@@ -55,6 +55,35 @@ use crate::schemas::quota::PROVIDER_CLAUDE;
 use crate::schemas::rules::{
     rules, ASK_JP_REVISION, ENVIRONMENT_ANCHOR, IGNITE_REVISION, KIND_TICK,
 };
+
+use crate::schemas::rules::DEFAULT_SCOPE_ID as RULES_SCOPE_ID;
+use crate::storage::{FacultySnapshot, Storage};
+
+/// Both front ends publish the same revision through the active node.
+fn publish_view(storage: &Storage, fragment: Fragment) -> Result<()> {
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let root =
+            storage.open_collection_write_as(writer.store(), RULES_SCOPE_ID, &node, runtime)?;
+        writer.commit(root, fragment)?;
+        writer.store().flush()?;
+        Ok(())
+    })
+}
+
+/// Keep the facts and the blobs used to interpret them in the same snapshot.
+fn read_scope<T>(
+    storage: &Storage,
+    scope: Id,
+    read: impl FnOnce(TribleSet, &FacultySnapshot) -> Result<T>,
+) -> Result<T> {
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let root = storage.open_collection_read_as(writer.store(), scope, &node, runtime)?;
+        let snapshot = writer.store().snapshot()?;
+        read(snapshot.collection(root)?.view()?, &snapshot)
+    })
+}
 
 pub type IntervalValue = Inline<inlineencodings::NsTAIInterval>;
 

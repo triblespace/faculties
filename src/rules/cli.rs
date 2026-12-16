@@ -234,16 +234,8 @@ fn execute(cli: Cli, output: &mut Out<'_>) -> Result<()> {
                     "rules analyze requires --file, --seed, --paper-review, or a pile (--rules-pile / --pile / PILE)",
                 )?;
                 let rules_storage = Storage::new(pile, cli.key);
-                let facts: TribleSet = rules_storage.with_store(|store, signer, runtime| {
-                    let root = rules_storage.open_collection_read(
-                        store,
-                        RULES_SCOPE_ID,
-                        signer.verifying_key(),
-                        runtime,
-                    )?;
-                    let snapshot = store.snapshot()?;
-                    Ok(snapshot.collection(root)?.view()?)
-                })?;
+                let facts: TribleSet =
+                    super::read_scope(&rules_storage, RULES_SCOPE_ID, |facts, _| Ok(facts))?;
                 let mut labels = builtin_labels();
                 labels.extend(crate::paper_review::labels());
                 let analysis = analyze_collection_facts(&facts, &mut labels)?;
@@ -584,17 +576,7 @@ fn execute_view(
                 other => bail!("unknown seed view {other:?}; expected quota-summary or habit-due"),
             };
             let compiled = mv::compile_view_revision(view_name, &source, None)?;
-            rules_storage.with_store(|store, signer, runtime| {
-                let root = rules_storage.open_collection_write(
-                    store,
-                    RULES_SCOPE_ID,
-                    signer.verifying_key(),
-                    runtime,
-                )?;
-                store.commit(root, signer, compiled.fragment.clone())?;
-                store.flush()?;
-                Ok(())
-            })?;
+            super::publish_view(&rules_storage, compiled.fragment)?;
             output.line(format!(
                 "seeded {view_name} view_revision={:x} ({} rule(s), WeaklyAcyclic)",
                 compiled.view_revision,
@@ -603,16 +585,8 @@ fn execute_view(
             Ok(())
         }
         ViewCommand::List => {
-            let views = rules_storage.with_store(|store, signer, runtime| {
-                let root = rules_storage.open_collection_read(
-                    store,
-                    RULES_SCOPE_ID,
-                    signer.verifying_key(),
-                    runtime,
-                )?;
-                let snapshot = store.snapshot()?;
-                let facts: TribleSet = snapshot.collection(root)?.view()?;
-                Ok(mv::list_views(&facts, Some(&snapshot)))
+            let views = super::read_scope(&rules_storage, RULES_SCOPE_ID, |facts, snapshot| {
+                Ok(mv::list_views(&facts, Some(snapshot)))
             })?;
             if views.is_empty() {
                 output.line("no malleable views stored")?;
@@ -631,15 +605,7 @@ fn execute_view(
         }
         ViewCommand::Show { revision } => {
             let rev = parse_id_hex("view revision", &revision)?;
-            let source = rules_storage.with_store(|store, signer, runtime| {
-                let root = rules_storage.open_collection_read(
-                    store,
-                    RULES_SCOPE_ID,
-                    signer.verifying_key(),
-                    runtime,
-                )?;
-                let snapshot = store.snapshot()?;
-                let facts: TribleSet = snapshot.collection(root)?.view()?;
+            let source = super::read_scope(&rules_storage, RULES_SCOPE_ID, |facts, _| {
                 mv::render_view_source(&facts, rev)
             })?;
             output.text(source)?;
@@ -657,17 +623,7 @@ fn execute_view(
                 .map(|raw| parse_id_hex("supersedes", raw))
                 .transpose()?;
             let compiled = mv::compile_view_revision(&name, &source, prev)?;
-            rules_storage.with_store(|store, signer, runtime| {
-                let root = rules_storage.open_collection_write(
-                    store,
-                    RULES_SCOPE_ID,
-                    signer.verifying_key(),
-                    runtime,
-                )?;
-                store.commit(root, signer, compiled.fragment.clone())?;
-                store.flush()?;
-                Ok(())
-            })?;
+            super::publish_view(&rules_storage, compiled.fragment)?;
             output.line(format!(
                 "published {name:?} view_revision={:x} ({} rule(s), WeaklyAcyclic)",
                 compiled.view_revision,
@@ -700,31 +656,15 @@ fn execute_view(
                 Some(secs) => crate::quota::unix_point(secs)?,
                 None => crate::clock::point_now()?,
             };
-            let rules_facts: TribleSet = rules_storage.with_store(|store, signer, runtime| {
-                let root = rules_storage.open_collection_read(
-                    store,
-                    RULES_SCOPE_ID,
-                    signer.verifying_key(),
-                    runtime,
-                )?;
-                let snapshot = store.snapshot()?;
-                Ok(snapshot.collection(root)?.view()?)
-            })?;
+            let rules_facts: TribleSet =
+                super::read_scope(&rules_storage, RULES_SCOPE_ID, |facts, _| Ok(facts))?;
             let dp = data_pile.unwrap_or(rp);
             let data_storage = Storage::new(dp, key);
             let (readings_facts, extra_facts) =
-                data_storage.with_store(|store, signer, runtime| {
-                    let root = data_storage.open_collection_read(
-                        store,
-                        readings_scope,
-                        signer.verifying_key(),
-                        runtime,
-                    )?;
-                    let snapshot = store.snapshot()?;
-                    let df: TribleSet = snapshot.collection(root)?.view()?;
+                super::read_scope(&data_storage, readings_scope, |df, snapshot| {
                     let mut extra = TribleSet::new();
                     if let Some(seed_kind) = parsed_seed {
-                        let seeded = mv::seed_snapshot_demands(seed_kind, &df, Some(&snapshot))?;
+                        let seeded = mv::seed_snapshot_demands(seed_kind, &df, Some(snapshot))?;
                         target_ids.extend(seeded.targets);
                         extra += seeded.extra_facts;
                     }
