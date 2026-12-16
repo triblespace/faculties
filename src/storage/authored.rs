@@ -523,6 +523,37 @@ where
 }
 
 impl Authored<'_> {
+    /// Publish one budgeted, resident-only pass. Unlike `maintain_attached`,
+    /// this must not fetch missing parents beyond the caller's acquisition limit.
+    pub fn prepare_attached<T>(
+        &mut self,
+        attached: Collection<T>,
+        budget: triblespace::core::budget::Budget,
+    ) -> Result<()>
+    where
+        T: triblespace::core::collection::CollectionAttachment,
+    {
+        use triblespace::core::collection::{
+            prepare_attached, prepare_attached_keyed_with, CanonicalAttachment,
+        };
+        let snapshot = self.store.snapshot()?;
+        match self.key {
+            NodeKey::Legacy(key) => {
+                prepare_attached(&snapshot, attached, key, budget)?.publish(self.store, key)?;
+            }
+            NodeKey::Keyed(node) => {
+                prepare_attached_keyed_with::<CanonicalAttachment<T>, _>(
+                    &snapshot,
+                    attached,
+                    node.signer(),
+                    budget,
+                )?
+                .publish_keyed(self.store, node.signer())?;
+            }
+        }
+        Ok(())
+    }
+
     /// Bring `attached`'s cover up to its root's frontier as the node: a
     /// legacy node's ATTACH, as the compatibility path does, or a keyed
     /// node's keyed ATTACH by H, the only attachments its store believes.
