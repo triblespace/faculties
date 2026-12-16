@@ -21,12 +21,13 @@
 //! maintains what its own records name.
 
 use crate::archive_bm25::{ArchiveTextBm25Mapping, ARCHIVE_TEXT_BM25_MAPPING_V3};
-use crate::storage::Storage;
+use crate::storage::{NodeKey, Storage};
 use anyhow::Result;
 use std::sync::Arc;
 use std::time::Instant;
 use triblespace::core::collection::{
-    registered_targets, AttachedMapping, CollectionHandle, Mappings as _,
+    registered_targets, AttachedMapping, Collection, CollectionHandle, CollectionStoreExt,
+    Mappings as _,
 };
 use triblespace::core::repo::SnapshotSource;
 
@@ -96,9 +97,16 @@ where
     /// and one per index that could not be read or failed. Returns when the
     /// next pass is due even if the pile does not grow. Only a failure to
     /// read the store at all is an error.
+    ///
+    /// Typed nodes publish Archive ATTACHes without a parent MERGE. Other
+    /// registrations (currently WeMM DERIVE) have no keyed maintenance path.
+    /// Report outstanding work and keep serving queries without signing
+    /// anything with the retired key.
     pub fn pass(&mut self, storage: &Storage) -> Result<Option<Instant>> {
         let (registered, sink) = (&self.registered, &self.sink);
-        storage.with_store(|store, signer, runtime| {
+        storage.with_authored(|writer, runtime| {
+            let key = writer.key();
+            let store = writer.store();
             let snapshot = store.snapshot()?;
             registered.begin_pass(&snapshot);
             let targets = registered_targets(&snapshot, registered)?;
@@ -116,9 +124,30 @@ where
                     }
                 };
                 let started = Instant::now();
-                let result = runtime.block_on(registered.maintain(
-                    store, &snapshot, index, algorithm, signer,
-                ));
+                let result = match key {
+                    NodeKey::Legacy(signer) => runtime.block_on(registered.maintain(
+                        store, &snapshot, index, algorithm, signer,
+                    )),
+                    NodeKey::Keyed(node) if attached && algorithm == ARCHIVE_TEXT_BM25_MAPPING_V3 => {
+                        let target = match Collection::open(&snapshot, index) {
+                            Ok(target) => target,
+                            Err(error) => {
+                                sink(&format!("maintain: {kind} {} not read: {error}", short(index)));
+                                continue;
+                            }
+                        };
+                        runtime.block_on(store.ensure_attached_keyed_with::<ArchiveTextBm25Mapping>(
+                            target, node.signer(),
+                        ))
+                    }
+                    NodeKey::Keyed(_) => {
+                        sink(&format!(
+                            "maintain: index {} not maintained: no keyed maintenance for {algorithm:X} ({pending} pending)",
+                            short(index)
+                        ));
+                        continue;
+                    }
+                };
                 drop(snapshot);
                 match result {
                     Ok(after) if attached => {

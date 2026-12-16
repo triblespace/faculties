@@ -1670,7 +1670,7 @@ fn keyed_resident_uses_its_own_cache_and_reopens_without_a_retired_key() -> Resu
     signing_key_file::init(&key)?;
     let storage = Storage::new(pile, Some(key.clone()));
     let model = identity(1, GB10_NATIVE_BF16_PROFILE);
-    let daemon = Daemon::new(
+    let mut daemon = Daemon::new(
         storage.clone(),
         TestBinder {
             log: Default::default(),
@@ -1682,27 +1682,28 @@ fn keyed_resident_uses_its_own_cache_and_reopens_without_a_retired_key() -> Resu
         config(1, &[model]),
     );
     let ask = || text_embedding(&storage, model, "sorrel", Duration::ZERO);
-    let serve = || {
+    let serve = |daemon: &mut Daemon| -> Result<usize> {
+        daemon.pass()?;
         storage
             .with_authored(|writer, runtime| daemon.upkeep.other().serve_queries(writer, runtime))
     };
-    let round_trip = || -> Result<()> {
+    let round_trip = |daemon: &mut Daemon| -> Result<()> {
         let error = ask().unwrap_err();
         assert!(error.to_string().contains("did not answer"), "{error:#}");
-        assert_eq!(serve()?, 1);
+        assert_eq!(serve(daemon)?, 1);
         assert_eq!(ask()?.iter().position(|v| *v == 1.0), Some(6));
-        assert_eq!(serve()?, 0);
+        assert_eq!(serve(daemon)?, 0);
         Ok(())
     };
-    round_trip()?;
+    round_trip(&mut daemon)?;
     // The identical query must miss the old cache even while the old key is present.
     let retired = key.with_file_name(signing_key_file::switch::RETIRED_NAME);
     std::fs::rename(&key, &retired)?;
     signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
-    round_trip()?;
+    round_trip(&mut daemon)?;
     std::fs::rename(retired, dir.path().join("offline.key"))?;
     assert_eq!(ask()?.iter().position(|v| *v == 1.0), Some(6));
-    assert_eq!(serve()?, 0);
+    assert_eq!(serve(&mut daemon)?, 0);
     storage.with_authored(|writer, _| {
         let crate::storage::NodeKey::Keyed(node) = writer.key() else {
             panic!("expected a typed signer")
@@ -1713,4 +1714,84 @@ fn keyed_resident_uses_its_own_cache_and_reopens_without_a_retired_key() -> Resu
         assert!(commits.iter().all(|c| c.public_key() == node.handle()));
         Ok(())
     })
+}
+
+#[test]
+fn switched_pass_reports_owed_leaves_without_binding_the_retired_writer() -> Result<()> {
+    use triblespace::core::{signing::SCHEME_ML_DSA_44, signing_key_file};
+    let fixture = Fixture::new(1);
+    let model = identity(2, GB10_NATIVE_BF16_PROFILE);
+    let index = fixture.declare(model);
+    fixture.name_by_a_record(index);
+    assert_eq!(fixture.missing(index), 1);
+    fixture.storage.close()?;
+    let key = fixture._dir.path().join("declared.key");
+    std::fs::rename(
+        &key,
+        key.with_file_name(signing_key_file::switch::RETIRED_NAME),
+    )?;
+    signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+    let (mut daemon, log) = fixture.maintainer(config(1, &[model]), vec![]);
+    let pass = daemon.pass()?;
+    assert!(
+        pass.lines
+            .iter()
+            .any(|line| line.contains(&short(index.handle()))
+                && line.contains("no keyed maintenance")
+                && line.contains("1 pending")),
+        "{:?}",
+        pass.lines
+    );
+    assert!(pass.retry_at.is_none());
+    assert!(log.lock().unwrap().binds.is_empty());
+    assert_eq!(fixture.missing(index), 1);
+    Ok(())
+}
+
+#[test]
+fn typed_archive_pass_attaches_the_next_fact_without_a_legacy_secret() -> Result<()> {
+    use crate::archive_bm25::ArchiveTextBm25Mapping;
+    use triblespace::core::{
+        collection::CollectionSnapshotExt, signing::SCHEME_ML_DSA_44, signing_key_file,
+    };
+    let dir = tempfile::tempdir()?;
+    let pile = dir.path().join("archive.pile");
+    std::fs::File::create(&pile)?;
+    let key = dir.path().join("self.key");
+    signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+    let storage = Storage::shared_local(pile, Some(key));
+    let target = storage.with_authored(|writer, runtime| {
+        let crate::storage::NodeKey::Keyed(node) = writer.key() else {
+            unreachable!()
+        };
+        let source =
+            Storage::register_keyed_private_named(writer.store(), "archive", node.public_key())?;
+        writer.commit(source, entity! { _ @ metadata::name: "one" })?;
+        let target = writer.store().attach(source, ArchiveTextBm25Mapping)?;
+        runtime.block_on(
+            writer
+                .store()
+                .ensure_attached_keyed_with::<ArchiveTextBm25Mapping>(target, node.signer()),
+        )?;
+        writer.commit(source, entity! { _ @ metadata::name: "two" })?;
+        Ok(target)
+    })?;
+    let lag = || {
+        storage.with_authored(|writer, _| {
+            Ok(writer
+                .store()
+                .snapshot()?
+                .attached(target)?
+                .residual()
+                .len())
+        })
+    };
+    assert_eq!(lag()?, 1);
+    let lines = Arc::default();
+    Upkeep::alone((), collector(&lines)).pass(&storage)?;
+    assert_eq!(lag()?, 1);
+    Upkeep::new((), collector(&lines)).pass(&storage)?;
+    storage.close()?;
+    assert_eq!(lag()?, 0, "{:?}", lines.lock().unwrap());
+    Ok(())
 }
