@@ -51,7 +51,9 @@ use crate::blockdag;
 use crate::schemas::blockdag as schema;
 #[cfg(test)]
 use crate::storage::{load_signer, open_pile_strict, open_pile_strict_as};
-use crate::storage::{FactArchive, FactLag, FacultyStore};
+use crate::storage::{FactArchive, FactLag, FacultyStore, NodeKey};
+use triblespace::core::budget::Budget;
+use triblespace::core::collection::{AttachMapping, CanonicalAttachment};
 
 #[cfg(test)]
 use crate::collection_names::open_configured;
@@ -565,11 +567,13 @@ pub async fn ensure_local(
 pub fn ensure_local_with_storage(
     storage: &crate::storage::Storage,
 ) -> Result<AttachedSnapshot<PileSnapshot, Rank9AcceleratedSuccinctArchiveBlob>> {
-    storage.with_store(|store, signer, runtime| {
-        let source = storage.open_collection_read(
+    storage.with_authored(|writer, runtime| {
+        let signer = writer.key();
+        let store = writer.store();
+        let source = storage.open_collection_read_as(
             store,
             schema::DEFAULT_SCOPE_ID,
-            signer.verifying_key(),
+            &signer.id(),
             runtime,
         )?;
         let shared = store.store().clone();
@@ -680,18 +684,55 @@ fn fact_views(
     crate::storage::attach_fact_indexes(pile, source).context("register Archive fact collections")
 }
 
-/// Carry the Archive source and attach what the carry leaves into the fact
-/// pair, then read Rank9. A commit whose bytes are not here is not fetched;
-/// it is the pair's residual and is counted as its lag.
+/// A full pass may carry a legacy parent. Foreground search must never
+/// carry it. Both paths acquire only through the store the caller supplied
+/// (plain local pile or the node's acquiring store).
+async fn archive_attachment<M: AttachMapping, S>(
+    store: &mut S,
+    target: Collection<M::Target>,
+    signer: &NodeKey,
+    budget: Budget,
+) -> Result<()>
+where
+    S: Store + AsyncBlobStoreAcquire + triblespace::core::repo::KeyedAttachStore + Send,
+    Handle<M::Target>: triblespace::core::inline::InlineEncoding,
+{
+    match signer {
+        NodeKey::Legacy(key) => {
+            let result = match budget {
+                Budget::Full => {
+                    store
+                        .maintain_attached_limited_with::<M>(target, key, budget)
+                        .await
+                }
+                _ => {
+                    store
+                        .ensure_attached_limited_with::<M>(target, key, budget)
+                        .await
+                }
+            };
+            crate::storage::tolerate_own_lag(result)?;
+        }
+        NodeKey::Keyed(node) => {
+            let _ = store
+                .ensure_attached_keyed_limited_with::<M>(target, node.signer(), budget)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 async fn ensure_facts(
     pile: &mut Pile,
     source: Collection<SimpleArchive>,
-    signer: &SigningKey,
+    signer: &NodeKey,
 ) -> Result<AttachedSnapshot<PileSnapshot, Rank9AcceleratedSuccinctArchiveBlob>> {
     let (succinct, rank9) = fact_views(pile, source)?;
-    crate::storage::tolerate_own_lag(pile.maintain_attached(succinct, signer).await)
+    archive_attachment::<CanonicalAttachment<_>, _>(pile, succinct, signer, Budget::Full)
+        .await
         .context("maintain Succinct Archive fact collection")?;
-    crate::storage::tolerate_own_lag(pile.maintain_attached(rank9, signer).await)
+    archive_attachment::<CanonicalAttachment<_>, _>(pile, rank9, signer, Budget::Full)
+        .await
         .context("maintain Rank9 Archive fact collection")?;
     pile.snapshot()
         .context("freeze maintained Archive facts")?
@@ -775,11 +816,6 @@ pub struct Bm25IndexReport {
     pub target_collection: Inline<Handle<SimpleArchive>>,
 }
 
-struct EnsuredBm25 {
-    report: Bm25IndexReport,
-    index: archive_bm25::ArchiveBM25View,
-}
-
 /// Attach the BM25 index to the Archive source.
 fn bm25_target(
     pile: &mut Pile,
@@ -787,49 +823,6 @@ fn bm25_target(
 ) -> Result<Collection<PortableBM25Blob>> {
     pile.attach(source, archive_bm25::ArchiveTextBm25Mapping)
         .context("attach the Archive BM25 index")
-}
-
-/// Carry the Archive source and attach what the carry leaves into the BM25
-/// index, then read it back from the maintained snapshot together with how
-/// many source foundations no attachment reaches there.
-/// Provenance records are neither part of this value nor required to replay it.
-async fn ensure_bm25(
-    pile: &mut Pile,
-    source: Collection<SimpleArchive>,
-    signer: &SigningKey,
-) -> Result<EnsuredBm25> {
-    let target = bm25_target(pile, source)?;
-    crate::storage::tolerate_own_lag(
-        pile.maintain_attached_with::<archive_bm25::ArchiveTextBm25Mapping>(target, signer)
-            .await,
-    )
-    .context("maintain Archive BM25 cover")?;
-    let maintained = pile
-        .snapshot()
-        .context("freeze maintained Archive BM25 cover")?;
-    let attached = maintained
-        .attached(target)
-        .context("attach Archive BM25 cover")?;
-    let source_view = maintained
-        .collection(source)
-        .context("attach Archive source")?;
-    let lagging = attached.residual().len();
-    let index = attached
-        .view::<archive_bm25::ArchiveBM25View>()
-        .context("read Archive BM25 cover")?;
-    Ok(EnsuredBm25 {
-        report: Bm25IndexReport {
-            source_elements: source_view
-                .support()
-                .context("resolve Archive source support")?
-                .len(),
-            lagging,
-            cover_segments: attached.cover().len(),
-            source_collection: source.handle(),
-            target_collection: target.handle(),
-        },
-        index,
-    })
 }
 
 pub fn ensure_bm25_index(
@@ -859,29 +852,15 @@ pub fn ensure_bm25_index_with_storage(
         let target = writer
             .store()
             .attach(source, archive_bm25::ArchiveTextBm25Mapping)?;
-        match writer.key() {
-            crate::storage::NodeKey::Legacy(signer) => {
-                crate::storage::tolerate_own_lag(
-                    runtime.block_on(
-                        writer
-                            .store()
-                            .maintain_attached_with::<archive_bm25::ArchiveTextBm25Mapping>(
-                                target, signer,
-                            ),
-                    ),
-                )?;
-            }
-            crate::storage::NodeKey::Keyed(node) => {
-                runtime.block_on(
-                    writer
-                        .store()
-                        .ensure_attached_keyed_with::<archive_bm25::ArchiveTextBm25Mapping>(
-                            target,
-                            node.signer(),
-                        ),
-                )?;
-            }
-        }
+        let signer = writer.key();
+        runtime.block_on(
+            archive_attachment::<archive_bm25::ArchiveTextBm25Mapping, _>(
+                writer.store(),
+                target,
+                signer,
+                Budget::Full,
+            ),
+        )?;
         // Report the lag left by maintenance without building a second view.
         let snapshot =
             crate::storage::AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
@@ -947,11 +926,13 @@ pub fn ensure_search_local_with_storage(
     archive_bm25::ArchiveBM25View,
     ArchiveSearchLag,
 )> {
-    storage.with_store(|store, signer, runtime| {
-        let source = storage.open_collection_read(
+    storage.with_authored(|writer, runtime| {
+        let signer = writer.key();
+        let store = writer.store();
+        let source = storage.open_collection_read_as(
             store,
             schema::DEFAULT_SCOPE_ID,
-            signer.verifying_key(),
+            &signer.id(),
             runtime,
         )?;
         let shared = store.store().clone();
@@ -960,12 +941,13 @@ pub fn ensure_search_local_with_storage(
                 let target = bm25_target(pile, source)?;
                 let (succinct, rank9) = fact_views(pile, source)?;
                 drop(ensure_facts(pile, source, signer).await?);
-                crate::storage::tolerate_own_lag(
-                    pile.maintain_attached_with::<archive_bm25::ArchiveTextBm25Mapping>(
-                        target, signer,
-                    )
-                    .await,
+                archive_attachment::<archive_bm25::ArchiveTextBm25Mapping, _>(
+                    pile,
+                    target,
+                    signer,
+                    Budget::Full,
                 )
+                .await
                 .context("maintain Archive BM25 cover")?;
                 // One snapshot for both views: search maintenance may have
                 // acquired referenced text payloads, and the facts are read
@@ -1057,11 +1039,13 @@ pub(crate) fn search_views_within(
     archive_bm25::ArchiveBM25View,
     ArchiveSearchLag,
 )> {
-    storage.with_store(|store, signer, runtime| {
-        let source = storage.open_collection_read(
+    storage.with_authored(|writer, runtime| {
+        let signer = writer.key();
+        let store = writer.store();
+        let source = storage.open_collection_read_as(
             store,
             schema::DEFAULT_SCOPE_ID,
-            signer.verifying_key(),
+            &signer.id(),
             runtime,
         )?;
         let target = store.attach(source, archive_bm25::ArchiveTextBm25Mapping)?;
@@ -1070,24 +1054,18 @@ pub(crate) fn search_views_within(
         // mappings explicitly; ordinary fact reads must never build them.
         // Use the existing upkeep traversal with an explicit input limit;
         // never force a large merged frontier through the mapper.
-        let limit = triblespace::core::budget::Budget::SourceBytes(budget);
+        let limit = Budget::SourceBytes(budget);
         runtime.block_on(async {
-            crate::storage::tolerate_own_lag(
-                store.ensure_attached_limited(succinct, signer, limit).await,
+            archive_attachment::<CanonicalAttachment<_>, _>(store, succinct, signer, limit)
+                .await
+                .context("publish bounded Archive Succinct attachments")?;
+            archive_attachment::<CanonicalAttachment<_>, _>(store, rank9, signer, limit)
+                .await
+                .context("publish bounded Archive Rank9 attachments")?;
+            archive_attachment::<archive_bm25::ArchiveTextBm25Mapping, _>(
+                store, target, signer, limit,
             )
-            .context("publish bounded Archive Succinct attachments")?;
-            // Normal upkeep selects afresh, seeing Succinct's published ATTACH.
-            crate::storage::tolerate_own_lag(
-                store.ensure_attached_limited(rank9, signer, limit).await,
-            )
-            .context("publish bounded Archive Rank9 attachments")?;
-            crate::storage::tolerate_own_lag(
-                store
-                    .ensure_attached_limited_with::<archive_bm25::ArchiveTextBm25Mapping>(
-                        target, signer, limit,
-                    )
-                    .await,
-            )
+            .await
             .context("publish bounded Archive BM25 attachments")
         })?;
         // Publication precedes this shared query watermark. No read builds.

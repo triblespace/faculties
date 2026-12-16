@@ -5009,6 +5009,93 @@ mod tests {
     }
 
     #[test]
+    fn switched_archive_search_keeps_the_budget_and_local_upkeep_finishes_it() -> Result<()> {
+        use crate::blockdag;
+        use triblespace::core::{
+            collection::{attached_to, CollectionRead},
+            signing::SCHEME_ML_DSA_44,
+            signing_key_file,
+        };
+        let f = fixture();
+        let storage = &f.storage;
+        let retired = f.key.with_file_name(signing_key_file::switch::RETIRED_NAME);
+        fs::rename(&f.key, &retired)?;
+        signing_key_file::init_typed(&f.key, SCHEME_ML_DSA_44)?;
+        let (root, author) = storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let source = storage.open_collection_write_as(
+                writer.store(),
+                archive_schema::DEFAULT_SCOPE_ID,
+                &node,
+                runtime,
+            )?;
+            let crate::storage::NodeKey::Keyed(active) = writer.key() else {
+                unreachable!()
+            };
+            for text in ["primrose", "bluebell", "snowdrop"] {
+                let fact = blockdag::text_fact(
+                    archive_schema::content_fact::modality::TEXT,
+                    archive_schema::content_fact::direction::IN,
+                    text,
+                )?;
+                let block = blockdag::block([], None, fact)?;
+                let projection = blockdag::block_source_projection(
+                    archive_schema::source_projection::SOURCE_CODEX,
+                    block,
+                )?;
+                writer.commit(source, projection)?;
+            }
+            Ok((source.handle(), active.handle()))
+        })?;
+        // A zero allowance still admits one indivisible image per mapping.
+        for remaining in [2, 1] {
+            let (facts, index, lag) = archive_collection::search_views_within(storage, 0)?;
+            assert_eq!(facts.residual().len(), remaining);
+            assert_eq!(lag.index, remaining);
+            assert_eq!(
+                index
+                    .segments()
+                    .iter()
+                    .map(|s| s.doc_count())
+                    .sum::<usize>(),
+                3 - remaining
+            );
+            if remaining == 2 {
+                fs::rename(&retired, f._directory.path().join("put-away.key"))?;
+            }
+        }
+        let facts = archive_collection::ensure_local_with_storage(storage)?;
+        assert!(facts.residual().is_empty());
+        drop(facts);
+        let (_, index, lag) = archive_collection::ensure_search_local_with_storage(storage)?;
+        assert!(lag.is_current());
+        assert_eq!(
+            index
+                .segments()
+                .iter()
+                .map(|s| s.doc_count())
+                .sum::<usize>(),
+            3
+        );
+        let mut pile = crate::storage::open_pile_strict_as_keyed(&f.pile, author)?;
+        let snapshot = pile.snapshot()?;
+        assert_eq!(snapshot.records()?.count(), 0, "legacy records");
+        let indexes = attached_to(&snapshot, root)?;
+        assert_eq!(indexes.len(), 3);
+        for target in indexes {
+            let records = snapshot.inner().keyed_attaches(target.handle)?;
+            assert_eq!(records.len(), 3);
+            for record in records {
+                assert_eq!(record.public_key(), author);
+                record.verify(&snapshot)?;
+            }
+        }
+        drop(snapshot);
+        pile.close()?;
+        Ok(())
+    }
+
+    #[test]
     fn switched_archive_indexes_and_replays_with_only_the_active_cursor_signer() -> Result<()> {
         use crate::{blockdag, storage::KeyedWriteRefused};
         use triblespace::core::{
