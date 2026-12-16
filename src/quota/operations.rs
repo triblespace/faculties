@@ -14,16 +14,16 @@ use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use anyhow::{Context, Result};
 use ed25519_dalek::SigningKey;
-use triblespace::core::collection::{CollectionCommit, CollectionStoreExt};
+use triblespace::core::collection::{Collection, CollectionStoreExt};
 use triblespace::core::metadata;
-use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
+use triblespace::core::repo::BlobStoreGet;
 use triblespace::prelude::*;
 
 use crate::quota::status::{self, PageItem, ProviderStatus};
 use crate::quota::{self, Observation, TextHandle};
 use crate::schemas::quota::{provider_status, quota as attributes, DEFAULT_SCOPE_ID};
 use crate::storage::{
-    AcquiringReader, FactArchive, FacultyAccess, FacultySnapshot, FacultyStore, Noted,
+    AcquiringReader, Authored, Commit, FactArchive, FacultyAccess, FacultySnapshot, NodeKey, Noted,
 };
 
 /// Configured Quota operations. Inputs are literal; nothing ambient is read
@@ -37,7 +37,7 @@ pub struct Quota {
 #[derive(Clone, Debug)]
 pub struct RecordedObservation {
     pub event: Id,
-    pub commit: CollectionCommit,
+    pub commit: Commit,
     pub observation: Observation,
 }
 
@@ -67,7 +67,7 @@ pub struct QuotaGroup {
 #[derive(Clone, Debug)]
 pub struct RecordedStatus {
     pub event: Id,
-    pub commit: CollectionCommit,
+    pub commit: Commit,
     pub status: ProviderStatus,
 }
 
@@ -129,8 +129,8 @@ impl Quota {
     /// on the same event and commit.
     pub fn record(&self, observation: Observation) -> Result<RecordedObservation> {
         let (fragment, event) = quota::observation_fragment(&observation)?;
-        self.storage.with_store(|pile, signer, runtime| {
-            let commit = commit_quota(&self.storage, pile, signer, fragment, runtime)?;
+        self.storage.with_authored(|writer, runtime| {
+            let commit = commit_quota(&self.storage, writer, fragment, runtime)?;
             Ok(RecordedObservation {
                 event,
                 commit,
@@ -178,12 +178,12 @@ impl Quota {
                 })
                 .collect());
         }
-        self.storage.with_store(|pile, signer, runtime| {
+        self.storage.with_authored(|writer, runtime| {
             Ok(readings
                 .into_iter()
                 .map(|(provider, url, reading)| {
                     let result = reading.and_then(|(status, fragment, event)| {
-                        commit_quota(&self.storage, pile, signer, fragment, runtime).map(|commit| {
+                        commit_quota(&self.storage, writer, fragment, runtime).map(|commit| {
                             RecordedStatus {
                                 event,
                                 commit,
@@ -203,9 +203,8 @@ impl Quota {
     /// loaded are missing from the history, and the notes name it.
     pub fn history(&self, since: i64, until: i64) -> Result<Noted<super::history::HistoryView>> {
         anyhow::ensure!(since < until, "since must be before until");
-        self.storage.with_store(|pile, signer, runtime| {
-            let (facts, snapshot, notes) =
-                maintain_and_observe(&self.storage, pile, signer, runtime, false)?;
+        self.storage.with_authored(|writer, runtime| {
+            let (facts, snapshot, notes) = self.read(writer, runtime, false)?;
             Ok(Noted {
                 value: super::history::observe(&facts, &snapshot, since, until)?,
                 notes,
@@ -223,8 +222,9 @@ impl Quota {
 
     /// [`Self::show`] evaluated at an explicit instant.
     pub fn show_at(&self, now: i128) -> Result<QuotaView> {
-        self.storage.with_store(|pile, signer, runtime| {
-            observe_at(&self.storage, pile, signer, runtime, now)
+        self.storage.with_authored(|writer, runtime| {
+            let (facts, snapshot, _) = self.read(writer, runtime, true)?;
+            view_at(&facts, &snapshot, now)
         })
     }
 
@@ -236,14 +236,29 @@ impl Quota {
 
     /// [`Self::show_read`] evaluated at an explicit instant.
     pub fn show_read_at(&self, now: i128) -> Result<Noted<QuotaView>> {
-        self.storage.with_store(|pile, signer, runtime| {
-            let (facts, snapshot, notes) =
-                maintain_and_observe(&self.storage, pile, signer, runtime, false)?;
+        self.storage.with_authored(|writer, runtime| {
+            let (facts, snapshot, notes) = self.read(writer, runtime, false)?;
             Ok(Noted {
                 value: view_at(&facts, &snapshot, now)?,
                 notes,
             })
         })
+    }
+
+    /// Standalone readers use the active node for READ. Its retained public
+    /// identity can read a historical route without signing upkeep there.
+    fn read(
+        &self,
+        writer: &mut Authored<'_>,
+        runtime: &Arc<tokio::runtime::Runtime>,
+        complete: bool,
+    ) -> Result<(FactArchive, AcquiringReader<FacultySnapshot>, Vec<String>)> {
+        let node = writer.key().id();
+        let pile = writer.store();
+        let source =
+            self.storage
+                .open_collection_read_as(pile, DEFAULT_SCOPE_ID, &node, runtime)?;
+        read_root(pile, source, runtime, complete)
     }
 }
 
@@ -257,7 +272,28 @@ pub fn observe_at(
     runtime: &Arc<tokio::runtime::Runtime>,
     now: i128,
 ) -> Result<QuotaView> {
-    let (facts, snapshot, _) = maintain_and_observe(storage, pile, signer, runtime, true)?;
+    let source = if let (Some(control), Some(handle)) = (
+        pile.read_control(),
+        storage.collection_handle(DEFAULT_SCOPE_ID)?,
+    ) {
+        // The borrowed Orient caller must keep its one acquisition deadline
+        // and cancellation through exact descriptor/proof reads too. The
+        // frozen reader runs outside the shared store's short local borrow.
+        let reader =
+            AcquiringReader::new(pile.snapshot()?, Arc::clone(runtime)).with_control(control);
+        if storage.collection_routes().is_some() {
+            crate::collection_names::open_workspace_read_in(
+                &reader,
+                signer.verifying_key(),
+                handle,
+            )?
+        } else {
+            crate::collection_names::open_exact_in(&reader, DEFAULT_SCOPE_ID, handle)?
+        }
+    } else {
+        storage.open_collection_read(pile, DEFAULT_SCOPE_ID, signer.verifying_key(), runtime)?
+    };
+    let (facts, snapshot, _) = read_root(pile, source, runtime, true)?;
     view_at(&facts, &snapshot, now)
 }
 
@@ -461,54 +497,21 @@ where
     Ok(text.to_string())
 }
 
-/// Advance this key's own commits into the Rank9 view and freeze it.
-/// `complete` refuses a read that could not load every foundation; otherwise
-/// the notes name the ones it could not.
-fn maintain_and_observe(
-    storage: &crate::storage::Storage,
+/// Writes maintain the indexes. A read freezes them without signing an ATTACH.
+/// Keep the borrowed caller's acquisition deadline and cancellation.
+fn read_root(
     pile: &mut impl FacultyAccess,
-    signer: &SigningKey,
+    source: Collection<blobencodings::SimpleArchive>,
     runtime: &Arc<tokio::runtime::Runtime>,
     complete: bool,
 ) -> Result<(FactArchive, AcquiringReader<FacultySnapshot>, Vec<String>)> {
-    let control = pile.read_control();
-    let source = if let (Some(control), Some(handle)) = (
-        control.clone(),
-        storage.collection_handle(DEFAULT_SCOPE_ID)?,
-    ) {
-        // The borrowed Orient caller must keep its one acquisition deadline
-        // and cancellation through exact descriptor/proof reads too. The
-        // frozen reader runs outside the shared store's short local borrow.
-        let reader =
-            AcquiringReader::new(pile.snapshot()?, Arc::clone(runtime)).with_control(control);
-        if storage.collection_routes().is_some() {
-            crate::collection_names::open_workspace_read_in(
-                &reader,
-                signer.verifying_key(),
-                handle,
-            )?
-        } else {
-            crate::collection_names::open_exact_in(&reader, DEFAULT_SCOPE_ID, handle)?
-        }
-    } else {
-        storage.open_collection_read(pile, DEFAULT_SCOPE_ID, signer.verifying_key(), runtime)?
-    };
     let succinct = pile.attach(source, simple_to_succinct())?;
     let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
-    // Same resident-only upkeep for ordinary and borrowed callers. Release
-    // the backend guard before the frozen reader acquires any missing bytes.
-    pile.with_local(|local| {
-        pollster::block_on(async {
-            crate::storage::tolerate_own_lag(local.maintain_attached(succinct, signer).await)?;
-            crate::storage::tolerate_own_lag(local.maintain_attached(rank9, signer).await)
-        })
-        .context("maintain Quota fact collection")
-    })?;
-    let snapshot = pile
-        .snapshot()
-        .context("freeze maintained Quota snapshot")?;
-    let snapshot = AcquiringReader::new(snapshot, Arc::clone(runtime));
-    let snapshot = match control {
+    let snapshot = AcquiringReader::new(
+        pile.snapshot().context("freeze Quota snapshot")?,
+        runtime.clone(),
+    );
+    let snapshot = match pile.read_control() {
         Some(control) => snapshot.with_control(control),
         None => snapshot,
     };
@@ -524,35 +527,33 @@ fn maintain_and_observe(
 
 fn commit_quota(
     storage: &crate::storage::Storage,
-    pile: &mut FacultyStore,
-    signer: &SigningKey,
+    writer: &mut Authored<'_>,
     fragment: Fragment,
     runtime: &Arc<tokio::runtime::Runtime>,
-) -> Result<CollectionCommit> {
-    let collection =
-        storage.open_collection_write(pile, DEFAULT_SCOPE_ID, signer.verifying_key(), runtime)?;
-    crate::collection_names::require_command_write_admission_acquiring(
-        pile,
-        collection,
-        signer,
-        "Quota",
-        "quota show",
+) -> Result<Commit> {
+    let signer = writer.key();
+    let collection = storage.open_collection_write_as(
+        writer.store(),
+        DEFAULT_SCOPE_ID,
+        &signer.id(),
         runtime,
     )?;
-    let commit = pile
-        .commit(collection, signer, fragment)
-        .context("commit Quota observation")?;
-    {
-        let mut local = pile.store();
-        drop(
-            pollster::block_on(crate::storage::ensure_downstream(
-                &mut *local,
-                collection,
-                signer,
-            ))
-            .context("Quota facts were committed, but ensuring their derived views failed")?,
-        );
+    if let NodeKey::Legacy(key) = signer {
+        crate::collection_names::require_command_write_admission_acquiring(
+            writer.store(),
+            collection,
+            key,
+            "Quota",
+            "quota show",
+            runtime,
+        )?;
     }
+    let commit = writer
+        .commit(collection, fragment)
+        .context("commit Quota observation")?;
+    writer
+        .ensure_downstream(collection)
+        .context("Quota facts were committed, but ensuring their derived views failed")?;
     Ok(commit)
 }
 
@@ -616,6 +617,45 @@ mod tests {
         )
         .unwrap();
         text
+    }
+
+    #[test]
+    fn switched_node_reads_old_quota_but_only_records_under_its_active_key() -> Result<()> {
+        use crate::storage::{Author, KeyedWriteRefused};
+        use triblespace::core::{signing::SCHEME_ML_DSA_44, signing_key_file};
+        let f = fixture();
+        let key = f.pile.with_file_name("quota.key");
+        let first = f.quota.record(reading(3600, 40.0, NOW - 120))?;
+        let old = first.commit.collection();
+        fs::rename(
+            &key,
+            key.with_file_name(signing_key_file::switch::RETIRED_NAME),
+        )?;
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let historic = Quota::with_storage(
+            f.quota
+                .storage
+                .clone()
+                .with_collections([(DEFAULT_SCOPE_ID, old)].into_iter().collect()),
+        );
+        let before = fs::metadata(&f.pile)?.len();
+        assert_eq!(historic.show_at(now())?.groups[0].used_percent, [40.0]);
+        assert_eq!(historic.history(NOW - 600, NOW)?.observations, 1);
+        assert_eq!(fs::metadata(&f.pile)?.len(), before);
+        let err = historic.record(reading(3600, 50.0, NOW - 60)).unwrap_err();
+        assert!(err.downcast_ref::<KeyedWriteRefused>().is_some(), "{err:#}");
+        let record = f.quota.record(reading(3600, 60.0, NOW - 30))?;
+        assert_ne!(record.commit.collection(), old);
+        let Commit::Keyed(commit) = record.commit else {
+            panic!("legacy signature")
+        };
+        f.quota.storage.with_authored(|writer, _| {
+            assert_eq!(writer.author(), Author::Keyed(commit.public_key()));
+            Ok(())
+        })?;
+        assert_eq!(f.quota.show_at(now())?.groups[0].used_percent, [60.0]);
+        assert_eq!(historic.show_read_at(now())?.groups[0].used_percent, [40.0]);
+        Ok(())
     }
 
     #[test]
@@ -715,8 +755,8 @@ mod tests {
         fixture
             .quota
             .storage
-            .with_store(|pile, signer, runtime| {
-                commit_quota(&fixture.quota.storage, pile, signer, fragment, runtime)
+            .with_authored(|writer, runtime| {
+                commit_quota(&fixture.quota.storage, writer, fragment, runtime)
             })
             .unwrap();
         let view = fixture.quota.history(NOW - 1, NOW).unwrap();
@@ -1152,12 +1192,33 @@ mod tests {
     }
 
     #[test]
-    fn a_malformed_quota_foundation_fails_loudly() {
-        use crate::storage::residual_fixture::{is_fault, malformed_in, storage};
+    fn quota_names_pending_raw_data_but_rejects_malformed_selected_attachments() {
+        use crate::storage::residual_fixture::{
+            is_fault, malformed_attachment_in, malformed_in, refuses_incomplete, storage,
+        };
         let directory = tempfile::tempdir().unwrap();
         let storage = storage(directory.path());
         let quota = Quota::with_storage(storage.clone());
-        malformed_in(&storage, DEFAULT_SCOPE_ID);
+        quota.record(reading(3600, 40.0, NOW - 120)).unwrap();
+        let pending = malformed_in(&storage, DEFAULT_SCOPE_ID);
+        let shown = quota.show_read_at(now()).unwrap();
+        assert_eq!(shown.groups[0].used_percent, [40.0]);
+        assert!(shown.notes.iter().any(|note| note.contains(&pending)));
+        let history = quota.history(NOW - 600, NOW).unwrap();
+        assert_eq!(history.observations, 1);
+        assert!(history.notes.iter().any(|note| note.contains(&pending)));
+        let error = quota.show_at(now()).unwrap_err();
+        assert!(refuses_incomplete(&error, &pending), "{error:#}");
+        storage
+            .with_store(|pile, signer, runtime| {
+                let error = observe_at(&storage, pile, signer, runtime, now()).unwrap_err();
+                assert!(refuses_incomplete(&error, &pending), "{error:#}");
+                Ok(())
+            })
+            .unwrap();
+        malformed_attachment_in(&storage, DEFAULT_SCOPE_ID);
+        let error = quota.show_at(now()).unwrap_err();
+        assert!(is_fault(&error), "{error:#}");
         let error = quota.show_read_at(now()).unwrap_err();
         assert!(is_fault(&error), "{error:#}");
         let error = quota.history(NOW - 600, NOW).unwrap_err();

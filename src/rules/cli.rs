@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use triblespace::core::collection::{CollectionSnapshotExt, CollectionStoreExt};
+use triblespace::core::collection::CollectionSnapshotExt;
 use triblespace::core::query::register::Resolution;
 use triblespace::core::reactive::driver::{Bounds, CollectionDriver};
 use triblespace::core::repo::{SnapshotSource, StorageFlush};
@@ -366,15 +366,16 @@ fn execute_paper_review(
     let pile_path =
         pile.context("rules paper-review --publish requires --rules-pile / --pile / PILE")?;
     let storage = Storage::new(pile_path, key);
-    let rendered = storage.with_store(|store, signer, runtime| {
-        let root = storage.open_collection_write(
-            store,
+    let rendered = storage.with_authored(|writer, runtime| {
+        let signer = writer.key();
+        let root = storage.open_collection_write_as(
+            writer.store(),
             RULES_SCOPE_ID,
-            signer.verifying_key(),
+            &signer.id(),
             runtime,
         )?;
         let (obs_frag, report) = scan_deposit_into_fragment(
-            store,
+            writer.store(),
             None,
             None,
             doi.as_deref(),
@@ -383,9 +384,9 @@ fn execute_paper_review(
             &grim_inputs,
             &config,
         )?;
-        store.commit(root, signer, paper_program()?)?;
-        store.commit(root, signer, obs_frag)?;
-        store.flush()?;
+        writer.commit(root, paper_program()?)?;
+        writer.commit(root, obs_frag)?;
+        writer.store().flush()?;
         let mut driver = CollectionDriver::new(
             root,
             ENVIRONMENT_ANCHOR,
@@ -396,8 +397,8 @@ fn execute_paper_review(
                 time: Duration::from_secs(5),
             },
         );
-        let _ = settle(&mut driver, store, 16)?;
-        let snap = store.snapshot()?;
+        let _ = settle(&mut driver, writer.store(), 16)?;
+        let snap = writer.store().snapshot()?;
         let facts: TribleSet = snap.collection(root)?.view()?;
         let outcomes = query_outcomes(&facts);
         Ok(render_report(&report, &outcomes))
@@ -455,40 +456,39 @@ fn execute_tick(
     let tick = tick_fragment(at, &sensed)?;
     let tick_id = tick.root().expect("a tick exports one root");
     let rules_storage = Storage::new(rules_pile.unwrap_or(pile), key);
-    let (settled, seeded, requests, nudges) =
-        rules_storage.with_store(|store, signer, runtime| {
-            let root = rules_storage.open_collection_write(
-                store,
-                RULES_SCOPE_ID,
-                signer.verifying_key(),
-                runtime,
-            )?;
-            store.commit(root, signer, tick.clone())?;
-            store.flush()?;
-            let bounds = Bounds {
-                firings: 4096,
-                chunk: 64,
-                time: Duration::from_secs(20),
-            };
-            let mut driver =
-                CollectionDriver::new(root, ENVIRONMENT_ANCHOR, signer.clone(), bounds);
-            let mut settled = settle(&mut driver, store, max_polls)?;
-            // The rules the driver runs are the pile's current reading. The
-            // compiled-in text is only the seed, published when no reading exists.
-            let seeded = driver.environment().reading() == Some(&Resolution::Empty);
-            if seeded {
-                store.commit(root, signer, program()?)?;
-                store.flush()?;
-                settled = settle(&mut driver, store, max_polls)?;
-            }
-            let facts = driver.environment().facts();
-            Ok((
-                settled,
-                seeded,
-                run_requests_in(facts, tick_id),
-                nudges_in(facts, tick_id),
-            ))
-        })?;
+    let (settled, seeded, requests, nudges) = rules_storage.with_authored(|writer, runtime| {
+        let signer = writer.key();
+        let root = rules_storage.open_collection_write_as(
+            writer.store(),
+            RULES_SCOPE_ID,
+            &signer.id(),
+            runtime,
+        )?;
+        writer.commit(root, tick.clone())?;
+        writer.store().flush()?;
+        let bounds = Bounds {
+            firings: 4096,
+            chunk: 64,
+            time: Duration::from_secs(20),
+        };
+        let mut driver = CollectionDriver::new(root, ENVIRONMENT_ANCHOR, signer.clone(), bounds);
+        let mut settled = settle(&mut driver, writer.store(), max_polls)?;
+        // The rules the driver runs are the pile's current reading. The
+        // compiled-in text is only the seed, published when no reading exists.
+        let seeded = driver.environment().reading() == Some(&Resolution::Empty);
+        if seeded {
+            writer.commit(root, program()?)?;
+            writer.store().flush()?;
+            settled = settle(&mut driver, writer.store(), max_polls)?;
+        }
+        let facts = driver.environment().facts();
+        Ok((
+            settled,
+            seeded,
+            run_requests_in(facts, tick_id),
+            nudges_in(facts, tick_id),
+        ))
+    })?;
 
     let requested: BTreeSet<Id> = requests.values().copied().collect();
     let mut record = serde_json::json!({
@@ -540,7 +540,7 @@ fn execute_tick(
             .with_context(|| format!("open {}", log.display()))?;
         writeln!(file, "{line}")?;
     }
-    output.line(serde_json::to_string_pretty(&record)?);
+    output.line(serde_json::to_string_pretty(&record)?)?;
     Ok(())
 }
 
@@ -688,4 +688,80 @@ fn execute_view(
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
     crate::cli::with_output("rules", |output| execute(cli, output))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::Author;
+    use triblespace::core::{repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44, signing_key_file};
+
+    #[test]
+    fn typed_only_tick_and_paper_review_use_the_active_author() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let key = directory.path().join("self.key");
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        // Separate roots let each command publish its own initial reading.
+        for tick in [true, false] {
+            let path = directory
+                .path()
+                .join(if tick { "tick.pile" } else { "paper.pile" });
+            std::fs::File::create(&path)?;
+            let mut text = String::new();
+            let mut collect = |part| {
+                if let crate::out::Part::Text { text: chunk } = part {
+                    text.push_str(&chunk);
+                }
+                Ok(())
+            };
+            let mut out = Out::new(&mut collect);
+            if tick {
+                execute_tick(
+                    path.clone(),
+                    Some(key.clone()),
+                    None,
+                    "test".into(),
+                    directory.path().to_owned(),
+                    16,
+                    false,
+                    None,
+                    None,
+                    None,
+                    &mut out,
+                )?;
+                let record: serde_json::Value = serde_json::from_str(&text)?;
+                assert_eq!(record["driver"]["seeded"], true);
+                assert_eq!(record["driver"]["settled"], true);
+            } else {
+                execute_paper_review(
+                    None,
+                    vec!["1.23:3:2".into()],
+                    None,
+                    None,
+                    true,
+                    Some(path.clone()),
+                    Some(key.clone()),
+                    &mut out,
+                )?;
+                assert!(!text.is_empty());
+            }
+            let storage = Storage::new(path, Some(key.clone()));
+            storage.with_authored(|writer, runtime| {
+                let node = writer.key().id();
+                let root = storage.open_collection_read_as(
+                    writer.store(),
+                    RULES_SCOPE_ID,
+                    &node,
+                    runtime,
+                )?;
+                let commits = writer.store().snapshot()?.keyed_commits(root.handle())?;
+                assert!(commits.len() >= 2, "expected both program and inputs");
+                assert!(commits
+                    .iter()
+                    .all(|commit| Author::Keyed(commit.public_key()) == node.author()));
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
 }

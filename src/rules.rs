@@ -288,13 +288,14 @@ pub struct Settled {
 /// `Unresolved` outcome stops early and is reported, not retried here.
 ///
 /// [`Bounds`]: triblespace::core::reactive::driver::Bounds
-pub fn settle<S, T>(
-    driver: &mut CollectionDriver<T>,
+pub fn settle<S, T, P>(
+    driver: &mut CollectionDriver<T, P>,
     store: &mut S,
     max_polls: usize,
 ) -> std::result::Result<Settled, DriverError>
 where
     S: SnapshotSource<Snapshot = T> + BlobStorePut + CollectionStore + StorageFlush,
+    P: triblespace::core::reactive::collection::Publisher<S>,
     T: StoreRead + triblespace::core::repo::StoreSnapshot,
     AdvanceError<
         <ObservedStore<T> as BlobStoreGet>::GetError<

@@ -31,6 +31,7 @@ use triblespace::core::signing_key_file::{self, LoadedKey};
 use triblespace::core::trible::Fragment;
 
 /// The key a Storage writes as, read from the node's key directory.
+#[derive(Clone)]
 pub enum NodeKey {
     /// An untyped legacy Ed25519 `self.key` and neither switch name beside
     /// it: an unswitched node, whose every write is today's.
@@ -40,6 +41,7 @@ pub enum NodeKey {
 }
 
 /// A node whose `self.key` is a typed ML-DSA-44 key.
+#[derive(Clone)]
 pub struct KeyedNode {
     signer: std::sync::Arc<Signer>,
     public: Blob<SigningPublicKey>,
@@ -204,12 +206,8 @@ impl std::fmt::Display for Host {
     }
 }
 
-/// Who a write is signed as.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Author {
-    Legacy(VerifyingKey),
-    Keyed(Principal),
-}
+pub use triblespace::core::reactive::collection::Author;
+use triblespace::core::reactive::collection::{PublishError, Publisher};
 
 impl NodeKey {
     /// The node key of the pile at `pile`, from `explicit` or the pile's
@@ -467,6 +465,14 @@ where
             self.check_keyed_write(collection, node)?;
         }
         before_commit()?;
+        self.commit_admitted(collection, fragment)
+    }
+
+    fn commit_admitted(
+        &mut self,
+        collection: Collection<SimpleArchive>,
+        fragment: Fragment,
+    ) -> Result<Commit> {
         match self.key {
             NodeKey::Legacy(key) => self
                 .store
@@ -478,6 +484,40 @@ where
                 .commit_keyed_fragment(collection, node.signer(), fragment)
                 .map(Commit::Keyed)
                 .map_err(|error| anyhow!("commit as the keyed node key: {error}")),
+        }
+    }
+}
+
+/// Rule conclusions use the same node and admission decision as the inputs.
+/// Keep refusal separate from uncertain insertion for the driver's retry pin.
+impl<S> Publisher<S> for NodeKey
+where
+    S: triblespace::core::repo::Store + KeyedCommitStoreExt,
+    S::Snapshot: KeyedProofRead,
+{
+    type Commit = Commit;
+
+    fn author(&self) -> Author {
+        NodeKey::author(self)
+    }
+
+    fn publish_batch(
+        &self,
+        store: &mut S,
+        root: Collection<SimpleArchive>,
+        batch: Fragment,
+    ) -> Result<Commit, PublishError> {
+        match self {
+            Self::Legacy(key) => key.publish_batch(store, root, batch).map(Commit::Legacy),
+            Self::Keyed(node) => {
+                let mut writer = Authored::new(store, self);
+                writer
+                    .check_keyed_write(root, node)
+                    .map_err(|e| PublishError::Admission(e.into()))?;
+                writer
+                    .commit_admitted(root, batch)
+                    .map_err(|e| PublishError::Commit(e.into()))
+            }
         }
     }
 }
