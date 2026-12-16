@@ -484,6 +484,38 @@ impl<'a> Authored<'a> {
         }
     }
 
+    /// Advance a faculty-specific attachment alongside the standard fact indexes.
+    /// Legacy upkeep discovers the attachment once seeded. Keyed upkeep needs
+    /// the concrete mapping on every write, so advance it here each time.
+    pub(crate) async fn ensure_downstream_with<T>(
+        &mut self,
+        source: Collection<SimpleArchive>,
+        attached: Collection<T>,
+    ) -> Result<()>
+    where
+        T: triblespace::core::collection::CollectionAttachment,
+        triblespace::core::inline::encodings::hash::Handle<T>:
+            triblespace::core::inline::InlineEncoding,
+    {
+        match self.key {
+            NodeKey::Legacy(key) => {
+                super::seed_attached(self.store, attached, key).await?;
+                super::ensure_downstream(self.store, source, key).await?;
+            }
+            NodeKey::Keyed(node) => {
+                super::seed_attached_keyed(self.store, attached, node.signer()).await?;
+                super::ensure_downstream_keyed(
+                    self.store,
+                    source,
+                    &[attached.handle()],
+                    node.signer(),
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Ensure `collection`'s downstream views after a write, as the node.
     /// Keyed: Succinct, Rank9 and existing BM25 indexes by keyed ATTACH. Any other attached
     /// or derived view is reported not maintained, never signed with a

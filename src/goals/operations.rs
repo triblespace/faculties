@@ -12,7 +12,7 @@ use crate::schemas::compass::{
 use crate::schemas::relations::DEFAULT_SCOPE_ID as RELATIONS_SCOPE_ID;
 #[cfg(test)]
 use crate::storage::FactRead;
-use crate::storage::{self, AcquiringReader, FactArchive, FacultySnapshot, FacultyStore, Storage};
+use crate::storage::{self, AcquiringReader, FactArchive, FacultySnapshot, NodeKey, Storage};
 use crate::{clock, goals, relations};
 use anyhow::{bail, Context, Result};
 use hifitime::Epoch;
@@ -603,18 +603,6 @@ struct GoalsStorage<'a> {
 }
 
 impl GoalsStorage<'_> {
-    fn with_pile<T>(
-        &self,
-        f: impl FnOnce(
-            &mut FacultyStore,
-            &ed25519_dalek::SigningKey,
-            &std::sync::Arc<tokio::runtime::Runtime>,
-        ) -> Result<T>,
-    ) -> Result<T> {
-        self.storage
-            .with_store(|pile, signer, runtime| f(pile, signer, runtime))
-    }
-
     /// Prepare a pure read against fixed facts/status and an acquiring blob
     /// reader, refused when a foundation of either cannot be loaded. Only
     /// for an answer absence would invalidate: whether someone has been
@@ -642,13 +630,12 @@ impl GoalsStorage<'_> {
         complete: bool,
         mut f: impl FnMut(&FactArchive, &AcquiringReader<FacultySnapshot>, &LwwQuery) -> Result<T>,
     ) -> Result<(T, Vec<String>)> {
-        self.with_pile(|pile, signer, runtime| {
-            let source = self.storage.open_collection_read(
-                pile,
-                GOALS_SCOPE_ID,
-                signer.verifying_key(),
-                runtime,
-            )?;
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let pile = writer.store();
+            let source =
+                self.storage
+                    .open_collection_read_as(pile, GOALS_SCOPE_ID, &node, runtime)?;
             let succinct = pile.attach(source, simple_to_succinct())?;
             let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
             let status_target = goals::status_register_for_source(pile, source)?;
@@ -728,17 +715,16 @@ impl GoalsStorage<'_> {
         ) -> Result<P>,
         author: impl FnOnce(P) -> Result<(Option<Fragment>, T)>,
     ) -> Result<(T, Vec<String>)> {
-        self.with_pile(|pile, signer, runtime| {
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let pile = writer.store();
             // Register every representation and attach the resident views
             // through one query snapshot for this action; the write authors,
             // commits, then attaches the source's frontier so the write is
             // readable through the attached views. Reads never maintain.
-            let goals_source = self.storage.open_collection_read(
-                pile,
-                GOALS_SCOPE_ID,
-                signer.verifying_key(),
-                runtime,
-            )?;
+            let goals_source =
+                self.storage
+                    .open_collection_read_as(pile, GOALS_SCOPE_ID, &node, runtime)?;
             let goals_succinct = pile
                 .attach(goals_source, simple_to_succinct())
                 .context("register Goals Succinct collection")?;
@@ -746,10 +732,10 @@ impl GoalsStorage<'_> {
                 .attach(goals_source, raw_to_rank9(goals_succinct))
                 .context("register Goals Rank9 collection")?;
             let relations_rank9 = if persona.is_some() || !mentions.is_empty() {
-                let source = self.storage.open_collection_read(
+                let source = self.storage.open_collection_read_as(
                     pile,
                     RELATIONS_SCOPE_ID,
-                    signer.verifying_key(),
+                    &node,
                     runtime,
                 )?;
                 let succinct = pile
@@ -822,15 +808,31 @@ impl GoalsStorage<'_> {
                 .map_err(|error| with_notes(error, &notes))?;
             let (fragment, value) = author(prepared)?;
             if let Some(fragment) = fragment {
-                crate::collection_names::require_command_write_admission_acquiring(
-                    pile,
-                    goals_source,
-                    signer,
-                    "Goals",
-                    "goals list",
-                    runtime,
-                )?;
-                runtime.block_on(publish_goals(pile, goals_source, signer, fragment))?;
+                // Preserve the command's acquiring admission check on legacy
+                // nodes. A keyed commit checks WRITE itself, even when the
+                // old key is still present for reading historical records.
+                if let NodeKey::Legacy(signer) = writer.key() {
+                    crate::collection_names::require_command_write_admission_acquiring(
+                        writer.store(),
+                        goals_source,
+                        signer,
+                        "Goals",
+                        "goals list",
+                        runtime,
+                    )?;
+                }
+                writer
+                    .commit(goals_source, fragment)
+                    .context("commit Goals collection fragment")?;
+                runtime
+                    .block_on(async {
+                        let status =
+                            goals::status_register_for_source(writer.store(), goals_source)?;
+                        writer.ensure_downstream_with(goals_source, status).await
+                    })
+                    .context(
+                        "Goals fragment was committed, but ensuring its derived views failed",
+                    )?;
             }
             Ok((value, notes))
         })
@@ -3147,6 +3149,87 @@ mod tests {
     }
 
     #[test]
+    fn switched_goals_keep_status_and_note_authorship_without_writing_the_old_route() -> Result<()>
+    {
+        use triblespace::core::{
+            repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44, signing_key_file,
+        };
+        let dir = tempfile::tempdir()?;
+        let pile = dir.path().join("goals.pile");
+        let key = dir.path().join("self.key");
+        std::fs::File::create(&pile)?;
+        initialize_signer(&pile, Some(&key))?;
+        let storage = Storage::new(pile, Some(key.clone()));
+        let faculty = Goals::with_storage(storage.clone());
+        let source = || {
+            storage.with_authored(|writer, runtime| {
+                let node = writer.key().id();
+                Ok(storage
+                    .open_collection_read_as(writer.store(), GOALS_SCOPE_ID, &node, runtime)?
+                    .handle())
+            })
+        };
+        let old_goal = fmt_id(faculty.add("before", AddOptions::default())?.goal);
+        let old = source()?;
+        std::fs::rename(
+            &key,
+            key.with_file_name(signing_key_file::switch::RETIRED_NAME),
+        )?;
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let legacy = Goals::with_storage(
+            storage
+                .clone()
+                .with_collections([(GOALS_SCOPE_ID, old)].into_iter().collect()),
+        );
+        assert_eq!(legacy.reading(&old_goal)?.titles, ["before"]);
+        let err = legacy.move_goal(&old_goal, "doing", None).unwrap_err();
+        assert!(
+            err.downcast_ref::<storage::KeyedWriteRefused>().is_some(),
+            "{err:#}"
+        );
+        assert_eq!(legacy.reading(&old_goal)?.status.unwrap().1, "todo");
+
+        let person = relations::Relations::with_storage(storage.clone())
+            .add(
+                relations::ProfileInput {
+                    label: "Ada".into(),
+                    ..Default::default()
+                },
+                None,
+                &[],
+            )?
+            .person;
+        let goal = fmt_id(faculty.add("after", AddOptions::default())?.goal);
+        assert_eq!(faculty.reading(&goal)?.status.unwrap().1, "todo");
+        let moved = faculty.move_goal(&goal, "doing", Some("Ada"))?;
+        let note = faculty.note(
+            &goal,
+            "progress",
+            NoteOptions {
+                persona: Some("Ada"),
+                ..Default::default()
+            },
+        )?;
+        let read = faculty.reading(&goal)?;
+        assert_eq!(read.status, Some((moved.event, "doing".into())));
+        assert_eq!(read.notes.len(), 1);
+        assert_eq!(read.notes[0].id, note.note);
+        assert_eq!(read.notes[0].by, [person]);
+        let current = source()?;
+        assert_ne!(old, current);
+        storage.with_authored(|writer, _| {
+            let storage::Author::Keyed(author) = writer.author() else {
+                panic!("expected switched key")
+            };
+            let snapshot = writer.store().snapshot()?;
+            let commits = snapshot.keyed_commits(current)?;
+            assert_eq!(commits.len(), 3);
+            assert!(commits.iter().all(|commit| commit.public_key() == author));
+            Ok(())
+        })
+    }
+
+    #[test]
     fn native_actions_accumulate_and_reads_do_not_write() {
         let directory = tempfile::tempdir().unwrap();
         let pile = directory.path().join("compass.pile");
@@ -3187,7 +3270,8 @@ mod tests {
         let mut fragment = entity! { &unrelated @ metadata::created_at: first };
         fragment += entity! { &unrelated @ metadata::created_at: second };
         storage
-            .with_pile(|pile, signer, _runtime| {
+            .storage
+            .with_store(|pile, signer, _runtime| {
                 goals::commit_collection(pile, signer, fragment)?;
                 Ok(())
             })
@@ -3231,7 +3315,8 @@ mod tests {
         let storage = Storage::new(pile, Some(key));
         let handle = GoalsStorage { storage: &storage };
         handle
-            .with_pile(|pile, signer, _runtime| {
+            .storage
+            .with_store(|pile, signer, _runtime| {
                 goals::commit_collection(pile, signer, fragment)?;
                 Ok(())
             })
