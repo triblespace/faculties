@@ -654,15 +654,16 @@ impl StoredArchive {
 /// `Storage::scope` through its last payload read; the observation itself
 /// does not extend store life.
 pub(crate) fn stored_with_storage(storage: &crate::storage::Storage) -> Result<StoredArchive> {
-    storage.with_store(|store, signer, runtime| {
-        let source = storage.open_collection_read(
-            store,
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let source = storage.open_collection_read_as(
+            writer.store(),
             schema::DEFAULT_SCOPE_ID,
-            signer.verifying_key(),
+            &node,
             runtime,
         )?;
         StoredArchive::read(
-            crate::storage::AcquiringReader::new(store.snapshot()?, runtime.clone()),
+            crate::storage::AcquiringReader::new(writer.store().snapshot()?, runtime.clone()),
             source,
         )
     })
@@ -727,20 +728,19 @@ pub fn ensure_succinct_index(
 pub fn ensure_succinct_index_with_storage(
     storage: &crate::storage::Storage,
 ) -> Result<SuccinctIndexReport> {
-    storage.with_store(|store, signer, runtime| {
-        let source = storage.open_collection_read(
-            store,
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let source = storage.open_collection_read_as(
+            writer.store(),
             schema::DEFAULT_SCOPE_ID,
-            signer.verifying_key(),
+            &node,
             runtime,
         )?;
-        let (succinct, rank9) = crate::storage::attach_fact_indexes(store, source)?;
-        runtime.block_on(async {
-            crate::storage::tolerate_own_lag(store.maintain_attached(succinct, signer).await)?;
-            crate::storage::tolerate_own_lag(store.maintain_attached(rank9, signer).await)?;
-            Ok::<_, anyhow::Error>(())
-        })?;
-        let snapshot = crate::storage::AcquiringReader::new(store.snapshot()?, runtime.clone());
+        let (succinct, rank9) = crate::storage::attach_fact_indexes(writer.store(), source)?;
+        writer.maintain_attached(succinct, runtime)?;
+        writer.maintain_attached(rank9, runtime)?;
+        let snapshot =
+            crate::storage::AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
         // The acquisition loads what it can; a foundation whose bytes are away
         // is counted, not a refusal of the whole index. Bytes that are here
         // but form no archive still fail it.
@@ -845,28 +845,46 @@ pub fn ensure_bm25_index(
 pub fn ensure_bm25_index_with_storage(
     storage: &crate::storage::Storage,
 ) -> Result<Bm25IndexReport> {
-    storage.with_store(|store, signer, runtime| {
-        let source = storage.open_collection_read(
-            store,
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let source = storage.open_collection_read_as(
+            writer.store(),
             schema::DEFAULT_SCOPE_ID,
-            signer.verifying_key(),
+            &node,
             runtime,
         )?;
-        let target = store.attach(source, archive_bm25::ArchiveTextBm25Mapping)?;
-        let (succinct, rank9) = crate::storage::attach_fact_indexes(store, source)?;
-        runtime.block_on(async {
-            crate::storage::tolerate_own_lag(store.maintain_attached(succinct, signer).await)?;
-            crate::storage::tolerate_own_lag(store.maintain_attached(rank9, signer).await)?;
-            crate::storage::tolerate_own_lag(
-                store
-                    .maintain_attached_with::<archive_bm25::ArchiveTextBm25Mapping>(target, signer)
-                    .await,
-            )?;
-            Ok::<_, anyhow::Error>(())
-        })?;
-        // What maintenance left unattached is the lag. It is counted, not
-        // built again in memory to find out which of it could have been.
-        let snapshot = crate::storage::AcquiringReader::new(store.snapshot()?, runtime.clone());
+        let (succinct, rank9) = crate::storage::attach_fact_indexes(writer.store(), source)?;
+        writer.maintain_attached(succinct, runtime)?;
+        writer.maintain_attached(rank9, runtime)?;
+        let target = writer
+            .store()
+            .attach(source, archive_bm25::ArchiveTextBm25Mapping)?;
+        match writer.key() {
+            crate::storage::NodeKey::Legacy(signer) => {
+                crate::storage::tolerate_own_lag(
+                    runtime.block_on(
+                        writer
+                            .store()
+                            .maintain_attached_with::<archive_bm25::ArchiveTextBm25Mapping>(
+                                target, signer,
+                            ),
+                    ),
+                )?;
+            }
+            crate::storage::NodeKey::Keyed(node) => {
+                runtime.block_on(
+                    writer
+                        .store()
+                        .ensure_attached_keyed_with::<archive_bm25::ArchiveTextBm25Mapping>(
+                            target,
+                            node.signer(),
+                        ),
+                )?;
+            }
+        }
+        // Report the lag left by maintenance without building a second view.
+        let snapshot =
+            crate::storage::AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
         let attached = snapshot.attached_acquiring(target)?;
         Ok(Bm25IndexReport {
             source_elements: snapshot.collection(source)?.support()?.len(),

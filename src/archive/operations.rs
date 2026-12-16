@@ -329,7 +329,9 @@ use crate::storage::FactArchive;
 use crate::storage::{load_signer, open_pile_strict};
 use anyhow::{anyhow, bail, Context, Result};
 use hifitime::Epoch;
-use triblespace::core::collection::{CollectionSnapshotExt, CollectionStoreExt};
+use triblespace::core::collection::CollectionSnapshotExt;
+#[cfg(test)]
+use triblespace::core::collection::CollectionStoreExt;
 use triblespace::core::id::{Id, RawId};
 use triblespace::core::inline::encodings::genid::GenId;
 use triblespace::core::inline::Encodes;
@@ -410,11 +412,13 @@ impl ArchiveStorage<'_> {
     /// read, so a cursor the stored index does not reach refuses the read
     /// rather than forking the track.
     fn load_comb(&self) -> Result<FactArchive> {
-        self.storage.with_store(|store, signer, runtime| {
-            let source = self.storage.open_collection_read(
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let store = writer.store();
+            let source = self.storage.open_collection_read_as(
                 store,
                 DEFAULT_COMB_SCOPE_ID,
-                signer.verifying_key(),
+                &node,
                 runtime,
             )?;
             let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
@@ -428,17 +432,19 @@ impl ArchiveStorage<'_> {
     /// payload reads below keep the same boundary and never advance the
     /// cursor boundary.
     fn load_replay(&self) -> Result<ReplayView> {
-        self.storage.with_store(|store, signer, runtime| {
-            let archive_source = self.storage.open_collection_read(
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let store = writer.store();
+            let archive_source = self.storage.open_collection_read_as(
                 store,
                 archive_schema::DEFAULT_SCOPE_ID,
-                signer.verifying_key(),
+                &node,
                 runtime,
             )?;
-            let comb_source = self.storage.open_collection_read(
+            let comb_source = self.storage.open_collection_read_as(
                 store,
                 DEFAULT_COMB_SCOPE_ID,
-                signer.verifying_key(),
+                &node,
                 runtime,
             )?;
             let after = AcquiringReader::new(
@@ -2285,26 +2291,21 @@ fn active_archive_cursor(
 }
 
 fn publish_cursor_update(storage: ArchiveStorage<'_>, fragment: Fragment) -> Result<()> {
-    storage.storage.with_store(|store, signer, runtime| {
-        let collection = storage.storage.open_collection_write(
-            store,
+    storage.storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let collection = storage.storage.open_collection_write_as(
+            writer.store(),
             DEFAULT_COMB_SCOPE_ID,
-            signer.verifying_key(),
+            &node,
             runtime,
         )?;
-        let pile = store;
-        let result = (|| {
-            pile.commit(collection, signer, fragment)
-                .context("publish archive replay cursor")?;
-            runtime
-                .block_on(crate::storage::ensure_downstream(pile, collection, signer))
-                .context(
-                    "Archive replay cursor was committed, but ensuring its derived views failed",
-                )
-                .map(drop)?;
-            Ok(())
-        })();
-        result
+        writer
+            .commit(collection, fragment)
+            .context("publish archive replay cursor")?;
+        runtime
+            .block_on(writer.ensure_downstream_report(collection))
+            .context("Archive replay cursor was committed, but ensuring its derived views failed")
+            .map(drop)
     })
 }
 
@@ -5005,6 +5006,108 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "replay limit must be at least 1");
+    }
+
+    #[test]
+    fn switched_archive_indexes_and_replays_with_only_the_active_cursor_signer() -> Result<()> {
+        use crate::{blockdag, storage::KeyedWriteRefused};
+        use triblespace::core::{
+            collection::{attached_to, CollectionRead},
+            repo::KeyedCommitRead,
+            signing::SCHEME_ML_DSA_44,
+            signing_key_file,
+        };
+        let f = fixture();
+        let storage = &f.storage;
+        let old = storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            Ok(storage
+                .open_collection_write_as(writer.store(), DEFAULT_COMB_SCOPE_ID, &node, runtime)?
+                .handle())
+        })?;
+        let retired = f.key.with_file_name(signing_key_file::switch::RETIRED_NAME);
+        fs::rename(&f.key, &retired)?;
+        signing_key_file::init_typed(&f.key, SCHEME_ML_DSA_44)?;
+        let from = Epoch::from_unix_seconds(0.0);
+        let stale = Archive::with_storage(
+            storage
+                .clone()
+                .with_collections([(DEFAULT_COMB_SCOPE_ID, old)].into_iter().collect()),
+        );
+        let error = stale.replay_start("reader", from).unwrap_err();
+        assert!(
+            error.downcast_ref::<KeyedWriteRefused>().is_some(),
+            "{error:#}"
+        );
+
+        let (comb, author) = storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let source = storage.open_collection_write_as(
+                writer.store(),
+                archive_schema::DEFAULT_SCOPE_ID,
+                &node,
+                runtime,
+            )?;
+            let comb = storage.open_collection_write_as(
+                writer.store(),
+                DEFAULT_COMB_SCOPE_ID,
+                &node,
+                runtime,
+            )?;
+            let fact = blockdag::text_fact(
+                archive_schema::content_fact::modality::TEXT,
+                archive_schema::content_fact::direction::IN,
+                "snowdrop",
+            )?;
+            let at = crate::clock::point(Epoch::from_unix_seconds(100.0))?;
+            let block = blockdag::block([], Some(at), fact)?;
+            let projection = blockdag::block_source_projection(
+                archive_schema::source_projection::SOURCE_CODEX,
+                block,
+            )?;
+            let crate::storage::Commit::Keyed(record) = writer.commit(source, projection)? else {
+                unreachable!()
+            };
+            Ok((comb.handle(), record.public_key()))
+        })?;
+        let archive = Archive::with_storage(storage.clone());
+        let facts = archive_collection::ensure_succinct_index_with_storage(storage)?;
+        assert_eq!((facts.source_elements, facts.unread), (1, 0));
+        let index = archive_collection::ensure_bm25_index_with_storage(storage)?;
+        assert_eq!(facts.source_collection, index.source_collection);
+        assert_eq!((index.source_elements, index.lagging), (1, 0));
+        archive.replay_start("reader", from)?;
+        fs::rename(retired, f._directory.path().join("put-away.key"))?;
+        let (listed, _) = parts(|out| archive.list(10, Reading::default(), out))?;
+        assert!(listed.contains("snowdrop"), "{listed}");
+        let replay = || parts(|out| archive.replay("reader", 1, true, FORCED, out));
+        let (first, _) = replay()?;
+        assert!(first.contains("snowdrop"), "{first}");
+        assert!(replay()?.0.contains("nothing after the cursor"));
+        archive.replay_stop("reader")?;
+        // A complete cover alone cannot tell us which key signed it.
+        let mut pile = crate::storage::open_pile_strict_as_keyed(&f.pile, author)?;
+        let snapshot = pile.snapshot()?;
+        assert_eq!(snapshot.records()?.count(), 0, "legacy records");
+        let records = snapshot.keyed_commits(comb)?;
+        assert_eq!(records.len(), 3, "start, advance, stop");
+        for record in records {
+            assert_eq!(record.public_key(), author);
+            record.verify(&snapshot)?;
+        }
+        let indexes = attached_to(&snapshot, index.source_collection)?;
+        assert_eq!(indexes.len(), 3, "Succinct, Rank9 and Archive BM25");
+        for target in indexes {
+            let records = snapshot.inner().keyed_attaches(target.handle)?;
+            assert_eq!(records.len(), 1);
+            for record in records {
+                assert_eq!(record.public_key(), author);
+                record.verify(&snapshot)?;
+            }
+        }
+        drop(snapshot);
+        pile.close()?;
+        Ok(())
     }
 
     #[test]
