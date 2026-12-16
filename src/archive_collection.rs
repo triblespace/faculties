@@ -63,6 +63,8 @@ use triblespace::core::signing::SigningSignature;
 
 type Statement = (CollectionData, Inline<Handle<SimpleArchive>>);
 
+type Claims = BTreeMap<Statement, Vec<KeyedCommit>>;
+
 type RawHandle = Inline<Handle<RawBytes>>;
 
 /// Stage Archive fragments and publish them as content-defined pieces.
@@ -108,7 +110,7 @@ pub struct ArchiveImportWriter<P = FacultyStore> {
     pending: Vec<Statement>,
     /// Only this signer's claims on this root. Read once per keyed import,
     /// verify matching candidates lazily, and include our own later insertions.
-    claims: BTreeMap<Statement, Vec<KeyedCommit>>,
+    claims: Claims,
     /// Newest fresh signature across units. Reusing an old signature must
     /// never move a session checkpoint back to an earlier file position.
     pub(crate) last_keyed_insert: Option<KeyedCommit>,
@@ -125,14 +127,14 @@ pub struct ArchiveImportWriter<P = FacultyStore> {
 /// What one source unit published: how many pieces it cut and the COMMITs it
 /// published or reused, in source order. The caller measures file growth.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct UnitPublication<C = Commit> {
+pub struct UnitPublication {
     pub pieces: usize,
-    pub commits: Vec<C>,
+    pub commits: Vec<Commit>,
 }
 
-impl<C: Copy> UnitPublication<C> {
+impl UnitPublication {
     /// The last COMMIT in source order, including a reused claim.
-    pub fn last(&self) -> Option<C> {
+    pub fn last(&self) -> Option<Commit> {
         self.commits.last().copied()
     }
 
@@ -167,16 +169,12 @@ impl ArchiveImportWriter {
     pub fn open(pile_path: &std::path::Path, key_path: Option<&std::path::Path>) -> Result<Self> {
         #[cfg(test)]
         OPENS.with(|opens| opens.set(opens.get() + 1));
-        let signer = crate::storage::load_signer(pile_path, key_path)?;
+        let storage = crate::storage::Storage::new(pile_path.into(), key_path.map(Into::into));
+        let key = storage.node_key()?;
         let runtime = Arc::new(crate::storage::runtime()?);
-        let mut pile = crate::storage::open_store_as(pile_path, signer.verifying_key())?;
-        match Self::prepare(&mut pile, &signer, &runtime, None) {
-            Ok(collection) => Ok(Self::new(
-                pile,
-                collection,
-                NodeKey::Legacy(signer),
-                runtime,
-            )),
+        let mut pile = storage.open_owned_store(key.id().host())?;
+        match prepare_import(&mut Authored::new(&mut pile, &key), &runtime, &storage) {
+            Ok((root, claims)) => Ok(Self::new(pile, root, key, runtime, claims)),
             Err(error) => close_pile(
                 pile,
                 Err(error),
@@ -199,34 +197,38 @@ impl<'s> ArchiveImportWriter<&'s mut FacultyStore> {
         runtime: Arc<tokio::runtime::Runtime>,
         storage: &crate::storage::Storage,
     ) -> Result<Self> {
-        let key = writer.key();
-        let node = match key {
-            NodeKey::Legacy(signer) => {
-                return Self::from_store_with_storage(writer.store(), signer, runtime, storage)
-            }
-            NodeKey::Keyed(node) => node,
-        };
-        let id = key.id();
-        storage.open_collection_read_as(writer.store(), schema::DEFAULT_SCOPE_ID, &id, &runtime)?;
-        let root = storage.open_collection_write_as(
-            writer.store(),
-            schema::DEFAULT_SCOPE_ID,
-            &id,
-            &runtime,
-        )?;
-        writer.preflight_write(root, &runtime)?;
-        let mut import = Self::new(writer.store(), root, key.clone(), runtime);
-        for claim in import.pile.snapshot()?.keyed_commits(root.handle())? {
+        let (root, claims) = prepare_import(writer, &runtime, storage)?;
+        let key = writer.key().clone();
+        Ok(Self::new(writer.store(), root, key, runtime, claims))
+    }
+}
+
+/// Both owned and borrowed sessions reuse the same verified statements on retry.
+/// The legacy path historically opens an unrouted descriptor without admission.
+fn prepare_import(
+    writer: &mut Authored<'_>,
+    runtime: &Arc<tokio::runtime::Runtime>,
+    storage: &crate::storage::Storage,
+) -> Result<(Collection<SimpleArchive>, Claims)> {
+    let key = writer.key();
+    let id = key.id();
+    let root =
+        storage.open_collection_read_as(writer.store(), schema::DEFAULT_SCOPE_ID, &id, runtime)?;
+    let mut claims = Claims::new();
+    if let NodeKey::Keyed(node) = key {
+        writer.preflight_write(root, runtime)?;
+        for claim in writer.store().snapshot()?.keyed_commits(root.handle())? {
             if claim.public_key() == node.handle() {
-                import
-                    .claims
+                claims
                     .entry((claim.data(), claim.metadata()))
                     .or_default()
                     .push(claim);
             }
         }
-        Ok(import)
+    } else if storage.collection_routes().is_some() {
+        storage.open_collection_write_as(writer.store(), schema::DEFAULT_SCOPE_ID, &id, runtime)?;
     }
+    Ok((root, claims))
 }
 
 impl<P> ArchiveImportWriter<P>
@@ -266,6 +268,7 @@ where
             collection,
             NodeKey::Legacy(signer.clone()),
             runtime,
+            Claims::new(),
         ))
     }
 
@@ -274,6 +277,7 @@ where
         collection: Collection<SimpleArchive>,
         signer: NodeKey,
         runtime: Arc<tokio::runtime::Runtime>,
+        claims: Claims,
     ) -> Self {
         Self {
             pile,
@@ -284,7 +288,7 @@ where
             vocabulary: true,
             pieces: 0,
             pending: Vec::new(),
-            claims: BTreeMap::new(),
+            claims,
             last_keyed_insert: None,
             published: false,
             piece_bits: PIECE_BITS,
@@ -573,47 +577,17 @@ fn reusable_claim(
 impl ArchiveImportWriter {
     /// Close the pile, ending the unit being staged first. After a failure
     /// nothing staged since the last unit ended is published.
-    pub fn close<T>(mut self, surrounding: Result<T>) -> Result<T> {
-        let result = surrounding.and_then(|value| {
-            self.commit_unit()?;
-            if self.published {
-                self.attach_facts()?;
-            }
-            Ok(value)
-        });
-        close_pile(
-            self.pile,
-            result,
-            "closing Archive pile after failure also failed",
-        )
+    pub fn close<T>(self, surrounding: Result<T>) -> Result<T> {
+        self.finish(surrounding).map(|(value, _)| value)
     }
 
-    pub fn finish<T>(
-        mut self,
-        surrounding: Result<T>,
-    ) -> Result<(T, UnitPublication<CollectionCommit>)> {
+    pub fn finish<T>(mut self, surrounding: Result<T>) -> Result<(T, UnitPublication)> {
         let result = surrounding.and_then(|value| {
             let publication = self.commit_unit()?;
             if self.published {
                 self.attach_facts()?;
             }
-            // The owned writer is opened with an explicit legacy signing key.
-            // Drive consumes its exact legacy receipt.
-            let commits = publication
-                .commits
-                .into_iter()
-                .map(|record| match record {
-                    Commit::Legacy(record) => record,
-                    Commit::Keyed(_) => unreachable!("owned Archive writer is legacy"),
-                })
-                .collect();
-            Ok((
-                value,
-                UnitPublication {
-                    pieces: publication.pieces,
-                    commits,
-                },
-            ))
+            Ok((value, publication))
         });
         close_pile(
             self.pile,
@@ -1998,11 +1972,11 @@ mod tests {
     /// Whether the attached read stands on `commit` with nothing residual.
     fn facts_stand_on(
         observed: &AttachedSnapshot<PileSnapshot, Rank9AcceleratedSuccinctArchiveBlob>,
-        commit: &CollectionCommit,
+        data: CollectionData,
     ) -> bool {
         observed
             .support()
-            .contains(Handle::<SimpleArchive>::from_hash(commit.data()))
+            .contains(Handle::<SimpleArchive>::from_hash(data))
             && observed.residual().is_empty()
     }
 
@@ -2040,7 +2014,7 @@ mod tests {
             3,
             "the vocabulary and the piece's annotation and identity COMMITs"
         );
-        assert!(facts_stand_on(&after, &commit));
+        assert!(facts_stand_on(&after, commit.data()));
         assert_eq!(projection_ids(&after.facts().unwrap()).len(), 1);
     }
 
@@ -2318,7 +2292,7 @@ mod tests {
             3,
             "the vocabulary and the unit's two"
         );
-        assert!(facts_stand_on(&snapshot, &first));
+        assert!(facts_stand_on(&snapshot, first.data()));
         assert_eq!(projection_ids(&snapshot.facts().unwrap()).len(), 1);
     }
 
@@ -2346,7 +2320,7 @@ mod tests {
 
         let snapshot = pollster::block_on(ensure_local(&pile_path, Some(&key_path))).unwrap();
         assert_eq!(snapshot.support().len(), 1);
-        assert!(facts_stand_on(&snapshot, &admitted));
+        assert!(facts_stand_on(&snapshot, admitted.data()));
         assert_eq!(projection_ids(&snapshot.facts().unwrap()).len(), 1);
     }
 
@@ -2450,7 +2424,7 @@ mod tests {
 
         let snapshot = pollster::block_on(ensure_local(&pile_path, Some(&key))).unwrap();
         assert_eq!(snapshot.support().len(), 1);
-        assert!(facts_stand_on(&snapshot, &commit));
+        assert!(facts_stand_on(&snapshot, commit.data()));
         assert!(projection_ids(&snapshot.facts().unwrap()).is_empty());
         drop(snapshot);
         let search = pollster::block_on(ensure_search_local(&pile_path, Some(&key))).unwrap();
@@ -3833,7 +3807,7 @@ mod tests {
         key: &std::path::Path,
         name: &str,
         text: &str,
-    ) -> UnitPublication<CollectionCommit> {
+    ) -> UnitPublication {
         let mut writer = ArchiveImportWriter::open(pile, Some(key)).unwrap();
         // One piece per sixteen nodes on average, so small fixtures cut.
         writer.set_piece_bits(4);
@@ -4248,6 +4222,40 @@ mod tests {
     }
 
     #[test]
+    fn owned_archive_reuses_switched_claims_after_typed_only_reopen() -> Result<()> {
+        use triblespace::core::{signing::SCHEME_ML_DSA_44, signing_key_file};
+        let directory = TempDir::new()?;
+        let (pile, key) = fresh_archive(&directory, "owned");
+        let retired = key.with_file_name(signing_key_file::switch::RETIRED_NAME);
+        std::fs::rename(&key, &retired)?;
+        let public = signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?.public_key();
+        let publish = |text| -> Result<_> {
+            let mut writer = ArchiveImportWriter::open(&pile, Some(&key))?;
+            writer.stage_fixture(projection("session:owned", text))?;
+            Ok(writer.finish(Ok(()))?.1)
+        };
+        let first = publish("rosemary")?;
+        assert_eq!(first.commits.len(), 3);
+        let length = std::fs::metadata(&pile)?.len();
+        std::fs::rename(retired, directory.path().join("away"))?;
+        assert_eq!(publish("rosemary")?, first);
+        assert_eq!(std::fs::metadata(&pile)?.len(), length);
+        let next = publish("sage")?;
+        assert_ne!(first.last(), next.last());
+        let mut writer = ArchiveImportWriter::open(&pile, Some(&key))?;
+        let snapshot = writer.pile.snapshot()?;
+        for record in first.commits.iter().chain(&next.commits) {
+            let Commit::Keyed(claim) = record else {
+                bail!("legacy claim after switch")
+            };
+            assert_eq!(claim.public_key(), public.get_handle());
+            claim.verify(&snapshot)?;
+        }
+        drop(snapshot);
+        writer.close(Ok(()))
+    }
+
+    #[test]
     fn switched_staging_defers_publication_and_reuses_a_partial_prefix() -> Result<()> {
         use triblespace::core::{signing::SCHEME_ML_DSA_44, signing_key_file};
         let directory = TempDir::new()?;
@@ -4521,7 +4529,7 @@ mod tests {
             let second = import_source(&pile, &key, "resumed-again.jsonl", later);
             assert!(first.pieces > 4, "{label}: {}", first.pieces);
             let closed = &first.commits[1..first.commits.len() - 2];
-            let reused: BTreeSet<_> = second.commits.iter().copied().collect();
+            let reused = &second.commits;
             let missing = closed
                 .iter()
                 .filter(|commit| !reused.contains(commit))
