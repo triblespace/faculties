@@ -7724,101 +7724,29 @@ impl Spawn {
     /// not admitted to write the Spawn and Message collections settlement
     /// records into: the same check every write of theirs makes, made before
     /// any persona, lock, script or unit exists rather than hours later.
-    ///
-    /// A typed key is a switched node's: its settlement writes Spawn through
-    /// the keyed writer as H, so Spawn's WRITE is decided keyed for H on the
-    /// exact destination; Message is not on the keyed writer yet (goal
-    /// 5924d7ad), so its legacy WRITE is checked for the retained key beside
-    /// `key`, which the compatibility path signs with.
     fn require_settlement_signer(&self, key: &Path) -> Result<()> {
         let node = crate::storage::NodeKey::load(self.storage.path(), Some(key))?;
-        let (compat, named) = match &node {
-            crate::storage::NodeKey::Legacy(signer) => (
-                signer.clone(),
-                hex::encode_upper(signer.verifying_key().to_bytes()),
-            ),
-            crate::storage::NodeKey::Keyed(keyed) => {
-                let retained =
-                    key.with_file_name(triblespace::core::signing_key_file::switch::RETIRED_NAME);
-                let compat = triblespace::core::signing_key_file::load_existing(&retained)
-                    .with_context(|| {
-                        format!(
-                            "the unit script would sign with the typed key {}; its Message \
-                             settlement signs with the retained key {}, which is unreadable. \
-                             Nothing was started",
-                            key.display(),
-                            retained.display()
-                        )
-                    })?;
-                (compat, hex::encode_upper(keyed.handle().raw))
+        let named = match &node {
+            crate::storage::NodeKey::Legacy(signer) => {
+                hex::encode_upper(signer.verifying_key().to_bytes())
             }
+            crate::storage::NodeKey::Keyed(keyed) => hex::encode_upper(keyed.handle().raw),
         };
         let id = node.id();
         self.storage
-            .with_store(|pile, _, runtime| {
-                // Spawn, as the settlement's keyed writer writes it.
-                (|| {
-                    let collection = self.storage.open_collection_write_as(
-                        pile,
-                        DEFAULT_SCOPE_ID,
-                        &id,
-                        runtime,
-                    )?;
-                    match &node {
-                        crate::storage::NodeKey::Legacy(signer) => {
-                            crate::collection_names::require_command_write_admission_acquiring(
-                                pile,
-                                collection,
-                                signer,
-                                "Spawn",
-                                "zooid list",
-                                runtime,
-                            )
-                        }
-                        crate::storage::NodeKey::Keyed(keyed) => {
-                            use triblespace::core::capability::{
-                                CapabilityResource, QuorumOutcome,
-                            };
-                            use triblespace::core::repo::KeyedProofRead;
-                            let snapshot = pile.snapshot()?;
-                            let proofs = snapshot
-                                .keyed_proofs(CapabilityResource::from(collection.handle()))
-                                .map_err(|error| anyhow!("read keyed proofs: {error:?}"))?;
-                            match triblespace::core::collection::successor::decide_keyed_writer(
-                                &snapshot,
-                                collection.handle(),
-                                keyed.handle(),
-                                &proofs,
-                            ) {
-                                QuorumOutcome::Met => Ok(()),
-                                outcome => bail!(
-                                    "collection {} does not admit the typed key to WRITE \
-                                     ({outcome:?})",
-                                    hex::encode(collection.handle().raw)
-                                ),
-                            }
-                        }
-                    }
-                })()
-                .context("check WRITE on the Spawn collection")?;
-                // Message, as the compatibility path writes it.
-                (|| {
-                    let collection = self.storage.open_collection_write(
-                        pile,
-                        crate::schemas::message::DEFAULT_SCOPE_ID,
-                        compat.verifying_key(),
-                        runtime,
-                    )?;
-                    crate::collection_names::require_command_write_admission_acquiring(
-                        pile,
-                        collection,
-                        &compat,
-                        "Message",
-                        "message list",
-                        runtime,
-                    )
-                })()
-                .context("check WRITE on the Message collection")?;
+            .with_authored(|owner, runtime| {
+                // Check the script's resolved key, even if the storage path
+                // has changed since the script's key was selected.
+                let mut writer = crate::storage::Authored::new(owner.store(), &node);
+                for (scope, label) in [
+                    (DEFAULT_SCOPE_ID, "Spawn"),
+                    (crate::schemas::message::DEFAULT_SCOPE_ID, "Message"),
+                ] {
+                    self.storage
+                        .open_collection_write_as(writer.store(), scope, &id, runtime)
+                        .and_then(|root| writer.preflight_write(root, runtime))
+                        .with_context(|| format!("check WRITE on the {label} collection"))?;
+                }
                 Ok(())
             })
             .with_context(|| {
@@ -9738,6 +9666,51 @@ mod tests {
 
     fn fixture() -> Fixture {
         fixture_with(FakeLauncher::default())
+    }
+
+    #[test]
+    fn settlement_checks_the_active_writer_on_both_routes() -> Result<()> {
+        use triblespace::core::{signing::SCHEME_ML_DSA_44, signing_key_file};
+        let f = fixture();
+        let key = f.storage.key_path().unwrap();
+        let message = crate::schemas::message::DEFAULT_SCOPE_ID;
+        let old = f.storage.with_authored(|writer, runtime| {
+            let id = writer.key().id();
+            Ok(f.storage
+                .open_collection_write_as(writer.store(), message, &id, runtime)?
+                .handle())
+        })?;
+        f.spawn.require_settlement_signer(key)?;
+        let retired = key.with_file_name(signing_key_file::switch::RETIRED_NAME);
+        std::fs::rename(key, &retired)?;
+        signing_key_file::init_typed(key, SCHEME_ML_DSA_44)?;
+        let spawn = f.storage.with_authored(|writer, runtime| {
+            let id = writer.key().id();
+            Ok(f.storage
+                .open_collection_write_as(writer.store(), DEFAULT_SCOPE_ID, &id, runtime)?
+                .handle())
+        })?;
+        let stale = Spawn::new(
+            f.storage.clone().with_collections(
+                [(DEFAULT_SCOPE_ID, spawn), (message, old)]
+                    .into_iter()
+                    .collect(),
+            ),
+            f.spawn.launch.clone(),
+        );
+        let error = stale.require_settlement_signer(key).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Message collection"),
+            "{error:#}"
+        );
+        assert!(
+            error
+                .downcast_ref::<crate::storage::KeyedWriteRefused>()
+                .is_some()
+        );
+        f.spawn.require_settlement_signer(key)?;
+        std::fs::remove_file(retired)?;
+        f.spawn.require_settlement_signer(key)
     }
 
     /// [`Fixture::existing_named`] through any host's `spawn`.
