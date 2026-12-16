@@ -671,15 +671,16 @@ impl Scorer<'_> {
 /// The index of `identity` over `attributes` of `source`: one descriptor
 /// from every machine, registered idempotently.
 fn register_index(
-    store: &mut FacultyStore,
+    store: &mut impl crate::storage::FacultyAccess,
     source: Collection<SimpleArchive>,
     attributes: &[Id],
     identity: WemmIdentity,
     reader: &impl StoreRead,
 ) -> Result<(Index, Target)> {
     let mapping = Index::new(attributes.iter().copied(), identity, DEFAULT_WINDOW_CAP)?;
-    let policy = source.policy(reader)?;
-    let target = store.derive_with(source, mapping.clone(), policy)?;
+    // A selected source may carry keyed quorums or custom capabilities.
+    // Copy its binding facts without projecting them into legacy keys.
+    let target = store.derive_with(source, mapping.clone(), source.policy_bindings(reader)?)?;
     Ok((mapping, target))
 }
 
@@ -1369,9 +1370,9 @@ pub(crate) fn score_wake(
                         }
                     },
                 };
-                let mapping = Index::new(attrs.iter().copied(), identity, DEFAULT_WINDOW_CAP)?;
-                let policy = source.policy(&store.snapshot()?)?;
-                let target = store.derive_with(source, mapping.clone(), policy)?;
+                let registered = store.snapshot()?;
+                let (mapping, target) =
+                    register_index(store, source, attrs, identity, &registered)?;
                 let reader = reader_of(store.snapshot()?);
                 let view = reader
                     .collection_acquiring(target)?
@@ -3080,6 +3081,47 @@ mod tests {
             NvFp4CosineSet::from_quantized_rows_4096(rows)
                 .map_err(|e| CollectionOperationError::Fatal(e.to_string()))
         }
+    }
+
+    #[test]
+    fn wemm_inherits_the_selected_keyed_source_on_registration_and_reopen() {
+        use triblespace::core::{
+            capability::QuorumOutcome, collection::successor, signing::Signer,
+        };
+
+        let fixture = fixture();
+        let public = Signer::ml_dsa_44_from_seed(&[43; 32]).unwrap().public_key();
+        fixture
+            .storage
+            .with_store(|store, _, _| {
+                let source = crate::storage::Storage::register_keyed_private(
+                    store,
+                    crate::schemas::memory::DEFAULT_SCOPE_ID,
+                    &public,
+                )?;
+                let attrs = crate::memory::operations::content_attributes();
+                let before = store.snapshot()?;
+                let (_, target) = register_index(store, source, &attrs, fixture.identity, &before)?;
+                let after = store.snapshot()?;
+                assert_eq!(
+                    source.policy_bindings(&before)?.facts(),
+                    target.policy_bindings(&after)?.facts()
+                );
+                assert_eq!(
+                    successor::decide_keyed_writer(
+                        &after,
+                        target.handle(),
+                        public.get_handle(),
+                        &[]
+                    ),
+                    QuorumOutcome::Met
+                );
+                let (_, reopened) =
+                    register_index(store, source, &attrs, fixture.identity, &after)?;
+                assert_eq!(target.handle(), reopened.handle());
+                Ok(())
+            })
+            .unwrap();
     }
 
     fn seed_synthetic_wemm_indexes(storage: &crate::storage::Storage, identity: WemmIdentity) {
