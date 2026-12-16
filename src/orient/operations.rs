@@ -7839,36 +7839,49 @@ async fn wake_selection(
             Some(
                 async {
                     let target = knowledge_model::recall::topic_index(storage, knowledge.source)?;
-                    // Deferred, byte-bounded BM25 publication in core accepts
-                    // legacy keys only. Keep the budget intact and use the host's
-                    // stored index on keyed nodes. Residuals are reported below.
-                    let NodeKey::Legacy(signer) = signer else {
-                        return Ok(target);
+                    use triblespace::core::collection::{
+                        prepare_attached, prepare_attached_keyed_with, CanonicalAttachment,
                     };
+                    use triblespace_search::portable_bm25::PortableBM25Blob;
                     let selected = storage.snapshot()?;
-                    let writer = signer.clone();
                     let runtime = tokio::runtime::Handle::current();
                     let control = storage.read_control();
-                    let prepared = tokio::task::spawn_blocking(move || {
-                        let reader = frozen_reader(selected, runtime, control);
-                        triblespace::core::collection::prepare_attached::<
-                            triblespace_search::portable_bm25::PortableBM25Blob,
-                            _,
-                        >(
-                            &reader,
-                            target,
-                            &writer,
-                            triblespace::core::budget::Budget::SourceBytes(
-                                crate::archive_collection::SEARCH_BUILD_BUDGET,
-                            ),
-                        )
-                    })
-                    .await
-                    .context("join bounded Knowledge topic preparation")?;
-                    crate::storage::tolerate_own_lag(
-                        prepared.and_then(|work| work.publish(storage, signer)),
-                    )
-                    .context("publish bounded Knowledge topic attachments")?;
+                    let reader = move || frozen_reader(selected, runtime, control);
+                    let budget = triblespace::core::budget::Budget::SourceBytes(
+                        crate::archive_collection::SEARCH_BUILD_BUDGET,
+                    );
+                    let published = match signer {
+                        NodeKey::Legacy(key) => {
+                            let worker = key.clone();
+                            tokio::task::spawn_blocking(move || {
+                                prepare_attached::<PortableBM25Blob, _>(
+                                    &reader(),
+                                    target,
+                                    &worker,
+                                    budget,
+                                )
+                            })
+                            .await
+                            .context("join bounded Knowledge topic preparation")?
+                            .and_then(|work| work.publish(storage, key))
+                        }
+                        NodeKey::Keyed(key) => {
+                            let worker = key.clone();
+                            tokio::task::spawn_blocking(move || {
+                                prepare_attached_keyed_with::<
+                                    CanonicalAttachment<PortableBM25Blob>,
+                                    _,
+                                >(
+                                    &reader(), target, worker.signer(), budget
+                                )
+                            })
+                            .await
+                            .context("join bounded Knowledge topic preparation")?
+                            .and_then(|work| work.publish_keyed(storage, key.signer()))
+                        }
+                    };
+                    crate::storage::tolerate_own_lag(published)
+                        .context("publish bounded Knowledge topic attachments")?;
                     Ok::<_, anyhow::Error>(target)
                 }
                 .await,
@@ -7956,10 +7969,6 @@ async fn wake_selection(
     if knowledge_omitted {
         diagnostics
             .push("Knowledge recall unavailable: this workspace has no Knowledge role".to_owned());
-    }
-    if topic_wanted && !knowledge_omitted && matches!(signer, NodeKey::Keyed(_)) {
-        diagnostics
-            .push("Knowledge topic index: using stored attachments on this keyed node".into());
     }
     let semantic = tint.and_then(|t| t.knowledge_contents.as_deref());
     let lexical = match (topic, topic_read) {
@@ -10321,6 +10330,18 @@ mod tests {
                 let root =
                     storage.open_collection_write_as(writer.store(), scope, &node, runtime)?;
                 routes.insert(scope, root.handle());
+                if scope == KNOWLEDGE_SCOPE_ID {
+                    let (page, _) =
+                        knowledge_model::revision_record(knowledge_model::RevisionDraft {
+                            title: "Wildflowers".into(),
+                            content: "Willowherb grows beside the railway.".into(),
+                            tags: Default::default(),
+                            predecessors: Default::default(),
+                            author: *ufoid(),
+                            authored_at: mention_moment(1.0),
+                        })?;
+                    writer.commit(root, page)?;
+                }
                 if scope == MEMORY_SCOPE_ID {
                     let (chunk, _) = crate::memory::chunk_fragment(crate::memory::ChunkDraft {
                         content: crate::memory::ChunkDraftContent::Text(
@@ -10369,15 +10390,27 @@ mod tests {
             };
             let mut out = Out::new(&mut capture);
             if pairs {
-                orient.wake_pairs(
+                let diagnostics = orient.wake_pairs(
                     &WakePairsOptions {
                         about: Some("willowherb".into()),
                         ..Default::default()
                     },
                     &mut out,
                 )?;
+                assert!(
+                    !diagnostics
+                        .iter()
+                        .any(|note| note.contains("source commits pending")),
+                    "{diagnostics:?}"
+                );
             } else {
                 orient.wake_unpresented(None, &WakeOptions::default(), &mut out)?;
+            }
+            if pairs {
+                assert!(
+                    text.contains("Willowherb grows beside the railway."),
+                    "{text}"
+                );
             }
             assert!(text.contains("Willowherb in bloom"), "{text}");
         }
