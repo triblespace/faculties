@@ -1,13 +1,8 @@
 //! Collection-native Archive runtime over the V4 descriptor-handle calculus.
 //!
-//! Archive authorship has one durable Ed25519 signer and one fixed canonical
-//! SimpleArchive-union descriptor. Imports cut each source's projected nodes
-//! into content-defined pieces and publish one signed COMMIT per piece,
-//! without reading anything the Archive holds; a piece published before is
-//! the same bytes and the same record again, and costs nothing. Reads
-//! snapshot that same collection, carrying it and attaching its views as
-//! they go; there is no Repository branch, CAS head, sidecar registry, or
-//! fallback identity.
+//! Archive imports stage content-defined pieces and publish signed records
+//! only at the unit boundary. Legacy signatures deduplicate by exact bytes.
+//! With randomized signatures, reuse verified claims for the same statement.
 
 #[cfg(test)]
 use crate::storage::FactView;
@@ -51,37 +46,37 @@ use crate::blockdag;
 use crate::schemas::blockdag as schema;
 #[cfg(test)]
 use crate::storage::{load_signer, open_pile_strict, open_pile_strict_as};
-use crate::storage::{FactArchive, FactLag, FacultyStore, NodeKey};
+use crate::storage::{Authored, Commit, FactArchive, FactLag, FacultyStore, NodeKey};
 use triblespace::core::budget::Budget;
 use triblespace::core::collection::{AttachMapping, CanonicalAttachment};
 
 #[cfg(test)]
 use crate::collection_names::open_configured;
+use triblespace::core::collection::{records::KeyedCommitVerificationError, KeyedCommit};
 #[cfg(test)]
 use triblespace::core::collection::{CollectionAttach, CollectionAttachment};
 use triblespace::core::collection::{CollectionRecord, CollectionStore};
-use triblespace::core::repo::BlobStoreMeta;
+use triblespace::core::repo::{
+    BlobStoreMeta, KeyedAttachStore, KeyedCommitRead, KeyedCommitStore, KeyedProofRead,
+};
+use triblespace::core::signing::SigningSignature;
+
+type Statement = (CollectionData, Inline<Handle<SimpleArchive>>);
 
 type RawHandle = Inline<Handle<RawBytes>>;
 
 /// Stage Archive fragments and publish them as content-defined pieces.
 ///
 /// Supplied facts remain open-world relations, including opaque ids and further
-/// annotations. Publication does not require a closed-world catalog decode, and
-/// it reads nothing the Archive already holds: an import is a pure function
-/// from the source to COMMITs, and the collection is their union.
+/// annotations. Only signed claims are needed for retry, never old piece bodies.
 ///
 /// The fragments of one source unit arrive in the importer's content-determined
 /// order, one whole node per fragment. The writer cuts that stream into
 /// pieces at boundaries the content chooses: a piece ends after any fragment
 /// holding a node whose id has at least [`PIECE_BITS`] trailing zero bits, and
 /// at the end of the unit. The same nodes therefore always cut into the same
-/// pieces, a piece is always the same bytes, and its signed COMMIT is the same
-/// record (deterministic Ed25519 over the collection, the data hash and the
-/// metadata hash, with no time in it). Publishing a piece the pile already
-/// holds appends nothing: blob puts and record inserts both return early on a
-/// resident value. Re-importing an unchanged source costs nothing, and a grown
-/// one costs the pieces from the first changed one on.
+/// pieces. Each pair of data and metadata handles names one statement
+/// for the selected collection and signer. Re-importing it appends nothing.
 ///
 /// Every piece, the unit's last one included, is two COMMITs: the identity
 /// of its nodes, as the importers name it when they build them
@@ -100,7 +95,7 @@ type RawHandle = Inline<Handle<RawBytes>>;
 pub struct ArchiveImportWriter<P = FacultyStore> {
     pile: P,
     collection: Collection<SimpleArchive>,
-    signer: SigningKey,
+    signer: NodeKey,
     /// Node identities of the piece being cut.
     core: TribleSet,
     /// Annotations of the piece being cut.
@@ -109,9 +104,14 @@ pub struct ArchiveImportWriter<P = FacultyStore> {
     vocabulary: bool,
     /// Pieces closed in the unit being staged.
     pieces: usize,
-    /// Signed COMMITs of the unit's pieces, in insertion order, whose bytes
-    /// are already appended; the records are inserted when the unit ends.
-    pending: Vec<CollectionCommit>,
+    /// Staged handles, in publication order. No claim until the source succeeds.
+    pending: Vec<Statement>,
+    /// Only this signer's claims on this root. Read once per keyed import,
+    /// verify matching candidates lazily, and include our own later insertions.
+    claims: BTreeMap<Statement, Vec<KeyedCommit>>,
+    /// Newest fresh signature across units. Reusing an old signature must
+    /// never move a session checkpoint back to an earlier file position.
+    pub(crate) last_keyed_insert: Option<KeyedCommit>,
     /// Whether this writer has inserted any COMMIT, so its close attaches
     /// them into the fact indexes once.
     published: bool,
@@ -123,18 +123,16 @@ pub struct ArchiveImportWriter<P = FacultyStore> {
 }
 
 /// What one source unit published: how many pieces it cut and the COMMITs it
-/// inserted, in insertion order. A COMMIT the pile already held is inserted
-/// again at no cost, so these count work, not growth; the pile's growth is
-/// the caller's to measure.
+/// published or reused, in source order. The caller measures file growth.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct UnitPublication {
+pub struct UnitPublication<C = Commit> {
     pub pieces: usize,
-    pub commits: Vec<CollectionCommit>,
+    pub commits: Vec<C>,
 }
 
-impl UnitPublication {
-    /// The last COMMIT inserted, if the unit published anything.
-    pub fn last(&self) -> Option<CollectionCommit> {
+impl<C: Copy> UnitPublication<C> {
+    /// The last COMMIT in source order, including a reused claim.
+    pub fn last(&self) -> Option<C> {
         self.commits.last().copied()
     }
 
@@ -173,7 +171,12 @@ impl ArchiveImportWriter {
         let runtime = Arc::new(crate::storage::runtime()?);
         let mut pile = crate::storage::open_store_as(pile_path, signer.verifying_key())?;
         match Self::prepare(&mut pile, &signer, &runtime, None) {
-            Ok(collection) => Ok(Self::new(pile, collection, signer, runtime)),
+            Ok(collection) => Ok(Self::new(
+                pile,
+                collection,
+                NodeKey::Legacy(signer),
+                runtime,
+            )),
             Err(error) => close_pile(
                 pile,
                 Err(error),
@@ -190,10 +193,46 @@ thread_local! {
     pub(crate) static OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+impl<'s> ArchiveImportWriter<&'s mut FacultyStore> {
+    pub(crate) fn selected(
+        writer: &'s mut Authored<'_>,
+        runtime: Arc<tokio::runtime::Runtime>,
+        storage: &crate::storage::Storage,
+    ) -> Result<Self> {
+        let key = writer.key();
+        let node = match key {
+            NodeKey::Legacy(signer) => {
+                return Self::from_store_with_storage(writer.store(), signer, runtime, storage)
+            }
+            NodeKey::Keyed(node) => node,
+        };
+        let id = key.id();
+        storage.open_collection_read_as(writer.store(), schema::DEFAULT_SCOPE_ID, &id, &runtime)?;
+        let root = storage.open_collection_write_as(
+            writer.store(),
+            schema::DEFAULT_SCOPE_ID,
+            &id,
+            &runtime,
+        )?;
+        writer.preflight_write(root, &runtime)?;
+        let mut import = Self::new(writer.store(), root, key.clone(), runtime);
+        for claim in import.pile.snapshot()?.keyed_commits(root.handle())? {
+            if claim.public_key() == node.handle() {
+                import
+                    .claims
+                    .entry((claim.data(), claim.metadata()))
+                    .or_default()
+                    .push(claim);
+            }
+        }
+        Ok(import)
+    }
+}
+
 impl<P> ArchiveImportWriter<P>
 where
-    P: Store + AsyncBlobStoreAcquire + Send,
-    P::Snapshot: AsyncBlobStoreGet,
+    P: Store + AsyncBlobStoreAcquire + KeyedCommitStore + KeyedAttachStore + Send,
+    P::Snapshot: AsyncBlobStoreGet + KeyedProofRead,
 {
     /// Borrow a caller-owned store without taking its local-backend guard.
     /// The caller keeps the transport alive until the last commit completes.
@@ -222,13 +261,18 @@ where
         storage: Option<&crate::storage::Storage>,
     ) -> Result<Self> {
         let collection = Self::prepare(&mut pile, signer, &runtime, storage)?;
-        Ok(Self::new(pile, collection, signer.clone(), runtime))
+        Ok(Self::new(
+            pile,
+            collection,
+            NodeKey::Legacy(signer.clone()),
+            runtime,
+        ))
     }
 
     fn new(
         pile: P,
         collection: Collection<SimpleArchive>,
-        signer: SigningKey,
+        signer: NodeKey,
         runtime: Arc<tokio::runtime::Runtime>,
     ) -> Self {
         Self {
@@ -240,6 +284,8 @@ where
             vocabulary: true,
             pieces: 0,
             pending: Vec::new(),
+            claims: BTreeMap::new(),
+            last_keyed_insert: None,
             published: false,
             piece_bits: PIECE_BITS,
             runtime,
@@ -354,10 +400,48 @@ where
     /// attaches everything it inserted once (see [`Self::attach_facts`]).
     pub fn commit_unit(&mut self) -> Result<UnitPublication> {
         self.publish_piece()?;
-        let commits = std::mem::take(&mut self.pending);
-        for commit in &commits {
-            CollectionStore::insert(&mut self.pile, CollectionRecord::Commit(*commit))
-                .map_err(|error| anyhow!("insert an Archive piece COMMIT: {error}"))?;
+        let mut commits = Vec::with_capacity(self.pending.len());
+        let root = self.collection.handle();
+        match &self.signer {
+            NodeKey::Legacy(key) => {
+                for (data, metadata) in self.pending.drain(..) {
+                    let claim = CollectionCommit::sign(key, root, data, metadata);
+                    CollectionStore::insert(&mut self.pile, CollectionRecord::Commit(claim))
+                        .map_err(|error| anyhow!("insert an Archive piece COMMIT: {error}"))?;
+                    commits.push(Commit::Legacy(claim));
+                }
+            }
+            NodeKey::Keyed(node) if !self.pending.is_empty() => {
+                Authored::new(&mut self.pile, &self.signer)
+                    .check_keyed_write(self.collection, node)?;
+                // Reuse a single observation for an unchanged run of pieces.
+                // A new insertion must be visible to a repeat in this same unit.
+                let mut evidence = None;
+                for pair @ (data, metadata) in self.pending.drain(..) {
+                    let candidates = self.claims.entry(pair).or_default();
+                    if !candidates.is_empty() && evidence.is_none() {
+                        evidence = Some(self.pile.snapshot()?);
+                    }
+                    let held = match &evidence {
+                        Some(snapshot) => reusable_claim(snapshot, candidates)?,
+                        None => None,
+                    };
+                    let claim = if let Some(held) = held {
+                        held
+                    } else {
+                        let (claim, _, signature) =
+                            KeyedCommit::sign(node.signer(), root, data, metadata)?;
+                        self.pile.put::<SigningSignature, _>(signature)?;
+                        self.pile.insert_keyed_commit(&claim)?;
+                        self.last_keyed_insert = Some(claim);
+                        candidates.push(claim);
+                        evidence = None;
+                        claim
+                    };
+                    commits.push(Commit::Keyed(claim));
+                }
+            }
+            NodeKey::Keyed(_) => {}
         }
         if !commits.is_empty() {
             self.published = true;
@@ -401,7 +485,17 @@ where
     fn attach_facts(&mut self) -> Result<()> {
         let (succinct, rank9) =
             crate::storage::attach_fact_indexes(&mut self.pile, self.collection)?;
-        let (pile, signer) = (&mut self.pile, &self.signer);
+        let pile = &mut self.pile;
+        let signer = match &self.signer {
+            NodeKey::Legacy(key) => key,
+            NodeKey::Keyed(node) => {
+                return self.runtime.block_on(async {
+                    pile.ensure_attached_keyed(succinct, node.signer()).await?;
+                    pile.ensure_attached_keyed(rank9, node.signer()).await?;
+                    Ok(())
+                })
+            }
+        };
         self.runtime.block_on(async {
             crate::storage::tolerate_own_lag(pile.ensure_attached(succinct, signer).await)
                 .map_err(|error| {
@@ -433,9 +527,7 @@ where
         self.prepare_commit(core, TribleSet::new())
     }
 
-    /// Append one COMMIT's data and metadata, if it holds facts, and sign it
-    /// over the handles the store returned; the record waits for the unit's
-    /// end.
+    /// Append dependencies now. The signed claim waits for the unit's end.
     fn prepare_commit(&mut self, facts: TribleSet, metadata: TribleSet) -> Result<()> {
         if facts.is_empty() {
             return Ok(());
@@ -448,14 +540,34 @@ where
             .pile
             .put::<SimpleArchive, _>(metadata)
             .context("stage an Archive piece's metadata")?;
-        self.pending.push(CollectionCommit::sign(
-            &self.signer,
-            self.collection.handle(),
-            Handle::<SimpleArchive>::to_hash(data),
-            metadata,
-        ));
+        self.pending
+            .push((Handle::<SimpleArchive>::to_hash(data), metadata));
         Ok(())
     }
+}
+
+/// A missing dependency can still arrive. Invalid signatures, in contrast,
+/// do not claim a statement. A verified sibling settles either case.
+fn reusable_claim(
+    snapshot: &impl BlobStoreGet,
+    candidates: &[KeyedCommit],
+) -> Result<Option<KeyedCommit>> {
+    use KeyedCommitVerificationError::{KeyUnavailable, SignatureUnavailable};
+    let mut missing = None;
+    for claim in candidates {
+        match claim.verify(snapshot) {
+            Ok(()) => return Ok(Some(*claim)),
+            Err(error @ (KeyUnavailable | SignatureUnavailable)) => missing = Some((claim, error)),
+            Err(_) => {}
+        }
+    }
+    if let Some((claim, error)) = missing {
+        bail!(
+            "cannot decide Archive retry for {}: {error}",
+            hex::encode(claim.fingerprint().raw())
+        );
+    }
+    Ok(None)
 }
 
 impl ArchiveImportWriter {
@@ -476,13 +588,32 @@ impl ArchiveImportWriter {
         )
     }
 
-    pub fn finish<T>(mut self, surrounding: Result<T>) -> Result<(T, UnitPublication)> {
+    pub fn finish<T>(
+        mut self,
+        surrounding: Result<T>,
+    ) -> Result<(T, UnitPublication<CollectionCommit>)> {
         let result = surrounding.and_then(|value| {
             let publication = self.commit_unit()?;
             if self.published {
                 self.attach_facts()?;
             }
-            Ok((value, publication))
+            // The owned writer is opened with an explicit legacy signing key.
+            // Drive consumes its exact legacy receipt.
+            let commits = publication
+                .commits
+                .into_iter()
+                .map(|record| match record {
+                    Commit::Legacy(record) => record,
+                    Commit::Keyed(_) => unreachable!("owned Archive writer is legacy"),
+                })
+                .collect();
+            Ok((
+                value,
+                UnitPublication {
+                    pieces: publication.pieces,
+                    commits,
+                },
+            ))
         });
         close_pile(
             self.pile,
@@ -1983,7 +2114,9 @@ mod tests {
             .attach(writer.collection, raw_to_rank9(succinct))
             .unwrap();
         let prepared = {
-            let signer = writer.signer.clone();
+            let NodeKey::Legacy(signer) = writer.signer.clone() else {
+                unreachable!()
+            };
             let pile = &mut writer.pile;
             pollster::block_on(async {
                 drop(pile.maintain_attached(succinct, &signer).await.unwrap());
@@ -3700,7 +3833,7 @@ mod tests {
         key: &std::path::Path,
         name: &str,
         text: &str,
-    ) -> UnitPublication {
+    ) -> UnitPublication<CollectionCommit> {
         let mut writer = ArchiveImportWriter::open(pile, Some(key)).unwrap();
         // One piece per sixteen nodes on average, so small fixtures cut.
         writer.set_piece_bits(4);
@@ -4112,6 +4245,64 @@ mod tests {
             archive_commit_records(&pile, &key).is_empty(),
             "a failed unit made COMMITs visible"
         );
+    }
+
+    #[test]
+    fn switched_staging_defers_publication_and_reuses_a_partial_prefix() -> Result<()> {
+        use triblespace::core::{signing::SCHEME_ML_DSA_44, signing_key_file};
+        let directory = TempDir::new()?;
+        let (pile, key) = fresh_archive(&directory, "retry");
+        std::fs::rename(
+            &key,
+            key.with_file_name(signing_key_file::switch::RETIRED_NAME),
+        )?;
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let storage = crate::storage::Storage::new(pile.clone(), Some(key));
+        for keep in [0, 2, 3, 3] {
+            storage.with_authored(|author, runtime| {
+                let mut writer = ArchiveImportWriter::selected(author, runtime.clone(), &storage)?;
+                let root = writer.collection_handle();
+                let staged = projection("session:retry", "violet");
+                writer.stage(staged.fragment, staged.identity)?;
+                writer.publish_piece()?;
+                assert_eq!(writer.pending.len(), 3);
+                let before = writer.pile.snapshot()?.keyed_commits(root)?;
+                if keep == 0 {
+                    assert!(before.is_empty());
+                    return Ok(()); // A later source error drops the staged unit.
+                }
+                if keep == 2 {
+                    assert!(before.is_empty());
+                }
+                writer.pending.truncate(keep);
+                let publication = writer.end()?;
+                let snapshot = author.store().snapshot()?;
+                let after = snapshot.keyed_commits(root)?;
+                assert_eq!(after.len(), keep);
+                assert!(before.iter().all(|c| after.contains(c)));
+                // A valid record needing a signature that has yet to
+                // arrive is different from one with a wrong signature.
+                let valid = after[0];
+                let mut raw = valid.to_bytes();
+                let signature = raw.len() - 32;
+                raw[signature..].fill(0);
+                let missing = KeyedCommit::from_bytes_trusted(&raw)?;
+                assert!(reusable_claim(&snapshot, &[missing])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("signature blob is unavailable"));
+                assert_eq!(reusable_claim(&snapshot, &[missing, valid])?, Some(valid));
+                raw[signature..].copy_from_slice(&after[1].signature().raw);
+                let invalid = KeyedCommit::from_bytes_trusted(&raw)?;
+                assert_eq!(reusable_claim(&snapshot, &[invalid])?, None);
+                for claim in after {
+                    claim.verify(&snapshot)?;
+                    assert!(publication.commits.contains(&Commit::Keyed(claim)));
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     /// A process killed after any number of a unit's record inserts leaves

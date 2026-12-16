@@ -15,6 +15,7 @@ use super::{Archive, ImportReceipt, ImportSource};
 use crate::archive_agy::{BRAIN_PATH, TRANSCRIPT_PATH};
 use crate::archive_collection::ArchiveImportWriter;
 use crate::archive_vibe;
+use crate::storage::Commit;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -25,6 +26,7 @@ use std::time::{Duration, SystemTime};
 use triblespace::core::collection::{
     CollectionCommit, CollectionData, CollectionHandle, CollectionRead, CollectionRecordSelector,
 };
+use triblespace::core::repo::KeyedCommitRead;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub enum SessionSource {
@@ -285,16 +287,19 @@ struct Checkpoint {
 struct LastPublication {
     data: String,
     fingerprint: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    keyed: bool,
 }
 impl LastPublication {
     fn of(commit: &CollectionCommit) -> Self {
         Self {
             data: hex::encode(commit.data().raw),
             fingerprint: hex::encode(commit.fingerprint().raw()),
+            keyed: false,
         }
     }
     /// Whether this exact signed COMMIT is among the snapshot's records.
-    fn held_by<S: CollectionRead>(
+    fn held_by<S: CollectionRead + KeyedCommitRead>(
         &self,
         snapshot: &S,
         collection: CollectionHandle,
@@ -306,6 +311,12 @@ impl LastPublication {
                 .ok_or_else(|| anyhow!("session checkpoint names a malformed last publication"))
         };
         let (data, fingerprint) = (raw(&self.data)?, raw(&self.fingerprint)?);
+        if self.keyed {
+            return Ok(snapshot
+                .keyed_commits(collection)?
+                .iter()
+                .any(|c| c.data().raw == data && c.fingerprint().raw() == fingerprint));
+        }
         holds(snapshot, collection, CollectionData::new(data), fingerprint)
     }
 }
@@ -631,10 +642,10 @@ impl Archive {
             .collect::<Result<Vec<_>>>()?;
         let (files, other_files) = discover(&roots)?;
         let pile_binding = bound_path(self.storage.path())?;
-        let (report, checkpoint) = self.storage.with_store(|store, signer, runtime| {
+        let (report, checkpoint) = self.storage.with_authored(|author, runtime| {
             use triblespace::core::repo::SnapshotSource;
-            let start = store.snapshot().context("freeze the pile before the session pass")?;
-            let mut writer = ArchiveImportWriter::from_store_with_storage(&mut *store, signer, runtime.clone(), &self.storage)?;
+            let start = author.store().snapshot().context("freeze the pile before the session pass")?;
+            let mut writer = ArchiveImportWriter::selected(author, runtime.clone(), &self.storage)?;
             let collection = hex::encode(writer.collection_handle().raw);
             let binding = Binding { pile: pile_binding, collection: collection.clone(), roots: root_binding };
             let mut rebound = false;
@@ -689,6 +700,7 @@ impl Archive {
                     file.check()?;
                     let publication = writer.commit_unit()?;
                     for commit in publication.commits.iter().rev() {
+                        let Commit::Legacy(commit) = commit else { break };
                         if !holds(&start, commit.collection(), commit.data(), commit.fingerprint().raw())? {
                             last = Some(LastPublication::of(commit));
                             break;
@@ -709,12 +721,19 @@ impl Archive {
                 if bound_path(&root.path)? != *observed { bail!("session root changed: {:?}", root.path); }
             }
             // The pass is one write: attach everything it inserted, once.
+            if let Some(commit) = writer.last_keyed_insert {
+                last = Some(LastPublication {
+                    data: hex::encode(commit.data().raw),
+                    fingerprint: hex::encode(commit.fingerprint().raw()),
+                    keyed: true,
+                });
+            }
             writer.end()?;
-            // with_store closes one-shot storage, but shared owners deliberately
+            // with_authored closes one-shot storage, but shared owners deliberately
             // keep their store open. Progress requires an explicit flush in BOTH
             // cases, not an inference from the closure returning successfully.
             use triblespace::core::repo::StorageFlush;
-            store.flush().context("flush session publications before checkpoint")?;
+            author.store().flush().context("flush session publications before checkpoint")?;
             Ok((report, Checkpoint { binding, through: cutoff, last }))
         })?;
         // Explicit flush, one-shot close (if owned), and caller output precede progress.
@@ -1243,6 +1262,37 @@ mod tests {
             .to_string()
             .contains("destination"));
         assert_eq!(f.checkpoint(), before);
+    }
+
+    #[test]
+    fn switched_session_retry_and_rebind_keep_the_exact_signed_checkpoint() -> Result<()> {
+        use triblespace::core::{signing::SCHEME_ML_DSA_44, signing_key_file};
+        let mut f = Fixture::new();
+        let key = f.archive.storage.key_path().unwrap();
+        let retired = key.with_file_name(signing_key_file::switch::RETIRED_NAME);
+        fs::rename(key, &retired)?;
+        signing_key_file::init_typed(key, SCHEME_ML_DSA_44)?;
+        f.file("a.jsonl", CODEX, 8000);
+        let pile = f.archive.storage.path().to_owned();
+        assert_eq!(f.run()?.imported, 1);
+        let first = f.checkpoint();
+        let checkpoint: Checkpoint = serde_json::from_slice(&first)?;
+        assert!(checkpoint.last.unwrap().keyed);
+        let length = fs::metadata(&pile)?.len();
+        fs::rename(retired, f.directory.path().join("put-away.key"))?;
+        assert_eq!(f.run()?.imported, 1);
+        assert_eq!(f.checkpoint(), first);
+        assert_eq!(fs::metadata(&pile)?.len(), length);
+        let copy = f.directory.path().join("copy.pile");
+        fs::copy(&pile, &copy)?;
+        fs::rename(copy, &pile)?;
+        f.options.start = SessionStart::Incremental;
+        assert!(f.run()?.rebound);
+        let empty = f.directory.path().join("empty.pile");
+        File::create(&empty)?;
+        fs::rename(empty, &pile)?;
+        assert!(f.run().unwrap_err().to_string().contains("destination"));
+        Ok(())
     }
 
     #[test]

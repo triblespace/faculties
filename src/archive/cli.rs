@@ -314,7 +314,9 @@ fn import_paths_with_storage(
     finished_before: Option<std::time::SystemTime>,
     out: &mut Out<'_>,
 ) -> Result<()> {
-    if storage.collection_routes().is_none() {
+    if storage.collection_routes().is_none()
+        && matches!(storage.node_key()?, crate::storage::NodeKey::Legacy(_))
+    {
         return import_paths(
             storage.path(),
             storage.key_path(),
@@ -324,9 +326,8 @@ fn import_paths_with_storage(
             out,
         );
     }
-    storage.with_store(|pile, signer, runtime| {
-        let mut writer =
-            ArchiveImportWriter::from_store_with_storage(pile, signer, runtime.clone(), storage)?;
+    storage.with_authored(|author, runtime| {
+        let mut writer = ArchiveImportWriter::selected(author, runtime.clone(), storage)?;
         let total = paths.len();
         for (index, path) in paths.iter().enumerate() {
             if total > 1 {
@@ -353,8 +354,8 @@ fn import_paths_with_storage(
 
 /// Project one source PATH into the open writer and publish its pieces.
 ///
-/// The writer reads nothing back: an unchanged source cuts into the pieces it
-/// cut before, and publishing them again appends nothing to the pile. The
+/// An unchanged source cuts into the same pieces, so a retry can reuse
+/// the same signed claims without reading any old piece bodies. The
 /// report says how many pieces and COMMITs the path published and how many
 /// bytes the pile file grew by while it did.
 fn import_into<P>(
@@ -366,8 +367,12 @@ fn import_into<P>(
     out: &mut Out<'_>,
 ) -> Result<()>
 where
-    P: Store + AsyncBlobStoreAcquire + Send,
-    P::Snapshot: AsyncBlobStoreGet,
+    P: Store
+        + AsyncBlobStoreAcquire
+        + triblespace::core::repo::KeyedCommitStore
+        + triblespace::core::repo::KeyedAttachStore
+        + Send,
+    P::Snapshot: AsyncBlobStoreGet + triblespace::core::repo::KeyedProofRead,
 {
     let before = pile_length(pile)?;
     let stage = |fragment: Fragment, identity: Identity, source_path: &Path| {

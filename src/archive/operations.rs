@@ -120,10 +120,9 @@ impl Archive {
         {
             bail!("this Archive format accepts embedded assets, not an external attachment map");
         }
-        self.storage.with_store(|store, signer, runtime| {
-            let mut writer = ArchiveImportWriter::from_store_with_storage(
-                store,
-                signer,
+        self.storage.with_authored(|author, runtime| {
+            let mut writer = ArchiveImportWriter::selected(
+                author,
                 runtime.clone(),
                 &self.storage,
             )?;
@@ -188,13 +187,8 @@ impl Archive {
         &self,
         pieces: Vec<crate::archive_source::ProjectedSource>,
     ) -> Result<UnitPublication> {
-        self.storage.with_store(|store, signer, runtime| {
-            let mut writer = ArchiveImportWriter::from_store_with_storage(
-                store,
-                signer,
-                runtime.clone(),
-                &self.storage,
-            )?;
+        self.storage.with_authored(|author, runtime| {
+            let mut writer = ArchiveImportWriter::selected(author, runtime.clone(), &self.storage)?;
             for piece in pieces {
                 writer.stage(piece.fragment, piece.identity)?;
             }

@@ -296,13 +296,20 @@ impl NodeKey {
 }
 
 /// One signed record a write appended.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Commit {
     Legacy(CollectionCommit),
     Keyed(KeyedCommit),
 }
 
 impl Commit {
+    pub fn data(&self) -> triblespace::core::collection::CollectionData {
+        match self {
+            Self::Legacy(record) => record.data(),
+            Self::Keyed(record) => record.data(),
+        }
+    }
+
     pub fn collection(&self) -> CollectionHandle {
         match self {
             Self::Legacy(commit) => commit.collection(),
