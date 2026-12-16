@@ -452,3 +452,27 @@ fn frozen_model_read_checks_the_configured_name_and_the_routed_reader() -> Resul
         Ok(())
     })
 }
+
+#[test]
+fn retry_after_an_unobserved_success_reuses_the_signed_batch() -> Result<()> {
+    let n = node();
+    n.switch();
+    let mut batch = triblespace::core::collection::PreparedCollectionCommit::from_fragment(row(7));
+    let mut attempt = |scope| {
+        let storage = n.storage();
+        storage.with_authored(|writer, runtime| {
+            let id = writer.key().id();
+            let root = storage.open_collection_write_as(writer.store(), scope, &id, runtime)?;
+            writer.commit_prepared(root, &mut batch)
+        })
+    };
+    let first = attempt(SPAWN)?;
+    assert_eq!(first, attempt(SPAWN)?);
+    let (legacy, keyed) = n.claims(first.collection());
+    assert_eq!((legacy, keyed.len()), (0, 1));
+    let other = attempt(crate::schemas::cognition::DEFAULT_SCOPE_ID)?;
+    assert_ne!(other.collection(), first.collection());
+    assert_eq!(other.data(), first.data());
+    assert_eq!(n.claims(other.collection()).1.len(), 1);
+    Ok(())
+}

@@ -714,7 +714,7 @@ impl Storage {
         )
     }
 
-    pub(crate) fn register_keyed_private_named(
+    pub fn register_keyed_private_named(
         store: &mut impl CollectionStoreExt,
         name: &str,
         public: &Blob<SigningPublicKey>,

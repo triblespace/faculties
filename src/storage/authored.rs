@@ -457,6 +457,30 @@ where
         decide_keyed_write_for(&snapshot, collection, node.handle())
     }
 
+    /// Keep the signed batch in the caller's hands across an uncertain
+    /// append. Admission is checked anew on every keyed attempt.
+    pub fn commit_prepared(
+        &mut self,
+        collection: Collection<SimpleArchive>,
+        batch: &mut triblespace::core::collection::PreparedCollectionCommit,
+    ) -> Result<Commit> {
+        match self.key {
+            NodeKey::Legacy(key) => Ok(Commit::Legacy(
+                batch
+                    .clone()
+                    .stage_for(self.store, collection, key)?
+                    .finalize()?,
+            )),
+            NodeKey::Keyed(node) => {
+                self.check_keyed_write(collection, node)?;
+                batch
+                    .commit_keyed(self.store, collection, node.signer())
+                    .map(Commit::Keyed)
+                    .map_err(|error| anyhow!("commit as the keyed node key: {error}"))
+            }
+        }
+    }
+
     /// Sign `fragment` into `collection` as the node.
     ///
     /// Legacy: exactly the compatibility path's `commit`. Keyed: WRITE is
