@@ -1308,7 +1308,7 @@ impl Session {
 pub(crate) fn score_wake(
     routing: &crate::storage::Storage,
     store: &mut impl crate::storage::FacultyAccess,
-    signer: &SigningKey,
+    signer: &crate::storage::NodeKey,
     runtime: &Arc<tokio::runtime::Runtime>,
     cue: &str,
     tint: &mut crate::orient::WakeTint,
@@ -1336,20 +1336,8 @@ pub(crate) fn score_wake(
     };
     let loaded = (|| -> Result<_> {
         let reader = reader_of(store.snapshot()?);
-        if routing.collection_routes().is_some() {
-            crate::collection_names::open_workspace_read_in(
-                &reader,
-                signer.verifying_key(),
-                models,
-            )?;
-        } else {
-            crate::collection_names::open_exact_read_in(
-                &reader,
-                models::COLLECTION_SCOPE_ID,
-                signer.verifying_key(),
-                models,
-            )?;
-        }
+        let node = signer.id();
+        routing.read_selected_in(&reader, &node, models::COLLECTION_SCOPE_ID, models)?;
         let mut inputs = Vec::new();
         for (role, scope, attrs) in [
             ("Memory", memory::DEFAULT_SCOPE_ID, memory_attrs.as_slice()),
@@ -1366,15 +1354,20 @@ pub(crate) fn score_wake(
                 continue;
             }
             let view = (|| -> Result<_> {
-                let source = if routing.collection_routes().is_some() {
-                    routing.open_collection_read(store, scope, signer.verifying_key(), runtime)?
-                } else {
-                    crate::collection_names::open_configured_read_acquiring(
-                        store,
-                        scope,
-                        signer.verifying_key(),
-                        runtime,
-                    )?
+                let source = match routing.collection_handle(scope)? {
+                    Some(handle) => routing.read_selected_in(&reader, &node, scope, handle)?,
+                    None => match signer {
+                        crate::storage::NodeKey::Legacy(key) => {
+                            crate::collection_names::open(store, scope, key.verifying_key())?
+                        }
+                        crate::storage::NodeKey::Keyed(key) => {
+                            crate::storage::Storage::register_keyed_private(
+                                store,
+                                scope,
+                                key.public_key(),
+                            )?
+                        }
+                    },
                 };
                 let mapping = Index::new(attrs.iter().copied(), identity, DEFAULT_WINDOW_CAP)?;
                 let policy = source.policy(&store.snapshot()?)?;
@@ -3327,10 +3320,9 @@ mod tests {
     /// The stand-in maintainer: answers every pending query once.
     fn serve_once(storage: &crate::storage::Storage) -> usize {
         storage
-            .with_store(|store, signer, runtime| {
+            .with_authored(|writer, runtime| {
                 resident::serve(
-                    store,
-                    signer,
+                    writer,
                     runtime,
                     |_| true,
                     |_, input| Ok(Some(stand_in_embedding(input))),

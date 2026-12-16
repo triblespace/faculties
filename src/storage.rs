@@ -706,7 +706,18 @@ impl Storage {
         scope: Id,
         public: &Blob<SigningPublicKey>,
     ) -> Result<Collection<SimpleArchive>> {
-        let name = crate::collection_names::require_name(scope);
+        Self::register_keyed_private_named(
+            store,
+            crate::collection_names::require_name(scope),
+            public,
+        )
+    }
+
+    pub(crate) fn register_keyed_private_named(
+        store: &mut impl CollectionStoreExt,
+        name: &str,
+        public: &Blob<SigningPublicKey>,
+    ) -> Result<Collection<SimpleArchive>> {
         let descriptor =
             triblespace::core::collection::successor::keyed_private_descriptor(name, public)
                 .map_err(|error| anyhow!("build the keyed {name} descriptor: {error}"))?;
@@ -794,6 +805,27 @@ impl Storage {
             }),
             None => crate::collection_names::configured_handle(scope),
         }
+    }
+
+    /// READ for a selected handle on a caller's frozen evidence. A workspace
+    /// maps roles to named roots. A standalone override must also match the
+    /// faculty's own descriptor name.
+    #[cfg(any(
+        feature = "voice-breeze",
+        feature = "discord-hearing",
+        feature = "wemm"
+    ))]
+    pub(crate) fn read_selected_in<S: StoreRead + KeyedProofRead>(
+        &self,
+        snapshot: &S,
+        node: &NodeId,
+        scope: Id,
+        handle: CollectionHandle,
+    ) -> Result<Collection<SimpleArchive>> {
+        if self.collection_routes().is_none() {
+            crate::collection_names::open_exact_in(snapshot, scope, handle)?;
+        }
+        crate::collection_names::open_workspace_read_as(snapshot, node, handle)
     }
 
     /// Open the exact selected root for a native read using frozen admission

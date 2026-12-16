@@ -51,7 +51,7 @@
 
 use super::{Derivation, Derived, Session, Target};
 use crate::maintenance::Sink;
-use crate::storage::{underived, FacultyStore};
+use crate::storage::{underived, Authored};
 use anyhow::{Context, Result};
 use ed25519_dalek::SigningKey;
 use std::ffi::OsStr;
@@ -721,13 +721,11 @@ impl<B: Binder> Registration<B> {
     /// daemon runs between its upkeep passes whenever the pile grows.
     pub fn serve_queries(
         &self,
-        store: &mut FacultyStore,
-        signer: &SigningKey,
+        writer: &mut Authored<'_>,
         runtime: &Arc<tokio::runtime::Runtime>,
     ) -> Result<usize> {
         super::resident::serve(
-            store,
-            signer,
+            writer,
             runtime,
             |identity| self.config.lists(identity),
             |identity, input| {

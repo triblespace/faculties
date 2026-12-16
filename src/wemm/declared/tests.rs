@@ -1317,11 +1317,8 @@ fn a_query_waits_for_one_foundation_not_for_the_whole_backlog() {
         Duration::from_millis(10),
         || upkeep.borrow_mut().pass(&fixture.storage),
         || {
-            let answered = fixture.storage.with_store(|store, signer, runtime| {
-                upkeep
-                    .borrow()
-                    .other()
-                    .serve_queries(store, signer, runtime)
+            let answered = fixture.storage.with_authored(|writer, runtime| {
+                upkeep.borrow().other().serve_queries(writer, runtime)
             })?;
             if answered > 0 {
                 left_when_answered = Some(fixture.missing(index));
@@ -1410,9 +1407,7 @@ fn queries_of_a_listed_model_are_answered_and_others_stay_pending() {
     let serve = || {
         fixture
             .storage
-            .with_store(|store, signer, runtime| {
-                daemon.upkeep.other().serve_queries(store, signer, runtime)
-            })
+            .with_authored(|writer, runtime| daemon.upkeep.other().serve_queries(writer, runtime))
             .unwrap()
     };
     assert_eq!(serve(), 1);
@@ -1468,9 +1463,7 @@ fn a_content_query_is_answered_with_the_piles_bytes() {
     let serve = || {
         fixture
             .storage
-            .with_store(|store, signer, runtime| {
-                daemon.upkeep.other().serve_queries(store, signer, runtime)
-            })
+            .with_authored(|writer, runtime| daemon.upkeep.other().serve_queries(writer, runtime))
             .unwrap()
     };
     assert_eq!(serve(), 1);
@@ -1501,9 +1494,9 @@ fn an_unreadable_query_text_stays_pending_and_the_others_are_answered() {
     };
     assert!(ask("asked with its text").is_err(), "nothing answered yet");
     let serve = || {
-        fixture.storage.with_store(|store, signer, runtime| {
-            daemon.upkeep.other().serve_queries(store, signer, runtime)
-        })
+        fixture
+            .storage
+            .with_authored(|writer, runtime| daemon.upkeep.other().serve_queries(writer, runtime))
     };
     assert_eq!(serve().unwrap(), 1);
     assert_eq!(
@@ -1535,9 +1528,9 @@ fn an_unreadable_text_of_an_unserved_model_is_not_read_and_binds_nothing() {
     let unlisted = identity(2, GB10_NATIVE_BF16_PROFILE);
     let (daemon, log) = fixture.maintainer(config(1, &[listed_model]), vec![]);
     let serve = || {
-        fixture.storage.with_store(|store, signer, runtime| {
-            daemon.upkeep.other().serve_queries(store, signer, runtime)
-        })
+        fixture
+            .storage
+            .with_authored(|writer, runtime| daemon.upkeep.other().serve_queries(writer, runtime))
     };
     let other =
         crate::wemm::resident::ask_without_text(&fixture.storage, unlisted, "of another model");
@@ -1661,4 +1654,63 @@ fn measure_the_restart_cost_of_the_derive_budget() {
         at(1.0),
         passes[passes.len() - 1].as_secs_f64() * 1e3
     );
+}
+
+#[test]
+fn keyed_resident_uses_its_own_cache_and_reopens_without_a_retired_key() -> Result<()> {
+    use crate::wemm::resident::{text_embedding, COLLECTION_NAME};
+    use triblespace::core::{
+        collection::successor::keyed_private_handle, repo::KeyedCommitRead,
+        signing::SCHEME_ML_DSA_44, signing_key_file,
+    };
+    let dir = tempfile::tempdir()?;
+    let pile = dir.path().join("queries.pile");
+    std::fs::File::create(&pile)?;
+    let key = dir.path().join("self.key");
+    signing_key_file::init(&key)?;
+    let storage = Storage::new(pile, Some(key.clone()));
+    let model = identity(1, GB10_NATIVE_BF16_PROFILE);
+    let daemon = Daemon::new(
+        storage.clone(),
+        TestBinder {
+            log: Default::default(),
+            unbindable: vec![],
+            keeps_every_bind: false,
+            bind_takes: Duration::ZERO,
+            maintain_takes: Duration::ZERO,
+        },
+        config(1, &[model]),
+    );
+    let ask = || text_embedding(&storage, model, "sorrel", Duration::ZERO);
+    let serve = || {
+        storage
+            .with_authored(|writer, runtime| daemon.upkeep.other().serve_queries(writer, runtime))
+    };
+    let round_trip = || -> Result<()> {
+        let error = ask().unwrap_err();
+        assert!(error.to_string().contains("did not answer"), "{error:#}");
+        assert_eq!(serve()?, 1);
+        assert_eq!(ask()?.iter().position(|v| *v == 1.0), Some(6));
+        assert_eq!(serve()?, 0);
+        Ok(())
+    };
+    round_trip()?;
+    // The identical query must miss the old cache even while the old key is present.
+    let retired = key.with_file_name(signing_key_file::switch::RETIRED_NAME);
+    std::fs::rename(&key, &retired)?;
+    signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+    round_trip()?;
+    std::fs::rename(retired, dir.path().join("offline.key"))?;
+    assert_eq!(ask()?.iter().position(|v| *v == 1.0), Some(6));
+    assert_eq!(serve()?, 0);
+    storage.with_authored(|writer, _| {
+        let crate::storage::NodeKey::Keyed(node) = writer.key() else {
+            panic!("expected a typed signer")
+        };
+        let handle = keyed_private_handle(COLLECTION_NAME, node.public_key()).unwrap();
+        let commits = writer.store().snapshot()?.keyed_commits(handle)?;
+        assert_eq!(commits.len(), 2);
+        assert!(commits.iter().all(|c| c.public_key() == node.handle()));
+        Ok(())
+    })
 }

@@ -1900,11 +1900,6 @@ fn topic_in(
                     control.clone(),
                     std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 )?;
-                // The resident WeMM request path still requires a legacy writer.
-                // Never ask it to publish using a retired key.
-                let NodeKey::Legacy(signer) = signer else {
-                    bail!("keyed WeMM requests are not available");
-                };
                 crate::wemm::score_wake(storage, &mut store, &signer, &runtime, about, &mut tint)
             })
         }));

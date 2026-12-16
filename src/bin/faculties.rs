@@ -294,8 +294,8 @@ fn maintain(pile: PathBuf, key: Option<PathBuf>, poll: u64) -> Result<()> {
             Ok(None)
         },
         || {
-            let answered = storage.with_store(|store, signer, runtime| {
-                faculties::wemm::resident::serve_session(store, signer, runtime, &session)
+            let answered = storage.with_authored(|writer, runtime| {
+                faculties::wemm::resident::serve_session(writer, runtime, &session)
             });
             report_answered(answered);
             Ok(())
@@ -365,9 +365,7 @@ fn serve_queries<A: triblespace::core::collection::Mappings>(
     upkeep: &faculties::maintenance::Upkeep<faculties::wemm::declared::Registration, A>,
 ) {
     report_answered(
-        storage.with_store(|store, signer, runtime| {
-            upkeep.other().serve_queries(store, signer, runtime)
-        }),
+        storage.with_authored(|writer, runtime| upkeep.other().serve_queries(writer, runtime)),
     );
 }
 

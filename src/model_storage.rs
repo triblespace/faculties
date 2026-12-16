@@ -87,25 +87,18 @@ pub(crate) fn models_from_storage(
             .context("the selected workspace has no models role")?,
         None => models_handle()?,
     };
-    storage.with_store(|store, signer, _| {
-        let snapshot = store.snapshot()?;
-        storage.validate_workspace_in(&snapshot, signer.verifying_key())?;
-        let collection = if storage.collection_routes().is_some() {
-            crate::collection_names::open_workspace_read_in(
-                &snapshot,
-                signer.verifying_key(),
-                handle,
-            )?
-        } else {
-            crate::collection_names::open_exact_read_in(
-                &snapshot,
-                COLLECTION_SCOPE_ID,
-                signer.verifying_key(),
-                handle,
-            )?
-        };
-        mary::model_collection::snapshot_model_collection_for(&snapshot, collection)
-            .with_context(|| format!("freeze the model collection in {}", storage.path().display()))
+    storage.with_authored(|writer, _| {
+        let snapshot = writer.store().snapshot()?;
+        let collection =
+            storage.read_selected_in(&snapshot, &writer.key().id(), COLLECTION_SCOPE_ID, handle)?;
+        mary::model_collection::snapshot_model_collection_for(&snapshot, collection).with_context(
+            || {
+                format!(
+                    "freeze the model collection in {}",
+                    storage.path().display()
+                )
+            },
+        )
     })
 }
 

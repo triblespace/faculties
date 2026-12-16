@@ -417,3 +417,38 @@ fn a_linked_malformed_quorum_binding_is_read_as_a_successor_and_an_unlinked_tag_
     );
     read(control).unwrap();
 }
+
+#[cfg(feature = "wemm")]
+#[test]
+fn frozen_model_read_checks_the_configured_name_and_the_routed_reader() -> Result<()> {
+    use crate::schemas::models::COLLECTION_SCOPE_ID as MODELS;
+    use crate::storage::{AcquiringReader, KeyedReadRefused};
+    let owner = node();
+    let other = node();
+    owner.switch();
+    other.switch();
+    let storage = owner.storage();
+    let (handle, _) = write(&storage, row(1))?;
+    let routed = storage
+        .clone()
+        .with_collections([(MODELS, handle)].into_iter().collect());
+    storage.with_authored(|writer, runtime| {
+        let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
+        let subject = writer.key().id();
+        let err = storage
+            .read_selected_in(&reader, &subject, MODELS, handle)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("not expected faculty collection"),
+            "{err:#}"
+        );
+        // An explicit workspace role may name a different root. It grants no READ.
+        let source = routed.read_selected_in(&reader, &subject, MODELS, handle)?;
+        assert_eq!(source.handle(), handle);
+        let err = routed
+            .read_selected_in(&reader, &other.id(), MODELS, handle)
+            .unwrap_err();
+        assert!(err.downcast_ref::<KeyedReadRefused>().is_some(), "{err:#}");
+        Ok(())
+    })
+}
