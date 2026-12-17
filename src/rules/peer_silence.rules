@@ -1,0 +1,27 @@
+// One alert per silent peer and last health report. The data premises must hold
+// on the same observation. The clock and watch configuration are evidence only.
+// Revision, variables and clauses minted with trible genid 2026-12-17.
+alias peer_silence = id"CFAA890D1015F5D429E8A27716626969";
+alias observation = id"596FFDCE7B4E51A2233260D69AC1F959";
+alias peer = id"39C87F2D7116757BCB2039F897D230FC";
+alias report = id"1B82FBAFED00BA978298B18629C0ED56";
+alias deadline = id"03D7E6D7947495C27F6CB65E2CFD6B29";
+alias alert = id"0BAA0E6C3CF9223D30C5F2F003D9A199";
+alias m_peer = id"FA7634792B89A4BC99E82C6C3904B9D3";
+alias m_report = id"52E6C8E15E4C6B07C265364102B60708";
+alias m_deadline = id"BC8C76B4755F75AE05596C31656F2572";
+alias elapsed = id"5AC425D62BAF4D7E11259C51BCA8304E";
+alias c_peer = id"6A915B127A4C498808DBA97733760AB5";
+alias c_report = id"B9C995932D2D7B88C7C61DC8E0316484";
+alias e_support = id"1A445C816C0A6576B20B507CAB5FE7D0";
+
+rule @peer_silence {
+  operation POSITIVE;
+  matches @m_peer (?observation @observed_peer ?peer);
+  matches @m_report (?observation @latest_report ?report);
+  matches @m_deadline (?observation @silence_deadline ?deadline);
+  constraint @elapsed CLOCK_ELAPSED(?deadline, ?deadline);
+  core @c_peer (?alert @silent_peer ?peer);
+  core @c_report (?alert @silent_after ?report);
+  emits @e_support (?alert @alerted_in ?observation);
+}
