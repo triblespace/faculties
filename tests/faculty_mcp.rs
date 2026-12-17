@@ -343,6 +343,8 @@ fn executable_stdio_exposes_native_faculties_without_opening_the_pile_or_drive()
         "quota_show",
         "reason_record",
         "relations_list",
+        "rules_idle_install",
+        "rules_idle_list",
         "rules_view_list",
         "rules_view_publish",
         "rules_view_run",

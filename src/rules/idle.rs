@@ -17,7 +17,7 @@ use crate::schemas::compass::DEFAULT_SCOPE_ID as GOALS;
 use crate::schemas::rules::{rules, DEFAULT_SCOPE_ID as RULES, ENVIRONMENT_ANCHOR, IDLE_REVISION};
 use crate::schemas::spawn::spawn as placement;
 use crate::spawn::{declaration::standing_on, HostKey, OccurrenceWish, Spawn};
-use crate::storage::Storage;
+use crate::storage::{AcquiringReader, Storage};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Activation {
@@ -109,7 +109,8 @@ pub fn install(
         let local: HostKey = signer.verifying_key().to_inline();
         ensure!(local == host, "install on the designated host");
         let root = storage.open_collection_write(store, RULES, signer.verifying_key(), runtime)?;
-        let facts: TribleSet = store.snapshot()?.collection(root)?.view()?;
+        let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
+        let facts: TribleSet = reader.collection_acquiring(root)?.view()?;
         let config = Activation {
             zooid,
             declaration,
@@ -179,7 +180,8 @@ pub fn list(storage: &Storage, now: Epoch) -> Result<Vec<Id>> {
     }
     let installed = storage.with_store(|store, signer, runtime| {
         let root = storage.open_collection_read(store, RULES, signer.verifying_key(), runtime)?;
-        active(&store.snapshot()?.collection(root)?.view()?)
+        let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
+        active(&reader.collection_acquiring(root)?.view()?)
     })?;
     let Some((_, config, at)) = installed else {
         return Ok(vec![]);
@@ -226,7 +228,10 @@ impl Observer {
                 return Ok(None);
             }
             let root = storage.open_collection_read(store, RULES, key, runtime)?;
-            let selected = store.snapshot()?.collection(root)?;
+            // A missing foundation could contain a superseding reading or
+            // activity. Never infer absence from the resident subset.
+            let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
+            let selected = reader.collection_acquiring(root)?;
             let frame = selected.cover().clone();
             let same = self.seen.as_ref().filter(|(old, _)| *old == frame);
             if matches!(same, Some((_, None))) {
@@ -234,7 +239,7 @@ impl Observer {
             }
             let mut goals_frame = || -> Result<Frame> {
                 let goals = storage.open_collection_read(store, GOALS, key, runtime)?;
-                Ok(store.snapshot()?.collection(goals)?.cover().clone())
+                Ok(reader.collection_acquiring(goals)?.cover().clone())
             };
             let mut goals = None;
             if let Some((_, Some(old))) = same {

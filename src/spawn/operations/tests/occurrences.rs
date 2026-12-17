@@ -93,7 +93,8 @@ fn medium() -> LaunchWish {
 #[test]
 fn idle_rule_rechecks_the_subtree_and_respects_retirement() -> Result<()> {
     use crate::goals::{goal_fragment, note_fragment, status_fragment};
-    use crate::rules::idle::{install, list, Observer};
+    use crate::mcp::Faculty;
+    use crate::rules::idle::{list, Observer};
     use crate::schemas::rules::{DEFAULT_SCOPE_ID as RULES, ENVIRONMENT_ANCHOR};
     use triblespace::core::collection::{CollectionSnapshotExt, CollectionStoreExt};
     use triblespace::core::reactive::driver::{Bounds, CollectionDriver};
@@ -113,8 +114,37 @@ fn idle_rule_rechecks_the_subtree_and_respects_retirement() -> Result<()> {
     let mut observer = Observer::default();
     observer.observe(&f.spawn, host, crate::clock::now()?)?;
     assert!(list(storage, crate::clock::now()?)?.is_empty());
-    let activate = || install(storage, placed.zooid, placed.declaration(), host, 60);
+    let mcp = crate::rules::mcp::Rules::with_storage(storage.clone());
+    let call = |tool: &str, args: serde_json::Value| {
+        let mut text = String::new();
+        mcp.call(
+            tool,
+            args.to_string().into_bytes().into(),
+            &mut crate::out::Out::new(&mut |part| {
+                if let crate::out::Part::Text { text: chunk } = part {
+                    text.push_str(&chunk);
+                }
+                Ok(())
+            }),
+        )?;
+        Ok::<_, anyhow::Error>(text)
+    };
+    let activate = || {
+        call(
+            "rules_idle_install",
+            serde_json::json!({
+                "zooid": format!("{:x}", placed.zooid),
+                "declaration": format!("{:x}", placed.declaration()),
+                "host": crate::spawn::host_text(host),
+                "seconds": 60,
+            }),
+        )
+    };
     activate()?;
+    assert_eq!(
+        call("rules_idle_list", serde_json::json!({}))?,
+        "No current quiet goals.\n"
+    );
     let base = crate::clock::now()?;
     let epoch = |s: i64| base + hifitime::Duration::from_seconds(s as f64);
     let at = |s| crate::clock::point(epoch(s)).unwrap();
@@ -126,9 +156,14 @@ fn idle_rule_rechecks_the_subtree_and_respects_retirement() -> Result<()> {
                 crate::schemas::compass::DEFAULT_SCOPE_ID,
                 signer.verifying_key(),
             )?;
-            crate::storage::attach_fact_indexes(pile, source)?;
-            crate::goals::status_register_for_source(pile, source)?;
-            crate::storage::carry_facts(pile, source, signer);
+            let (succinct, rank9) = crate::storage::attach_fact_indexes(pile, source)?;
+            let status = crate::goals::status_register_for_source(pile, source)?;
+            pollster::block_on(async {
+                drop(pile.maintain_attached(succinct, signer).await?);
+                drop(pile.maintain_attached(rank9, signer).await?);
+                drop(pile.maintain_attached(status, signer).await?);
+                Ok::<_, anyhow::Error>(())
+            })?;
             Ok(())
         })
     };
