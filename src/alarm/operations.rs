@@ -17,13 +17,9 @@
 //! tolerantly and say how much they could not read.
 
 use std::sync::Arc;
-use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
-use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use anyhow::{anyhow, bail, Context, Result};
-use ed25519_dalek::SigningKey;
 use triblespace::core::blob::encodings::succinctarchive::Rank9AcceleratedSuccinctArchiveBlob;
-use triblespace::core::collection::{CollectionCommit, CollectionStoreExt};
 use triblespace::core::inline::encodings::time::Lower;
 use triblespace::core::metadata;
 use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
@@ -47,7 +43,7 @@ use crate::schemas::discord::DEFAULT_SCOPE_ID as DISCORD_SCOPE_ID;
 use crate::schemas::message::local as message;
 use crate::schemas::quota::quota as quota_attrs;
 use crate::schemas::relations::DEFAULT_SCOPE_ID as RELATIONS_SCOPE_ID;
-use crate::storage::{AcquiringReader, FactArchive, FacultySnapshot, FacultyStore, Storage};
+use crate::storage::{AcquiringReader, Authored, Commit, FactArchive, FacultySnapshot, Storage};
 
 /// The frozen reader every text of one observation is read through.
 pub type Reader = AcquiringReader<FacultySnapshot>;
@@ -266,8 +262,8 @@ impl Alarm {
     /// writing anything.
     pub fn preview(&self, request: &RaiseRequest<'_>, clock: &mut dyn Clock) -> Result<Preview> {
         let now = clock.now()?;
-        self.storage.with_store(|pile, signer, runtime| {
-            let view = observe_complete(&self.storage, pile, signer, runtime, clock)?;
+        self.storage.with_authored(|writer, runtime| {
+            let view = observe_complete(&self.storage, writer, runtime, clock)?;
             let (draft, mut subject) = draft(&view, request, now)?;
             let decision = guards::decide(&view.alarm, &draft, request.separate, now);
             // The id the raise would be written under, for display only.
@@ -298,8 +294,8 @@ impl Alarm {
         clock: &mut dyn Clock,
     ) -> Result<Raised> {
         let now = clock.now()?;
-        let decided = self.storage.with_store(|pile, signer, runtime| {
-            let view = observe_complete(&self.storage, pile, signer, runtime, clock)?;
+        let decided = self.storage.with_authored(|writer, runtime| {
+            let view = observe_complete(&self.storage, writer, runtime, clock)?;
             let (draft, subject) = draft(&view, request, now)?;
             match guards::decide(&view.alarm, &draft, request.separate, now) {
                 Decision::Refuse(why) => bail!("alarm not raised: {why}"),
@@ -314,12 +310,12 @@ impl Alarm {
                         at: now,
                         text,
                     })?;
-                    commit_alarm(&self.storage, pile, signer, runtime, fragment)?;
+                    commit_alarm(&self.storage, writer, runtime, fragment)?;
                     Ok(Err(Raised::Noted { on, note, why }))
                 }
                 Decision::Raise => {
                     let (fragment, alarm) = raise_fragment(&draft)?;
-                    commit_alarm(&self.storage, pile, signer, runtime, fragment)?;
+                    commit_alarm(&self.storage, writer, runtime, fragment)?;
                     let subject = Subject { alarm, ..subject };
                     Ok(Ok(subject))
                 }
@@ -374,8 +370,8 @@ impl Alarm {
                 discord_message_id: result.discord_message_id.clone(),
                 say_request: result.say_request,
             })?;
-            self.storage.with_store(|pile, signer, runtime| {
-                commit_alarm(&self.storage, pile, signer, runtime, fragment)
+            self.storage.with_authored(|writer, runtime| {
+                commit_alarm(&self.storage, writer, runtime, fragment)
             })?;
             reports.push(StepReport {
                 step,
@@ -467,8 +463,8 @@ impl Alarm {
             at,
             text: text.to_owned(),
         })?;
-        self.storage.with_store(|pile, signer, runtime| {
-            commit_alarm(&self.storage, pile, signer, runtime, fragment)
+        self.storage.with_authored(|writer, runtime| {
+            commit_alarm(&self.storage, writer, runtime, fragment)
         })?;
         Ok(note)
     }
@@ -479,14 +475,14 @@ impl Alarm {
         by: &str,
         build: impl FnOnce(Id, Id) -> Result<(Fragment, Id)>,
     ) -> Result<Recorded> {
-        self.storage.with_store(|pile, signer, runtime| {
-            let view = observe(&self.storage, pile, signer, runtime, false, false)?;
+        self.storage.with_authored(|writer, runtime| {
+            let view = observe(&self.storage, writer, runtime, false, false)?;
             let alarm = resolve_alarm(&view.alarm, alarm)?;
             let by = resolve_active(&view, by)
                 .map_err(|error| crate::storage::with_unread_notes(error, &view.notes))?;
             let was_closed = is_closed(&view.alarm, alarm);
             let (fragment, record) = build(alarm, by)?;
-            commit_alarm(&self.storage, pile, signer, runtime, fragment)?;
+            commit_alarm(&self.storage, writer, runtime, fragment)?;
             Ok(Recorded {
                 alarm,
                 record,
@@ -505,15 +501,8 @@ impl Alarm {
         clock: &mut dyn Clock,
     ) -> Result<ListView> {
         let now = clock.now()?;
-        self.storage.with_store(|pile, signer, runtime| {
-            let view = observe(
-                &self.storage,
-                pile,
-                signer,
-                runtime,
-                false,
-                jp_user.is_some(),
-            )?;
+        self.storage.with_authored(|writer, runtime| {
+            let view = observe(&self.storage, writer, runtime, false, jp_user.is_some())?;
             let facts = &view.alarm;
             let mut raisers: Vec<Id> = Vec::new();
             let alarms = super::list(facts)
@@ -585,8 +574,8 @@ impl Alarm {
 
     /// One alarm with its steps and every record about it.
     pub fn show(&self, alarm: &str) -> Result<ShowView> {
-        self.storage.with_store(|pile, signer, runtime| {
-            let view = observe(&self.storage, pile, signer, runtime, false, false)?;
+        self.storage.with_authored(|writer, runtime| {
+            let view = observe(&self.storage, writer, runtime, false, false)?;
             let alarm = resolve_alarm(&view.alarm, alarm)?;
             show_from(&view, alarm)
         })
@@ -594,23 +583,16 @@ impl Alarm {
 
     /// The alarm an id or unique id prefix names.
     pub fn resolve_id(&self, selector: &str) -> Result<Id> {
-        self.storage.with_store(|pile, signer, runtime| {
-            let view = observe(&self.storage, pile, signer, runtime, false, false)?;
+        self.storage.with_authored(|writer, runtime| {
+            let view = observe(&self.storage, writer, runtime, false, false)?;
             resolve_alarm(&view.alarm, selector)
         })
     }
 
     /// What the follower reads on each turn, from one tolerant observation.
     pub fn state(&self, alarm: Id, jp_user: Option<&str>) -> Result<FollowState> {
-        self.storage.with_store(|pile, signer, runtime| {
-            let view = observe(
-                &self.storage,
-                pile,
-                signer,
-                runtime,
-                false,
-                jp_user.is_some(),
-            )?;
+        self.storage.with_authored(|writer, runtime| {
+            let view = observe(&self.storage, writer, runtime, false, jp_user.is_some())?;
             let (detected, jp_in_voice) = match (jp_user, &view.discord) {
                 (Some(jp), Some(discord)) => (
                     ack::detect(&view.alarm, discord, &view.reader, alarm, jp),
@@ -639,8 +621,8 @@ impl Alarm {
     /// alarm collection completely ([`observe_complete`]), retried while
     /// commits are in flight and then refused rather than guessed.
     pub fn orphans(&self, now: i128, stale: i128, clock: &mut dyn Clock) -> Result<Vec<Id>> {
-        self.storage.with_store(|pile, signer, runtime| {
-            let view = observe_complete(&self.storage, pile, signer, runtime, clock)?;
+        self.storage.with_authored(|writer, runtime| {
+            let view = observe_complete(&self.storage, writer, runtime, clock)?;
             let facts = &view.alarm;
             Ok(super::list(facts)
                 .into_iter()
@@ -668,8 +650,8 @@ impl Alarm {
 
     /// The ack JP left on Discord for `alarm`, if any, read tolerantly.
     pub fn detect_ack(&self, alarm: Id, jp_user: &str) -> Result<Option<Detected>> {
-        self.storage.with_store(|pile, signer, runtime| {
-            let view = observe(&self.storage, pile, signer, runtime, false, true)?;
+        self.storage.with_authored(|writer, runtime| {
+            let view = observe(&self.storage, writer, runtime, false, true)?;
             Ok(view.discord.as_ref().and_then(|discord| {
                 ack::detect(&view.alarm, discord, &view.reader, alarm, jp_user)
             }))
@@ -679,8 +661,8 @@ impl Alarm {
     /// Record a detected ack as JP's (the alarm's `for` person), unless the
     /// alarm is closed already; the ack's id when one was written.
     pub fn record_detected(&self, alarm: Id, detected: Detected) -> Result<Option<Id>> {
-        self.storage.with_store(|pile, signer, runtime| {
-            let view = observe(&self.storage, pile, signer, runtime, false, false)?;
+        self.storage.with_authored(|writer, runtime| {
+            let view = observe(&self.storage, writer, runtime, false, false)?;
             if is_closed(&view.alarm, alarm) {
                 return Ok(None);
             }
@@ -699,15 +681,15 @@ impl Alarm {
                 discord_message: Some(detected.message),
                 note: None,
             })?;
-            commit_alarm(&self.storage, pile, signer, runtime, fragment)?;
+            commit_alarm(&self.storage, writer, runtime, fragment)?;
             Ok(Some(ack))
         })
     }
 
     /// Read what a rung says about `alarm`, for the follower.
     pub fn subject(&self, alarm: Id) -> Result<Subject> {
-        self.storage.with_store(|pile, signer, runtime| {
-            let view = observe(&self.storage, pile, signer, runtime, false, false)?;
+        self.storage.with_authored(|writer, runtime| {
+            let view = observe(&self.storage, writer, runtime, false, false)?;
             subject_of(&view, alarm)
         })
     }
@@ -962,26 +944,16 @@ fn show_from(view: &View, alarm: Id) -> Result<ShowView> {
     })
 }
 
-/// The Rank9 view of `scope`, with this key's own commits carried into it.
+/// The Rank9 view of `scope`, attached without read-side upkeep.
 fn attach(
     storage: &Storage,
-    pile: &mut FacultyStore,
-    signer: &SigningKey,
+    writer: &mut Authored<'_>,
     runtime: &Arc<tokio::runtime::Runtime>,
     scope: Id,
-    what: &str,
 ) -> Result<triblespace::core::collection::Collection<Rank9AcceleratedSuccinctArchiveBlob>> {
-    let source = storage.open_collection_read(pile, scope, signer.verifying_key(), runtime)?;
-    let succinct = pile.attach(source, simple_to_succinct())?;
-    let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
-    {
-        let mut local = pile.store();
-        pollster::block_on(async {
-            crate::storage::tolerate_own_lag(local.maintain_attached(succinct, signer).await)?;
-            crate::storage::tolerate_own_lag(local.maintain_attached(rank9, signer).await)
-        })
-        .with_context(|| format!("maintain {what} fact collection"))?;
-    }
+    let node = writer.key().id();
+    let source = storage.open_collection_read_as(writer.store(), scope, &node, runtime)?;
+    let (_, rank9) = crate::storage::attach_fact_indexes(writer.store(), source)?;
     Ok(rank9)
 }
 
@@ -994,35 +966,23 @@ fn attach(
 /// could not load in `notes`.
 pub(crate) fn observe(
     storage: &Storage,
-    pile: &mut FacultyStore,
-    signer: &SigningKey,
+    writer: &mut Authored<'_>,
     runtime: &Arc<tokio::runtime::Runtime>,
     strict: bool,
     with_discord: bool,
 ) -> Result<View> {
-    let alarm = attach(storage, pile, signer, runtime, DEFAULT_SCOPE_ID, "Alarm")?;
+    let alarm = attach(storage, writer, runtime, DEFAULT_SCOPE_ID)?;
     let discord = if with_discord {
-        Some(attach(
-            storage,
-            pile,
-            signer,
-            runtime,
-            DISCORD_SCOPE_ID,
-            "Discord",
-        )?)
+        Some(attach(storage, writer, runtime, DISCORD_SCOPE_ID)?)
     } else {
         None
     };
-    let relation = attach(
-        storage,
-        pile,
-        signer,
-        runtime,
-        RELATIONS_SCOPE_ID,
-        "Relations",
-    )?;
+    let relation = attach(storage, writer, runtime, RELATIONS_SCOPE_ID)?;
     let reader = AcquiringReader::new(
-        pile.snapshot().context("freeze the Alarm observation")?,
+        writer
+            .store()
+            .snapshot()
+            .context("freeze the Alarm observation")?,
         Arc::clone(runtime),
     );
     let (facts, unread) = if strict {
@@ -1061,15 +1021,14 @@ pub(crate) fn observe(
 /// [`observe`] strictly, retried while commits are in flight, then refused.
 fn observe_complete(
     storage: &Storage,
-    pile: &mut FacultyStore,
-    signer: &SigningKey,
+    writer: &mut Authored<'_>,
     runtime: &Arc<tokio::runtime::Runtime>,
     clock: &mut dyn Clock,
 ) -> Result<View> {
     let mut attempt = 0;
     loop {
         attempt += 1;
-        match observe(storage, pile, signer, runtime, true, false) {
+        match observe(storage, writer, runtime, true, false) {
             Ok(view) => return Ok(view),
             Err(error)
                 if attempt < COMPLETE_READ_ATTEMPTS
@@ -1093,15 +1052,13 @@ fn observe_complete(
 /// Publish one alarm record and carry it into the derived views.
 pub(crate) fn commit_alarm(
     storage: &Storage,
-    pile: &mut FacultyStore,
-    signer: &SigningKey,
+    writer: &mut Authored<'_>,
     runtime: &Arc<tokio::runtime::Runtime>,
     fragment: Fragment,
-) -> Result<CollectionCommit> {
+) -> Result<Commit> {
     commit_to(
         storage,
-        pile,
-        signer,
+        writer,
         runtime,
         DEFAULT_SCOPE_ID,
         "Alarm",
@@ -1112,37 +1069,26 @@ pub(crate) fn commit_alarm(
 /// Publish one fragment into `scope` and carry it into its derived views.
 pub(crate) fn commit_to(
     storage: &Storage,
-    pile: &mut FacultyStore,
-    signer: &SigningKey,
+    writer: &mut Authored<'_>,
     runtime: &Arc<tokio::runtime::Runtime>,
     scope: Id,
     faculty: &str,
     fragment: Fragment,
-) -> Result<CollectionCommit> {
-    let collection = storage.open_collection_write(pile, scope, signer.verifying_key(), runtime)?;
-    crate::collection_names::require_command_write_admission_acquiring(
-        pile,
-        collection,
-        signer,
-        faculty,
-        "alarm list",
-        runtime,
-    )?;
-    let commit = pile
-        .commit(collection, signer, fragment)
+) -> Result<Commit> {
+    let node = writer.key().id();
+    let collection = storage.open_collection_write_as(writer.store(), scope, &node, runtime)?;
+    let commit = writer
+        .commit_command(collection, fragment, faculty, "alarm list", runtime)
         .with_context(|| format!("commit {faculty} record"))?;
     {
-        let mut local = pile.store();
-        drop(
-            pollster::block_on(crate::storage::ensure_downstream(
-                &mut *local,
-                collection,
-                signer,
-            ))
+        let key = writer.key();
+        let mut local = writer.store().store();
+        let mut local_writer = Authored::new(&mut *local, key);
+        local_writer
+            .ensure_downstream(collection)
             .with_context(|| {
                 format!("{faculty} record was committed, but ensuring its derived views failed")
-            })?,
-        );
+            })?;
     }
     Ok(commit)
 }

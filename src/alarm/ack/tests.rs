@@ -316,11 +316,10 @@ fn a_detected_alarm_ack_is_listed_until_recorded_then_closes_the_alarm() {
     );
     fixture
         .storage
-        .with_store(|pile, signer, runtime| {
+        .with_authored(|writer, runtime| {
             crate::alarm::operations::commit_to(
                 &fixture.storage,
-                pile,
-                signer,
+                writer,
                 runtime,
                 DISCORD_SCOPE_ID,
                 "Discord",

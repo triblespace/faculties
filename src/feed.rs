@@ -586,19 +586,22 @@ impl Feed {
         description: &'static str,
         ensure: bool,
     ) -> Result<()> {
-        self.storage.with_store(|store, signer, runtime| {
-            let collection = self.storage.open_collection_write(
-                store,
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let collection = self.storage.open_collection_write_as(
+                writer.store(),
                 DEFAULT_SCOPE_ID,
-                signer.verifying_key(),
+                &node,
                 runtime,
             )?;
             fragment.describe_with(entity! { metadata::description: description });
-            store
-                .commit(collection, signer, fragment)
+            writer
+                .commit(collection, fragment)
                 .context("commit Feed observations")?;
             if ensure {
-                ensure_views(store, collection, signer, runtime)?;
+                writer.ensure_downstream(collection).context(
+                    "Feed facts were committed, but ensuring their derived views failed",
+                )?;
             }
             Ok(())
         })
@@ -606,14 +609,17 @@ impl Feed {
 
     /// Bring the derived views up to date without writing observations.
     pub fn ensure(&self) -> Result<()> {
-        self.storage.with_store(|store, signer, runtime| {
-            let collection = self.storage.open_collection_write(
-                store,
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let collection = self.storage.open_collection_write_as(
+                writer.store(),
                 DEFAULT_SCOPE_ID,
-                signer.verifying_key(),
+                &node,
                 runtime,
             )?;
-            ensure_views(store, collection, signer, runtime)
+            writer
+                .ensure_downstream(collection)
+                .context("Feed facts were committed, but ensuring their derived views failed")
         })
     }
 
@@ -623,13 +629,12 @@ impl Feed {
         &self,
         read: impl FnOnce(&FactArchive, &Reader, &[String]) -> Result<T>,
     ) -> Result<T> {
-        self.storage.with_store(|store, signer, runtime| {
-            let source = self.storage.open_collection_read(
-                store,
-                DEFAULT_SCOPE_ID,
-                signer.verifying_key(),
-                runtime,
-            )?;
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let store = writer.store();
+            let source =
+                self.storage
+                    .open_collection_read_as(store, DEFAULT_SCOPE_ID, &node, runtime)?;
             let (_, rank9) = crate::storage::attach_fact_indexes(store, source)?;
             let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
             let observed: Observed = reader
@@ -649,26 +654,35 @@ impl Feed {
     /// date. Afterwards each ensured commit keeps them current. This
     /// publishes, so it opens the destination as a write.
     pub fn index(&self) -> Result<(usize, usize)> {
-        self.storage.with_store(|store, signer, runtime| {
-            let source = self.storage.open_collection_write(
-                store,
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let source = self.storage.open_collection_write_as(
+                writer.store(),
                 DEFAULT_SCOPE_ID,
-                signer.verifying_key(),
+                &node,
                 runtime,
             )?;
-            let targets = lexical_targets(store, source)?;
-            let snapshot = runtime.block_on(async {
-                let mut last = None;
-                for target in targets {
-                    last = Some(
-                        store
-                            .maintain_attached(target, signer)
-                            .await
-                            .context("maintain a Feed BM25 cover")?,
-                    );
+            writer.preflight_write(source, runtime)?;
+            let targets = lexical_targets(writer.store(), source)?;
+            for target in targets {
+                match writer.key() {
+                    crate::storage::NodeKey::Legacy(signer) => {
+                        runtime
+                            .block_on(writer.store().maintain_attached(target, signer))
+                            .context("maintain a Feed BM25 cover")?;
+                    }
+                    crate::storage::NodeKey::Keyed(node) => {
+                        runtime
+                            .block_on(crate::storage::seed_attached_keyed(
+                                writer.store(),
+                                target,
+                                node.signer(),
+                            ))
+                            .context("maintain a Feed BM25 cover")?;
+                    }
                 }
-                Ok::<_, anyhow::Error>(last.expect("two targets"))
-            })?;
+            }
+            let snapshot = writer.store().snapshot()?;
             let reader = AcquiringReader::new(snapshot, runtime.clone());
             let mut counts = [0usize; 2];
             for (count, target) in counts.iter_mut().zip(targets) {
@@ -683,16 +697,14 @@ impl Feed {
     /// BM25 over titles (weight 1) and texts (weight 0.5), joined to the
     /// versions holding each scored text.
     pub fn search(&self, query: &str) -> Result<(Vec<(Id, f32)>, Vec<String>)> {
-        let targets = self.storage.with_store(|store, signer, runtime| {
-            let source = self.storage.open_collection_read(
-                store,
-                DEFAULT_SCOPE_ID,
-                signer.verifying_key(),
-                runtime,
-            )?;
-            lexical_targets(store, source)
-        })?;
-        self.storage.with_store(|store, _, runtime| {
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let store = writer.store();
+            let source =
+                self.storage
+                    .open_collection_read_as(store, DEFAULT_SCOPE_ID, &node, runtime)?;
+            let (_, rank9) = crate::storage::attach_fact_indexes(store, source)?;
+            let targets = lexical_targets(store, source)?;
             let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
             let terms = hash_tokens(query);
             let mut text_scores: BTreeMap<TextHandle, f32> = BTreeMap::new();
@@ -702,41 +714,49 @@ impl Feed {
                 let view = attached.view::<FeedBM25View>()?;
                 unread.push(attached.residual().clone());
                 let query = view.query().context("prepare Feed BM25 query")?;
-                for (document, score) in query.query_multi(&terms).context("score Feed BM25 query")? {
+                for (document, score) in
+                    query.query_multi(&terms).context("score Feed BM25 query")?
+                {
                     *text_scores.entry(document).or_insert(0.0) += score * weight;
                 }
             }
-            let _ = (&reader, &unread);
-            Ok((text_scores, unread))
-        })
-        .and_then(|(text_scores, unread)| {
-            self.read(|facts, _, notes| {
-                let mut notes = notes.to_vec();
-                for residual in &unread {
-                    notes.extend(crate::storage::unread_foundations_note(
-                        "the Feed search index",
-                        residual,
-                    ));
-                }
-                if text_scores.is_empty() {
-                    notes.push(
-                        "no lexical cover answered: if the collection holds items, run `feed index`"
-                            .to_owned(),
+            let observed: Observed = reader
+                .attached_acquiring(rank9)
+                .context("attach Feed facts from one frozen observation")?;
+            let (facts, fact_unread) = crate::storage::acquire_attached_facts_read(&observed)
+                .context("read Feed facts")?
+                .into_parts();
+            let mut notes: Vec<String> =
+                crate::storage::unread_foundations_note("Feed", &fact_unread)
+                    .into_iter()
+                    .collect();
+            for residual in &unread {
+                notes.extend(crate::storage::unread_foundations_note(
+                    "the Feed search index",
+                    residual,
+                ));
+            }
+            if text_scores.is_empty() {
+                notes.push(
+                    "no lexical cover answered: if the collection holds items, run `feed index`"
+                        .to_owned(),
+                );
+            }
+            let mut scores: BTreeMap<Id, f32> = BTreeMap::new();
+            for (text, score) in &text_scores {
+                for version in versions_holding(&facts, *text) {
+                    let anchor = find!(
+                        anchor: Id,
+                        pattern!(&facts, [{ version @ feed::item: ?anchor }])
                     );
-                }
-                let mut scores: BTreeMap<Id, f32> = BTreeMap::new();
-                for (text, score) in &text_scores {
-                    for version in versions_holding(facts, *text) {
-                        let anchor = find!(anchor: Id, pattern!(facts, [{ version @ feed::item: ?anchor }]));
-                        for anchor in anchor {
-                            *scores.entry(anchor).or_insert(0.0) += score;
-                        }
+                    for anchor in anchor {
+                        *scores.entry(anchor).or_insert(0.0) += score;
                     }
                 }
-                let mut ranked: Vec<(Id, f32)> = scores.into_iter().collect();
-                ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-                Ok((ranked, notes))
-            })
+            }
+            let mut ranked: Vec<(Id, f32)> = scores.into_iter().collect();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            Ok((ranked, notes))
         })
     }
 }
@@ -760,20 +780,6 @@ fn lexical_targets(
         );
     }
     Ok([out[0], out[1]])
-}
-
-fn ensure_views(
-    store: &mut FacultyStore,
-    collection: Collection<SimpleArchive>,
-    signer: &ed25519_dalek::SigningKey,
-    runtime: &std::sync::Arc<tokio::runtime::Runtime>,
-) -> Result<()> {
-    drop(
-        runtime
-            .block_on(crate::storage::ensure_downstream(store, collection, signer))
-            .context("Feed facts were committed, but ensuring their derived views failed")?,
-    );
-    Ok(())
 }
 
 /// Read one text through the observation's reader.

@@ -405,3 +405,280 @@ fn a_stranded_relations_foundation_is_named_by_display_and_refuses_a_raise() {
     assert!(refuses_incomplete(&error, &away), "{error:#}");
     storage.close().unwrap();
 }
+
+#[test]
+fn typed_alarm_raises_notes_detects_ack_and_reopens_without_legacy_key() -> Result<()> {
+    use crate::alarm::ack::tests::message as discord_message;
+    use crate::schemas::alarm::VIA_DISCORD_REPLY;
+    use crate::storage::{Author, KeyedWriteRefused};
+    use triblespace::core::{repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44, signing_key_file};
+
+    const JP_DISCORD: &str = "100000000000000777";
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("alarm.pile");
+    File::create(&path)?;
+    let key = dir.path().join("self.key");
+    let other = dir.path().join("other.key");
+    signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+    signing_key_file::init_typed(&other, SCHEME_ML_DSA_44)?;
+
+    let bootstrap = Storage::shared_local(path.clone(), Some(key.clone()));
+    let (alarm_root, rel_root, discord_root) = bootstrap.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let alarm = bootstrap
+            .open_collection_write_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?
+            .handle();
+        let rel = bootstrap
+            .open_collection_write_as(writer.store(), RELATIONS_SCOPE_ID, &node, runtime)?
+            .handle();
+        let discord = bootstrap
+            .open_collection_write_as(writer.store(), DISCORD_SCOPE_ID, &node, runtime)?
+            .handle();
+        Ok((alarm, rel, discord))
+    })?;
+    let routes = [
+        (DEFAULT_SCOPE_ID, alarm_root),
+        (RELATIONS_SCOPE_ID, rel_root),
+        (DISCORD_SCOPE_ID, discord_root),
+    ];
+    let storage = bootstrap.with_collections(routes.into());
+
+    let relations = Relations::with_storage(storage.clone());
+    relations.add(
+        ProfileInput {
+            label: "cyan".to_owned(),
+            affinities: vec![ZOOID_AFFINITY.to_owned()],
+            ..Default::default()
+        },
+        None,
+        &[],
+    )?;
+    relations.add(
+        ProfileInput {
+            label: "jp".to_owned(),
+            ..Default::default()
+        },
+        None,
+        &[],
+    )?;
+
+    let alarm = Alarm::with_storage(storage.clone());
+    let mut clock = FakeClock { now: T0 };
+    let mut runner = FakeRunner::default();
+    let preview = alarm.preview(&request("cyan", "disk full"), &mut clock)?;
+    assert_eq!(preview.decision, Decision::Raise);
+
+    let Raised::Alarm {
+        alarm: alarm_id,
+        subject,
+        steps,
+    } = alarm.raise(&request("cyan", "disk full"), &mut runner, &mut clock)?
+    else {
+        panic!("expected a new typed alarm");
+    };
+    assert_eq!(steps.len(), 2);
+    let posted = "100000000000000501";
+    alarm.note(
+        &format!("{alarm_id:x}"),
+        "cyan",
+        "checking snapshots",
+        &mut clock,
+    )?;
+
+    // Commit a Discord reply under the active ML-DSA-44 key and detect/record the ack.
+    let reply = discord_message(
+        "100000000000000610",
+        JP_DISCORD,
+        "on it",
+        T0 + 60 * SECOND,
+        Some(posted),
+    );
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let discord_col =
+            storage.open_collection_write_as(writer.store(), DISCORD_SCOPE_ID, &node, runtime)?;
+        writer.commit(discord_col, reply)?;
+        writer.ensure_downstream(discord_col)
+    })?;
+
+    let listed = alarm.list(false, Some(JP_DISCORD), &mut clock)?;
+    assert_eq!(listed.alarms.len(), 1);
+    assert!(listed.alarms[0].open);
+    assert_eq!(listed.alarms[0].pending_ack, Some("discord-reply"));
+    let detected = alarm
+        .detect_ack(alarm_id, JP_DISCORD)?
+        .context("expected detected Discord reply ack")?;
+    assert_eq!(detected.via, VIA_DISCORD_REPLY);
+    assert!(alarm.record_detected(alarm_id, detected)?.is_some());
+    storage.close()?;
+
+    // Unauthorized ML-DSA-44 key is refused before any write.
+    let denied = Alarm::with_storage(
+        Storage::new(path.clone(), Some(other)).with_collections(routes.into()),
+    );
+    let err = denied
+        .note_as(alarm_id, subject.raiser, "unadmitted", T0 + 120 * SECOND)
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<KeyedWriteRefused>()
+            .context("expected WRITE refusal")?
+            .collection,
+        alarm_root
+    );
+    assert!(denied
+        .note(&format!("{alarm_id:x}"), "cyan", "unadmitted", &mut clock)
+        .is_err());
+
+    // Explicit route missing Relations refuses cleanly.
+    let missing_rel = Alarm::with_storage(
+        Storage::new(path.clone(), Some(key.clone()))
+            .with_collections([(DEFAULT_SCOPE_ID, alarm_root)].into()),
+    );
+    assert!(missing_rel.list(false, None, &mut clock).is_err());
+
+    // Reopen from disk with only the ML-DSA-44 key and verify state + commit signers.
+    let reopened = Storage::shared_local(path, Some(key)).with_collections(routes.into());
+    let alarm = Alarm::with_storage(reopened.clone());
+    let shown = alarm.show(&format!("{alarm_id:x}"))?;
+    assert!(!shown.open);
+    assert_eq!(shown.steps.len(), 2);
+    assert_eq!(shown.events.len(), 2); // note + detected ack
+    assert_eq!(alarm.resolve_id(&format!("{alarm_id:x}"))?, alarm_id);
+    assert_eq!(alarm.subject(alarm_id)?.what, "disk full");
+    assert!(alarm
+        .orphans(T0 + 600 * SECOND, 60 * SECOND, &mut clock)?
+        .is_empty());
+    reopened.with_authored(|writer, _| {
+        let commits = writer.store().snapshot()?.keyed_commits(alarm_root)?;
+        // raise + 2 R0 steps + note + detected ack = 5 commits
+        assert_eq!(commits.len(), 5);
+        assert!(commits
+            .iter()
+            .all(|commit| Author::Keyed(commit.public_key()) == writer.author()));
+        let discord_commits = writer.store().snapshot()?.keyed_commits(discord_root)?;
+        assert_eq!(discord_commits.len(), 1);
+        assert_eq!(
+            Author::Keyed(discord_commits[0].public_key()),
+            writer.author()
+        );
+        Ok(())
+    })?;
+    reopened.close()
+}
+
+#[test]
+fn typed_alarm_tolerant_reads_survive_unreadable_foundation_while_strict_raise_refuses(
+) -> Result<()> {
+    use crate::storage::NodeKey;
+    use triblespace::core::blob::Blob;
+    use triblespace::core::collection::{empty_metadata_handle, KeyedCommit};
+    use triblespace::core::repo::{BlobStorePut, KeyedCommitStore};
+    use triblespace::core::signing::{SigningPublicKey, SigningSignature, SCHEME_ML_DSA_44};
+    use triblespace::core::signing_key_file;
+    use triblespace::prelude::blobencodings::RawBytes;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("alarm-unread.pile");
+    File::create(&path)?;
+    let key = dir.path().join("self.key");
+    signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+
+    let bootstrap = Storage::shared_local(path.clone(), Some(key.clone()));
+    let (alarm_root, rel_root) = bootstrap.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let alarm = bootstrap
+            .open_collection_write_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?
+            .handle();
+        let rel = bootstrap
+            .open_collection_write_as(writer.store(), RELATIONS_SCOPE_ID, &node, runtime)?
+            .handle();
+        Ok((alarm, rel))
+    })?;
+    let routes = [
+        (DEFAULT_SCOPE_ID, alarm_root),
+        (RELATIONS_SCOPE_ID, rel_root),
+    ];
+    let storage = bootstrap.with_collections(routes.into());
+
+    let relations = Relations::with_storage(storage.clone());
+    relations.add(
+        ProfileInput {
+            label: "cyan".to_owned(),
+            affinities: vec![ZOOID_AFFINITY.to_owned()],
+            ..Default::default()
+        },
+        None,
+        &[],
+    )?;
+    relations.add(
+        ProfileInput {
+            label: "jp".to_owned(),
+            ..Default::default()
+        },
+        None,
+        &[],
+    )?;
+
+    let alarm = Alarm::with_storage(storage.clone());
+    let mut clock = FakeClock { now: T0 };
+    let mut runner = FakeRunner::default();
+    let Raised::Alarm {
+        alarm: alarm_id, ..
+    } = alarm.raise(&request("cyan", "disk full"), &mut runner, &mut clock)?
+    else {
+        panic!("expected a raised typed alarm");
+    };
+
+    // Add both an absent payload foundation and a malformed payload foundation
+    // under the active ML-DSA-44 key with no attachments for either.
+    storage.with_authored(|writer, _| {
+        let NodeKey::Keyed(node) = writer.key() else {
+            bail!("expected keyed node");
+        };
+        let signer = node.signer();
+        let malformed_handle = writer
+            .store()
+            .put::<RawBytes, _>(Blob::<RawBytes>::new(anybytes::Bytes::from_source(
+                b"not a valid simple archive".to_vec(),
+            )))
+            .map_err(|e| anyhow!("put malformed blob: {e:?}"))?;
+        for data in [Inline::new([0x5a; 32]), Inline::new(malformed_handle.raw)] {
+            let (record, pub_blob, sig_blob) =
+                KeyedCommit::sign(signer, alarm_root, data, empty_metadata_handle())?;
+            writer
+                .store()
+                .put::<SigningPublicKey, _>(pub_blob)
+                .map_err(|e| anyhow!("put pubkey: {e:?}"))?;
+            writer
+                .store()
+                .put::<SigningSignature, _>(sig_blob)
+                .map_err(|e| anyhow!("put sig: {e:?}"))?;
+            writer
+                .store()
+                .insert_keyed_commit(&record)
+                .map_err(|e| anyhow!("insert keyed commit: {e:?}"))?;
+        }
+        Ok(())
+    })?;
+
+    // Tolerant reads must succeed without upkeep failing first, reporting both unread foundations.
+    let listed = alarm.list(false, None, &mut clock)?;
+    assert_eq!(listed.alarms.len(), 1);
+    assert_eq!(listed.unread, 2);
+    let shown = alarm.show(&format!("{alarm_id:x}"))?;
+    assert_eq!(shown.unread, 2);
+    let state = alarm.state(alarm_id, None)?;
+    assert!(state.raised);
+    assert_eq!(state.unread, 2);
+
+    // Strict raise must still refuse when the alarm collection cannot be read completely.
+    let err = alarm
+        .raise(&request("cyan", "second"), &mut runner, &mut clock)
+        .unwrap_err();
+    assert!(
+        err.chain()
+            .any(|cause| cause.is::<crate::storage::IncompleteAttachedRead>()),
+        "{err:#}"
+    );
+    storage.close()
+}
