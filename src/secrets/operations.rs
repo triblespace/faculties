@@ -360,22 +360,46 @@ impl Secrets {
         };
         let archive = super::onepassword::OnePasswordArchive::parse(bytes, limits)
             .map_err(ProtectedImportRejection::parse)?;
-        let (observed, signer) = self
-            .storage()
-            .with_store(|pile, signer, runtime| {
-                let collection = self.storage.open_secrets_collection(
-                    pile,
-                    signer.verifying_key(),
-                    runtime,
-                    true,
-                )?;
+        let (observed, author) = self
+            .storage
+            .with_authored(|writer, runtime| {
+                let key = writer.key();
+                let explicit = self.storage.collection_handle(secrets::DEFAULT_SCOPE_ID)?;
+                if let Some(handle) = explicit {
+                    let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
+                    let source = triblespace::core::collection::Collection::<
+                        triblespace::core::blob::encodings::simplearchive::SimpleArchive,
+                    >::open(&reader, handle)?;
+                    super::onepassword::preflight_protected_write(&reader, source, key)?;
+                } else if matches!(key, NodeKey::Keyed(_)) {
+                    anyhow::bail!(
+                        "keyed protected import requires an explicit keyed Secrets collection"
+                    );
+                }
+                let collection = match key {
+                    NodeKey::Legacy(signer) => self.storage.open_secrets_collection(
+                        writer.store(),
+                        signer.verifying_key(),
+                        runtime,
+                        true,
+                    )?,
+                    NodeKey::Keyed(_) => {
+                        self.storage
+                            .open_secrets_read_as(writer.store(), &key.id(), runtime)?
+                    }
+                };
                 // No view maintenance here: retries must not append incidental
                 // derived work. The acquiring reader outlives this short lease.
-                let observed = secret_storage::snapshot_acquiring(
-                    AcquiringReader::new(pile.snapshot()?, runtime.clone()),
-                    collection,
-                )?;
-                Ok((observed, signer.clone()))
+                let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
+                if explicit.is_none() {
+                    super::onepassword::preflight_protected_write(
+                        &reader,
+                        collection.source(),
+                        key,
+                    )?;
+                }
+                let observed = secret_storage::snapshot_acquiring(reader, collection)?;
+                Ok((observed, writer.author()))
             })
             .map_err(|error| {
                 ProtectedImportRejection::from_error(
@@ -386,26 +410,48 @@ impl Secrets {
             })?;
         let created_at = clock::point_now().map_err(ProtectedImportRejection::preparation)?;
         let prepared = archive
-            .prepare_protected(&observed, &signer, created_at, protection, previous_receipt)
+            .prepare_protected(&observed, author, created_at, protection, previous_receipt)
             .map_err(ProtectedImportRejection::preparation)?;
         let receipt = prepared.receipt();
-        self.storage()
-            .with_store(|pile, signer, runtime| {
-                let collection = self.storage.open_secrets_collection(
-                    pile,
-                    signer.verifying_key(),
-                    runtime,
-                    true,
-                )?;
-                let mut report = prepared.publish(pile, signer, collection)?;
+        self.storage
+            .with_authored(|writer, runtime| {
+                let key = writer.key();
+                let explicit = self.storage.collection_handle(secrets::DEFAULT_SCOPE_ID)?;
+                if let Some(handle) = explicit {
+                    let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
+                    let source = triblespace::core::collection::Collection::<
+                        triblespace::core::blob::encodings::simplearchive::SimpleArchive,
+                    >::open(&reader, handle)?;
+                    super::onepassword::preflight_protected_write(&reader, source, key)?;
+                } else if matches!(key, NodeKey::Keyed(_)) {
+                    anyhow::bail!(
+                        "keyed protected import requires an explicit keyed Secrets collection"
+                    );
+                }
+                let collection = match key {
+                    NodeKey::Legacy(signer) => self.storage.open_secrets_collection(
+                        writer.store(),
+                        signer.verifying_key(),
+                        runtime,
+                        true,
+                    )?,
+                    NodeKey::Keyed(_) => {
+                        self.storage
+                            .open_secrets_read_as(writer.store(), &key.id(), runtime)?
+                    }
+                };
+                if explicit.is_none() && matches!(key, NodeKey::Legacy(_)) {
+                    let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
+                    super::onepassword::preflight_protected_write(
+                        &reader,
+                        collection.source(),
+                        key,
+                    )?;
+                }
+                let mut report = prepared.publish_authored(writer, collection)?;
                 if !report.reused {
-                    report.view_maintenance_pending = runtime
-                        .block_on(crate::storage::ensure_downstream(
-                            pile,
-                            collection.source(),
-                            signer,
-                        ))
-                        .is_err();
+                    report.view_maintenance_pending =
+                        writer.ensure_downstream(collection.source()).is_err();
                 }
                 Ok(report)
             })

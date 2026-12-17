@@ -3,12 +3,154 @@
 use super::*;
 use crate::secrets::protected::{self, Protection, Purpose};
 use crate::secrets::{BytesHandle, SealedVersion};
+use crate::storage::{AcquiringReader, Author, Authored, NodeKey};
+use triblespace::core::capability::keyed::Principal;
+use triblespace::core::collection::covered::CoveredSnapshot;
+use triblespace::core::collection::{KeyedCommit, KeyedCommitStoreExt};
+use triblespace::core::repo::{KeyedCommitRead, KeyedProofRead};
+use triblespace::core::signing::SigningPublicKey;
+
+/// Frozen reader capabilities required for protected 1Password import
+/// observation and receipt verification across legacy and keyed collections.
+pub trait ProtectedImportReader: StoreRead + KeyedProofRead {
+    fn protected_keyed_commits(&self, collection: CollectionHandle) -> Result<Vec<KeyedCommit>>;
+}
+
+impl<S> ProtectedImportReader for AcquiringReader<S>
+where
+    Self: StoreRead + KeyedProofRead + Clone,
+    S: KeyedCommitRead,
+{
+    fn protected_keyed_commits(&self, collection: CollectionHandle) -> Result<Vec<KeyedCommit>> {
+        self.clone()
+            .into_frozen()
+            .keyed_commits(collection)
+            .map_err(|error| anyhow!("protected import: read keyed commits: {error:?}"))
+    }
+}
+
+impl<S> ProtectedImportReader for CoveredSnapshot<S>
+where
+    Self: StoreRead + KeyedProofRead,
+    S: KeyedCommitRead,
+{
+    fn protected_keyed_commits(&self, collection: CollectionHandle) -> Result<Vec<KeyedCommit>> {
+        KeyedCommitRead::keyed_commits(self, collection)
+            .map_err(|error| anyhow!("protected import: read keyed commits: {error:?}"))
+    }
+}
+
+#[derive(Debug)]
+enum OwnKeyGetError<Inner, Conv> {
+    Inner(Inner),
+    Convert(Conv),
+}
+
+impl<Inner: std::fmt::Display, Conv: std::fmt::Display> std::fmt::Display
+    for OwnKeyGetError<Inner, Conv>
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Inner(error) => error.fmt(f),
+            Self::Convert(error) => error.fmt(f),
+        }
+    }
+}
+
+impl<Inner, Conv> std::error::Error for OwnKeyGetError<Inner, Conv>
+where
+    Inner: std::error::Error + 'static,
+    Conv: std::error::Error + 'static,
+{
+}
+
+struct ReadWithOwnKey<'a, R> {
+    inner: &'a R,
+    principal: Principal,
+    public: &'a Blob<SigningPublicKey>,
+}
+
+impl<R: BlobStoreGet> BlobStoreGet for ReadWithOwnKey<'_, R> {
+    type GetError<E: std::error::Error + Send + Sync + 'static> = OwnKeyGetError<R::GetError<E>, E>;
+
+    fn get<T, S>(
+        &self,
+        handle: Inline<inlineencodings::Handle<S>>,
+    ) -> std::result::Result<T, Self::GetError<<T as TryFromBlob<S>>::Error>>
+    where
+        S: BlobEncoding + 'static,
+        T: TryFromBlob<S>,
+        inlineencodings::Handle<S>: InlineEncoding,
+    {
+        if std::any::TypeId::of::<S>() == std::any::TypeId::of::<SigningPublicKey>()
+            && handle.raw == self.principal.raw
+        {
+            return T::try_from_blob(Blob::<S>::new(self.public.bytes.clone()))
+                .map_err(OwnKeyGetError::Convert);
+        }
+        self.inner.get(handle).map_err(OwnKeyGetError::Inner)
+    }
+}
+
+impl<R: KeyedProofRead> KeyedProofRead for ReadWithOwnKey<'_, R> {
+    type KeyedProofsError = R::KeyedProofsError;
+
+    fn keyed_proofs(
+        &self,
+        resource: triblespace::core::capability::CapabilityResource,
+    ) -> std::result::Result<
+        Vec<triblespace::core::capability::keyed::KeyedCapabilityProof>,
+        Self::KeyedProofsError,
+    > {
+        self.inner.keyed_proofs(resource)
+    }
+
+    fn keyed_proof_resources(
+        &self,
+    ) -> std::result::Result<
+        Vec<triblespace::core::capability::CapabilityResource>,
+        Self::KeyedProofsError,
+    > {
+        self.inner.keyed_proof_resources()
+    }
+}
+
+/// Check exact WRITE admission on `collection` against a frozen reader without
+/// mutating the store, covering both legacy Ed25519 (including standalone
+/// ambient Secrets routes where `open_secrets_collection` does not enforce
+/// WRITE) and keyed ML-DSA-44 writers (resolving a delegated writer's own
+/// public key blob in memory so retries and refused imports append zero bytes).
+pub(crate) fn preflight_protected_write<R: StoreRead + KeyedProofRead>(
+    reader: &R,
+    collection: Collection<SimpleArchive>,
+    key: &NodeKey,
+) -> Result<()> {
+    match key {
+        NodeKey::Legacy(signer) => {
+            if !collection.writer_is_admitted_acquiring(reader, signer.verifying_key())? {
+                bail!(
+                    "protected import: durable signer is not admitted to WRITE Secrets collection {}",
+                    hex::encode(collection.handle().raw)
+                );
+            }
+            Ok(())
+        }
+        NodeKey::Keyed(node) => {
+            let with_key = ReadWithOwnKey {
+                inner: reader,
+                principal: node.handle(),
+                public: node.public_key(),
+            };
+            crate::storage::decide_keyed_write_for(&with_key, collection, node.handle())
+        }
+    }
+}
 
 /// Ciphertext-only publication prepared outside a live store lease. No retained
 /// password or plaintext. An explicit verified retry contains no publication.
 pub struct PreparedProtectedImport {
     collection: CollectionHandle,
-    author: ed25519_dalek::VerifyingKey,
+    author: Author,
     fragment: Option<Fragment>,
     report: ImportReport,
 }
@@ -31,15 +173,18 @@ impl PreparedProtectedImport {
         self.report.receipt
     }
 
-    /// Publish once. This is not a transaction across replicas: independent NEW
-    /// imports may intentionally produce independent protected copies.
+    /// Publish once with an unswitched legacy signer. This is not a transaction
+    /// across replicas: independent NEW imports may intentionally produce
+    /// independent protected copies.
     pub fn publish<S: CollectionStoreExt>(
         self,
         store: &mut S,
         signer: &SigningKey,
         collection: SecretsCollection,
     ) -> Result<ImportReport> {
-        if collection.handle() != self.collection || signer.verifying_key() != self.author {
+        if collection.handle() != self.collection
+            || Author::Legacy(signer.verifying_key()) != self.author
+        {
             bail!("protected import: publication binding changed; nothing published");
         }
         if let Some(fragment) = self.fragment {
@@ -51,6 +196,31 @@ impl PreparedProtectedImport {
         }
         Ok(self.report)
     }
+
+    /// Publish once through the active node writer (legacy Ed25519 or keyed
+    /// ML-DSA-44). Refuses without publishing if either the destination
+    /// collection or the active author changed after preparation.
+    pub fn publish_authored<S>(
+        self,
+        writer: &mut Authored<'_, S>,
+        collection: SecretsCollection,
+    ) -> Result<ImportReport>
+    where
+        S: Store + KeyedCommitStoreExt,
+        S::Snapshot: KeyedProofRead,
+    {
+        if collection.handle() != self.collection || writer.author() != self.author {
+            bail!("protected import: publication binding changed; nothing published");
+        }
+        if let Some(fragment) = self.fragment {
+            writer.commit(collection.source(), fragment).map_err(|_| {
+                ProtectedImportPublicationError {
+                    receipt: self.report.receipt,
+                }
+            })?;
+        }
+        Ok(self.report)
+    }
 }
 
 impl OnePasswordArchive<'_> {
@@ -59,19 +229,18 @@ impl OnePasswordArchive<'_> {
     /// No content-equality hint is public: callers retain the returned opaque
     /// receipt ID when they want idempotent retry. All KDF/encryption/decryption
     /// work uses this detached snapshot, outside the live store lease.
-    pub fn prepare_protected<R: StoreRead>(
+    pub fn prepare_protected<R: ProtectedImportReader>(
         &self,
         observed: &SecretsSnapshot<R>,
-        signer: &SigningKey,
+        author: Author,
         created_at: super::super::IntervalValue,
         protection: Protection<'_>,
         previous_receipt: Option<Id>,
     ) -> Result<PreparedProtectedImport> {
-        let author = signer.verifying_key();
         let collection = observed.collection();
         if let Some(receipt) = previous_receipt {
             let report = self
-                .verify_protected_receipt(observed, signer, receipt, protection.password)
+                .verify_protected_receipt(observed, author, receipt, protection.password)
                 .map_err(|error| {
                     ProtectedImportRejection::from_error(
                         ProtectedImportStage::ReceiptVerification,
@@ -205,34 +374,53 @@ impl OnePasswordArchive<'_> {
         })
     }
 
-    fn verify_protected_receipt<R: StoreRead>(
+    fn verify_protected_receipt<R: ProtectedImportReader>(
         &self,
         observed: &SecretsSnapshot<R>,
-        signer: &SigningKey,
+        author: Author,
         receipt: Id,
         password: &[u8],
     ) -> Result<ImportReport> {
         let reader = observed.store_snapshot();
         let source = Collection::<SimpleArchive>::open(reader, observed.collection())?;
-        if !source.writer_is_admitted_acquiring(reader, signer.verifying_key())? {
-            bail!("protected import: importer is not admitted");
-        }
+        let keyed_commits = match author {
+            Author::Legacy(verifying_key) => {
+                if !source.writer_is_admitted_acquiring(reader, verifying_key)? {
+                    bail!("protected import: importer is not admitted");
+                }
+                Vec::new()
+            }
+            Author::Keyed(principal) => {
+                crate::storage::decide_keyed_write_for(reader, source, principal)
+                    .map_err(|_| anyhow!("protected import: importer is not admitted"))?;
+                reader.protected_keyed_commits(observed.collection())?
+            }
+        };
         // Query the source's actual admitted foundations (including missing
         // ones), not merely the materialized view's resident subset. Selected
         // missing evidence must not silently turn into a new import.
         for member in source.admitted(reader)?.members() {
-            let selectors = BTreeSet::from([CollectionRecordSelector::CommitMember(
-                observed.collection(),
-                member.transmute(),
-            )]);
-            let signed = reader
-                .select_records(&selectors)?
-                .into_iter()
-                .any(|record| {
-                    matches!(record, CollectionRecord::Commit(commit)
-                    if commit.public_key().raw == signer.verifying_key().to_bytes()
-                        && commit.verify_strict().is_ok())
-                });
+            let signed = match author {
+                Author::Legacy(verifying_key) => {
+                    let selectors = BTreeSet::from([CollectionRecordSelector::CommitMember(
+                        observed.collection(),
+                        member.transmute(),
+                    )]);
+                    reader
+                        .select_records(&selectors)?
+                        .into_iter()
+                        .any(|record| {
+                            matches!(record, CollectionRecord::Commit(commit)
+                            if commit.public_key().raw == verifying_key.to_bytes()
+                                && commit.verify_strict().is_ok())
+                        })
+                }
+                Author::Keyed(principal) => keyed_commits.iter().any(|commit| {
+                    commit.data() == member.transmute()
+                        && commit.public_key() == principal
+                        && commit.verify(reader).is_ok()
+                }),
+            };
             if !signed {
                 continue;
             }
@@ -512,7 +700,13 @@ mod tests {
         let observed =
             super::super::super::storage::snapshot(store.snapshot().unwrap(), collection).unwrap();
         let prepared = archive
-            .prepare_protected(&observed, &signer, at(), protection(), None)
+            .prepare_protected(
+                &observed,
+                Author::Legacy(signer.verifying_key()),
+                at(),
+                protection(),
+                None,
+            )
             .unwrap();
         let expected = prepared.receipt();
         let mut store = LostCommitAck {
@@ -533,7 +727,13 @@ mod tests {
             super::super::super::storage::snapshot(store.inner.snapshot().unwrap(), collection)
                 .unwrap();
         let retry = archive
-            .prepare_protected(&observed, &signer, at(), protection(), Some(retained))
+            .prepare_protected(
+                &observed,
+                Author::Legacy(signer.verifying_key()),
+                at(),
+                protection(),
+                Some(retained),
+            )
             .unwrap()
             .publish(&mut store, &signer, collection)
             .unwrap();
@@ -549,7 +749,13 @@ mod tests {
         let before =
             super::super::super::storage::snapshot(store.snapshot().unwrap(), collection).unwrap();
         let prepared = archive
-            .prepare_protected(&before, &signer, at(), protection(), None)
+            .prepare_protected(
+                &before,
+                Author::Legacy(signer.verifying_key()),
+                at(),
+                protection(),
+                None,
+            )
             .unwrap();
         assert_eq!(
             super::super::super::storage::snapshot(store.snapshot().unwrap(), collection)
@@ -635,7 +841,13 @@ mod tests {
         }
         let blob_count = after.store_snapshot().blobs().count();
         let retry = archive
-            .prepare_protected(&after, &signer, at(), protection(), Some(first.receipt))
+            .prepare_protected(
+                &after,
+                Author::Legacy(signer.verifying_key()),
+                at(),
+                protection(),
+                Some(first.receipt),
+            )
             .unwrap()
             .publish(&mut store, &signer, collection)
             .unwrap();
@@ -651,7 +863,7 @@ mod tests {
         assert!(archive
             .prepare_protected(
                 &after,
-                &signer,
+                Author::Legacy(signer.verifying_key()),
                 at(),
                 Protection {
                     password: b"wrong",
@@ -677,14 +889,20 @@ mod tests {
         assert!(archive
             .prepare_protected(
                 &observed,
-                &signer,
+                Author::Legacy(signer.verifying_key()),
                 at(),
                 protection(),
                 Some(ordinary.receipt)
             )
             .is_err());
         let protected = archive
-            .prepare_protected(&observed, &signer, at(), protection(), None)
+            .prepare_protected(
+                &observed,
+                Author::Legacy(signer.verifying_key()),
+                at(),
+                protection(),
+                None,
+            )
             .unwrap()
             .publish(&mut store, &signer, collection)
             .unwrap();
@@ -698,14 +916,20 @@ mod tests {
         assert!(archive
             .prepare_protected(
                 &observed,
-                &foreign,
+                Author::Legacy(foreign.verifying_key()),
                 at(),
                 protection(),
                 Some(protected.receipt)
             )
             .is_err());
         assert!(archive
-            .prepare_protected(&observed, &signer, at(), protection(), Some(genid().id))
+            .prepare_protected(
+                &observed,
+                Author::Legacy(signer.verifying_key()),
+                at(),
+                protection(),
+                Some(genid().id),
+            )
             .is_err());
         let changed = super::super::tests::zip(&[
             ("export.attributes", br#"{"version":3}"#),
@@ -715,7 +939,7 @@ mod tests {
         assert!(changed
             .prepare_protected(
                 &observed,
-                &signer,
+                Author::Legacy(signer.verifying_key()),
                 at(),
                 protection(),
                 Some(protected.receipt)
@@ -746,7 +970,7 @@ mod tests {
         };
         let result = archive.prepare_protected(
             &observed,
-            &signer,
+            Author::Legacy(signer.verifying_key()),
             at(),
             Protection {
                 password: PASSWORD,
@@ -791,7 +1015,7 @@ mod tests {
         let error = archive
             .prepare_protected(
                 &observed,
-                &signer,
+                Author::Legacy(signer.verifying_key()),
                 at(),
                 Protection {
                     password: PASSWORD,
@@ -826,7 +1050,13 @@ mod tests {
         let observed =
             super::super::super::storage::snapshot(store.snapshot().unwrap(), collection).unwrap();
         let prepared = archive
-            .prepare_protected(&observed, &signer, at(), protection(), None)
+            .prepare_protected(
+                &observed,
+                Author::Legacy(signer.verifying_key()),
+                at(),
+                protection(),
+                None,
+            )
             .unwrap();
         let receipt = prepared.receipt();
         // Publish the exact facts, but omit all encrypted dependencies. Missing
@@ -843,7 +1073,13 @@ mod tests {
         let observed =
             super::super::super::storage::snapshot(store.snapshot().unwrap(), collection).unwrap();
         assert!(archive
-            .prepare_protected(&observed, &signer, at(), protection(), Some(receipt))
+            .prepare_protected(
+                &observed,
+                Author::Legacy(signer.verifying_key()),
+                at(),
+                protection(),
+                Some(receipt),
+            )
             .is_err());
         assert_eq!(observed.support().len(), 1);
     }
@@ -856,7 +1092,13 @@ mod tests {
         let observed =
             super::super::super::storage::snapshot(store.snapshot().unwrap(), collection).unwrap();
         let prepared = archive
-            .prepare_protected(&observed, &signer, at(), protection(), None)
+            .prepare_protected(
+                &observed,
+                Author::Legacy(signer.verifying_key()),
+                at(),
+                protection(),
+                None,
+            )
             .unwrap();
         let receipt = prepared.receipt();
         let mut fragment = prepared.fragment.unwrap();
@@ -871,7 +1113,13 @@ mod tests {
         let observed =
             super::super::super::storage::snapshot(store.snapshot().unwrap(), collection).unwrap();
         assert!(archive
-            .prepare_protected(&observed, &signer, at(), protection(), Some(receipt))
+            .prepare_protected(
+                &observed,
+                Author::Legacy(signer.verifying_key()),
+                at(),
+                protection(),
+                Some(receipt),
+            )
             .is_err());
         // All bytes already existed; a genuine complete owner publication is
         // precisely the missing provenance, not an alternate decryption route.
@@ -882,7 +1130,13 @@ mod tests {
         let observed =
             super::super::super::storage::snapshot(store.snapshot().unwrap(), collection).unwrap();
         assert!(archive
-            .prepare_protected(&observed, &signer, at(), protection(), Some(receipt))
+            .prepare_protected(
+                &observed,
+                Author::Legacy(signer.verifying_key()),
+                at(),
+                protection(),
+                Some(receipt),
+            )
             .is_ok());
     }
 
@@ -894,7 +1148,13 @@ mod tests {
         let observed =
             super::super::super::storage::snapshot(store.snapshot().unwrap(), collection).unwrap();
         let prepared = archive
-            .prepare_protected(&observed, &signer, at(), protection(), None)
+            .prepare_protected(
+                &observed,
+                Author::Legacy(signer.verifying_key()),
+                at(),
+                protection(),
+                None,
+            )
             .unwrap();
         let receipt = prepared.receipt();
         let (id, body) = prepared.report.item_bodies[0];
@@ -937,7 +1197,13 @@ mod tests {
         let observed =
             super::super::super::storage::snapshot(store.snapshot().unwrap(), collection).unwrap();
         assert!(archive
-            .prepare_protected(&observed, &signer, at(), protection(), Some(receipt))
+            .prepare_protected(
+                &observed,
+                Author::Legacy(signer.verifying_key()),
+                at(),
+                protection(),
+                Some(receipt),
+            )
             .is_err());
         assert_eq!(observed.support().len(), 1);
         // Recover the exact missing dependency, not a replacement import.
@@ -960,7 +1226,13 @@ mod tests {
         let observed =
             super::super::super::storage::snapshot(store.snapshot().unwrap(), collection).unwrap();
         let retry = archive
-            .prepare_protected(&observed, &signer, at(), protection(), Some(receipt))
+            .prepare_protected(
+                &observed,
+                Author::Legacy(signer.verifying_key()),
+                at(),
+                protection(),
+                Some(receipt),
+            )
             .unwrap()
             .publish(&mut store, &signer, collection)
             .unwrap();
@@ -972,5 +1244,478 @@ mod tests {
                 .support(),
             observed.support()
         );
+    }
+
+    #[test]
+    fn typed_protected_import_round_trips_retries_and_refuses_unauthorized_writer() -> Result<()> {
+        use crate::secrets::Secrets;
+        use crate::storage::{Author, Storage};
+        use anyhow::Context;
+        use std::sync::Arc;
+        use triblespace::core::{
+            repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44, signing_key_file,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("protected-import.pile");
+        std::fs::File::create(&path)?;
+        let key = dir.path().join("self.key");
+        let other = dir.path().join("other.key");
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        signing_key_file::init_typed(&other, SCHEME_ML_DSA_44)?;
+
+        let bootstrap = Storage::shared_local(path.clone(), Some(key.clone()));
+        let scope = crate::secrets::DEFAULT_SCOPE_ID;
+        let root = bootstrap.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            Ok(bootstrap
+                .open_collection_write_as(writer.store(), scope, &node, runtime)?
+                .handle())
+        })?;
+        let storage = bootstrap.with_collections([(scope, root)].into());
+        let operations = Secrets::with_storage(storage.clone());
+        let bytes = super::super::tests::fixture();
+        let limits = ImportLimits::default();
+
+        // Unauthorized ML-DSA-44 key fails at DestinationObservation before any
+        // KDF/device-seal work and appends zero bytes to the pile.
+        let before_denied = std::fs::read(&path)?;
+        let denied_calls = std::cell::Cell::new(0);
+        let denied_seal = |_: &[u8]| {
+            denied_calls.set(denied_calls.get() + 1);
+            Ok(vec![9, 9, 9])
+        };
+        let denied_ops = Secrets::with_storage(
+            Storage::new(path.clone(), Some(other.clone()))
+                .with_collections([(scope, root)].into()),
+        );
+        let denied_err = denied_ops
+            .import_1password_protected(
+                &bytes,
+                limits,
+                Protection {
+                    password: PASSWORD,
+                    device: Some(protected::DeviceProtection {
+                        key_id: b"synthetic-device",
+                        seal: &denied_seal,
+                    }),
+                },
+                None,
+            )
+            .unwrap_err();
+        let denied_rej = denied_err
+            .downcast_ref::<ProtectedImportRejection>()
+            .expect("denied import must produce ProtectedImportRejection");
+        assert_eq!(
+            denied_rej.stage,
+            ProtectedImportStage::DestinationObservation
+        );
+        assert_eq!(denied_rej.code, ProtectedImportCode::DestinationUnavailable);
+        assert_eq!(
+            denied_calls.get(),
+            0,
+            "denied writer must never run device seal"
+        );
+        assert_eq!(std::fs::read(&path)?, before_denied);
+
+        // Authorized typed-only ML-DSA-44 writer imports with device seal re-entering
+        // the shared owner (proving the store lease is released during preparation).
+        let calls = std::cell::Cell::new(0);
+        let seal = |_: &[u8]| {
+            operations.list()?;
+            calls.set(calls.get() + 1);
+            Ok(vec![1, 2, 3])
+        };
+        let first = operations.import_1password_protected(
+            &bytes,
+            limits,
+            Protection {
+                password: PASSWORD,
+                device: Some(protected::DeviceProtection {
+                    key_id: b"synthetic-device",
+                    seal: &seal,
+                }),
+            },
+            None,
+        )?;
+        assert_eq!(calls.get(), 4);
+        assert!(!first.reused);
+        assert!(!first.view_maintenance_pending);
+        assert!(first.delivery_resources.is_empty());
+
+        // Exact retry succeeds with reused == true and appends zero bytes to the pile.
+        let before_retry = std::fs::read(&path)?;
+        let retry = operations.import_1password_protected(
+            &bytes,
+            limits,
+            protection(),
+            Some(first.receipt),
+        )?;
+        assert!(retry.reused);
+        assert_eq!(retry.receipt, first.receipt);
+        assert_eq!(retry.archive, first.archive);
+        assert_eq!(retry.item_bodies, first.item_bodies);
+        assert_eq!(retry.counts, first.counts);
+        assert_eq!(std::fs::read(&path)?, before_retry);
+
+        // Wrong-password retry is rejected at ReceiptVerification with zero bytes appended.
+        let wrong_err = operations
+            .import_1password_protected(
+                &bytes,
+                limits,
+                Protection {
+                    password: b"wrong-password",
+                    device: None,
+                },
+                Some(first.receipt),
+            )
+            .unwrap_err();
+        let wrong_rej = wrong_err
+            .downcast_ref::<ProtectedImportRejection>()
+            .expect("wrong password retry must produce ProtectedImportRejection");
+        assert_eq!(wrong_rej.stage, ProtectedImportStage::ReceiptVerification);
+        assert_eq!(wrong_rej.code, ProtectedImportCode::ReceiptRejected);
+        assert_eq!(std::fs::read(&path)?, before_retry);
+
+        // Verify password-only unlock (zero delivery key), no node wraps, and
+        // active ML-DSA-44 commit attribution (zero legacy commits).
+        let unlocked = Secrets::with_storage(
+            storage
+                .clone()
+                .with_protected_access(Arc::new(|request| request.unlock_password(PASSWORD))),
+        );
+        assert_eq!(&*unlocked.get(first.archive)?, bytes.as_slice());
+
+        storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let collection = storage.open_secrets_read_as(writer.store(), &node, runtime)?;
+            let observed = writer.observe_secrets(collection, runtime)?;
+            let facts = observed.facts().context("maintained Secrets facts")?;
+            for id in [first.archive, first.receipt]
+                .into_iter()
+                .chain(first.item_versions.iter().copied())
+            {
+                assert!(super::super::super::wrap_recipients(facts, id).is_empty());
+            }
+            let snapshot = writer.store().snapshot()?;
+            let keyed = snapshot.keyed_commits(root)?;
+            assert_eq!(keyed.len(), 1);
+            assert_eq!(Author::Keyed(keyed[0].public_key()), writer.author());
+            let legacy_commits = snapshot
+                .records()?
+                .filter(|record| matches!(record, Ok(CollectionRecord::Commit(c)) if c.collection() == root))
+                .count();
+            assert_eq!(legacy_commits, 0);
+            Ok(())
+        })?;
+        storage.close()?;
+
+        // Switched node (with retained self.ed25519.key beside self.key) and
+        // standalone legacy WRITE check on explicit routes:
+        let legacy_key = dir.path().join("legacy.key");
+        let legacy_signer = crate::storage::initialize_signer(&path, Some(&legacy_key))?;
+        let legacy_root = {
+            let (mut pile, _) = crate::storage::open_pile_signed(&path, Some(&legacy_key))?;
+            let col =
+                crate::storage::open_secrets_collection(&mut pile, legacy_signer.verifying_key())?;
+            pile.close()?;
+            col.handle()
+        };
+        let other_legacy_key = dir.path().join("other-legacy.key");
+        crate::storage::initialize_signer(&path, Some(&other_legacy_key))?;
+        let legacy_denied_calls = std::cell::Cell::new(0);
+        let legacy_denied_seal = |_: &[u8]| {
+            legacy_denied_calls.set(legacy_denied_calls.get() + 1);
+            Ok(vec![5, 5, 5])
+        };
+        let legacy_denied_ops = Secrets::with_storage(
+            Storage::new(path.clone(), Some(other_legacy_key))
+                .with_collections([(scope, legacy_root)].into()),
+        );
+        let legacy_denied_err = legacy_denied_ops
+            .import_1password_protected(
+                &bytes,
+                limits,
+                Protection {
+                    password: PASSWORD,
+                    device: Some(protected::DeviceProtection {
+                        key_id: b"synthetic-device",
+                        seal: &legacy_denied_seal,
+                    }),
+                },
+                None,
+            )
+            .unwrap_err();
+        let legacy_denied_rej = legacy_denied_err
+            .downcast_ref::<ProtectedImportRejection>()
+            .expect("denied legacy import must produce ProtectedImportRejection");
+        assert_eq!(
+            legacy_denied_rej.stage,
+            ProtectedImportStage::DestinationObservation
+        );
+        assert_eq!(
+            legacy_denied_rej.code,
+            ProtectedImportCode::DestinationUnavailable
+        );
+        assert_eq!(legacy_denied_calls.get(), 0);
+
+        // Retain `legacy_key` as `self.ed25519.key` beside `self.key`: switched
+        // node refuses legacy `legacy_root` and verifies its own keyed receipt on `root`.
+        std::fs::rename(
+            &legacy_key,
+            key.with_file_name(signing_key_file::switch::RETIRED_NAME),
+        )?;
+        let switched_legacy_ops = Secrets::with_storage(
+            Storage::new(path.clone(), Some(key.clone()))
+                .with_collections([(scope, legacy_root)].into()),
+        );
+        let switched_legacy_err = switched_legacy_ops
+            .import_1password_protected(&bytes, limits, protection(), None)
+            .unwrap_err();
+        let switched_legacy_rej = switched_legacy_err
+            .downcast_ref::<ProtectedImportRejection>()
+            .expect("switched node targeting legacy Secrets must reject");
+        assert_eq!(
+            switched_legacy_rej.stage,
+            ProtectedImportStage::DestinationObservation
+        );
+        assert_eq!(
+            switched_legacy_rej.code,
+            ProtectedImportCode::DestinationUnavailable
+        );
+
+        let switched_storage =
+            Storage::shared_local(path.clone(), Some(key)).with_collections([(scope, root)].into());
+        let switched_ops = Secrets::with_storage(switched_storage.clone());
+        let switched_retry = switched_ops.import_1password_protected(
+            &bytes,
+            limits,
+            protection(),
+            Some(first.receipt),
+        )?;
+        assert!(switched_retry.reused);
+        assert_eq!(switched_retry.receipt, first.receipt);
+        switched_storage.close()
+    }
+
+    #[test]
+    fn typed_protected_import_enforces_binding_pre_maintenance_retry_and_tamper_checks(
+    ) -> Result<()> {
+        use crate::storage::KeyedNode;
+        use triblespace::core::blob::Bytes;
+        use triblespace::core::capability::capability_action;
+        use triblespace::core::collection::descriptor::named_with_policies;
+        use triblespace::core::collection::successor::quorum_binding;
+        use triblespace::core::collection::{
+            empty_metadata_handle, KeyedCommit, ACTION_READ, ACTION_WRITE,
+        };
+        use triblespace::core::repo::KeyedCommitStore;
+        use triblespace::core::signing::{Signer, SigningSignature};
+
+        let signer_a = Signer::ml_dsa_44_from_seed(&[1u8; 32])?;
+        let signer_b = Signer::ml_dsa_44_from_seed(&[2u8; 32])?;
+        let node_a = NodeKey::Keyed(KeyedNode::new(signer_a, None)?);
+        let node_b = NodeKey::Keyed(KeyedNode::new(signer_b, None)?);
+        let pub_a = match &node_a {
+            NodeKey::Keyed(node) => node.public_key().clone(),
+            _ => unreachable!(),
+        };
+        let pub_b = match &node_b {
+            NodeKey::Keyed(node) => node.public_key().clone(),
+            _ => unreachable!(),
+        };
+
+        let mut store = MemoryRepo::default();
+        let make_collection = |store: &mut MemoryRepo, label: &str| -> Result<SecretsCollection> {
+            let read_def = entity! { capability_action: ACTION_READ };
+            let write_def = entity! { capability_action: ACTION_WRITE };
+            let read = quorum_binding(read_def, [pub_a.clone(), pub_b.clone()], 1)?;
+            let write = quorum_binding(write_def, [pub_a.clone(), pub_b.clone()], 1)?;
+            let descriptor = named_with_policies::<SimpleArchive>(label, read + write);
+            let source = store
+                .register_collection::<SimpleArchive>(descriptor)
+                .map_err(|error| anyhow!("register keyed collection: {error:?}"))?;
+            SecretsCollection::from_source(store, source)
+        };
+        let collection = make_collection(&mut store, "typed protected fixture 1")?;
+        let other_collection = make_collection(&mut store, "typed protected fixture 2")?;
+
+        let bytes = super::super::tests::fixture();
+        let archive = OnePasswordArchive::parse(&bytes, ImportLimits::default())?;
+
+        // 1. Binding enforcement: changing either author or collection after
+        // preparation refuses before committing anything.
+        let initial = super::super::super::storage::snapshot(store.snapshot()?, collection)?;
+        let prepared_wrong_author =
+            archive.prepare_protected(&initial, node_a.author(), at(), protection(), None)?;
+        {
+            let mut writer_b = Authored::new(&mut store, &node_b);
+            let err = prepared_wrong_author
+                .publish_authored(&mut writer_b, collection)
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("publication binding changed"),
+                "{err:#}"
+            );
+        }
+        let prepared_wrong_collection =
+            archive.prepare_protected(&initial, node_a.author(), at(), protection(), None)?;
+        {
+            let mut writer_a = Authored::new(&mut store, &node_a);
+            let err = prepared_wrong_collection
+                .publish_authored(&mut writer_a, other_collection)
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("publication binding changed"),
+                "{err:#}"
+            );
+        }
+        assert!(store
+            .snapshot()?
+            .keyed_commits(collection.handle())?
+            .is_empty());
+        assert!(store
+            .snapshot()?
+            .keyed_commits(other_collection.handle())?
+            .is_empty());
+
+        // 2. Publish with node_a WITHOUT running downstream view maintenance:
+        // observed.facts() is None, yet exact retry STILL succeeds with zero
+        // new commits or blobs, and foreign admitted author node_b is refused.
+        let prepared =
+            archive.prepare_protected(&initial, node_a.author(), at(), protection(), None)?;
+        let first = {
+            let mut writer_a = Authored::new(&mut store, &node_a);
+            prepared.publish_authored(&mut writer_a, collection)?
+        };
+        assert!(!first.reused);
+        assert!(first.delivery_resources.is_empty());
+
+        let pre_maint = super::super::super::storage::snapshot(store.snapshot()?, collection)?;
+        assert_eq!(pre_maint.support().len(), 0, "no view maintenance yet");
+        assert_eq!(pre_maint.lag().rank9, 1, "one unmaintained foundation");
+        let commits_before = pre_maint
+            .store_snapshot()
+            .keyed_commits(collection.handle())?
+            .len();
+        assert_eq!(commits_before, 1);
+
+        // Foreign admitted ML-DSA-44 author cannot verify node_a's receipt.
+        assert!(archive
+            .prepare_protected(
+                &pre_maint,
+                node_b.author(),
+                at(),
+                protection(),
+                Some(first.receipt),
+            )
+            .is_err());
+
+        // Unrelated annotations on receipt committed by admitted node_b do not
+        // poison node_a's verified retry.
+        {
+            let annotation = entity! { ExclusiveId::force_ref(&first.receipt) @
+            protected_envelope: BytesHandle::new([101; 32]), secret_body: BytesHandle::new([102; 32]) };
+            let mut writer_b = Authored::new(&mut store, &node_b);
+            writer_b.commit(collection.source(), annotation)?;
+        }
+        let after_noise = super::super::super::storage::snapshot(store.snapshot()?, collection)?;
+        let retry_blobs = after_noise.store_snapshot().blobs().count();
+        let retry_commits = after_noise
+            .store_snapshot()
+            .keyed_commits(collection.handle())?
+            .len();
+        let retry = {
+            let prepared_retry = archive.prepare_protected(
+                &after_noise,
+                node_a.author(),
+                at(),
+                protection(),
+                Some(first.receipt),
+            )?;
+            let mut writer_a = Authored::new(&mut store, &node_a);
+            prepared_retry.publish_authored(&mut writer_a, collection)?
+        };
+        assert!(retry.reused);
+        assert_eq!(retry.receipt, first.receipt);
+        assert_eq!(retry.archive, first.archive);
+        assert_eq!(retry.item_bodies, first.item_bodies);
+        assert_eq!(store.snapshot()?.blobs().count(), retry_blobs);
+        assert_eq!(
+            store.snapshot()?.keyed_commits(collection.handle())?.len(),
+            retry_commits
+        );
+
+        // 3. Split KeyedCommit publications by node_a cannot satisfy retry.
+        let other_obs =
+            super::super::super::storage::snapshot(store.snapshot()?, other_collection)?;
+        let split_prepared =
+            archive.prepare_protected(&other_obs, node_a.author(), at(), protection(), None)?;
+        let split_receipt = split_prepared.receipt();
+        let mut split_fragment = split_prepared.fragment.unwrap();
+        let marker = entity! { ExclusiveId::force_ref(&split_receipt) @ metadata::tag: KIND_PROTECTED_1PASSWORD_IMPORT };
+        *split_fragment.facts_mut() = split_fragment.facts().difference(marker.facts());
+        {
+            let mut writer_a = Authored::new(&mut store, &node_a);
+            writer_a.commit(other_collection.source(), split_fragment)?;
+            writer_a.commit(other_collection.source(), marker)?;
+        }
+        let after_split =
+            super::super::super::storage::snapshot(store.snapshot()?, other_collection)?;
+        assert!(archive
+            .prepare_protected(
+                &after_split,
+                node_a.author(),
+                at(),
+                protection(),
+                Some(split_receipt),
+            )
+            .is_err());
+
+        // 4. A KeyedCommit carrying a forged/invalid signature blob is rejected.
+        let bad_col = make_collection(&mut store, "typed protected fixture bad sig")?;
+        let bad_obs = super::super::super::storage::snapshot(store.snapshot()?, bad_col)?;
+        let bad_prepared =
+            archive.prepare_protected(&bad_obs, node_a.author(), at(), protection(), None)?;
+        let bad_receipt = bad_prepared.receipt();
+        let bad_fragment = bad_prepared.fragment.unwrap();
+        let (_, facts, _, mut blobs) = bad_fragment.into_parts();
+        let blob_snap = blobs.snapshot()?;
+        for info in blob_snap.blobs() {
+            let handle = info?.handle;
+            let raw: Blob<blobencodings::UnknownBlob> = blob_snap.get(handle)?;
+            store.put::<blobencodings::UnknownBlob, _>(raw)?;
+        }
+        let data_handle = store.put::<SimpleArchive, _>(facts)?;
+        let raw_signer_a = match &node_a {
+            NodeKey::Keyed(node) => node.signer(),
+            _ => unreachable!(),
+        };
+        let (valid_record, pub_blob, _) = KeyedCommit::sign(
+            raw_signer_a,
+            bad_col.handle(),
+            data_handle.transmute(),
+            empty_metadata_handle(),
+        )?;
+        store.put::<SigningPublicKey, _>(pub_blob)?;
+        let fake_sig = store.put::<SigningSignature, _>(Blob::<SigningSignature>::new(
+            Bytes::from_source(vec![0u8; 2420]),
+        ))?;
+        let mut forged_bytes = valid_record.to_bytes();
+        forged_bytes[160..192].copy_from_slice(&fake_sig.raw);
+        let forged = KeyedCommit::from_bytes_trusted(&forged_bytes)?;
+        store.insert_keyed_commit(&forged)?;
+        let after_forged = super::super::super::storage::snapshot(store.snapshot()?, bad_col)?;
+        assert!(archive
+            .prepare_protected(
+                &after_forged,
+                node_a.author(),
+                at(),
+                protection(),
+                Some(bad_receipt),
+            )
+            .is_err());
+
+        Ok(())
     }
 }

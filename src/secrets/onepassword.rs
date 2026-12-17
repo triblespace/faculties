@@ -23,7 +23,10 @@ use triblespace::prelude::*;
 use zeroize::{Zeroize, Zeroizing};
 
 mod protected_import;
-pub use protected_import::{PreparedProtectedImport, ProtectedImportPublicationError};
+pub(crate) use protected_import::preflight_protected_write;
+pub use protected_import::{
+    PreparedProtectedImport, ProtectedImportPublicationError, ProtectedImportReader,
+};
 mod rejection;
 use rejection::parse_error;
 pub use rejection::{ProtectedImportCode, ProtectedImportRejection, ProtectedImportStage};
