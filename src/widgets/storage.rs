@@ -58,8 +58,7 @@ use crate::schemas::teams::DEFAULT_SCOPE_ID as TEAMS_SCOPE_ID;
 use crate::schemas::wiki::DEFAULT_SCOPE_ID as KNOWLEDGE_SCOPE_ID;
 use crate::secrets::{storage as secret_storage, SecretsSnapshot};
 use crate::storage::{
-    open_secrets_collection_read, AcquiringReader, CollectionRoutes, FactArchive, FacultyStore,
-    Storage,
+    open_secrets_collection_read, AcquiringReader, Authored, CollectionRoutes, FactArchive, Storage,
 };
 
 mod reader;
@@ -1067,7 +1066,8 @@ fn load_inputs_mode(
     partial: bool,
 ) -> Result<LoadedInputs, String> {
     storage
-        .with_store(|store, signer, runtime| {
+        .with_authored(|writer, runtime| {
+            let node = writer.key().id();
             let mut sources = requested.clone();
             let mut unavailable = BTreeSet::new();
             if partial {
@@ -1076,42 +1076,43 @@ fn load_inputs_mode(
                     .ok_or_else(|| anyhow::anyhow!("workspace routes are required"))?;
                 retain_routed_sources(&mut sources, routes);
             }
+            let mut opened = BTreeMap::new();
             for (scope, _) in collection_scopes(&sources) {
-                if let Err(error) =
-                    storage.open_collection_read(store, scope, signer.verifying_key(), runtime)
-                {
-                    if !partial {
-                        return Err(error);
+                match storage.open_collection_read_as(writer.store(), scope, &node, runtime) {
+                    Ok(collection) => {
+                        opened.insert(scope, collection);
                     }
-                    unavailable.extend(remove_scope(&mut sources, scope));
+                    Err(error) => {
+                        if !partial {
+                            return Err(error);
+                        }
+                        unavailable.extend(remove_scope(&mut sources, scope));
+                    }
                 }
             }
-            if sources.contains(&SourceKey::Secrets) {
-                let admission = (|| {
-                    // Secrets READ governs replication. Opening an already
-                    // delivered local envelope keeps Secrets' possession rules.
-                    // The explicit workspace route is still required above.
-                    storage.open_secrets_collection(
-                        store,
-                        signer.verifying_key(),
-                        runtime,
-                        false,
-                    )?;
-                    Ok::<_, anyhow::Error>(())
-                })();
-                if let Err(error) = admission {
-                    if !partial {
-                        return Err(error);
+            let secrets_collection = if sources.contains(&SourceKey::Secrets) {
+                // Secrets READ governs replication. Opening an already
+                // delivered local envelope keeps Secrets' possession rules.
+                // The explicit workspace route is still required above.
+                match storage.open_secrets_read_as(writer.store(), &node, runtime) {
+                    Ok(collection) => Some(collection),
+                    Err(error) => {
+                        if !partial {
+                            return Err(error);
+                        }
+                        sources.remove(&SourceKey::Secrets);
+                        unavailable.insert(SourceKey::Secrets);
+                        None
                     }
-                    sources.remove(&SourceKey::Secrets);
-                    unavailable.insert(SourceKey::Secrets);
                 }
-            }
-            load_inputs_from_store_mode(
-                storage,
-                store,
-                signer,
+            } else {
+                None
+            };
+            load_inputs_from_authored_mode(
+                writer,
                 &sources,
+                &opened,
+                secrets_collection,
                 runtime,
                 partial,
                 unavailable,
@@ -1153,51 +1154,34 @@ fn index_note(label: &str, unread: &Support, facts_unread: &Support) -> Option<S
         .flatten()
 }
 
-fn load_inputs_from_store(
-    storage: &Storage,
-    pile: &mut FacultyStore,
-    signer: &ed25519_dalek::SigningKey,
-    sources: &BTreeSet<SourceKey>,
-    runtime: &std::sync::Arc<tokio::runtime::Runtime>,
-) -> Result<LoadedInputs, String> {
-    load_inputs_from_store_mode(
-        storage,
-        pile,
-        signer,
-        sources,
-        runtime,
-        false,
-        BTreeSet::new(),
-    )
-}
-
-fn load_inputs_from_store_mode(
-    storage: &Storage,
-    pile: &mut FacultyStore,
-    signer: &ed25519_dalek::SigningKey,
+fn load_inputs_from_authored_mode(
+    writer: &mut Authored<'_>,
     requested: &BTreeSet<SourceKey>,
+    opened: &BTreeMap<Id, Collection<triblespace::prelude::blobencodings::SimpleArchive>>,
+    secrets_collection: Option<secret_storage::SecretsCollection>,
     runtime: &std::sync::Arc<tokio::runtime::Runtime>,
     partial: bool,
     unavailable: BTreeSet<SourceKey>,
 ) -> Result<LoadedInputs, String> {
-    let mut prepared = prepare_inputs(pile, requested, partial, unavailable, |pile, scope| {
-        storage.open_collection_local(pile, scope, signer.verifying_key())
-    })?;
+    let mut prepared = prepare_inputs(
+        writer.store(),
+        requested,
+        partial,
+        unavailable,
+        |_pile, scope| {
+            opened
+                .get(&scope)
+                .copied()
+                .ok_or_else(|| anyhow::anyhow!("scope {scope:x} was not opened"))
+        },
+    )?;
 
-    let secrets = if prepared.sources.contains(&SourceKey::Secrets) {
-        let observed = (|| {
-            let collection = storage
-                .open_secrets_collection(pile, signer.verifying_key(), runtime, false)
-                .map_err(|error| format!("open Secrets: {error:#}"))?;
-            let snapshot = runtime
-                .block_on(secret_storage::ensure_and_snapshot(
-                    pile, collection, signer,
-                ))
-                .map_err(|error| format!("observe Secrets: {error:#}"))?;
-            Ok::<_, String>((collection, snapshot))
-        })();
-        match observed {
-            Ok(value) => Some(value),
+    let secrets = if let Some(collection) = secrets_collection {
+        match writer
+            .observe_secrets(collection, runtime)
+            .map_err(|error| format!("observe Secrets: {error:#}"))
+        {
+            Ok(snapshot) => Some((collection, snapshot)),
             Err(error) if !partial => return Err(error),
             Err(_) => {
                 prepared.unavailable.insert(SourceKey::Secrets);
@@ -1211,12 +1195,15 @@ fn load_inputs_from_store_mode(
     // One final native observation serves every admitted dataset and index.
     // Failure of an optional role never causes another view to select again.
     let snapshot = match &secrets {
-        Some((_, secrets)) => secrets.store_snapshot().clone(),
-        None => pile
-            .snapshot()
-            .map_err(|error| format!("freeze viewer observation: {error}"))?,
+        Some((_, secrets)) => WidgetReader::Acquiring(secrets.store_snapshot().clone()),
+        None => WidgetReader::Acquiring(AcquiringReader::new(
+            writer
+                .store()
+                .snapshot()
+                .map_err(|error| format!("freeze viewer observation: {error}"))?,
+            runtime.clone(),
+        )),
     };
-    let snapshot = WidgetReader::Acquiring(AcquiringReader::new(snapshot, runtime.clone()));
     read_inputs(
         snapshot,
         secrets.map(|(collection, _)| collection),
@@ -2431,5 +2418,135 @@ mod tests {
         assert!(error.contains("load durable signing key"), "{error}");
         assert!(!crate::storage::signer_path(&path, None).exists());
         assert_eq!(std::fs::metadata(&path).unwrap().len(), length);
+    }
+
+    #[test]
+    fn typed_storage_state_loads_workspace_datasets_and_secrets_without_legacy_key() {
+        use crate::goals::operations::{AddOptions, Goals};
+        use crate::knowledge::operations::Knowledge;
+        use crate::secrets::Secrets;
+        use faculties_secrets::protected::Protection;
+        use triblespace::core::{signing::SCHEME_ML_DSA_44, signing_key_file};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("widgets.pile");
+        File::create(&path).unwrap();
+        let key = dir.path().join("self.key");
+        let other = dir.path().join("other.key");
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44).unwrap();
+        signing_key_file::init_typed(&other, SCHEME_ML_DSA_44).unwrap();
+
+        let bootstrap = Storage::shared_local(path.clone(), Some(key.clone()));
+        let (goals_root, wiki_root, files_root, secrets_root) = bootstrap
+            .with_authored(|writer, runtime| {
+                let node = writer.key().id();
+                let goals = bootstrap
+                    .open_collection_write_as(writer.store(), GOALS_SCOPE_ID, &node, runtime)?
+                    .handle();
+                let wiki = bootstrap
+                    .open_collection_write_as(writer.store(), KNOWLEDGE_SCOPE_ID, &node, runtime)?
+                    .handle();
+                let files = bootstrap
+                    .open_collection_write_as(writer.store(), FILES_SCOPE_ID, &node, runtime)?
+                    .handle();
+                let secrets = bootstrap
+                    .open_collection_write_as(
+                        writer.store(),
+                        crate::secrets::DEFAULT_SCOPE_ID,
+                        &node,
+                        runtime,
+                    )?
+                    .handle();
+                Ok((goals, wiki, files, secrets))
+            })
+            .unwrap();
+        let routes: CollectionRoutes = [
+            (GOALS_SCOPE_ID, goals_root),
+            (KNOWLEDGE_SCOPE_ID, wiki_root),
+            (FILES_SCOPE_ID, files_root),
+            (crate::secrets::DEFAULT_SCOPE_ID, secrets_root),
+        ]
+        .into();
+        let storage = bootstrap.with_collections(routes.clone());
+
+        Goals::with_storage(storage.clone())
+            .add(
+                "Typed widget goal",
+                AddOptions {
+                    status: "doing",
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        Knowledge::with_storage(storage.clone())
+            .create(
+                "Typed widget note",
+                "Body for widgets",
+                &["widgets".to_owned()],
+                false,
+            )
+            .unwrap();
+        Secrets::with_storage(storage.clone())
+            .add_protected(
+                "typed-secret",
+                b"secret-bytes",
+                Protection {
+                    password: b"passphrase",
+                    device: None,
+                },
+            )
+            .unwrap();
+        storage.close().unwrap();
+
+        // Reopen with only the ML-DSA-44 key: workspace mode loads Goals, Knowledge and Secrets.
+        let reopened =
+            Storage::shared_local(path.clone(), Some(key.clone())).with_collections(routes.clone());
+        let mut state = StorageState::for_workspace(reopened.clone()).unwrap();
+        state.refresh();
+        assert!(state.error().is_none(), "{:?}", state.error());
+        let ctx = state.loaded_context();
+        assert!(ctx.dataset(SourceKey::Goals).is_some());
+        assert!(ctx.dataset(SourceKey::Knowledge).is_some());
+        assert!(ctx.secrets().is_some());
+        assert!(state.unavailable_labels().next().is_none());
+        reopened.close().unwrap();
+
+        // Unauthorized ML-DSA-44 key marks Goals and Knowledge unavailable in workspace mode,
+        // while keeping Secrets' possession semantics intact.
+        let denied = Storage::shared_local(path.clone(), Some(other)).with_collections(routes);
+        let mut denied_state = StorageState::for_workspace(denied.clone()).unwrap();
+        denied_state.refresh();
+        assert!(denied_state.error().is_none(), "{:?}", denied_state.error());
+        let denied_ctx = denied_state.loaded_context();
+        assert!(denied_ctx.dataset(SourceKey::Goals).is_none());
+        assert!(denied_ctx.dataset(SourceKey::Knowledge).is_none());
+        assert!(denied_ctx.secrets().is_some());
+        let unavailable: BTreeSet<&str> = denied_state.unavailable_labels().collect();
+        assert!(unavailable.contains("Goals"), "{unavailable:?}");
+        assert!(unavailable.contains("Knowledge"), "{unavailable:?}");
+        denied.close().unwrap();
+
+        // Unrouted strict mode on a typed-only node loads Goals, but refuses Secrets without
+        // an explicit route (never fabricating a plain keyed descriptor without delivery policy).
+        let unrouted_goals = Storage::shared_local(path.clone(), Some(key.clone()));
+        let mut goals_state =
+            StorageState::with_storage(unrouted_goals.clone(), [SourceKey::Goals]);
+        goals_state.refresh();
+        assert!(goals_state.error().is_none(), "{:?}", goals_state.error());
+        assert!(goals_state
+            .loaded_context()
+            .dataset(SourceKey::Goals)
+            .is_some());
+        unrouted_goals.close().unwrap();
+
+        let unrouted_secrets = Storage::shared_local(path, Some(key));
+        let mut secrets_state =
+            StorageState::with_storage(unrouted_secrets.clone(), [SourceKey::Secrets]);
+        secrets_state.refresh();
+        let error = secrets_state
+            .error()
+            .expect("unrouted typed-only Secrets must refuse");
+        assert!(error.contains("explicit Secrets collection"), "{error}");
+        unrouted_secrets.close().unwrap();
     }
 }
