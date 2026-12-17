@@ -1885,13 +1885,13 @@ fn keyed_daemon_resumes_a_declared_index_without_a_legacy_secret() -> Result<()>
 /// - Pure ML-DSA-44 successor source + derived WeMM index (ZERO Ed25519 keys).
 /// - Real 4096-dim NVFP4 quantized rows via `RowStandIn` (no GPU required).
 /// - Unadmitted producer (`Host C`, READ-only on source & target):
-///   (1) `Daemon::pass` refuses at `check index WRITE` before binding any model
-///       (`binds.is_empty()`), writes 0 `KeyedDerive` leaves, leaves backlog untouched.
+///   (1) `Upkeep::pass` refuses at `check index WRITE` before binding a model.
+///       The two source facts remain underived.
 ///   (2) Raw validly-signed `KeyedDerive` from `Host C` carrying a rogue NVFP4 row
 ///       is completely ignored by cold `Host B`'s `wemm::Asked::cosines`
 ///       (`missing == 2`, empty cosines).
-/// - Authorized producer (`Host A`) derives both new successor source facts via
-///   `Daemon::pass`, replicates into `Host B`'s pile (pile union, with `Host C`'s
+/// - Host A seeds one leaf explicitly and derives the other via `Upkeep::pass`.
+///   Both reach Host B (pile union, with `Host C`'s
 ///   rogue leaf still present), and cold-reopened `Host B` scores ONLY `Host A`'s
 ///   authorized rows via `wemm::Asked::cosines` (`missing == 0`, cosine > 0.95 for
 ///   the queried text handle, zero hits for `Host C`'s rogue handle).
@@ -2080,10 +2080,9 @@ fn keyed_wemm_derive_replicates_to_cold_second_holder_and_rejects_unadmitted_pro
     let beta_text = "wemm-successor-beta-long"; // len 24
     let rogue_doc_handle = [0xEE_u8; 32];
 
-    // Step 1: Host A writes 2 new successor source facts and registers the WeMM index,
-    // seeding 0 leaves on `pile_c` copy first and 1 leaf on `pile_a` (discoverable).
+    // Step 1: Register the index and write both facts before deriving either.
     let storage_a = Storage::shared_local(pile_a.clone(), Some(key_a_path.clone()));
-    let (source, target, alpha_handle, alpha_locator) = storage_a.with_authored(|writer, _| {
+    let (source, target, alpha_handle, beta_handle, alpha_locator) = storage_a.with_authored(|writer, _| {
         let source = writer
             .store()
             .register_collection::<SimpleArchive>(source_desc.clone())?;
@@ -2093,7 +2092,8 @@ fn keyed_wemm_derive_replicates_to_cold_second_holder_and_rejects_unadmitted_pro
         let crate::storage::Commit::Keyed(kc_a) = commit_a else {
             panic!("expected keyed commit on successor source");
         };
-        let frag_b = entity! { _ @ metadata::name: beta_text };
+        let mut frag_b = entity! { _ @ metadata::name: beta_text };
+        let beta_h = frag_b.put::<UTF8String, _>(beta_text.to_owned());
         writer.commit(source, frag_b)?;
         let before = writer.store().snapshot()?;
         let (_, target) = super::super::register_index(
@@ -2103,11 +2103,17 @@ fn keyed_wemm_derive_replicates_to_cold_second_holder_and_rejects_unadmitted_pro
             model,
             &before,
         )?;
-        Ok((source, target, alpha_h.raw, SourceLocator::of(kc_a.data().raw)))
+        Ok((
+            source,
+            target,
+            alpha_h.raw,
+            beta_h.raw,
+            SourceLocator::of(kc_a.data().raw),
+        ))
     })?;
     storage_a.close()?;
 
-    // Step 2: Copy pre-derivation pile to Host B and Host C.
+    // Step 2: Copy the pre-derivation pile to Host C.
     // On Host C (unadmitted producer): inject a raw validly-signed KeyedDerive for
     // `alpha_locator` carrying a rogue NVFP4 row (so the index is discoverable AND
     // we test both write-side refusal before model bind AND reader-side rejection).
@@ -2220,7 +2226,7 @@ fn keyed_wemm_derive_replicates_to_cold_second_holder_and_rejects_unadmitted_pro
             let crate::storage::NodeKey::Keyed(node) = writer.key() else {
                 unreachable!()
             };
-            let (_, _) = rt.block_on(WithBound {
+            let (after_seed, _) = rt.block_on(WithBound {
                 model,
                 inner: node.backfill::<RowStandIn>(
                     writer.store(),
@@ -2228,6 +2234,7 @@ fn keyed_wemm_derive_replicates_to_cold_second_holder_and_rejects_unadmitted_pro
                     Budget::SourceBytes(1),
                 ),
             })?;
+            assert_eq!(underived(&after_seed, source, target)?, 1);
             Ok(())
         })?;
         let lines_a = Arc::new(Mutex::new(Vec::new()));
@@ -2286,6 +2293,13 @@ fn keyed_wemm_derive_replicates_to_cold_second_holder_and_rejects_unadmitted_pro
             scores.cosines.len(),
             2,
             "Host B must see strictly the 2 authorized rows (not Host C's rogue row)"
+        );
+        assert!(
+            scores
+                .cosines
+                .cosine(&Inline::<Handle<UTF8String>>::new(beta_handle))
+                .is_some(),
+            "cold query must return the second authorized text handle"
         );
         let alpha_score = scores
             .cosines
