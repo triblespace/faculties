@@ -47,13 +47,12 @@ impl Cognition {
     }
 
     pub fn check(&self) -> Result<CheckReport> {
-        self.storage.with_store(|pile, signer, runtime| {
-            let source = self.storage.open_collection_read(
-                pile,
-                DEFAULT_SCOPE_ID,
-                signer.verifying_key(),
-                runtime,
-            )?;
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let pile = writer.store();
+            let source =
+                self.storage
+                    .open_collection_read_as(pile, DEFAULT_SCOPE_ID, &node, runtime)?;
             let snapshot = crate::storage::AcquiringReader::new(
                 pile.snapshot()
                     .context("freeze Cognition fact collection")?,

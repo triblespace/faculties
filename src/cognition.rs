@@ -20,7 +20,8 @@ use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 use anybytes::View;
 use anyhow::{anyhow, Context, Result};
 use hifitime::Epoch;
-use triblespace::core::collection::{CollectionCommit, CollectionStoreExt};
+#[cfg(test)]
+use triblespace::core::collection::CollectionStoreExt;
 use triblespace::core::metadata;
 use triblespace::core::query::TriblePattern;
 use triblespace::core::repo::pile::PileSnapshot;
@@ -34,7 +35,7 @@ use crate::schemas::cognition::DEFAULT_SCOPE_ID;
 use crate::schemas::patience::{exec_schema as patience, KIND_TIMEOUT_EXTENSION_ID};
 use crate::schemas::reason::{reason_schema as reason, KIND_REASON_ID};
 use crate::schemas::triage::{cog, context, exec, model_chat, KIND_EXEC_RESULT_ID};
-use crate::storage::{FactArchive, Storage};
+use crate::storage::{Commit, FactArchive, Storage};
 
 pub type IntervalValue = Inline<inlineencodings::NsTAIInterval>;
 pub type TextHandle = Inline<inlineencodings::Handle<blobencodings::UTF8String>>;
@@ -99,14 +100,13 @@ pub fn timeout_extension_fragment(
 
 /// Publish one complete authored event to the fixed Cognition collection.
 ///
-/// Authority is loaded before storage is touched.  The pile is opened once,
-/// the exact prospective union is validated with staged attachments visible,
-/// and only then is the signed collection commit appended.
+/// Validate the event and its own attachments before opening the store.
+/// The receipt identifies the signing scheme used by the active node.
 pub fn publish_event(
     pile_path: &Path,
     key_path: Option<&Path>,
     fragment: Fragment,
-) -> Result<CollectionCommit> {
+) -> Result<Commit> {
     let mut commits = publish_events(pile_path, key_path, [fragment])?;
     Ok(commits
         .pop()
@@ -114,10 +114,7 @@ pub fn publish_event(
 }
 
 /// Publish one event through an explicitly owned storage lifetime.
-pub fn publish_event_with_storage(
-    storage: &Storage,
-    fragment: Fragment,
-) -> Result<CollectionCommit> {
+pub fn publish_event_with_storage(storage: &Storage, fragment: Fragment) -> Result<Commit> {
     let mut commits = publish_events_with_storage(storage, [fragment])?;
     Ok(commits
         .pop()
@@ -134,7 +131,7 @@ pub fn publish_events(
     pile_path: &Path,
     key_path: Option<&Path>,
     fragments: impl IntoIterator<Item = Fragment>,
-) -> Result<Vec<CollectionCommit>> {
+) -> Result<Vec<Commit>> {
     publish_events_with_storage(
         &Storage::new(pile_path.to_owned(), key_path.map(Path::to_owned)),
         fragments,
@@ -145,27 +142,20 @@ pub fn publish_events(
 pub fn publish_events_with_storage(
     storage: &Storage,
     fragments: impl IntoIterator<Item = Fragment>,
-) -> Result<Vec<CollectionCommit>> {
+) -> Result<Vec<Commit>> {
     let fragments: Vec<_> = fragments.into_iter().collect();
     for fragment in &fragments {
         validate_fragment(fragment).context("validate self-contained Cognition event")?;
     }
-    storage.with_store(|pile, signer, runtime| {
-        let collection = storage.open_collection_write(
-            pile, DEFAULT_SCOPE_ID, signer.verifying_key(), runtime,
-        )?;
-        crate::collection_names::require_command_write_admission_acquiring(
-            pile,
-            collection,
-            signer,
-            "Cognition",
-            "reason",
-            runtime,
-        )?;
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let collection =
+            storage.open_collection_write_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?;
+        writer.preflight_command(collection, "Cognition", "reason", runtime)?;
         let mut commits = Vec::with_capacity(fragments.len());
         for fragment in fragments {
-            let commit = pile
-                .commit(collection, signer, fragment)
+            let commit = writer
+                .commit(collection, fragment)
                 .with_context(|| {
                     format!(
                         "commit authored Cognition event ({} earlier event COMMITs succeeded; publication is not rolled back)",
@@ -175,12 +165,8 @@ pub fn publish_events_with_storage(
             commits.push(commit);
         }
         if !commits.is_empty() {
-            drop(
-                runtime.block_on(crate::storage::ensure_downstream(pile, collection, signer))
-                    .context(
-                        "Cognition facts were committed, but ensuring their derived views failed",
-                    )?,
-            );
+            runtime.block_on(writer.ensure_downstream_report(collection))
+                .context("Cognition facts were committed, but ensuring their derived views failed")?;
         }
         Ok(commits)
     })
@@ -460,6 +446,77 @@ mod tests {
         assert!(facts.iter().all(|fact| fact.e() == &root));
         drop(snapshot);
         pile.close().unwrap();
+    }
+
+    #[test]
+    fn typed_cognition_reopens_reason_action_and_timeout_on_the_selected_root() -> Result<()> {
+        use crate::storage::{Author, KeyedWriteRefused};
+        use triblespace::core::{
+            repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44, signing_key_file,
+        };
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("cognition.pile");
+        File::create(&path)?;
+        let key = directory.path().join("self.key");
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let storage = Storage::shared_local(path.clone(), Some(key));
+        let root = storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            Ok(storage
+                .open_collection_write_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?
+                .handle())
+        })?;
+        let storage = storage.with_collections([(DEFAULT_SCOPE_ID, root)].into());
+        let pair = crate::reason::Reason::with_storage(storage.clone()).record_action(
+            "verbena",
+            "echo verbena",
+            None,
+            None,
+        )?;
+        let timeout =
+            crate::patience::Patience::with_storage(storage.clone()).extend(id(1), id(2), 500)?;
+        storage.close()?;
+
+        let other = directory.path().join("other.key");
+        signing_key_file::init_typed(&other, SCHEME_ML_DSA_44)?;
+        let denied =
+            Storage::new(path, Some(other)).with_collections([(DEFAULT_SCOPE_ID, root)].into());
+        let error = publish_event_with_storage(
+            &denied,
+            reason_fragment(None, None, "elsewhere", None, point(5.0)),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<KeyedWriteRefused>()
+                .context("expected WRITE refusal")?
+                .collection,
+            root
+        );
+
+        let report = Cognition::with_storage(storage.clone()).check()?;
+        assert!(report.notes.is_empty());
+        storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let pile = writer.store();
+            let source = storage.open_collection_read_as(pile, DEFAULT_SCOPE_ID, &node, runtime)?;
+            let succinct = pile.attach(source, simple_to_succinct())?;
+            let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
+            let snapshot = pile.snapshot()?;
+            let commits = snapshot.keyed_commits(root)?;
+            assert_eq!(commits.len(), 3);
+            assert!(commits
+                .iter()
+                .all(|commit| Author::Keyed(commit.public_key()) == writer.author()));
+            let facts = snapshot.read_facts(rank9)?;
+            assert_eq!(report.facts, facts.iter().count());
+            for event in [pair.reason, pair.action, timeout] {
+                assert!(facts.iter().any(|fact| fact.e() == &event));
+            }
+            Ok(())
+        })?;
+        storage.close()
     }
 
     #[test]

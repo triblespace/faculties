@@ -1,11 +1,10 @@
 //! Direct Patience publication operations; no argv, output, or child processes.
-use crate::storage::Storage;
+use crate::storage::{Commit, Storage};
 use crate::{clock, cognition};
 use anyhow::Result;
 #[cfg(test)]
 use hifitime::Epoch;
 use std::path::PathBuf;
-use triblespace::core::collection::CollectionCommit;
 use triblespace::core::metadata;
 use triblespace::prelude::*;
 
@@ -52,7 +51,7 @@ fn publish_timeout_extension(
     worker_id: Id,
     timeout_ms: u64,
     requested_at: Inline<inlineencodings::NsTAIInterval>,
-) -> Result<(Id, CollectionCommit)> {
+) -> Result<(Id, Commit)> {
     let mut event =
         cognition::timeout_extension_fragment(request_id, worker_id, timeout_ms, requested_at);
     let event_id = event

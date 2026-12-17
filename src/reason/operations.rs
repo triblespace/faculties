@@ -1,11 +1,10 @@
 //! Direct Reason publication operations; no argv, output, or child processes.
-use crate::storage::Storage;
+use crate::storage::{Commit, Storage};
 use crate::{clock, cognition};
 use anyhow::Result;
 #[cfg(test)]
 use hifitime::Epoch;
 use std::path::PathBuf;
-use triblespace::core::collection::CollectionCommit;
 use triblespace::core::metadata;
 use triblespace::prelude::*;
 
@@ -74,7 +73,7 @@ fn publish_reason(
     text: &str,
     command_text: Option<&str>,
     created_at: Inline<inlineencodings::NsTAIInterval>,
-) -> Result<(Id, CollectionCommit)> {
+) -> Result<(Id, Commit)> {
     let (event_id, event) =
         described_reason_fragment(turn_id, worker_id, text, command_text, created_at);
     let commit = cognition::publish_event_with_storage(storage.storage, event)?;
