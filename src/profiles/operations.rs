@@ -2,8 +2,11 @@
 //! Storage acquisition and each publication retain the existing shared snapshot
 //! boundaries. Plaintext is exposed only by an explicit show_secrets request.
 use crate::out::Out;
-use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
-use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
+#[cfg(test)]
+use triblespace::core::collection::{
+    succinctarchive_union::{raw_to_rank9, simple_to_succinct},
+    CollectionStoreExt,
+};
 
 #[derive(Clone, Debug)]
 pub struct Profiles {
@@ -158,12 +161,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::path::PathBuf;
 
+#[cfg(test)]
 use crate::clock;
 #[cfg(test)]
 use crate::collection_names::open_configured;
 use crate::profiles::{self, ConfigValue, OpenedSecrets, ProfileValue, Resolution};
 use crate::schemas::headspace::DEFAULT_SCOPE_ID;
-use crate::secrets::{self as secrets_model, storage as secret_storage, SecretsSnapshot};
+use crate::secrets::SecretsSnapshot;
+#[cfg(test)]
+use crate::secrets::{self as secrets_model, storage as secret_storage};
 #[cfg(test)]
 use crate::storage::load_signer;
 #[cfg(test)]
@@ -171,8 +177,6 @@ use crate::storage::open_secrets_collection;
 use crate::storage::{AcquiringReader, FactArchive, FacultySnapshot};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use ed25519_dalek::SigningKey;
-use triblespace::core::collection::CollectionStoreExt;
 use triblespace::core::metadata;
 use triblespace::prelude::*;
 use zeroize::Zeroizing;
@@ -189,13 +193,14 @@ struct Views {
 
 struct Storage {
     storage: crate::storage::Storage,
-    signer: SigningKey,
 }
 
 impl Storage {
     fn from_storage(storage: crate::storage::Storage) -> Result<Self> {
-        let signer = storage.with_store(|_, signer, _| Ok(signer.clone()))?;
-        Ok(Self { storage, signer })
+        let node = storage.node_key()?.id();
+        Ok(Self {
+            storage: storage.with_expected_signer(node),
+        })
     }
 
     #[cfg(test)]
@@ -218,41 +223,29 @@ impl Storage {
     }
 
     fn views_in(&self, notes: Option<&mut Vec<String>>) -> Result<Views> {
-        self.storage.with_store(|pile, _, runtime| {
-            let source = self.storage.open_collection_read(
-                pile,
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let source = self.storage.open_collection_read_as(
+                writer.store(),
                 DEFAULT_SCOPE_ID,
-                self.signer.verifying_key(),
+                &node,
                 runtime,
             )?;
-            let collection_succinct = pile.attach(source, simple_to_succinct())?;
-            let collection_rank9 = pile.attach(source, raw_to_rank9(collection_succinct))?;
-            let secrets_collection = self.storage.open_secrets_collection(
-                pile,
-                self.signer.verifying_key(),
-                runtime,
-                false,
-            )?;
-            // The source is carried and its frontier attached; a commit left
-            // unattached is read from its own bytes.
-            let snapshot = runtime.block_on(async {
-                crate::storage::tolerate_own_lag(
-                    pile.maintain_attached(collection_succinct, &self.signer)
-                        .await,
-                )
+            let (succinct, collection_rank9) =
+                crate::storage::attach_fact_indexes(writer.store(), source)?;
+            let secrets_collection =
+                self.storage
+                    .open_secrets_read_as(writer.store(), &node, runtime)?;
+            writer
+                .maintain_attached(succinct, runtime)
+                .context("maintain Profiles succinct archive")?;
+            writer
+                .maintain_attached(collection_rank9, runtime)
                 .context("maintain Profiles fact collection")?;
-                crate::storage::tolerate_own_lag(
-                    pile.maintain_attached(collection_rank9, &self.signer).await,
-                )
-                .context("maintain Profiles fact collection")?;
-                let snapshot = secrets_collection
-                    .ensure(pile, &self.signer)
-                    .await
-                    .context("observe configured Secrets collection")?;
-                Ok::<_, anyhow::Error>(snapshot)
-            })?;
-            let reader = AcquiringReader::new(snapshot, std::sync::Arc::clone(runtime));
-            let secrets = secret_storage::snapshot_acquiring(reader.clone(), secrets_collection)?;
+            let secrets = writer
+                .observe_secrets(secrets_collection, runtime)
+                .context("observe configured Secrets collection")?;
+            let reader = secrets.store_snapshot().clone();
             // Attach Profiles through the same final immutable physical snapshot
             // that backs every Secrets lookup in this view.
             let facts = match notes {
@@ -271,16 +264,23 @@ impl Storage {
     }
 
     fn add_secret(&self, name: &str, plaintext: &[u8]) -> Result<Id> {
-        self.storage.with_store(|pile, _, runtime| {
+        self.storage.with_authored(|writer, runtime| {
+            // The vault still signs both the version and recipient deliveries
+            // with its envelope key. Never sign these with a retired key.
+            let crate::storage::NodeKey::Legacy(signer) = writer.key() else {
+                bail!(
+                    "keyed Secrets publication is unavailable; use an existing exact version with --version"
+                );
+            };
             let collection = self.storage.open_secrets_collection(
-                pile,
-                self.signer.verifying_key(),
+                writer.store(),
+                signer.verifying_key(),
                 runtime,
                 true,
             )?;
             crate::secrets::add_raw_to_colony(
-                &mut *pile,
-                &self.signer,
+                writer.store(),
+                signer,
                 collection,
                 runtime,
                 name,
@@ -291,34 +291,18 @@ impl Storage {
     }
 
     fn publish(&self, scope: Id, mut fragment: Fragment, description: &str) -> Result<()> {
-        self.storage.with_store(|pile, _, runtime| {
+        self.storage.with_authored(|writer, runtime| {
             fragment.describe_with(entity! { metadata::description: description.to_owned() });
-            let collection = self.storage.open_collection_write(
-                pile,
-                scope,
-                self.signer.verifying_key(),
-                runtime,
-            )?;
-            crate::collection_names::require_command_write_admission_acquiring(
-                pile,
-                collection,
-                &self.signer,
-                "Profiles",
-                "profiles show",
-                runtime,
-            )?;
-            pile.commit(collection, &self.signer, fragment)
+            let node = writer.key().id();
+            let collection =
+                self.storage
+                    .open_collection_write_as(writer.store(), scope, &node, runtime)?;
+            writer
+                .commit_command(collection, fragment, "Profiles", "profiles show", runtime)
                 .with_context(|| format!("commit collection {scope:x}"))?;
-            drop(
-                runtime
-                    .block_on(crate::storage::ensure_downstream(
-                        pile,
-                        collection,
-                        &self.signer,
-                    ))
-                    .context(ProfilesCommitted)?,
-            );
-            Ok(())
+            writer
+                .ensure_downstream(collection)
+                .context(ProfilesCommitted)
         })
     }
 
@@ -527,6 +511,7 @@ fn secret_label(role: SecretRole, profile: Id) -> String {
     }
 }
 
+#[cfg(test)]
 fn point_now() -> Result<secrets_model::IntervalValue> {
     clock::point_now()
 }
@@ -626,7 +611,7 @@ fn reconcile(storage: &Storage, raw: &str, out: &mut Out<'_>) -> Result<()> {
 }
 
 fn open_secret_text(
-    storage: &Storage,
+    opening_key: &ed25519_dalek::SigningKey,
     views: &Views,
     secret: Option<Id>,
     role: &str,
@@ -636,7 +621,7 @@ fn open_secret_text(
     };
     let plaintext = views
         .secrets
-        .open(secret, &storage.signer)
+        .open(secret, opening_key)
         .with_context(|| format!("open exact {role} Secrets version {secret:x}"))?;
     String::from_utf8(plaintext)
         .with_context(|| format!("exact {role} Secrets version {secret:x} is not UTF-8"))
@@ -661,10 +646,21 @@ fn open_display_secrets(storage: &Storage, views: &Views) -> Result<Option<Opene
     {
         return Ok(None);
     }
+    let opening_key = storage.storage.envelope_key()?;
     Ok(Some(OpenedSecrets {
-        model_api_key: open_secret_text(storage, views, profile.model_secret_version, "model")?,
-        tavily_api_key: open_secret_text(storage, views, config.tavily_secret_version, "Tavily")?,
-        exa_api_key: open_secret_text(storage, views, config.exa_secret_version, "Exa")?,
+        model_api_key: open_secret_text(
+            &opening_key,
+            views,
+            profile.model_secret_version,
+            "model",
+        )?,
+        tavily_api_key: open_secret_text(
+            &opening_key,
+            views,
+            config.tavily_secret_version,
+            "Tavily",
+        )?,
+        exa_api_key: open_secret_text(&opening_key, views, config.exa_secret_version, "Exa")?,
     }))
 }
 
@@ -1004,6 +1000,101 @@ mod tests {
         let storage = Storage::open(pile, Some(key)).unwrap();
         let views = storage.views().unwrap();
         (storage, views)
+    }
+
+    #[test]
+    fn typed_profiles_bind_a_wrapped_version_without_its_opening_key() -> Result<()> {
+        use crate::storage::Author;
+        use triblespace::core::{
+            repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44, signing_key_file,
+        };
+        let (dir, path, owner_path) = fixture();
+        let owner = load_signer(&path, Some(&owner_path))?;
+        let (vault, version) = {
+            let mut store = open_pile_strict(&path)?;
+            let vault = open_secrets_collection(&mut store, owner.verifying_key())?;
+            let version = secret_storage::add_secret(
+                &mut store,
+                &owner,
+                vault,
+                "fixture",
+                b"wrapped",
+                point_now()?,
+            )?;
+            store.close()?;
+            (vault.handle(), version)
+        };
+        let key = dir.path().join("self.key");
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let storage = crate::storage::Storage::new(path, Some(key.clone()));
+        let root = storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            Ok(storage
+                .open_collection_write_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?
+                .handle())
+        })?;
+        let selected = storage.with_collections(
+            [
+                (DEFAULT_SCOPE_ID, root),
+                (crate::secrets::DEFAULT_SCOPE_ID, vault),
+            ]
+            .into(),
+        );
+        let profiles = Profiles::with_storage(selected.clone());
+        let mut discard = |_| Ok(());
+        let mut out = Out::new(&mut discard);
+        let id = profiles.add(
+            &AddProfileOptions {
+                name: "rosemary".into(),
+                stream: Some(true),
+                model_secret_version: Some(format!("{version:x}")),
+                ..Default::default()
+            },
+            &mut out,
+        )?;
+        profiles.set(&ProfileEdit::Model("edited".into()), &mut out)?;
+        profiles.show(false, &mut out)?;
+        let check = || {
+            profiles.with_operation(|storage| {
+                let views = storage.views()?;
+                let resolution =
+                    profiles::current_profile(&views.profiles.reader, &views.profiles.facts, id)?;
+                let profile = require_profile(&resolution, id)?;
+                assert_eq!(profile.model, "edited");
+                assert_eq!(profile.model_secret_version, Some(version));
+                open_display_secrets(storage, &views)
+            })
+        };
+        let error = check()
+            .err()
+            .context("unexpected decryption without a delivery key")?;
+        assert!(error.to_string().contains("delivery key"), "{error:#}");
+        // Retaining the old delivery key allows the exact same version to be opened.
+        std::fs::rename(
+            owner_path,
+            key.with_file_name(signing_key_file::switch::RETIRED_NAME),
+        )?;
+        assert_eq!(check()?.unwrap().model_api_key.as_deref(), Some("wrapped"));
+        let error = profiles
+            .secret_set(
+                super::SecretRole::Model,
+                Credential::Plaintext("replacement".to_owned().into()),
+                &mut out,
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("keyed Secrets publication"),
+            "{error:#}"
+        );
+        profiles.set(&ProfileEdit::Stream(false), &mut out)?;
+        selected.with_authored(|writer, _| {
+            let commits = writer.store().snapshot()?.keyed_commits(root)?;
+            assert_eq!(commits.len(), 3);
+            assert!(commits
+                .iter()
+                .all(|commit| Author::Keyed(commit.public_key()) == writer.author()));
+            Ok(())
+        })
     }
 
     #[test]
