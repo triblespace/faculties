@@ -20,6 +20,8 @@ use quote::ToTokens;
 
 use crate::schemas::code::{ItemKind, Language, Visibility};
 
+mod lean;
+
 /// Everything this build could establish about one file.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Extracted {
@@ -66,6 +68,7 @@ const MAX_BANNER_LINES: usize = 6;
 pub fn extract(source: &str, language: Language) -> Extracted {
     match language {
         Language::Rust => extract_rust(source),
+        Language::Lean => lean::extract_lean(source),
         Language::Markdown | Language::Toml | Language::Text => Extracted {
             doc: non_empty(source.to_owned()),
             ..Extracted::default()
