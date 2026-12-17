@@ -12,20 +12,18 @@
 //!   and conclude requests whose identity derives from the conclusion alone.
 //! - **The driver** is triblespace's `CollectionDriver`, stepped by [`settle`].
 //! - **Effectors** act on conclusions. A conclusion is a request, never
-//!   permission; an effector revalidates before acting. There is none here:
-//!   the ignite effector that started a run for a concluded goal was removed
-//!   on 2026-11-24, and the nudge never had one. Conclusions are published
-//!   and nothing acts on them.
+//!   permission. [`idle::Observer`] revalidates the current subtree and
+//!   exact placement before submitting a turn. Ignite remains observational.
 //!
-//! The driver runs whatever the pile's current reading selects. The text in
-//! `src/rules/*.rules` is a seed, published by `rules tick` only when no
-//! reading exists; a revised rule is a new revision under a new reading.
+//! The driver runs whatever the pile's current reading selects. `rules tick`
+//! seeds ignite only if no reading exists. [`idle::install`] explicitly
+//! selects the idle rule and binds its recipient in a new reading.
 //!
 //! Requests are tick-free: `run_for(goal)` is one enduring request per goal
-//! (ignite ignites a goal once), and `nudge_after(last asking)` is one
-//! aggregate reminder per quiet period. Neither is fresh when it is read.
+//! regardless of how many ticks observe it.
 
 pub mod cli;
+pub mod idle;
 pub mod mcp;
 pub mod view;
 
@@ -105,11 +103,7 @@ pub const IGNITE_SKIP: [&str; 10] = [
 /// The weekly window, as `ignite.sh` selects it.
 pub const WEEK_SECS: i64 = 604_800;
 
-/// How long after an asking JP is not asked again (`ask-jp-due.sh`).
-pub const ASK_QUIET_SECS: i64 = 86_400;
-
 const IGNITE_TEXT: &str = include_str!("rules/ignite.rules");
-const ASK_JP_TEXT: &str = include_str!("rules/ask_jp.rules");
 
 /// Everything one sensor pass observed. Absence is an empty list or `None`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -117,9 +111,6 @@ pub struct Sensed {
     pub eligible: Vec<Id>,
     /// The fresh weekly Claude quota observation that was under or on pace.
     pub quota_ok: Option<Id>,
-    pub ask_open: Vec<Id>,
-    /// The last asking (Unix seconds, 0 when never) when it is over 24 h ago.
-    pub ask_quiet_since: Option<i64>,
 }
 
 /// Goals `ignite.sh` would consider: todo, tagged `#owner`, none of
@@ -155,23 +146,6 @@ pub fn read_ignited(path: &std::path::Path) -> Result<BTreeSet<Id>> {
     Ok(text.split_whitespace().filter_map(Id::from_hex).collect())
 }
 
-/// Open `#ask-jp` goals: tagged, with a current status that is not done.
-pub fn open_asks(states: &[GoalState]) -> Vec<Id> {
-    let mut goals: Vec<Id> = states
-        .iter()
-        .filter(|state| state.tags.iter().any(|tag| tag == "ask-jp"))
-        .filter(|state| {
-            state
-                .status
-                .as_deref()
-                .is_some_and(|status| status != "done")
-        })
-        .map(|state| state.goal)
-        .collect();
-    goals.sort();
-    goals
-}
-
 /// The first fresh weekly Claude observation, if it is under or on pace.
 /// A stale or ambiguous reading yields nothing: capacity is then unknown,
 /// and the sensor says nothing rather than something it did not see.
@@ -191,55 +165,34 @@ pub fn quota_ok(view: &QuotaView) -> Option<Id> {
     }
 }
 
-/// The last asking when it lies more than [`ASK_QUIET_SECS`] in the past.
-pub fn ask_quiet_since(last_asked: Option<i64>, now: i64) -> Option<i64> {
-    match last_asked {
-        Some(asked) if now - asked < ASK_QUIET_SECS => None,
-        other => Some(other.unwrap_or(0)),
-    }
-}
-
 /// One tick: its kind, its observation time, and every positive observation.
 /// Intrinsically identified, so the tick is what it saw.
 pub fn tick_fragment(at: IntervalValue, sensed: &Sensed) -> Result<Fragment> {
-    let quiet = sensed.ask_quiet_since.map(quota::unix_point).transpose()?;
     Ok(entity! { _ @
         metadata::tag: &KIND_TICK,
         metadata::created_at: at,
         rules::eligible*: sensed.eligible.iter().copied(),
         rules::quota_ok?: sensed.quota_ok,
-        rules::ask_open*: sensed.ask_open.iter().copied(),
-        rules::ask_quiet_since?: quiet,
     })
 }
 
-/// Both rule revisions, parsed from their text with the attribute aliases
-/// bound to `attribute.id()`, plus the one reading that selects them.
+/// The seed rule and the reading that selects it.
 pub fn program() -> Result<Fragment> {
     let attributes = [
         ("eligible", rules::eligible.id()),
         ("quota_ok", rules::quota_ok.id()),
-        ("ask_open", rules::ask_open.id()),
-        ("ask_quiet_since", rules::ask_quiet_since.id()),
         ("run_for", rules::run_for.id()),
         ("requested_in", rules::requested_in.id()),
-        ("nudge_after", rules::nudge_after.id()),
-        ("nudge_about", rules::nudge_about.id()),
-        ("nudge_in", rules::nudge_in.id()),
     ];
     let header: String = attributes
         .iter()
         .map(|(name, id)| format!("alias {name} = id\"{id:x}\";\n"))
         .collect();
-    let mut fragment = Fragment::empty();
-    for (name, body) in [("ignite", IGNITE_TEXT), ("ask_jp", ASK_JP_TEXT)] {
-        let source = format!("{header}{body}");
-        fragment += text::parse(source.into_bytes().into())
-            .with_context(|| format!("parse src/rules/{name}.rules"))?;
-    }
+    let mut fragment = text::parse(format!("{header}{IGNITE_TEXT}").into_bytes().into())
+        .context("parse src/rules/ignite.rules")?;
     fragment += entity! { _ @
         environment::reading_of: ENVIRONMENT_ANCHOR,
-        environment::selects*: [IGNITE_REVISION, ASK_JP_REVISION],
+        environment::selects: IGNITE_REVISION,
     };
     Ok(fragment)
 }
@@ -257,18 +210,6 @@ pub fn run_requests_in<P: TriblePattern>(facts: &P, tick: Id) -> BTreeMap<Id, Id
         pattern!(facts, [{ ?request @ rules::run_for: ?goal, rules::requested_in: &tick }])
     )
     .collect()
-}
-
-/// Nudge requests supported by one tick, each with the questions it carries.
-pub fn nudges_in<P: TriblePattern>(facts: &P, tick: Id) -> BTreeMap<Id, BTreeSet<Id>> {
-    let mut nudges = BTreeMap::<Id, BTreeSet<Id>>::new();
-    for (nudge, question) in find!(
-        (nudge: Id, question: Id),
-        pattern!(facts, [{ ?nudge @ rules::nudge_in: &tick, rules::nudge_about: ?question }])
-    ) {
-        nudges.entry(nudge).or_default().insert(question);
-    }
-    nudges
 }
 
 /// What settling a driver did.
@@ -328,7 +269,7 @@ where
     Ok(settled)
 }
 
-/// Built-in readable labels for the colony's seed rule attributes and revisions.
+/// Labels for current and historical rule attributes and revisions.
 pub fn builtin_labels() -> BTreeMap<Id, String> {
     BTreeMap::from([
         (rules::eligible.id(), "eligible".to_owned()),
@@ -371,7 +312,7 @@ pub fn parse_alias_labels(source: &str) -> BTreeMap<Id, String> {
     labels
 }
 
-/// Analyze the built-in colony seed rules (`ignite.rules` + `ask_jp.rules`).
+/// Analyze the built-in colony seed rule (`ignite.rules`).
 pub fn analyze_seed() -> Result<(ProgramAnalysis, BTreeMap<Id, String>)> {
     let fragment = program()?;
     let facts = fragment.into_facts();
@@ -712,7 +653,6 @@ mod tests {
         let sensed = Sensed {
             eligible: vec![*genid()],
             quota_ok: quota_ok(&view(vec![group(7 * 3_600, 10.0, 0.5)])),
-            ..Sensed::default()
         };
         let tick = tick_fragment(quota::unix_point(1).unwrap(), &sensed).unwrap();
         assert!(
@@ -723,7 +663,7 @@ mod tests {
     }
 
     #[test]
-    fn eligibility_and_quiet_follow_the_scripts() {
+    fn eligibility_follows_the_ignite_script() {
         let state = |status: &str, tags: &[&str]| GoalState {
             goal: *genid(),
             status: Some(status.to_owned()),
@@ -735,8 +675,6 @@ mod tests {
         let other = state("todo", &["zooid-b"]);
         let doing = state("doing", &["zooid-a"]);
         let ignited_goal = state("todo", &["zooid-a"]);
-        let ask = state("blocked", &["ask-jp", "zooid-a"]);
-        let answered = state("done", &["ask-jp"]);
         let states = vec![
             ready.clone(),
             parked,
@@ -744,18 +682,12 @@ mod tests {
             other,
             doing,
             ignited_goal.clone(),
-            ask.clone(),
-            answered,
         ];
         let ignited = BTreeSet::from([ignited_goal.goal]);
         assert_eq!(
             eligible_goals(&states, "zooid-a", &ignited),
             vec![ready.goal]
         );
-        assert_eq!(open_asks(&states), vec![ask.goal]);
-        assert_eq!(ask_quiet_since(None, 100), Some(0));
-        assert_eq!(ask_quiet_since(Some(100), 100 + ASK_QUIET_SECS - 1), None);
-        assert_eq!(ask_quiet_since(Some(100), 100 + ASK_QUIET_SECS), Some(100));
     }
 
     fn setup() -> (
@@ -800,8 +732,6 @@ mod tests {
         let sensed = Sensed {
             eligible: vec![goal],
             quota_ok: Some(*genid()),
-            ask_open: vec![*genid()],
-            ask_quiet_since: Some(0),
         };
         let first = tick(&mut store, &key, root, 1, &sensed);
         assert!(settle(&mut driver, &mut store, 8).unwrap().settled);
@@ -813,10 +743,6 @@ mod tests {
         assert_eq!(one.len(), 1);
         assert_eq!(one, two, "both ticks name the same request");
         assert_eq!(run_requests(&facts).len(), 1);
-        assert_eq!(
-            nudges_in(&facts, first).keys().collect::<Vec<_>>(),
-            nudges_in(&facts, second).keys().collect::<Vec<_>>()
-        );
         // A fresh driver over the same durable facts concludes nothing new.
         let mut reopened =
             CollectionDriver::new(root, ENVIRONMENT_ANCHOR, key.clone(), Bounds::default());
@@ -853,7 +779,6 @@ mod tests {
             &Sensed {
                 eligible: vec![goal],
                 quota_ok: quota,
-                ..Sensed::default()
             },
         );
         let step = settle(&mut driver, &mut store, 8).unwrap();
@@ -899,7 +824,7 @@ mod tests {
                 cyclic_copy_sccs: 0,
             }
         );
-        assert_eq!(analysis.rules.len(), 2);
+        assert_eq!(analysis.rules.len(), 1);
         assert!(analysis.external_inputs.contains(&rules::eligible.id()));
         assert!(analysis.external_inputs.contains(&rules::quota_ok.id()));
         assert!(analysis
@@ -1037,7 +962,7 @@ rule @r_dyn {{
         let mut forked = program().unwrap().into_facts();
         forked += entity! { _ @
             environment::reading_of: ENVIRONMENT_ANCHOR,
-            environment::selects: IGNITE_REVISION,
+            environment::selects*: [IGNITE_REVISION, ASK_JP_REVISION],
         }
         .into_facts();
         let err = analyze_collection_facts(&forked, &mut labels)

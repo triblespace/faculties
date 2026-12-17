@@ -91,6 +91,257 @@ fn medium() -> LaunchWish {
 }
 
 #[test]
+fn switched_idle_rule_uses_the_old_name_and_the_active_signer() -> Result<()> {
+    use crate::goals::{AddOptions, Goals};
+    use crate::rules::idle::{install, list, Observer};
+    use crate::schemas::rules::{DEFAULT_SCOPE_ID as RULES, ENVIRONMENT_ANCHOR};
+    use triblespace::core::reactive::driver::{Bounds, CollectionDriver};
+    use triblespace::core::repo::{KeyedCommitRead, SnapshotSource};
+    use triblespace::core::{signing::SCHEME_ML_DSA_44, signing_key_file};
+
+    let f = fixture();
+    let host = f.spawn.local_host()?;
+    let key = f.storage.key_path().unwrap();
+    std::fs::rename(
+        key,
+        key.with_file_name(signing_key_file::switch::RETIRED_NAME),
+    )?;
+    signing_key_file::init_typed(key, SCHEME_ML_DSA_44)?;
+    assert_eq!(f.spawn.local_host()?, host);
+    Relations::with_storage(f.storage.clone()).add(
+        ProfileInput {
+            label: "agent-cc".to_owned(),
+            affinities: vec!["zooid".to_owned()],
+            ..Default::default()
+        },
+        None,
+        &[],
+    )?;
+    let placed = spawn_slot(&f.spawn, "occ-switched", None, medium());
+    install(&f.storage, placed.zooid, placed.declaration(), host, 60)?;
+    let goal = Goals::with_storage(f.storage.clone())
+        .add(
+            "Idle after switch",
+            AddOptions {
+                status: "doing",
+                ..Default::default()
+            },
+        )?
+        .goal;
+    let now = crate::clock::now()? + hifitime::Duration::from_seconds(61.0);
+    assert_eq!(list(&f.storage, now)?, [goal]);
+    let mut observer = Observer::default();
+    observer.observe(&f.spawn, host, now)?;
+    f.storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let root = f
+            .storage
+            .open_collection_read_as(writer.store(), RULES, &node, runtime)?;
+        let mut driver = CollectionDriver::new(
+            root,
+            ENVIRONMENT_ANCHOR,
+            writer.key().clone(),
+            Bounds::default(),
+        );
+        let result = crate::rules::settle(&mut driver, writer.store(), 16)?;
+        assert!(result.settled && result.firings > 0, "{result:?}");
+        let commits = writer.store().snapshot()?.keyed_commits(root.handle())?;
+        assert!(commits.len() >= 3, "activation, observation and conclusion");
+        assert!(commits
+            .iter()
+            .all(|commit| crate::storage::Author::Keyed(commit.public_key()) == node.author()));
+        Ok(())
+    })?;
+    observer.observe(&f.spawn, host, now)?;
+    assert_eq!(f.spawn.occurrences(placed.zooid)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn idle_rule_rechecks_the_subtree_and_respects_retirement() -> Result<()> {
+    use crate::goals::{goal_fragment, note_fragment, status_fragment};
+    use crate::mcp::Faculty;
+    use crate::rules::idle::{list, Observer};
+    use crate::schemas::rules::{DEFAULT_SCOPE_ID as RULES, ENVIRONMENT_ANCHOR};
+    use triblespace::core::collection::{CollectionSnapshotExt, CollectionStoreExt};
+    use triblespace::core::reactive::driver::{Bounds, CollectionDriver};
+    use triblespace::core::repo::SnapshotSource;
+
+    let f = fixture();
+    let storage = &f.storage;
+    let name = "occ-idle";
+    let placed = spawn_slot(&f.spawn, name, None, medium());
+    let host = f.spawn.local_host()?;
+    let mut node = realising(name, None, Some(f.directory.path().join("lane")));
+    node.first_only = true;
+    node.declaration = Some(placed.declaration());
+    let initial = started(f.spawn.realise(&node)?);
+    f.settle(name, &initial)?;
+    set_state(&f.launcher, "inactive");
+    let mut observer = Observer::default();
+    observer.observe(&f.spawn, host, crate::clock::now()?)?;
+    assert!(list(storage, crate::clock::now()?)?.is_empty());
+    let mcp = crate::rules::mcp::Rules::with_storage(storage.clone());
+    let call = |tool: &str, args: serde_json::Value| {
+        let mut text = String::new();
+        mcp.call(
+            tool,
+            args.to_string().into_bytes().into(),
+            &mut crate::out::Out::new(&mut |part| {
+                if let crate::out::Part::Text { text: chunk } = part {
+                    text.push_str(&chunk);
+                }
+                Ok(())
+            }),
+        )?;
+        Ok::<_, anyhow::Error>(text)
+    };
+    let activate = || {
+        call(
+            "rules_idle_install",
+            serde_json::json!({
+                "zooid": format!("{:x}", placed.zooid),
+                "declaration": format!("{:x}", placed.declaration()),
+                "host": crate::spawn::host_text(host),
+                "seconds": 60,
+            }),
+        )
+    };
+    activate()?;
+    assert_eq!(
+        call("rules_idle_list", serde_json::json!({}))?,
+        "No current quiet goals.\n"
+    );
+    let base = crate::clock::now()?;
+    let epoch = |s: i64| base + hifitime::Duration::from_seconds(s as f64);
+    let at = |s| crate::clock::point(epoch(s)).unwrap();
+    let write = |fragment: Fragment| {
+        storage.with_pile(|pile, signer| {
+            crate::goals::commit_collection(pile, signer, fragment)?;
+            let source = crate::collection_names::open_configured(
+                pile,
+                crate::schemas::compass::DEFAULT_SCOPE_ID,
+                signer.verifying_key(),
+            )?;
+            let (succinct, rank9) = crate::storage::attach_fact_indexes(pile, source)?;
+            let status = crate::goals::status_register_for_source(pile, source)?;
+            pollster::block_on(async {
+                drop(pile.maintain_attached(succinct, signer).await?);
+                drop(pile.maintain_attached(rank9, signer).await?);
+                drop(pile.maintain_attached(status, signer).await?);
+                Ok::<_, anyhow::Error>(())
+            })?;
+            Ok(())
+        })
+    };
+    let settle = || {
+        storage.with_store(|store, signer, runtime| {
+            let root =
+                storage.open_collection_read(store, RULES, signer.verifying_key(), runtime)?;
+            let mut driver =
+                CollectionDriver::new(root, ENVIRONMENT_ANCHOR, signer.clone(), Bounds::default());
+            let result = crate::rules::settle(&mut driver, store, 16)?;
+            assert!(result.settled, "{result:?}");
+            Ok(result.firings)
+        })
+    };
+    let rule_members = || {
+        storage.with_store(|store, signer, runtime| {
+            let root =
+                storage.open_collection_read(store, RULES, signer.verifying_key(), runtime)?;
+            Ok(store
+                .snapshot()?
+                .collection(root)?
+                .support()?
+                .members()
+                .count())
+        })
+    };
+    let (mut facts, parent) = goal_fragment("parent", vec![], None, at(0))?;
+    let (child_facts, child) = goal_fragment("child", vec![], Some(parent), at(0))?;
+    let (leaf_facts, leaf) = goal_fragment("leaf", vec![], Some(child), at(0))?;
+    let (other_facts, other) = goal_fragment("sibling", vec![], Some(parent), at(-600))?;
+    facts += child_facts;
+    facts += leaf_facts;
+    facts += other_facts;
+    for goal in [parent, child, other] {
+        facts += status_fragment(goal, "doing", None, at(-600))?;
+    }
+    let note = |t| {
+        note_fragment(leaf, "progress", vec![], vec![], vec![], None, at(t))
+            .unwrap()
+            .0
+    };
+    facts += note(30);
+    write(facts)?;
+    let tick = |o: &mut Observer, t| o.observe(&f.spawn, host, epoch(t));
+    assert!(list(storage, epoch(59))?.is_empty());
+    let installed = rule_members()?;
+    activate()?;
+    tick(&mut observer, 59)?;
+    assert_eq!(rule_members()?, installed);
+    tick(&mut observer, 60)?;
+    assert_eq!(list(storage, epoch(60))?, [other]);
+    assert!(f.spawn.occurrences(placed.zooid)?.is_empty());
+    assert!(settle()? > 0);
+    // Completion after inference, before consumption, invalidates the request.
+    write(status_fragment(other, "done", None, at(61))?)?;
+    tick(&mut observer, 62)?;
+    assert!(f.spawn.occurrences(placed.zooid)?.is_empty());
+    tick(&mut observer, 90)?;
+    assert!(settle()? > 0);
+    // A grandchild's note invalidates both ancestors in the same snapshot.
+    write(note(91))?;
+    tick(&mut observer, 92)?;
+    assert!(list(storage, epoch(150))?.is_empty());
+    assert!(f.spawn.occurrences(placed.zooid)?.is_empty());
+    tick(&mut observer, 151)?;
+    assert!(settle()? > 0);
+    tick(&mut observer, 152)?;
+    let mut quiet = list(storage, epoch(152))?;
+    quiet.sort();
+    let mut expected = [parent, child];
+    expected.sort();
+    assert_eq!(quiet, expected);
+    let occurrences = || f.spawn.occurrences(placed.zooid);
+    assert_eq!(occurrences()?.len(), 2);
+    let wake = started(f.spawn.realise(&node)?);
+    assert!(wake.occurrence.is_some());
+    f.settle(name, &wake)?;
+    set_state(&f.launcher, "inactive");
+    let held = rule_members()?;
+    for t in 153..163 {
+        tick(&mut observer, t)?;
+    }
+    observer = Observer::default();
+    tick(&mut observer, 163)?;
+    assert_eq!(rule_members()?, held);
+    assert_eq!(occurrences()?.len(), 2);
+    assert!(matches!(
+        refused(f.spawn.realise(&node)?),
+        Refusal::AlreadyRealised { .. }
+    ));
+    write(note(164))?;
+    tick(&mut observer, 224)?;
+    assert!(settle()? > 0);
+    tick(&mut observer, 225)?;
+    assert_eq!(occurrences()?.len(), 4);
+    f.spawn.despawn(&crate::spawn::DespawnRequest {
+        name: name.into(),
+        persona: "agent-cc".into(),
+        report: None,
+        reason: None,
+    })?;
+    assert!(activate().is_err());
+    write(note(226))?;
+    tick(&mut observer, 286)?;
+    assert!(settle()? > 0);
+    tick(&mut observer, 287)?;
+    assert_eq!(occurrences()?.len(), 4);
+    Ok(())
+}
+
+#[test]
 fn a_retried_slot_names_one_occurrence_and_starts_nothing() {
     let f = fixture();
     let first = spawn_slot(

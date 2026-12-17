@@ -24,6 +24,16 @@ use crate::storage::Storage;
 
 const TOOLS: &[Tool] = &[
     Tool {
+        name: "rules_idle_install",
+        description: "Activate the stored idle-doing rule for an existing zooid's exact standing declaration on this node. The interval is in seconds. Does not spawn or move the recipient.",
+        input_schema: r#"{"type":"object","properties":{"zooid":{"type":"string","pattern":"^[0-9a-fA-F]{32}$"},"declaration":{"type":"string","pattern":"^[0-9a-fA-F]{32}$"},"host":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"},"seconds":{"type":"integer","minimum":1}},"required":["zooid","declaration","host","seconds"],"additionalProperties":false}"#,
+    },
+    Tool {
+        name: "rules_idle_list",
+        description: "List every doing goal whose whole subtree is currently quiet for the installed interval. Recheck before acting. Returns goal IDs for goals_show.",
+        input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+    },
+    Tool {
         name: "rules_view_seed",
         description: "Publish a built-in seed malleable Avalanche view (`quota-summary` default, or `habit-due`) into the workspace's `rules` collection and return its pinned `view_revision` ID.",
         input_schema: r#"{"type":"object","properties":{"view":{"type":"string","enum":["quota-summary","habit-due"],"default":"quota-summary"}},"additionalProperties":false}"#,
@@ -87,6 +97,15 @@ struct EmptyArguments {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct IdleInstall {
+    zooid: String,
+    declaration: String,
+    host: String,
+    seconds: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ShowArguments {
     revision: String,
 }
@@ -141,6 +160,28 @@ impl Faculty for Rules {
 
     fn call(&self, name: &str, arguments: Bytes, output: &mut Out<'_>) -> Result<()> {
         match name {
+            "rules_idle_install" => {
+                let args: IdleInstall = decode_arguments(arguments)?;
+                let zooid = parse_id("zooid", &args.zooid)?;
+                let declaration = parse_id("declaration", &args.declaration)?;
+                let host = crate::spawn::declaration::parse_host(&args.host)?;
+                super::idle::install(&self.storage, zooid, declaration, host, args.seconds)?;
+                output.line(format!(
+                    "Idle rule active for {zooid:x} under {declaration:x} after {} seconds",
+                    args.seconds
+                ))
+            }
+            "rules_idle_list" => {
+                let _: EmptyArguments = decode_arguments(arguments)?;
+                let goals = super::idle::list(&self.storage, crate::clock::now()?)?;
+                if goals.is_empty() {
+                    return output.line("No current quiet goals.");
+                }
+                for id in goals {
+                    output.line(format!("{id:x}"))?;
+                }
+                Ok(())
+            }
             "rules_view_seed" => {
                 let args: SeedArguments = decode_arguments(arguments)?;
                 let (view_name, source) = match args.view.as_str() {

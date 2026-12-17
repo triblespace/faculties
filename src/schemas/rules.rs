@@ -48,7 +48,11 @@ pub const ENVIRONMENT_ANCHOR: Id = id_hex!("934A35DA7C68AC968075FF13726ED440");
 /// The ignite rule's revision, as written in `src/rules/ignite.rules`.
 pub const IGNITE_REVISION: Id = id_hex!("CD7AE21BC2F0E6D765466116C73DF819");
 
-/// The ask-jp rule's revision, as written in `src/rules/ask_jp.rules`.
+/// Stored idle-doing program. This revision and the idle vocabulary were
+/// minted with `trible genid` on 2026-12-17.
+pub const IDLE_REVISION: Id = id_hex!("23E41A56FD1E22727CFE140B7DB83962");
+
+/// Historical ask-jp revision, retained for interpreting stored readings.
 pub const ASK_JP_REVISION: Id = id_hex!("CDE937E729EEDD5B56BA737AECCC1039");
 
 /// Kind marker of one effector decision about one concluded request. Past
@@ -61,6 +65,17 @@ pub const KIND_EFFECT: Id = id_hex!("BB26DE3AF498FE2A477689A58C27C90C");
 pub mod rules {
     use super::*;
     attributes! {
+        /// Minimum silence in seconds for this execution reading.
+        "0ABBDDCACF13EC3328C1F92A14B3A431" as idle_seconds: inlineencodings::U256BE;
+        /// Reading under which this sensor observed the subtree.
+        "4FD6E8DDBD7AA8CCB4819224133B06DA" as observed_under: inlineencodings::GenId;
+        /// Goal with a current doing status at this observation.
+        "E3A6EA1190D1100580EBC463E7A88C1C" as doing: inlineencodings::GenId;
+        /// Most recent event in the subtree whose quiet interval elapsed.
+        "74864A531532DE7D3B6FC19C2A88A23A" as quiet_after: inlineencodings::GenId;
+        /// Request core, together with idle_after.
+        "D68F56C82034E15C78C31494D392C9EF" as idle_for: inlineencodings::GenId;
+        "502C668EFB523F4B3DE9993C2D132D68" as idle_after: inlineencodings::GenId;
         /// Sensor: at this tick the goal was eligible for ignition.
         "D2FB20C0266A3F4189A99A5E9BE1484D" as eligible: inlineencodings::GenId;
         /// Sensor: at this tick the weekly Claude quota was under or on pace,
