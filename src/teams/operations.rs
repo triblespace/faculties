@@ -7,8 +7,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::thread;
 use std::time::Duration as StdDuration;
-use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
-use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 #[cfg(test)]
 use crate::storage::initialize_signer;
@@ -16,7 +14,9 @@ use crate::storage::initialize_signer;
 use crate::storage::open_secrets_collection;
 #[cfg(test)]
 use crate::storage::{load_signer, open_pile_strict};
-use crate::storage::{AcquiringReader, FactArchive, FacultySnapshot, FacultyStore, Noted, Storage};
+use crate::storage::{
+    AcquiringReader, Authored, Commit, FactArchive, FacultySnapshot, Noted, Storage,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
 use hifitime::{Epoch, TimeScale};
@@ -27,9 +27,9 @@ use serde_json::{json, Value as JsonValue};
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
 use triblespace::core::blob::encodings::succinctarchive::Rank9AcceleratedSuccinctArchiveBlob;
 use triblespace::core::blob::Bytes;
-use triblespace::core::collection::{
-    Collection, CollectionCommit, CollectionSnapshotExt, CollectionStoreExt, Support,
-};
+#[cfg(test)]
+use triblespace::core::collection::CollectionStoreExt;
+use triblespace::core::collection::{Collection, CollectionSnapshotExt, Support};
 use triblespace::core::metadata;
 use triblespace::core::query::TriblePattern;
 use triblespace::core::repo::BlobStoreGet;
@@ -699,7 +699,6 @@ struct TeamsSession {
     support: Support<SimpleArchive>,
     facts: FactArchive,
     reader: AcquiringReader<FacultySnapshot>,
-    signer: ed25519_dalek::SigningKey,
     secret_collection: secret_storage::SecretsCollection,
     secrets: SecretsSnapshot<AcquiringReader<FacultySnapshot>>,
     notices: Vec<String>,
@@ -720,7 +719,7 @@ impl TeamsSession {
         &mut self,
         mut fragment: Fragment,
         description: &'static str,
-    ) -> Result<Option<CollectionCommit>> {
+    ) -> Result<Option<Commit>> {
         // A page is one independently signed transaction: it may refer to
         // earlier receipts, but it must carry its own message identity
         // closure. This is a publication-boundary check over the staged
@@ -761,29 +760,16 @@ impl TeamsSession {
 
         fragment.describe_with(entity! { metadata::description: description });
         let storage = self.storage.clone();
-        storage.with_store(|pile, _, runtime| {
-            crate::collection_names::require_command_write_admission_acquiring(
-                pile,
-                self.collection,
-                &self.signer,
-                "Teams",
-                "teams read",
-                runtime,
-            )?;
-            let commit = pile
-                .commit(self.collection, &self.signer, fragment)
+        storage.with_authored(|writer, runtime| {
+            let commit = writer
+                .commit_command(self.collection, fragment, "Teams", "teams read", runtime)
                 .context("commit Teams fragment")?;
-            runtime.block_on(async {
-                // A write derives its own leaves into every view of its
-                // collection, so the commit is readable through them at once.
-                drop(
-                    crate::storage::ensure_downstream(pile, self.collection, &self.signer)
-                        .await
-                        .context("Teams fragment was committed, but ensuring its views failed")?,
-                );
-                Ok::<_, anyhow::Error>(())
-            })?;
-            self.refresh_secrets_for(pile, None, runtime)?;
+            // A write derives its own leaves into every view of its
+            // collection, so the commit is readable through them at once.
+            writer
+                .ensure_downstream(self.collection)
+                .context("Teams fragment was committed, but ensuring its views failed")?;
+            self.refresh_secrets_for(writer, None, runtime)?;
             Ok(Some(commit))
         })
     }
@@ -793,21 +779,21 @@ impl TeamsSession {
         // support. Only Secrets gets a new observation here.
         let support = self.support.clone();
         let storage = self.storage.clone();
-        storage
-            .with_store(|pile, _, runtime| self.refresh_secrets_for(pile, Some(support), runtime))
+        storage.with_authored(|writer, runtime| {
+            self.refresh_secrets_for(writer, Some(support), runtime)
+        })
     }
 
     fn refresh_secrets_for(
         &mut self,
-        pile: &mut FacultyStore,
+        writer: &mut Authored<'_>,
         support: Option<Support<SimpleArchive>>,
         runtime: &std::sync::Arc<tokio::runtime::Runtime>,
     ) -> Result<()> {
-        let snapshot = runtime
-            .block_on(self.secret_collection.ensure(pile, &self.signer))
+        let secrets = writer
+            .observe_secrets(self.secret_collection, runtime)
             .context("refresh configured Secrets collection for Teams")?;
-        let reader = AcquiringReader::new(snapshot, std::sync::Arc::clone(runtime));
-        let secrets = secret_storage::snapshot_acquiring(reader.clone(), self.secret_collection)?;
+        let reader = secrets.store_snapshot().clone();
         // A credential-only refresh keeps the session's Teams facts and
         // support as they were selected; only Secrets and the reader move.
         // A Teams commit observes the ordinary view at this final snapshot.
@@ -827,6 +813,27 @@ impl TeamsSession {
         Ok(())
     }
 
+    /// Check that new Secrets and Teams credentials can be published before
+    /// any external OAuth effect (refreshing a single-use refresh token or
+    /// starting a device-code flow).
+    fn preflight_secret_publication(&self) -> Result<()> {
+        self.storage.with_authored(|writer, runtime| {
+            let crate::storage::NodeKey::Legacy(signer) = writer.key() else {
+                bail!(
+                    "keyed Secrets publication is unavailable; bind an existing exact Teams \
+                     Secrets version with `teams auth set`"
+                );
+            };
+            self.storage.open_secrets_collection(
+                writer.store(),
+                signer.verifying_key(),
+                runtime,
+                true,
+            )?;
+            writer.preflight_command(self.collection, "Teams", "teams read", runtime)
+        })
+    }
+
     fn add_secret(
         &mut self,
         name: &str,
@@ -835,16 +842,24 @@ impl TeamsSession {
     ) -> Result<Id> {
         let secret = self
             .storage
-            .with_store(|pile, _, runtime| {
+            .with_authored(|writer, runtime| {
+                // The vault still signs both the version and recipient deliveries
+                // with its envelope key. Never sign these with a retired key.
+                let crate::storage::NodeKey::Legacy(signer) = writer.key() else {
+                    bail!(
+                        "keyed Secrets publication is unavailable; bind an existing exact Teams \
+                         Secrets version with `teams auth set`"
+                    );
+                };
                 self.storage.open_secrets_collection(
-                    pile,
-                    self.signer.verifying_key(),
+                    writer.store(),
+                    signer.verifying_key(),
                     runtime,
                     true,
                 )?;
                 secret_storage::add_secret(
-                    pile,
-                    &self.signer,
+                    writer.store(),
+                    signer,
                     self.secret_collection,
                     name,
                     plaintext,
@@ -886,44 +901,27 @@ impl TeamsStorage {
         operation: impl FnOnce(&mut TeamsSession) -> Result<T>,
     ) -> Result<T> {
         self.storage.scope(|storage| {
-            let mut session = storage.with_store(|pile, signer, runtime| {
-                let collection = self.storage.open_collection_read(
-                    pile,
+            let node = storage.node_key()?.id();
+            let storage = storage.clone().with_expected_signer(node);
+            let mut session = storage.with_authored(|writer, runtime| {
+                let node = writer.key().id();
+                let collection = storage.open_collection_read_as(
+                    writer.store(),
                     DEFAULT_SCOPE_ID,
-                    signer.verifying_key(),
+                    &node,
                     runtime,
                 )?;
-                let maintained_succinct = pile.attach(collection, simple_to_succinct())?;
-                let maintained_rank9 =
-                    pile.attach(collection, raw_to_rank9(maintained_succinct))?;
-                let secret_collection = self.storage.open_secrets_collection(
-                    pile,
-                    signer.verifying_key(),
-                    runtime,
-                    false,
-                )?;
-                // The session carries the source and attaches the frontier
-                // the carry leaves; a commit neither attachment reaches yet
-                // is read from its own bytes, and what this key cannot
-                // attach is lag, not a failure.
-                let snapshot = runtime.block_on(async {
-                    crate::storage::tolerate_own_lag(
-                        pile.maintain_attached(maintained_succinct, signer).await,
-                    )
-                    .context("maintain Teams fact collection")?;
-                    crate::storage::tolerate_own_lag(
-                        pile.maintain_attached(maintained_rank9, signer).await,
-                    )
-                    .context("maintain Teams fact collection")?;
-                    let snapshot = secret_collection
-                        .ensure(pile, signer)
-                        .await
-                        .context("observe configured Secrets collection for Teams")?;
-                    Ok::<_, anyhow::Error>(snapshot)
-                })?;
-                let reader = AcquiringReader::new(snapshot, std::sync::Arc::clone(runtime));
-                let secrets =
-                    secret_storage::snapshot_acquiring(reader.clone(), secret_collection)?;
+                let (_, maintained_rank9) =
+                    crate::storage::attach_fact_indexes(writer.store(), collection)?;
+                let secret_collection =
+                    storage.open_secrets_read_as(writer.store(), &node, runtime)?;
+                // Observe Secrets and Teams through one final immutable snapshot;
+                // Teams fact indexes are attached without read-side upkeep so
+                // tolerant reads report unread foundations instead of failing early.
+                let secrets = writer
+                    .observe_secrets(secret_collection, runtime)
+                    .context("observe configured Secrets collection for Teams")?;
+                let reader = secrets.store_snapshot().clone();
                 let observed = reader
                     .attached_acquiring(maintained_rank9)
                     .context("observe Teams through Secrets snapshot")?;
@@ -943,7 +941,6 @@ impl TeamsStorage {
                     support,
                     facts,
                     reader,
-                    signer: signer.clone(),
                     secret_collection,
                     secrets,
                     notices: Vec::new(),
@@ -973,11 +970,7 @@ impl TeamsStorage {
     }
 
     #[cfg(test)]
-    fn publish(
-        &self,
-        fragment: Fragment,
-        message: &'static str,
-    ) -> Result<Option<CollectionCommit>> {
+    fn publish(&self, fragment: Fragment, message: &'static str) -> Result<Option<Commit>> {
         self.with_session(|session| session.commit(fragment, message))
     }
 }
@@ -1043,9 +1036,10 @@ fn require_exact_secret(session: &TeamsSession, id: Id, label: &str) -> Result<I
 }
 
 fn open_exact_secret(session: &TeamsSession, secret: Id) -> Result<Vec<u8>> {
+    let opening_key = session.storage.envelope_key()?;
     session
         .secrets
-        .open(secret, &session.signer)
+        .open(secret, &opening_key)
         .with_context(|| format!("open exact Teams Secrets version {secret:x}"))
 }
 
@@ -1333,6 +1327,7 @@ fn get_delegated_token(config: &TeamsBridgeConfig, session: &mut TeamsSession) -
     let refresh = bundle.refresh_token.as_deref().ok_or_else(|| {
         anyhow::anyhow!("delegated token expired without a refresh token; run `teams login`")
     })?;
+    session.preflight_secret_publication()?;
     let refreshed = refresh_token(
         &config.tenant,
         &config.client_id,
@@ -1817,6 +1812,7 @@ fn login_device_code_collection(
     let explicit_client_version = client_secret_version
         .map(|id| require_exact_secret(session, id, "client-secret version"))
         .transpose()?;
+    session.preflight_secret_publication()?;
     let device = request_device_code(tenant, client_id, &scopes)?;
     if let Some(message) = &device.message {
         prompt(message)?;
@@ -2155,13 +2151,10 @@ pub fn validate_send_filename(filename: &str) -> Result<()> {
     if filename.starts_with(' ') || filename.ends_with(' ') || filename.ends_with('.') {
         bail!("attachment filename {filename:?} must not start/end with space or end with '.'");
     }
-    if filename
-        .chars()
-        .any(|c| c.is_control() || matches!(c, '/' | '\\' | '"' | '*' | ':' | '<' | '>' | '?' | '|'))
-    {
-        bail!(
-            "attachment filename {filename:?} contains characters forbidden by OneDrive/Teams"
-        );
+    if filename.chars().any(|c| {
+        c.is_control() || matches!(c, '/' | '\\' | '"' | '*' | ':' | '<' | '>' | '?' | '|')
+    }) {
+        bail!("attachment filename {filename:?} contains characters forbidden by OneDrive/Teams");
     }
     Ok(())
 }
@@ -2309,8 +2302,7 @@ fn resolve_chat_recipients(
         if !status.is_success() {
             bail!("read chat members failed: status={status} body={body}");
         }
-        let parsed: JsonValue =
-            serde_json::from_str(&body).context("parse chat members JSON")?;
+        let parsed: JsonValue = serde_json::from_str(&body).context("parse chat members JSON")?;
         if let Some(items) = parsed.get("value").and_then(JsonValue::as_array) {
             for member in items {
                 let user_id = member
@@ -2384,7 +2376,16 @@ fn upload_error_hint(status: reqwest::StatusCode) -> &'static str {
     }
 }
 
-fn parse_drive_item_response(body: &str, fallback_name: &str) -> Result<(String, String, Option<String>, Option<String>, Option<String>)> {
+fn parse_drive_item_response(
+    body: &str,
+    fallback_name: &str,
+) -> Result<(
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+)> {
     let parsed: JsonValue = serde_json::from_str(body).context("parse OneDrive driveItem JSON")?;
     let item_id = parsed
         .get("id")
@@ -2460,7 +2461,12 @@ fn upload_chat_attachment(
                 }
             }))
             .send()
-            .with_context(|| format!("POST OneDrive createUploadSession for {}", attachment.filename))?;
+            .with_context(|| {
+                format!(
+                    "POST OneDrive createUploadSession for {}",
+                    attachment.filename
+                )
+            })?;
         let session_status = session_resp.status();
         let session_body = session_resp.text().unwrap_or_default();
         if !session_status.is_success() {
@@ -2492,7 +2498,9 @@ fn upload_chat_attachment(
                 .header(reqwest::header::CONTENT_RANGE, content_range)
                 .body(chunk)
                 .send()
-                .with_context(|| format!("PUT OneDrive upload chunk for {}", attachment.filename))?;
+                .with_context(|| {
+                    format!("PUT OneDrive upload chunk for {}", attachment.filename)
+                })?;
             let chunk_status = chunk_resp.status();
             let chunk_body = chunk_resp.text().unwrap_or_default();
             if !chunk_status.is_success() {
@@ -2636,7 +2644,8 @@ fn send_message_with_base(
             Vec::new(),
         )
     } else {
-        let recipients = resolve_chat_recipients(&client, token, graph_base, chat_id, self_user_id)?;
+        let recipients =
+            resolve_chat_recipients(&client, token, graph_base, chat_id, self_user_id)?;
         let shared_labels: Vec<String> = recipients.iter().map(|r| r.label.clone()).collect();
         let mut uploaded = Vec::with_capacity(attachments.len());
         for attachment in attachments {
@@ -4758,7 +4767,7 @@ mod tests {
                     teams_core::AuthProfileHead::Unique(profile_id)
                 );
                 assert!(session.secrets.contains(client_secret));
-                let opened_client = session.secrets.open(client_secret, &session.signer)?;
+                let opened_client = open_exact_secret(session, client_secret)?;
                 assert_eq!(opened_client, b"distinct-test-client-secret");
                 Ok(())
             })
@@ -4801,10 +4810,7 @@ mod tests {
                     session.add_secret("teams/session-test", b"configured", observed_at)?;
                 assert_session_has_one_store_watermark(session);
                 assert_eq!(session.support, support);
-                assert_eq!(
-                    session.secrets.open(secret, &session.signer)?,
-                    b"configured"
-                );
+                assert_eq!(open_exact_secret(session, secret)?, b"configured");
                 Ok(())
             })
             .unwrap();
@@ -4864,11 +4870,12 @@ mod tests {
 
         // Model an additive cutover that retained Teams provenance while the
         // old secret representation itself was deliberately left behind.
-        let signer = load_signer(&fixture.pile, Some(&fixture.key)).unwrap();
-        let mut pile = open_pile_strict(&fixture.pile).unwrap();
+        let (mut pile, signer) =
+            crate::storage::open_pile_signed(&fixture.pile, Some(&fixture.key)).unwrap();
         let collection =
             open_configured(&mut pile, DEFAULT_SCOPE_ID, signer.verifying_key()).unwrap();
         pile.commit(collection, &signer, historical).unwrap();
+        crate::storage::carry_facts(&mut pile, collection, &signer);
         pile.close().unwrap();
 
         fixture
@@ -6804,9 +6811,13 @@ mod tests {
         assert!(extract_etag_guid("no-guid-here").is_err());
 
         assert!(validate_send_filename("Scan 2026-12 (1).pdf").is_ok());
-        for bad in ["", ".", "..", "a/b.pdf", "a\\b.pdf", "a:b.pdf", "lead ", "trail.", "a\nb.pdf"]
-        {
-            assert!(validate_send_filename(bad).is_err(), "expected err for {bad:?}");
+        for bad in [
+            "", ".", "..", "a/b.pdf", "a\\b.pdf", "a:b.pdf", "lead ", "trail.", "a\nb.pdf",
+        ] {
+            assert!(
+                validate_send_filename(bad).is_err(),
+                "expected err for {bad:?}"
+            );
         }
         assert_eq!(
             escape_html("Hi <team> & \"friends\"\nline 2"),
@@ -6850,7 +6861,10 @@ mod tests {
                 }),
             ),
             // 4. POST /me/drive/items/drive-item-001/invite
-            (200, json!({ "value": [{ "id": "perm-1", "roles": ["read"] }] })),
+            (
+                200,
+                json!({ "value": [{ "id": "perm-1", "roles": ["read"] }] }),
+            ),
             // 5. POST /chats/{chat_id}/messages
             (201, json!({ "id": "teams-msg-42" })),
         ]);
@@ -6871,7 +6885,9 @@ mod tests {
         let requests = mock.finish();
         assert_eq!(requests.len(), 5);
         assert_eq!(requests[0].method, "GET");
-        assert!(requests[0].path.starts_with("/chats/19%3Achat-one%40thread.v2/members"));
+        assert!(requests[0]
+            .path
+            .starts_with("/chats/19%3Achat-one%40thread.v2/members"));
         assert_eq!(requests[1].method, "PUT");
         assert_eq!(
             requests[1].path,
@@ -6897,7 +6913,10 @@ mod tests {
             }])
         );
         assert_eq!(requests[4].method, "POST");
-        assert_eq!(requests[4].path, "/chats/19%3Achat-one%40thread.v2/messages");
+        assert_eq!(
+            requests[4].path,
+            "/chats/19%3Achat-one%40thread.v2/messages"
+        );
         let msg_json: JsonValue = serde_json::from_slice(&requests[4].body).unwrap();
         assert_eq!(msg_json["body"]["contentType"], "html");
         assert_eq!(
@@ -6922,7 +6941,10 @@ mod tests {
             sent.attachments[0].attachment_id,
             "d0ac524a-a974-4f2e-99c0-1244ef79da86"
         );
-        assert_eq!(sent.attachments[0].shared_with, vec!["colleague@example.test"]);
+        assert_eq!(
+            sent.attachments[0].shared_with,
+            vec!["colleague@example.test"]
+        );
     }
 
     #[test]
@@ -6944,7 +6966,10 @@ mod tests {
             }],
         )
         .unwrap_err();
-        assert!(err.to_string().contains("no other identifiable recipients"), "{err:#}");
+        assert!(
+            err.to_string().contains("no other identifiable recipients"),
+            "{err:#}"
+        );
         let solo_reqs = mock_solo.finish();
         assert_eq!(solo_reqs.len(), 1, "must not upload if no recipients exist");
 
@@ -6980,7 +7005,11 @@ mod tests {
         assert!(err.to_string().contains("drive-item-999"), "{err:#}");
         assert!(err.to_string().contains("Files.ReadWrite"), "{err:#}");
         let fail_reqs = mock_invite_fail.finish();
-        assert_eq!(fail_reqs.len(), 3, "must not POST /messages when invite fails");
+        assert_eq!(
+            fail_reqs.len(),
+            3,
+            "must not POST /messages when invite fails"
+        );
     }
 
     #[test]
@@ -7010,10 +7039,7 @@ mod tests {
                 200,
                 json!({ "value": [{ "userId": "recipient-guid-only" }] }),
             ),
-            (
-                200,
-                json!({ "uploadUrl": "PLACEHOLDER" }),
-            ),
+            (200, json!({ "uploadUrl": "PLACEHOLDER" })),
             (202, json!({ "nextExpectedRanges": ["3276800-"] })),
             (
                 201,
@@ -7060,7 +7086,10 @@ mod tests {
             big_reqs[2].headers
         );
         assert!(
-            !big_reqs[2].headers.iter().any(|(k, _)| k == "authorization"),
+            !big_reqs[2]
+                .headers
+                .iter()
+                .any(|(k, _)| k == "authorization"),
             "pre-authenticated uploadUrl must not receive Bearer token"
         );
         assert_eq!(big_reqs[3].method, "PUT");
@@ -7078,6 +7107,280 @@ mod tests {
             }])
         );
         assert_eq!(sent_big.message_id.as_deref(), Some("big-msg-1"));
-        assert_eq!(sent_big.attachments[0].shared_with, vec!["recipient-guid-only"]);
+        assert_eq!(
+            sent_big.attachments[0].shared_with,
+            vec!["recipient-guid-only"]
+        );
+    }
+
+    #[test]
+    fn typed_teams_binds_opens_tokens_and_refuses_refresh_before_network() -> Result<()> {
+        use crate::storage::Author;
+        use triblespace::core::{
+            repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44, signing_key_file,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("teams.pile");
+        fs::File::create(&path)?;
+        let owner_key = dir.path().join("owner.key");
+        let owner = initialize_signer(&path, Some(&owner_key))?;
+        let now = now_epoch_secs()?;
+        let (vault_root, fresh_version, expired_version) = {
+            let mut pile = open_pile_strict(&path)?;
+            let vault = open_secrets_collection(&mut pile, owner.verifying_key())?;
+            let fresh_bundle = DelegatedTokenBundle {
+                access_token: "scratch-valid-access".into(),
+                refresh_token: Some("scratch-refresh-unused".into()),
+                expires_at_unix: now + 3600,
+                token_type: Some("Bearer".into()),
+                scope: Some("Chat.Read".into()),
+            };
+            let expired_bundle = DelegatedTokenBundle {
+                access_token: "scratch-expired-access".into(),
+                refresh_token: Some("scratch-refresh-must-not-be-consumed".into()),
+                expires_at_unix: 1,
+                token_type: Some("Bearer".into()),
+                scope: Some("Chat.Read".into()),
+            };
+            let fresh_id = secret_storage::add_secret(
+                &mut pile,
+                &owner,
+                vault,
+                "teams/delegated-token/fresh",
+                &serde_json::to_vec(&fresh_bundle)?,
+                clock::point_now()?,
+            )?;
+            let expired_id = secret_storage::add_secret(
+                &mut pile,
+                &owner,
+                vault,
+                "teams/delegated-token/expired",
+                &serde_json::to_vec(&expired_bundle)?,
+                clock::point_now()?,
+            )?;
+            pile.close()?;
+            (vault.handle(), fresh_id, expired_id)
+        };
+
+        let key = dir.path().join("self.key");
+        let other = dir.path().join("other.key");
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        signing_key_file::init_typed(&other, SCHEME_ML_DSA_44)?;
+
+        let bootstrap = Storage::shared_local(path.clone(), Some(key.clone()));
+        let teams_root = bootstrap.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            Ok(bootstrap
+                .open_collection_write_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?
+                .handle())
+        })?;
+        let routes = [
+            (DEFAULT_SCOPE_ID, teams_root),
+            (crate::secrets::DEFAULT_SCOPE_ID, vault_root),
+        ];
+        let selected = bootstrap.with_collections(routes.into());
+        let teams = Teams::with_storage(selected.clone());
+
+        // Typed-only (no retained delivery key): auth_set, context_set, context_show, auth_status.
+        teams.auth_set(AuthProfileInput {
+            tenant: "tenant-scratch".into(),
+            client_id: "client-scratch".into(),
+            user_id: "user-scratch".into(),
+            scopes: "Chat.Read".into(),
+            client_secret_version: None,
+            delegated_token_version: Some(fresh_version),
+        })?;
+        teams.context_set("tenant-scratch", "Bulti", "work-only")?;
+        let ctx = teams.context_show()?;
+        assert!(ctx.notes.is_empty(), "{:?}", ctx.notes);
+        assert_eq!(ctx.value.name.as_deref(), Some("Bulti"));
+        let status = teams.auth_status()?;
+        assert!(status.notes.is_empty(), "{:?}", status.notes);
+        assert!(status.value.contains("tenant-scratch"));
+
+        // Interactive login must refuse before any external HTTP call or prompt.
+        let mut prompted = false;
+        let login_err = teams
+            .login(
+                LoginInput {
+                    tenant: "127.0.0.1.invalid",
+                    client_id: "client-scratch",
+                    scopes: "Chat.Read",
+                    client_secret: None,
+                    client_secret_version: None,
+                },
+                &mut |_| {
+                    prompted = true;
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert!(!prompted, "login must refuse before external device code");
+        assert!(
+            format!("{login_err:#}").contains("keyed Secrets publication"),
+            "{login_err:#}"
+        );
+
+        // Opening the delivered token without a delivery key fails naming the delivery key.
+        let open_err = storage(&teams.config)
+            .with_session(|session| {
+                let source = selected_source(session, Some("tenant-scratch"))?;
+                let bridge = resolve_auth_config(session, &teams.config, source)?;
+                get_delegated_token(&bridge, session)
+            })
+            .unwrap_err();
+        assert!(
+            format!("{open_err:#}").contains("delivery key"),
+            "{open_err:#}"
+        );
+        selected.close()?;
+
+        // Retain the delivery key beside self.key and reopen:
+        // valid token opens cleanly; expired token refuses BEFORE consuming the refresh token.
+        fs::rename(
+            owner_key,
+            key.with_file_name(signing_key_file::switch::RETIRED_NAME),
+        )?;
+        let switched =
+            Storage::shared_local(path.clone(), Some(key.clone())).with_collections(routes.into());
+        let teams = Teams::with_storage(switched.clone());
+
+        let token = storage(&teams.config).with_session(|session| {
+            let source = selected_source(session, Some("tenant-scratch"))?;
+            let bridge = resolve_auth_config(session, &teams.config, source)?;
+            get_delegated_token(&bridge, session)
+        })?;
+        assert_eq!(token, "scratch-valid-access");
+
+        // Switch profile to expired token (signed with ML-DSA-44) and verify pre-refresh refusal.
+        teams.auth_set(AuthProfileInput {
+            tenant: "tenant-scratch".into(),
+            client_id: "client-scratch".into(),
+            user_id: "user-scratch".into(),
+            scopes: "Chat.Read".into(),
+            client_secret_version: None,
+            delegated_token_version: Some(expired_version),
+        })?;
+        let refresh_err = storage(&teams.config)
+            .with_session(|session| {
+                let source = selected_source(session, Some("tenant-scratch"))?;
+                let bridge = resolve_auth_config(session, &teams.config, source)?;
+                get_delegated_token(&bridge, session)
+            })
+            .unwrap_err();
+        assert!(
+            format!("{refresh_err:#}").contains("keyed Secrets publication"),
+            "expired token must refuse before network refresh: {refresh_err:#}"
+        );
+
+        // Login still refuses on a switched node (no legacy fallback).
+        let switched_login_err = teams
+            .login(
+                LoginInput {
+                    tenant: "127.0.0.1.invalid",
+                    client_id: "client-scratch",
+                    scopes: "Chat.Read",
+                    client_secret: None,
+                    client_secret_version: None,
+                },
+                &mut |_| Ok(()),
+            )
+            .unwrap_err();
+        assert!(
+            format!("{switched_login_err:#}").contains("keyed Secrets publication"),
+            "{switched_login_err:#}"
+        );
+
+        // Unauthorized ML-DSA-44 key is refused on read and write.
+        let denied = Teams::with_storage(
+            Storage::new(path.clone(), Some(other)).with_collections(routes.into()),
+        );
+        assert!(denied.auth_status().is_err());
+
+        // Add absent + malformed typed foundations: tolerant auth_status survives and names both,
+        // while strict auth_set refuses with IncompleteAttachedRead.
+        let (absent_hex, malformed_hex) = switched.with_authored(|writer, _| {
+            use crate::storage::NodeKey;
+            use triblespace::core::blob::Blob;
+            use triblespace::core::collection::{empty_metadata_handle, KeyedCommit};
+            use triblespace::core::repo::{BlobStorePut, KeyedCommitStore};
+            use triblespace::core::signing::{SigningPublicKey, SigningSignature};
+
+            let NodeKey::Keyed(node) = writer.key() else {
+                bail!("expected keyed node");
+            };
+            let signer = node.signer();
+            let absent_data = Inline::new([0x7c; 32]);
+            let malformed_handle = writer
+                .store()
+                .put::<RawBytes, _>(Blob::<RawBytes>::new(Bytes::from_source(
+                    b"not a valid simple archive".to_vec(),
+                )))
+                .map_err(|e| anyhow!("put malformed blob: {e:?}"))?;
+            let malformed_data = Inline::new(malformed_handle.raw);
+            for data in [absent_data, malformed_data] {
+                let (record, pub_blob, sig_blob) =
+                    KeyedCommit::sign(signer, teams_root, data, empty_metadata_handle())?;
+                writer
+                    .store()
+                    .put::<SigningPublicKey, _>(pub_blob)
+                    .map_err(|e| anyhow!("put pubkey: {e:?}"))?;
+                writer
+                    .store()
+                    .put::<SigningSignature, _>(sig_blob)
+                    .map_err(|e| anyhow!("put sig: {e:?}"))?;
+                writer
+                    .store()
+                    .insert_keyed_commit(&record)
+                    .map_err(|e| anyhow!("insert keyed commit: {e:?}"))?;
+            }
+            Ok((
+                hex::encode(absent_data.raw),
+                hex::encode(malformed_data.raw),
+            ))
+        })?;
+
+        let tolerant = teams.auth_status()?;
+        assert!(
+            tolerant.notes.iter().any(|note| note.contains(&absent_hex)),
+            "{:?}",
+            tolerant.notes
+        );
+        assert!(
+            tolerant
+                .notes
+                .iter()
+                .any(|note| note.contains(&malformed_hex)),
+            "{:?}",
+            tolerant.notes
+        );
+        let strict_err = teams
+            .auth_set(AuthProfileInput {
+                tenant: "tenant-scratch".into(),
+                client_id: "client-scratch".into(),
+                user_id: "user-scratch".into(),
+                scopes: "Chat.Read".into(),
+                client_secret_version: None,
+                delegated_token_version: Some(fresh_version),
+            })
+            .unwrap_err();
+        assert!(
+            strict_err
+                .chain()
+                .any(|cause| cause.is::<crate::storage::IncompleteAttachedRead>()),
+            "{strict_err:#}"
+        );
+
+        switched.with_authored(|writer, _| {
+            let commits = writer.store().snapshot()?.keyed_commits(teams_root)?;
+            // auth_set(fresh) + context_set + auth_set(expired) + 2 synthetic unreadable = 5
+            assert_eq!(commits.len(), 5);
+            assert!(commits
+                .iter()
+                .all(|commit| Author::Keyed(commit.public_key()) == writer.author()));
+            Ok(())
+        })?;
+        switched.close()
     }
 }
