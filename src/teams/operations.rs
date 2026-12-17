@@ -813,23 +813,35 @@ impl TeamsSession {
         Ok(())
     }
 
-    /// Check that new Secrets and Teams credentials can be published before
-    /// any external OAuth effect (refreshing a single-use refresh token or
-    /// starting a device-code flow).
+    /// Recheck the session's actual destination. A standalone descriptor
+    /// override selects a vault without checking WRITE on its raw ledger.
+    fn credential_signer<'a>(
+        &self,
+        writer: &mut Authored<'a>,
+        runtime: &std::sync::Arc<tokio::runtime::Runtime>,
+    ) -> Result<&'a ed25519_dalek::SigningKey> {
+        // The vault signs both the version and recipient deliveries with
+        // its envelope key. Never sign these with a retired key.
+        let crate::storage::NodeKey::Legacy(signer) = writer.key() else {
+            bail!(
+                "keyed Secrets publication is unavailable; bind an existing exact Teams \
+                 Secrets version with `teams auth set`"
+            );
+        };
+        writer.preflight_command(
+            self.secret_collection.source(),
+            "Secrets",
+            "secrets list",
+            runtime,
+        )?;
+        Ok(signer)
+    }
+
+    /// Check both destinations before consuming a refresh token or starting
+    /// a device-code flow.
     fn preflight_secret_publication(&self) -> Result<()> {
         self.storage.with_authored(|writer, runtime| {
-            let crate::storage::NodeKey::Legacy(signer) = writer.key() else {
-                bail!(
-                    "keyed Secrets publication is unavailable; bind an existing exact Teams \
-                     Secrets version with `teams auth set`"
-                );
-            };
-            self.storage.open_secrets_collection(
-                writer.store(),
-                signer.verifying_key(),
-                runtime,
-                true,
-            )?;
+            self.credential_signer(writer, runtime)?;
             writer.preflight_command(self.collection, "Teams", "teams read", runtime)
         })
     }
@@ -843,20 +855,7 @@ impl TeamsSession {
         let secret = self
             .storage
             .with_authored(|writer, runtime| {
-                // The vault still signs both the version and recipient deliveries
-                // with its envelope key. Never sign these with a retired key.
-                let crate::storage::NodeKey::Legacy(signer) = writer.key() else {
-                    bail!(
-                        "keyed Secrets publication is unavailable; bind an existing exact Teams \
-                         Secrets version with `teams auth set`"
-                    );
-                };
-                self.storage.open_secrets_collection(
-                    writer.store(),
-                    signer.verifying_key(),
-                    runtime,
-                    true,
-                )?;
+                let signer = self.credential_signer(writer, runtime)?;
                 secret_storage::add_secret(
                     writer.store(),
                     signer,
@@ -7111,6 +7110,48 @@ mod tests {
             sent_big.attachments[0].shared_with,
             vec!["recipient-guid-only"]
         );
+    }
+
+    #[test]
+    fn standalone_oauth_checks_write_on_the_selected_secrets_root() -> Result<()> {
+        // Only the child selects the override. Other tests share the parent environment.
+        const CHILD: &str = "FACULTIES_TEAMS_OAUTH_WRITE_CHILD";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let dir = PathBuf::from(dir);
+            let teams = TeamsStorage {
+                storage: Storage::new(dir.join("test.pile"), Some(dir.join("test.key"))),
+            };
+            return teams.with_session(|session| {
+                let err = session.preflight_secret_publication().unwrap_err();
+                assert!(format!("{err:#}").contains("not admitted to write the Secrets"));
+                let err = session
+                    .add_secret("scratch", b"fixture", clock::point_now()?)
+                    .unwrap_err();
+                assert!(format!("{err:#}").contains("not admitted to write the Secrets"));
+                Ok(())
+            });
+        }
+
+        let fixture = Fixture::new();
+        fixture
+            .storage()
+            .with_session(|session| session.preflight_secret_publication())?;
+        let other = ed25519_dalek::SigningKey::from_bytes(&[23; 32]);
+        let mut pile = open_pile_strict(&fixture.pile)?;
+        let vault = open_secrets_collection(&mut pile, other.verifying_key())?;
+        pile.close()?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "teams::operations::tests::standalone_oauth_checks_write_on_the_selected_secrets_root"])
+            .env(CHILD, &fixture.dir)
+            .env("TRIBLESPACE_COLLECTION_SECRETS", hex::encode(vault.handle().raw))
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
     }
 
     #[test]
