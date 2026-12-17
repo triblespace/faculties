@@ -1,13 +1,16 @@
-// One request per goal and last subtree event. Both premises must hold
+// One request per goal and last subtree event. The data premises must hold
 // on the same observation. The clock and configuration are evidence only.
 // Revision, variables and clauses minted with trible genid 2026-12-17.
-alias idle = id"23E41A56FD1E22727CFE140B7DB83962";
+alias idle = id"5852B2A1228C7A8A457E4CF120383E7C";
 alias observation = id"774F9631F6E5F907B4F1826C743CA09A";
 alias goal = id"FDBC8253CB1106095AF3FF175183F3BA";
 alias event = id"F5D708F45F8FDD6F46B70EE73101A580";
 alias request = id"63CC95FA9CBF228B629FF4D50A7175CF";
 alias m_doing = id"DFD21EA0B88849081CB310CE403A0A49";
-alias m_quiet = id"6E8B83C8FD5926F4D3AC8903A5ACDB6D";
+alias m_activity = id"F93B2E8B55A275B1032C9C73B0726B64";
+alias m_deadline = id"29E2212CE6FB4BF21376B8E599190EDC";
+alias elapsed = id"07A2CDD003A5AB22FDEC22F3ED3C46B8";
+alias deadline = id"BE5D24EE09692E775C52602A158F4AA5";
 alias c_goal = id"67F9201C11446CE091E1E1BD8215AC90";
 alias c_event = id"E7AD7C83E693AD83A30F8CF3CD418D51";
 alias e_support = id"DF5697E945C98308F20400630E70FAD9";
@@ -15,7 +18,9 @@ alias e_support = id"DF5697E945C98308F20400630E70FAD9";
 rule @idle {
   operation POSITIVE;
   matches @m_doing (?observation @doing ?goal);
-  matches @m_quiet (?observation @quiet_after ?event);
+  matches @m_activity (?observation @activity_event ?event);
+  matches @m_deadline (?observation @idle_deadline ?deadline);
+  constraint @elapsed CLOCK_ELAPSED(?deadline, ?deadline);
   core @c_goal (?request @idle_for ?goal);
   core @c_event (?request @idle_after ?event);
   emits @e_support (?request @requested_in ?observation);

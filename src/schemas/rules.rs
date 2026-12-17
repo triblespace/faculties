@@ -50,7 +50,9 @@ pub const IGNITE_REVISION: Id = id_hex!("CD7AE21BC2F0E6D765466116C73DF819");
 
 /// Stored idle-doing program. This revision and the idle vocabulary were
 /// minted with `trible genid` on 2026-12-17.
-pub const IDLE_REVISION: Id = id_hex!("23E41A56FD1E22727CFE140B7DB83962");
+pub const IDLE_REVISION: Id = id_hex!("5852B2A1228C7A8A457E4CF120383E7C");
+/// Previous idle rule selected a sensor which already decided the deadline.
+pub const SENSOR_IDLE_REVISION: Id = id_hex!("23E41A56FD1E22727CFE140B7DB83962");
 
 /// Historical ask-jp revision, retained for interpreting stored readings.
 pub const ASK_JP_REVISION: Id = id_hex!("CDE937E729EEDD5B56BA737AECCC1039");
@@ -71,7 +73,11 @@ pub mod rules {
         "4FD6E8DDBD7AA8CCB4819224133B06DA" as observed_under: inlineencodings::GenId;
         /// Goal with a current doing status at this observation.
         "E3A6EA1190D1100580EBC463E7A88C1C" as doing: inlineencodings::GenId;
-        /// Most recent event in the subtree whose quiet interval elapsed.
+        /// Latest observed subtree activity, before or after its deadline.
+        "087D4F14607496A11ED4676417F0C9B3" as activity_event: inlineencodings::GenId;
+        /// Time at which this observed activity would be old enough.
+        "C227F4A7176DC7B90755DEFD8A6D6DFB" as idle_deadline: inlineencodings::NsTAIInterval;
+        /// Historical sensor: most recent event in the subtree whose quiet interval elapsed.
         "74864A531532DE7D3B6FC19C2A88A23A" as quiet_after: inlineencodings::GenId;
         /// Request core, together with idle_after.
         "D68F56C82034E15C78C31494D392C9EF" as idle_for: inlineencodings::GenId;

@@ -546,9 +546,10 @@ impl RulesViewer {
         }
         for constraint in &rule.constraints {
             ui.monospace(format!(
-                "  STRING_CONTAINS({}, {})",
-                rule.terms[constraint.container].display(),
-                rule.terms[constraint.needle].display()
+                "  {}({}, {})",
+                constraint.name(),
+                rule.terms[constraint.left].display(),
+                rule.terms[constraint.right].display()
             ));
         }
         egui::CollapsingHeader::new("Exact text projection")
@@ -1022,9 +1023,10 @@ fn draw_edge(ui: &mut Ui, view: &RulesView, edge: &Edge) {
         }
         for constraint in &consumer.constraints {
             ui.monospace(format!(
-                "    still needs STRING_CONTAINS({}, {}) to hold on the bound strings; content is not read here",
-                consumer.terms[constraint.container].display(),
-                consumer.terms[constraint.needle].display()
+                "    still needs {}({}, {})",
+                constraint.name(),
+                consumer.terms[constraint.left].display(),
+                consumer.terms[constraint.right].display()
             ));
         }
         if overlap.unconditional(consumer) {

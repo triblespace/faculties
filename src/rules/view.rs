@@ -698,6 +698,9 @@ pub fn evaluate_view_with_extra(
     }
 
     let mut env = Environment::new();
+    let (observed_at, _) = <(i128, i128)>::try_from_inline(&as_of)
+        .map_err(|e| anyhow::anyhow!("invalid view as-of interval: {e:?}"))?;
+    env.observe_time(observed_at);
     env.extend(&rule_subgraph);
     env.extend(readings_facts);
     env.extend(extra_facts);

@@ -1,6 +1,6 @@
-//! Clock sensor and occurrence consumer for the workspace's stored idle rule.
+//! Activity observer and occurrence consumer for the workspace's stored idle rule.
 //! The node's existing maintenance driver alone evaluates the program.
-//! Observations are positive, one per quiet spell. Old conclusions remain
+//! Each observed version supplies a candidate and its deadline. Old conclusions remain
 //! evidence; only a fresh match against the current subtree can cause a turn.
 
 use anyhow::{bail, ensure, Context, Result};
@@ -14,7 +14,9 @@ use triblespace::prelude::*;
 
 use crate::goals::Goals;
 use crate::schemas::compass::DEFAULT_SCOPE_ID as GOALS;
-use crate::schemas::rules::{rules, DEFAULT_SCOPE_ID as RULES, ENVIRONMENT_ANCHOR, IDLE_REVISION};
+use crate::schemas::rules::{
+    rules, DEFAULT_SCOPE_ID as RULES, ENVIRONMENT_ANCHOR, IDLE_REVISION, SENSOR_IDLE_REVISION,
+};
 use crate::schemas::spawn::spawn as placement;
 use crate::spawn::{declaration::standing_on, HostKey, OccurrenceWish, Spawn};
 use crate::storage::{AcquiringReader, Storage};
@@ -75,7 +77,8 @@ fn active(facts: &TribleSet) -> Result<Option<(Id, Activation, Epoch)>> {
 fn program() -> Result<Fragment> {
     let header: String = [
         ("doing", rules::doing.id()),
-        ("quiet_after", rules::quiet_after.id()),
+        ("activity_event", rules::activity_event.id()),
+        ("idle_deadline", rules::idle_deadline.id()),
         ("idle_for", rules::idle_for.id()),
         ("idle_after", rules::idle_after.id()),
         ("requested_in", rules::requested_in.id()),
@@ -123,8 +126,10 @@ pub fn install(
         let previous = reading(&facts)?;
         let mut revisions = vec![IDLE_REVISION];
         if let Some(id) = previous {
-            revisions
-                .extend(find!(rev: Id, pattern!(&facts, [{ id @ environment::selects: ?rev }])));
+            revisions.extend(
+                find!(rev: Id, pattern!(&facts, [{ id @ environment::selects: ?rev }]))
+                    .filter(|rev| *rev != SENSOR_IDLE_REVISION),
+            );
         }
         let mut fragment = program()?;
         fragment += entity! {
@@ -147,26 +152,16 @@ fn nanos(epoch: Epoch) -> i128 {
     epoch.to_tai_duration().total_nanoseconds()
 }
 
-// A transient answer for one snapshot. Neither inference nor the app retains
-// a second board. The event, not an observation clock, identifies a spell.
-#[derive(Default)]
-struct Quiet {
-    due: Vec<(Id, Id)>,
-    next: Option<i128>,
-}
-
-fn quiet(storage: &Storage, now: Epoch, seconds: u64, installed: Epoch) -> Result<Quiet> {
-    let mut quiet = Quiet::default();
-    for (goal, last, event) in Goals::with_storage(storage.clone()).doing_activity()? {
-        // Give already-quiet work one full interval after activation.
-        let deadline = nanos(last.max(installed)) + i128::from(seconds) * 1_000_000_000;
-        if deadline <= nanos(now) {
-            quiet.due.push((goal, event));
-        } else {
-            quiet.next = Some(quiet.next.map_or(deadline, |other| other.min(deadline)));
-        }
-    }
-    Ok(quiet)
+/// Goal, last activity and the deadline implied by one complete Goals snapshot.
+fn candidates(storage: &Storage, seconds: u64, installed: Epoch) -> Result<Vec<(Id, Id, i128)>> {
+    Ok(Goals::with_storage(storage.clone())
+        .doing_activity()?
+        .into_iter()
+        .map(|(goal, last, event)| {
+            let deadline = nanos(last.max(installed)) + i128::from(seconds) * 1_000_000_000;
+            (goal, event, deadline)
+        })
+        .collect())
 }
 
 /// All currently quiet branches, including concurrent or coalesced requests.
@@ -186,10 +181,10 @@ pub fn list(storage: &Storage, now: Epoch) -> Result<Vec<Id>> {
     let Some((_, config, at)) = installed else {
         return Ok(vec![]);
     };
-    Ok(quiet(storage, now, config.seconds, at)?
-        .due
+    Ok(candidates(storage, config.seconds, at)?
         .into_iter()
-        .map(|(goal, _)| goal)
+        .filter(|(_, _, deadline)| *deadline <= nanos(now))
+        .map(|(goal, _, _)| goal)
         .collect())
 }
 
@@ -201,7 +196,8 @@ type Frame = Cover<blobencodings::SimpleArchive>;
 #[derive(Default)]
 pub struct Observer {
     seen: Option<(Frame, Option<Frame>)>,
-    deadline: Option<i128>,
+    // Revisit a durable request which predates a wall-clock rollback.
+    recheck_at: Option<i128>,
     retry: Option<std::time::Instant>,
 }
 
@@ -244,7 +240,7 @@ impl Observer {
             let mut goals = None;
             if let Some((_, Some(old))) = same {
                 let current = goals_frame()?;
-                if *old == current && self.deadline.is_none_or(|at| nanos(now) < at) {
+                if *old == current && self.recheck_at.is_none_or(|at| nanos(now) < at) {
                     return Ok(None);
                 }
                 goals = Some(current);
@@ -263,24 +259,34 @@ impl Observer {
         let Some((frame, goals, facts, id, config, at)) = changed else {
             return Ok(());
         };
-        let current = quiet(storage, now, config.seconds, at)?;
+        let current = candidates(storage, config.seconds, at)?;
         let mut sensed = Fragment::empty();
         let mut requests = Vec::new();
-        for (goal, event) in current.due {
+        let mut recheck_at: Option<i128> = None;
+        for (goal, event, deadline) in current {
+            let time: Inline<inlineencodings::NsTAIInterval> = (deadline, deadline)
+                .try_to_inline()
+                .expect("point interval");
             let observed = find!(tick: Id, pattern!(&facts, [{ ?tick @
-                rules::observed_under: id, rules::doing: goal, rules::quiet_after: event,
+                rules::observed_under: id, rules::doing: goal, rules::activity_event: event,
+                rules::idle_deadline: time,
             }]))
             .next();
-            if observed.is_none() {
+            if let Some(tick) = observed {
+                if let Some(request) = find!(request: Id, pattern!(&facts, [
+                    { ?request @ rules::idle_for: goal, rules::idle_after: event, rules::requested_in: tick },
+                ])).next() {
+                    if nanos(now) >= deadline {
+                        requests.push((goal, event, request));
+                    } else {
+                        recheck_at = Some(recheck_at.map_or(deadline, |t| t.min(deadline)));
+                    }
+                }
+            } else {
                 sensed += entity! {
-                    rules::observed_under: id, rules::doing: goal, rules::quiet_after: event,
-                    metadata::created_at: crate::clock::point(now)?,
+                    rules::observed_under: id, rules::doing: goal, rules::activity_event: event,
+                    rules::idle_deadline: time,
                 };
-            } else if let Some(request) = find!(request: Id, pattern!(&facts, [
-                { _?tick @ rules::observed_under: id, rules::doing: goal, rules::quiet_after: event },
-                { ?request @ rules::idle_for: goal, rules::idle_after: event, rules::requested_in: _?tick },
-            ])).next() {
-                requests.push((goal, request));
             }
         }
         if !sensed.facts().is_empty() {
@@ -292,7 +298,15 @@ impl Observer {
                 Ok(())
             })?;
         }
-        for (goal, request) in requests {
+        // The driver can conclude from an earlier, retained activity observation.
+        // Confirm the goal/event pair still belongs to the current snapshot before placing.
+        for (goal, event, request) in requests {
+            if !candidates(storage, config.seconds, at)?
+                .into_iter()
+                .any(|(g, e, d)| g == goal && e == event && d <= nanos(now))
+            {
+                continue;
+            }
             let Some(standing) = standing_on(storage, config.zooid, config.declaration, host)?
             else {
                 break;
@@ -311,7 +325,7 @@ impl Observer {
             )?;
         }
         self.seen = Some((frame, Some(goals)));
-        self.deadline = current.next;
+        self.recheck_at = recheck_at;
         Ok(())
     }
 }

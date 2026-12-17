@@ -167,15 +167,18 @@ fn idle_rule_rechecks_the_subtree_and_respects_retirement() -> Result<()> {
             Ok(())
         })
     };
-    let settle = || {
+    let settle = |s| {
         storage.with_store(|store, signer, runtime| {
             let root =
                 storage.open_collection_read(store, RULES, signer.verifying_key(), runtime)?;
             let mut driver =
                 CollectionDriver::new(root, ENVIRONMENT_ANCHOR, signer.clone(), Bounds::default());
-            let result = crate::rules::settle(&mut driver, store, 16)?;
-            assert!(result.settled, "{result:?}");
-            Ok(result.firings)
+            let step = driver.poll_at(store, epoch(s).to_tai_duration().total_nanoseconds())?;
+            assert!(matches!(
+                step.outcome,
+                triblespace::core::reactive::driver::Outcome::Quiescent
+            ));
+            Ok(step.firings)
         })
     };
     let rule_members = || {
@@ -212,24 +215,58 @@ fn idle_rule_rechecks_the_subtree_and_respects_retirement() -> Result<()> {
     let installed = rule_members()?;
     activate()?;
     tick(&mut observer, 59)?;
-    assert_eq!(rule_members()?, installed);
+    assert!(
+        rule_members()? > installed,
+        "pending candidates are published before they fall due"
+    );
+    assert_eq!(settle(59)?, 0);
     tick(&mut observer, 60)?;
     assert_eq!(list(storage, epoch(60))?, [other]);
     assert!(f.spawn.occurrences(placed.zooid)?.is_empty());
-    assert!(settle()? > 0);
-    // Completion after inference, before consumption, invalidates the request.
-    write(status_fragment(other, "done", None, at(61))?)?;
+    assert!(settle(60)? > 0);
+    // The foundation carrying completion arrives before its bytes. The old
+    // request exists. A consumer must defer until it can read the entire board.
+    let completion = status_fragment(other, "done", None, at(61))?;
+    storage.with_pile(|pile, signer| {
+        let source = storage.open_collection_local(
+            pile,
+            crate::schemas::compass::DEFAULT_SCOPE_ID,
+            signer.verifying_key(),
+        )?;
+        crate::storage::residual_fixture::strand(pile, source, signer, completion.clone())?;
+        Ok(())
+    })?;
+    let failed = tick(&mut Observer::default(), 61);
+    assert!(
+        failed.is_err(),
+        "an incomplete Goals snapshot allowed placement"
+    );
+    assert!(f.spawn.occurrences(placed.zooid)?.is_empty());
+    bytes_arrive(storage, &completion);
+    write(completion)?;
     tick(&mut observer, 62)?;
     assert!(f.spawn.occurrences(placed.zooid)?.is_empty());
+    // Refresh the grandchild five seconds before the original deadline.
+    // The durable old observation still allows a historical request at 90.
+    // Restart the consumer after inference. Only the new event can cause an effect.
+    write(note(85))?;
+    tick(&mut observer, 85)?;
+    assert!(settle(90)? > 0);
+    observer = Observer::default();
     tick(&mut observer, 90)?;
-    assert!(settle()? > 0);
-    // A grandchild's note invalidates both ancestors in the same snapshot.
+    assert!(list(storage, epoch(90))?.is_empty());
+    assert!(f.spawn.occurrences(placed.zooid)?.is_empty());
+    assert!(list(storage, epoch(144))?.is_empty());
+    assert!(settle(145)? > 0);
+    assert_eq!(list(storage, epoch(145))?.len(), 2);
+
+    // Activity after inference but before submission invalidates this pair too.
     write(note(91))?;
-    tick(&mut observer, 92)?;
+    tick(&mut observer, 146)?;
     assert!(list(storage, epoch(150))?.is_empty());
     assert!(f.spawn.occurrences(placed.zooid)?.is_empty());
     tick(&mut observer, 151)?;
-    assert!(settle()? > 0);
+    assert!(settle(151)? > 0);
     tick(&mut observer, 152)?;
     let mut quiet = list(storage, epoch(152))?;
     quiet.sort();
@@ -256,7 +293,12 @@ fn idle_rule_rechecks_the_subtree_and_respects_retirement() -> Result<()> {
     ));
     write(note(164))?;
     tick(&mut observer, 224)?;
-    assert!(settle()? > 0);
+    assert!(settle(224)? > 0);
+    // A cold consumer which sees an already accepted request after the wall
+    // clock moved backwards must wait until the actual deadline again.
+    observer = Observer::default();
+    tick(&mut observer, 200)?;
+    assert_eq!(occurrences()?.len(), 2);
     tick(&mut observer, 225)?;
     assert_eq!(occurrences()?.len(), 4);
     f.spawn.despawn(&crate::spawn::DespawnRequest {
@@ -268,7 +310,7 @@ fn idle_rule_rechecks_the_subtree_and_respects_retirement() -> Result<()> {
     assert!(activate().is_err());
     write(note(226))?;
     tick(&mut observer, 286)?;
-    assert!(settle()? > 0);
+    assert!(settle(286)? > 0);
     tick(&mut observer, 287)?;
     assert_eq!(occurrences()?.len(), 4);
     Ok(())
