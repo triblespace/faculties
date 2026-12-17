@@ -76,6 +76,22 @@ enum Command {
         /// tells you while `git commit --amend` is still cheap.
         #[arg(long)]
         post_commit: bool,
+        /// Route hook audits through a running Erlkönig owner (`erlkonig call posture_git`)
+        /// instead of opening the pile directly. Requires `--erlkonig-data-dir` and
+        /// `--erlkonig-workspace`.
+        #[arg(long)]
+        erlkonig_url: Option<String>,
+        /// Absolute `--data-dir` for the running Erlkönig owner (used with `--erlkonig-url`).
+        #[arg(long)]
+        erlkonig_data_dir: Option<PathBuf>,
+        /// Workspace label or 32-hex revision ID on the running Erlkönig owner (used with
+        /// `--erlkonig-url`).
+        #[arg(long)]
+        erlkonig_workspace: Option<String>,
+        /// Path or command name of the `erlkonig` binary (defaults to `erlkonig`; used with
+        /// `--erlkonig-url`).
+        #[arg(long)]
+        erlkonig: Option<PathBuf>,
     },
     /// Store a passage of protected material, embedded, for the semantic tier
     Exemplar {
@@ -326,20 +342,45 @@ fn execute_in(storage: &crate::storage::Storage, cli: Cli, out: &mut Out<'_>) ->
             remote_match,
             pre_push,
             post_commit,
+            erlkonig_url,
+            erlkonig_data_dir,
+            erlkonig_workspace,
+            erlkonig,
         } => {
-            let executable = std::env::current_exe()
-                .map_err(|error| anyhow!("locate posture binary: {error}"))?;
-            presentation::hooks(
-                &posture.install_hooks(
-                    &repo,
-                    &executable,
-                    &channel,
-                    remote_match.as_deref(),
-                    pre_push,
-                    post_commit,
-                )?,
-                out,
-            )
+            let report = match (erlkonig_url, erlkonig_data_dir, erlkonig_workspace, erlkonig) {
+                (None, None, None, None) => {
+                    let executable = std::env::current_exe()
+                        .map_err(|error| anyhow!("locate posture binary: {error}"))?;
+                    posture.install_hooks(
+                        &repo,
+                        &executable,
+                        &channel,
+                        remote_match.as_deref(),
+                        pre_push,
+                        post_commit,
+                    )?
+                }
+                (Some(url), Some(data_dir), Some(workspace), erlkonig) => {
+                    let owner = super::OwnerHookConfig {
+                        erlkonig: erlkonig.unwrap_or_else(|| PathBuf::from("erlkonig")),
+                        data_dir,
+                        url,
+                        workspace,
+                    };
+                    super::install_owner_hooks(
+                        &repo,
+                        &owner,
+                        &channel,
+                        remote_match.as_deref(),
+                        pre_push,
+                        post_commit,
+                    )?
+                }
+                _ => bail!(
+                    "owner-routed hooks require --erlkonig-url, --erlkonig-data-dir, and --erlkonig-workspace together"
+                ),
+            };
+            presentation::hooks(&report, out)
         }
     }
 }

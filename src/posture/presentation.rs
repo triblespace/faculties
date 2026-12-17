@@ -413,7 +413,17 @@ pub fn hooks(report: &HookReport, out: &mut Out<'_>) -> Result<()> {
             "  remotes : ALL (pass --remote-match to scope by destination)"
         ))?,
     }
-    out.line(format!("  pile    : {}", report.pile.display()))?;
+    if let Some(owner) = &report.owner {
+        out.line(format!(
+            "  owner   : {} (workspace {}, data-dir {}, bin {})",
+            owner.url,
+            owner.workspace,
+            owner.data_dir.display(),
+            owner.erlkonig.display()
+        ))?;
+    } else {
+        out.line(format!("  pile    : {}", report.pile.display()))?;
+    }
     if want_pre_push {
         out.line(format!(
             "\npre-push is the GATE. It runs on every push and exits non-zero on a hit,"
