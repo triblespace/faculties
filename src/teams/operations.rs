@@ -813,35 +813,28 @@ impl TeamsSession {
         Ok(())
     }
 
-    /// Recheck the session's actual destination. A standalone descriptor
-    /// override selects a vault without checking WRITE on its raw ledger.
-    fn credential_signer<'a>(
+    /// Teams tokens have one delivery holder, independent of the author
+    /// signing the vault commit. Check both before starting OAuth.
+    fn credential_holder(
         &self,
-        writer: &mut Authored<'a>,
+        writer: &mut Authored<'_>,
         runtime: &std::sync::Arc<tokio::runtime::Runtime>,
-    ) -> Result<&'a ed25519_dalek::SigningKey> {
-        // The vault signs both the version and recipient deliveries with
-        // its envelope key. Never sign these with a retired key.
-        let crate::storage::NodeKey::Legacy(signer) = writer.key() else {
-            bail!(
-                "keyed Secrets publication is unavailable; bind an existing exact Teams \
-                 Secrets version with `teams auth set`"
-            );
-        };
+    ) -> Result<ed25519_dalek::SigningKey> {
+        let holder = self.storage.envelope_key_for(writer.key())?;
         writer.preflight_command(
             self.secret_collection.source(),
             "Secrets",
             "secrets list",
             runtime,
         )?;
-        Ok(signer)
+        Ok(holder)
     }
 
     /// Check both destinations before consuming a refresh token or starting
     /// a device-code flow.
     fn preflight_secret_publication(&self) -> Result<()> {
         self.storage.with_authored(|writer, runtime| {
-            self.credential_signer(writer, runtime)?;
+            self.credential_holder(writer, runtime)?;
             writer.preflight_command(self.collection, "Teams", "teams read", runtime)
         })
     }
@@ -855,15 +848,16 @@ impl TeamsSession {
         let secret = self
             .storage
             .with_authored(|writer, runtime| {
-                let signer = self.credential_signer(writer, runtime)?;
-                secret_storage::add_secret(
-                    writer.store(),
-                    signer,
-                    self.secret_collection,
+                let holder = self.credential_holder(writer, runtime)?;
+                let sealed = crate::secrets::resource::seal_version(
+                    &holder,
                     name,
                     plaintext,
                     observed_at,
-                )
+                    crate::secrets::record::Delivery::Own,
+                )?;
+                writer.commit(self.secret_collection.source(), sealed.fragment)?;
+                Ok(sealed.secret)
             })
             .context("publish Teams credential in configured Secrets collection")?;
         self.refresh_secrets()?;
@@ -7155,6 +7149,60 @@ mod tests {
     }
 
     #[test]
+    fn switched_teams_token_uses_active_author_and_only_the_delivery_holder() -> Result<()> {
+        use crate::storage::Author;
+        use triblespace::core::{
+            repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44, signing_key_file,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("teams.pile");
+        fs::File::create(&path)?;
+        let key = dir.path().join("self.key");
+        let retired = dir.path().join(signing_key_file::switch::RETIRED_NAME);
+        initialize_signer(&path, Some(&retired))?;
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let store = Storage::new(path, Some(key));
+        let scope = crate::secrets::DEFAULT_SCOPE_ID;
+        let routes = store.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let mut root = |id| {
+                store
+                    .open_collection_write_as(writer.store(), id, &node, runtime)
+                    .map(|collection| (id, collection.handle()))
+            };
+            Ok([root(DEFAULT_SCOPE_ID)?, root(scope)?])
+        })?;
+        let teams = TeamsStorage {
+            storage: store.with_collections(routes.into()),
+        };
+        let id = teams.with_session(|session| {
+            session.preflight_secret_publication()?;
+            let id = session.add_secret("teams/token", b"fixture", clock::point_now()?)?;
+            assert_eq!(open_exact_secret(session, id)?, b"fixture");
+            Ok(id)
+        })?;
+        teams.with_session(|session| {
+            assert_eq!(open_exact_secret(session, id)?, b"fixture");
+            let other = ed25519_dalek::SigningKey::from_bytes(&[23; 32]);
+            assert!(session.secrets.open(id, &other).is_err());
+            Ok(())
+        })?;
+        teams.storage.with_authored(|writer, _| {
+            let snapshot = writer.store().snapshot()?;
+            let commits = snapshot.keyed_commits(routes[1].1)?;
+            assert_eq!(commits.len(), 1);
+            assert!(commits
+                .iter()
+                .all(|c| Author::Keyed(c.public_key()) == writer.author()));
+            assert!(crate::storage::discovered_records(&snapshot)?
+                .commits()
+                .is_empty());
+            Ok(())
+        })
+    }
+
+    #[test]
     fn typed_teams_binds_opens_tokens_and_refuses_refresh_before_network() -> Result<()> {
         use crate::storage::Author;
         use triblespace::core::{
@@ -7259,7 +7307,7 @@ mod tests {
             .unwrap_err();
         assert!(!prompted, "login must refuse before external device code");
         assert!(
-            format!("{login_err:#}").contains("keyed Secrets publication"),
+            format!("{login_err:#}").contains("delivery key"),
             "{login_err:#}"
         );
 
@@ -7311,11 +7359,13 @@ mod tests {
             })
             .unwrap_err();
         assert!(
-            format!("{refresh_err:#}").contains("keyed Secrets publication"),
+            refresh_err
+                .downcast_ref::<crate::storage::KeyedWriteRefused>()
+                .is_some_and(|e| e.collection == vault_root),
             "expired token must refuse before network refresh: {refresh_err:#}"
         );
 
-        // Login still refuses on a switched node (no legacy fallback).
+        // A switched writer cannot publish into the old vault, even with its delivery key.
         let switched_login_err = teams
             .login(
                 LoginInput {
@@ -7329,7 +7379,9 @@ mod tests {
             )
             .unwrap_err();
         assert!(
-            format!("{switched_login_err:#}").contains("keyed Secrets publication"),
+            switched_login_err
+                .downcast_ref::<crate::storage::KeyedWriteRefused>()
+                .is_some_and(|e| e.collection == vault_root),
             "{switched_login_err:#}"
         );
 
