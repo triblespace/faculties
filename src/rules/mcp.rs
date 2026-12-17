@@ -34,6 +34,16 @@ const TOOLS: &[Tool] = &[
         input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
     },
     Tool {
+        name: "rules_peer_silence_install",
+        description: "Install or update this host's peer-silence Avalanche watch over swarm_health with a fixed brief, spawner, silence threshold in seconds, and explicit 64-hex peer endpoint keys (empty peers disarms this host's watch).",
+        input_schema: r#"{"type":"object","properties":{"brief":{"type":"string","minLength":1},"spawner":{"type":"string","minLength":1},"host":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"},"seconds":{"type":"integer","minimum":1},"peers":{"type":"array","items":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"}}},"required":["brief","spawner","host","seconds","peers"],"additionalProperties":false}"#,
+    },
+    Tool {
+        name: "rules_peer_silence_list",
+        description: "List every watched peer on this host whose latest swarm_health report is currently past the installed silence deadline. Recheck before acting.",
+        input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+    },
+    Tool {
         name: "rules_view_seed",
         description: "Publish a built-in seed malleable Avalanche view (`quota-summary` default, or `habit-due`) into the workspace's `rules` collection and return its pinned `view_revision` ID.",
         input_schema: r#"{"type":"object","properties":{"view":{"type":"string","enum":["quota-summary","habit-due"],"default":"quota-summary"}},"additionalProperties":false}"#,
@@ -104,6 +114,16 @@ struct IdleInstall {
     declaration: Option<String>,
     host: String,
     seconds: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PeerSilenceInstall {
+    brief: String,
+    spawner: String,
+    host: String,
+    seconds: u64,
+    peers: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -205,6 +225,61 @@ impl Faculty for Rules {
                 }
                 for id in goals {
                     output.line(format!("{id:x}"))?;
+                }
+                Ok(())
+            }
+            "rules_peer_silence_install" => {
+                let args: PeerSilenceInstall = decode_arguments(arguments)?;
+                let host = crate::spawn::declaration::parse_host(&args.host)?;
+                let peers: Vec<_> = args
+                    .peers
+                    .iter()
+                    .map(|raw| crate::spawn::declaration::parse_host(raw))
+                    .collect::<Result<_>>()?;
+                super::peer_silence::install(
+                    &self.storage,
+                    &args.brief,
+                    &args.spawner,
+                    host,
+                    args.seconds,
+                    &peers,
+                )?;
+                if peers.is_empty() {
+                    output.line(format!(
+                        "Peer-silence watch disarmed on {} (0 watched peers)",
+                        &args.host[..12]
+                    ))
+                } else {
+                    output.line(format!(
+                        "Peer-silence watch active on {} for {} peer(s) after {} seconds",
+                        &args.host[..12],
+                        peers.len(),
+                        args.seconds
+                    ))
+                }
+            }
+            "rules_peer_silence_list" => {
+                let _: EmptyArguments = decode_arguments(arguments)?;
+                let status = super::peer_silence::list(&self.storage, crate::clock::now()?)?;
+                if !status.installed {
+                    return output.line("No peer-silence watch installed on this host.");
+                }
+                if status.silent.is_empty() && status.never_reported.is_empty() {
+                    return output.line("No current silent peers.");
+                }
+                for peer in status.silent {
+                    let full = hex::encode(peer.peer.raw);
+                    let alert = peer
+                        .open_alert
+                        .map(|id| format!(" alert={id:x}"))
+                        .unwrap_or_default();
+                    output.line(format!(
+                        "silent {full} report={:x} age={}s{alert}",
+                        peer.report, peer.age_seconds
+                    ))?;
+                }
+                for peer in status.never_reported {
+                    output.line(format!("never_reported {}", hex::encode(peer.raw)))?;
                 }
                 Ok(())
             }

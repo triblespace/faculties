@@ -25,6 +25,7 @@
 pub mod cli;
 pub mod idle;
 pub mod mcp;
+pub mod peer_silence;
 pub mod view;
 
 use std::collections::{BTreeMap, BTreeSet};

@@ -54,6 +54,25 @@ pub const IDLE_REVISION: Id = id_hex!("5852B2A1228C7A8A457E4CF120383E7C");
 /// Previous idle rule selected a sensor which already decided the deadline.
 pub const SENSOR_IDLE_REVISION: Id = id_hex!("23E41A56FD1E22727CFE140B7DB83962");
 
+/// Stored peer-silence program (`src/rules/peer_silence.rules`). This revision
+/// and the peer-silence vocabulary below were minted with `trible genid` on
+/// 2026-12-17 (goal `1d03b3a7`).
+pub const PEER_SILENCE_REVISION: Id = id_hex!("CFAA890D1015F5D429E8A27716626969");
+
+/// Kind marker of one host's peer-silence watch configuration register entry.
+/// Minted with `trible genid` on 2026-12-17.
+pub const KIND_PEER_SILENCE_WATCH: Id = id_hex!("3E3102A377C2FED96488EB084B6CC5AF");
+
+/// Kind marker used to derive a host's deterministic peer-silence warning
+/// `demand_event` ID (`(KIND_PEER_SILENCE_WARNING, host, alert)`).
+/// Minted with `trible genid` on 2026-12-17.
+pub const KIND_PEER_SILENCE_WARNING: Id = id_hex!("E5489229BD7E6FE6380456797311965F");
+
+/// Kind marker used to derive a host's deterministic peer-silence recovery
+/// `demand_event` ID (`(KIND_PEER_SILENCE_RECOVERY, host, alert)`).
+/// Minted with `trible genid` on 2026-12-17.
+pub const KIND_PEER_SILENCE_RECOVERY: Id = id_hex!("B535F23A22E2B14A0546DC758EC47058");
+
 /// Historical ask-jp revision, retained for interpreting stored readings.
 pub const ASK_JP_REVISION: Id = id_hex!("CDE937E729EEDD5B56BA737AECCC1039");
 
@@ -82,6 +101,25 @@ pub mod rules {
         /// Request core, together with idle_after.
         "D68F56C82034E15C78C31494D392C9EF" as idle_for: inlineencodings::GenId;
         "502C668EFB523F4B3DE9993C2D132D68" as idle_after: inlineencodings::GenId;
+        /// Minimum peer health silence in seconds for a host's watch config.
+        "FC6C946B8D63157194072CA3F962676D" as peer_silence_seconds: inlineencodings::U256BE;
+        /// Peer endpoint watched by a host's peer-silence watch config (repeated).
+        "C6B18C11A25DF05539BF0965AB3CD5A5" as watched_peer: inlineencodings::ED25519PublicKey;
+        /// Peer endpoint observed in `swarm_health` by the peer-silence sensor.
+        "8C43612F25A6125D7AE1F1FF40DD7AF2" as observed_peer: inlineencodings::ED25519PublicKey;
+        /// Latest `swarm_health` report entity seen for `observed_peer`.
+        "5CF4674BF23233D7E8F100966746163F" as latest_report: inlineencodings::GenId;
+        /// Time at which `latest_report` would be old enough to conclude peer silence.
+        "7AB06D2B0064B4683F039DD41DBC2BEC" as silence_deadline: inlineencodings::NsTAIInterval;
+        /// Peer-silence conclusion core, together with `silent_after`.
+        "7D11420BBC752A496BA1F848F85DA0FF" as silent_peer: inlineencodings::ED25519PublicKey;
+        /// Latest report entity after which `silent_peer` went silent.
+        "DA0F03F6624173811B50D84F4ABE3FCF" as silent_after: inlineencodings::GenId;
+        /// Peer-silence conclusion annotation: observation that triggered the alert.
+        "392EA5F9E70A30C6CCAA80700F42236D" as alerted_in: inlineencodings::GenId;
+        /// Core link to the concluded peer-silence alert entity inside derived
+        /// warning and recovery demand-event IDs.
+        "5A646EEE09CE0FC5EA76C4E6E8AD28FD" as raised_alert: inlineencodings::GenId;
         /// Sensor: at this tick the goal was eligible for ignition.
         "D2FB20C0266A3F4189A99A5E9BE1484D" as eligible: inlineencodings::GenId;
         /// Sensor: at this tick the weekly Claude quota was under or on pace,
