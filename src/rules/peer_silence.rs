@@ -10,12 +10,14 @@
 //! A concluded alert means "deadline passed since report R" — a monotone fact
 //! that stays true even if a newer report arrived before expiry. Before raising
 //! or clearing an alert, the consumer re-reads the current complete
-//! `SWARM_HEALTH` view (its maintained `Rank9` and `LwwRegisterBlob` indexes)
-//! and never infers silence from an incomplete read. When a watched peer is
-//! still silent, the observing host records an explicit `KIND_PEER_SILENCE_RAISED`
-//! observation and wakes its configured fixed-brief zooid via `spawn.demand`;
-//! when a previously alerted peer reports fresh again, it records
-//! `KIND_PEER_SILENCE_RECOVERED` and notifies that same recipient once.
+//! `SWARM_HEALTH` view (its stored `Rank9` and `LwwRegisterBlob` attachments,
+//! pure read-only) and never infers silence from an incomplete read.
+//!
+//! Open warnings and recoveries are derived directly from the durable demand
+//! `Message`s written by `spawn.demand` (and their `SPAWN` placement tags),
+//! keyed by `(host, alert)` via [`warning_event_id`] and [`recovery_event_id`].
+//! There are no mirror `RAISED`/`RECOVERED` writes to `RULES` and no two-phase
+//! interruption window between warning/recovery delivery and rule state.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -38,10 +40,10 @@ use triblespace::prelude::*;
 use crate::schemas::archive::archive as author;
 use crate::schemas::message::{DEFAULT_SCOPE_ID as MESSAGE, KIND_MESSAGE_ID};
 use crate::schemas::rules::{
-    rules, DEFAULT_SCOPE_ID as RULES, ENVIRONMENT_ANCHOR, KIND_PEER_SILENCE_RAISED,
-    KIND_PEER_SILENCE_RECOVERED, KIND_PEER_SILENCE_WATCH, PEER_SILENCE_REVISION,
+    rules, DEFAULT_SCOPE_ID as RULES, ENVIRONMENT_ANCHOR, KIND_PEER_SILENCE_RECOVERY,
+    KIND_PEER_SILENCE_WARNING, KIND_PEER_SILENCE_WATCH, PEER_SILENCE_REVISION,
 };
-use crate::schemas::spawn::spawn as placement;
+use crate::schemas::spawn::{spawn as placement, DEFAULT_SCOPE_ID as SPAWN, KIND_SPAWN};
 use crate::schemas::swarm_health::{
     self as health_schema, attrs as health_attrs, DEFAULT_SCOPE_ID as SWARM_HEALTH,
 };
@@ -74,6 +76,39 @@ pub struct WatchStatus {
     pub installed: bool,
     pub silent: Vec<SilentPeer>,
     pub never_reported: Vec<HostKey>,
+}
+
+/// Deterministic `demand_event` ID for a host's silence warning on `alert`.
+pub fn warning_event_id(host: HostKey, alert: Id) -> Id {
+    entity! {
+        metadata::tag: KIND_PEER_SILENCE_WARNING,
+        placement::host: host,
+        rules::raised_alert: alert,
+    }
+    .root()
+    .expect("warning event root")
+}
+
+/// Deterministic `demand_event` ID for a host's recovery notice clearing `alert`.
+/// Derived from `(host, alert)` alone — never from which fresh report arrived —
+/// so retry across different fresh reports deduplicates cleanly.
+pub fn recovery_event_id(host: HostKey, alert: Id) -> Id {
+    entity! {
+        metadata::tag: KIND_PEER_SILENCE_RECOVERY,
+        placement::host: host,
+        rules::raised_alert: alert,
+    }
+    .root()
+    .expect("recovery event root")
+}
+
+fn zooid_for_brief(brief: crate::spawn::TextHandle) -> Id {
+    entity! { _ @
+        metadata::tag: KIND_SPAWN,
+        placement::brief: brief,
+    }
+    .root()
+    .expect("spawn core root")
 }
 
 fn environment_reading(facts: &TribleSet) -> Result<Option<Id>> {
@@ -163,10 +198,12 @@ pub fn program() -> Result<Fragment> {
 /// Install or update this host's peer-silence watch in `RULES`.
 ///
 /// Selects `PEER_SILENCE_REVISION` in `ENVIRONMENT_ANCHOR` once if absent
-/// (preserving all existing revisions and `rules::idle` attributes on the
-/// reading), and publishes a per-host `KIND_PEER_SILENCE_WATCH` register entry.
-/// Passing an empty `peers` slice disarms peer-silence alerts on this host
-/// without disturbing other hosts or `rules::idle`.
+/// (inheriting predecessor `created_at` and all `rules::idle` attributes so
+/// `idle`'s activation clock is preserved and concurrent first installs
+/// converge without forking), and publishes a per-host
+/// `KIND_PEER_SILENCE_WATCH` register entry. Passing an empty `peers` slice
+/// disarms peer-silence alerts on this host without disturbing other hosts or
+/// `rules::idle`.
 pub fn install(
     storage: &Storage,
     brief: &str,
@@ -405,29 +442,61 @@ fn latest_peer_reports(storage: &Storage) -> Result<BTreeMap<HostKey, (Id, Epoch
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-struct OpenRaised {
+struct TrackedWarning {
     alert: Id,
     report: Id,
     brief: crate::spawn::TextHandle,
     spawner: Id,
+    zooid: Id,
+    placement_applied: bool,
 }
 
-/// Unrecovered `KIND_PEER_SILENCE_RAISED` alerts recorded by `host` in `RULES`,
-/// retaining the exact monitor `(brief, spawner)` that was warned.
-fn open_raised_alerts(facts: &TribleSet, host: HostKey) -> BTreeMap<HostKey, Vec<OpenRaised>> {
-    let mut recovered: BTreeSet<(HostKey, Id)> = BTreeSet::new();
-    for (peer, alert) in find!(
-        (peer: HostKey, alert: Id),
-        pattern!(facts, [{ _?rec @
-            metadata::tag: KIND_PEER_SILENCE_RECOVERED,
-            placement::host: host,
-            rules::silent_peer: ?peer,
-            rules::raised_alert: ?alert,
-        }])
-    ) {
-        recovered.insert((peer, alert));
+#[derive(Default)]
+struct WarningLedger {
+    /// Warnings whose durable warning `Message` exists in `MESSAGE` and whose
+    /// recovery `Message` does not yet exist.
+    open: BTreeMap<HostKey, Vec<TrackedWarning>>,
+    /// Recoveries whose durable recovery `Message` exists in `MESSAGE` (so the
+    /// warning is closed for new outages) but whose `SPAWN` placement step was
+    /// interrupted before tagging `demand_event: recovery_event_id`.
+    pending_recovery_placement: BTreeMap<HostKey, Vec<TrackedWarning>>,
+}
+
+/// Derive open warnings and interrupted recovery placements directly from
+/// durable `MESSAGE` + `SPAWN` facts joined with `RULES` watches for `host`.
+/// Pure read-only: writes zero bytes and requires no `RAISED`/`RECOVERED`
+/// mirror records in `RULES`.
+fn read_warning_ledger(
+    storage: &Storage,
+    rules_facts: &TribleSet,
+    host: HostKey,
+    include_spawn: bool,
+) -> Result<WarningLedger> {
+    let has_message = storage
+        .collection_routes()
+        .is_none_or(|routes| routes.contains_key(&MESSAGE));
+    if !has_message {
+        return Ok(WarningLedger::default());
     }
-    let mut open: BTreeMap<HostKey, Vec<OpenRaised>> = BTreeMap::new();
+    let (messages, spawn_facts) = storage.with_store(|store, signer, runtime| {
+        let key = signer.verifying_key();
+        let msg_root = storage.open_collection_read(store, MESSAGE, key, runtime)?;
+        let spawn_root = if include_spawn {
+            Some(storage.open_collection_read(store, SPAWN, key, runtime)?)
+        } else {
+            None
+        };
+        let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
+        let messages: TribleSet = reader.collection_acquiring(msg_root)?.view()?;
+        let spawn_facts = match spawn_root {
+            Some(root) => Some(reader.collection_acquiring(root)?.view::<TribleSet>()?),
+            None => None,
+        };
+        Ok((messages, spawn_facts))
+    })?;
+
+    let mut ledger = WarningLedger::default();
+    let mut seen: BTreeSet<(HostKey, Id, Id)> = BTreeSet::new();
     for (peer, alert, report, brief, spawner) in find!(
         (
             peer: HostKey,
@@ -436,43 +505,85 @@ fn open_raised_alerts(facts: &TribleSet, host: HostKey) -> BTreeMap<HostKey, Vec
             brief: crate::spawn::TextHandle,
             spawner: Id
         ),
-        pattern!(facts, [{ _?raised @
-            metadata::tag: KIND_PEER_SILENCE_RAISED,
-            placement::host: host,
-            rules::silent_peer: ?peer,
-            rules::raised_alert: ?alert,
-            rules::latest_report: ?report,
-            placement::brief: ?brief,
-            author::author: ?spawner,
-        }])
+        temp!((watch_id, tick), pattern!(rules_facts, [
+            { ?watch_id @
+                metadata::tag: KIND_PEER_SILENCE_WATCH,
+                placement::host: host,
+                placement::brief: ?brief,
+                author::author: ?spawner,
+            },
+            { ?tick @ rules::observed_under: ?watch_id },
+            { ?alert @
+                rules::silent_peer: ?peer,
+                rules::silent_after: ?report,
+                rules::alerted_in: ?tick,
+            },
+        ]))
     ) {
-        if !recovered.contains(&(peer, alert)) {
-            open.entry(peer).or_default().push(OpenRaised {
+        let zooid = zooid_for_brief(brief);
+        if !seen.insert((peer, alert, zooid)) {
+            continue;
+        }
+        let w_ev = warning_event_id(host, alert);
+        let warn_sent = exists!(pattern!(&messages, [{ _?m @
+            metadata::tag: KIND_MESSAGE_ID,
+            placement::demand_event: w_ev,
+            placement::zooid: zooid,
+        }]));
+        if !warn_sent {
+            continue;
+        }
+        let r_ev = recovery_event_id(host, alert);
+        let rec_sent = exists!(pattern!(&messages, [{ _?m @
+            metadata::tag: KIND_MESSAGE_ID,
+            placement::demand_event: r_ev,
+            placement::zooid: zooid,
+        }]));
+        if !rec_sent {
+            let placement_applied = spawn_facts.as_ref().is_none_or(|sf| {
+                exists!(pattern!(sf, [{ _?d @
+                    placement::zooid: zooid,
+                    placement::demand_event: w_ev,
+                }]))
+            });
+            ledger.open.entry(peer).or_default().push(TrackedWarning {
                 alert,
                 report,
                 brief,
                 spawner,
+                zooid,
+                placement_applied,
             });
+        } else if let Some(sf) = &spawn_facts {
+            let rec_applied = exists!(pattern!(sf, [{ _?d @
+                placement::zooid: zooid,
+                placement::demand_event: r_ev,
+            }]));
+            if !rec_applied {
+                ledger
+                    .pending_recovery_placement
+                    .entry(peer)
+                    .or_default()
+                    .push(TrackedWarning {
+                        alert,
+                        report,
+                        brief,
+                        spawner,
+                        zooid,
+                        placement_applied: false,
+                    });
+            }
         }
     }
-    for alerts in open.values_mut() {
-        alerts.sort();
-        alerts.dedup();
+    for rows in ledger
+        .open
+        .values_mut()
+        .chain(ledger.pending_recovery_placement.values_mut())
+    {
+        rows.sort();
+        rows.dedup();
     }
-    open
-}
-
-fn demand_message_exists(storage: &Storage, event: Id, zooid: Id) -> Result<bool> {
-    storage.with_store(|store, signer, runtime| {
-        let root = storage.open_collection_read(store, MESSAGE, signer.verifying_key(), runtime)?;
-        let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
-        let messages: TribleSet = reader.collection_acquiring(root)?.view()?;
-        Ok(exists!(pattern!(&messages, [{ _?id @
-            metadata::tag: KIND_MESSAGE_ID,
-            placement::demand_event: event,
-            placement::zooid: zooid,
-        }])))
-    })
+    Ok(ledger)
 }
 
 fn read_rules_text(storage: &Storage, handle: crate::spawn::TextHandle) -> Result<String> {
@@ -485,16 +596,25 @@ fn read_rules_text(storage: &Storage, handle: crate::spawn::TextHandle) -> Resul
     })
 }
 
-fn routes_ready(storage: &Storage) -> bool {
+fn routes_ready_for_list(storage: &Storage) -> bool {
     storage
         .collection_routes()
         .is_none_or(|routes| routes.contains_key(&RULES) && routes.contains_key(&SWARM_HEALTH))
 }
 
-/// Current silent peers for this host's installed watch. Recheck before acting;
-/// no historical conclusion is authority by itself.
+fn routes_ready_for_observer(storage: &Storage) -> bool {
+    storage.collection_routes().is_none_or(|routes| {
+        routes.contains_key(&RULES)
+            && routes.contains_key(&SWARM_HEALTH)
+            && routes.contains_key(&MESSAGE)
+            && routes.contains_key(&SPAWN)
+    })
+}
+
+/// Current silent peers for this host's installed watch. Pure read-only;
+/// recheck before acting, as no historical conclusion is authority by itself.
 pub fn list(storage: &Storage, now: Epoch) -> Result<WatchStatus> {
-    if !routes_ready(storage) {
+    if !routes_ready_for_list(storage) {
         return Ok(WatchStatus::default());
     }
     let loaded = storage.with_store(|store, signer, runtime| {
@@ -516,7 +636,7 @@ pub fn list(storage: &Storage, now: Epoch) -> Result<WatchStatus> {
         });
     }
     let reports = latest_peer_reports(storage)?;
-    let open = open_raised_alerts(&facts, host);
+    let ledger = read_warning_ledger(storage, &facts, host, false)?;
     let now_ns = nanos(now);
     let mut status = WatchStatus {
         installed: true,
@@ -532,9 +652,10 @@ pub fn list(storage: &Storage, now: Epoch) -> Result<WatchStatus> {
         if deadline <= now_ns {
             let age_ns = now_ns.saturating_sub(nanos(reported_at));
             let age_seconds = i64::try_from(age_ns / 1_000_000_000).unwrap_or(i64::MAX);
-            let open_alert = open
+            let open_alert = ledger
+                .open
                 .get(&peer)
-                .and_then(|alerts| alerts.first().map(|raised| raised.alert));
+                .and_then(|alerts| alerts.first().map(|w| w.alert));
             status.silent.push(SilentPeer {
                 peer,
                 report,
@@ -554,8 +675,7 @@ type Frame = Cover<blobencodings::SimpleArchive>;
 /// rollback recheck deadline survive an observation.
 #[derive(Default)]
 pub struct Observer {
-    seen: Option<(Frame, Option<Frame>)>,
-    spawn_frame: Option<Frame>,
+    seen: Option<(Frame, Option<(Frame, Frame, Frame)>)>,
     recheck_at: Option<i128>,
     retry: Option<std::time::Instant>,
 }
@@ -577,7 +697,7 @@ impl Observer {
 
     fn step(&mut self, spawn: &Spawn, host: HostKey, now: Epoch) -> Result<()> {
         let storage = spawn.storage();
-        if !routes_ready(storage) {
+        if !routes_ready_for_observer(storage) {
             return Ok(());
         }
         let changed = storage.with_store(|store, signer, runtime| {
@@ -589,8 +709,8 @@ impl Observer {
             let root = storage.open_collection_read(store, RULES, key, runtime)?;
             let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
             let selected = reader.collection_acquiring(root)?;
-            let frame = selected.cover().clone();
-            let same = self.seen.as_ref().filter(|(old, _)| *old == frame);
+            let rules_frame = selected.cover().clone();
+            let same = self.seen.as_ref().filter(|(old, _)| *old == rules_frame);
             if matches!(same, Some((_, None))) {
                 return Ok(None);
             }
@@ -598,20 +718,19 @@ impl Observer {
                 let col = storage.open_collection_read(store, scope, key, runtime)?;
                 Ok(reader.collection_acquiring(col)?.cover().clone())
             };
-            let mut health = None;
-            if let Some((_, Some(old))) = same {
-                let current = frame_for(SWARM_HEALTH)?;
-                if *old == current && self.recheck_at.is_none_or(|at| nanos(now) < at) {
-                    match &self.spawn_frame {
-                        None => return Ok(None),
-                        Some(previous) => {
-                            if &frame_for(crate::schemas::spawn::DEFAULT_SCOPE_ID)? == previous {
-                                return Ok(None);
-                            }
-                        }
-                    }
+            let mut frames = None;
+            if let Some((_, Some((old_health, old_msg, old_spawn)))) = same {
+                let cur_health = frame_for(SWARM_HEALTH)?;
+                let cur_msg = frame_for(MESSAGE)?;
+                let cur_spawn = frame_for(SPAWN)?;
+                if *old_health == cur_health
+                    && *old_msg == cur_msg
+                    && *old_spawn == cur_spawn
+                    && self.recheck_at.is_none_or(|at| nanos(now) < at)
+                {
+                    return Ok(None);
                 }
-                health = Some(current);
+                frames = Some((cur_health, cur_msg, cur_spawn));
             }
             let facts: TribleSet = selected.view()?;
             let env_selected = environment_reading(&facts)?.is_some_and(|env_id| {
@@ -620,40 +739,53 @@ impl Observer {
                 ]))
             });
             let Some((watch_id, watch, installed_at)) = active_watch(&facts, host)? else {
-                self.seen = Some((frame, None));
+                self.seen = Some((rules_frame, None));
                 return Ok(None);
             };
             if !env_selected || watch.peers.is_empty() {
-                self.seen = Some((frame, None));
+                self.seen = Some((rules_frame, None));
                 return Ok(None);
             }
-            let health = match health {
-                Some(frame) => frame,
-                None => frame_for(SWARM_HEALTH)?,
+            let (health_frame, msg_frame, spawn_frame) = match frames {
+                Some(triple) => triple,
+                None => (
+                    frame_for(SWARM_HEALTH)?,
+                    frame_for(MESSAGE)?,
+                    frame_for(SPAWN)?,
+                ),
             };
             let brief_text = reader
                 .get::<View<str>, blobencodings::UTF8String>(watch.brief)?
                 .to_string();
-            let placement = Some(frame_for(crate::schemas::spawn::DEFAULT_SCOPE_ID)?);
             Ok(Some((
-                frame,
-                health,
+                rules_frame,
+                health_frame,
+                msg_frame,
+                spawn_frame,
                 facts,
                 watch_id,
                 watch,
                 installed_at,
                 brief_text,
-                placement,
             )))
         })?;
-        let Some((frame, health, facts, watch_id, watch, installed_at, brief_text, placement)) =
-            changed
+        let Some((
+            rules_frame,
+            health_frame,
+            msg_frame,
+            spawn_frame,
+            facts,
+            watch_id,
+            watch,
+            installed_at,
+            brief_text,
+        )) = changed
         else {
             return Ok(());
         };
 
         let reports = latest_peer_reports(storage)?;
-        let open = open_raised_alerts(&facts, host);
+        let ledger = read_warning_ledger(storage, &facts, host, true)?;
         let now_ns = nanos(now);
         let mut sensed = Fragment::empty();
         let mut raise_candidates = Vec::new();
@@ -684,7 +816,7 @@ impl Observer {
                 .next()
                 {
                     if now_ns >= deadline {
-                        raise_candidates.push((peer, report, reported_at, deadline, alert));
+                        raise_candidates.push((peer, report, reported_at, alert));
                     } else {
                         recheck_at = Some(recheck_at.map_or(deadline, |t| t.min(deadline)));
                     }
@@ -698,20 +830,24 @@ impl Observer {
                 };
             }
             if now_ns < report_fresh_until_ns(reported_at, watch.seconds) {
-                if let Some(open_alerts) = open.get(&peer) {
-                    for &raised in open_alerts {
-                        if raised.report != report {
-                            recover_candidates.push((peer, raised, report, reported_at));
-                        }
+                for warning in ledger.open.get(&peer).into_iter().flatten().chain(
+                    ledger
+                        .pending_recovery_placement
+                        .get(&peer)
+                        .into_iter()
+                        .flatten(),
+                ) {
+                    if warning.report != report {
+                        recover_candidates.push((peer, *warning, report, reported_at));
                     }
                 }
             }
         }
 
-        let mut wrote_rules = false;
+        let mut mutated = false;
         if !sensed.facts().is_empty() {
             commit_rules(storage, sensed)?;
-            wrote_rules = true;
+            mutated = true;
         }
 
         if !raise_candidates.is_empty() || !recover_candidates.is_empty() {
@@ -721,8 +857,7 @@ impl Observer {
             let now_point: Inline<inlineencodings::NsTAIInterval> =
                 (now_ns, now_ns).try_to_inline().expect("point interval");
 
-            let (_, watch_zooid, _) = crate::spawn::spawn_core(&brief_text)?;
-            for (peer, report, reported_at, deadline, alert) in raise_candidates {
+            for (peer, report, reported_at, alert) in raise_candidates {
                 let still_silent = current.get(&peer).is_some_and(|&(cur_report, cur_at)| {
                     cur_report == report
                         && deadline_ns(cur_at, installed_at, watch.seconds) <= now_ns
@@ -730,16 +865,46 @@ impl Observer {
                 if !still_silent {
                     continue;
                 }
-                let existing_open = open.get(&peer);
-                let already_raised_this =
-                    existing_open.is_some_and(|alerts| alerts.iter().any(|r| r.alert == alert));
-                let other_open =
-                    existing_open.is_some_and(|alerts| alerts.iter().any(|r| r.alert != alert));
-                if other_open && !already_raised_this {
-                    // Peer already has an open unrecovered alert on this host;
-                    // do not re-page on late-arriving still-stale sync backlog.
+                let open_for_peer = ledger.open.get(&peer);
+                if let Some(existing) = open_for_peer.and_then(|rows| rows.first()) {
+                    // This peer already has an open warning Message in MESSAGE.
+                    // Do not send a second warning (even if the brief changed or
+                    // a late still-stale report arrived); only finish an
+                    // interrupted SPAWN placement for that open warning if needed.
+                    if !existing.placement_applied {
+                        let open_brief = if existing.brief == watch.brief {
+                            brief_text.clone()
+                        } else {
+                            read_rules_text(storage, existing.brief)?
+                        };
+                        let w_ev = warning_event_id(host, existing.alert);
+                        let age_secs = i64::try_from(
+                            now_ns.saturating_sub(nanos(reported_at)) / 1_000_000_000,
+                        )
+                        .unwrap_or(i64::MAX);
+                        let peer_hex = hex::encode(peer.raw);
+                        let short_peer = &peer_hex[..12];
+                        let body = format!(
+                            "Peer [{short_peer}] ({peer_hex}) has been silent for {age_secs}s \
+                             (threshold {}s; last health report {:x}). \
+                             Read rules_peer_silence_list to check current status before acting. \
+                             Silence alert {:x}.",
+                            watch.seconds, existing.report, existing.alert
+                        );
+                        spawn.demand(
+                            &open_brief,
+                            existing.spawner,
+                            host,
+                            w_ev,
+                            &body,
+                            now_point,
+                            &[],
+                        )?;
+                        mutated = true;
+                    }
                     continue;
                 }
+                let w_ev = warning_event_id(host, alert);
                 let age_secs =
                     i64::try_from(now_ns.saturating_sub(nanos(reported_at)) / 1_000_000_000)
                         .unwrap_or(i64::MAX);
@@ -756,38 +921,15 @@ impl Observer {
                     &brief_text,
                     watch.spawner,
                     host,
-                    alert,
+                    w_ev,
                     &body,
                     now_point,
                     &[],
                 )?;
-                // Only mark RAISED once a demand Message for this monitor
-                // actually exists; foreign/forked placement returns Ok(())
-                // without publishing a message and must not suppress alerts.
-                if !already_raised_this && demand_message_exists(storage, alert, watch_zooid)? {
-                    let deadline_val: Inline<inlineencodings::NsTAIInterval> = (deadline, deadline)
-                        .try_to_inline()
-                        .expect("point interval");
-                    let mut rec = entity! {
-                        metadata::tag: KIND_PEER_SILENCE_RAISED,
-                        placement::host: host,
-                        rules::raised_alert: alert,
-                        rules::silent_peer: peer,
-                        rules::latest_report: report,
-                        rules::silence_deadline: deadline_val,
-                        placement::brief: watch.brief,
-                        author::author: watch.spawner,
-                    };
-                    let raised_id = rec.root().expect("raised record root");
-                    rec += entity! { ExclusiveId::force_ref(&raised_id) @
-                        metadata::created_at: now_point,
-                    };
-                    commit_rules(storage, rec)?;
-                    wrote_rules = true;
-                }
+                mutated = true;
             }
 
-            for (peer, raised, fresh_report, fresh_at) in recover_candidates {
+            for (peer, warning, fresh_report, fresh_at) in recover_candidates {
                 let still_fresh = current.get(&peer).is_some_and(|&(cur_report, cur_at)| {
                     cur_report == fresh_report
                         && now_ns < report_fresh_until_ns(cur_at, watch.seconds)
@@ -795,26 +937,12 @@ impl Observer {
                 if !still_fresh {
                     continue;
                 }
-                // Recovery identity derives from the originally addressed alert
-                // alone (not the fresh report), so a crash before RECOVERED
-                // commits followed by a newer fresh report deduplicates cleanly.
-                let mut rec = entity! {
-                    metadata::tag: KIND_PEER_SILENCE_RECOVERED,
-                    placement::host: host,
-                    rules::raised_alert: raised.alert,
-                    rules::silent_peer: peer,
-                };
-                let recovery_id = rec.root().expect("recovery record root");
-                rec += entity! { ExclusiveId::force_ref(&recovery_id) @
-                    rules::recovered_by: fresh_report,
-                    metadata::created_at: now_point,
-                };
-                let open_brief_text = if raised.brief == watch.brief {
+                let r_ev = recovery_event_id(host, warning.alert);
+                let open_brief_text = if warning.brief == watch.brief {
                     brief_text.clone()
                 } else {
-                    read_rules_text(storage, raised.brief)?
+                    read_rules_text(storage, warning.brief)?
                 };
-                let (_, open_zooid, _) = crate::spawn::spawn_core(&open_brief_text)?;
                 let age_secs =
                     i64::try_from(now_ns.saturating_sub(nanos(fresh_at)).max(0) / 1_000_000_000)
                         .unwrap_or(0);
@@ -823,30 +951,26 @@ impl Observer {
                 let body = format!(
                     "Peer [{short_peer}] ({peer_hex}) is reporting fresh again \
                      (health report {fresh_report:x}, {age_secs}s old), clearing silence alert {:x}. \
-                     Recovery event {recovery_id:x}.",
-                    raised.alert
+                     Recovery event {r_ev:x}.",
+                    warning.alert
                 );
                 spawn.demand(
                     &open_brief_text,
-                    raised.spawner,
+                    warning.spawner,
                     host,
-                    recovery_id,
+                    r_ev,
                     &body,
                     now_point,
                     &[],
                 )?;
-                if demand_message_exists(storage, recovery_id, open_zooid)? {
-                    commit_rules(storage, rec)?;
-                    wrote_rules = true;
-                }
+                mutated = true;
             }
         }
 
-        self.spawn_frame = placement;
-        self.seen = if wrote_rules {
+        self.seen = if mutated {
             None
         } else {
-            Some((frame, Some(health)))
+            Some((rules_frame, Some((health_frame, msg_frame, spawn_frame))))
         };
         self.recheck_at = recheck_at;
         Ok(())
@@ -1012,263 +1136,10 @@ mod tests {
     }
 
     fn demand_messages(storage: &Storage) -> Vec<(Id, String)> {
-        storage
-            .with_store(|store, signer, runtime| {
-                let root = storage.open_collection_read(
-                    store,
-                    MESSAGE,
-                    signer.verifying_key(),
-                    runtime,
-                )?;
-                let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
-                let facts: TribleSet = reader.collection_acquiring(root)?.view()?;
-                let mut rows = Vec::new();
-                for (event, body_handle) in find!(
-                    (event: Id, body: Inline<inlineencodings::Handle<blobencodings::UTF8String>>),
-                    pattern!(&facts, [{ _?m @
-                        metadata::tag: KIND_MESSAGE_ID,
-                        spawn_attrs::demand_event: ?event,
-                        msg_attrs::body: ?body,
-                    }])
-                ) {
-                    let body = reader
-                        .get::<View<str>, blobencodings::UTF8String>(body_handle)?
-                        .to_string();
-                    rows.push((event, body));
-                }
-                rows.sort();
-                Ok(rows)
-            })
-            .unwrap()
-    }
-
-    fn rules_facts(storage: &Storage) -> TribleSet {
-        storage
-            .with_store(|store, signer, runtime| {
-                let root =
-                    storage.open_collection_read(store, RULES, signer.verifying_key(), runtime)?;
-                let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
-                Ok(reader.collection_acquiring(root)?.view()?)
-            })
-            .unwrap()
-    }
-
-    #[test]
-    fn peer_silence_program_parses_and_is_weakly_acyclic() {
-        let frag = program().unwrap();
-        let analysis = analyze_rules(frag.facts(), [PEER_SILENCE_REVISION]).unwrap();
-        assert!(matches!(
-            analysis.termination,
-            TerminationVerdict::WeaklyAcyclic { .. }
-        ));
-    }
-
-    #[test]
-    fn install_preserves_idle_and_refuses_self_watch_or_zero_seconds() {
-        let dir = tempfile::tempdir().unwrap();
-        let (storage, _spawn, _signer, host) = setup_workspace(&dir, 11);
-        let peer: HostKey = SigningKey::from_bytes(&[22; 32])
-            .verifying_key()
-            .to_inline();
-
-        // Reject zero seconds and self-watch.
-        assert!(install(&storage, "watch brief", "liora-agy", host, 0, &[peer]).is_err());
-        assert!(install(&storage, "watch brief", "liora-agy", host, 360, &[host]).is_err());
-
-        // Install idle first, then peer_silence: both must remain active.
-        crate::rules::idle::install_brief(&storage, "idle brief", "liora-agy", host, 3600).unwrap();
-        install(
-            &storage,
-            "peer watch brief",
-            "liora-agy",
-            host,
-            360,
-            &[peer],
-        )
-        .unwrap();
-
-        let facts = rules_facts(&storage);
-        let env_id = environment_reading(&facts).unwrap().unwrap();
-        assert!(exists!(pattern!(&facts, [
-            { env_id @ environment::selects: crate::schemas::rules::IDLE_REVISION },
-            { env_id @ environment::selects: PEER_SILENCE_REVISION },
-        ])));
-        // Idle's list still works cleanly after peer_silence superseded ENVIRONMENT_ANCHOR.
-        assert!(crate::rules::idle::list(&storage, epoch_at_secs(1000)).is_ok());
-
-        // Reconfiguring peer_silence does NOT supersede ENVIRONMENT_ANCHOR again.
-        let peer2: HostKey = SigningKey::from_bytes(&[33; 32])
-            .verifying_key()
-            .to_inline();
-        install(
-            &storage,
-            "peer watch brief",
-            "liora-agy",
-            host,
-            180,
-            &[peer, peer2],
-        )
-        .unwrap();
-        let facts2 = rules_facts(&storage);
-        assert_eq!(environment_reading(&facts2).unwrap().unwrap(), env_id);
-        let (_, watch, _) = active_watch(&facts2, host).unwrap().unwrap();
-        assert_eq!(watch.seconds, 180);
-        assert_eq!(watch.peers.len(), 2);
-
-        // Installing idle again preserves PEER_SILENCE_REVISION and the peer watch.
-        crate::rules::idle::install_brief(&storage, "idle brief", "liora-agy", host, 1800).unwrap();
-        let facts3 = rules_facts(&storage);
-        let env3 = environment_reading(&facts3).unwrap().unwrap();
-        assert!(exists!(pattern!(&facts3, [
-            { env3 @ environment::selects: PEER_SILENCE_REVISION },
-        ])));
-        let (_, watch3, _) = active_watch(&facts3, host).unwrap().unwrap();
-        assert_eq!(watch3.seconds, 180);
-        assert_eq!(watch3.peers.len(), 2);
-    }
-
-    #[test]
-    fn silence_replacement_dedup_recovery_rollback_and_incomplete_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let (storage, spawn, _signer, host) = setup_workspace(&dir, 41);
-        let peer_signer = SigningKey::from_bytes(&[52; 32]);
-        let peer: HostKey = peer_signer.verifying_key().to_inline();
-        let retired_signer = SigningKey::from_bytes(&[99; 32]);
-
-        // Pre-existing 86-day-old report from an unwatched retired peer must be ignored.
-        let _retired_report =
-            publish_peer_report(&storage, &retired_signer, epoch_at_secs(10), true);
-
-        install(
-            &storage,
-            "peer monitor brief",
-            "liora-agy",
-            host,
-            60,
-            &[peer],
-        )
-        .unwrap();
-        let (_, _, installed_at) = active_watch(&rules_facts(&storage), host).unwrap().unwrap();
-        let t0 = installed_at.to_tai_seconds().ceil() as i64 + 10;
-
-        // 1. Sol's 10:00 -> 10:05 -> 10:11 replacement case.
-        // R1 at t0 (deadline t0 + 60); R2 arrives at t0 + 50 (deadline t0 + 110).
-        let _r1 = publish_peer_report(&storage, &peer_signer, epoch_at_secs(t0), true);
-        let mut obs = Observer::default();
-        obs.observe(&spawn, host, epoch_at_secs(t0 + 1)).unwrap();
-
-        let r2 = publish_peer_report(&storage, &peer_signer, epoch_at_secs(t0 + 50), true);
-        obs.observe(&spawn, host, epoch_at_secs(t0 + 51)).unwrap();
-
-        // At t0 + 60, CLOCK_ELAPSED fires on R1's observation.
-        assert_eq!(poll_rules_driver(&storage, epoch_at_secs(t0 + 60)), 1);
-        obs.observe(&spawn, host, epoch_at_secs(t0 + 60)).unwrap();
-        assert!(
-            demand_messages(&storage).is_empty(),
-            "replaced report R1 must not raise an alert when R2 is fresh"
-        );
-        assert!(list(&storage, epoch_at_secs(t0 + 60))
-            .unwrap()
-            .silent
-            .is_empty());
-
-        // 2. At t0 + 110, R2 really goes silent!
-        assert_eq!(poll_rules_driver(&storage, epoch_at_secs(t0 + 110)), 1);
-        obs.observe(&spawn, host, epoch_at_secs(t0 + 110)).unwrap();
-        let msgs = demand_messages(&storage);
-        assert_eq!(msgs.len(), 1, "expected exactly one silence demand");
-        assert!(msgs[0].1.contains(&format!("{r2:x}")), "{}", msgs[0].1);
-        let listed = list(&storage, epoch_at_secs(t0 + 110)).unwrap();
-        assert_eq!(listed.silent.len(), 1);
-        assert_eq!(listed.silent[0].peer, peer);
-        assert_eq!(listed.silent[0].report, r2);
-        assert!(listed.silent[0].open_alert.is_some());
-
-        // 3. Cold restart of Observer must NOT duplicate alert or message.
-        let mut restarted = Observer::default();
-        restarted
-            .observe(&spawn, host, epoch_at_secs(t0 + 115))
-            .unwrap();
-        assert_eq!(demand_messages(&storage).len(), 1);
-
-        // 4. Late-arriving still-stale report R2b (at t0 + 55, deadline t0 + 115 <= t0 + 120)
-        // must NOT spam a second alert while the peer is still down.
-        let _r2b = publish_peer_report(&storage, &peer_signer, epoch_at_secs(t0 + 55), true);
-        restarted
-            .observe(&spawn, host, epoch_at_secs(t0 + 120))
-            .unwrap();
-        assert_eq!(poll_rules_driver(&storage, epoch_at_secs(t0 + 120)), 1);
-        restarted
-            .observe(&spawn, host, epoch_at_secs(t0 + 120))
-            .unwrap();
-        assert_eq!(
-            demand_messages(&storage).len(),
-            1,
-            "late still-stale report during open outage must not re-page"
-        );
-
-        // 5. Recovery: peer reports fresh R3 at t0 + 130 (deadline t0 + 190 > t0 + 130).
-        let r3 = publish_peer_report(&storage, &peer_signer, epoch_at_secs(t0 + 130), true);
-        restarted
-            .observe(&spawn, host, epoch_at_secs(t0 + 130))
-            .unwrap();
-        let msgs = demand_messages(&storage);
-        assert_eq!(
-            msgs.len(),
-            2,
-            "expected one recovery demand after fresh report"
-        );
-        assert!(
-            msgs.iter()
-                .any(|(_, body)| body.contains("reporting fresh again")
-                    && body.contains(&format!("{r3:x}"))),
-            "{msgs:?}"
-        );
-        assert!(list(&storage, epoch_at_secs(t0 + 130))
-            .unwrap()
-            .silent
-            .is_empty());
-
-        // Cold restart after recovery must NOT duplicate recovery.
-        let mut after_recovery = Observer::default();
-        after_recovery
-            .observe(&spawn, host, epoch_at_secs(t0 + 135))
-            .unwrap();
-        assert_eq!(demand_messages(&storage).len(), 2);
-
-        // 6. Clock rollback: R3's deadline passes at t0 + 190 in driver, then
-        // observer runs with clock rolled back to t0 + 180 -> must NOT raise!
-        assert_eq!(poll_rules_driver(&storage, epoch_at_secs(t0 + 190)), 1);
-        after_recovery
-            .observe(&spawn, host, epoch_at_secs(t0 + 180))
-            .unwrap();
-        assert_eq!(
-            demand_messages(&storage).len(),
-            2,
-            "clock rollback before deadline must suppress raising"
-        );
-        // Once clock genuinely reaches t0 + 190, it raises cleanly!
-        after_recovery
-            .observe(&spawn, host, epoch_at_secs(t0 + 190))
-            .unwrap();
-        assert_eq!(
-            demand_messages(&storage).len(),
-            3,
-            "recheck_at must fire once clock reaches deadline"
-        );
-
-        // 7. Incomplete SWARM_HEALTH read (unmaintained commit) must fail loudly
-        // and defer rather than infer silence.
-        let _r4_unmaintained =
-            publish_peer_report(&storage, &peer_signer, epoch_at_secs(t0 + 200), false);
-        let mut fresh_obs = Observer::default();
-        assert!(
-            fresh_obs
-                .observe(&spawn, host, epoch_at_secs(t0 + 260))
-                .is_err(),
-            "unmaintained SWARM_HEALTH commit must refuse as incomplete"
-        );
-        assert_eq!(demand_messages(&storage).len(), 3);
+        demand_messages_with_recipient(storage)
+            .into_iter()
+            .map(|(ev, _, body)| (ev, body))
+            .collect()
     }
 
     fn demand_messages_with_recipient(storage: &Storage) -> Vec<(Id, Id, String)> {
@@ -1307,9 +1178,228 @@ mod tests {
             .unwrap()
     }
 
+    fn rules_facts(storage: &Storage) -> TribleSet {
+        storage
+            .with_store(|store, signer, runtime| {
+                let root =
+                    storage.open_collection_read(store, RULES, signer.verifying_key(), runtime)?;
+                let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
+                Ok(reader.collection_acquiring(root)?.view()?)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn peer_silence_program_parses_and_is_weakly_acyclic() {
+        let frag = program().unwrap();
+        let analysis = analyze_rules(frag.facts(), [PEER_SILENCE_REVISION]).unwrap();
+        assert!(matches!(
+            analysis.termination,
+            TerminationVerdict::WeaklyAcyclic { .. }
+        ));
+    }
+
+    #[test]
+    fn install_preserves_idle_and_refuses_self_watch_or_zero_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (storage, _spawn, _signer, host) = setup_workspace(&dir, 11);
+        let peer: HostKey = SigningKey::from_bytes(&[22; 32])
+            .verifying_key()
+            .to_inline();
+
+        assert!(install(&storage, "watch brief", "liora-agy", host, 0, &[peer]).is_err());
+        assert!(install(&storage, "watch brief", "liora-agy", host, 360, &[host]).is_err());
+
+        crate::rules::idle::install_brief(&storage, "idle brief", "liora-agy", host, 3600).unwrap();
+        install(
+            &storage,
+            "peer watch brief",
+            "liora-agy",
+            host,
+            360,
+            &[peer],
+        )
+        .unwrap();
+
+        let facts = rules_facts(&storage);
+        let env_id = environment_reading(&facts).unwrap().unwrap();
+        assert!(exists!(pattern!(&facts, [
+            { env_id @ environment::selects: crate::schemas::rules::IDLE_REVISION },
+            { env_id @ environment::selects: PEER_SILENCE_REVISION },
+        ])));
+        assert!(crate::rules::idle::list(&storage, epoch_at_secs(1000)).is_ok());
+
+        let peer2: HostKey = SigningKey::from_bytes(&[33; 32])
+            .verifying_key()
+            .to_inline();
+        install(
+            &storage,
+            "peer watch brief",
+            "liora-agy",
+            host,
+            180,
+            &[peer, peer2],
+        )
+        .unwrap();
+        let facts2 = rules_facts(&storage);
+        assert_eq!(environment_reading(&facts2).unwrap().unwrap(), env_id);
+        let (_, watch, _) = active_watch(&facts2, host).unwrap().unwrap();
+        assert_eq!(watch.seconds, 180);
+        assert_eq!(watch.peers.len(), 2);
+
+        crate::rules::idle::install_brief(&storage, "idle brief", "liora-agy", host, 1800).unwrap();
+        let facts3 = rules_facts(&storage);
+        let env3 = environment_reading(&facts3).unwrap().unwrap();
+        assert!(exists!(pattern!(&facts3, [
+            { env3 @ environment::selects: PEER_SILENCE_REVISION },
+        ])));
+        let (_, watch3, _) = active_watch(&facts3, host).unwrap().unwrap();
+        assert_eq!(watch3.seconds, 180);
+        assert_eq!(watch3.peers.len(), 2);
+    }
+
+    #[test]
+    fn silence_replacement_dedup_recovery_rollback_and_incomplete_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (storage, spawn, _signer, host) = setup_workspace(&dir, 41);
+        let peer_signer = SigningKey::from_bytes(&[52; 32]);
+        let peer: HostKey = peer_signer.verifying_key().to_inline();
+        let retired_signer = SigningKey::from_bytes(&[99; 32]);
+
+        let _retired_report =
+            publish_peer_report(&storage, &retired_signer, epoch_at_secs(10), true);
+
+        install(
+            &storage,
+            "peer monitor brief",
+            "liora-agy",
+            host,
+            60,
+            &[peer],
+        )
+        .unwrap();
+        let (_, _, installed_at) = active_watch(&rules_facts(&storage), host).unwrap().unwrap();
+        let t0 = installed_at.to_tai_seconds().ceil() as i64 + 10;
+
+        // 1. Sol's 10:00 -> 10:05 -> 10:11 replacement case.
+        let _r1 = publish_peer_report(&storage, &peer_signer, epoch_at_secs(t0), true);
+        let mut obs = Observer::default();
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 1)).unwrap();
+
+        let r2 = publish_peer_report(&storage, &peer_signer, epoch_at_secs(t0 + 50), true);
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 51)).unwrap();
+
+        assert_eq!(poll_rules_driver(&storage, epoch_at_secs(t0 + 60)), 1);
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 60)).unwrap();
+        assert!(
+            demand_messages(&storage).is_empty(),
+            "replaced report R1 must not raise an alert when R2 is fresh"
+        );
+        assert!(list(&storage, epoch_at_secs(t0 + 60))
+            .unwrap()
+            .silent
+            .is_empty());
+
+        // 2. At t0 + 110, R2 really goes silent.
+        assert_eq!(poll_rules_driver(&storage, epoch_at_secs(t0 + 110)), 1);
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 110)).unwrap();
+        let msgs = demand_messages(&storage);
+        assert_eq!(msgs.len(), 1, "expected exactly one silence demand");
+        assert!(msgs[0].1.contains(&format!("{r2:x}")), "{}", msgs[0].1);
+        let listed = list(&storage, epoch_at_secs(t0 + 110)).unwrap();
+        assert_eq!(listed.silent.len(), 1);
+        assert_eq!(listed.silent[0].peer, peer);
+        assert_eq!(listed.silent[0].report, r2);
+        assert!(listed.silent[0].open_alert.is_some());
+
+        // 3. Cold restart of Observer must NOT duplicate alert or message.
+        let mut restarted = Observer::default();
+        restarted
+            .observe(&spawn, host, epoch_at_secs(t0 + 115))
+            .unwrap();
+        assert_eq!(demand_messages(&storage).len(), 1);
+
+        // 4. Late-arriving still-stale report R2b must NOT spam a second alert.
+        let _r2b = publish_peer_report(&storage, &peer_signer, epoch_at_secs(t0 + 55), true);
+        restarted
+            .observe(&spawn, host, epoch_at_secs(t0 + 120))
+            .unwrap();
+        assert_eq!(poll_rules_driver(&storage, epoch_at_secs(t0 + 120)), 1);
+        restarted
+            .observe(&spawn, host, epoch_at_secs(t0 + 120))
+            .unwrap();
+        assert_eq!(
+            demand_messages(&storage).len(),
+            1,
+            "late still-stale report during open outage must not re-page"
+        );
+
+        // 5. Recovery: peer reports fresh R3 at t0 + 130.
+        let r3 = publish_peer_report(&storage, &peer_signer, epoch_at_secs(t0 + 130), true);
+        restarted
+            .observe(&spawn, host, epoch_at_secs(t0 + 130))
+            .unwrap();
+        let msgs = demand_messages(&storage);
+        assert_eq!(
+            msgs.len(),
+            2,
+            "expected one recovery demand after fresh report"
+        );
+        assert!(
+            msgs.iter()
+                .any(|(_, body)| body.contains("reporting fresh again")
+                    && body.contains(&format!("{r3:x}"))),
+            "{msgs:?}"
+        );
+        assert!(list(&storage, epoch_at_secs(t0 + 130))
+            .unwrap()
+            .silent
+            .is_empty());
+
+        let mut after_recovery = Observer::default();
+        after_recovery
+            .observe(&spawn, host, epoch_at_secs(t0 + 135))
+            .unwrap();
+        assert_eq!(demand_messages(&storage).len(), 2);
+
+        // 6. Clock rollback: R3's deadline passes at t0 + 190 in driver, then
+        // observer runs with clock rolled back to t0 + 180 -> must NOT raise.
+        assert_eq!(poll_rules_driver(&storage, epoch_at_secs(t0 + 190)), 1);
+        after_recovery
+            .observe(&spawn, host, epoch_at_secs(t0 + 180))
+            .unwrap();
+        assert_eq!(
+            demand_messages(&storage).len(),
+            2,
+            "clock rollback before deadline must suppress raising"
+        );
+        after_recovery
+            .observe(&spawn, host, epoch_at_secs(t0 + 190))
+            .unwrap();
+        assert_eq!(
+            demand_messages(&storage).len(),
+            3,
+            "recheck_at must fire once clock reaches deadline"
+        );
+
+        // 7. Incomplete SWARM_HEALTH read must refuse rather than infer silence.
+        let _r4_unmaintained =
+            publish_peer_report(&storage, &peer_signer, epoch_at_secs(t0 + 200), false);
+        let mut fresh_obs = Observer::default();
+        assert!(
+            fresh_obs
+                .observe(&spawn, host, epoch_at_secs(t0 + 260))
+                .is_err(),
+            "unmaintained SWARM_HEALTH commit must refuse as incomplete"
+        );
+        assert_eq!(demand_messages(&storage).len(), 3);
+    }
+
     #[test]
     fn first_install_preserves_idle_deadline_and_concurrent_first_installs_converge() {
-        // 1. Astra #1a: installing peer_silence must NOT reset idle's activation clock.
+        // 1. Astra #1a / fb578eaa exact precision: idle installed at idle_at.0
+        // with 60s timeout must be due at idle_at.0 + 60s exactly (and NOT due
+        // 100ms earlier) even after peer_silence installs 1s later.
         let dir = tempfile::tempdir().unwrap();
         let (storage, _spawn, _signer, host) = setup_workspace(&dir, 61);
         let peer: HostKey = SigningKey::from_bytes(&[62; 32])
@@ -1336,22 +1426,26 @@ mod tests {
         )
         .next()
         .unwrap();
-        let due_at = epoch_at_secs(idle_at.0.to_tai_seconds().ceil() as i64 + 61);
 
-        // Sleep 1s so wall clock advances past idle's created_at, then install peer_silence.
         std::thread::sleep(Duration::from_secs(1));
         install(&storage, "peer brief", "liora-agy", host, 60, &[peer]).unwrap();
 
-        // The new ENVIRONMENT_ANCHOR reading must inherit idle's original created_at,
-        // so the goal is still due at due_at (not shifted forward by the peer install).
-        let quiet = crate::rules::idle::list(&storage, due_at).unwrap();
+        let just_before = idle_at.0 + hifitime::Duration::from_milliseconds(59_900.0);
+        let exact_due = idle_at.0 + hifitime::Duration::from_seconds(60.0);
         assert!(
-            quiet.contains(&goal.goal),
-            "peer_silence install must not push idle deadline forward"
+            !crate::rules::idle::list(&storage, just_before)
+                .unwrap()
+                .contains(&goal.goal),
+            "goal must not be due 100ms before idle_at + 60s"
+        );
+        assert!(
+            crate::rules::idle::list(&storage, exact_due)
+                .unwrap()
+                .contains(&goal.goal),
+            "peer_silence install must not shift idle deadline past idle_at + 60s"
         );
 
-        // 2. Astra #1b (no predecessor): two hosts concurrently first-installing
-        // into separate piles with no predecessor mint the exact same shared reading ID.
+        // 2. Astra #1b (no predecessor): concurrent first installs converge.
         let d1 = tempfile::tempdir().unwrap();
         let d2 = tempfile::tempdir().unwrap();
         let (s1, _, _, h1) = setup_workspace(&d1, 63);
@@ -1373,8 +1467,7 @@ mod tests {
         assert_eq!(active_watch(&merged, h1).unwrap().unwrap().1.seconds, 60);
         assert_eq!(active_watch(&merged, h2).unwrap().unwrap().1.seconds, 120);
 
-        // 3. Astra #1b (shared predecessor): two hosts first-installing on top of
-        // the exact same idle ENVIRONMENT_ANCHOR reading converge without forking.
+        // 3. Astra #1b (shared predecessor): concurrent first installs converge.
         let p_dir = tempfile::tempdir().unwrap();
         let p1 = p_dir.path().join("h1.pile");
         let p2 = p_dir.path().join("h2.pile");
@@ -1465,8 +1558,6 @@ mod tests {
 
     #[test]
     fn watch_edit_does_not_falsely_recover_stale_backlog_report() {
-        // Astra #2: stale A at t0 raises at t0+60; stale backlog B at t0+10 arrives
-        // at t0+180; editing watch at t0+240 must NOT make B look fresh at t0+241.
         let dir = tempfile::tempdir().unwrap();
         let (storage, spawn, _signer, host) = setup_workspace(&dir, 71);
         let peer_signer = SigningKey::from_bytes(&[72; 32]);
@@ -1483,12 +1574,10 @@ mod tests {
         obs.observe(&spawn, host, epoch_at_secs(t0 + 60)).unwrap();
         assert_eq!(demand_messages(&storage).len(), 1);
 
-        // Late still-stale report B (t0 + 10) arrives at t0 + 180.
         let _b = publish_peer_report(&storage, &peer_signer, epoch_at_secs(t0 + 10), true);
         obs.observe(&spawn, host, epoch_at_secs(t0 + 180)).unwrap();
         assert_eq!(demand_messages(&storage).len(), 1);
 
-        // Edit the watch (bumping installed_at to now).
         install(&storage, "monitor A", "liora-agy", host, 61, &[peer]).unwrap();
         let (_, _, edited_at) = active_watch(&rules_facts(&storage), host).unwrap().unwrap();
         let check_t = (edited_at.to_tai_seconds().ceil() as i64 + 1).max(t0 + 241);
@@ -1499,21 +1588,27 @@ mod tests {
             "editing watch must not treat stale backlog report B as fresh recovery"
         );
         assert!(
-            open_raised_alerts(&rules_facts(&storage), host).contains_key(&peer),
-            "open alert must remain open after watch edit with only stale backlog"
+            read_warning_ledger(&storage, &rules_facts(&storage), host, false)
+                .unwrap()
+                .open
+                .contains_key(&peer),
+            "open warning must remain open after watch edit with only stale backlog"
         );
 
-        // A genuinely fresh report C at check_t clears the open alert cleanly.
         let _c = publish_peer_report(&storage, &peer_signer, epoch_at_secs(check_t), true);
         obs.observe(&spawn, host, epoch_at_secs(check_t + 1))
             .unwrap();
         assert_eq!(demand_messages(&storage).len(), 2);
-        assert!(!open_raised_alerts(&rules_facts(&storage), host).contains_key(&peer));
+        assert!(
+            !read_warning_ledger(&storage, &rules_facts(&storage), host, false)
+                .unwrap()
+                .open
+                .contains_key(&peer)
+        );
     }
 
     #[test]
     fn list_is_purely_read_only_and_appends_zero_pile_bytes() {
-        // Astra #3: rules_peer_silence_list must write zero bytes and register no descriptors.
         let dir = tempfile::tempdir().unwrap();
         let (storage, _spawn, _signer, host) = setup_workspace(&dir, 81);
         let peer_signer = SigningKey::from_bytes(&[82; 32]);
@@ -1522,7 +1617,6 @@ mod tests {
 
         install(&storage, "ro monitor", "liora-agy", host, 60, &[peer]).unwrap();
 
-        // Case 1: empty SWARM_HEALTH (zero attachments registered on SWARM_HEALTH).
         let before_empty = std::fs::read(&pile_path).unwrap();
         let status_empty = list(&storage, epoch_at_secs(10_000)).unwrap();
         let after_empty = std::fs::read(&pile_path).unwrap();
@@ -1533,7 +1627,6 @@ mod tests {
         assert!(status_empty.installed);
         assert_eq!(status_empty.never_reported, vec![peer]);
 
-        // Case 2: populated maintained SWARM_HEALTH.
         let (_, _, installed_at) = active_watch(&rules_facts(&storage), host).unwrap().unwrap();
         let t0 = installed_at.to_tai_seconds().ceil() as i64 + 10;
         let _r = publish_peer_report(&storage, &peer_signer, epoch_at_secs(t0), true);
@@ -1548,11 +1641,17 @@ mod tests {
     }
 
     #[test]
-    fn recovery_targets_originally_warned_monitor_and_deduplicates_across_fresh_samples() {
-        // Pisib #2 + #3: warn Monitor A, edit watch to Monitor B, then recover ->
-        // Monitor A (NOT B) receives recovery. And if recovery demand succeeded on
-        // fresh R_fresh1 before RECOVERED committed, resuming with a different fresh
-        // R_fresh2 computes the same recovery_id and emits ZERO duplicate message.
+    fn message_only_survives_brief_swap_recovery_interrupt_and_second_outage() {
+        // Covers Astra fb578eaa + 09a8de10 and Pisib + Tamog 27a098ea:
+        // 1. Warning Message committed directly (no RAISED record exists), watch
+        //    brief changed A -> B -> same stale report does NOT warn B.
+        // 2. Monitor A placed at rest; interrupt_next_demand() interrupts
+        //    recovery AFTER recovery Message commits and BEFORE placement ->
+        //    storage closed & reopened with a DIFFERENT fresh report R_fresh2 ->
+        //    Monitor A gets placed on host with EXACTLY ONE recovery Message
+        //    total, and Monitor B receives zero messages.
+        // 3. After recovery, R_fresh2 goes stale past the next silence deadline ->
+        //    a SECOND warning is raised cleanly (not suppressed by earlier alert).
         let dir = tempfile::tempdir().unwrap();
         let (storage, spawn, _signer, host) = setup_workspace(&dir, 91);
         let peer_signer = SigningKey::from_bytes(&[92; 32]);
@@ -1560,8 +1659,9 @@ mod tests {
 
         let brief_a = "monitor A brief";
         let brief_b = "monitor B brief";
-        let (_, zooid_a, _) = crate::spawn::spawn_core(brief_a).unwrap();
+        let (_, zooid_a, handle_a) = crate::spawn::spawn_core(brief_a).unwrap();
         let (_, zooid_b, _) = crate::spawn::spawn_core(brief_b).unwrap();
+        let name_a = crate::spawn::name_for(handle_a);
 
         install(&storage, brief_a, "liora-agy", host, 60, &[peer]).unwrap();
         let (_, _, installed_at) = active_watch(&rules_facts(&storage), host).unwrap().unwrap();
@@ -1571,49 +1671,56 @@ mod tests {
         let mut obs = Observer::default();
         obs.observe(&spawn, host, epoch_at_secs(t0 + 1)).unwrap();
         assert_eq!(poll_rules_driver(&storage, epoch_at_secs(t0 + 60)), 1);
-        obs.observe(&spawn, host, epoch_at_secs(t0 + 60)).unwrap();
 
+        // Issue warning directly via observer (writes only Message + Spawn; no RAISED in RULES).
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 60)).unwrap();
         let msgs = demand_messages_with_recipient(&storage);
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].1, zooid_a);
-        let alert_a = msgs[0].0;
 
-        // Change watch brief from Monitor A to Monitor B while alert_a is open.
+        // Swap watch brief A -> B while warning is open; re-observing the same
+        // stale report must NOT warn Monitor B.
         install(&storage, brief_b, "liora-agy", host, 60, &[peer]).unwrap();
-
-        // Simulate crash after recovery spawn.demand (with R_fresh1) committed its
-        // Message, BEFORE KIND_PEER_SILENCE_RECOVERED was committed to RULES.
-        let r_fresh1 = publish_peer_report(&storage, &peer_signer, epoch_at_secs(t0 + 70), true);
-        let rec_core = entity! {
-            metadata::tag: KIND_PEER_SILENCE_RECOVERED,
-            placement::host: host,
-            rules::raised_alert: alert_a,
-            rules::silent_peer: peer,
-        };
-        let expected_recovery_id = rec_core.root().unwrap();
-        let author_id = Relations::with_storage(storage.clone())
-            .person_state("liora-agy")
-            .unwrap()
-            .unwrap()
-            .person;
-        let now_pt: Inline<inlineencodings::NsTAIInterval> =
-            (nanos(epoch_at_secs(t0 + 71)), nanos(epoch_at_secs(t0 + 71)))
-                .try_to_inline()
-                .unwrap();
-        spawn
-            .demand(
-                brief_a,
-                author_id,
-                host,
-                expected_recovery_id,
-                &format!("Simulated pre-crash recovery for {r_fresh1:x}"),
-                now_pt,
-                &[],
-            )
+        let mut obs_after_swap = Observer::default();
+        obs_after_swap
+            .observe(&spawn, host, epoch_at_secs(t0 + 62))
             .unwrap();
-        assert_eq!(demand_messages_with_recipient(&storage).len(), 2);
+        assert_eq!(
+            demand_messages_with_recipient(&storage).len(),
+            1,
+            "changing brief A->B must not send a second warning to B"
+        );
 
-        // Now a DIFFERENT fresh report R_fresh2 arrives before Observer resumes.
+        // Rest Monitor A, then interrupt recovery AFTER its Message commits and
+        // BEFORE its SPAWN placement commits (Astra 09a8de10).
+        spawn
+            .despawn(&DespawnRequest {
+                name: name_a.clone(),
+                persona: "liora-agy".into(),
+                reason: None,
+                report: None,
+            })
+            .unwrap();
+        let _r_fresh1 = publish_peer_report(&storage, &peer_signer, epoch_at_secs(t0 + 70), true);
+        crate::spawn::declaration::interrupt_next_demand();
+        let err = obs_after_swap
+            .observe(&spawn, host, epoch_at_secs(t0 + 71))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("interrupted after demand message"),
+            "{err:#}"
+        );
+        // Recovery Message committed (total 2), but Monitor A is still at Rest!
+        assert_eq!(demand_messages_with_recipient(&storage).len(), 2);
+        let view_interrupted = spawn.show(&name_a).unwrap();
+        assert_eq!(
+            view_interrupted.declared.heads[0].single_place().unwrap(),
+            Place::Rest,
+            "Monitor A should still be at Rest immediately after interrupted recovery"
+        );
+
+        // Close & reopen storage with a fresh Observer and a DIFFERENT fresh report R_fresh2!
+        storage.close().unwrap();
         let _r_fresh2 = publish_peer_report(&storage, &peer_signer, epoch_at_secs(t0 + 80), true);
         let mut resumed = Observer::default();
         resumed
@@ -1624,27 +1731,44 @@ mod tests {
         assert_eq!(
             final_msgs.len(),
             2,
-            "resuming with a different fresh report must not emit a duplicate recovery message"
+            "retrying interrupted recovery with a newer fresh report must emit zero duplicate Messages"
         );
         assert!(
             final_msgs.iter().all(|(_, z, _)| *z == zooid_a),
-            "Monitor B must never receive an unexplained recovery for Monitor A's alert"
+            "Monitor B must never receive an unexplained recovery"
+        );
+        assert!(final_msgs.iter().all(|(_, z, _)| *z != zooid_b));
+        let view_resumed = spawn.show(&name_a).unwrap();
+        assert_eq!(
+            view_resumed.declared.heads[0].single_place().unwrap(),
+            Place::Host(host),
+            "retry must complete Monitor A's placement onto host"
+        );
+
+        // 3. Second outage (Pisib 27a098ea): let R_fresh2 go stale past its
+        // silence deadline -> a new warning MUST be raised (not suppressed)!
+        // Note: watch is now brief_b (installed around wall-clock now), so
+        // advance past max(R_fresh2, watch_b_installed) + 60s.
+        let (_, _, watch_b_at) = active_watch(&rules_facts(&storage), host).unwrap().unwrap();
+        let next_due = (watch_b_at.to_tai_seconds().ceil() as i64).max(t0 + 80) + 65;
+        assert_eq!(poll_rules_driver(&storage, epoch_at_secs(next_due)), 1);
+        resumed
+            .observe(&spawn, host, epoch_at_secs(next_due))
+            .unwrap();
+        let after_second = demand_messages_with_recipient(&storage);
+        assert_eq!(
+            after_second.len(),
+            3,
+            "second outage after recovery must raise a new warning, not be suppressed"
         );
         assert!(
-            final_msgs.iter().all(|(_, z, _)| *z != zooid_b),
-            "Monitor B received unexpected message"
-        );
-        assert!(
-            !open_raised_alerts(&rules_facts(&storage), host).contains_key(&peer),
-            "RECOVERED must now be committed in RULES"
+            after_second.iter().any(|(_, z, _)| *z == zooid_b),
+            "new outage under updated watch B must warn Monitor B"
         );
     }
 
     #[test]
-    fn foreign_placement_does_not_record_raised_or_suppress_later_warning() {
-        // Pisib #1 + #2: when the monitor zooid is placed on a foreign host,
-        // spawn.demand returns Ok(()) without publishing a Message. Observer must
-        // NOT commit RAISED (so it does not suppress alerts once placement frees).
+    fn foreign_placement_does_not_suppress_later_warning() {
         let dir = tempfile::tempdir().unwrap();
         let (storage, spawn, _signer, host) = setup_workspace(&dir, 101);
         let peer_signer = SigningKey::from_bytes(&[102; 32]);
@@ -1656,7 +1780,6 @@ mod tests {
         let (_, zooid, _) = crate::spawn::spawn_core(brief).unwrap();
         let name = crate::spawn::name_for(crate::spawn::text_handle(brief));
 
-        // Place the zooid on a foreign host first.
         spawn
             .spawn(&SpawnRequest {
                 brief: Some(brief.into()),
@@ -1680,12 +1803,13 @@ mod tests {
 
         assert!(demand_messages(&storage).is_empty());
         assert!(
-            open_raised_alerts(&rules_facts(&storage), host).is_empty(),
-            "foreign placement returning Ok(()) without Message must not record RAISED"
+            read_warning_ledger(&storage, &rules_facts(&storage), host, false)
+                .unwrap()
+                .open
+                .is_empty(),
+            "foreign placement returning Ok(()) without Message must not record an open warning"
         );
 
-        // Rest the zooid so this host becomes eligible, then a newer still-stale
-        // report arrives -> warning is NOT suppressed and delivers cleanly.
         spawn
             .despawn(&DespawnRequest {
                 name,
@@ -1702,6 +1826,11 @@ mod tests {
         let msgs = demand_messages_with_recipient(&storage);
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].1, zooid);
-        assert!(open_raised_alerts(&rules_facts(&storage), host).contains_key(&peer));
+        assert!(
+            read_warning_ledger(&storage, &rules_facts(&storage), host, false)
+                .unwrap()
+                .open
+                .contains_key(&peer)
+        );
     }
 }

@@ -63,13 +63,15 @@ pub const PEER_SILENCE_REVISION: Id = id_hex!("CFAA890D1015F5D429E8A27716626969"
 /// Minted with `trible genid` on 2026-12-17.
 pub const KIND_PEER_SILENCE_WATCH: Id = id_hex!("3E3102A377C2FED96488EB084B6CC5AF");
 
-/// Kind marker of one observer-witnessed peer-silence alert raised by a host.
+/// Kind marker used to derive a host's deterministic peer-silence warning
+/// `demand_event` ID (`(KIND_PEER_SILENCE_WARNING, host, alert)`).
 /// Minted with `trible genid` on 2026-12-17.
-pub const KIND_PEER_SILENCE_RAISED: Id = id_hex!("E5489229BD7E6FE6380456797311965F");
+pub const KIND_PEER_SILENCE_WARNING: Id = id_hex!("E5489229BD7E6FE6380456797311965F");
 
-/// Kind marker of one observer-witnessed recovery clearing a raised peer-silence alert.
+/// Kind marker used to derive a host's deterministic peer-silence recovery
+/// `demand_event` ID (`(KIND_PEER_SILENCE_RECOVERY, host, alert)`).
 /// Minted with `trible genid` on 2026-12-17.
-pub const KIND_PEER_SILENCE_RECOVERED: Id = id_hex!("B535F23A22E2B14A0546DC758EC47058");
+pub const KIND_PEER_SILENCE_RECOVERY: Id = id_hex!("B535F23A22E2B14A0546DC758EC47058");
 
 /// Historical ask-jp revision, retained for interpreting stored readings.
 pub const ASK_JP_REVISION: Id = id_hex!("CDE937E729EEDD5B56BA737AECCC1039");
@@ -115,10 +117,9 @@ pub mod rules {
         "DA0F03F6624173811B50D84F4ABE3FCF" as silent_after: inlineencodings::GenId;
         /// Peer-silence conclusion annotation: observation that triggered the alert.
         "392EA5F9E70A30C6CCAA80700F42236D" as alerted_in: inlineencodings::GenId;
-        /// Raised/recovered record link to the concluded peer-silence alert entity.
+        /// Core link to the concluded peer-silence alert entity inside derived
+        /// warning and recovery demand-event IDs.
         "5A646EEE09CE0FC5EA76C4E6E8AD28FD" as raised_alert: inlineencodings::GenId;
-        /// Fresh `swarm_health` report entity that cleared a raised peer-silence alert.
-        "EDB85EDAD7FB8EA4F1D371F5FEE0792A" as recovered_by: inlineencodings::GenId;
         /// Sensor: at this tick the goal was eligible for ignition.
         "D2FB20C0266A3F4189A99A5E9BE1484D" as eligible: inlineencodings::GenId;
         /// Sensor: at this tick the weekly Claude quota was under or on pace,
