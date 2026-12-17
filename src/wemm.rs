@@ -3139,6 +3139,76 @@ mod tests {
     }
 
     #[test]
+    fn mail_and_teams_search_use_the_keyed_source_without_a_retired_key() -> Result<()> {
+        use crate::schemas::{archive::archive, mail, teams};
+        use crate::storage::Storage;
+        use mail::projection;
+        use triblespace::core::{signing::SCHEME_ML_DSA_44, signing_key_file};
+
+        let dir = tempfile::tempdir()?;
+        let pile = dir.path().join("search.pile");
+        std::fs::File::create(&pile)?;
+        let key = dir.path().join("self.key");
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let storage = Storage::shared_local(pile, Some(key));
+        storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            for (scope, facts) in [
+                (
+                    mail::DEFAULT_SCOPE_ID,
+                    entity! { _ @ projection::subject: "Parcel", projection::body: "In transit" },
+                ),
+                (
+                    teams::DEFAULT_SCOPE_ID,
+                    entity! { _ @ archive::content: "Sent" },
+                ),
+            ] {
+                let source =
+                    storage.open_collection_write_as(writer.store(), scope, &node, runtime)?;
+                writer.commit(source, facts)?;
+                writer.ensure_downstream(source)?;
+            }
+            Ok(())
+        })?;
+        assert_eq!(crate::mail::index::index(&storage)?, [1; 4]);
+        assert_eq!(crate::teams::index::index(&storage)?, [1; 2]);
+        storage.close()?;
+
+        // No model has run. The same signed source must show one pending
+        // foundation on each query, even after reopening.
+        let query = "parcel";
+        let asked = Asked {
+            identity: WemmIdentity {
+                model_collection: Inline::new([0xa0; 32]),
+                model_root: Id::new([1; 16]).unwrap(),
+                kernel_profile: WemmProfile::Bf16.id(),
+            },
+            profile: WemmProfile::Bf16,
+            asked: AskedFor::Text(query.into()),
+            embedding: unit(0),
+        };
+        for (name, error) in [
+            (
+                "Mail",
+                crate::mail::index::similar(&storage, Scorer::Asked(&asked), query, 1).err(),
+            ),
+            (
+                "Teams",
+                crate::teams::index::similar(&storage, Scorer::Asked(&asked), None, query, 1).err(),
+            ),
+        ] {
+            let error = error.expect("a pending index cannot answer");
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("the {name} WeMM index"))
+                    && message.contains("1 commit(s) to derive"),
+                "{error:#}"
+            );
+        }
+        storage.close()
+    }
+
+    #[test]
     fn wemm_inherits_the_selected_keyed_source_on_registration_and_reopen() {
         use triblespace::core::{
             capability::QuorumOutcome, collection::successor, signing::Signer,

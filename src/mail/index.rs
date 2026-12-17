@@ -134,13 +134,11 @@ struct Observation {
 /// Reads only the covers `need` names, so an index a search does not use is
 /// neither opened nor named in its notes.
 fn observe(storage: &crate::storage::Storage, need: Need) -> Result<Observation> {
-    storage.with_store(|store, signer, runtime| {
-        let collection = storage.open_collection_read(
-            store,
-            DEFAULT_SCOPE_ID,
-            signer.verifying_key(),
-            runtime,
-        )?;
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let store = writer.store();
+        let collection =
+            storage.open_collection_read_as(store, DEFAULT_SCOPE_ID, &node, runtime)?;
         let (_, rank9) = crate::storage::attach_fact_indexes(store, collection)?;
         let attached = (need != Need::Facts)
             .then(|| attach_covers(store, collection))
@@ -380,26 +378,18 @@ pub fn search_hits(
 /// the collection as a write. Returns the documents in each cover: subject
 /// words, body words, subject trigrams, body trigrams.
 pub fn index(storage: &crate::storage::Storage) -> Result<[usize; 4]> {
-    storage.with_store(|store, signer, runtime| {
-        let collection = storage.open_collection_write(
-            store,
-            DEFAULT_SCOPE_ID,
-            signer.verifying_key(),
-            runtime,
-        )?;
-        let covers = attach_covers(store, collection)?;
-        let snapshot = runtime.block_on(async {
-            let mut last = None;
-            for target in covers.all() {
-                last = Some(
-                    store
-                        .maintain_attached(target, signer)
-                        .await
-                        .context("maintain a Mail BM25 cover")?,
-                );
-            }
-            Ok::<_, anyhow::Error>(last.expect("four covers"))
-        })?;
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let collection =
+            storage.open_collection_write_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?;
+        writer.preflight_write(collection, runtime)?;
+        let covers = attach_covers(writer.store(), collection)?;
+        for target in covers.all() {
+            writer
+                .maintain_attached(target, runtime)
+                .context("maintain a Mail BM25 cover")?;
+        }
+        let snapshot = writer.store().snapshot()?;
         let reader = AcquiringReader::new(snapshot, runtime.clone());
         let mut counts = [0usize; 4];
         for (count, target) in counts.iter_mut().zip(covers.word) {
@@ -425,9 +415,9 @@ pub fn similar(
     limit: usize,
 ) -> Result<Noted<Vec<SearchHit>>> {
     let observation = observe(storage, Need::Facts)?;
-    let scores = storage.with_store(|store, _, runtime| {
+    let scores = storage.with_authored(|writer, runtime| {
         scorer.cosines(
-            store,
+            writer.store(),
             observation.collection,
             &text_attributes(),
             runtime,
