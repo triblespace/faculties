@@ -157,7 +157,16 @@ fn is_cover_fetch_cancelled<V: std::error::Error + 'static>(
     match cover {
         TryFromCoverError::DescriptorGet { source, .. }
         | TryFromCoverError::MemberGet { source, .. } => is_read_failure_cancelled(source),
-        TryFromCoverError::InvalidDescriptor { .. } | TryFromCoverError::View(_) => false,
+        // A Rank9 root was fetched but its exact raw child may still
+        // have been interrupted. Never infer cancellation from the text.
+        TryFromCoverError::View(view) => {
+            let error: &dyn std::error::Error = view;
+            matches!(
+                error.downcast_ref::<Rank9AcceleratedViewError>(),
+                Some(Rank9AcceleratedViewError::MissingRaw { .. })
+            ) && error.source().is_some_and(is_read_failure_cancelled)
+        }
+        TryFromCoverError::InvalidDescriptor { .. } => false,
     }
 }
 
@@ -545,6 +554,34 @@ mod tests {
     use super::*;
     use crate::storage::{initialize_signer, CollectionRoutes};
     use triblespace::core::collection::{AdmissionPolicy, CollectionPolicy};
+
+    #[test]
+    fn raw_child_interruption_requires_the_exact_cancelled_read() {
+        use super::super::tests::interrupted_descriptor_fetch;
+        use triblespace::core::collection::CollectionData;
+        let classify = |reason: Box<dyn std::error::Error + Send + Sync>| {
+            let failure =
+                TryFromCoverError::<ReadFailure, _>::View(Rank9AcceleratedViewError::MissingRaw {
+                    member: CollectionData::new([7; 32]),
+                    reason,
+                });
+            is_cover_fetch_cancelled::<Rank9AcceleratedViewError>(&failure)
+        };
+        for (interruption, expected) in [
+            (AcquiringReadInterrupted::Cancelled, true),
+            (AcquiringReadInterrupted::DeadlineExceeded, false),
+        ] {
+            let err = interrupted_descriptor_fetch(interruption);
+            let failure = err
+                .chain()
+                .find_map(|e| e.downcast_ref::<ReadFailure>())
+                .expect("fixture exposes a typed read failure");
+            assert_eq!(classify(Box::new(failure.clone())), expected);
+        }
+        assert!(!classify(Box::new(std::io::Error::other(
+            "exact acquisition cancelled"
+        ))));
+    }
 
     /// One wake's complete text output and its diagnostics.
     type WakeCapture = (Result<Vec<String>>, String);
