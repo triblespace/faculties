@@ -3,7 +3,7 @@ use crate::clock;
 use crate::secrets::{self, storage as secret_storage};
 #[cfg(test)]
 use crate::storage::open_secrets_collection_read;
-use crate::storage::{AcquiringReader, FacultySnapshot};
+use crate::storage::{AcquiringReader, FacultySnapshot, NodeKey};
 use anyhow::{Context, Result};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use faculties_secrets::protected::{self, ProtectedAccess, Protection, Purpose};
@@ -143,26 +143,53 @@ impl Secrets {
     }
 
     fn publish_protected(&self, sealed: secrets::SealedVersion) -> Result<Id> {
-        use triblespace::core::collection::CollectionStoreExt;
-        self.storage().with_store(|pile, signer, runtime| {
-            let collection = self.storage.open_secrets_collection(
-                pile,
-                signer.verifying_key(),
-                runtime,
-                true,
-            )?;
-            pile.commit(collection.source(), signer, sealed.fragment)
+        self.storage.with_authored(|writer, runtime| {
+            let key = writer.key();
+            let collection = match key {
+                NodeKey::Legacy(signer) => self.storage.open_secrets_collection(
+                    writer.store(),
+                    signer.verifying_key(),
+                    runtime,
+                    true,
+                )?,
+                // A keyed commit checks WRITE on the selected source itself.
+                NodeKey::Keyed(_) => {
+                    self.storage
+                        .open_secrets_read_as(writer.store(), &key.id(), runtime)?
+                }
+            };
+            writer
+                .commit(collection.source(), sealed.fragment)
                 .context("publish protected secret")?;
-            drop(
-                runtime
-                    .block_on(crate::storage::ensure_downstream(
-                        pile,
-                        collection.source(),
-                        signer,
-                    ))
-                    .context("Protected secret committed, but ensuring its views failed")?,
-            );
+            writer
+                .ensure_downstream(collection.source())
+                .context("Protected secret committed, but ensuring its views failed")?;
             Ok(sealed.secret)
+        })
+    }
+
+    /// Keep acquisition inside the lease. Public metadata and user unlocks
+    /// need no delivery key. Only an ordinary encrypted body needs one.
+    fn with_observed<T>(
+        &self,
+        read: impl FnOnce(
+            secret_storage::SecretsCollection,
+            secrets::SecretsSnapshot<AcquiringReader<FacultySnapshot>>,
+            &NodeKey,
+        ) -> Result<T>,
+    ) -> Result<T> {
+        self.storage.with_authored(|writer, runtime| {
+            let key = writer.key();
+            let collection =
+                self.storage
+                    .open_secrets_read_as(writer.store(), &key.id(), runtime)?;
+            let snapshot = match key {
+                NodeKey::Legacy(signer) => {
+                    acquiring_snapshot(writer.store(), collection, signer, runtime, false)?
+                }
+                NodeKey::Keyed(_) => writer.observe_secrets(collection, runtime)?,
+            };
+            read(collection, snapshot, key)
         })
     }
 
@@ -172,14 +199,7 @@ impl Secrets {
         body: Option<secrets::BytesHandle>,
         purpose: Purpose,
     ) -> Result<Option<ProtectedAccess>> {
-        self.storage().with_store(|pile, signer, runtime| {
-            let collection = self.storage.open_secrets_collection(
-                pile,
-                signer.verifying_key(),
-                runtime,
-                false,
-            )?;
-            let snapshot = acquiring_snapshot(pile, collection, signer, runtime, false)?;
+        self.with_observed(|collection, snapshot, _| {
             let Some(facts) = snapshot.facts() else {
                 return Ok(None);
             };
@@ -474,14 +494,7 @@ impl Secrets {
     }
     /// Public labels only; never opens any item ciphertext.
     pub fn list_items(&self) -> Result<Vec<ItemMetadata>> {
-        self.storage().with_store(|pile, signer, runtime| {
-            let collection = self.storage.open_secrets_collection(
-                pile,
-                signer.verifying_key(),
-                runtime,
-                false,
-            )?;
-            let snapshot = acquiring_snapshot(pile, collection, signer, runtime, false)?;
+        self.with_observed(|_, snapshot, _| {
             let Some(facts) = snapshot.facts() else {
                 return Ok(Vec::new());
             };
@@ -546,14 +559,7 @@ impl Secrets {
     }
     /// Disclose every decryptable exact body alternative, without choosing one.
     pub fn open_item(&self, secret: Id) -> Result<Vec<secrets::item::ItemBody>> {
-        self.storage().with_store(|pile, signer, runtime| {
-            let collection = self.storage.open_secrets_collection(
-                pile,
-                signer.verifying_key(),
-                runtime,
-                false,
-            )?;
-            let snapshot = acquiring_snapshot(pile, collection, signer, runtime, false)?;
+        self.with_observed(|_, snapshot, key| {
             if snapshot.facts().is_some_and(|facts| {
                 exists!(pattern!(facts, [
                     { secret @ secrets::schema::protected_envelope: _?envelope }
@@ -575,7 +581,7 @@ impl Secrets {
                     .unwrap_or_default());
             }
             Ok(snapshot
-                .open_item(secret, signer)?
+                .open_item(secret, &self.storage.envelope_key_for(key)?)?
                 .into_iter()
                 .map(|item| item.body())
                 .collect())
@@ -595,14 +601,7 @@ impl Secrets {
             .as_ref()
             .map(|request| self.storage.resolve_protected(request))
             .transpose()?;
-        self.storage().with_store(|pile, signer, runtime| {
-            let collection = self.storage.open_secrets_collection(
-                pile,
-                signer.verifying_key(),
-                runtime,
-                false,
-            )?;
-            let snapshot = acquiring_snapshot(pile, collection, signer, runtime, false)?;
+        self.with_observed(|collection, snapshot, key| {
             let fresh = snapshot
                 .facts()
                 .map(|facts| {
@@ -622,7 +621,9 @@ impl Secrets {
                     unlocked.validate(&prepared)?;
                     unlocked.open_item(snapshot.store_snapshot().clone(), &fresh)?
                 }
-                (None, None, None) => snapshot.open_item_body(secret, body, signer)?,
+                (None, None, None) => {
+                    snapshot.open_item_body(secret, body, &self.storage.envelope_key_for(key)?)?
+                }
                 _ => anyhow::bail!("protected access binding changed; nothing was disclosed"),
             };
             operation(&item)
@@ -833,14 +834,7 @@ impl Secrets {
             .as_ref()
             .map(|request| self.storage.resolve_protected(request))
             .transpose()?;
-        self.storage().with_store(|pile, signer, runtime| {
-            let collection = self.storage.open_secrets_collection(
-                pile,
-                signer.verifying_key(),
-                runtime,
-                false,
-            )?;
-            let snapshot = acquiring_snapshot(pile, collection, signer, runtime, false)?;
+        self.with_observed(|collection, snapshot, key| {
             let fresh = snapshot
                 .facts()
                 .map(|facts| {
@@ -860,21 +854,16 @@ impl Secrets {
                     unlocked.validate(&prepared)?;
                     unlocked.open_raw(snapshot.store_snapshot(), &fresh)
                 }
-                (None, None, None) => snapshot.open(secret, signer).map(Zeroizing::new),
+                (None, None, None) => snapshot
+                    .open(secret, &self.storage.envelope_key_for(key)?)
+                    .map(Zeroizing::new),
                 _ => anyhow::bail!("protected access binding changed; nothing was disclosed"),
             }
         })
     }
     /// Metadata only. Listing never attempts plaintext decryption.
     pub fn list(&self) -> Result<Vec<SecretMetadata>> {
-        self.storage().with_store(|pile, signer, runtime| {
-            let collection = self.storage.open_secrets_collection(
-                pile,
-                signer.verifying_key(),
-                runtime,
-                false,
-            )?;
-            let snapshot = acquiring_snapshot(pile, collection, signer, runtime, false)?;
+        self.with_observed(|_, snapshot, _| {
             let Some(facts) = snapshot.facts() else {
                 return Ok(Vec::new());
             };
@@ -1532,6 +1521,90 @@ pub(crate) fn acquiring_snapshot(
 mod tests {
     use super::*;
     use triblespace::core::metadata;
+
+    #[test]
+    fn protected_versions_round_trip_with_only_the_active_signing_key() -> Result<()> {
+        use crate::storage::{Author, Storage};
+        use secrets::item::{FieldInput, FieldValue, ItemInput};
+        use std::sync::Arc;
+        use triblespace::core::{
+            repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44, signing_key_file,
+        };
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("scratch.pile");
+        std::fs::File::create(&path)?;
+        let key = dir.path().join("self.key");
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let storage = Storage::new(path, Some(key));
+        let scope = secrets::DEFAULT_SCOPE_ID;
+        let root = storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            Ok(storage
+                .open_collection_write_as(writer.store(), scope, &node, runtime)?
+                .handle())
+        })?;
+        let storage = storage.with_collections([(scope, root)].into());
+        let locked = Secrets::with_storage(storage.clone());
+        let protect = || Protection {
+            password: b"synthetic passphrase",
+            device: None,
+        };
+        let raw = locked.add_protected("raw", b"mint", protect())?;
+        let item = locked.add_item_protected(
+            "login",
+            ItemInput {
+                fields: &[FieldInput {
+                    role: secrets::schema::ROLE_PASSWORD,
+                    label: None,
+                    value: FieldValue::Text("synthetic value"),
+                }],
+                attachments: &[],
+            },
+            protect(),
+        )?;
+        assert_eq!(
+            locked.list()?,
+            [SecretMetadata {
+                id: raw,
+                name: "raw".into()
+            }]
+        );
+        let items = locked.list_items()?;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, item);
+        let body = items[0].body;
+        assert_eq!(locked.open_item(item)?, [body]);
+        assert!(locked
+            .get(raw)
+            .unwrap_err()
+            .to_string()
+            .contains("local Erlkonig unlock"));
+        assert!(locked.open_item_body(item, body).is_err());
+        let unlocked =
+            Secrets::with_storage(storage.clone().with_protected_access(Arc::new(|request| {
+                request.unlock_password(b"synthetic passphrase")
+            })));
+        assert_eq!(&*unlocked.get(raw)?, b"mint");
+        let facts = unlocked.open_item_body(item, body)?;
+        let child = find!(child: secrets::item::PrivateText, pattern!(&facts, [{ secrets::schema::field_text: ?child }]))
+            .next().context("missing password field")?;
+        let clear = unlocked.open_item_child::<blobencodings::UTF8String>(item, body, child)?;
+        assert_eq!(clear.bytes.as_ref(), b"synthetic value");
+        storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let collection = storage.open_secrets_read_as(writer.store(), &node, runtime)?;
+            let observed = writer.observe_secrets(collection, runtime)?;
+            for id in [raw, item] {
+                assert!(secrets::wrap_recipients(observed.facts().unwrap(), id).is_empty());
+            }
+            let commits = writer.store().snapshot()?.keyed_commits(root)?;
+            assert_eq!(commits.len(), 2);
+            assert!(commits
+                .iter()
+                .all(|c| Author::Keyed(c.public_key()) == writer.author()));
+            Ok(())
+        })
+    }
 
     #[test]
     fn switched_maintenance_delivers_only_selected_existing_bindings_as_active_author() -> Result<()>
