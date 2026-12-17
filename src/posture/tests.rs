@@ -2382,3 +2382,527 @@ fn posture_reads_write_nothing_name_their_lag_and_recover_after_upkeep() {
         "{terms:?}"
     );
 }
+
+#[test]
+fn owner_routed_hooks_validate_and_upgrade_standalone_without_clobbering_foreign() {
+    let store = TestStore::new();
+    let repo = git_audit_fixture();
+    let hooks = repo.path().join(".git").join("hooks");
+    let data_dir = tempfile::tempdir().unwrap();
+
+    // Validation rejects relative data_dir, empty url/workspace, and newlines.
+    for bad in [
+        OwnerHookConfig {
+            erlkonig: PathBuf::from("/bin/erlkonig"),
+            data_dir: PathBuf::from("relative/dir"),
+            url: "http://127.0.0.1:41773/".to_owned(),
+            workspace: "private".to_owned(),
+        },
+        OwnerHookConfig {
+            erlkonig: PathBuf::from("/bin/erlkonig"),
+            data_dir: data_dir.path().to_path_buf(),
+            url: " ".to_owned(),
+            workspace: "private".to_owned(),
+        },
+        OwnerHookConfig {
+            erlkonig: PathBuf::from("/bin/erlkonig"),
+            data_dir: data_dir.path().to_path_buf(),
+            url: "http://127.0.0.1:41773/\n".to_owned(),
+            workspace: "private".to_owned(),
+        },
+        OwnerHookConfig {
+            erlkonig: PathBuf::from("/bin/erlkonig"),
+            data_dir: data_dir.path().to_path_buf(),
+            url: "http://127.0.0.1:41773/".to_owned(),
+            workspace: "".to_owned(),
+        },
+    ] {
+        assert!(
+            install_owner_hooks(repo.path(), &bad, "github-public", None, false, false).is_err(),
+            "{bad:?}"
+        );
+    }
+
+    let owner = OwnerHookConfig {
+        erlkonig: PathBuf::from("/usr/local/bin/erlkonig"),
+        data_dir: data_dir.path().to_path_buf(),
+        url: "http://127.0.0.1:41773/".to_owned(),
+        workspace: "private".to_owned(),
+    };
+
+    // Install standalone hooks first, then upgrade in place to owner-routed hooks.
+    install_hooks(
+        store.storage(),
+        repo.path(),
+        Path::new("posture-fixture"),
+        "github-public",
+        Some("github.com"),
+        false,
+        false,
+    )
+    .unwrap();
+    let report = install_owner_hooks(
+        repo.path(),
+        &owner,
+        "github-public",
+        Some("github.com"),
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(report.owner.as_ref(), Some(&owner));
+
+    let pre_push = std::fs::read_to_string(hooks.join("pre-push")).unwrap();
+    let post_commit = std::fs::read_to_string(hooks.join("post-commit")).unwrap();
+    assert!(pre_push.contains("Installed by `posture hook`"));
+    assert!(pre_push.contains("call posture_git"));
+    assert!(!pre_push.contains("PILE="));
+    assert!(pre_push.contains("exit $status"));
+    assert!(post_commit.contains("Installed by `posture hook`"));
+    assert!(post_commit.contains("call posture_git"));
+    assert!(!post_commit.contains("PILE="));
+    assert!(!post_commit.contains("exit 1"));
+    assert!(post_commit.contains("| tee -a \"$LOG\" &"));
+    assert!(!post_commit.contains("REMOTE_MATCH"));
+
+    // Presentation prints the owner endpoint instead of a direct pile path.
+    let mut lines = Vec::new();
+    let mut emit = |part: crate::out::Part| {
+        if let crate::out::Part::Text { text } = part {
+            lines.push(text);
+        }
+        Ok(())
+    };
+    crate::posture::presentation::hooks(&report, &mut crate::out::Out::new(&mut emit)).unwrap();
+    let rendered = lines.join("\n");
+    assert!(
+        rendered.contains("owner   : http://127.0.0.1:41773/ (workspace private,"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("pile    :"), "{rendered}");
+
+    // Foreign hooks are still never clobbered.
+    let foreign = git_audit_fixture();
+    let fhooks = foreign.path().join(".git").join("hooks");
+    std::fs::create_dir_all(&fhooks).unwrap();
+    std::fs::write(fhooks.join("pre-push"), "#!/bin/sh\n# custom\n").unwrap();
+    assert!(
+        install_owner_hooks(foreign.path(), &owner, "github-public", None, true, false).is_err()
+    );
+
+    // CLI rejects partial --erlkonig-* flags without requiring --pile.
+    use clap::Parser as _;
+    let cli = Cli::try_parse_from([
+        "posture",
+        "hook",
+        "--repo",
+        repo.path().to_str().unwrap(),
+        "--erlkonig-url",
+        "http://127.0.0.1:41773/",
+    ])
+    .unwrap();
+    let mut sink = |_part: crate::out::Part| Ok(());
+    let err = crate::posture::cli::execute(cli, &mut crate::out::Out::new(&mut sink)).unwrap_err();
+    assert!(
+        format!("{err:#}")
+            .contains("--erlkonig-url, --erlkonig-data-dir, and --erlkonig-workspace"),
+        "{err:#}"
+    );
+
+    // Complete owner flags work through CLI without --pile or PILE env.
+    let cli_ok = Cli::try_parse_from([
+        "posture",
+        "hook",
+        "--repo",
+        repo.path().to_str().unwrap(),
+        "--pre-push",
+        "--erlkonig-url",
+        "http://127.0.0.1:41773/",
+        "--erlkonig-data-dir",
+        data_dir.path().to_str().unwrap(),
+        "--erlkonig-workspace",
+        "private",
+    ])
+    .unwrap();
+    crate::posture::cli::execute(cli_ok, &mut crate::out::Out::new(&mut sink)).unwrap();
+}
+
+/// Execute the generated owner-routed pre-push hook against a real git repo
+/// (plus a linked worktree with spaces in its path) and feed the exact JSON
+/// payload captured from `erlkonig call posture_git --json -` into the real
+/// Posture MCP `posture_git` handler.
+#[test]
+fn owner_routed_pre_push_hook_executes_real_git_ranges_worktree_and_verdicts() {
+    use crate::mcp::Faculty;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    let store = TestStore::new();
+    let posture = Posture::with_storage(store.storage.clone());
+    posture
+        .vocab_add("project-sunrise", "github-public", Some("test secret"))
+        .unwrap();
+    let mcp = crate::posture::mcp::Posture::with_storage(store.storage.clone());
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("main repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    git_fixture(&repo_dir, &["init", "--quiet"]);
+    git_fixture(
+        &repo_dir,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/r.git",
+        ],
+    );
+    std::fs::write(repo_dir.join("a.txt"), "hello world\n").unwrap();
+    git_fixture(&repo_dir, &["add", "a.txt"]);
+    git_fixture(&repo_dir, &["commit", "--quiet", "-m", "initial clean"]);
+    let base_sha = String::from_utf8(
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+
+    std::fs::write(repo_dir.join("a.txt"), "hello clean update\n").unwrap();
+    git_fixture(&repo_dir, &["add", "a.txt"]);
+    git_fixture(&repo_dir, &["commit", "--quiet", "-m", "clean change"]);
+    let clean_sha = String::from_utf8(
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+
+    std::fs::write(repo_dir.join("leak.txt"), "mentions project-sunrise\n").unwrap();
+    git_fixture(&repo_dir, &["add", "leak.txt"]);
+    git_fixture(&repo_dir, &["commit", "--quiet", "-m", "dirty change"]);
+    let dirty_sha = String::from_utf8(
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+
+    // Create a linked worktree with spaces in its path.
+    let wt_dir = dir.path().join("linked wt");
+    git_fixture(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            wt_dir.to_str().unwrap(),
+            &clean_sha,
+        ],
+    );
+
+    let data_dir = dir.path().join("owner data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let capture_args = dir.path().join("args.txt");
+    let capture_json = dir.path().join("payload.json");
+    let shim_rc = dir.path().join("shim.rc");
+    let shim = dir.path().join("erlkonig");
+    std::fs::write(
+        &shim,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\ncat > {}\nrc=$(cat {} 2>/dev/null || echo 0)\nif [ \"$rc\" != 0 ]; then\n  echo \"simulated blocked or owner error\"\nfi\nexit \"$rc\"\n",
+            sh_single_quote(&capture_args.display().to_string()),
+            sh_single_quote(&capture_json.display().to_string()),
+            sh_single_quote(&shim_rc.display().to_string()),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let owner = OwnerHookConfig {
+        erlkonig: shim.clone(),
+        data_dir: data_dir.clone(),
+        url: "http://127.0.0.1:41773/".to_owned(),
+        workspace: "private".to_owned(),
+    };
+    install_owner_hooks(
+        &repo_dir,
+        &owner,
+        "github-public",
+        Some("github.com"),
+        true,
+        false,
+    )
+    .unwrap();
+    let hook = repo_dir.join(".git/hooks/pre-push");
+
+    let run_hook = |cwd: &Path, remote: &str, url: &str, stdin_line: &str, rc: u8| {
+        let _ = std::fs::remove_file(&capture_args);
+        let _ = std::fs::remove_file(&capture_json);
+        std::fs::write(&shim_rc, rc.to_string()).unwrap();
+        let mut child = Command::new("/bin/sh")
+            .arg(&hook)
+            .arg(remote)
+            .arg(url)
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin_line.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let call_real_mcp = |payload_bytes: &[u8]| -> Result<String> {
+        let mut texts = Vec::new();
+        let mut emit = |part: crate::out::Part| {
+            if let crate::out::Part::Text { text } = part {
+                texts.push(text);
+            }
+            Ok(())
+        };
+        let res = mcp.call(
+            "posture_git",
+            anybytes::Bytes::from_source(payload_bytes.to_vec()),
+            &mut crate::out::Out::new(&mut emit),
+        );
+        match res {
+            Ok(()) => Ok(texts.join("\n")),
+            Err(e) => Err(anyhow!("{}\n{e:#}", texts.join("\n"))),
+        }
+    };
+
+    // 1. Clean range: hook passes and real MCP posture_git accepts exact payload cleanly.
+    let out = run_hook(
+        &repo_dir,
+        "origin",
+        "https://github.com/example/r.git",
+        &format!("refs/heads/main {clean_sha} refs/heads/main {base_sha}\n"),
+        0,
+    );
+    assert!(out.status.success(), "{out:?}");
+    let args = std::fs::read_to_string(&capture_args).unwrap();
+    assert!(args.contains("call\nposture_git\n--data-dir\n"), "{args}");
+    assert!(args.contains("--workspace\nprivate\n--json\n-"), "{args}");
+    let payload = std::fs::read(&capture_json).unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(
+        PathBuf::from(parsed["repo"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        repo_dir.canonicalize().unwrap()
+    );
+    assert_eq!(parsed["channel"], "github-public");
+    assert_eq!(
+        parsed["revisions"],
+        serde_json::json!([format!("{base_sha}..{clean_sha}")])
+    );
+    let clean_report = call_real_mcp(&payload).unwrap();
+    assert!(
+        clean_report.contains("no unresolved Posture finding remains"),
+        "{clean_report}"
+    );
+    // Missing channel vocabulary blocks synchronously too (fail closed).
+    let missing_vocab_payload = serde_json::json!({
+        "repo": parsed["repo"],
+        "channel": "unconfigured-channel",
+        "revisions": parsed["revisions"],
+    })
+    .to_string();
+    let missing_vocab_err = call_real_mcp(missing_vocab_payload.as_bytes()).unwrap_err();
+    assert!(
+        format!("{missing_vocab_err:#}").contains("Posture audit blocks this range"),
+        "{missing_vocab_err:#}"
+    );
+
+    // 2. Dirty range: real MCP posture_git blocks synchronously, and hook refuses push (exit 1).
+    let out = run_hook(
+        &repo_dir,
+        "origin",
+        "https://github.com/example/r.git",
+        &format!("refs/heads/main {dirty_sha} refs/heads/main {base_sha}\n"),
+        1,
+    );
+    assert!(!out.status.success(), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("posture: refusing the push"), "{stdout}");
+    let dirty_payload = std::fs::read(&capture_json).unwrap();
+    let blocked = call_real_mcp(&dirty_payload).unwrap_err();
+    let blocked_msg = format!("{blocked:#}");
+    assert!(
+        blocked_msg.contains("project-sunrise")
+            && blocked_msg.contains("Posture audit blocks this range"),
+        "{blocked_msg}"
+    );
+
+    // 3. New branch push (remote_sha == ZERO): emits [local_sha, "--not", "--remotes=origin"].
+    let zero = "0000000000000000000000000000000000000000";
+    let out = run_hook(
+        &repo_dir,
+        "origin",
+        "https://github.com/example/r.git",
+        &format!("refs/heads/feature {clean_sha} refs/heads/feature {zero}\n"),
+        0,
+    );
+    assert!(out.status.success(), "{out:?}");
+    let new_payload = std::fs::read(&capture_json).unwrap();
+    let new_parsed: serde_json::Value = serde_json::from_slice(&new_payload).unwrap();
+    assert_eq!(
+        new_parsed["revisions"],
+        serde_json::json!([clean_sha, "--not", "--remotes=origin"])
+    );
+    call_real_mcp(&new_payload).unwrap();
+
+    // 4. Branch deletion (local_sha == ZERO): skips audit, exits 0.
+    let out = run_hook(
+        &repo_dir,
+        "origin",
+        "https://github.com/example/r.git",
+        &format!("(delete) {zero} refs/heads/old {clean_sha}\n"),
+        1,
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(!capture_json.exists(), "deletion must not invoke owner");
+
+    // 5. Non-matching remote: announces skip, does not invoke owner, exits 0.
+    let out = run_hook(
+        &repo_dir,
+        "backup",
+        "ssh://private-backup/repo.git",
+        &format!("refs/heads/main {dirty_sha} refs/heads/main {base_sha}\n"),
+        1,
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(!capture_json.exists());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("not audited"));
+
+    // 6. Linked worktree push: repo in payload is the linked worktree root, not main repo.
+    let out = run_hook(
+        &wt_dir,
+        "origin",
+        "https://github.com/example/r.git",
+        &format!("refs/heads/main {clean_sha} refs/heads/main {base_sha}\n"),
+        0,
+    );
+    assert!(out.status.success(), "{out:?}");
+    let wt_payload = std::fs::read(&capture_json).unwrap();
+    let wt_parsed: serde_json::Value = serde_json::from_slice(&wt_payload).unwrap();
+    assert_eq!(
+        PathBuf::from(wt_parsed["repo"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        wt_dir.canonicalize().unwrap()
+    );
+    call_real_mcp(&wt_payload).unwrap();
+
+    // 7. Missing erlkonig binary fails closed (exit 1).
+    std::fs::remove_file(&shim).unwrap();
+    let out = run_hook(
+        &repo_dir,
+        "origin",
+        "https://github.com/example/r.git",
+        &format!("refs/heads/main {clean_sha} refs/heads/main {base_sha}\n"),
+        0,
+    );
+    assert!(!out.status.success(), "missing erlkonig must refuse push");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("erlkonig is missing"));
+}
+
+#[test]
+fn owner_routed_post_commit_hook_is_advisory_and_emits_valid_posture_git_payload() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    git_fixture(&repo_dir, &["init", "--quiet"]);
+    std::fs::write(repo_dir.join("a.txt"), "one\n").unwrap();
+    git_fixture(&repo_dir, &["add", "a.txt"]);
+    git_fixture(&repo_dir, &["commit", "--quiet", "-m", "first"]);
+    std::fs::write(repo_dir.join("a.txt"), "two\n").unwrap();
+    git_fixture(&repo_dir, &["add", "a.txt"]);
+    git_fixture(&repo_dir, &["commit", "--quiet", "-m", "second"]);
+
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let capture_json = dir.path().join("post-commit-payload.json");
+    let shim = dir.path().join("erlkonig");
+    std::fs::write(
+        &shim,
+        format!(
+            "#!/bin/sh\ncat > {}\necho \"finding: secret-term\"\nexit 1\n",
+            sh_single_quote(&capture_json.display().to_string()),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let owner = OwnerHookConfig {
+        erlkonig: shim,
+        data_dir,
+        url: "http://127.0.0.1:41773/".to_owned(),
+        workspace: "private".to_owned(),
+    };
+    install_owner_hooks(&repo_dir, &owner, "github-public", None, false, true).unwrap();
+
+    let out = Command::new("/bin/sh")
+        .arg(repo_dir.join(".git/hooks/post-commit"))
+        .current_dir(&repo_dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "post-commit must always exit 0: {out:?}"
+    );
+
+    // Wait briefly for detached background subshell to finish and remove lock.
+    let log = repo_dir.join(".git/posture-post-commit.log");
+    let lock = repo_dir.join(".git/posture-post-commit.lock");
+    for _ in 0..50 {
+        if capture_json.exists() && !lock.exists() && log.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let payload: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&capture_json).unwrap()).unwrap();
+    assert_eq!(
+        payload["revisions"],
+        serde_json::json!(["HEAD", "--not", "HEAD^@"])
+    );
+    let revs: Vec<String> = payload["revisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    validate_git_revisions(&revs).unwrap();
+    let log_text = std::fs::read_to_string(&log).unwrap();
+    assert!(log_text.contains("finding: secret-term"), "{log_text}");
+    assert!(log_text.contains("Nothing is blocked"), "{log_text}");
+}

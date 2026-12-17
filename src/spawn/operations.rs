@@ -571,6 +571,9 @@ pub struct LaunchConfig {
     pub memory_max: String,
     /// The command settlement runs, found on `path` inside the unit.
     pub spawn: String,
+    /// Optional fixed leading arguments inserted after `spawn` (for example
+    /// `["zooid"]` when `spawn` is a self-hosted `erlkonig` executable).
+    pub spawn_args: Vec<String>,
     /// The `faculties` binary each zooid's own MCP server runs. A relative
     /// name is resolved on `path` at launch, so the unit names an absolute
     /// file.
@@ -716,6 +719,7 @@ impl LaunchConfig {
             parent_owned: false,
             memory_max: "24G".to_owned(),
             spawn: "zooid".to_owned(),
+            spawn_args: Vec::new(),
             faculties: PathBuf::from("faculties"),
             hosted_mcp: None,
             local: None,
@@ -4572,6 +4576,7 @@ impl Spawn {
                 report: &text(&report_path),
                 log: &text(&log_path),
                 spawn: &launch.spawn,
+                spawn_args: &launch.spawn_args,
                 faculties: &text(&faculties),
                 home: (provider == Provider::Agy)
                     .then(|| text(&launch.real_home))
@@ -9941,6 +9946,7 @@ mod tests {
             parent_owned: false,
             memory_max: "24G".to_owned(),
             spawn: "zooid".to_owned(),
+            spawn_args: Vec::new(),
             faculties: PathBuf::from("faculties"),
             hosted_mcp: None,
             local: None,
