@@ -27,7 +27,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use hifitime::Epoch;
 use triblespace::core::collection::{CollectionHandle, CollectionStoreExt};
 use triblespace::core::metadata;
-use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
+use triblespace::core::repo::{BlobStoreGet, SnapshotSource, StorageFlush};
 use triblespace::prelude::*;
 
 use super::cover::{self, CoverRecord, MISTRAL_CONTEXT_TOKENS, PLAIN_MEMORY_CHARS};
@@ -789,6 +789,67 @@ impl LaunchConfig {
         offers
     }
 
+    /// The subset of [`Self::offers`] this host can actually launch right now:
+    /// the provider executable exists on this host, and any configured login
+    /// file (`codex_auth` entries, or `agy_token` resolved via
+    /// [`super::agy::resolve_token`]) exists. Shared by addressed demand,
+    /// `auto`, and provider-error rollover; each caller keeps its own
+    /// unknown-quota policy.
+    pub fn runnable_offers(&self) -> Vec<Offer> {
+        self.runnable_offers_with_skipped().0
+    }
+
+    pub(super) fn runnable_offers_with_skipped(&self) -> (Vec<Offer>, Vec<String>) {
+        let mut runnable = Vec::new();
+        let mut skipped = Vec::new();
+        if self.executable(&self.claude).is_some() {
+            runnable.push(Offer {
+                provider: Provider::Claude,
+                account: self.claude_account(),
+            });
+        } else {
+            skipped.push("claude (executable not found)".to_owned());
+        }
+        if self.executable(&self.codex).is_some() {
+            if self.codex_auth.is_empty() {
+                runnable.push(Offer {
+                    provider: Provider::Codex,
+                    account: None,
+                });
+            } else {
+                for login in &self.codex_auth {
+                    if login.is_file() {
+                        runnable.push(Offer {
+                            provider: Provider::Codex,
+                            account: login_account(login),
+                        });
+                    } else {
+                        skipped.push(format!("codex (no login at {})", login.display()));
+                    }
+                }
+            }
+        } else {
+            skipped.push("codex (executable not found)".to_owned());
+        }
+        if self.executable(&self.agy).is_some() {
+            if self
+                .agy_token
+                .as_ref()
+                .is_none_or(|token| super::agy::resolve_token(token).is_some())
+            {
+                runnable.push(Offer {
+                    provider: Provider::Agy,
+                    account: None,
+                });
+            } else {
+                skipped.push("agy (no login)".to_owned());
+            }
+        } else {
+            skipped.push("agy (executable not found)".to_owned());
+        }
+        (runnable, skipped)
+    }
+
     /// The quota account this host's claude login draws on: the digest in
     /// [`Self::claude_quota_account`], the same one its fed runs record
     /// readings under. `None` when there is no such file or it is empty.
@@ -1391,6 +1452,9 @@ pub fn choose_fallback_provider(
     }
     if let Some(offer) = unread.into_iter().next() {
         return Ok(chosen(offer, "fallback", &readings));
+    }
+    if readings.is_empty() {
+        bail!("no eligible fallback provider remains (no runnable offers on this host)")
     }
     bail!("no eligible fallback provider remains ({readings})")
 }
@@ -2776,7 +2840,7 @@ impl Spawn {
                 let view = crate::quota::operations::Quota::with_storage(self.storage.clone())
                     .show()
                     .context("--provider auto reads the quota faculty")?;
-                let choice = choose_provider(&view, &self.launch.offers())?;
+                let choice = choose_provider(&view, &self.launch.runnable_offers())?;
                 Ok((choice.provider, choice.account, choice.reason))
             }
         }
@@ -3943,12 +4007,12 @@ impl Spawn {
         super::require_unit_safe("agy home", &agy_home.display().to_string())?;
         if provider == Provider::Agy {
             if let Some(token) = &launch.agy_token {
-                if !token.is_file() {
+                if super::agy::resolve_token(token).is_none() {
                     bail!(
                         "agy is not logged in here: {} does not exist, so an agy zooid would be \
                          refused. Nothing was started; log in with the official CLI, or pass \
                          another --provider",
-                        token.display()
+                        super::agy::missing_token_description(token)
                     );
                 }
             }
@@ -5519,7 +5583,6 @@ impl Spawn {
     /// durable Message. Never turn an unknown quota into a speculative run.
     pub(super) fn demand_offer(&self, view: &SpawnView, head: Id) -> Result<Choice> {
         let quota = crate::quota::operations::Quota::with_storage(self.storage.clone()).show()?;
-        let offers = self.launch.offers();
         let excluded = view
             .runs
             .last()
@@ -5527,21 +5590,14 @@ impl Spawn {
             .and_then(|_| provider_error_rollover(view, view.runs.len() - 1))
             .map(|(_, _, excluded)| excluded)
             .unwrap_or_default();
-        let available: Vec<_> = offers
+        let available: Vec<_> = self
+            .launch
+            .runnable_offers()
             .into_iter()
             .filter(|offer| {
-                let program = match offer.provider {
-                    Provider::Claude => &self.launch.claude,
-                    Provider::Codex => &self.launch.codex,
-                    Provider::Agy if self.launch.agy_token.as_ref().is_none_or(|p| p.is_file()) => {
-                        &self.launch.agy
-                    }
-                    _ => return false,
-                };
-                self.launch.executable(program).is_some()
-                    && offer_headroom(&quota, offer)
-                        .0
-                        .is_some_and(|left| left > 0.0)
+                offer_headroom(&quota, offer)
+                    .0
+                    .is_some_and(|left| left > 0.0)
             })
             .collect();
         if excluded.is_empty() {
@@ -5558,7 +5614,8 @@ impl Spawn {
     /// directly on this host, as its launch started the ended one, with its stored
     /// brief, provider, effort, working directory and spawner. A context after
     /// `after` that already started is left alone. Whatever stops it is
-    /// messaged to the spawner, from the zooid, and returned.
+    /// messaged to the spawner once per unchanged blocker, from the zooid, and
+    /// returned.
     pub fn next_context(
         &self,
         name: &str,
@@ -5566,7 +5623,7 @@ impl Spawn {
         wait: Duration,
         poll: Duration,
     ) -> Result<NextContext> {
-        let attempt = (|| -> Result<NextContext> {
+        let attempt = (|| -> std::result::Result<NextContext, NextContextFailure> {
             let unit = super::unit_for(name);
             let deadline = std::time::Instant::now() + wait;
             // A node's run has no unit: its end is recorded once its parent
@@ -5582,16 +5639,17 @@ impl Spawn {
                     break;
                 }
                 if std::time::Instant::now() >= deadline {
-                    match state {
-                        Ok(state) => bail!(
+                    let msg = match state {
+                        Ok(state) => format!(
                             "its unit {unit} is still {state} after {} seconds",
                             wait.as_secs()
                         ),
-                        Err(error) => bail!(
+                        Err(error) => format!(
                             "whether its unit {unit} runs is unknown after {} seconds ({error:#})",
                             wait.as_secs()
                         ),
-                    }
+                    };
+                    return Err(anyhow!(msg).into());
                 }
                 std::thread::sleep(poll);
             }
@@ -5612,7 +5670,9 @@ impl Spawn {
             };
             let spawner = match context.spawner.as_slice() {
                 [spawner] => Relations::with_storage(self.storage.clone()).label(*spawner)?,
-                several => bail!("run {after:x} records {} spawners", several.len()),
+                several => {
+                    return Err(anyhow!("run {after:x} records {} spawners", several.len()).into())
+                }
             };
             // Its brief now: a brief recorded since it began replaces the first.
             let brief = view.briefed.current_text.clone().ok_or_else(|| {
@@ -5642,8 +5702,21 @@ impl Spawn {
                         crate::quota::operations::Quota::with_storage(self.storage.clone())
                             .show()
                             .context("provider-error rollover reads the quota faculty")?;
-                    let choice =
-                        choose_fallback_provider(&quota_view, &self.launch.offers(), &excluded)?;
+                    let (runnable, skipped) = self.launch.runnable_offers_with_skipped();
+                    let choice = choose_fallback_provider(&quota_view, &runnable, &excluded)
+                        .map_err(|error| {
+                            let detail = if skipped.is_empty() {
+                                error
+                            } else {
+                                anyhow!("{error:#}; skipped on this host: {}", skipped.join("; "))
+                            };
+                            NextContextFailure {
+                                error: detail,
+                                blocker_key: Some(fallback_blocker_key(
+                                    &runnable, &excluded, &skipped,
+                                )),
+                            }
+                        })?;
                     (
                         choice.provider,
                         Some(super::ProviderSwitch {
@@ -5680,8 +5753,11 @@ impl Spawn {
             };
             Ok(NextContext::Started(self.run(&request)?))
         })();
-        attempt.map_err(|error| {
-            let error = error.context(format!("{name}'s next context was not started"));
+        attempt.map_err(|failure| {
+            let error = failure
+                .error
+                .context(format!("{name}'s next context was not started"));
+            let blocker_key = failure.blocker_key.unwrap_or_else(|| format!("{error:#}"));
             let told = self
                 .show(name)
                 .ok()
@@ -5689,18 +5765,110 @@ impl Spawn {
                 .and_then(|context| context.spawner.first().copied())
                 .ok_or_else(|| anyhow!("run {after:x} names no spawner to message"))
                 .and_then(|spawner| {
-                    crate::message::Message::with_storage(self.storage.clone()).send(
-                        &crate::message::SendOptions {
-                            from: name,
-                            to: &format!("{spawner:x}"),
-                            text: &format!("{error:#}."),
-                        },
+                    let host = self.local_host()?;
+                    self.notify_next_context_failure(
+                        name,
+                        after,
+                        host,
+                        spawner,
+                        &format!("{error:#}."),
+                        &blocker_key,
                     )
                 });
             match told {
                 Ok(_) => error,
                 Err(message) => error.context(format!("also: message the spawner: {message:#}")),
             }
+        })
+    }
+
+    /// Record at most one failure notice in Message per `(after, host, spawner, blocker_key)`.
+    /// Repeated placement passes on the same ended run and unchanged blocker stay silent
+    /// and write nothing, while a changed blocker sends one fresh notice and recovery
+    /// starts normally on the next pass once a runnable offer appears.
+    fn notify_next_context_failure(
+        &self,
+        name: &str,
+        after: Id,
+        host: HostKey,
+        spawner: Id,
+        text: &str,
+        blocker_key: &str,
+    ) -> Result<bool> {
+        use crate::schemas::{
+            message::{local, DEFAULT_SCOPE_ID as MESSAGE, KIND_MESSAGE_ID},
+            relations::DEFAULT_SCOPE_ID as RELATIONS,
+        };
+        let blocker_handle = super::text_handle(blocker_key);
+        let to_hex = format!("{spawner:x}");
+        self.storage.with_store(|store, signer, runtime| {
+            let key = signer.verifying_key();
+            let rel_root = self
+                .storage
+                .open_collection_read(store, RELATIONS, key, runtime)?;
+            let (rel_reader, relations) =
+                scope_facts(store, signer, runtime, rel_root, "next-context relations")?;
+            let from_id = crate::message::resolve_person(&rel_reader, &relations, name)?
+                .require_unique("active person", name)?;
+            let recipient = crate::message::resolve_recipient(&rel_reader, &relations, &to_hex)?
+                .require_unique(&to_hex)?;
+            let to_id = match recipient {
+                crate::message::Recipient::Person(id)
+                | crate::message::Recipient::Group { anchor: id, .. } => id,
+            };
+            let msg_root = self
+                .storage
+                .open_collection_write(store, MESSAGE, key, runtime)?;
+            let (_, messages) = match scope_facts(
+                store,
+                signer,
+                runtime,
+                msg_root,
+                "next-context failure notice",
+            ) {
+                Ok(pair) => pair,
+                Err(error)
+                    if error
+                        .chain()
+                        .any(|cause| cause.is::<crate::storage::IncompleteAttachedRead>()) =>
+                {
+                    // Avoid duplicate sends while a Message foundation is away;
+                    // the next complete pass will check and notify once if still blocked.
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            };
+            let already_told = find!(
+                id: Id,
+                pattern!(&messages, [{ ?id @
+                    metadata::tag: KIND_MESSAGE_ID,
+                    local::to: to_id,
+                    attrs::previous_life: after,
+                    attrs::host: host,
+                    attrs::reason: blocker_handle,
+                }])
+            )
+            .next()
+            .is_some();
+            if already_told {
+                return Ok(false);
+            }
+            let (mut fragment, message_id) = crate::message::message_fragment(
+                from_id,
+                &recipient,
+                text,
+                crate::clock::point_now()?,
+            );
+            fragment += entity! { ExclusiveId::force_ref(&message_id) @
+                attrs::previous_life: after,
+                attrs::host: host,
+                attrs::reason: blocker_handle,
+            };
+            fragment.describe_with(entity! { metadata::description: "local message" });
+            store.commit(msg_root, signer, fragment)?;
+            runtime.block_on(crate::storage::ensure_downstream(store, msg_root, signer))?;
+            store.flush()?;
+            Ok(true)
         })
     }
 
@@ -9077,6 +9245,37 @@ pub enum NextContext {
     AlreadyStarted(Id),
 }
 
+struct NextContextFailure {
+    error: anyhow::Error,
+    /// Stable deduplication key for the spawner notice; omits volatile quota
+    /// reading event IDs and timestamps so an unchanged blocker notifies once.
+    blocker_key: Option<String>,
+}
+
+impl From<anyhow::Error> for NextContextFailure {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            error,
+            blocker_key: None,
+        }
+    }
+}
+
+fn fallback_blocker_key(runnable: &[Offer], excluded: &[Offer], skipped: &[String]) -> String {
+    let mut runnable_names: Vec<String> = runnable.iter().map(offer_name).collect();
+    runnable_names.sort();
+    let mut excluded_names: Vec<String> = excluded.iter().map(offer_name).collect();
+    excluded_names.sort();
+    let mut skipped_names = skipped.to_vec();
+    skipped_names.sort();
+    format!(
+        "no-eligible-fallback|runnable={}|excluded={}|skipped={}",
+        runnable_names.join(","),
+        excluded_names.join(","),
+        skipped_names.join(",")
+    )
+}
+
 /// One line per spawn: name, runs, how the latest ended, the brief's first line.
 pub fn render_list(spawns: &[SpawnView]) -> String {
     let mut out = String::new();
@@ -9677,26 +9876,33 @@ mod tests {
         std::fs::write(directory.path().join(".gitconfig"), "[user]\n").unwrap();
         let agy_token = directory.path().join("agy-token");
         std::fs::write(&agy_token, "fake agy login\n").unwrap();
-        let faculties = directory.path().join("bin").join("faculties");
-        std::fs::create_dir(directory.path().join("bin")).unwrap();
-        std::fs::write(&faculties, "#!/bin/sh\n").unwrap();
-        {
+        let bin_dir = directory.path().join("bin");
+        std::fs::create_dir(&bin_dir).unwrap();
+        let make_stub = |name: &str| {
+            let path = bin_dir.join(name);
+            std::fs::write(&path, "#!/bin/sh\n").unwrap();
             use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&faculties, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let _faculties = make_stub("faculties");
+        let claude = make_stub("claude");
+        let codex = make_stub("codex");
+        let vibe = make_stub("vibe");
+        let agy = make_stub("agy");
         let launch = LaunchConfig {
             state_dir: directory.path().join("state"),
-            claude: PathBuf::from("/fake/claude"),
+            claude,
             model: "claude-opus-5-5".to_owned(),
-            codex: PathBuf::from("/fake/codex"),
+            codex,
             codex_model: None,
             codex_context_window: None,
             codex_auth: vec![codex_auth],
-            vibe: PathBuf::from("/fake/vibe"),
+            vibe,
             mistral_model: "mistral-large-4".to_owned(),
             mistral_key_secret: "c2c7b31676a61315928103941b04d487".to_owned(),
             mistral_max_price: 2.0,
-            agy: PathBuf::from("/fake/agy"),
+            agy,
             agy_model: None,
             agy_token: Some(agy_token),
             agy_window: super::super::agy::DEFAULT_WINDOW,
@@ -10575,7 +10781,9 @@ mod tests {
         assert_eq!(run.report_text.as_deref(), Some("out of memory\n"));
         // One unit, the local one; no hosted retry.
         assert_eq!(f.launcher.started.lock().unwrap().len(), 1);
-        assert!(!f.script(0).contains("/fake/"));
+        assert!(!f
+            .script(0)
+            .contains(&f.spawn.launch.claude.display().to_string()));
         assert_eq!(spawn.show(&launched.name).unwrap().runs.len(), 1);
     }
 
@@ -13238,8 +13446,9 @@ mod tests {
         let script = f.script(0);
         assert!(
             script.contains(&format!(
-                "exec /fake/codex exec --dangerously-bypass-approvals-and-sandbox \
+                "exec {} exec --dangerously-bypass-approvals-and-sandbox \
              --skip-git-repo-check -c model_reasoning_effort=xhigh -o {} - < ",
+                f.spawn.launch.codex.display(),
                 launched.report.display()
             )),
             "{script}"
@@ -13525,7 +13734,7 @@ mod tests {
             assert!(f.spawn.agent(provider, "high", &files).is_err());
         }
         let line = f.spawn.agent(Provider::Mistral, "high", &files).unwrap();
-        assert_eq!(line.argv[0], "/fake/vibe");
+        assert_eq!(line.argv[0], f.spawn.launch.vibe.display().to_string());
         assert!(!line.argv.iter().any(|word| word.contains("claude")));
         // The key is named by its Secrets version only: no argument and no
         // exported variable carries a key.
@@ -13572,8 +13781,9 @@ mod tests {
         let workdir = std::fs::canonicalize(f.directory.path().join("lane")).unwrap();
         assert!(
             script.contains(&format!(
-                "exec /fake/vibe --workdir {} --trust --auto-approve --model mistral-large-4 \
+                "exec {} --workdir {} --trust --auto-approve --model mistral-large-4 \
                  --max-price 2 --output text --output-dir {} --prompt-file {} < {} > {}\n",
+                f.spawn.launch.vibe.display(),
                 workdir.display(),
                 out.display(),
                 prompt.display(),
@@ -13592,7 +13802,9 @@ mod tests {
             .unwrap();
         let settle = script.find("= settle ]").unwrap();
         let mcp = script.find("= mcp ]").unwrap();
-        let exec = script.find("exec /fake/vibe").unwrap();
+        let exec = script
+            .find(&format!("exec {}", f.spawn.launch.vibe.display()))
+            .unwrap();
         assert!(
             unset < settle && settle < mcp && mcp < read && read < exec,
             "{script}"
@@ -13992,9 +14204,10 @@ mod tests {
         // feeder's stream, never a `--print=` argument.
         assert!(
             script.contains(&format!(
-                "exec /fake/agy --input-format stream-json --output-format stream-json \
+                "exec {} --input-format stream-json --output-format stream-json \
                  --dangerously-skip-permissions --disable-slash-commands --effort high \
                  --settings {} ",
+                f.spawn.launch.agy.display(),
                 settings.display(),
             )),
             "{script}"
@@ -16722,9 +16935,10 @@ mod tests {
         // The agent is the unit's process, its input the feeder's: when
         // the agent ends the unit ends, however quiet the feeder is.
         assert!(
-            line.starts_with(
-                "exec /fake/agy --input-format stream-json --output-format stream-json "
-            ),
+            line.starts_with(&format!(
+                "exec {} --input-format stream-json --output-format stream-json ",
+                f.spawn.launch.agy.display()
+            )),
             "{line}"
         );
         // Its prompts come as stream-json on stdin: agy refuses `-p`
@@ -16773,7 +16987,10 @@ mod tests {
         let plain = f.script(1);
         assert!(plain.contains(" feed "), "{plain}");
         assert!(
-            plain.contains("exec /fake/agy --input-format stream-json "),
+            plain.contains(&format!(
+                "exec {} --input-format stream-json ",
+                f.spawn.launch.agy.display()
+            )),
             "{plain}"
         );
     }

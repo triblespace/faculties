@@ -49,7 +49,8 @@
 //! launch ([`read_context_fill`]), so nothing from before decides this one.
 //! Whether a conversation may be continued at all reads it whole.
 
-use std::path::Path;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 
@@ -68,6 +69,72 @@ pub const GEMINI_DIR: &str = ".gemini";
 
 /// The login file, relative to a home.
 pub const TOKEN_FILE: &str = ".gemini/antigravity-cli/antigravity-oauth-token";
+
+/// The unified file-storage login file (`agy 1.5.32+` with
+/// `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`), relative to a home.
+pub const UNIFIED_TOKEN_FILE: &str = ".gemini/antigravity-cli/antigravity-oauth-token-unified";
+
+/// Marker file written beside [`UNIFIED_TOKEN_FILE`] when unified file storage
+/// is active; `agy` reads [`UNIFIED_TOKEN_FILE`] when this sibling exists and
+/// [`TOKEN_FILE`] otherwise.
+pub const UNIFIED_SESSION_FILE: &str =
+    ".gemini/antigravity-cli/antigravity-oauth-token-unified-session";
+
+const TOKEN_FILE_NAME: &str = "antigravity-oauth-token";
+const UNIFIED_TOKEN_FILE_NAME: &str = "antigravity-oauth-token-unified";
+const UNIFIED_SESSION_FILE_NAME: &str = "antigravity-oauth-token-unified-session";
+
+/// Resolve the host's configured agy token path (`LaunchConfig::agy_token`) to
+/// the existing login file, accepting both the legacy `antigravity-oauth-token`
+/// filename and `agy 1.5.32`'s `antigravity-oauth-token-unified` filename.
+///
+/// When `configured` names the default `antigravity-oauth-token` path:
+/// 1. If sibling `antigravity-oauth-token-unified` and its session marker
+///    `antigravity-oauth-token-unified-session` both exist as files, prefer
+///    the unified file (matching `agy` itself and avoiding overwriting any
+///    manual symlink at the legacy name on refresh adoption).
+/// 2. Otherwise use `configured` if it exists as a file.
+/// 3. Otherwise fall back to sibling `antigravity-oauth-token-unified` if it
+///    exists as a file.
+///
+/// Custom `SPAWN_AGY_TOKEN` paths with any other filename are checked verbatim.
+pub fn resolve_token(configured: &Path) -> Option<PathBuf> {
+    if configured.file_name() == Some(OsStr::new(TOKEN_FILE_NAME)) {
+        let unified = configured.with_file_name(UNIFIED_TOKEN_FILE_NAME);
+        let session = configured.with_file_name(UNIFIED_SESSION_FILE_NAME);
+        if unified.is_file() && session.is_file() {
+            return Some(unified);
+        }
+        if configured.is_file() {
+            return Some(configured.to_path_buf());
+        }
+        if unified.is_file() {
+            return Some(unified);
+        }
+        return None;
+    }
+    configured.is_file().then(|| configured.to_path_buf())
+}
+
+/// Human-readable description of the missing agy login path(s) for error
+/// messages. Names paths only, never credential contents.
+pub fn missing_token_description(configured: &Path) -> String {
+    if configured.file_name() == Some(OsStr::new(TOKEN_FILE_NAME)) {
+        format!(
+            "{} (or {})",
+            configured.display(),
+            configured.with_file_name(UNIFIED_TOKEN_FILE_NAME).display()
+        )
+    } else {
+        configured.display().to_string()
+    }
+}
+
+fn unified_session_for(token: &Path) -> Option<PathBuf> {
+    (token.file_name() == Some(OsStr::new(UNIFIED_TOKEN_FILE_NAME)))
+        .then(|| token.with_file_name(UNIFIED_SESSION_FILE_NAME))
+        .filter(|path| path.is_file())
+}
 
 /// What agy printed for one print-mode run (`--output-format json`).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -474,13 +541,49 @@ pub fn prepare_home(
         let path = config.join(name);
         std::fs::write(&path, text).with_context(|| format!("write {}", path.display()))?;
     }
-    if let Some(token) = token {
-        let link = home.join(TOKEN_FILE);
-        if let Some(parent) = link.parent() {
+    if let Some(configured) = token {
+        let legacy_link = home.join(TOKEN_FILE);
+        if let Some(parent) = legacy_link.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("create {}", parent.display()))?;
         }
-        link_login(&link, token)?;
+        let unified_link = home.join(UNIFIED_TOKEN_FILE);
+        let session_link = home.join(UNIFIED_SESSION_FILE);
+        let resolved = resolve_token(configured);
+        let unified_session = resolved.as_deref().and_then(unified_session_for);
+        if let (Some(target), Some(session)) = (resolved.as_deref(), unified_session.as_deref()) {
+            link_login(&unified_link, target, configured)?;
+            link_session_marker(&session_link, session)?;
+            link_login(&legacy_link, target, configured)?;
+        } else {
+            let own_unified = std::fs::symlink_metadata(&unified_link)
+                .map(|meta| meta.file_type().is_file())
+                .unwrap_or(false);
+            let own_legacy = std::fs::symlink_metadata(&legacy_link)
+                .map(|meta| meta.file_type().is_file())
+                .unwrap_or(false);
+            if resolved.is_none()
+                && own_unified
+                && !own_legacy
+                && configured.file_name() == Some(OsStr::new(TOKEN_FILE_NAME))
+            {
+                let unified_target = configured.with_file_name(UNIFIED_TOKEN_FILE_NAME);
+                link_login(&unified_link, &unified_target, configured)?;
+                link_login(&legacy_link, &unified_target, configured)?;
+            } else {
+                let target = resolved.as_deref().unwrap_or(configured);
+                link_login(&legacy_link, target, configured)?;
+                if own_unified {
+                    link_login(&unified_link, target, configured)?;
+                }
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&session_link) {
+                if meta.file_type().is_symlink() {
+                    std::fs::remove_file(&session_link)
+                        .with_context(|| format!("remove stale {}", session_link.display()))?;
+                }
+            }
+        }
     }
     link_entries(real, home, home)?;
     Ok(())
@@ -532,12 +635,12 @@ fn link_entries(real: &Path, into: &Path, home: &Path) -> Result<()> {
 /// regardless; then the link takes its place again. A file of another
 /// account, or one that is not a login spawn can read, is refused and left
 /// as it is. Messages name paths, never a login's account or contents.
-fn link_login(link: &Path, token: &Path) -> Result<()> {
+fn link_login(link: &Path, token: &Path, configured: &Path) -> Result<()> {
     let not_logged_in = || {
         anyhow!(
             "agy is not logged in here: {} is not a file, so an agy zooid would be refused. \
              Nothing was started",
-            token.display()
+            missing_token_description(configured)
         )
     };
     let own = match std::fs::symlink_metadata(link) {
@@ -683,6 +786,25 @@ fn swap_in_link(link: &Path, target: &Path) -> Result<()> {
         let _ = std::fs::remove_file(&staged);
         anyhow::Error::from(error).context(format!("replace {}", link.display()))
     })
+}
+
+/// Link the 0-byte unified-session marker into the zooid's home. If `agy`
+/// replaced it with an empty regular file, swap the symlink back in rather
+/// than failing the next launch; a non-empty file is refused and left intact.
+fn link_session_marker(link: &Path, target: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(link) {
+        Ok(meta) if meta.file_type().is_symlink() => relink(link, target),
+        Ok(meta) if meta.file_type().is_file() && meta.len() == 0 => swap_in_link(link, target),
+        Ok(_) => bail!(
+            "{} exists and is not a link; spawn does not replace it",
+            link.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::os::unix::fs::symlink(target, link)
+                .with_context(|| format!("link {} to {}", link.display(), target.display()))
+        }
+        Err(error) => Err(error).with_context(|| format!("inspect {}", link.display())),
+    }
 }
 
 fn relink(link: &Path, target: &Path) -> Result<()> {
@@ -1860,6 +1982,110 @@ mod tests {
         // With neither, it still refuses.
         std::fs::remove_file(&token).unwrap();
         assert!(prepare_home(&home, &real, Some(&token), "", "").is_err());
+    }
+
+    #[test]
+    fn resolve_token_supports_legacy_and_unified_filenames() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let legacy = dir.path().join(TOKEN_FILE);
+        let unified = dir.path().join(UNIFIED_TOKEN_FILE);
+        let session = dir.path().join(UNIFIED_SESSION_FILE);
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+
+        // Neither present -> None, and description names both filenames.
+        assert_eq!(resolve_token(&legacy), None);
+        let missing = missing_token_description(&legacy);
+        assert!(missing.contains("antigravity-oauth-token"), "{missing}");
+        assert!(
+            missing.contains("antigravity-oauth-token-unified"),
+            "{missing}"
+        );
+
+        // Legacy only (Sky layout).
+        std::fs::write(&legacy, "legacy").unwrap();
+        assert_eq!(resolve_token(&legacy).as_deref(), Some(legacy.as_path()));
+
+        // Unified + session alongside legacy (fresh agy 1.5.32 login or manual symlink) -> prefers unified.
+        std::fs::write(&unified, "unified").unwrap();
+        std::fs::write(&session, "").unwrap();
+        assert_eq!(resolve_token(&legacy).as_deref(), Some(unified.as_path()));
+
+        // Unified + session alone (fresh Mac file-storage login, no manual symlink).
+        std::fs::remove_file(&legacy).unwrap();
+        assert_eq!(resolve_token(&legacy).as_deref(), Some(unified.as_path()));
+
+        // Unified + session + manual legacy symlink -> still resolves directly to unified.
+        std::os::unix::fs::symlink(&unified, &legacy).unwrap();
+        assert_eq!(resolve_token(&legacy).as_deref(), Some(unified.as_path()));
+
+        // Unified without session marker (no legacy) -> still resolves to unified.
+        std::fs::remove_file(&legacy).unwrap();
+        std::fs::remove_file(&session).unwrap();
+        assert_eq!(resolve_token(&legacy).as_deref(), Some(unified.as_path()));
+
+        // Custom SPAWN_AGY_TOKEN filename is checked verbatim without sibling fallback.
+        let custom = dir.path().join("custom-agy-token");
+        assert_eq!(resolve_token(&custom), None);
+        std::fs::write(&custom, "custom").unwrap();
+        assert_eq!(resolve_token(&custom).as_deref(), Some(custom.as_path()));
+    }
+
+    #[test]
+    fn prepare_home_links_unified_login_and_adopts_refreshes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("real");
+        let legacy = real.join(TOKEN_FILE);
+        let unified = real.join(UNIFIED_TOKEN_FILE);
+        let session = real.join(UNIFIED_SESSION_FILE);
+        std::fs::create_dir_all(unified.parent().unwrap()).unwrap();
+        let v1 = login("a@example.org", "2026-12-17T09:59:00.000000000+01:00", "v1");
+        std::fs::write(&unified, &v1).unwrap();
+        std::fs::write(&session, "").unwrap();
+
+        let home = real.join(".local/state/spawn/n.agy");
+        // Configured with default legacy TOKEN_FILE: resolves to unified + session.
+        prepare_home(&home, &real, Some(&legacy), "", "").unwrap();
+        assert!(is_link_to(&home.join(UNIFIED_TOKEN_FILE), &unified));
+        assert!(is_link_to(&home.join(UNIFIED_SESSION_FILE), &session));
+        assert!(is_link_to(&home.join(TOKEN_FILE), &unified));
+        assert!(!legacy.exists(), "must not create a legacy file on host");
+
+        // Simulate agy refreshing the unified token AND replacing the 0-byte session marker.
+        let v2 = login("a@example.org", "2026-12-17T10:59:00.000000000+01:00", "v2");
+        let staged = home.join(UNIFIED_TOKEN_FILE).with_extension("tmp");
+        std::fs::write(&staged, &v2).unwrap();
+        std::fs::rename(&staged, home.join(UNIFIED_TOKEN_FILE)).unwrap();
+        let staged_session = home.join(UNIFIED_SESSION_FILE).with_extension("tmp");
+        std::fs::write(&staged_session, "").unwrap();
+        std::fs::rename(&staged_session, home.join(UNIFIED_SESSION_FILE)).unwrap();
+
+        prepare_home(&home, &real, Some(&legacy), "", "").unwrap();
+        assert!(is_link_to(&home.join(UNIFIED_TOKEN_FILE), &unified));
+        assert!(is_link_to(&home.join(UNIFIED_SESSION_FILE), &session));
+        assert!(is_link_to(&home.join(TOKEN_FILE), &unified));
+        assert_eq!(std::fs::read_to_string(&unified).unwrap(), v2);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&unified).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Simulate a legacy-path refresh in the zooid home: adopted into unified too.
+        let v3 = login("a@example.org", "2026-12-17T11:59:00.000000000+01:00", "v3");
+        let staged = home.join(TOKEN_FILE).with_extension("tmp");
+        std::fs::write(&staged, &v3).unwrap();
+        std::fs::rename(&staged, home.join(TOKEN_FILE)).unwrap();
+        prepare_home(&home, &real, Some(&legacy), "", "").unwrap();
+        assert!(is_link_to(&home.join(TOKEN_FILE), &unified));
+        assert_eq!(std::fs::read_to_string(&unified).unwrap(), v3);
+
+        // Switching host back to legacy-only removes the stale unified-session symlink.
+        std::fs::remove_file(&unified).unwrap();
+        std::fs::remove_file(&session).unwrap();
+        std::fs::write(&legacy, &v3).unwrap();
+        prepare_home(&home, &real, Some(&legacy), "", "").unwrap();
+        assert!(is_link_to(&home.join(TOKEN_FILE), &legacy));
+        assert!(std::fs::symlink_metadata(home.join(UNIFIED_SESSION_FILE)).is_err());
     }
 
     #[test]

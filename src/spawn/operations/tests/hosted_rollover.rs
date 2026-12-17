@@ -754,3 +754,153 @@ fn provider_error_on_one_codex_account_rolls_over_to_another_codex_account() {
         free_login
     );
 }
+
+/// Goal e0473dcb (Astra notes 0e47daab, 79912d50): rollover shares the host
+/// capability filter (executable + configured login), sends at most one refusal
+/// notice per unchanged blocker across repeated placement passes (including
+/// fresh 0%-left quota readings), and recovers automatically when an agy 1.5.32
+/// unified file-storage login appears.
+#[test]
+fn provider_error_rollover_filters_unrunnable_agy_notifies_once_and_recovers_on_unified_login() {
+    use crate::schemas::quota::{PROVIDER_CLAUDE, PROVIDER_CODEX, PROVIDER_GEMINI};
+    use crate::spawn::agy::{TOKEN_FILE, UNIFIED_SESSION_FILE, UNIFIED_TOKEN_FILE};
+
+    let mut f = fixture();
+    let default_agy_token = f.directory.path().join(TOKEN_FILE);
+    f.spawn = f.relaunch(|launch| {
+        launch.agy_token = Some(default_agy_token.clone());
+    });
+    // Global Gemini headroom exists (e.g. from Sky), while Claude and Codex are exhausted,
+    // and this host has NO agy login file yet.
+    record_fresh_quota(&f, PROVIDER_CLAUDE, 100.0);
+    record_fresh_quota(&f, PROVIDER_CODEX, 100.0);
+    record_fresh_quota(&f, PROVIDER_GEMINI, 47.0);
+
+    let mut request = f.request("A Codex zooid on a host without an agy login yet.");
+    request.provider = Provider::Codex;
+    let first = f.spawn.run(&request).unwrap();
+    codex_transcript(
+        &f,
+        &first,
+        Some(codex_end(
+            json!({"codex_error_info": "usage_limit_exceeded"}),
+        )),
+    );
+    set_unit(&f, "inactive");
+    settle_as(&f, &first, provider_failure()).unwrap();
+
+    // Pass 1: agy is skipped as unrunnable (no login), never launched; 1 notice sent.
+    let err1 = format!("{:#}", next(&f, &first.name, first.run).unwrap_err());
+    assert!(err1.contains("no eligible fallback provider"), "{err1}");
+    assert!(err1.contains("agy (no login)"), "{err1}");
+    let notices = told_otherwise(&f, &first.name);
+    assert_eq!(
+        notices.len(),
+        1,
+        "first refusal must notify once: {notices:?}"
+    );
+
+    // Pass 2 (same ended run, unchanged blocker): still refuses, ZERO new notices.
+    let err2 = format!("{:#}", next(&f, &first.name, first.run).unwrap_err());
+    assert!(err2.contains("no eligible fallback provider"), "{err2}");
+    assert_eq!(
+        told_otherwise(&f, &first.name).len(),
+        1,
+        "repeated pass on unchanged blocker must not send a second message"
+    );
+
+    // Pass 3 (fresh 0%-left quota reading with a new reading event ID): still 1 notice.
+    read_quota(&f, PROVIDER_CLAUDE, "claude-refresh", 100.0);
+    let err3 = format!("{:#}", next(&f, &first.name, first.run).unwrap_err());
+    assert!(err3.contains("no eligible fallback provider"), "{err3}");
+    assert_eq!(
+        told_otherwise(&f, &first.name).len(),
+        1,
+        "new 0%-left quota reading ID must not defeat refusal deduplication"
+    );
+
+    // Pass 4: agy 1.5.32 unified file login appears (no legacy antigravity-oauth-token file).
+    let unified = f.directory.path().join(UNIFIED_TOKEN_FILE);
+    let session = f.directory.path().join(UNIFIED_SESSION_FILE);
+    std::fs::create_dir_all(unified.parent().unwrap()).unwrap();
+    std::fs::write(
+        &unified,
+        json!({
+            "token": {
+                "access_token": "tok",
+                "token_type": "Bearer",
+                "refresh_token": "ref",
+                "expiry": "2026-12-17T12:00:00Z"
+            },
+            "auth_method": "oauth",
+            "id_token_email": "a@example.org",
+            "unified": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(&session, "").unwrap();
+    assert!(!default_agy_token.exists());
+
+    let NextContext::Started(second) = next(&f, &first.name, first.run).unwrap() else {
+        panic!("rollover did not recover once unified agy login became available");
+    };
+    assert_eq!(second.provider, Provider::Agy);
+    let agy_home = f.spawn.launch.agy_home(&second.name);
+    assert_eq!(
+        std::fs::read_link(agy_home.join(UNIFIED_TOKEN_FILE)).unwrap(),
+        unified
+    );
+    assert_eq!(
+        std::fs::read_link(agy_home.join(UNIFIED_SESSION_FILE)).unwrap(),
+        session
+    );
+    assert_eq!(
+        std::fs::read_link(agy_home.join(TOKEN_FILE)).unwrap(),
+        unified
+    );
+    // Still only the original 1 failure notice.
+    assert_eq!(told_otherwise(&f, &first.name).len(), 1);
+}
+
+#[test]
+fn provider_error_rollover_sends_one_new_notice_when_blocker_changes() {
+    use crate::schemas::quota::{PROVIDER_CLAUDE, PROVIDER_CODEX};
+    use crate::spawn::agy::TOKEN_FILE;
+
+    let mut f = fixture();
+    let default_agy_token = f.directory.path().join(TOKEN_FILE);
+    f.spawn = f.relaunch(|launch| {
+        launch.agy_token = Some(default_agy_token.clone());
+    });
+    record_fresh_quota(&f, PROVIDER_CLAUDE, 100.0);
+    record_fresh_quota(&f, PROVIDER_CODEX, 100.0);
+
+    let mut request = f.request("A Codex zooid whose rollover blocker changes.");
+    request.provider = Provider::Codex;
+    let first = f.spawn.run(&request).unwrap();
+    codex_transcript(
+        &f,
+        &first,
+        Some(codex_end(
+            json!({"codex_error_info": "usage_limit_exceeded"}),
+        )),
+    );
+    set_unit(&f, "inactive");
+    settle_as(&f, &first, provider_failure()).unwrap();
+
+    // Pass 1 & 2: claude runnable (0% left), agy missing login -> 1 notice total.
+    assert!(next(&f, &first.name, first.run).is_err());
+    assert!(next(&f, &first.name, first.run).is_err());
+    assert_eq!(told_otherwise(&f, &first.name).len(), 1);
+
+    // Blocker changes: claude executable disappears on this host.
+    std::fs::remove_file(&f.spawn.launch.claude).unwrap();
+    let err = format!("{:#}", next(&f, &first.name, first.run).unwrap_err());
+    assert!(err.contains("claude (executable not found)"), "{err}");
+    assert_eq!(told_otherwise(&f, &first.name).len(), 2);
+
+    // Repeat with the new unchanged blocker -> stays at 2 notices.
+    assert!(next(&f, &first.name, first.run).is_err());
+    assert_eq!(told_otherwise(&f, &first.name).len(), 2);
+}
