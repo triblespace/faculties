@@ -48,7 +48,7 @@ pub const ENVIRONMENT_ANCHOR: Id = id_hex!("934A35DA7C68AC968075FF13726ED440");
 /// The ignite rule's revision, as written in `src/rules/ignite.rules`.
 pub const IGNITE_REVISION: Id = id_hex!("CD7AE21BC2F0E6D765466116C73DF819");
 
-/// The ask-jp rule's revision, as written in `src/rules/ask_jp.rules`.
+/// Historical ask-jp revision, retained for interpreting stored readings.
 pub const ASK_JP_REVISION: Id = id_hex!("CDE937E729EEDD5B56BA737AECCC1039");
 
 /// Kind marker of one effector decision about one concluded request. Past

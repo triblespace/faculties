@@ -1,6 +1,5 @@
 //! `rules tick`: run the sensors, settle the driver, and in shadow mode log the
-//! rules' conclusions beside what `ignite.sh --dry-run` and `ask-jp-due.sh`
-//! decide. Conclusions are published and reported; nothing acts on them.
+//! rules' conclusions beside the decision made by `ignite.sh --dry-run`. Conclusions are published and reported; nothing acts on them.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -16,9 +15,8 @@ use triblespace::core::repo::{SnapshotSource, StorageFlush};
 use triblespace::prelude::*;
 
 use super::{
-    analyze_collection_facts, analyze_files, analyze_seed, ask_quiet_since, builtin_labels,
-    eligible_goals, nudges_in, open_asks, program, quota_ok, read_ignited, render_analysis,
-    run_requests_in, settle, tick_fragment, Sensed,
+    analyze_collection_facts, analyze_files, analyze_seed, builtin_labels, eligible_goals, program,
+    quota_ok, read_ignited, render_analysis, run_requests_in, settle, tick_fragment, Sensed,
 };
 use crate::goals::Goals;
 use crate::out::Out;
@@ -53,21 +51,18 @@ enum Command {
         /// Persona tag whose goals ignition considers (ignite.sh's OWNER).
         #[arg(long, env = "RULES_OWNER")]
         owner: String,
-        /// ignite.sh's state directory (its `ignited` list, the `asked` marker).
+        /// ignite.sh's state directory (its `ignited` list).
         #[arg(long, env = "RULES_IGNITE_STATE")]
         ignite_state: PathBuf,
         /// Most driver polls in one tick; each poll is itself bounded.
         #[arg(long, default_value_t = 16)]
         max_polls: usize,
-        /// Also run ignite.sh --dry-run and ask-jp-due.sh, and compare.
+        /// Also run ignite.sh --dry-run and compare.
         #[arg(long)]
         compare: bool,
         /// ignite.sh, for --compare.
         #[arg(long, env = "RULES_IGNITE_SCRIPT")]
         ignite_script: Option<PathBuf>,
-        /// ask-jp-due.sh, for --compare.
-        #[arg(long, env = "RULES_ASK_SCRIPT")]
-        ask_script: Option<PathBuf>,
         /// Append one JSON line per tick here.
         #[arg(long)]
         log: Option<PathBuf>,
@@ -77,7 +72,7 @@ enum Command {
         /// Analyze one or more self-contained `.rules` files instead of reading a pile.
         #[arg(long = "file", value_name = "PATH")]
         files: Vec<PathBuf>,
-        /// Analyze the built-in colony seed rules (`ignite.rules` + `ask_jp.rules`).
+        /// Analyze the built-in colony seed rule (`ignite.rules`).
         #[arg(long)]
         seed: bool,
         /// Analyze the built-in automated paper-review Avalanche rules (`paper_review.rules`).
@@ -178,17 +173,6 @@ fn ignited(state: &Path) -> Result<BTreeSet<Id>> {
     read_ignited(&state.join("ignited"))
 }
 
-fn last_asked(state: &Path) -> Result<Option<i64>> {
-    let path = state.join("asked");
-    match std::fs::metadata(&path) {
-        Ok(meta) => Ok(Some(
-            meta.modified()?.duration_since(UNIX_EPOCH)?.as_secs() as i64
-        )),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("stat {}", path.display())),
-    }
-}
-
 fn hex(ids: impl IntoIterator<Item = Id>) -> Vec<String> {
     ids.into_iter().map(|id| format!("{id:x}")).collect()
 }
@@ -280,7 +264,6 @@ fn execute(cli: Cli, output: &mut Out<'_>) -> Result<()> {
             max_polls,
             compare,
             ignite_script,
-            ask_script,
             log,
         } => execute_tick(
             cli.pile.context("rules tick requires --pile or PILE")?,
@@ -291,7 +274,6 @@ fn execute(cli: Cli, output: &mut Out<'_>) -> Result<()> {
             max_polls,
             compare,
             ignite_script,
-            ask_script,
             log,
             output,
         ),
@@ -424,11 +406,10 @@ fn execute_tick(
     max_polls: usize,
     compare: bool,
     ignite_script: Option<PathBuf>,
-    ask_script: Option<PathBuf>,
     log: Option<PathBuf>,
     output: &mut Out<'_>,
 ) -> Result<()> {
-    // Sense: one read of Goals and Quota, then the two local state files.
+    // Sense: one read of Goals and Quota, then the local ignited list.
     let states = Goals::with_storage(Storage::new(pile.clone(), key.clone()))
         .goal_states()
         .context("sense compass")?;
@@ -439,22 +420,11 @@ fn execute_tick(
     let sensed = Sensed {
         eligible: eligible_goals(&states, &owner, &ignited(&ignite_state)?),
         quota_ok: quota_ok(&view),
-        ask_open: open_asks(&states),
-        ask_quiet_since: ask_quiet_since(last_asked(&ignite_state)?, now_unix),
     };
-    // The scripts read the same world as close in time as possible.
-    let scripts = if compare {
-        let (Some(ignite_script), Some(ask_script)) = (ignite_script, ask_script) else {
-            bail!("--compare needs --ignite-script and --ask-script (or RULES_IGNITE_SCRIPT and RULES_ASK_SCRIPT)");
-        };
-        let ignite = ignite_dry_run(&ignite_script)?;
-        let ask_due = Process::new(&ask_script)
-            .arg("--due")
-            .output()
-            .with_context(|| format!("run {}", ask_script.display()))?
-            .status
-            .code();
-        Some((ignite, ask_due))
+    let comparison = if compare {
+        let script =
+            ignite_script.context("--compare needs --ignite-script or RULES_IGNITE_SCRIPT")?;
+        Some(ignite_dry_run(&script)?)
     } else {
         None
     };
@@ -463,40 +433,33 @@ fn execute_tick(
     let tick = tick_fragment(at, &sensed)?;
     let tick_id = tick.root().expect("a tick exports one root");
     let rules_storage = Storage::new(rules_pile.unwrap_or(pile), key);
-    let (settled, seeded, requests, nudges) =
-        rules_storage.with_store(|store, signer, runtime| {
-            let root = rules_storage.open_collection_write(
-                store,
-                RULES_SCOPE_ID,
-                signer.verifying_key(),
-                runtime,
-            )?;
-            store.commit(root, signer, tick.clone())?;
+    let (settled, seeded, requests) = rules_storage.with_store(|store, signer, runtime| {
+        let root = rules_storage.open_collection_write(
+            store,
+            RULES_SCOPE_ID,
+            signer.verifying_key(),
+            runtime,
+        )?;
+        store.commit(root, signer, tick.clone())?;
+        store.flush()?;
+        let bounds = Bounds {
+            firings: 4096,
+            chunk: 64,
+            time: Duration::from_secs(20),
+        };
+        let mut driver = CollectionDriver::new(root, ENVIRONMENT_ANCHOR, signer.clone(), bounds);
+        let mut settled = settle(&mut driver, store, max_polls)?;
+        // The rules the driver runs are the pile's current reading. The
+        // compiled-in text is only the seed, published when no reading exists.
+        let seeded = driver.environment().reading() == Some(&Resolution::Empty);
+        if seeded {
+            store.commit(root, signer, program()?)?;
             store.flush()?;
-            let bounds = Bounds {
-                firings: 4096,
-                chunk: 64,
-                time: Duration::from_secs(20),
-            };
-            let mut driver =
-                CollectionDriver::new(root, ENVIRONMENT_ANCHOR, signer.clone(), bounds);
-            let mut settled = settle(&mut driver, store, max_polls)?;
-            // The rules the driver runs are the pile's current reading. The
-            // compiled-in text is only the seed, published when no reading exists.
-            let seeded = driver.environment().reading() == Some(&Resolution::Empty);
-            if seeded {
-                store.commit(root, signer, program()?)?;
-                store.flush()?;
-                settled = settle(&mut driver, store, max_polls)?;
-            }
-            let facts = driver.environment().facts();
-            Ok((
-                settled,
-                seeded,
-                run_requests_in(facts, tick_id),
-                nudges_in(facts, tick_id),
-            ))
-        })?;
+            settled = settle(&mut driver, store, max_polls)?;
+        }
+        let facts = driver.environment().facts();
+        Ok((settled, seeded, run_requests_in(facts, tick_id)))
+    })?;
 
     let requested: BTreeSet<Id> = requests.values().copied().collect();
     let mut record = serde_json::json!({
@@ -505,19 +468,16 @@ fn execute_tick(
         "sensed": {
             "eligible": hex(sensed.eligible.iter().copied()),
             "quota_ok": sensed.quota_ok.map(|id| format!("{id:x}")),
-            "ask_open": hex(sensed.ask_open.iter().copied()),
-            "ask_quiet_since": sensed.ask_quiet_since,
         },
         "rules": {
             "run_requests": requests.iter().map(|(r, g)| serde_json::json!({"request": format!("{r:x}"), "goal": format!("{g:x}")})).collect::<Vec<_>>(),
-            "nudges": nudges.iter().map(|(n, qs)| serde_json::json!({"nudge": format!("{n:x}"), "about": hex(qs.iter().copied())})).collect::<Vec<_>>(),
         },
         "driver": {
             "polls": settled.polls, "firings": settled.firings, "commits": settled.commits,
             "outcome": settled.outcome, "settled": settled.settled, "seeded": seeded,
         },
     });
-    if let Some(((pick, line), ask_due)) = scripts {
+    if let Some((pick, line)) = comparison {
         let ignite_verdict = match &pick {
             Some(goal) if requested.iter().any(|g| format!("{g:x}") == *goal) => "match",
             Some(_) => "MISMATCH: ignite's pick is not among the rules' requests",
@@ -527,15 +487,8 @@ fn execute_tick(
             None if requested.is_empty() => "match",
             None => "MISMATCH: rules request but ignite picks nothing",
         };
-        let due = ask_due == Some(0);
-        let ask_verdict = if due == !nudges.is_empty() {
-            "match"
-        } else {
-            "MISMATCH"
-        };
         record["compare"] = serde_json::json!({
             "ignite_dry_run": line, "ignite_pick": pick, "ignite": ignite_verdict,
-            "ask_jp_due_exit": ask_due, "ask_jp": ask_verdict,
         });
     }
     let line = serde_json::to_string(&record)?;

@@ -12,9 +12,7 @@ use std::time::{Duration, Instant};
 
 use ed25519_dalek::SigningKey;
 use egui::epaint::Shape;
-use faculties::schemas::rules::{
-    rules as rule_attrs, ASK_JP_REVISION, ENVIRONMENT_ANCHOR, IGNITE_REVISION,
-};
+use faculties::schemas::rules::{rules as rule_attrs, ENVIRONMENT_ANCHOR, IGNITE_REVISION};
 use faculties::storage::CollectionRoutes;
 use faculties::viewer::{compose_hosted, Host, HostAction, Target};
 use faculties::widgets::rules::projection::{self, ClauseKind, RulesView};
@@ -124,7 +122,6 @@ impl Fixture {
         let sensed = rules::Sensed {
             eligible: vec![goal],
             quota_ok: Some(genid().id),
-            ..Default::default()
         };
         let tick =
             rules::tick_fragment(quota::unix_point(1_800_000_000).unwrap(), &sensed).unwrap();
@@ -132,7 +129,7 @@ impl Fixture {
         let mut engine = Environment::new();
         engine.extend(program.facts());
         engine.extend(tick.facts());
-        engine.select([IGNITE_REVISION, ASK_JP_REVISION]);
+        engine.select([IGNITE_REVISION]);
         let mut concluded = Fragment::empty();
         for round in 0.. {
             assert!(round < 8, "the seed program did not settle");
@@ -415,12 +412,12 @@ fn data_view_shows_the_selected_workspace_rules_and_writes_nothing() {
         last: vec![],
     };
 
-    let list = screen.wait("rule revisions");
+    let list = screen.wait("rule revision");
     for expected in [
         "Avalanche rules",
         "Read-only: viewing evaluates, seeds and publishes nothing.",
-        "selects 2 revisions",
-        "2 rule revisions",
+        "selects 1 revision",
+        "1 rule revision",
         "ignite",
         "selected by the current reading of 934a35da",
         "1 stored conclusion-shaped entity",
@@ -462,7 +459,7 @@ fn data_view_shows_the_selected_workspace_rules_and_writes_nothing() {
         );
     }
     screen.click("← All rules");
-    screen.wait("2 rule revisions");
+    screen.wait("1 rule revision");
 
     // Quiet workspace: selection resets, nothing is borrowed from A.
     screen.click("ignite");
@@ -811,9 +808,7 @@ fn reading_scope<'w>(graph: &'w web::Web, anchor: Id) -> &'w web::Scope {
 
 #[test]
 fn the_web_finds_maximal_overlaps_and_remaining_conditions() {
-    // Negative control: the seed program's two rules (ignite concludes
-    // run_for/requested_in, ask_jp concludes nudges) never match each other's
-    // conclusions, and with nothing lost that absence may be said.
+    // The seed rule's conclusions cannot feed its own premises.
     {
         let program = rules::program().unwrap();
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -832,7 +827,7 @@ fn the_web_finds_maximal_overlaps_and_remaining_conditions() {
             pollster::block_on(WorkspaceObservation::observe(&mut pile, &signer, &routes)).unwrap();
         let context = observation.loaded_context();
         let view = projection::project(context.dataset(SourceKey::Rules).unwrap(), None);
-        assert_eq!(view.rules.len(), 2);
+        assert_eq!(view.rules.len(), 1);
         let graph = web::web(&view);
         assert_eq!(graph.scopes.len(), 1);
         assert!(matches!(graph.scopes[0].kind, web::ScopeKind::Reading(_)));
