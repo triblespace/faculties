@@ -35,12 +35,12 @@ use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
 #[cfg(test)]
 use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
 #[cfg(test)]
 use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
-use triblespace::core::collection::{Collection, CollectionCommit, CollectionStoreExt};
+#[cfg(test)]
+use triblespace::core::collection::CollectionStoreExt;
 use triblespace::core::metadata;
 use triblespace::core::query::register::{maximal, ObservationOrder};
 type PileSnapshot = AcquiringReader<FacultySnapshot>;
@@ -2328,24 +2328,23 @@ impl PostureStorage<'_> {
     ) -> Result<Vec<CollectionView>> {
         // Authority is loaded before storage is touched. Ordinary reads and
         // writes never mint an identity or substitute an ephemeral signer.
-        self.storage.with_store(|store, signer, runtime| {
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
             let mut sources = Vec::with_capacity(scopes.len());
             for (scope, _) in scopes {
-                self.storage.open_collection_read(
-                    store,
+                sources.push(self.storage.open_collection_read_as(
+                    writer.store(),
                     *scope,
-                    signer.verifying_key(),
+                    &node,
                     runtime,
-                )?;
-                sources.push(self.storage.open_collection_local(
-                    store,
-                    *scope,
-                    signer.verifying_key(),
                 )?);
             }
             // Every logical view is read through this one snapshot.
             let reader = AcquiringReader::new(
-                store.snapshot().context("freeze the Posture snapshot")?,
+                writer
+                    .store()
+                    .snapshot()
+                    .context("freeze the Posture snapshot")?,
                 runtime.clone(),
             );
             scopes
@@ -2439,71 +2438,43 @@ impl PostureStorage<'_> {
 
     fn publish_policy(
         &self,
-        mut fragment: Fragment,
+        fragment: Fragment,
         description: &str,
-    ) -> Result<CollectionCommit> {
-        self.with_store(
-            DEFAULT_POLICY_SCOPE_ID,
-            "policy",
-            |pile, collection, signer, runtime| {
-                fragment.describe_with(entity! { metadata::description: description.to_owned() });
-                let commit = pile
-                    .commit(collection, signer, fragment)
-                    .context("commit authored Posture policy fragment")?;
-                drop(
-                    runtime.block_on(crate::storage::ensure_downstream(pile, collection, signer))
-                        .context(
-                            "Posture policy facts were committed, but ensuring their derived views failed",
-                        )?,
-                );
-                Ok(commit)
-            },
-        )
+    ) -> Result<crate::storage::Commit> {
+        self.publish(DEFAULT_POLICY_SCOPE_ID, "policy", fragment, description)
     }
 
-    fn publish_scan(&self, mut fragment: Fragment, description: &str) -> Result<CollectionCommit> {
-        self.with_store(
-            DEFAULT_SCAN_SCOPE_ID,
-            "scan",
-            |pile, collection, signer, runtime| {
-                fragment.describe_with(entity! { metadata::description: description.to_owned() });
-                let commit = pile
-                    .commit(collection, signer, fragment)
-                    .context("commit authored Posture scan fragment")?;
-                drop(
-                runtime.block_on(crate::storage::ensure_downstream(pile, collection, signer))
-                    .context(
-                    "Posture scan facts were committed, but ensuring their derived views failed",
-                )?,
-            );
-                Ok(commit)
-            },
-        )
+    fn publish_scan(
+        &self,
+        fragment: Fragment,
+        description: &str,
+    ) -> Result<crate::storage::Commit> {
+        self.publish(DEFAULT_SCAN_SCOPE_ID, "scan", fragment, description)
     }
 
-    fn with_store<T>(
+    fn publish(
         &self,
         scope: Id,
         label: &str,
-        operation: impl FnOnce(
-            &mut crate::storage::FacultyStore,
-            Collection<SimpleArchive>,
-            &ed25519_dalek::SigningKey,
-            &std::sync::Arc<tokio::runtime::Runtime>,
-        ) -> Result<T>,
-    ) -> Result<T> {
-        self.storage.with_store(|store, signer, runtime| {
+        mut fragment: Fragment,
+        description: &str,
+    ) -> Result<crate::storage::Commit> {
+        fragment.describe_with(entity! { metadata::description: description.to_owned() });
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
             let collection = self
                 .storage
-                .open_collection_write(store, scope, signer.verifying_key(), runtime)
+                .open_collection_write_as(writer.store(), scope, &node, runtime)
                 .with_context(|| format!("open Posture {label} collection"))?;
-            let result = (|| {
-                // The action distinguishes a failed COMMIT from failed
-                // upkeep after COMMIT; do not hide that result behind a
-                // generic publication-failed context.
-                operation(store, collection, signer, runtime)
-            })();
-            result
+            let commit = writer
+                .commit(collection, fragment)
+                .with_context(|| format!("commit authored Posture {label} fragment"))?;
+            writer.ensure_downstream(collection).with_context(|| {
+                format!(
+                    "Posture {label} facts were committed, but ensuring their derived views failed"
+                )
+            })?;
+            Ok(commit)
         })
     }
 }

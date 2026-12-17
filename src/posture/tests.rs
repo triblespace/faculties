@@ -2335,6 +2335,9 @@ fn posture_reads_write_nothing_name_their_lag_and_recover_after_upkeep() {
             ))
         })
         .unwrap();
+    use triblespace::core::{
+        blob::encodings::simplearchive::SimpleArchive, collection::CollectionCommit,
+    };
     let foundation = |commit: CollectionCommit| {
         hex::encode(
             triblespace::core::inline::encodings::hash::Handle::<SimpleArchive>::from_hash(
@@ -2905,4 +2908,67 @@ fn owner_routed_post_commit_hook_is_advisory_and_emits_valid_posture_git_payload
     let log_text = std::fs::read_to_string(&log).unwrap();
     assert!(log_text.contains("finding: secret-term"), "{log_text}");
     assert!(log_text.contains("Nothing is blocked"), "{log_text}");
+}
+
+#[test]
+fn keyed_policy_and_scan_use_the_selected_roots_and_reopen() -> Result<()> {
+    use crate::storage::{Author, NodeKey, Storage};
+    use triblespace::core::{repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44, signing_key_file};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("posture.pile");
+    File::create(&path)?;
+    let key = dir.path().join("self.key");
+    signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+    let base = Storage::new(path.clone(), Some(key.clone()));
+    let routes = base.with_authored(|writer, _| {
+        let NodeKey::Keyed(node) = writer.key() else {
+            unreachable!()
+        };
+        let mut routes = BTreeMap::new();
+        for scope in [DEFAULT_POLICY_SCOPE_ID, DEFAULT_SCAN_SCOPE_ID] {
+            let source = Storage::register_keyed_private(writer.store(), scope, node.public_key())?;
+            routes.insert(scope, source.handle());
+        }
+        Ok(routes)
+    })?;
+    let posture = Posture::with_storage(base.with_collections(routes.clone()));
+    let term = posture.vocab_add("private-example", "public", None)?;
+    assert!(term.published);
+    let docs = [DocumentInput {
+        name: "note.txt",
+        bytes: b"ordinary text",
+    }];
+    let scan = posture.scan("resident", &docs, false)?.scan_id.unwrap();
+    drop(posture);
+
+    let reopened = Storage::new(path.clone(), Some(key)).with_collections(routes.clone());
+    let posture = Posture::with_storage(reopened.clone());
+    let terms = posture.vocab_list(Some("public"))?;
+    assert!(terms.notes.is_empty());
+    assert_eq!(terms[0].terms[0].heads[0].id, term.member);
+    let scans = posture.scans()?;
+    assert!(scans.notes.is_empty());
+    assert_eq!(scans[0].id, scan);
+
+    let other = dir.path().join("other.key");
+    signing_key_file::init_typed(&other, SCHEME_ML_DSA_44)?;
+    let stranger =
+        Posture::with_storage(Storage::new(path, Some(other)).with_collections(routes.clone()));
+    assert!(stranger.vocab_list(None).is_err());
+    let err = stranger.scan("unadmitted", &docs, false).unwrap_err();
+    assert!(
+        err.downcast_ref::<crate::storage::KeyedWriteRefused>()
+            .is_some(),
+        "{err:#}"
+    );
+    reopened.with_authored(|writer, _| {
+        let snapshot = writer.store().snapshot()?;
+        for root in routes.values() {
+            let commits = snapshot.keyed_commits(*root)?;
+            assert_eq!(commits.len(), 1);
+            assert_eq!(Author::Keyed(commits[0].public_key()), writer.author());
+        }
+        Ok(())
+    })
 }
