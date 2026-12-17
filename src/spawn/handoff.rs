@@ -79,6 +79,9 @@ pub enum OfferState {
     /// checkpoint interrupted the hook, or Claude's final transcript
     /// ties a quota refusal to this input without a successful retry.
     Withdrawn,
+    /// The observer acknowledged every Message directly. No provider
+    /// turn or non-submission is implied. The next offer may replace it.
+    Handled,
     /// The provider's record shows it presented, at this turn.
     Accepted(String),
 }
@@ -361,6 +364,7 @@ fn encode(sidecar: &Sidecar) -> serde_json::Value {
         let (state, path, turn) = match &offer.state {
             OfferState::Prepared => ("prepared", None, None),
             OfferState::Handing(path) => ("handing", Some(path.label()), None),
+            OfferState::Handled => ("handled", None, None),
             OfferState::Withdrawn => ("withdrawn", None, None),
             OfferState::Accepted(turn) => ("accepted", None, Some(turn.as_str())),
         };
@@ -408,6 +412,7 @@ fn decode(value: &serde_json::Value) -> Option<Sidecar> {
                 "prepared" => OfferState::Prepared,
                 "handing" => OfferState::Handing(Path::parse(offer["path"].as_str()?)?),
                 "withdrawn" => OfferState::Withdrawn,
+                "handled" => OfferState::Handled,
                 "accepted" => OfferState::Accepted(offer["turn"].as_str()?.to_owned()),
                 _ => return None,
             },
@@ -829,6 +834,7 @@ impl Handoff {
                     return Ok((Answer::Accepted { turn: turn.clone() }, false))
                 }
                 OfferState::Withdrawn => return Ok((Answer::NotSubmitted, false)),
+                OfferState::Handled => return Ok((Answer::Held, false)),
                 OfferState::Prepared | OfferState::Handing(_) => {}
             }
             let mut interrupted = false;
@@ -902,6 +908,48 @@ impl Handoff {
             .map(|text| serde_json::json!({ "hookSpecificOutput": { "additionalContext": text } })))
     }
 
+    /// Called by the owner after proving all messages independently read.
+    /// Keep a retryable marker if the ledger write is interrupted. Lookup
+    /// still answers Held because the provider outcome remains unknown.
+    pub fn finish_read_messages(
+        &self,
+        successor: Id,
+        binding: Id,
+        delivery: Id,
+        run: Id,
+        conversation: &str,
+        report: &str,
+    ) -> Result<()> {
+        self.locked(|read| {
+            let Read::Found(sidecar) = read else {
+                bail!("missing handoff")
+            };
+            let offer = sidecar
+                .offer
+                .as_mut()
+                .context("missing predecessor offer")?;
+            if successor == run
+                || sidecar.live != Some(successor)
+                || !sidecar.fenced.contains(&run)
+                || offer.run != run
+                || offer.binding != binding
+                || offer.delivery != delivery
+                || offer.conversation != conversation
+                || offer.report != report
+            {
+                bail!("handoff does not match the fenced predecessor and its successor");
+            }
+            match offer.state {
+                OfferState::Handled => Ok(((), false)),
+                OfferState::Handing(_) => {
+                    offer.state = OfferState::Handled;
+                    Ok(((), true))
+                }
+                _ => bail!("predecessor offer is not an uncertain handoff"),
+            }
+        })
+    }
+
     /// The offer as it stands, for inspection; `Err` when the sidecar
     /// cannot be trusted.
     pub fn offer(&self) -> Result<Option<Offer>> {
@@ -950,7 +998,7 @@ pub fn claude_turn(projects: &FsPath, offer: &Offer) -> Result<Option<String>> {
 fn standing(offer: &Offer) -> Answer {
     match &offer.state {
         OfferState::Accepted(turn) => Answer::Accepted { turn: turn.clone() },
-        OfferState::Withdrawn => Answer::Held,
+        OfferState::Withdrawn | OfferState::Handled => Answer::Held,
         OfferState::Prepared | OfferState::Handing(_) => Answer::Pending,
     }
 }
@@ -1866,6 +1914,67 @@ mod tests {
     /// place the offer's delivery line is in the record.
     fn quoting_step(index: u64, text: &str) -> String {
         step(index, "MODEL", "TOOL_RESULT", &format!("quoted: {text}"))
+    }
+
+    #[test]
+    fn read_recovery_needs_the_fenced_offer_and_survives_an_interrupted_ledger_write() {
+        let c = case(0);
+        let old = &c.offer;
+        let next = *ufoid();
+        let finish = |successor, offer: &Offer| {
+            c.handoff.finish_read_messages(
+                successor,
+                offer.binding,
+                offer.delivery,
+                offer.run,
+                &offer.conversation,
+                &offer.report,
+            )
+        };
+        c.handoff.open(old.run, 0).unwrap();
+        c.handoff.deliver(old.clone()).unwrap();
+        hand(&c, old.run, Path::Hook).unwrap();
+        assert!(finish(next, old).is_err());
+        c.handoff.close(old.run).unwrap();
+        c.handoff.open(next, 0).unwrap();
+        assert!(finish(*ufoid(), old).is_err());
+        for other in [
+            Offer {
+                delivery: *ufoid(),
+                ..old.clone()
+            },
+            Offer {
+                binding: *ufoid(),
+                ..old.clone()
+            },
+            Offer {
+                run: *ufoid(),
+                ..old.clone()
+            },
+            Offer {
+                conversation: "elsewhere".into(),
+                ..old.clone()
+            },
+            Offer {
+                report: "different".into(),
+                ..old.clone()
+            },
+        ] {
+            assert!(finish(next, &other).is_err());
+        }
+        let fresh = Offer {
+            delivery: *ufoid(),
+            binding: *ufoid(),
+            run: next,
+            ..old.clone()
+        };
+        assert_eq!(c.handoff.deliver(fresh.clone()).unwrap(), Answer::Held);
+        finish(next, old).unwrap();
+        assert_eq!(replaced_lookup(&c, String::new()), Answer::Held);
+        finish(next, old).unwrap();
+        assert_eq!(c.handoff.deliver(fresh).unwrap(), Answer::Pending);
+        assert!(finish(next, old).is_err());
+        assert!(hand(&c, next, Path::Hook).is_some());
     }
 
     /// `c`'s offer handed off by `path` in its run, that run then fenced and

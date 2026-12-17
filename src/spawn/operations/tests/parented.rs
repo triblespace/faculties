@@ -622,6 +622,79 @@ fn a_next_context_goes_on_with_its_predecessors_codex_account() {
     );
 }
 
+/// Astra review 04459df3: when an ordinary context continuation carries a named
+/// Codex account absent on this host and this host configures `[missing file,
+/// existing unnamed file]` with a fresh positive Codex reading, local
+/// reselection picks the unnamed offer (`account: None`) and must launch on the
+/// existing unnamed file rather than falling back to the missing first path.
+#[test]
+fn a_next_context_reselects_existing_unnamed_codex_login_when_first_is_absent() {
+    use crate::schemas::quota::PROVIDER_CODEX;
+
+    let f = fixture();
+    let (prior_login, prior) = codex_login(f.directory.path(), "prior.json", "acct-prior");
+    let absent_first = f.directory.path().join("absent-first-auth.json");
+    let unnamed_second = f.directory.path().join("unnamed-second-auth.json");
+    std::fs::write(&unnamed_second, r#"{"tokens":{}}"#).unwrap();
+    assert_eq!(login_account(&unnamed_second), None);
+
+    let first_node = f.relaunch(|launch| {
+        launch.parent_owned = true;
+        launch.codex_auth = vec![prior_login.clone()];
+    });
+    read_quota(&f, PROVIDER_CODEX, &prior, 20.0);
+    let mut request = named(
+        &f,
+        "Codex continuation to unnamed login.",
+        "unnamed-cont",
+        true,
+    );
+    request.provider = Provider::Codex;
+    let first = committed(&first_node, &LaunchRequest::Run(request));
+    assert_eq!(
+        run_of(&first_node, "unnamed-cont", first.run).account,
+        [prior.clone()]
+    );
+
+    let next_node = f.relaunch(|launch| {
+        launch.parent_owned = true;
+        launch.codex_auth = vec![absent_first.clone(), unnamed_second.clone()];
+    });
+    next_node.parent_stopped("unnamed-cont", first.run).unwrap();
+    next_node
+        .finish(
+            "unnamed-cont",
+            first.run,
+            ChildExit::Exited {
+                code: Some(0),
+                signal: None,
+            },
+        )
+        .unwrap();
+    let second = committed(
+        &next_node,
+        &LaunchRequest::Next {
+            name: "unnamed-cont".to_owned(),
+            after: first.run,
+        },
+    );
+    let run = run_of(&next_node, "unnamed-cont", second.run);
+    assert_eq!(run.provider, ["codex"]);
+    assert!(
+        run.provider_reason[0].contains(&format!(
+            "account {} has no codex login on this host, so it chose codex",
+            &prior[..8]
+        )),
+        "{:?}",
+        run.provider_reason
+    );
+    let home = hosted::codex_home(&next_node.launch.state_dir, "unnamed-cont", second.run);
+    assert_eq!(
+        std::fs::read_link(home.join("auth.json")).unwrap(),
+        unnamed_second
+    );
+}
+
 /// Without the node's record, an end the node did not say it caused keeps
 /// its meaning: a signal, an exit 0 short of the limit, and a lost run of a
 /// zooid no declaration stands for each leave the zooid down, as before (a

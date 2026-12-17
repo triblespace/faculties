@@ -24,6 +24,7 @@ use triblespace::macros::id_hex;
 use triblespace_net::telemetry;
 
 pub(super) struct HealthSources {
+    pub(super) addressed_only: bool,
     health: OrientSource,
     latest: Collection<LwwRegisterBlob>,
     relations: OrientSource,
@@ -72,6 +73,7 @@ impl HealthSources {
             )?)
         })?;
         Ok(Self {
+            addressed_only: false,
             health,
             latest,
             relations,
@@ -315,6 +317,9 @@ impl HealthSources {
         let sampled = pile.snapshot()?;
         self.refresh_poll_view(sampled, now)?;
         self.beat_if_due(pile, signer, input, now, output)?;
+        if self.addressed_only {
+            return Ok((News::Quiet, None));
+        }
         let (_, observation) = self
             .poll_view
             .as_ref()
@@ -1778,6 +1783,7 @@ impl HealthObservation {
             push_stream_line(&mut stream, &reason);
         }
         News::Report {
+            messages_only: false,
             recipient: persona,
             text,
             stream,

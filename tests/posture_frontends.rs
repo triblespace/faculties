@@ -4,15 +4,15 @@ use std::io::{Cursor, Write};
 use std::path::PathBuf;
 
 use anybytes::Bytes;
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use clap::Parser;
 use faculties::collection_names::open_configured;
 use faculties::mcp::{Faculty, InvalidArguments};
 use faculties::out::{Out, Part};
-use faculties::posture::{self, cli, mcp, DocumentInput, FileOutcome, ListOptions, Posture};
+use faculties::posture::{self, DocumentInput, FileOutcome, ListOptions, Posture, cli, mcp};
 use faculties::schemas::posture::{
-    modality, DEFAULT_POLICY_SCOPE_ID, DEFAULT_SCAN_SCOPE_ID, DOC_UNSUPPORTED, OUTCOME_EXAMINED,
-    OUTCOME_PARSE_FAILED,
+    DEFAULT_POLICY_SCOPE_ID, DEFAULT_SCAN_SCOPE_ID, DOC_UNSUPPORTED, OUTCOME_EXAMINED,
+    OUTCOME_PARSE_FAILED, modality,
 };
 use faculties::storage::{initialize_signer, load_signer, open_pile_strict};
 use triblespace::prelude::*;
@@ -338,6 +338,46 @@ fn mcp_rejects_bad_arguments_before_any_store_access_or_partial_batch() {
         ("posture_list", r#"{"examples":-1}"#),
         ("posture_coverage", r#"{"scan":"not-an-id"}"#),
         ("posture_scans", r#"{"repo":"/host"}"#),
+        (
+            "posture_git",
+            r#"{"repo":"relative/repo","revisions":["HEAD"],"channel":"github-public"}"#,
+        ),
+        (
+            "posture_git",
+            r#"{"repo":"/host","revisions":[],"channel":"github-public"}"#,
+        ),
+        (
+            "posture_git",
+            r#"{"repo":"/host","revisions":["HEAD"],"channel":"  "}"#,
+        ),
+        (
+            "posture_git",
+            r#"{"repo":"/host","revisions":["--output=/tmp/out","HEAD"],"channel":"github-public"}"#,
+        ),
+        (
+            "posture_git",
+            r#"{"repo":"/host","revisions":["-n","0","HEAD"],"channel":"github-public"}"#,
+        ),
+        (
+            "posture_git",
+            r#"{"repo":"/host","revisions":["HEAD","--","README.md"],"channel":"github-public"}"#,
+        ),
+        (
+            "posture_git",
+            r#"{"repo":"/host","revisions":["--channel=private","HEAD"],"channel":"github-public"}"#,
+        ),
+        (
+            "posture_git",
+            r#"{"repo":"/host","revisions":["HEAD"],"channel":"github-public","extra":true}"#,
+        ),
+        (
+            "posture_git",
+            r#"{"repo":"/host\u0000bad","revisions":["HEAD"],"channel":"github-public"}"#,
+        ),
+        (
+            "posture_git",
+            r#"{"repo":"/host","revisions":["HEAD\u0000bad"],"channel":"github-public"}"#,
+        ),
     ];
     for (tool, arguments) in requests {
         let mut emitted = 0;
@@ -387,7 +427,7 @@ fn output_failure_does_not_retry_a_scan_publication() {
 }
 
 #[test]
-fn discovery_exposes_resident_tools_not_host_git_hooks_or_model_side_effects() {
+fn discovery_exposes_resident_and_git_tools_not_hooks_sweeps_or_model_side_effects() {
     let directory = tempfile::tempdir().unwrap();
     let missing = directory.path().join("no-store.pile");
     let adapter = mcp::Posture::new(missing.clone(), None);
@@ -396,8 +436,9 @@ fn discovery_exposes_resident_tools_not_host_git_hooks_or_model_side_effects() {
         .iter()
         .map(|tool| tool.name)
         .collect::<Vec<_>>();
-    assert_eq!(names.len(), 9);
+    assert_eq!(names.len(), 10);
     for expected in [
+        "posture_git",
         "posture_scan",
         "posture_list",
         "posture_coverage",
@@ -412,10 +453,22 @@ fn discovery_exposes_resident_tools_not_host_git_hooks_or_model_side_effects() {
     }
     for tool in adapter.tools() {
         let schema: serde_json::Value = serde_json::from_str(tool.input_schema).unwrap();
-        for forbidden in ["pile", "key", "path", "repo", "command"] {
+        for forbidden in ["pile", "key", "path", "command"] {
             assert!(
                 schema["properties"].get(forbidden).is_none(),
                 "{} exposes {forbidden}",
+                tool.name
+            );
+        }
+        if tool.name == "posture_git" {
+            let repo_desc = schema["properties"]["repo"]["description"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(repo_desc.contains("MCP server's host"), "{repo_desc}");
+        } else {
+            assert!(
+                schema["properties"].get("repo").is_none(),
+                "{} exposes repo",
                 tool.name
             );
         }
@@ -661,4 +714,143 @@ fn one_call_reads_its_documents_within_one_budget() {
     );
     assert_eq!(emitted, 0);
     assert_eq!(fixture.commits(DEFAULT_SCAN_SCOPE_ID), 0);
+}
+
+#[test]
+fn posture_git_mcp_matches_cli_and_blocks_on_findings_or_missing_vocabulary() {
+    use std::process::Command;
+
+    let fixture = Fixture::new();
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = repo_dir.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    let git = |dir: &std::path::Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .env("LC_ALL", "C")
+            .env("GIT_AUTHOR_NAME", "Sol Test")
+            .env("GIT_AUTHOR_EMAIL", "sol@example.test")
+            .env("GIT_COMMITTER_NAME", "Sol Test")
+            .env("GIT_COMMITTER_EMAIL", "sol@example.test")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    git(&repo, &["init", "-q"]);
+    fs::write(repo.join("notes.txt"), "initial benign line\n").unwrap();
+    git(&repo, &["add", "notes.txt"]);
+    git(&repo, &["commit", "-q", "-m", "initial commit"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+
+    fs::write(
+        repo.join("notes.txt"),
+        "initial benign line\nsecond benign line\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "notes.txt"]);
+    git(&repo, &["commit", "-q", "-m", "clean change"]);
+    let clean = git(&repo, &["rev-parse", "HEAD"]);
+
+    fs::write(
+        repo.join("notes.txt"),
+        "initial benign line\nsecond benign line\nsecret-canary-token\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "notes.txt"]);
+    git(&repo, &["commit", "-q", "-m", "dirty change"]);
+    let dirty = git(&repo, &["rev-parse", "HEAD"]);
+
+    // Separate linked worktree on the clean commit to verify worktree-scoped auditing.
+    let worktree = repo_dir.path().join("wt-clean");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            worktree.to_str().unwrap(),
+            &clean,
+        ],
+    );
+
+    let call_mcp = |repo_path: &std::path::Path, revisions: Vec<String>, channel: &str| {
+        let mut parts = Vec::new();
+        let result = fixture.adapter().call(
+            "posture_git",
+            json(serde_json::json!({
+                "repo": repo_path.to_str().unwrap(),
+                "revisions": revisions,
+                "channel": channel,
+            })),
+            &mut Out::new(&mut |part| {
+                if let Part::Text { text } = part {
+                    parts.push(text);
+                }
+                Ok(())
+            }),
+        );
+        (result, parts.join(""))
+    };
+
+    // 1. Missing channel vocabulary: scan is recorded, report explains missing vocabulary, call blocks.
+    let (res, out) = call_mcp(&repo, vec![format!("{base}..{clean}")], "github-public");
+    assert!(res.is_err(), "missing vocabulary must block");
+    assert!(out.contains("NOT CHECKED"), "{out}");
+    assert_eq!(fixture.commits(DEFAULT_SCAN_SCOPE_ID), 1);
+
+    // 2. Add protected term; clean range passes and matches CLI output verbatim.
+    fixture
+        .operations()
+        .vocab_add("secret-canary-token", "github-public", Some("test canary"))
+        .unwrap();
+    let range = format!("{base}..{clean}");
+    let (res, mcp_out) = call_mcp(&repo, vec![range.clone()], "github-public");
+    res.expect("clean range should pass");
+    let mut cli_parts = Vec::new();
+    let cli_cmd = fixture.cli(&[
+        "git",
+        "--channel",
+        "github-public",
+        "--repo",
+        repo.to_str().unwrap(),
+        &range,
+    ]);
+    cli::execute(
+        cli_cmd,
+        &mut Out::new(&mut |part| {
+            if let Part::Text { text } = part {
+                cli_parts.push(text);
+            }
+            Ok(())
+        }),
+    )
+    .expect("CLI clean range should pass");
+    assert_eq!(mcp_out, cli_parts.join(""));
+    assert_eq!(fixture.commits(DEFAULT_SCAN_SCOPE_ID), 3);
+
+    // 3. Worktree-scoped audit on the clean commit passes.
+    let (res, wt_out) = call_mcp(&worktree, vec![format!("{base}..HEAD")], "github-public");
+    res.expect("clean worktree range should pass");
+    assert!(wt_out.contains("1 commit message(s)"), "{wt_out}");
+
+    // 4. Dirty range with multi-arg selector (`<head> --not <base>`): scan recorded, finding reported, call blocks.
+    let (res, dirty_out) = call_mcp(
+        &repo,
+        vec![dirty.clone(), "--not".into(), clean.clone()],
+        "github-public",
+    );
+    assert!(res.is_err(), "protected term finding must block");
+    assert!(dirty_out.contains("secret-canary-token"), "{dirty_out}");
+    assert_eq!(fixture.commits(DEFAULT_SCAN_SCOPE_ID), 5);
 }

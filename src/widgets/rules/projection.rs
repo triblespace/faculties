@@ -114,10 +114,21 @@ pub struct Clause {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ContentConstraint {
+pub struct RuleConstraint {
     pub id: Id,
-    pub container: usize,
-    pub needle: usize,
+    pub operation: Id,
+    pub left: usize,
+    pub right: usize,
+}
+
+impl RuleConstraint {
+    pub fn name(&self) -> &'static str {
+        if self.operation == rule::CLOCK_ELAPSED {
+            "CLOCK_ELAPSED"
+        } else {
+            "STRING_CONTAINS"
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -189,7 +200,7 @@ pub struct RuleLine {
     pub operation: Operation,
     pub terms: Vec<Term>,
     pub clauses: Vec<Clause>,
-    pub constraints: Vec<ContentConstraint>,
+    pub constraints: Vec<RuleConstraint>,
     /// Revisions this one says it supersedes, and those superseding it.
     pub supersedes: Vec<Id>,
     pub superseded_by: Vec<Id>,
@@ -620,47 +631,58 @@ fn decode(facts: &FactArchive, revision: Id, names: &Names<'_>) -> RuleLine {
     let linked = sorted_ids(facts, revision, rule::constraints.id());
     for constraint in linked {
         subgraph(facts, constraint, &mut program);
-        let [operations, containers, needles] = [
-            rule::operation.id(),
-            rule::container.id(),
-            rule::needle.id(),
-        ]
-        .map(|field| sorted_ids(facts, constraint, field));
-        if operations.is_empty() || containers.is_empty() || needles.is_empty() {
-            refused.push(format!(
-                "constraint {} has no {}: the engine refuses it when selected",
-                short(constraint),
-                missing_fields([
-                    (operations.as_slice(), "operation"),
-                    (containers.as_slice(), "container"),
-                    (needles.as_slice(), "needle"),
-                ])
-            ));
-            continue;
-        }
-        if let Some(op) = operations.iter().find(|op| **op != rule::STRING_CONTAINS) {
-            refused.push(format!(
-                "constraint {} names operation {}, which the engine does not support: it refuses it when selected",
-                short(constraint),
-                short(*op)
-            ));
-            continue;
+        let operations = sorted_ids(facts, constraint, rule::operation.id());
+        if operations.is_empty() {
+            refused.push(format!("constraint {} has no operation", short(constraint)));
         }
         let mut taken = 0;
-        'pairs: for &container in &containers {
-            for &needle in &needles {
-                if taken == MAX_COMBINATIONS || constraints.len() == MAX_CLAUSES {
-                    partial.push(format!(
-                        "constraints beyond the first {MAX_CLAUSES} (or a constraint's combinations beyond {MAX_COMBINATIONS}) are not decoded here"
-                    ));
-                    break 'pairs;
+        for operation in operations {
+            let (left_attr, right_attr, left_name, right_name) = if operation == rule::CLOCK_ELAPSED
+            {
+                (rule::left.id(), rule::right.id(), "interval", "tick")
+            } else if operation == rule::STRING_CONTAINS {
+                (
+                    rule::container.id(),
+                    rule::needle.id(),
+                    "container",
+                    "needle",
+                )
+            } else {
+                refused.push(format!(
+                    "constraint {} names operation {}, which this viewer does not support",
+                    short(constraint),
+                    short(operation)
+                ));
+                continue;
+            };
+            let left = sorted_ids(facts, constraint, left_attr);
+            let right = sorted_ids(facts, constraint, right_attr);
+            if left.is_empty() || right.is_empty() {
+                refused.push(format!(
+                    "constraint {} has no {}: the engine refuses it when selected",
+                    short(constraint),
+                    missing_fields([
+                        (&[operation], "operation"),
+                        (&left, left_name),
+                        (&right, right_name)
+                    ])
+                ));
+                continue;
+            }
+            'pairs: for &a in &left {
+                for &b in &right {
+                    if taken == MAX_COMBINATIONS || constraints.len() == MAX_CLAUSES {
+                        partial.push(format!("constraints beyond the first {MAX_CLAUSES} (or a constraint's combinations beyond {MAX_COMBINATIONS}) are not decoded here"));
+                        break 'pairs;
+                    }
+                    taken += 1;
+                    constraints.push(RuleConstraint {
+                        id: constraint,
+                        operation,
+                        left: decoder.term(a),
+                        right: decoder.term(b),
+                    });
                 }
-                taken += 1;
-                constraints.push(ContentConstraint {
-                    id: constraint,
-                    container: decoder.term(container),
-                    needle: decoder.term(needle),
-                });
             }
         }
     }
@@ -729,7 +751,7 @@ fn decode(facts: &FactArchive, revision: Id, names: &Names<'_>) -> RuleLine {
 /// firing) decide them. Scratch sets live for this call only.
 fn engine_refusals(line: &RuleLine) -> Vec<String> {
     let mut causes = Vec::new();
-    let bound = line.bound_terms();
+    let mut bound = line.bound_terms();
     let label = |term: usize| line.terms[term].label.clone();
     // One slot per term, plus an equality helper per same-term matches clause.
     let helpers = line
@@ -743,7 +765,13 @@ fn engine_refusals(line: &RuleLine) -> Vec<String> {
         );
     }
     for constraint in &line.constraints {
-        for term in [constraint.container, constraint.needle] {
+        let operands = [constraint.left, constraint.right];
+        let required = if constraint.operation == rule::CLOCK_ELAPSED {
+            &operands[..1]
+        } else {
+            &operands[..]
+        };
+        for &term in required {
             if !bound.contains(&term) {
                 causes.push(format!(
                     "constraint {} reads {}, which no match or literal binds: the engine refuses it when selected",
@@ -753,6 +781,12 @@ fn engine_refusals(line: &RuleLine) -> Vec<String> {
             }
         }
     }
+    bound.extend(
+        line.constraints
+            .iter()
+            .filter(|c| c.operation == rule::CLOCK_ELAPSED)
+            .map(|c| c.right),
+    );
     let constructed = line.constructed_terms();
     for &term in &constructed {
         if bound.contains(&term) {

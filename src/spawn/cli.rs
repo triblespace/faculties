@@ -109,6 +109,9 @@ enum Command {
         /// else claude).
         #[arg(long)]
         provider: Option<String>,
+        /// Return after one turn and keep the declaration available for its next slot.
+        #[arg(long)]
+        scheduled: bool,
         /// The effort its contexts ask for, on the declaration.
         #[arg(long)]
         effort: Option<String>,
@@ -831,14 +834,22 @@ fn read_brief(source: &str) -> Result<String> {
 }
 
 pub fn run() -> Result<()> {
-    let arguments: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    run_from(std::env::args_os())
+}
+
+pub fn run_from<I, T>(args: I) -> Result<()>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString>,
+{
+    let arguments: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
     if arguments
         .get(1)
         .is_some_and(|word| word == "delivery-adapter")
     {
         return run_delivery_adapter(&arguments[2..]);
     }
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(arguments);
     let Some(command) = cli.command else {
         Cli::command().print_help()?;
         println!();
@@ -990,6 +1001,7 @@ pub fn run() -> Result<()> {
                 provider,
                 effort,
                 relative_workdir,
+                scheduled,
                 cover,
                 window,
                 slot,
@@ -1009,6 +1021,8 @@ pub fn run() -> Result<()> {
                         model_label,
                         reason: why,
                         launch: super::LaunchWish {
+                            addressed_only: false,
+                            scheduled,
                             provider: provider.as_deref().map(Provider::parse).transpose()?,
                             effort,
                             relative_workdir,

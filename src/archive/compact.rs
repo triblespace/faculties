@@ -92,7 +92,7 @@ fn record(
     reader: &PileSnapshot,
     block: Id,
     text_max: usize,
-    reading: Reading<'_>,
+    visibility: Guard,
 ) -> Result<Option<String>> {
     let time = find!(
         value: (i128, i128),
@@ -102,7 +102,7 @@ fn record(
     .map(|(lower, _)| utc(lower))
     .unwrap_or_else(|| "untimed".to_owned());
     let mut out = format!("{block:X} {time}\n");
-    match guard(facts, reader, block, reading)? {
+    match visibility {
         Guard::Withhold(line) => {
             writeln!(out, "{line}")?;
             return Ok(Some(out));
@@ -221,6 +221,9 @@ pub(super) fn compact_thread(
 ) -> Result<Compact> {
     // Long text keeps a quarter of the room, so one message never fills it.
     let text_max = (budget / 4).max(256);
+    // Thousands of wake calls and results can form one uninterrupted turn.
+    // Find affected nodes once, then recover the exact notice only where needed.
+    let stopped = classifier_stopped(facts);
     let mut parents = BTreeMap::<Id, BTreeSet<Id>>::new();
     let mut rendered = BTreeMap::<Id, String>::new();
     let mut used = 0;
@@ -232,7 +235,12 @@ pub(super) fn compact_thread(
             if parents.contains_key(&block) {
                 continue;
             }
-            let record = record(facts, reader, block, text_max, reading)?;
+            let visibility = if stopped.contains(&block) {
+                guard(facts, reader, block, reading)?
+            } else {
+                Guard::Clear
+            };
+            let record = record(facts, reader, block, text_max, visibility)?;
             let size = record.as_ref().map_or(0, |record| record.len() + 4);
             if used + size > budget {
                 break 'walk;

@@ -18,7 +18,11 @@
 //! One context of a zooid at a time: a slot that comes due while a context
 //! runs stays pending, and a later slot supersedes it. Of a zooid's
 //! occurrences that no run names, only the newest is pending; every older one
-//! is superseded. Both are read, never written, so a reader on any host sees
+//! is superseded. A scheduled declaration takes an ordinary initial turn
+//! and returns. Its later occurrences can then start new one-turn runs
+//! without a new declaration. Set the `scheduled` field on `zooid_spawn` or pass
+//! `--scheduled` to `zooid spawn` for Claude or Codex (including an auto choice of either).
+//! The disposition and supersession are read, never written, so a reader on any host sees
 //! the same disposition from the same facts.
 
 use std::collections::BTreeSet;

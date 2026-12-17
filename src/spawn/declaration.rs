@@ -43,7 +43,7 @@ use crate::relations::Relations;
 use crate::schemas::archive::archive as archive_attrs;
 use crate::schemas::spawn::{
     spawn as attrs, DEFAULT_SCOPE_ID, KIND_DECLARATION, KIND_OCCURRENCE, KIND_RUN, KIND_SPAWN,
-    PLACE_ANY_HOST, PLACE_AT_REST, TAG_DESPAWN,
+    PLACE_ANY_HOST, PLACE_AT_REST, TAG_ADDRESSED_ONLY, TAG_DESPAWN, TAG_SCHEDULED,
 };
 use crate::storage::{FactArchive, Storage};
 use std::path::PathBuf;
@@ -121,6 +121,8 @@ pub fn declaration_fragment(declaration: &DeclarationFacts) -> (Fragment, Id) {
     let handle = |text: &Option<String>| text.as_deref().map(super::text_handle);
     let core = entity! { _ @
         metadata::tag: KIND_DECLARATION,
+        metadata::tag?: launch.addressed_only.then_some(TAG_ADDRESSED_ONLY),
+        metadata::tag?: launch.scheduled.then_some(TAG_SCHEDULED),
         attrs::zooid: declaration.zooid,
         attrs::host?: declaration.place.host(),
         attrs::place?: declaration.place.open(),
@@ -238,6 +240,8 @@ pub struct Declaration {
     pub provider: Vec<String>,
     pub effort: Vec<String>,
     pub relative_workdir: Vec<String>,
+    pub scheduled: bool,
+    pub addressed_only: bool,
     /// The cover share and context window it asks for (from 2026-12-12;
     /// older declarations ask none).
     pub cover_percent: Vec<f64>,
@@ -300,6 +304,8 @@ impl Declaration {
             && self.provider == one(&launch.provider.map(|p| p.name().to_owned()))
             && self.effort == one(&launch.effort)
             && self.relative_workdir == one(&launch.relative_workdir)
+            && self.scheduled == launch.scheduled
+            && self.addressed_only == launch.addressed_only
             && self
                 .cover_percent
                 .iter()
@@ -347,6 +353,8 @@ impl Declaration {
             }
         };
         Ok(LaunchWish {
+            scheduled: self.scheduled,
+            addressed_only: self.addressed_only,
             provider: one("providers", &self.provider)?
                 .map(|name| Provider::parse(&name))
                 .transpose()?,
@@ -375,7 +383,7 @@ impl Declaration {
 }
 
 pub(super) fn declaration_view<R: BlobStoreGet + ?Sized>(
-    facts: &FactArchive,
+    facts: &impl TriblePattern,
     reader: &R,
     id: Id,
 ) -> Declaration {
@@ -386,6 +394,8 @@ pub(super) fn declaration_view<R: BlobStoreGet + ?Sized>(
             .collect()
     };
     Declaration {
+        addressed_only: exists!(pattern!(facts, [{ id @ metadata::tag: TAG_ADDRESSED_ONLY }])),
+        scheduled: exists!(pattern!(facts, [{ id @ metadata::tag: TAG_SCHEDULED }])),
         id,
         zooid: find!(id_: Id, pattern!(facts, [{ id @ attrs::zooid: ?id_ }])).collect(),
         host: find!(host: HostKey, pattern!(facts, [{ id @ attrs::host: ?host }])).collect(),
@@ -440,7 +450,7 @@ pub struct Declared {
 }
 
 pub(super) fn declared_view<R: BlobStoreGet + ?Sized>(
-    facts: &FactArchive,
+    facts: &impl TriblePattern,
     reader: &R,
     zooid: Id,
 ) -> Declared {
@@ -503,6 +513,9 @@ impl Declared {
                 if !values.is_empty() {
                     writeln!(out, "  asks {what}: {}", join(values)).unwrap();
                 }
+            }
+            if head.scheduled {
+                writeln!(out, "  scheduled: one turn per run").unwrap();
             }
             if !head.cover_percent.is_empty() {
                 let percents: Vec<String> = head
@@ -947,6 +960,25 @@ pub struct DeclareWish {
     pub cover: super::CoverWish,
 }
 
+impl DeclareWish {
+    fn check_scheduled(&self) -> Result<()> {
+        if self.launch.scheduled {
+            if self.model_spec.is_some() {
+                bail!("scheduled runs require a hosted provider, not an embedded model");
+            }
+            if self.launch.provider.is_some_and(|provider| {
+                !matches!(
+                    provider,
+                    Provider::Claude | Provider::Codex | Provider::Auto
+                )
+            }) {
+                bail!("scheduled runs require claude, codex or auto");
+            }
+        }
+        Ok(())
+    }
+}
+
 /// How a declaration asks its contexts to start where a provider harness
 /// starts them: the provider (`auto` included), the effort, and a portable
 /// relative working directory, a relative path the realising host resolves under its own
@@ -956,6 +988,9 @@ pub struct DeclareWish {
 /// The host supplies the login, the executable and its own policy.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LaunchWish {
+    /// A hosted context returns after one turn and leaves the declaration standing.
+    pub scheduled: bool,
+    pub addressed_only: bool,
     pub provider: Option<Provider>,
     pub effort: Option<String>,
     pub relative_workdir: Option<String>,
@@ -964,7 +999,11 @@ pub struct LaunchWish {
 impl LaunchWish {
     /// Asks nothing.
     pub fn is_empty(&self) -> bool {
-        self.provider.is_none() && self.effort.is_none() && self.relative_workdir.is_none()
+        !self.scheduled
+            && !self.addressed_only
+            && self.provider.is_none()
+            && self.effort.is_none()
+            && self.relative_workdir.is_none()
     }
 
     /// The same wish, its effort trimmed and its relative working directory normalised, or
@@ -975,6 +1014,8 @@ impl LaunchWish {
             other => other.map(str::to_owned),
         };
         Ok(LaunchWish {
+            scheduled: self.scheduled,
+            addressed_only: self.addressed_only,
             provider: self.provider,
             effort,
             relative_workdir: self
@@ -1042,6 +1083,7 @@ impl Spawn {
         wish: &DeclareWish,
         author: Id,
     ) -> Result<Declaring> {
+        wish.check_scheduled()?;
         if place == Place::Rest && (wish.model_spec.is_some() || wish.model_label.is_some()) {
             bail!("a zooid at rest binds no model");
         }
@@ -1198,7 +1240,7 @@ impl Spawn {
     /// The declaration that places `zooid` on this host, when its one
     /// standing declaration does: what a run that declares nothing itself
     /// (a next context) realises.
-    pub(super) fn standing_here(&self, zooid: Id) -> Result<Option<Id>> {
+    pub(super) fn standing_here(&self, zooid: Id) -> Result<Option<(Id, bool)>> {
         let host = self.local_host()?;
         let declared = observe_scope(
             self.storage(),
@@ -1208,7 +1250,7 @@ impl Spawn {
         )?;
         Ok(match declared.heads.as_slice() {
             [head] if matches!(head.single_place(), Ok(Place::Host(own)) if own == host) => {
-                Some(head.id)
+                Some((head.id, head.scheduled))
             }
             _ => None,
         })
@@ -1654,6 +1696,7 @@ impl Spawn {
         if let Some(seam) = AFTER_PERSONA_READ.with(|seam| seam.borrow_mut().take()) {
             seam();
         }
+        request.declare.check_scheduled()?;
         let (place, host_label) = self.resolve_place(request.place)?;
         if place == Place::Rest {
             bail!("spawning places a zooid somewhere; `zooid despawn` puts one at rest");
@@ -2014,6 +2057,12 @@ impl Spawn {
             (None, None, Some(name)) => Provider::parse(&name)?,
             (None, None, None) => Provider::Claude,
         };
+        let (provider, account) = if launch.addressed_only && provider == Provider::Auto {
+            let choice = self.demand_offer(&view, head.id)?;
+            (choice.provider, choice.account)
+        } else {
+            (provider, None)
+        };
         let mut declared_cover = head.cover()?;
         // A host overriding the declared provider needs its own capacity.
         // An explicit cover on this realisation still takes precedence.
@@ -2071,7 +2120,7 @@ impl Spawn {
                     first_only: request.first_only && occurrence.is_none(),
                     occurrence: occurrence.map(|o| o.id),
                     provider_switch: None,
-                    account: None,
+                    account,
                 },
             },
             goal,
@@ -2942,4 +2991,15 @@ mod tests {
             Ok(PlaceWish::At(Place::Host(host))) if host == f.host
         ));
     }
+}
+
+#[cfg(test)]
+thread_local! { static INTERRUPT_DEMAND: std::cell::Cell<bool> = const {std::cell::Cell::new(false)}; }
+#[cfg(test)]
+pub(crate) fn interrupt_next_demand() {
+    INTERRUPT_DEMAND.with(|s| s.set(true));
+}
+#[cfg(test)]
+pub(super) fn interrupt_demand_publication() -> bool {
+    INTERRUPT_DEMAND.with(|s| s.replace(false))
 }

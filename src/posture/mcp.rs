@@ -1,11 +1,11 @@
 //! Finite native Posture tools. Pile/key configuration is trusted launcher
 //! state; caller-supplied names and prose never cause host path/stdin access.
 //! Only the two explicit semantic tools may load a local embedding model.
-use super::{presentation, DocumentInput, ListOptions, Posture as Operations, TextInput};
-use crate::mcp::{decode_arguments, invalid_arguments, Faculty, Tool};
+use super::{DocumentInput, ListOptions, Posture as Operations, TextInput, presentation};
+use crate::mcp::{Faculty, Tool, decode_arguments, invalid_arguments};
 use crate::out::Out;
 use anybytes::Bytes;
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use serde::Deserialize;
 use std::path::PathBuf;
 use triblespace::prelude::Id;
@@ -27,6 +27,11 @@ impl Posture {
 }
 
 const TOOLS: &[Tool] = &[
+    Tool {
+        name: "posture_git",
+        description: "Audit a git revision range in an explicit repository on the MCP server's host against a channel's protected-term vocabulary, record one complete scan, and report whether the range is clean or blocked (unresolved findings or missing vocabulary). Repo is an absolute path on the host the MCP server runs on (read with the server process's permissions, which are a capability, not authority: pass only a repository the user or task authorizes, and workspace selection authorizes none). Arbitrary git flags in revisions are rejected.",
+        input_schema: r#"{"type":"object","properties":{"repo":{"type":"string","minLength":1,"description":"Absolute path to the invoking git repository on the MCP server's host."},"revisions":{"type":"array","minItems":1,"items":{"type":"string","minLength":1},"description":"Git revision range arguments (for example [\"<base>..<head>\"] or [\"<head>\", \"--not\", \"--remotes=origin\"])."},"channel":{"type":"string","minLength":1,"description":"Destination channel vocabulary to audit against (for example \"github-public\")."}},"required":["repo","revisions","channel"],"additionalProperties":false}"#,
+    },
     Tool {
         name: "posture_scan",
         description: "Inspect document bytes for deterministic disclosure candidates and record one complete scan, unless dry_run. Each document's bytes come from exactly one of a Files file_id or an absolute path on the host the MCP server runs on (read with the server process's permissions, which are a capability, not authority: pass only paths the user or task authorizes, and workspace selection authorizes none). Names are literal evidence/type hints, never opened. No model is loaded. Unsupported content and parse failures remain explicit; no clean-bill-of-health claim.",
@@ -80,6 +85,13 @@ struct Document {
     name: String,
     file_id: Option<String>,
     path: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Git {
+    repo: String,
+    revisions: Vec<String>,
+    channel: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -162,6 +174,31 @@ impl Faculty for Posture {
     }
     fn call(&self, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()> {
         match name {
+            "posture_git" => {
+                let args: Git = decode_arguments(arguments)?;
+                super::validate_channel(&args.channel).map_err(invalid_arguments)?;
+                super::validate_git_revisions(&args.revisions).map_err(invalid_arguments)?;
+                if args.repo.trim().is_empty() || args.repo.contains('\0') {
+                    return Err(invalid_arguments(
+                        "repo path cannot be empty or contain NUL bytes",
+                    ));
+                }
+                let repo = PathBuf::from(&args.repo);
+                if !repo.is_absolute() {
+                    return Err(invalid_arguments(format!(
+                        "repo {:?} must be an absolute path on the MCP server's host",
+                        args.repo
+                    )));
+                }
+                let report = self.operations.git(&repo, &args.revisions, &args.channel)?;
+                presentation::git(&report, out)?;
+                if report.blocked() {
+                    bail!(
+                        "Posture audit blocks this range: unresolved findings or missing lexical vocabulary"
+                    );
+                }
+                Ok(())
+            }
             "posture_scan" => {
                 let args: Scan = decode_arguments(arguments)?;
                 super::validate_documents(

@@ -225,12 +225,61 @@ impl GitReport {
         )
     }
 }
+/// Running Erlkönig owner endpoint for owner-routed git hooks
+/// (`erlkonig call posture_git`, goal `70d275a1`: zero direct pile opens).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OwnerHookConfig {
+    /// Path or command name of the `erlkonig` binary (for example
+    /// `/home/liora/.local/bin/erlkonig` or `erlkonig`).
+    pub erlkonig: PathBuf,
+    /// Absolute path to the owner's `--data-dir` (holding `mcp.token`).
+    pub data_dir: PathBuf,
+    /// Owner HTTP base URL (for example `http://127.0.0.1:41773/`).
+    pub url: String,
+    /// Owner workspace label or exact 32-hex revision ID (for example `private`).
+    pub workspace: String,
+}
+
+impl OwnerHookConfig {
+    pub fn validate(&self) -> Result<()> {
+        let check_line = |label: &str, value: &str| -> Result<()> {
+            if value.trim().is_empty() {
+                bail!("owner hook {label} cannot be empty");
+            }
+            if value.contains('\0') || value.contains('\n') || value.contains('\r') {
+                bail!("owner hook {label} cannot contain NUL or newline bytes");
+            }
+            Ok(())
+        };
+        let erlkonig = self
+            .erlkonig
+            .to_str()
+            .ok_or_else(|| anyhow!("owner hook erlkonig path must be valid UTF-8"))?;
+        check_line("erlkonig binary", erlkonig)?;
+        let data_dir = self
+            .data_dir
+            .to_str()
+            .ok_or_else(|| anyhow!("owner hook data_dir must be valid UTF-8"))?;
+        check_line("data_dir", data_dir)?;
+        if !self.data_dir.is_absolute() {
+            bail!(
+                "owner hook data_dir {:?} must be an absolute path",
+                self.data_dir
+            );
+        }
+        check_line("url", &self.url)?;
+        check_line("workspace", &self.workspace)?;
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub struct HookReport {
     pub installed: Vec<PathBuf>,
     pub channel: String,
     pub remote_match: Option<String>,
     pub pile: PathBuf,
+    pub owner: Option<OwnerHookConfig>,
     pub pre_push: bool,
     pub post_commit: bool,
 }
@@ -435,9 +484,7 @@ impl Posture {
     /// Audits an explicit local Git repository and publishes its complete scan
     /// before returning. A blocked report is data, never process::exit.
     pub fn git(&self, repo: &Path, revisions: &[String], channel: &str) -> Result<GitReport> {
-        if revisions.is_empty() {
-            bail!("Git audit requires at least one revision");
-        }
+        validate_git_revisions(revisions)?;
         self.with_operation(|storage| cmd_git(storage, revisions, channel, repo))
     }
     /// Explicit host operation; may query GitHub visibility through gh.
@@ -461,18 +508,52 @@ impl Posture {
         pre_push: bool,
         post_commit: bool,
     ) -> Result<HookReport> {
-        self.with_operation(|storage| {
-            install_hooks(
-                storage,
-                repo,
+        install_hooks_for_target(
+            repo,
+            HookTarget::Standalone {
                 executable,
-                channel,
-                remote_match,
-                pre_push,
-                post_commit,
-            )
-        })
+                pile: self.storage.path(),
+                key: self.storage.key_path(),
+            },
+            channel,
+            remote_match,
+            pre_push,
+            post_commit,
+        )
     }
+    /// Install git hooks that route `posture_git` through a running Erlkönig
+    /// owner (`erlkonig call posture_git`) without opening the pile directly.
+    pub fn install_owner_hooks(
+        &self,
+        repo: &Path,
+        owner: &OwnerHookConfig,
+        channel: &str,
+        remote_match: Option<&str>,
+        pre_push: bool,
+        post_commit: bool,
+    ) -> Result<HookReport> {
+        install_owner_hooks(repo, owner, channel, remote_match, pre_push, post_commit)
+    }
+}
+
+/// Install git hooks that route audits through a running Erlkönig owner
+/// (`erlkonig call posture_git`, goal `70d275a1`), opening no pile.
+pub fn install_owner_hooks(
+    repo: &Path,
+    owner: &OwnerHookConfig,
+    channel: &str,
+    remote_match: Option<&str>,
+    pre_push: bool,
+    post_commit: bool,
+) -> Result<HookReport> {
+    install_hooks_for_target(
+        repo,
+        HookTarget::Owner(owner),
+        channel,
+        remote_match,
+        pre_push,
+        post_commit,
+    )
 }
 
 pub fn validate_documents<'a>(label: &str, names: impl IntoIterator<Item = &'a str>) -> Result<()> {
@@ -511,6 +592,40 @@ pub fn validate_vocab(term: &str, channel: &str) -> Result<()> {
 }
 pub fn validate_channel(channel: &str) -> Result<()> {
     canonical_channel(channel)?;
+    Ok(())
+}
+pub fn validate_git_revisions(revisions: &[String]) -> Result<()> {
+    if revisions.is_empty() {
+        bail!("Git audit requires at least one revision");
+    }
+    for rev in revisions {
+        if rev.trim().is_empty() {
+            bail!("revision argument cannot be empty");
+        }
+        if rev.contains('\0') {
+            bail!("revision argument cannot contain NUL bytes");
+        }
+        if rev.starts_with("--channel") || rev.starts_with("--repo") {
+            bail!(
+                "{rev} was read as a revision, not an option; put --channel/--repo before the revisions"
+            );
+        }
+        if let Some(flag) = rev.strip_prefix('-') {
+            let allowed = matches!(
+                rev.as_str(),
+                "--not" | "--remotes" | "--branches" | "--tags" | "--all"
+            ) || rev
+                .strip_prefix("--remotes=")
+                .or_else(|| rev.strip_prefix("--branches="))
+                .or_else(|| rev.strip_prefix("--tags="))
+                .is_some_and(|value| !value.is_empty());
+            if !allowed {
+                bail!(
+                    "unsupported git flag '-{flag}' in revision list; pass revision expressions and --not/--remotes/--branches/--tags/--all only"
+                );
+            }
+        }
+    }
     Ok(())
 }
 pub fn validate_exemplar(text: &str, channel: &str) -> Result<()> {
@@ -4113,7 +4228,9 @@ fn write_term_state(
         .map(|register| register.heads)
         .unwrap_or_default();
     if !protected && heads.is_empty() {
-        bail!("{term_text:?} has never been protected on channel {channel_name:?}; nothing to release");
+        bail!(
+            "{term_text:?} has never been protected on channel {channel_name:?}; nothing to release"
+        );
     }
     let receipt = |member: Id, published: bool, superseded: usize| PolicyReceipt {
         channel_id,
@@ -5081,6 +5198,20 @@ fn cmd_git(
 ///
 /// Both are installed by default because they are two halves of one habit;
 /// `--pre-push` or `--post-commit` installs just that one.
+enum HookTarget<'a> {
+    Standalone {
+        executable: &'a Path,
+        pile: &'a Path,
+        key: Option<&'a Path>,
+    },
+    Owner(&'a OwnerHookConfig),
+}
+
+fn sh_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
 fn install_hooks(
     storage: PostureStorage<'_>,
     repo: &Path,
@@ -5090,6 +5221,37 @@ fn install_hooks(
     pre_push: bool,
     post_commit: bool,
 ) -> Result<HookReport> {
+    install_hooks_for_target(
+        repo,
+        HookTarget::Standalone {
+            executable,
+            pile: storage.storage.path(),
+            key: storage.storage.key_path(),
+        },
+        channel,
+        remote_match,
+        pre_push,
+        post_commit,
+    )
+}
+
+fn install_hooks_for_target(
+    repo: &Path,
+    target: HookTarget<'_>,
+    channel: &str,
+    remote_match: Option<&str>,
+    pre_push: bool,
+    post_commit: bool,
+) -> Result<HookReport> {
+    validate_channel(channel)?;
+    if let Some(m) = remote_match {
+        if m.contains('\0') || m.contains('\n') || m.contains('\r') {
+            bail!("remote_match cannot contain NUL or newline bytes");
+        }
+    }
+    if let HookTarget::Owner(owner) = target {
+        owner.validate()?;
+    }
     // Neither flag means "set this repo up", which is both. Naming one is a
     // deliberate restriction, never an accidental one.
     let (want_pre_push, want_post_commit) = match (pre_push, post_commit) {
@@ -5117,15 +5279,69 @@ fn install_hooks(
     let hooks = git_dir.join("hooks");
     std::fs::create_dir_all(&hooks).map_err(|e| anyhow!("create {}: {e}", hooks.display()))?;
 
-    let exe = executable.display().to_string();
-    let pile = storage.storage.path().display().to_string();
-    let key = storage
-        .storage
-        .key_path()
-        .map(Path::display)
-        .map(|path| path.to_string())
-        .unwrap_or_default();
+    let (pre_push_script, post_commit_script, pile_out, owner_out) = match target {
+        HookTarget::Standalone {
+            executable,
+            pile,
+            key,
+        } => {
+            let exe = executable.display().to_string();
+            let pile_str = pile.display().to_string();
+            let key_str = key
+                .map(Path::display)
+                .map(|path| path.to_string())
+                .unwrap_or_default();
+            let (pre, post) = render_standalone_hooks(
+                &exe,
+                &pile_str,
+                &key_str,
+                channel,
+                remote_match.unwrap_or(""),
+            );
+            (pre, post, pile.to_owned(), None)
+        }
+        HookTarget::Owner(owner) => {
+            let (pre, post) = render_owner_hooks(owner, channel, remote_match.unwrap_or(""));
+            (pre, post, PathBuf::new(), Some(owner.clone()))
+        }
+    };
 
+    let mut wanted = Vec::new();
+    if want_pre_push {
+        wanted.push(("pre-push", &pre_push_script));
+    }
+    if want_post_commit {
+        wanted.push(("post-commit", &post_commit_script));
+    }
+
+    // Refuse the whole install before writing ANY of it. Half-installing and
+    // then erroring would leave a repo whose hooks disagree about which
+    // moments are audited, which is worse than the clean refusal.
+    for (name, _) in &wanted {
+        refuse_foreign_hook(&hooks, name)?;
+    }
+    let installed = wanted
+        .into_iter()
+        .map(|(name, script)| write_hook(&hooks, name, script))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(HookReport {
+        installed,
+        channel: channel.to_owned(),
+        remote_match: remote_match.map(str::to_owned),
+        pile: pile_out,
+        owner: owner_out,
+        pre_push: want_pre_push,
+        post_commit: want_post_commit,
+    })
+}
+
+fn render_standalone_hooks(
+    exe: &str,
+    pile: &str,
+    key: &str,
+    channel: &str,
+    remote_match: &str,
+) -> (String, String) {
     // Shared by both hooks so they cannot drift apart on the one thing that
     // matters most: what happens when the tooling is missing. `verdict` is the
     // word for what this particular hook does about it, because the pre-push
@@ -5232,7 +5448,7 @@ exit $status
         pile = pile,
         key = key,
         channel = channel,
-        remote_match = remote_match.unwrap_or(""),
+        remote_match = remote_match,
         missing = missing_tooling(
             "Refusing the push rather than passing an unchecked one.",
             "1"
@@ -5344,33 +5560,219 @@ exit 0
             "0"
         ),
     );
+    (pre_push_script, post_commit_script)
+}
 
-    let mut wanted = Vec::new();
-    if want_pre_push {
-        wanted.push(("pre-push", &pre_push_script));
-    }
-    if want_post_commit {
-        wanted.push(("post-commit", &post_commit_script));
-    }
+fn render_owner_hooks(
+    owner: &OwnerHookConfig,
+    channel: &str,
+    remote_match: &str,
+) -> (String, String) {
+    let erlkonig_q = sh_single_quote(&owner.erlkonig.display().to_string());
+    let data_dir_q = sh_single_quote(&owner.data_dir.display().to_string());
+    let url_q = sh_single_quote(&owner.url);
+    let workspace_q = sh_single_quote(&owner.workspace);
+    let channel_q = sh_single_quote(channel);
+    let remote_match_q = sh_single_quote(remote_match);
 
-    // Refuse the whole install before writing ANY of it. Half-installing and
-    // then erroring would leave a repo whose hooks disagree about which
-    // moments are audited, which is worse than the clean refusal.
-    for (name, _) in &wanted {
-        refuse_foreign_hook(&hooks, name)?;
-    }
-    let installed = wanted
-        .into_iter()
-        .map(|(name, script)| write_hook(&hooks, name, script))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(HookReport {
-        installed,
-        channel: channel.to_owned(),
-        remote_match: remote_match.map(str::to_owned),
-        pile: storage.storage.path().to_owned(),
-        pre_push: want_pre_push,
-        post_commit: want_post_commit,
-    })
+    let missing_owner = |verdict: &str, on_missing_exit: &str| {
+        format!(
+            r#"# Fail LEGIBLY when the owner CLI or data directory is absent.
+case "$ERLKONIG" in
+    */*)
+        if [ ! -x "$ERLKONIG" ]; then
+            echo "posture: hook installed but erlkonig is missing at:" >&2
+            echo "           $ERLKONIG" >&2
+            echo "         Rebuild it, or remove this hook with:" >&2
+            echo "           rm \"$0\"" >&2
+            echo "         {verdict}" >&2
+            exit {on_missing_exit}
+        fi
+        ;;
+    *)
+        if ! command -v "$ERLKONIG" >/dev/null 2>&1; then
+            echo "posture: hook installed but erlkonig is not on PATH:" >&2
+            echo "           $ERLKONIG" >&2
+            echo "         {verdict}" >&2
+            exit {on_missing_exit}
+        fi
+        ;;
+esac
+if [ ! -d "$ERLKONIG_DATA_DIR" ]; then
+    echo "posture: hook installed but the owner data directory is missing at:" >&2
+    echo "           $ERLKONIG_DATA_DIR" >&2
+    echo "         {verdict}" >&2
+    exit {on_missing_exit}
+fi"#
+        )
+    };
+
+    let json_helper = r#"json_str() {
+    printf '%s' "$1" | awk 'BEGIN{ORS=""} {gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); gsub(/\t/, "\\t"); gsub(/\r/, "\\r"); if(NR>1) printf "\\n"; printf "%s", $0}'
+}
+REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || { cd "$(git rev-parse --git-dir)" && pwd; })"#;
+
+    let pre_push_script = format!(
+        r#"#!/bin/sh
+# Installed by `posture hook`. Audits what is about to cross into a channel
+# through the running Erlkonig owner (`erlkonig call posture_git`, zero pile opens).
+# Bypass with --no-verify, but read what it says first.
+set -e
+ERLKONIG={erlkonig_q}
+ERLKONIG_DATA_DIR={data_dir_q}
+ERLKONIG_URL={url_q}
+ERLKONIG_WORKSPACE={workspace_q}
+CHANNEL={channel_q}
+ZERO=0000000000000000000000000000000000000000
+REMOTE_MATCH={remote_match_q}
+
+if [ -n "$REMOTE_MATCH" ]; then
+    case "$2$1" in
+        *"$REMOTE_MATCH"*) : ;;
+        *)
+            echo "posture: remote '$1' does not match '$REMOTE_MATCH' for channel '$CHANNEL' — not audited."
+            exit 0
+            ;;
+    esac
+fi
+
+{missing}
+
+{json_helper}
+
+status=0
+if git remote | grep -qx -- "$1"; then
+    already_there="--remotes=$1"
+else
+    already_there="--remotes"
+fi
+
+while read -r _local_ref local_sha _remote_ref remote_sha; do
+    [ "$local_sha" = "$ZERO" ] && continue          # branch deletion
+    if [ "$remote_sha" = "$ZERO" ]; then
+        revisions_json=$(printf '["%s","--not","%s"]' "$(json_str "$local_sha")" "$(json_str "$already_there")")
+    else
+        revisions_json=$(printf '["%s..%s"]' "$(json_str "$remote_sha")" "$(json_str "$local_sha")")
+    fi
+    payload=$(printf '{{"repo":"%s","channel":"%s","revisions":%s}}\n' \
+        "$(json_str "$REPO_ROOT")" "$(json_str "$CHANNEL")" "$revisions_json")
+    printf '%s\n' "$payload" | "$ERLKONIG" call posture_git \
+        --data-dir "$ERLKONIG_DATA_DIR" \
+        --url "$ERLKONIG_URL" \
+        --workspace "$ERLKONIG_WORKSPACE" \
+        --json - || status=1
+done
+
+if [ "$status" != 0 ]; then
+    echo ""
+    echo "posture: refusing the push. Fix, or re-run with --no-verify if these are"
+    echo "         genuinely fine for the '$CHANNEL' channel."
+fi
+exit $status
+"#,
+        erlkonig_q = erlkonig_q,
+        data_dir_q = data_dir_q,
+        url_q = url_q,
+        workspace_q = workspace_q,
+        channel_q = channel_q,
+        remote_match_q = remote_match_q,
+        missing = missing_owner(
+            "Refusing the push rather than passing an unchecked one.",
+            "1"
+        ),
+        json_helper = json_helper,
+    );
+
+    let post_commit_script = format!(
+        r#"#!/bin/sh
+# Installed by `posture hook`. Audits the commit that just happened through
+# the running Erlkonig owner (`erlkonig call posture_git`, zero pile opens),
+# so a leak is news while `git commit --amend` is still the whole remedy.
+#
+# ADVISORY. It never fails a commit — the commit already exists, so a non-zero
+# exit would change nothing git does and would only train you to ignore it.
+# The gate that actually refuses is the pre-push hook.
+#
+# It does NOT consult a remote-match: a commit has no destination yet, so it
+# always audits against '{channel}'. Erring toward telling you is the right
+# error for something that cannot block.
+ERLKONIG={erlkonig_q}
+ERLKONIG_DATA_DIR={data_dir_q}
+ERLKONIG_URL={url_q}
+ERLKONIG_WORKSPACE={workspace_q}
+CHANNEL={channel_q}
+
+{missing}
+
+{json_helper}
+
+GIT_DIR_PATH=$(git rev-parse --git-dir)
+LOG="$GIT_DIR_PATH/posture-post-commit.log"
+LOCK="$GIT_DIR_PATH/posture-post-commit.lock"
+
+if git rev-parse --verify --quiet HEAD^1 >/dev/null 2>&1; then
+    revisions_json='["HEAD","--not","HEAD^@"]'
+else
+    revisions_json='["HEAD"]'
+fi
+head_sha=$(git rev-parse HEAD)
+
+if ! mkdir "$LOCK" 2>/dev/null; then
+    echo "posture: an audit of an earlier commit is still running, so $(git rev-parse --short HEAD) was NOT checked."
+    echo "         Re-run it yourself with:  posture git HEAD --not HEAD^@ --channel $CHANNEL"
+    echo "         (or remove a stale lock:  rmdir \"$LOCK\")"
+    exit 0
+fi
+
+payload=$(printf '{{"repo":"%s","channel":"%s","revisions":%s}}\n' \
+    "$(json_str "$REPO_ROOT")" "$(json_str "$CHANNEL")" "$revisions_json")
+
+{{
+    report=$(printf '%s\n' "$payload" | "$ERLKONIG" call posture_git \
+        --data-dir "$ERLKONIG_DATA_DIR" \
+        --url "$ERLKONIG_URL" \
+        --workspace "$ERLKONIG_WORKSPACE" \
+        --json - 2>&1)
+    found=$?
+    rmdir "$LOCK" 2>/dev/null
+
+    if [ "$found" = 0 ]; then
+        echo ""
+        echo "posture: nothing flagged in $(git rev-parse --short "$head_sha" 2>/dev/null) for '$CHANNEL' (narrow by"
+        echo "         construction — \`posture git HEAD --not HEAD^@\` prints what it did not check)."
+        exit 0
+    fi
+
+    echo ""
+    echo "posture: COMMIT $(git rev-parse --short "$head_sha" 2>/dev/null) carries something the '$CHANNEL' channel protects."
+    echo ""
+    printf '%s\n' "$report" | sed 's/^/  /'
+    echo ""
+    echo "  It is not pushed yet, so the whole remedy is still cheap:"
+    echo "    git commit --amend        (fix the content, keep the commit)"
+    echo "  or, if the material is genuinely fine for this channel:"
+    echo "    decisions propose \"<what this is>\" --context \"<why it is fine>\" --about <finding id>"
+    echo "    decisions resolve <decision> \"<the reasoning>\" --result benign"
+    echo ""
+    echo "  Nothing is blocked. The pre-push hook is what will refuse."
+}} 2>&1 | tee -a "$LOG" &
+
+# Advisory to the end: never non-zero, and never a wait.
+exit 0
+"#,
+        channel = channel,
+        erlkonig_q = erlkonig_q,
+        data_dir_q = data_dir_q,
+        url_q = url_q,
+        workspace_q = workspace_q,
+        channel_q = channel_q,
+        missing = missing_owner(
+            "Reporting nothing rather than pretending this commit was checked.",
+            "0"
+        ),
+        json_helper = json_helper,
+    );
+    (pre_push_script, post_commit_script)
 }
 
 /// Never clobber someone else's hook silently — that would be a destructive

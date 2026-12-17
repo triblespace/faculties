@@ -482,6 +482,7 @@ pub mod attrs {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum Language {
     Rust,
+    Lean,
     Toml,
     Markdown,
     Shell,
@@ -493,6 +494,7 @@ impl Language {
     pub fn name(self) -> &'static str {
         match self {
             Self::Rust => "rust",
+            Self::Lean => "lean",
             Self::Toml => "toml",
             Self::Markdown => "markdown",
             Self::Shell => "shell",
@@ -504,6 +506,7 @@ impl Language {
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "rust" => Some(Self::Rust),
+            "lean" => Some(Self::Lean),
             "toml" => Some(Self::Toml),
             "markdown" => Some(Self::Markdown),
             "shell" => Some(Self::Shell),
@@ -514,8 +517,9 @@ impl Language {
     }
 
     /// Every language this build names.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Rust,
+        Self::Lean,
         Self::Toml,
         Self::Markdown,
         Self::Shell,
@@ -538,6 +542,7 @@ impl Language {
         if let Some(extension) = name.rsplit_once('.').map(|(_, extension)| extension) {
             return match extension {
                 "rs" => Some(Self::Rust),
+                "lean" => Some(Self::Lean),
                 "toml" => Some(Self::Toml),
                 "md" => Some(Self::Markdown),
                 "sh" | "bash" | "zsh" => Some(Self::Shell),
@@ -695,6 +700,7 @@ mod tests {
     fn a_language_name_round_trips() {
         for language in [
             Language::Rust,
+            Language::Lean,
             Language::Toml,
             Language::Markdown,
             Language::Shell,
@@ -708,6 +714,7 @@ mod tests {
     #[test]
     fn a_path_this_build_cannot_model_has_no_language() {
         assert_eq!(Language::of_path("src/lib.rs"), Some(Language::Rust));
+        assert_eq!(Language::of_path("goals/Order.lean"), Some(Language::Lean));
         assert_eq!(Language::of_path("Cargo.toml"), Some(Language::Toml));
         assert_eq!(
             Language::of_path("book/src/pile.md"),

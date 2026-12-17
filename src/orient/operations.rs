@@ -20,6 +20,7 @@ pub use next::{Next, NextCompletion, NextKind, PendingNext, PreparedReport};
 
 #[derive(Clone, Debug)]
 pub struct Orient {
+    addressed_only: bool,
     storage: Storage,
     health_max_age: Duration,
     service_events_collection: Option<CollectionHandle>,
@@ -210,9 +211,32 @@ impl Orient {
     pub fn with_storage(storage: Storage) -> Self {
         Self {
             storage,
+            addressed_only: false,
             health_max_age: crate::schemas::swarm_health::DEFAULT_MAX_AGE,
             service_events_collection: None,
         }
+    }
+    /// Deliver only ordinary messages addressed to this recipient. Selection
+    /// occurs before presentation claims are prepared or recorded.
+    pub fn with_addressed_messages_only(mut self) -> Self {
+        self.addressed_only = true;
+        self
+    }
+    pub(crate) fn already_presented_in(
+        storage: &Storage,
+        writer: &mut crate::storage::Authored<'_>,
+        runtime: &std::sync::Arc<tokio::runtime::Runtime>,
+        persona: Id,
+        event: Id,
+    ) -> Result<bool> {
+        let signer = writer.key();
+        let source = runtime.block_on(ReceiptSource::open(storage, writer.store(), signer))?;
+        writer.maintain_attached(source.succinct, runtime)?;
+        writer.maintain_attached(source.rank9, runtime)?;
+        let reader =
+            crate::storage::AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
+        let facts = crate::storage::acquire_facts(&reader, source.rank9)?;
+        Ok(event_presented(&facts, persona, event))
     }
     /// Choose how long this reader treats the latest health observation as current.
     /// This does not change the report facts or the reporting daemon.
@@ -498,6 +522,37 @@ impl Orient {
             runtime.block_on(cmd_attention(&self.storage, pile, signer, persona))
         })
     }
+    /// Positive evidence for each original envelope from the exact observer.
+    /// Missing data or a read by another member of the group is insufficient.
+    pub fn messages_read(&self, claim: &PresentationClaim) -> Result<bool> {
+        if !claim.messages_only || claim.events.is_empty() || !claim.habits.is_empty() {
+            return Ok(false);
+        }
+        self.storage.with_authored(|writer, runtime| {
+            let signer = writer.key();
+            let pile = writer.store();
+            runtime.block_on(async {
+                let receipts = ReceiptSource::open(&self.storage, pile, signer).await?;
+                if receipts.source.handle() != claim.collection {
+                    return Err(ReceiptRouteWithdrawn.into());
+                }
+                let source =
+                    OrientSource::open(&self.storage, pile, signer, MESSAGE_SCOPE_ID, "Message")
+                        .await?;
+                let messages = source.observe(&pile.snapshot()?)?;
+                let facts = messages.view();
+                Ok(claim.events.iter().copied().all(|event| {
+                    exists!(pattern!(facts, [
+                        { event @ metadata::tag: &KIND_MESSAGE_ID },
+                        { _?receipt @ metadata::tag: &KIND_READ_ID,
+                          local_message::about_message: &event,
+                          local_message::reader: &claim.observer },
+                    ]))
+                }))
+            })
+        })
+    }
+
     pub fn baseline(&self, persona: &str) -> Result<BaselineReceipt> {
         self.storage.with_authored(|writer, runtime| {
             let signer = writer.key();
@@ -642,7 +697,8 @@ impl Orient {
                 let result = tokio::select! {
                     result = stop_fut => result.map(|()| OwnerExit::Stopped),
                     result = cmd_observe(
-                        storage, &mut store, &signer, &place, Some(persona), options,
+                        self.addressed_only,
+            storage, &mut store, &signer, &place, Some(persona), options,
                         self.health_max_age, self.service_events_collection, true, deadline, out,
                         claim,
                     ) => result.map(|()| OwnerExit::Deadline),
@@ -1379,6 +1435,7 @@ impl ReceiptObservation {
 }
 
 struct OrientSources {
+    addressed_only: bool,
     messages: OrientSource,
     mail: OrientSource,
     teams: OrientSource,
@@ -1444,6 +1501,7 @@ impl OrientSources {
                 }
             })?;
         Ok(Self {
+            addressed_only: false,
             messages,
             mail,
             teams,
@@ -1496,6 +1554,7 @@ struct OrientFacts {
 /// target collection and Rank9 query view; shared vocabulary never turns those
 /// authority boundaries into an accidental global fact union.
 struct OrientObservation {
+    addressed_only: bool,
     /// Resident payload reader for the selected observation.
     /// Exact acquisition may advance its blob residency without
     /// changing any selected fact view, support, or authorization boundary.
@@ -1547,6 +1606,7 @@ impl OrientObservation {
 
     fn query<'a>(&'a self, snapshot: &'a FacultySnapshot) -> OrientQuery<'a> {
         OrientQuery {
+            addressed_only: self.addressed_only,
             messages: self.facts.messages.view(),
             mail: self.facts.mail.view(),
             teams: self.facts.teams.view(),
@@ -1641,6 +1701,7 @@ fn observe_sources(
     let goals_status = trace_refresh_call("Goals status", "query", || status_index.query())
         .map_err(|error| anyhow!("prepare Goals status register query: {error}"))?;
     Ok(OrientObservation {
+        addressed_only: sources.addressed_only,
         snapshot,
         payloads: DependencyTracker::default(),
         facts: OrientFacts {
@@ -1708,6 +1769,7 @@ fn start_observation(
     sources
         .observations
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let addressed_only = sources.addressed_only;
     let fact_sources = [
         sources.messages,
         sources.mail,
@@ -1821,6 +1883,7 @@ fn start_observation(
             }
         }
         Ok(OrientObservation {
+            addressed_only,
             snapshot,
             payloads,
             facts,
@@ -1843,6 +1906,7 @@ async fn observe_current_sources_acquiring(
 /// Every source remains a separately admitted, maintained Succinct relation.
 /// Cross-source joins are explicit at the query site.
 struct OrientQuery<'a> {
+    addressed_only: bool,
     messages: &'a FactArchive,
     mail: &'a FactArchive,
     teams: &'a FactArchive,
@@ -4854,6 +4918,14 @@ impl AttentionView {
         self.events.keys().copied()
     }
 
+    fn messages_only(&self) -> bool {
+        !self.events.is_empty()
+            && self
+                .events
+                .values()
+                .all(|e| matches!(e, AttentionEvent::Message(_)))
+    }
+
     /// Everything this observer has not already been shown.
     ///
     /// An ordinary join against the receipt facts. It used to be a membership
@@ -4889,7 +4961,12 @@ fn load_attention_view(query: &OrientQuery<'_>, persona_id: Id) -> Result<Attent
         .into_iter()
         .collect();
     for row in unread_messages(query, persona_id)? {
-        view.insert(AttentionEvent::Message(row.id));
+        if !query.addressed_only || own_identities.contains(&row.to) {
+            view.insert(AttentionEvent::Message(row.id));
+        }
+    }
+    if query.addressed_only {
+        return Ok(view);
     }
     for wire in native_unread_mail(query, persona_id)?.into_keys() {
         view.insert(AttentionEvent::Mail(wire));
@@ -5614,6 +5691,9 @@ pub struct PresentationClaim {
     pub observer: Id,
     pub collection: CollectionHandle,
     pub events: Vec<Id>,
+    /// Every event was a Message at selection time. Never inferred from
+    /// rendered text, a later inbox snapshot, or the absence of other news.
+    pub messages_only: bool,
     /// Due occurrences of intentions this report presents: each habit with
     /// the TAI second its due began. They have no event id; their receipts
     /// join on the pair ([`orient_model::habit_receipt_fragment`]).
@@ -5629,6 +5709,7 @@ enum News {
         recipient: Id,
         text: String,
         stream: String,
+        messages_only: bool,
         events: Vec<Id>,
     },
 }
@@ -5801,6 +5882,7 @@ fn prepare_news_once(query: &OrientQuery<'_>, persona_id: Id) -> Result<News> {
         recipient: persona_id,
         text,
         stream,
+        messages_only: pending.messages_only(),
         events: pending.ids().collect(),
     })
 }
@@ -5925,6 +6007,7 @@ async fn apply_prepared_news_claimed<S: FacultyAccess>(
             text,
             stream,
             events,
+            ..
         } => {
             if habits.recipient.is_some_and(|habits| habits != *recipient) {
                 bail!("a habit report prepared for another persona than its news");
@@ -5965,6 +6048,13 @@ async fn apply_prepared_news_claimed<S: FacultyAccess>(
         on_claim(&PresentationClaim {
             observer: recipient,
             collection: collection.handle(),
+            messages_only: matches!(
+                prepared,
+                News::Report {
+                    messages_only: true,
+                    ..
+                }
+            ) && habits.text.is_empty(),
             events: events.to_vec(),
             habits: habits.due.to_vec(),
         })?;
@@ -6689,6 +6779,7 @@ async fn cmd_wait(
     output: &mut Out<'_>,
 ) -> Result<()> {
     cmd_observe(
+        false,
         routing,
         pile,
         signer,
@@ -6709,6 +6800,7 @@ async fn cmd_wait(
 /// re-open the pile, re-arm already-due habits, or discard pending reads after
 /// a delivery. Successful output still precedes the existing receipt COMMIT.
 async fn cmd_observe(
+    addressed_only: bool,
     routing: &Storage,
     pile: &mut impl FacultyAccess,
     signer: &NodeKey,
@@ -6723,6 +6815,7 @@ async fn cmd_observe(
     claim: Option<&mut dyn FnMut(&PresentationClaim) -> Result<()>>,
 ) -> Result<()> {
     let outcome = observe_wait(
+        addressed_only,
         routing,
         pile,
         signer,
@@ -6748,6 +6841,7 @@ async fn cmd_observe(
 }
 
 async fn observe_wait(
+    addressed_only: bool,
     routing: &Storage,
     pile: &mut impl FacultyAccess,
     signer: &NodeKey,
@@ -6776,6 +6870,7 @@ async fn observe_wait(
         .await?
         .with_service_events(pile, signer, service_events_collection)
         .await?;
+    health.addressed_only = addressed_only;
     if continuous {
         // A continuous observer is a window's news path and beats for it; a
         // one-shot wait is not one.
@@ -6798,7 +6893,7 @@ async fn observe_wait(
         let mut pending_habits_seen: Option<HabitObservation> = None;
         let mut last_pending_sweep = Instant::now();
 
-        let sources = loop {
+        let mut sources = loop {
             routing.validate_workspace_at(pile)?;
             let (fired, deadline) = health
                 .poll_in_claimed(
@@ -6827,9 +6922,10 @@ async fn observe_wait(
                     had_ready_frame: false,
                 }),
                 boundary = health::deadline(next_health_change) => { boundary?; }
-                sources = OrientSources::open(routing, pile, signer, options.habit_selection()) => break sources?,
+                sources = OrientSources::open(routing, pile, signer, if addressed_only { HabitSelection::None } else { options.habit_selection() }) => break sources?,
             }
         };
+        sources.addressed_only = addressed_only;
         #[cfg(test)]
         let sources = OrientSources {
             selection_hold: selection_hold.cloned(),
@@ -9524,6 +9620,7 @@ mod tests {
                 receipts,
                 false,
                 &News::Report {
+                    messages_only: false,
                     recipient: anyone(),
                     text: "Selected workspace news\n".to_owned(),
                     stream: "Selected workspace news\n".to_owned(),
@@ -10432,6 +10529,7 @@ mod tests {
         };
         let old = root()?;
         let mut claim = PresentationClaim {
+            messages_only: false,
             observer: id(77),
             collection: old,
             events: vec![id(78)],
@@ -10491,6 +10589,7 @@ mod tests {
             let persona = id(77);
             let event = id(78);
             let news = News::Report {
+                messages_only: false,
                 recipient: persona,
                 text: "News: one delivery\n".to_owned(),
                 stream: "News: one delivery\n".to_owned(),
@@ -12360,6 +12459,7 @@ mod tests {
             let persona = id(101);
             let event = id(102);
             let news = News::Report {
+                messages_only: false,
                 recipient: persona,
                 text: "News: one delivery\n".to_owned(),
                 stream: "News: one delivery\n".to_owned(),
@@ -12634,6 +12734,7 @@ mod tests {
                 tokio::time::timeout(
                     Duration::from_secs(30),
                     cmd_observe(
+                        false,
                         &test_storage(),
                         &mut pile,
                         &fixture.node(),
@@ -12810,6 +12911,7 @@ mod tests {
             tokio::time::timeout(
                 Duration::from_secs(30),
                 cmd_observe(
+                    false,
                     &test_storage(),
                     &mut pile,
                     &fixture.node(),
@@ -13506,6 +13608,7 @@ mod tests {
                     habit_root: None,
                 };
                 runtime.block_on(observe_wait(
+                    false,
                     &storage,
                     &mut pile,
                     &NodeKey::Legacy(signer.clone()),
@@ -14720,6 +14823,18 @@ mod tests {
     }
 
     #[test]
+    fn message_recovery_classifies_the_whole_selected_batch() {
+        let mut view = AttentionView::default();
+        assert!(!view.messages_only());
+        view.insert(AttentionEvent::Message(id(1)));
+        view.insert(AttentionEvent::Message(id(2)));
+        assert!(view.messages_only());
+        view.insert(AttentionEvent::Discord(id(3)));
+        assert!(!view.messages_only());
+        assert!(view.pending(&presented([id(3)]), anyone()).messages_only());
+    }
+
+    #[test]
     fn projected_receipt_ids_are_subtracted_from_attention() {
         let first = id(1);
         let second = id(2);
@@ -15054,6 +15169,7 @@ mod tests {
             .source;
         let event = id(4);
         let news = News::Report {
+            messages_only: false,
             recipient: anyone(),
             text: "frozen report\n".to_owned(),
             stream: "frozen report\n".to_owned(),
@@ -15111,6 +15227,7 @@ mod tests {
             .unwrap()
             .source;
         let news = News::Report {
+            messages_only: false,
             recipient: anyone(),
             text: "fixed\n".to_owned(),
             stream: "fixed\n".to_owned(),
@@ -15160,6 +15277,7 @@ mod tests {
         let persona = id(3);
         let event = id(4);
         let news = News::Report {
+            messages_only: false,
             recipient: persona,
             text: "News: retry me\n".to_owned(),
             stream: "News: retry me\n".to_owned(),
@@ -15204,6 +15322,7 @@ mod tests {
         let persona = id(5);
         let event = id(6);
         let news = News::Report {
+            messages_only: false,
             recipient: persona,
             text: "News: peek\n".to_owned(),
             stream: "News: peek\n".to_owned(),

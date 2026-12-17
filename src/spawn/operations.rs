@@ -27,7 +27,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use hifitime::Epoch;
 use triblespace::core::collection::{CollectionHandle, CollectionStoreExt};
 use triblespace::core::metadata;
-use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
+use triblespace::core::repo::{BlobStoreGet, SnapshotSource, StorageFlush};
 use triblespace::prelude::*;
 
 use super::cover::{self, CoverRecord, MISTRAL_CONTEXT_TOKENS, PLAIN_MEMORY_CHARS};
@@ -571,6 +571,9 @@ pub struct LaunchConfig {
     pub memory_max: String,
     /// The command settlement runs, found on `path` inside the unit.
     pub spawn: String,
+    /// Optional fixed leading arguments inserted after `spawn` (for example
+    /// `["zooid"]` when `spawn` is a self-hosted `erlkonig` executable).
+    pub spawn_args: Vec<String>,
     /// The `faculties` binary each zooid's own MCP server runs. A relative
     /// name is resolved on `path` at launch, so the unit names an absolute
     /// file.
@@ -716,6 +719,7 @@ impl LaunchConfig {
             parent_owned: false,
             memory_max: "24G".to_owned(),
             spawn: "zooid".to_owned(),
+            spawn_args: Vec::new(),
             faculties: PathBuf::from("faculties"),
             hosted_mcp: None,
             local: None,
@@ -787,6 +791,67 @@ impl LaunchConfig {
         }));
         offers.push(ambient(Provider::Agy));
         offers
+    }
+
+    /// The subset of [`Self::offers`] this host can actually launch right now:
+    /// the provider executable exists on this host, and any configured login
+    /// file (`codex_auth` entries, or `agy_token` resolved via
+    /// [`super::agy::resolve_token`]) exists. Shared by addressed demand,
+    /// `auto`, and provider-error rollover; each caller keeps its own
+    /// unknown-quota policy.
+    pub fn runnable_offers(&self) -> Vec<Offer> {
+        self.runnable_offers_with_skipped().0
+    }
+
+    pub(super) fn runnable_offers_with_skipped(&self) -> (Vec<Offer>, Vec<String>) {
+        let mut runnable = Vec::new();
+        let mut skipped = Vec::new();
+        if self.executable(&self.claude).is_some() {
+            runnable.push(Offer {
+                provider: Provider::Claude,
+                account: self.claude_account(),
+            });
+        } else {
+            skipped.push("claude (executable not found)".to_owned());
+        }
+        if self.executable(&self.codex).is_some() {
+            if self.codex_auth.is_empty() {
+                runnable.push(Offer {
+                    provider: Provider::Codex,
+                    account: None,
+                });
+            } else {
+                for login in &self.codex_auth {
+                    if login.is_file() {
+                        runnable.push(Offer {
+                            provider: Provider::Codex,
+                            account: login_account(login),
+                        });
+                    } else {
+                        skipped.push(format!("codex (no login at {})", login.display()));
+                    }
+                }
+            }
+        } else {
+            skipped.push("codex (executable not found)".to_owned());
+        }
+        if self.executable(&self.agy).is_some() {
+            if self
+                .agy_token
+                .as_ref()
+                .is_none_or(|token| super::agy::resolve_token(token).is_some())
+            {
+                runnable.push(Offer {
+                    provider: Provider::Agy,
+                    account: None,
+                });
+            } else {
+                skipped.push("agy (no login)".to_owned());
+            }
+        } else {
+            skipped.push("agy (executable not found)".to_owned());
+        }
+        (runnable, skipped)
     }
 
     /// The quota account this host's claude login draws on: the digest in
@@ -948,38 +1013,40 @@ impl LaunchConfig {
         }
     }
 
-    /// The absolute `faculties` binary: [`Self::faculties`] itself when
-    /// absolute, else the first executable of that name on [`Self::path`].
-    fn faculties_binary(&self) -> Result<PathBuf> {
+    fn executable(&self, program: &Path) -> Option<PathBuf> {
         use std::os::unix::fs::PermissionsExt as _;
         let executable = |path: &Path| {
             std::fs::metadata(path)
                 .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
                 .unwrap_or(false)
         };
+        if program.is_absolute() {
+            return executable(program).then(|| program.to_owned());
+        }
+        self.path
+            .split(':')
+            .filter(|dir| dir.starts_with('/'))
+            .map(|dir| Path::new(dir).join(program))
+            .find(|candidate| executable(candidate))
+    }
+
+    fn faculties_binary(&self) -> Result<PathBuf> {
+        if let Some(path) = self.executable(&self.faculties) {
+            return Ok(path);
+        }
         if self.faculties.is_absolute() {
-            if executable(&self.faculties) {
-                return Ok(self.faculties.clone());
-            }
             bail!(
                 "the faculties binary {} is not an executable file; a zooid would have no MCP \
                  tools. Nothing was started.",
                 self.faculties.display()
             );
         }
-        self.path
-            .split(':')
-            .filter(|dir| dir.starts_with('/'))
-            .map(|dir| Path::new(dir).join(&self.faculties))
-            .find(|candidate| executable(candidate))
-            .ok_or_else(|| {
-                anyhow!(
-                    "no executable {} on the zooid's PATH ({}); a zooid would have no MCP tools. \
+        Err(anyhow!(
+            "no executable {} on the zooid's PATH ({}); a zooid would have no MCP tools. \
                      Nothing was started.",
-                    self.faculties.display(),
-                    self.path
-                )
-            })
+            self.faculties.display(),
+            self.path
+        ))
     }
 
     /// An agy zooid's own home ([`super::agy::prepare_home`]).
@@ -1389,6 +1456,9 @@ pub fn choose_fallback_provider(
     }
     if let Some(offer) = unread.into_iter().next() {
         return Ok(chosen(offer, "fallback", &readings));
+    }
+    if readings.is_empty() {
+        bail!("no eligible fallback provider remains (no runnable offers on this host)")
     }
     bail!("no eligible fallback provider remains ({readings})")
 }
@@ -2774,7 +2844,7 @@ impl Spawn {
                 let view = crate::quota::operations::Quota::with_storage(self.storage.clone())
                     .show()
                     .context("--provider auto reads the quota faculty")?;
-                let choice = choose_provider(&view, &self.launch.offers())?;
+                let choice = choose_provider(&view, &self.launch.runnable_offers())?;
                 Ok((choice.provider, choice.account, choice.reason))
             }
         }
@@ -3856,25 +3926,33 @@ impl Spawn {
         // host's default; an account with no login here runs on the default.
         let chosen_launch;
         let mut provider_reason = provider_reason;
-        let login_for = |account: &str| {
-            self.launch
+        let login_for_offer = |account: Option<&str>| match account {
+            Some(account) => self
+                .launch
                 .codex_auth
                 .iter()
-                .find(|login| login_account(login).as_deref() == Some(account))
-                .cloned()
+                .find(|login| login.is_file() && login_account(login).as_deref() == Some(account))
+                .cloned(),
+            None => self
+                .launch
+                .codex_auth
+                .iter()
+                .find(|login| login.is_file() && login_account(login).is_none())
+                .or_else(|| self.launch.codex_auth.iter().find(|login| login.is_file()))
+                .cloned(),
         };
         // An account with no login here is not run on blindly: the default
         // login may be the spent one. This host's own codex logins are
         // scored as `auto` scores them, and the default runs only when none
         // has known headroom.
         let login = match wanted_account.filter(|_| provider == Provider::Codex) {
-            Some(account) => match login_for(&account) {
+            Some(account) => match login_for_offer(Some(&account)) {
                 Some(login) => Some(login),
                 None => {
                     let short = &account[..account.len().min(8)];
                     let local: Vec<Offer> = self
                         .launch
-                        .offers()
+                        .runnable_offers()
                         .into_iter()
                         .filter(|offer| offer.provider == Provider::Codex)
                         .collect();
@@ -3888,7 +3966,7 @@ impl Spawn {
                                 "; account {short} has no codex login on this host, so {}",
                                 choice.reason.replacen("auto chose", "it chose", 1)
                             ));
-                            choice.account.as_deref().and_then(login_for)
+                            login_for_offer(choice.account.as_deref())
                         }
                         Err(error) => {
                             provider_reason.push_str(&format!(
@@ -3896,11 +3974,26 @@ impl Spawn {
                                  login here has known headroom ({error:#}), so it runs on the \
                                  default login"
                             ));
-                            None
+                            self.launch
+                                .codex_auth
+                                .iter()
+                                .find(|login| login.is_file())
+                                .cloned()
                         }
                     }
                 }
             },
+            None if provider == Provider::Codex => {
+                if zooid.provider_switch.is_some() {
+                    login_for_offer(None)
+                } else {
+                    self.launch
+                        .codex_auth
+                        .iter()
+                        .find(|login| login.is_file())
+                        .cloned()
+                }
+            }
             None => None,
         };
         let launch = match login {
@@ -3941,12 +4034,12 @@ impl Spawn {
         super::require_unit_safe("agy home", &agy_home.display().to_string())?;
         if provider == Provider::Agy {
             if let Some(token) = &launch.agy_token {
-                if !token.is_file() {
+                if super::agy::resolve_token(token).is_none() {
                     bail!(
                         "agy is not logged in here: {} does not exist, so an agy zooid would be \
                          refused. Nothing was started; log in with the official CLI, or pass \
                          another --provider",
-                        token.display()
+                        super::agy::missing_token_description(token)
                     );
                 }
             }
@@ -4028,19 +4121,19 @@ impl Spawn {
         // where it lives, then a context starts. The zooid's own facts go
         // first so its declaration is never about a zooid nobody can name,
         // and the declaration stands even if the start below fails.
-        let declaring = match &zooid.declare {
+        let (declaring, placement) = match &zooid.declare {
             Some(wish) => {
                 self.publish(spawn_fragment.clone())?;
                 let (place, host_label) =
                     self.resolve_place(super::declaration::PlaceWish::Here)?;
-                Some(self.declare_zooid(spawn, place, host_label, wish, spawner)?)
+                let declared = self.declare_zooid(spawn, place, host_label, wish, spawner)?;
+                let placement = (declared.declaration, wish.launch.scheduled);
+                (Some(declared), Some(placement))
             }
-            None => None,
+            None => (None, self.standing_here(spawn)?),
         };
-        let realises = match &declaring {
-            Some(declaring) => Some(declaring.declaration),
-            None => self.standing_here(spawn)?,
-        };
+        let realises = placement.map(|(id, _)| id);
+        let scheduled = placement.is_some_and(|(_, scheduled)| scheduled);
         if let Some(expected) = zooid.realising {
             if realises != Some(expected) {
                 let standing = self.standing_heads(spawn)?;
@@ -4055,6 +4148,12 @@ impl Spawn {
                     )));
                 }
             }
+        }
+        if scheduled && !matches!(provider, Provider::Codex | Provider::Claude) {
+            bail!(
+                "scheduled runs require claude or codex; resolved {}",
+                provider.name()
+            );
         }
         if let Some(occurrence) = zooid.occurrence {
             // Again under the lock: a realiser that read the occurrence
@@ -4178,16 +4277,23 @@ impl Spawn {
                 },
             };
             // A next context's wake prefers its own writing, for the whole context.
-            let preferred_author = context.next_context.then_some(persona);
-            // Every agy and every Claude zooid is fed: it hears colony news
-            // between its turns, and its context's end is watched, so it can
-            // go on past it. Node-parented Codex uses app-server and claimed
-            // rollout-verified delivery; standalone Codex retains its one-shot
-            // exec contract. A node that parents the run holds its input and
-            // settles through handoff's provider-matched evidence; otherwise
-            // the run's own feeder writes it.
-            let fed = matches!(provider, Provider::Agy | Provider::Claude)
-                || (provider == Provider::Codex && launch.parent_owned);
+            let returning = if !context.next_context && zooid.realising.is_some() {
+                self.observe(|facts, _| {
+                    Ok(exists!(pattern!(facts, [{ _?prior @
+                        metadata::tag: KIND_RUN, attrs::of: spawn, attrs::persona: persona,
+                        metadata::finished_at: _?end,
+                    }])))
+                })?
+            } else {
+                false
+            };
+            let preferred_author = (context.next_context || returning).then_some(persona);
+            // A scheduled context exits after its reply. Ordinary Claude and agy
+            // runs receive news between turns, as does Codex under a node.
+            // Standalone Codex uses its single-turn exec path.
+            let fed = !scheduled
+                && (matches!(provider, Provider::Agy | Provider::Claude)
+                    || (provider == Provider::Codex && launch.parent_owned));
             // A fed Claude's feeder is told whose events it writes, and
             // where its context ends.
             let feed_args = if provider == Provider::Codex {
@@ -4228,14 +4334,21 @@ impl Spawn {
                 )?),
                 None => None,
             };
-            let preamble = super::preamble(
-                &name,
-                spawner_label,
-                provider == Provider::Local,
-                fed,
-                wake_by_files,
-                previous.as_ref(),
-            );
+            let preamble_for = |by_files| {
+                if scheduled {
+                    super::scheduled_preamble(&name, spawner_label, by_files, previous.as_ref())
+                } else {
+                    super::preamble(
+                        &name,
+                        spawner_label,
+                        provider == Provider::Local,
+                        fed,
+                        by_files,
+                        previous.as_ref(),
+                    )
+                }
+            };
+            let preamble = preamble_for(wake_by_files);
             let assemble = |wake: &str| super::assemble_prompt(wake, &preamble, &brief.text);
             // A local executor reads its own wake: its first input is the rest.
             let first_input = (provider == Provider::Local)
@@ -4282,14 +4395,7 @@ impl Spawn {
                         _ => false,
                     });
             let preamble = if wake_by_files && provider != Provider::Agy {
-                super::preamble(
-                    &name,
-                    spawner_label,
-                    provider == Provider::Local,
-                    fed,
-                    true,
-                    previous.as_ref(),
-                )
+                preamble_for(true)
             } else {
                 preamble
             };
@@ -4470,6 +4576,7 @@ impl Spawn {
                 report: &text(&report_path),
                 log: &text(&log_path),
                 spawn: &launch.spawn,
+                spawn_args: &launch.spawn_args,
                 faculties: &text(&faculties),
                 home: (provider == Provider::Agy)
                     .then(|| text(&launch.real_home))
@@ -4497,8 +4604,8 @@ impl Spawn {
                 Provider::Claude => {
                     std::fs::write(&mcp_config, claude_mcp_config(&script_path))
                         .with_context(|| format!("write {}", mcp_config.display()))?;
-                    // Every Claude zooid is fed and hears its news between
-                    // its turns: no inbox hooks hold up its turns.
+                    // News for fed runs arrives through the feeder. A scheduled
+                    // turn also needs no inbox hooks.
                     std::fs::write(&settings, "{}\n")
                         .with_context(|| format!("write {}", settings.display()))?;
                 }
@@ -5500,13 +5607,43 @@ impl Spawn {
         }
     }
 
+    /// An addressed listener can wait for capacity because its work is a
+    /// durable Message. Never turn an unknown quota into a speculative run.
+    pub(super) fn demand_offer(&self, view: &SpawnView, head: Id) -> Result<Choice> {
+        let quota = crate::quota::operations::Quota::with_storage(self.storage.clone()).show()?;
+        let excluded = view
+            .runs
+            .last()
+            .filter(|run| run.realises.contains(&head))
+            .and_then(|_| provider_error_rollover(view, view.runs.len() - 1))
+            .map(|(_, _, excluded)| excluded)
+            .unwrap_or_default();
+        let available: Vec<_> = self
+            .launch
+            .runnable_offers()
+            .into_iter()
+            .filter(|offer| {
+                offer_headroom(&quota, offer)
+                    .0
+                    .is_some_and(|left| left > 0.0)
+            })
+            .collect();
+        if excluded.is_empty() {
+            if let Ok(choice) = choose_provider(&quota, &available) {
+                return Ok(choice);
+            }
+        }
+        choose_fallback_provider(&quota, &available, &excluded)
+    }
+
     /// `zooid next-context`, the waiter's work: once `name`'s unit is gone
     /// (waiting at most `wait`, reading it every `poll`), start its next context
     /// after `after` if that context is still due one ([`next_context_due`]),
     /// directly on this host, as its launch started the ended one, with its stored
     /// brief, provider, effort, working directory and spawner. A context after
     /// `after` that already started is left alone. Whatever stops it is
-    /// messaged to the spawner, from the zooid, and returned.
+    /// messaged to the spawner once per unchanged blocker, from the zooid, and
+    /// returned.
     pub fn next_context(
         &self,
         name: &str,
@@ -5514,7 +5651,7 @@ impl Spawn {
         wait: Duration,
         poll: Duration,
     ) -> Result<NextContext> {
-        let attempt = (|| -> Result<NextContext> {
+        let attempt = (|| -> std::result::Result<NextContext, NextContextFailure> {
             let unit = super::unit_for(name);
             let deadline = std::time::Instant::now() + wait;
             // A node's run has no unit: its end is recorded once its parent
@@ -5530,16 +5667,17 @@ impl Spawn {
                     break;
                 }
                 if std::time::Instant::now() >= deadline {
-                    match state {
-                        Ok(state) => bail!(
+                    let msg = match state {
+                        Ok(state) => format!(
                             "its unit {unit} is still {state} after {} seconds",
                             wait.as_secs()
                         ),
-                        Err(error) => bail!(
+                        Err(error) => format!(
                             "whether its unit {unit} runs is unknown after {} seconds ({error:#})",
                             wait.as_secs()
                         ),
-                    }
+                    };
+                    return Err(anyhow!(msg).into());
                 }
                 std::thread::sleep(poll);
             }
@@ -5560,7 +5698,9 @@ impl Spawn {
             };
             let spawner = match context.spawner.as_slice() {
                 [spawner] => Relations::with_storage(self.storage.clone()).label(*spawner)?,
-                several => bail!("run {after:x} records {} spawners", several.len()),
+                several => {
+                    return Err(anyhow!("run {after:x} records {} spawners", several.len()).into())
+                }
             };
             // Its brief now: a brief recorded since it began replaces the first.
             let brief = view.briefed.current_text.clone().ok_or_else(|| {
@@ -5590,8 +5730,21 @@ impl Spawn {
                         crate::quota::operations::Quota::with_storage(self.storage.clone())
                             .show()
                             .context("provider-error rollover reads the quota faculty")?;
-                    let choice =
-                        choose_fallback_provider(&quota_view, &self.launch.offers(), &excluded)?;
+                    let (runnable, skipped) = self.launch.runnable_offers_with_skipped();
+                    let choice = choose_fallback_provider(&quota_view, &runnable, &excluded)
+                        .map_err(|error| {
+                            let detail = if skipped.is_empty() {
+                                error
+                            } else {
+                                anyhow!("{error:#}; skipped on this host: {}", skipped.join("; "))
+                            };
+                            NextContextFailure {
+                                error: detail,
+                                blocker_key: Some(fallback_blocker_key(
+                                    &runnable, &excluded, &skipped,
+                                )),
+                            }
+                        })?;
                     (
                         choice.provider,
                         Some(super::ProviderSwitch {
@@ -5628,8 +5781,11 @@ impl Spawn {
             };
             Ok(NextContext::Started(self.run(&request)?))
         })();
-        attempt.map_err(|error| {
-            let error = error.context(format!("{name}'s next context was not started"));
+        attempt.map_err(|failure| {
+            let error = failure
+                .error
+                .context(format!("{name}'s next context was not started"));
+            let blocker_key = failure.blocker_key.unwrap_or_else(|| format!("{error:#}"));
             let told = self
                 .show(name)
                 .ok()
@@ -5637,18 +5793,107 @@ impl Spawn {
                 .and_then(|context| context.spawner.first().copied())
                 .ok_or_else(|| anyhow!("run {after:x} names no spawner to message"))
                 .and_then(|spawner| {
-                    crate::message::Message::with_storage(self.storage.clone()).send(
-                        &crate::message::SendOptions {
-                            from: name,
-                            to: &format!("{spawner:x}"),
-                            text: &format!("{error:#}."),
-                        },
+                    let host = self.local_host()?;
+                    self.notify_next_context_failure(
+                        name,
+                        after,
+                        host,
+                        spawner,
+                        &format!("{error:#}."),
+                        &blocker_key,
                     )
                 });
             match told {
                 Ok(_) => error,
                 Err(message) => error.context(format!("also: message the spawner: {message:#}")),
             }
+        })
+    }
+
+    /// Record at most one failure notice in Message per `(after, host, spawner, blocker_key)`.
+    /// Repeated placement passes on the same ended run and unchanged blocker stay silent
+    /// and write nothing, while a changed blocker sends one fresh notice and recovery
+    /// starts normally on the next pass once a runnable offer appears.
+    fn notify_next_context_failure(
+        &self,
+        name: &str,
+        after: Id,
+        host: HostKey,
+        spawner: Id,
+        text: &str,
+        blocker_key: &str,
+    ) -> Result<bool> {
+        use crate::schemas::{
+            message::{local, DEFAULT_SCOPE_ID as MESSAGE, KIND_MESSAGE_ID},
+            relations::DEFAULT_SCOPE_ID as RELATIONS,
+        };
+        let blocker_handle = super::text_handle(blocker_key);
+        let to_hex = format!("{spawner:x}");
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let rel_root =
+                self.storage
+                    .open_collection_read_as(writer.store(), RELATIONS, &node, runtime)?;
+            let (rel_reader, relations) =
+                scope_facts(writer, runtime, rel_root, "next-context relations")?;
+            let from_id = crate::message::resolve_person(&rel_reader, &relations, name)?
+                .require_unique("active person", name)?;
+            let recipient = crate::message::resolve_recipient(&rel_reader, &relations, &to_hex)?
+                .require_unique(&to_hex)?;
+            let to_id = match recipient {
+                crate::message::Recipient::Person(id)
+                | crate::message::Recipient::Group { anchor: id, .. } => id,
+            };
+            let msg_root =
+                self.storage
+                    .open_collection_write_as(writer.store(), MESSAGE, &node, runtime)?;
+            let (_, messages) =
+                match scope_facts(writer, runtime, msg_root, "next-context failure notice") {
+                    Ok(pair) => pair,
+                    Err(error)
+                        if error
+                            .chain()
+                            .any(|cause| cause.is::<crate::storage::IncompleteAttachedRead>()) =>
+                    {
+                        // Avoid duplicate sends while a Message foundation is away;
+                        // the next complete pass will check and notify once if still blocked.
+                        return Ok(false);
+                    }
+                    Err(error) => return Err(error),
+                };
+            let already_told = find!(
+                id: Id,
+                pattern!(&messages, [{ ?id @
+                    metadata::tag: KIND_MESSAGE_ID,
+                    local::to: to_id,
+                    attrs::previous_life: after,
+                    attrs::host: host,
+                    attrs::reason: blocker_handle,
+                }])
+            )
+            .next()
+            .is_some();
+            if already_told {
+                return Ok(false);
+            }
+            let (mut fragment, message_id) = crate::message::message_fragment(
+                from_id,
+                &recipient,
+                text,
+                crate::clock::point_now()?,
+            );
+            let reason_handle =
+                fragment.put::<blobencodings::UTF8String, _>(blocker_key.to_owned());
+            fragment += entity! { ExclusiveId::force_ref(&message_id) @
+                attrs::previous_life: after,
+                attrs::host: host,
+                attrs::reason: reason_handle,
+            };
+            fragment.describe_with(entity! { metadata::description: "local message" });
+            writer.commit(msg_root, fragment)?;
+            writer.ensure_downstream(msg_root)?;
+            writer.store().flush()?;
+            Ok(true)
         })
     }
 
@@ -6476,7 +6721,7 @@ impl Spawn {
     /// unlinked). Launch holds it from the persona check until the run
     /// record is published; settlement from reading the zooid's newer runs
     /// until the retire is decided. A launch on another host is not covered.
-    fn zooid_lock(&self, name: &str) -> Result<std::fs::File> {
+    pub(super) fn zooid_lock(&self, name: &str) -> Result<std::fs::File> {
         std::fs::create_dir_all(&self.launch.state_dir)
             .with_context(|| format!("create {}", self.launch.state_dir.display()))?;
         let path = self.launch.file(name, "lock");
@@ -7804,17 +8049,26 @@ pub(super) fn observe_scope<T>(
     storage.with_authored(|authored, runtime| {
         let node = authored.key().id();
         let source = storage.open_collection_read_as(authored.store(), scope, &node, runtime)?;
-        let succinct = authored.store().attach(source, simple_to_succinct())?;
-        let rank9 = authored.store().attach(source, raw_to_rank9(succinct))?;
-        authored
-            .maintain_attached(succinct, runtime)
-            .and_then(|()| authored.maintain_attached(rank9, runtime))
-            .with_context(|| format!("maintain {label} fact collection"))?;
-        let snapshot = AcquiringReader::new(authored.store().snapshot()?, Arc::clone(runtime));
-        let facts = crate::storage::acquire_facts(&snapshot, rank9)
-            .with_context(|| format!("read {label} Rank9 collection"))?;
+        let (snapshot, facts) = scope_facts(authored, runtime, source, label)?;
         read(&facts, &snapshot, source.handle())
     })
+}
+
+pub(super) fn scope_facts(
+    writer: &mut crate::storage::Authored<'_>,
+    runtime: &Arc<tokio::runtime::Runtime>,
+    source: triblespace::core::collection::Collection<blobencodings::SimpleArchive>,
+    label: &str,
+) -> Result<(AcquiringReader<FacultySnapshot>, FactArchive)> {
+    let (succinct, rank9) = crate::storage::attach_fact_indexes(writer.store(), source)?;
+    writer
+        .maintain_attached(succinct, runtime)
+        .and_then(|()| writer.maintain_attached(rank9, runtime))
+        .with_context(|| format!("maintain {label} fact collection"))?;
+    let snapshot = AcquiringReader::new(writer.store().snapshot()?, Arc::clone(runtime));
+    let facts = crate::storage::acquire_facts(&snapshot, rank9)
+        .with_context(|| format!("read {label} Rank9 collection"))?;
+    Ok((snapshot, facts))
 }
 
 /// [`observe_scope`] over what is here, for a view a person
@@ -8850,6 +9104,12 @@ pub fn next_context_due_with_cause(
     } else if let Some(Ok(())) = limit {
         NextContextCause::LimitReached
     } else if let Some((failed_provider, reason, excluded)) = provider_error_rollover(view, at) {
+        // A demand listener has a durable Message. Only an unpresented event
+        // can submit its recovery slot. Next would bypass that limit, and
+        // could repeat a refused provider switch on every placement pass.
+        if matches!(view.declared.heads.as_slice(), [head] if head.addressed_only) {
+            return Err("addressed work resumes through its pending demand".to_owned());
+        }
         // Every eligible provider failed with no account named, so no login
         // of any of them is left; a chain that failed on named accounts is
         // decided at launch, against this host's offers.
@@ -8998,6 +9258,37 @@ pub enum NextContext {
     Started(Launched),
     /// A context after the ended one had already started: nothing to do.
     AlreadyStarted(Id),
+}
+
+struct NextContextFailure {
+    error: anyhow::Error,
+    /// Stable deduplication key for the spawner notice; omits volatile quota
+    /// reading event IDs and timestamps so an unchanged blocker notifies once.
+    blocker_key: Option<String>,
+}
+
+impl From<anyhow::Error> for NextContextFailure {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            error,
+            blocker_key: None,
+        }
+    }
+}
+
+fn fallback_blocker_key(runnable: &[Offer], excluded: &[Offer], skipped: &[String]) -> String {
+    let mut runnable_names: Vec<String> = runnable.iter().map(offer_name).collect();
+    runnable_names.sort();
+    let mut excluded_names: Vec<String> = excluded.iter().map(offer_name).collect();
+    excluded_names.sort();
+    let mut skipped_names = skipped.to_vec();
+    skipped_names.sort();
+    format!(
+        "no-eligible-fallback|runnable={}|excluded={}|skipped={}",
+        runnable_names.join(","),
+        excluded_names.join(","),
+        skipped_names.join(",")
+    )
 }
 
 /// One line per spawn: name, runs, how the latest ended, the brief's first line.
@@ -9600,26 +9891,33 @@ mod tests {
         std::fs::write(directory.path().join(".gitconfig"), "[user]\n").unwrap();
         let agy_token = directory.path().join("agy-token");
         std::fs::write(&agy_token, "fake agy login\n").unwrap();
-        let faculties = directory.path().join("bin").join("faculties");
-        std::fs::create_dir(directory.path().join("bin")).unwrap();
-        std::fs::write(&faculties, "#!/bin/sh\n").unwrap();
-        {
+        let bin_dir = directory.path().join("bin");
+        std::fs::create_dir(&bin_dir).unwrap();
+        let make_stub = |name: &str| {
+            let path = bin_dir.join(name);
+            std::fs::write(&path, "#!/bin/sh\n").unwrap();
             use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&faculties, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let _faculties = make_stub("faculties");
+        let claude = make_stub("claude");
+        let codex = make_stub("codex");
+        let vibe = make_stub("vibe");
+        let agy = make_stub("agy");
         let launch = LaunchConfig {
             state_dir: directory.path().join("state"),
-            claude: PathBuf::from("/fake/claude"),
+            claude,
             model: "claude-opus-5-5".to_owned(),
-            codex: PathBuf::from("/fake/codex"),
+            codex,
             codex_model: None,
             codex_context_window: None,
             codex_auth: vec![codex_auth],
-            vibe: PathBuf::from("/fake/vibe"),
+            vibe,
             mistral_model: "mistral-large-4".to_owned(),
             mistral_key_secret: "c2c7b31676a61315928103941b04d487".to_owned(),
             mistral_max_price: 2.0,
-            agy: PathBuf::from("/fake/agy"),
+            agy,
             agy_model: None,
             agy_token: Some(agy_token),
             agy_window: super::super::agy::DEFAULT_WINDOW,
@@ -9633,6 +9931,7 @@ mod tests {
             parent_owned: false,
             memory_max: "24G".to_owned(),
             spawn: "zooid".to_owned(),
+            spawn_args: Vec::new(),
             faculties: PathBuf::from("faculties"),
             hosted_mcp: None,
             local: None,
@@ -9703,11 +10002,9 @@ mod tests {
             format!("{error:#}").contains("Message collection"),
             "{error:#}"
         );
-        assert!(
-            error
-                .downcast_ref::<crate::storage::KeyedWriteRefused>()
-                .is_some()
-        );
+        assert!(error
+            .downcast_ref::<crate::storage::KeyedWriteRefused>()
+            .is_some());
         f.spawn.require_settlement_signer(key)?;
         std::fs::remove_file(retired)?;
         f.spawn.require_settlement_signer(key)
@@ -10543,7 +10840,9 @@ mod tests {
         assert_eq!(run.report_text.as_deref(), Some("out of memory\n"));
         // One unit, the local one; no hosted retry.
         assert_eq!(f.launcher.started.lock().unwrap().len(), 1);
-        assert!(!f.script(0).contains("/fake/"));
+        assert!(!f
+            .script(0)
+            .contains(&f.spawn.launch.claude.display().to_string()));
         assert_eq!(spawn.show(&launched.name).unwrap().runs.len(), 1);
     }
 
@@ -13206,8 +13505,9 @@ mod tests {
         let script = f.script(0);
         assert!(
             script.contains(&format!(
-                "exec /fake/codex exec --dangerously-bypass-approvals-and-sandbox \
+                "exec {} exec --dangerously-bypass-approvals-and-sandbox \
              --skip-git-repo-check -c model_reasoning_effort=xhigh -o {} - < ",
+                f.spawn.launch.codex.display(),
                 launched.report.display()
             )),
             "{script}"
@@ -13493,7 +13793,7 @@ mod tests {
             assert!(f.spawn.agent(provider, "high", &files).is_err());
         }
         let line = f.spawn.agent(Provider::Mistral, "high", &files).unwrap();
-        assert_eq!(line.argv[0], "/fake/vibe");
+        assert_eq!(line.argv[0], f.spawn.launch.vibe.display().to_string());
         assert!(!line.argv.iter().any(|word| word.contains("claude")));
         // The key is named by its Secrets version only: no argument and no
         // exported variable carries a key.
@@ -13540,8 +13840,9 @@ mod tests {
         let workdir = std::fs::canonicalize(f.directory.path().join("lane")).unwrap();
         assert!(
             script.contains(&format!(
-                "exec /fake/vibe --workdir {} --trust --auto-approve --model mistral-large-4 \
+                "exec {} --workdir {} --trust --auto-approve --model mistral-large-4 \
                  --max-price 2 --output text --output-dir {} --prompt-file {} < {} > {}\n",
+                f.spawn.launch.vibe.display(),
                 workdir.display(),
                 out.display(),
                 prompt.display(),
@@ -13560,7 +13861,9 @@ mod tests {
             .unwrap();
         let settle = script.find("= settle ]").unwrap();
         let mcp = script.find("= mcp ]").unwrap();
-        let exec = script.find("exec /fake/vibe").unwrap();
+        let exec = script
+            .find(&format!("exec {}", f.spawn.launch.vibe.display()))
+            .unwrap();
         assert!(
             unset < settle && settle < mcp && mcp < read && read < exec,
             "{script}"
@@ -13960,9 +14263,10 @@ mod tests {
         // feeder's stream, never a `--print=` argument.
         assert!(
             script.contains(&format!(
-                "exec /fake/agy --input-format stream-json --output-format stream-json \
+                "exec {} --input-format stream-json --output-format stream-json \
                  --dangerously-skip-permissions --disable-slash-commands --effort high \
                  --settings {} ",
+                f.spawn.launch.agy.display(),
                 settings.display(),
             )),
             "{script}"
@@ -16690,9 +16994,10 @@ mod tests {
         // The agent is the unit's process, its input the feeder's: when
         // the agent ends the unit ends, however quiet the feeder is.
         assert!(
-            line.starts_with(
-                "exec /fake/agy --input-format stream-json --output-format stream-json "
-            ),
+            line.starts_with(&format!(
+                "exec {} --input-format stream-json --output-format stream-json ",
+                f.spawn.launch.agy.display()
+            )),
             "{line}"
         );
         // Its prompts come as stream-json on stdin: agy refuses `-p`
@@ -16741,7 +17046,10 @@ mod tests {
         let plain = f.script(1);
         assert!(plain.contains(" feed "), "{plain}");
         assert!(
-            plain.contains("exec /fake/agy --input-format stream-json "),
+            plain.contains(&format!(
+                "exec {} --input-format stream-json ",
+                f.spawn.launch.agy.display()
+            )),
             "{plain}"
         );
     }

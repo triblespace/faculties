@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -409,7 +409,8 @@ fn execute_tick(
     let view = Quota::with_storage(Storage::new(pile.clone(), key.clone()))
         .show()
         .context("sense quota")?;
-    let now_unix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+    let now = crate::clock::now()?;
+    let now_unix = now.to_unix_seconds().floor() as i64;
     let sensed = Sensed {
         eligible: eligible_goals(&states, &owner, &ignited(&ignite_state)?),
         quota_ok: quota_ok(&view),
@@ -422,7 +423,7 @@ fn execute_tick(
         None
     };
 
-    let at = crate::clock::point_now()?;
+    let at = crate::clock::point(now)?;
     let tick = tick_fragment(at, &sensed)?;
     let tick_id = tick.root().expect("a tick exports one root");
     let rules_storage = Storage::new(rules_pile.unwrap_or(pile), key);
@@ -442,6 +443,7 @@ fn execute_tick(
             time: Duration::from_secs(20),
         };
         let mut driver = CollectionDriver::new(root, ENVIRONMENT_ANCHOR, signer.clone(), bounds);
+        driver.observe_time(now.to_tai_duration().total_nanoseconds());
         let mut settled = settle(&mut driver, writer.store(), max_polls)?;
         // The rules the driver runs are the pile's current reading. The
         // compiled-in text is only the seed, published when no reading exists.

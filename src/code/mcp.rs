@@ -66,8 +66,8 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "code_show",
-        description: "Everything the catalogue holds about one declaration, selected by item id prefix or by name, including every location it is placed in. Byte-identical code in two files is ONE item with two placements.",
-        input_schema: r#"{"type":"object","properties":{"selector":{"type":"string"},"source":{"type":"boolean","description":"Include the declaration's source lines."}},"required":["selector"],"additionalProperties":false}"#,
+        description: "Everything the catalogue holds about one declaration, selected by item id prefix or by name, including every location in the selected revisions. Byte-identical code in two files is ONE item with two placements.",
+        input_schema: r#"{"type":"object","properties":{"selector":{"type":"string"},"kind":{"type":"string"},"repo":{"type":"string"},"at":{"type":"string","description":"Same revision selector as code_find, e.g. repo@commit."},"source":{"type":"boolean","description":"Include the declaration's source lines."}},"required":["selector"],"additionalProperties":false}"#,
     },
     Tool {
         name: "code_share",
@@ -155,6 +155,9 @@ struct Show {
     selector: String,
     #[serde(default)]
     source: bool,
+    kind: Option<String>,
+    repo: Option<String>,
+    at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -391,7 +394,11 @@ impl Faculty for Code {
             }
             "code_show" => {
                 let request: Show = decode_arguments(arguments)?;
-                let detail = self.operations.show(&request.selector, request.source)?;
+                let detail = self.operations.show_at(
+                    &request.selector,
+                    request.source,
+                    &filter(request.kind, request.repo, request.at),
+                )?;
                 render::detail(&detail, out)
             }
             "code_share" => {
@@ -516,10 +523,7 @@ mod tests {
         // One vocabulary, spelled identically wherever it appears, so a caller
         // learns `--at` once and it means the same thing everywhere.
         for tool in TOOLS {
-            if matches!(
-                tool.name,
-                "code_ingest" | "code_index" | "code_show" | "code_blame"
-            ) {
+            if matches!(tool.name, "code_ingest" | "code_index" | "code_blame") {
                 continue;
             }
             assert!(

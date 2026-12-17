@@ -490,6 +490,7 @@ fn header(
 fn fence_tag(language: Option<Language>) -> &'static str {
     match language {
         Some(Language::Rust) => "rust",
+        Some(Language::Lean) => "lean",
         Some(Language::Toml) => "toml",
         Some(Language::Markdown) => "md",
         Some(Language::Shell) => "sh",

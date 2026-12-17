@@ -1022,6 +1022,14 @@ fn an_offer_left_by_the_old_binaries_is_held_and_settles_once() {
     )
     .unwrap();
 
+    assert!(
+        !ledger(&f, f.ada)
+            .get(offer.delivery)
+            .unwrap()
+            .unwrap()
+            .claim
+            .messages_only
+    );
     let restarted = start(&f, &a, false);
     let held = restarted.thread.join().unwrap().unwrap_err();
     assert!(held.is::<HeldDeliveries>(), "{held:#}");
@@ -1712,4 +1720,72 @@ fn workspace_pinned_shared_storage_daemons_deliver_fast_and_stop_on_withdrawal()
         "{err_b:#}"
     );
     shared.close().unwrap();
+}
+
+#[test]
+fn independent_reads_finish_only_the_exact_message_offer_without_presentation() {
+    use super::delivery::OwnerLock;
+    use crate::message::operations::Message;
+    let f = Fixture::new();
+    let a = binding(f.ada);
+    let owner = start(&f, &a, false);
+    let (offer, accept) = owner.offers.recv_timeout(Duration::from_secs(20)).unwrap();
+    drop(accept);
+    assert!(owner.thread.join().unwrap().is_err());
+    let ledger = ledger(&f, f.ada);
+    let entry = ledger.get(offer.delivery).unwrap().unwrap();
+    assert!(entry.claim.messages_only);
+    let lock = OwnerLock::acquire(&f.path("owners"), &f.pile, f.ada).unwrap();
+    let orient = f.orient();
+    let messages = Message::new(f.pile.clone(), Some(f.key.clone()));
+    let ack = |reader: Id| {
+        messages
+            .ack(&format!("{:x}", f.event), &format!("{reader:x}"))
+            .unwrap()
+    };
+    ack(f.bea);
+    assert!(ledger
+        .finish_read_messages(&lock, &entry, &orient, || panic!("wrong reader"))
+        .is_err());
+    ack(f.ada);
+    assert!(orient.messages_read(&entry.claim).unwrap());
+    let mut mixed = entry.claim.clone();
+    mixed.messages_only = false;
+    assert!(!orient.messages_read(&mixed).unwrap());
+    let mut partial = entry.claim.clone();
+    partial.events.push(*ufoid());
+    assert!(!orient.messages_read(&partial).unwrap());
+    partial.events.clear();
+    assert!(!orient.messages_read(&partial).unwrap());
+    let mut habit = entry.claim.clone();
+    habit.habits.push((*ufoid(), 42));
+    assert!(!orient.messages_read(&habit).unwrap());
+    let mut foreign = entry.claim.clone();
+    foreign.collection.raw[0] ^= 1;
+    assert!(orient
+        .messages_read(&foreign)
+        .unwrap_err()
+        .is::<ReceiptRouteWithdrawn>());
+    let wrong = OwnerLock::acquire(&f.path("owners"), &f.pile, f.bea).unwrap();
+    assert!(ledger
+        .finish_read_messages(&wrong, &entry, &orient, || panic!("wrong owner"))
+        .is_err());
+    assert!(ledger
+        .finish_read_messages(&lock, &entry, &orient, || anyhow::bail!("interrupted"))
+        .is_err());
+    assert_eq!(ledger.unresolved().unwrap(), vec![entry.clone()]);
+    ledger
+        .finish_read_messages(&lock, &entry, &orient, || Ok(()))
+        .unwrap();
+    assert!(ledger.unresolved().unwrap().is_empty());
+    assert_eq!(
+        ledger.get(offer.delivery).unwrap().unwrap().state,
+        DeliveryState::Handled
+    );
+    assert!(ledger
+        .settle(&a, offer.delivery, |_| panic!("no presentation"))
+        .is_err());
+    assert!(ledger.release(&a, offer.delivery).is_err());
+    assert!(ledger.withdraw(&lock, &a, offer.delivery, "no").is_err());
+    assert!(f.receipts().is_empty());
 }

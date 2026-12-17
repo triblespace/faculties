@@ -230,3 +230,215 @@ fn history_uses_native_git_on_both_frontends() {
     assert!(cli_text.contains("src/lattice.rs"), "{cli_text}");
     assert!(cli_text.contains("fixture"), "{cli_text}");
 }
+
+#[test]
+fn show_recovers_the_selected_source_after_replacement() {
+    let fixture = Fixture::new();
+    let code = fixture.operations();
+    let name = "force_step_kernel";
+    let old = code.show(name, true).unwrap();
+    let scan = &old.provenance.scans[0];
+    let id = format!("{:x}", old.hit.item);
+    fs::write(
+        fixture.repo.join("src/lattice.rs"),
+        SOURCE.replace("    n\n", "    0\n"),
+    )
+    .unwrap();
+    code.ingest(
+        std::slice::from_ref(&fixture.repo),
+        &IngestOptions {
+            refs: vec!["main".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    fs::remove_dir_all(&fixture.repo).unwrap();
+    assert!(code
+        .show(name, true)
+        .unwrap()
+        .source
+        .unwrap()
+        .contains("    0"));
+    assert!(code.show(&id, true).is_err());
+    for selector in [name, id.as_str()] {
+        let cli_text = render_to_string(|out| {
+            cli::execute(
+                fixture.cli(&[
+                    "show",
+                    selector,
+                    "--source",
+                    "--repo",
+                    &scan.repo,
+                    "--at",
+                    &scan.commit,
+                ]),
+                out,
+            )
+        });
+        let args = serde_json::to_vec(&serde_json::json!({
+            "selector": selector, "source": true, "repo": scan.repo, "at": scan.commit,
+        }))
+        .unwrap();
+        let mcp_text = render_to_string(|out| {
+            fixture
+                .adapter()
+                .call("code_show", Bytes::from_source(args), out)
+        });
+        assert_eq!(cli_text, mcp_text);
+        assert!(cli_text.contains("    n\n"), "{cli_text}");
+        assert!(cli_text.contains(&id), "{cli_text}");
+    }
+}
+
+#[test]
+fn lean_items_ingest_query_and_recover_across_revisions() {
+    const LEAN_V1: &str = r#"/-!
+Native Lean ordering module.
+-/
+import Init.Data.List
+
+namespace Goals
+
+/-- Keep rows in original order. -/
+@[export goals_order]
+def orderRows (xs : List Nat) : List Nat :=
+  xs
+
+theorem order_preserves_len (xs : List Nat) : (orderRows xs).length = xs.length := by
+  rfl
+
+end Goals
+"#;
+    const LEAN_V2: &str = r#"import Init.Data.List
+
+namespace Goals
+
+@[export goals_order]
+def orderRows (xs : List Nat) : List Nat :=
+  xs.reverse
+
+end Goals
+"#;
+
+    let commit_all = |dir: &std::path::Path, msg: &str, time: i64| {
+        let repo = git2::Repository::open(dir).unwrap();
+        let mut index = repo.index().unwrap();
+        index
+            .add_all(["."], git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = git2::Signature::new(
+            "fixture",
+            "fixture@example.invalid",
+            &git2::Time::new(time, 0),
+        )
+        .unwrap();
+        let parent = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, msg, &tree, &[&parent])
+            .unwrap();
+    };
+
+    let fixture = Fixture::new();
+    let code = fixture.operations();
+    fs::create_dir_all(fixture.repo.join("goals")).unwrap();
+    fs::write(fixture.repo.join("goals/Order.lean"), LEAN_V1).unwrap();
+    commit_all(&fixture.repo, "lean v1", 3700);
+    code.ingest(
+        std::slice::from_ref(&fixture.repo),
+        &IngestOptions {
+            refs: vec!["main".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // `find` sees native Lean declarations directly with `language == Lean`.
+    for (name, expected_kind) in [
+        ("Goals", faculties::schemas::code::ItemKind::Mod),
+        ("orderRows", faculties::schemas::code::ItemKind::Fn),
+        (
+            "order_preserves_len",
+            faculties::schemas::code::ItemKind::Fn,
+        ),
+    ] {
+        let found = code.find(name, &Filter::default()).unwrap();
+        assert!(
+            found.hits.iter().any(|hit| {
+                hit.name.as_deref() == Some(name)
+                    && hit.kind.as_deref() == Some(expected_kind.name())
+                    && hit.path == "goals/Order.lean"
+            }),
+            "missing Lean item {name}: {:?}",
+            found.hits
+        );
+    }
+
+    // `uses` finds the theorem referencing `orderRows`.
+    let uses = code.uses("orderRows", &Filter::default()).unwrap();
+    assert!(
+        uses.hits
+            .iter()
+            .any(|hit| hit.name.as_deref() == Some("order_preserves_len")),
+        "expected order_preserves_len to reference orderRows: {:?}",
+        uses.hits
+    );
+
+    // Capture exact historical revision + item ID before replacing `goals/Order.lean`.
+    let old = code.show("orderRows", true).unwrap();
+    let old_source = old.source.as_deref().unwrap();
+    assert!(old_source.contains("@[export goals_order]"), "{old_source}");
+    assert!(old_source.contains("def orderRows"), "{old_source}");
+    assert!(!old_source.contains("xs.reverse"), "{old_source}");
+    let scan = &old.provenance.scans[0];
+    let old_id = format!("{:x}", old.hit.item);
+
+    // Replace with v2, commit, ingest, and delete the working tree completely.
+    fs::write(fixture.repo.join("goals/Order.lean"), LEAN_V2).unwrap();
+    commit_all(&fixture.repo, "lean v2", 3800);
+    code.ingest(
+        std::slice::from_ref(&fixture.repo),
+        &IngestOptions {
+            refs: vec!["main".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    fs::remove_dir_all(&fixture.repo).unwrap();
+
+    // Default `show` sees v2; old item ID is absent from the latest scan.
+    let latest = code.show("orderRows", true).unwrap();
+    assert!(latest.source.as_deref().unwrap().contains("xs.reverse"));
+    assert!(code.show(&old_id, true).is_err());
+
+    // Historical `show --at <old_commit>` recovers exact v1 Lean source on both CLI and MCP.
+    for selector in ["orderRows", old_id.as_str()] {
+        let cli_text = render_to_string(|out| {
+            cli::execute(
+                fixture.cli(&[
+                    "show",
+                    selector,
+                    "--source",
+                    "--repo",
+                    &scan.repo,
+                    "--at",
+                    &scan.commit,
+                ]),
+                out,
+            )
+        });
+        let args = serde_json::to_vec(&serde_json::json!({
+            "selector": selector, "source": true, "repo": scan.repo, "at": scan.commit,
+        }))
+        .unwrap();
+        let mcp_text = render_to_string(|out| {
+            fixture
+                .adapter()
+                .call("code_show", Bytes::from_source(args), out)
+        });
+        assert_eq!(cli_text, mcp_text);
+        assert!(cli_text.contains("@[export goals_order]"), "{cli_text}");
+        assert!(cli_text.contains(&old_id), "{cli_text}");
+        assert!(!cli_text.contains("xs.reverse"), "{cli_text}");
+    }
+}

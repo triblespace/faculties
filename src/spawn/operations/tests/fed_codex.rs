@@ -363,7 +363,10 @@ fn codex_parented_launch_uses_app_server_and_85_percent() {
     assert!(child.fed);
     assert_eq!(child.feed_request(Duration::ZERO).context_percent, 85);
     let script = std::fs::read_to_string(spawn.launch.file(&launched.name, "sh")).unwrap();
-    assert!(script.contains("/fake/codex app-server"), "{script}");
+    assert!(
+        script.contains(&format!("{} app-server", spawn.launch.codex.display())),
+        "{script}"
+    );
     assert!(script.contains(&format!("> {}", launched.report.display())));
 }
 
