@@ -28,8 +28,7 @@ use triblespace::core::collection::lww_register::{
     LwwIndex, LwwRegisterBlob, REGISTER_COORDINATES_MAPPING_V1,
 };
 use triblespace::core::collection::{
-    attached_to, AttachedSnapshot, Collection, CollectionAttachment, CollectionSnapshotExt,
-    CollectionStoreExt, Cover,
+    attached_to, AttachedSnapshot, Collection, CollectionAttachment, CollectionSnapshotExt, Cover,
 };
 use triblespace::core::metadata;
 use triblespace::core::query::register::{sole, ObservationOrder, Resolution};
@@ -231,11 +230,15 @@ pub fn install(
         seconds,
         peers: watched,
     };
-    storage.with_store(|store, signer, runtime| {
-        let local: HostKey = signer.verifying_key().to_inline();
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let local: HostKey = node
+            .place()
+            .context("peer-silence requires a named placement host")?
+            .to_inline();
         ensure!(local == host, "install on the designated host");
-        let root = storage.open_collection_write(store, RULES, signer.verifying_key(), runtime)?;
-        let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
+        let root = storage.open_collection_write_as(writer.store(), RULES, &node, runtime)?;
+        let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
         let facts: TribleSet = reader.collection_acquiring(root)?.view()?;
 
         let previous_env = environment_reading(&facts)?;
@@ -327,8 +330,8 @@ pub fn install(
                 metadata::created_at: now_point,
             };
         }
-        store.commit(root, signer, fragment)?;
-        store.flush()?;
+        writer.commit(root, fragment)?;
+        writer.store().flush()?;
         Ok(())
     })
 }
@@ -356,11 +359,13 @@ fn report_fresh_until_ns(reported_at: Epoch, seconds: u64) -> i128 {
 /// with [`storage::IncompleteAttachedRead`] so silence is never inferred from
 /// incomplete observations.
 fn latest_peer_reports(storage: &Storage) -> Result<BTreeMap<HostKey, (Id, Epoch)>> {
-    storage.with_store(|store, signer, runtime| {
-        let key = signer.verifying_key();
-        let source = storage.open_collection_read(store, SWARM_HEALTH, key, runtime)?;
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let source =
+            storage.open_collection_read_as(writer.store(), SWARM_HEALTH, &node, runtime)?;
         let reader = AcquiringReader::new(
-            store
+            writer
+                .store()
                 .snapshot()
                 .context("freeze swarm_health facts and latest register")?,
             runtime.clone(),
@@ -478,15 +483,15 @@ fn read_warning_ledger(
     if !has_message {
         return Ok(WarningLedger::default());
     }
-    let (messages, spawn_facts) = storage.with_store(|store, signer, runtime| {
-        let key = signer.verifying_key();
-        let msg_root = storage.open_collection_read(store, MESSAGE, key, runtime)?;
+    let (messages, spawn_facts) = storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let msg_root = storage.open_collection_read_as(writer.store(), MESSAGE, &node, runtime)?;
         let spawn_root = if include_spawn {
-            Some(storage.open_collection_read(store, SPAWN, key, runtime)?)
+            Some(storage.open_collection_read_as(writer.store(), SPAWN, &node, runtime)?)
         } else {
             None
         };
-        let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
+        let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
         let messages: TribleSet = reader.collection_acquiring(msg_root)?.view()?;
         let spawn_facts = match spawn_root {
             Some(root) => Some(reader.collection_acquiring(root)?.view::<TribleSet>()?),
@@ -587,9 +592,10 @@ fn read_warning_ledger(
 }
 
 fn read_rules_text(storage: &Storage, handle: crate::spawn::TextHandle) -> Result<String> {
-    storage.with_store(|store, signer, runtime| {
-        let _ = storage.open_collection_read(store, RULES, signer.verifying_key(), runtime)?;
-        let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let _ = storage.open_collection_read_as(writer.store(), RULES, &node, runtime)?;
+        let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
         Ok(reader
             .get::<View<str>, blobencodings::UTF8String>(handle)?
             .to_string())
@@ -617,16 +623,18 @@ pub fn list(storage: &Storage, now: Epoch) -> Result<WatchStatus> {
     if !routes_ready_for_list(storage) {
         return Ok(WatchStatus::default());
     }
-    let loaded = storage.with_store(|store, signer, runtime| {
-        let key = signer.verifying_key();
-        let host: HostKey = key.to_inline();
-        let root = storage.open_collection_read(store, RULES, key, runtime)?;
-        let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
+    let loaded = storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let Some(host) = node.place().map(|key| key.to_inline()) else {
+            return Ok(None);
+        };
+        let root = storage.open_collection_read_as(writer.store(), RULES, &node, runtime)?;
+        let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
         let facts: TribleSet = reader.collection_acquiring(root)?.view()?;
         let watch = active_watch(&facts, host)?;
-        Ok((host, facts, watch))
+        Ok(Some((host, facts, watch)))
     })?;
-    let (host, facts, Some((_, watch, installed_at))) = loaded else {
+    let Some((host, facts, Some((_, watch, installed_at)))) = loaded else {
         return Ok(WatchStatus::default());
     };
     if watch.peers.is_empty() {
@@ -700,14 +708,13 @@ impl Observer {
         if !routes_ready_for_observer(storage) {
             return Ok(());
         }
-        let changed = storage.with_store(|store, signer, runtime| {
-            let key = signer.verifying_key();
-            let local: HostKey = key.to_inline();
-            if local != host {
+        let changed = storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            if node.place().map(|key| key.to_inline()) != Some(host) {
                 return Ok(None);
             }
-            let root = storage.open_collection_read(store, RULES, key, runtime)?;
-            let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
+            let root = storage.open_collection_read_as(writer.store(), RULES, &node, runtime)?;
+            let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
             let selected = reader.collection_acquiring(root)?;
             let rules_frame = selected.cover().clone();
             let same = self.seen.as_ref().filter(|(old, _)| *old == rules_frame);
@@ -715,7 +722,7 @@ impl Observer {
                 return Ok(None);
             }
             let mut frame_for = |scope| -> Result<Frame> {
-                let col = storage.open_collection_read(store, scope, key, runtime)?;
+                let col = storage.open_collection_read_as(writer.store(), scope, &node, runtime)?;
                 Ok(reader.collection_acquiring(col)?.cover().clone())
             };
             let mut frames = None;
@@ -975,10 +982,11 @@ impl Observer {
 }
 
 fn commit_rules(storage: &Storage, fragment: Fragment) -> Result<()> {
-    storage.with_store(|store, signer, runtime| {
-        let root = storage.open_collection_write(store, RULES, signer.verifying_key(), runtime)?;
-        store.commit(root, signer, fragment)?;
-        store.flush()?;
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let root = storage.open_collection_write_as(writer.store(), RULES, &node, runtime)?;
+        writer.commit(root, fragment)?;
+        writer.store().flush()?;
         Ok(())
     })
 }
@@ -991,6 +999,7 @@ mod tests {
     use ed25519_dalek::SigningKey;
     use triblespace::core::collection::lww_register::register_coordinates;
     use triblespace::core::collection::private_policy;
+    use triblespace::core::collection::CollectionStoreExt;
     use triblespace::core::reactive::analysis::{analyze as analyze_rules, TerminationVerdict};
     use triblespace::core::reactive::driver::{Bounds, CollectionDriver};
     use triblespace::core::repo::pile::Pile;
