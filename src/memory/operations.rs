@@ -698,7 +698,7 @@ use crate::schemas::archive::archive as legacy_archive_schema;
 use crate::schemas::memory::KIND_CHUNK_ID;
 use crate::schemas::memory::{ctx, DEFAULT_COMB_SCOPE_ID, DEFAULT_SCOPE_ID as MEMORY_SCOPE_ID};
 use crate::schemas::{blockdag as archive_schema, cognition as cognition_schema};
-use crate::storage::{AcquiringReader, FactArchive, FacultySnapshot, FacultyStore};
+use crate::storage::{AcquiringReader, FactArchive, FacultySnapshot};
 use anyhow::{anyhow, bail, Context, Result};
 // The shared recollection renderer and accessors also serve Orient in-process.
 #[cfg(test)]
@@ -714,7 +714,9 @@ use crate::{clock, cognition as cognition_model, comb as comb_model, memory as m
 use hifitime::{Duration, Epoch};
 use triblespace::core::blob::encodings::succinctarchive::Rank9AcceleratedSuccinctArchiveBlob;
 use triblespace::core::blob::Bytes;
-use triblespace::core::collection::{CollectionSnapshotExt, CollectionStoreExt, Support};
+#[cfg(test)]
+use triblespace::core::collection::CollectionStoreExt;
+use triblespace::core::collection::{CollectionSnapshotExt, Support};
 use triblespace::core::metadata;
 use triblespace::core::query::TriblePattern;
 use triblespace::core::repo::BlobStoreGet;
@@ -761,26 +763,6 @@ struct LoadedProvenance {
 }
 
 impl MemoryStorage<'_> {
-    /// Keep exact-byte acquisition outside a local-backend guard. Public
-    /// operations keep this shared store alive through their final rendering.
-    fn with_store<T>(
-        &self,
-        scopes: &[Id],
-        operation: impl FnOnce(
-            &mut FacultyStore,
-            &ed25519_dalek::SigningKey,
-            &std::sync::Arc<tokio::runtime::Runtime>,
-        ) -> Result<T>,
-    ) -> Result<T> {
-        self.storage.with_store(|store, signer, runtime| {
-            for &scope in scopes {
-                self.storage
-                    .open_collection_read(store, scope, signer.verifying_key(), runtime)?;
-            }
-            operation(store, signer, runtime)
-        })
-    }
-
     /// The facts of `source` as its stored Rank9 index holds them, for a
     /// read a write builds on: refused while the index does not reach every
     /// foundation ([`crate::storage::stored_facts_complete`]).
@@ -849,12 +831,12 @@ impl MemoryStorage<'_> {
         U,
         triblespace::core::collection::CollectionHandle,
     )> {
-        self.with_store(&[MEMORY_SCOPE_ID], |pile, signer, runtime| {
-            let source = self.storage.open_collection_local(
-                pile,
-                MEMORY_SCOPE_ID,
-                signer.verifying_key(),
-            )?;
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let pile = writer.store();
+            let source =
+                self.storage
+                    .open_collection_read_as(pile, MEMORY_SCOPE_ID, &node, runtime)?;
             let store_snapshot = AcquiringReader::new(
                 pile.snapshot().context("freeze the Memory snapshot")?,
                 runtime.clone(),
@@ -869,35 +851,33 @@ impl MemoryStorage<'_> {
     /// supersedes the cursor it read, so a read that leaves anything out is
     /// refused rather than forking a track.
     fn load_comb(&self) -> Result<LoadedComb> {
-        self.with_store(
-            &[MEMORY_SCOPE_ID, DEFAULT_COMB_SCOPE_ID],
-            |pile, signer, runtime| {
-                let memory_source = self.storage.open_collection_local(
-                    pile,
-                    MEMORY_SCOPE_ID,
-                    signer.verifying_key(),
-                )?;
-                let comb_source = self.storage.open_collection_local(
-                    pile,
-                    DEFAULT_COMB_SCOPE_ID,
-                    signer.verifying_key(),
-                )?;
-                let store_snapshot = AcquiringReader::new(
-                    pile.snapshot()
-                        .context("freeze the Memory and Comb snapshot")?,
-                    runtime.clone(),
-                );
-                let memory = LoadedMemory {
-                    memory: Self::attach_collection(memory_source, &store_snapshot, "Memory")?,
-                };
-                let facts = crate::storage::stored_facts_complete(&store_snapshot, comb_source)
-                    .context("read the stored Comb index")?;
-                Ok(LoadedComb {
-                    memory,
-                    comb: CombView { facts },
-                })
-            },
-        )
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let pile = writer.store();
+            let memory_source =
+                self.storage
+                    .open_collection_read_as(pile, MEMORY_SCOPE_ID, &node, runtime)?;
+            let comb_source = self.storage.open_collection_read_as(
+                pile,
+                DEFAULT_COMB_SCOPE_ID,
+                &node,
+                runtime,
+            )?;
+            let store_snapshot = AcquiringReader::new(
+                pile.snapshot()
+                    .context("freeze the Memory and Comb snapshot")?,
+                runtime.clone(),
+            );
+            let memory = LoadedMemory {
+                memory: Self::attach_collection(memory_source, &store_snapshot, "Memory")?,
+            };
+            let facts = crate::storage::stored_facts_complete(&store_snapshot, comb_source)
+                .context("read the stored Comb index")?;
+            Ok(LoadedComb {
+                memory,
+                comb: CombView { facts },
+            })
+        })
     }
 
     /// Memory, Cognition and Archive from exactly one pile snapshot for a
@@ -909,14 +889,15 @@ impl MemoryStorage<'_> {
             cognition_schema::DEFAULT_SCOPE_ID,
             archive_schema::DEFAULT_SCOPE_ID,
         ];
-        self.with_store(&scopes, |pile, signer, runtime| {
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let pile = writer.store();
             let mut sources = Vec::with_capacity(scopes.len());
             for scope in scopes {
-                sources.push(self.storage.open_collection_local(
-                    pile,
-                    scope,
-                    signer.verifying_key(),
-                )?);
+                sources.push(
+                    self.storage
+                        .open_collection_read_as(pile, scope, &node, runtime)?,
+                );
             }
             let store_snapshot = AcquiringReader::new(
                 pile.snapshot()
@@ -944,50 +925,42 @@ impl MemoryStorage<'_> {
     }
 
     fn publish_memory(&self, fragment: Fragment) -> Result<()> {
-        self.with_store(&[MEMORY_SCOPE_ID], |pile, signer, runtime| {
-            let collection = self.storage.open_collection_write(
-                pile,
-                MEMORY_SCOPE_ID,
-                signer.verifying_key(),
-                runtime,
-            )?;
-            pile.commit(collection, signer, fragment)
-                .context("commit authored Memory fragment")?;
-            runtime
-                .block_on(crate::storage::ensure_downstream(pile, collection, signer))
-                .context("Memory fragment was committed, but ensuring its derived views failed")
-                .map(drop)
+        self.publish(MEMORY_SCOPE_ID, fragment, "Memory fragment")
+    }
+
+    fn publish_comb(&self, fragment: Fragment) -> Result<()> {
+        self.publish(DEFAULT_COMB_SCOPE_ID, fragment, "Comb cursor")
+    }
+
+    fn publish(&self, scope: Id, fragment: Fragment, label: &str) -> Result<()> {
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            // Keep the READ preflight on the source before publishing to it.
+            self.storage
+                .open_collection_read_as(writer.store(), scope, &node, runtime)?;
+            let collection =
+                self.storage
+                    .open_collection_write_as(writer.store(), scope, &node, runtime)?;
+            writer
+                .commit(collection, fragment)
+                .with_context(|| format!("commit authored {label}"))?;
+            writer.ensure_downstream(collection).with_context(|| {
+                format!("{label} was committed, but ensuring its derived views failed")
+            })
         })
     }
 
     /// Score a text query against the Memory index as it stands.
     #[cfg(feature = "wemm")]
     fn cosines(&self, scorer: crate::wemm::Scorer<'_>, query: &str) -> Result<crate::wemm::Scores> {
-        self.with_store(&[MEMORY_SCOPE_ID], |pile, signer, runtime| {
-            let source = self.storage.open_collection_local(
-                pile,
-                MEMORY_SCOPE_ID,
-                signer.verifying_key(),
-            )?;
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let pile = writer.store();
+            let source =
+                self.storage
+                    .open_collection_read_as(pile, MEMORY_SCOPE_ID, &node, runtime)?;
             let query = crate::wemm::Query::Text(query);
             scorer.cosines(pile, source, &content_attributes(), runtime, query)
-        })
-    }
-
-    fn publish_comb(&self, fragment: Fragment) -> Result<()> {
-        self.with_store(&[DEFAULT_COMB_SCOPE_ID], |pile, signer, runtime| {
-            let collection = self.storage.open_collection_write(
-                pile,
-                DEFAULT_COMB_SCOPE_ID,
-                signer.verifying_key(),
-                runtime,
-            )?;
-            pile.commit(collection, signer, fragment)
-                .context("commit authored Comb cursor")?;
-            runtime
-                .block_on(crate::storage::ensure_downstream(pile, collection, signer))
-                .context("Comb cursor was committed, but ensuring its derived views failed")
-                .map(drop)
         })
     }
 }
@@ -4141,6 +4114,60 @@ mod tests {
             aliases: BTreeSet::new(),
             corrects: None,
         }
+    }
+
+    #[test]
+    fn typed_memory_and_comb_reopen_without_a_retired_key() -> Result<()> {
+        use triblespace::core::{signing::SCHEME_ML_DSA_44, signing_key_file};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("journal.pile");
+        std::fs::File::create(&path)?;
+        let key = dir.path().join("self.key");
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let owner = crate::storage::Storage::shared_local(path, Some(key));
+        let storage = MemoryStorage { storage: &owner };
+        let chunk = publish_chunk(
+            storage,
+            text_draft(
+                "primrose in bloom",
+                "2026-04-01T00:00:00",
+                "2026-04-01T01:00:00",
+            ),
+        );
+        assert_eq!(crate::memory::index::index(&owner)?, [1; 2]);
+        publish_chunk(
+            storage,
+            text_draft(
+                "violet orchard",
+                "2026-04-02T00:00:00",
+                "2026-04-02T01:00:00",
+            ),
+        );
+        let marker = genid();
+        storage.publish_comb(entity! { &marker @ metadata::tag: &chunk })?;
+        owner.close()?;
+
+        let loaded = storage.load_comb()?;
+        assert!(all_chunk_ids(&loaded.memory.memory.facts).contains(&chunk));
+        assert_eq!(
+            find!(id: Id, pattern!(&loaded.comb.facts, [{ ?id @ metadata::tag: &chunk }]))
+                .collect::<Vec<_>>(),
+            vec![marker.id]
+        );
+        // Search can rebuild over the frozen facts. Check both stored
+        // covers explicitly so that fallback cannot hide a missed update.
+        storage.load_with(|source, snapshot, label| {
+            assert!(crate::memory::index::open_word(snapshot, source)?.is_some());
+            assert!(crate::memory::index::open_trigram(snapshot, source)?.is_some());
+            Ok((
+                MemoryStorage::attach_collection(source, snapshot, label)?,
+                (),
+            ))
+        })?;
+        let hits = search_hits(storage, "primrose")?.hits;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].chunk, format!("{chunk:x}"));
+        owner.close()
     }
 
     #[test]

@@ -57,10 +57,15 @@ fn scoped_cover_dir(storage: &crate::storage::Storage, dir: PathBuf) -> Result<P
     let root = storage
         .collection_handle(crate::schemas::memory::DEFAULT_SCOPE_ID)?
         .context("selected workspace has no Memory root")?;
-    storage.with_pile(|_, signer| {
+    storage.with_authored(|writer, _| {
+        use crate::storage::Author;
+        let identity = match writer.author() {
+            Author::Legacy(key) => hex::encode(key.as_bytes()),
+            Author::Keyed(handle) => format!("keyed-{}", hex::encode(handle.raw)),
+        };
         Ok(dir
             .join("workspace")
-            .join(hex::encode(signer.verifying_key().as_bytes()))
+            .join(identity)
             .join(format!("{:X}", workspace.id))
             .join(hex::encode(root.raw)))
     })
@@ -420,6 +425,44 @@ mod workspace_tests {
         super::super::cli::execute(cli, &mut Out::new(&mut |_| Ok(()))).unwrap();
         assert_eq!(cover_read_state(&default).unwrap().unwrap().1.offset, 0);
         assert!(!pile.exists());
+    }
+
+    #[test]
+    fn typed_workspace_selects_the_same_cover_in_both_cli_paths() -> Result<()> {
+        use triblespace::core::{signing::SCHEME_ML_DSA_44, signing_key_file};
+        let directory = tempfile::tempdir()?;
+        let pile = directory.path().join("node.pile");
+        let key = directory.path().join("self.key");
+        std::fs::File::create(&pile)?;
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let base = Storage::new(pile.clone(), Some(key.clone()));
+        let revision = genid();
+        let cache = directory.path().join("session");
+        let expected = base.with_authored(|writer, _| {
+            let node = writer.key().id();
+            let crate::storage::NodeId::Keyed { public, .. } = &node else { unreachable!() };
+            let root = Storage::register_keyed_private(writer.store(), crate::schemas::memory::DEFAULT_SCOPE_ID, public)?.handle();
+            let config_root = Storage::register_keyed_private_named(writer.store(), crate::config::COLLECTION_NAME, public)?;
+            assert_eq!(config_root.handle(), node.config_handle()?);
+            let routes = entity! { config::anchor: crate::schemas::memory::DEFAULT_SCOPE_ID, config::selects: root };
+            writer.commit(config_root, entity! { &revision @
+                metadata::tag: attrs::WORKSPACE, config::anchor: genid().id,
+                attrs::enrolled: true, metadata::name: "Typed cache binding",
+                attrs::workspace_route*: routes,
+            })?;
+            let crate::storage::Author::Keyed(handle) = writer.author() else { unreachable!() };
+            Ok(cache.join("workspace").join(format!("keyed-{}", hex::encode(handle.raw)))
+                .join(format!("{:X}", revision.id)).join(hex::encode(root.raw)))
+        })?;
+        let args = crate::cli_workspace::WorkspaceArgs {
+            workspace: Some(revision.id),
+        };
+        let selected = args.storage(pile.clone(), Some(key.clone()))?;
+        assert_eq!(scoped_cover_dir(&selected, cache.clone())?, expected);
+        args.scoped(pile, Some(key), |storage| {
+            assert_eq!(scoped_cover_dir(&storage, cache)?, expected);
+            Ok(())
+        })
     }
 
     #[test]

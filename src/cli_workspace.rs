@@ -8,13 +8,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::Args;
-use ed25519_dalek::VerifyingKey;
 use triblespace::core::repo::pile::{Pile, PileFile, PileSnapshot};
 use triblespace::core::repo::{BlobStoreGet, SnapshotSource, StoreRead};
 use triblespace::prelude::*;
 
-use crate::storage::Storage;
-use crate::workspace::{self, config_in, resolve_in};
+use crate::storage::{Host, NodeId, NodeKey, Storage};
+use crate::workspace;
 
 #[derive(Args, Clone, Debug, Default)]
 pub struct WorkspaceArgs {
@@ -41,9 +40,9 @@ impl WorkspaceArgs {
         // Pin the resolved key path as well as its identity: later ambient
         // changes cannot choose another bootstrap for this invocation.
         let key = crate::storage::signer_path(&pile, key.as_deref());
-        let (snapshot, signer) = snapshot(&pile, Some(&key))?;
-        let selected = require_revision(&snapshot, signer, revision)?;
-        Ok(Storage::new(pile, Some(key)).with_workspace(selected, signer))
+        let (snapshot, node) = snapshot(&pile, Some(&key))?;
+        let selected = require_revision(&snapshot, &node, revision)?;
+        Ok(Storage::new(pile, Some(key)).with_workspace(selected, node))
     }
 
     /// Resolve a workspace on the same store the operation will use.
@@ -58,43 +57,48 @@ impl WorkspaceArgs {
         };
         let key = crate::storage::signer_path(&pile, key.as_deref());
         Storage::new(pile, Some(key)).scope(|storage| {
-            let (selected, signer) = storage.with_store(|store, signer, _| {
-                let signer = signer.verifying_key();
-                let snapshot = store
+            let (selected, node) = storage.with_authored(|writer, _| {
+                let node = writer.key().id();
+                let snapshot = writer
+                    .store()
                     .snapshot()
                     .context("observe workspace configuration")?;
-                Ok((require_revision(&snapshot, signer, revision)?, signer))
+                Ok((require_revision(&snapshot, &node, revision)?, node))
             })?;
-            operation(storage.clone().with_workspace(selected, signer))
+            operation(storage.clone().with_workspace(selected, node))
         })
     }
 }
 
 fn require_revision<S: StoreRead>(
     snapshot: &S,
-    signer: VerifyingKey,
+    node: &NodeId,
     revision: Id,
 ) -> Result<workspace::Workspace> {
-    resolve_in(snapshot, signer, revision)?
+    workspace::resolve_in_config(snapshot, node.config_handle()?, revision)?
         .with_context(|| format!("workspace {revision:X} is unavailable; run `faculties workspace list` and choose a current revision"))
 }
 
-fn snapshot(pile: &Path, key: Option<&Path>) -> Result<(PileSnapshot, VerifyingKey)> {
-    let signer = crate::storage::load_signer(pile, key)?.verifying_key();
+fn snapshot(pile: &Path, key: Option<&Path>) -> Result<(PileSnapshot, NodeId)> {
+    let node = NodeKey::load(pile, key)?.id();
     let file = PileFile::open_read_only(pile)
         .with_context(|| format!("open workspace configuration in {}", pile.display()))?;
-    let mut store = Pile::with_host(file, Some(signer));
+    let mut store = match node.host() {
+        Host::Legacy(key) => Pile::with_host(file, Some(key)),
+        Host::Keyed(handle) => Pile::with_keyed_host(file, handle),
+        Host::Switched { place, handle } => Pile::with_switched_hosts(file, place, handle),
+    };
     let snapshot = store
         .snapshot()
         .context("observe workspace configuration")?;
-    Ok((snapshot, signer))
+    Ok((snapshot, node))
 }
 
 /// Discovery is deliberately independent of FACULTIES_WORKSPACE. The output
 /// is a projection of this one observation, not a cached workspace catalog.
 pub fn list(pile: &Path, key: Option<&Path>, out: &mut crate::out::Out<'_>) -> Result<()> {
-    let (snapshot, signer) = snapshot(pile, key)?;
-    let facts = config_in(&snapshot, signer)?;
+    let (snapshot, node) = snapshot(pile, key)?;
+    let facts = workspace::config_at(&snapshot, node.config_handle()?)?;
     let ids = workspace::revision_ids(&facts);
     if ids.is_empty() {
         return out.line("No configured workspaces. Workspace selection does not create a bundle; use Erlkonig's requested workspace setup to create or enroll one.");

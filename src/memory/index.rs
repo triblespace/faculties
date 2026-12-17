@@ -178,29 +178,26 @@ pub(crate) fn literal_chunks(
 /// bring them up to date over what the pile holds; later Memory publications
 /// keep them current via `ensure_downstream`. Returns `[word_docs, trigram_docs]`.
 pub fn index(storage: &Storage) -> Result<[usize; 2]> {
-    storage.with_store(|store, signer, runtime| {
-        let collection = storage.open_collection_write(
-            store,
-            DEFAULT_SCOPE_ID,
-            signer.verifying_key(),
-            runtime,
-        )?;
-        let word = store
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let collection =
+            storage.open_collection_write_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?;
+        writer.preflight_write(collection, runtime)?;
+        let word = writer
+            .store()
             .attach(collection, mapping(Bm25Tokenizer::Word))
             .context("attach Memory word BM25 cover")?;
-        let trigram = store
+        let trigram = writer
+            .store()
             .attach(collection, mapping(Bm25Tokenizer::Trigram))
             .context("attach Memory trigram cover")?;
-        let snapshot = runtime.block_on(async {
-            store
-                .maintain_attached(word, signer)
-                .await
-                .context("maintain Memory word BM25 cover")?;
-            store
-                .maintain_attached(trigram, signer)
-                .await
-                .context("maintain Memory trigram cover")
-        })?;
+        writer
+            .maintain_attached(word, runtime)
+            .context("maintain Memory word BM25 cover")?;
+        writer
+            .maintain_attached(trigram, runtime)
+            .context("maintain Memory trigram cover")?;
+        let snapshot = writer.store().snapshot()?;
         let reader = AcquiringReader::new(snapshot, runtime.clone());
         let word_docs = reader
             .attached_acquiring(word)?
