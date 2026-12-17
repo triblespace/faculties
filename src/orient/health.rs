@@ -2280,18 +2280,53 @@ fn render_health(
     let mut fresh_observers = Vec::new();
     let mut observed = false;
     let mut collection_cache: HashMap<[u8; 32], (CollectionInfo, bool)> = HashMap::new();
-    for (report, node, session, endpoint, created) in find!(
-        (report: Id, node: Id, session: Id, endpoint: ed25519_dalek::VerifyingKey,
-         created: (Epoch, Epoch)),
-        and!(latest.has(report), pattern!(facts, [
-            { ?report @ metadata::tag: &schema::KIND_REPORT, attrs::node: ?node,
-              attrs::session: ?session, metadata::created_at: ?created },
-            { ?node @ attrs::endpoint: ?endpoint },
-        ]))
-    ) {
+    let mut latest_reports: Vec<(Id, Id, Id, crate::schemas::HealthEndpoint, (Epoch, Epoch))> =
+        find!(
+            (report: Id, node: Id, session: Id, endpoint: ed25519_dalek::VerifyingKey,
+             created: (Epoch, Epoch)),
+            and!(latest.has(report), pattern!(facts, [
+                { ?report @ metadata::tag: &schema::KIND_REPORT, attrs::node: ?node,
+                  attrs::session: ?session, metadata::created_at: ?created },
+                { ?node @ attrs::endpoint: ?endpoint },
+            ]))
+        )
+        .map(|(report, node, session, endpoint, created)| {
+            (
+                report,
+                node,
+                session,
+                crate::schemas::HealthEndpoint::Legacy(Inline::new(endpoint.to_bytes())),
+                created,
+            )
+        })
+        .chain(
+            find!(
+                (report: Id, node: Id, session: Id, key: triblespace::core::capability::keyed::Principal,
+                 created: (Epoch, Epoch)),
+                and!(latest.has(report), pattern!(facts, [
+                    { ?report @ metadata::tag: &schema::KIND_REPORT, attrs::node: ?node,
+                      attrs::session: ?session, metadata::created_at: ?created },
+                    { ?node @ attrs::endpoint_key: ?key },
+                ]))
+            )
+            .map(|(report, node, session, key, created)| {
+                (
+                    report,
+                    node,
+                    session,
+                    crate::schemas::HealthEndpoint::Keyed(key),
+                    created,
+                )
+            }),
+        )
+        .collect();
+    latest_reports.sort_unstable_by_key(|(report, node, session, endpoint, created)| {
+        (*endpoint, *node, *report, *session, created.1)
+    });
+    latest_reports.dedup();
+    for (report, node, session, endpoint, created) in latest_reports {
         observed = true;
-        let endpoint = hex::encode(endpoint.to_bytes());
-        let observer = &endpoint[..12];
+        let observer = endpoint.short_label();
         let age = format_age(now_key, created.1.to_tai_duration().total_nanoseconds());
         let stale_at =
             created.1 + hifitime::Duration::from_total_nanoseconds(max_age.as_nanos() as i128);
@@ -6083,5 +6118,262 @@ mod tests {
         );
         assert!(resident.gets.borrow().is_empty());
         assert_eq!(acquiring.gets.borrow().len(), 4);
+    }
+
+    #[test]
+    fn keyed_observer_reports_render_alert_go_stale_and_recover() {
+        use crate::schemas::HealthEndpoint;
+        use triblespace::core::repo::pile::{Pile, PileFile};
+        use triblespace::core::signing::Signer;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("keyed-health.pile");
+        std::fs::File::create(&path).unwrap();
+        let signer = Signer::ml_dsa_44_from_seed(&[88; 32]).unwrap();
+        let keyed = crate::storage::KeyedNode::new(signer, None).unwrap();
+        let handle = keyed.handle();
+        let node_key = NodeKey::Keyed(keyed.clone());
+        let label = HealthEndpoint::Keyed(handle).short_label();
+        let peer_bytes = typed_peer(89);
+        let peer_prefix = hex::encode(&peer_bytes[..6]);
+
+        let mut store = FacultyStore::local(crate::storage::SharedPile::new(
+            Pile::with_keyed_host(PileFile::open(&path).unwrap(), handle),
+        ));
+        let sources = test_block_on(HealthSources::open(
+            &test_storage(),
+            &mut store,
+            &node_key,
+            Duration::from_secs(60),
+        ))
+        .unwrap();
+
+        let maintain_keyed = |store: &mut FacultyStore| {
+            store
+                .with_local(|local| {
+                    pollster::block_on(async {
+                        for source in [&sources.health, &sources.relations] {
+                            crate::storage::tolerate_own_lag(
+                                local
+                                    .ensure_attached_keyed(source.succinct, keyed.signer())
+                                    .await,
+                            )?;
+                            crate::storage::tolerate_own_lag(
+                                local
+                                    .ensure_attached_keyed(source.rank9, keyed.signer())
+                                    .await,
+                            )?;
+                        }
+                        crate::storage::tolerate_own_lag(
+                            local
+                                .ensure_attached_keyed(sources.latest, keyed.signer())
+                                .await,
+                        )?;
+                        crate::storage::tolerate_own_lag(
+                            local
+                                .ensure_attached_keyed(
+                                    sources.presentations.succinct,
+                                    keyed.signer(),
+                                )
+                                .await,
+                        )?;
+                        crate::storage::tolerate_own_lag(
+                            local
+                                .ensure_attached_keyed(
+                                    sources.presentations.rank9,
+                                    keyed.signer(),
+                                )
+                                .await,
+                        )?;
+                        Ok(())
+                    })
+                })
+                .unwrap();
+        };
+
+        let mut publish_keyed = |store: &mut FacultyStore, facts: Fragment| {
+            store
+                .with_local(|local| {
+                    crate::storage::Authored::new(local, &node_key)
+                        .commit(sources.health.source, facts)
+                })
+                .unwrap();
+            maintain_keyed(store);
+        };
+
+        let mut recorder = Recorder::new_keyed(handle);
+        let recipient = fucid();
+
+        // 1. Fresh keyed report with an alerting store condition and a peer-scoped collection condition.
+        let report_1 = recorder
+            .record(
+                at(0.0),
+                [
+                    store_condition(State::Stalled, true),
+                    Condition {
+                        component: Component::Collection,
+                        collection: None,
+                        peer: Some(peer_bytes),
+                        state: State::Current,
+                        alert: false,
+                    },
+                ],
+            )
+            .unwrap();
+        publish_keyed(&mut store, report_1);
+        let obs_1 = sources.at(store.snapshot().unwrap(), at(10.0)).unwrap();
+        let rendered_1 = obs_1.report();
+        assert!(
+            rendered_1
+                .text
+                .contains(&format!("- observer [{label}], sample 10s ago: fresh")),
+            "{}",
+            rendered_1.text
+        );
+        assert!(
+            rendered_1
+                .text
+                .contains(&format!("collection sync via [{peer_prefix}]: converged")),
+            "{}",
+            rendered_1.text
+        );
+        let details_1: Vec<_> = rendered_1
+            .attention
+            .events
+            .values()
+            .map(AttentionEvent::reason)
+            .collect();
+        assert!(
+            details_1
+                .iter()
+                .any(|d| d.contains(&format!("observer [{label}] serving snapshot"))),
+            "{details_1:?}"
+        );
+        // Attention render must agree with dashboard on every waking event.
+        assert_eq!(obs_1.attention().attention, rendered_1.attention);
+
+        // 2. Stale keyed report wakes after STALE_NEWS_AFTER_MAX_AGES * max_age (120s).
+        let obs_stale = sources.at(store.snapshot().unwrap(), at(130.0)).unwrap();
+        let stale_report = obs_stale.report();
+        assert!(
+            stale_report
+                .text
+                .contains(&format!("- observer [{label}], sample 2m ago: unknown (report too old)")),
+            "{}",
+            stale_report.text
+        );
+        let stale_news = obs_stale.news(*recipient, &stale_report);
+        let (stale_ids, stale_text) = match stale_news {
+            News::Report { events, text, .. } => (events, text),
+            News::Quiet => panic!("expected stale alert for keyed observer"),
+        };
+        assert!(
+            stale_text.contains(&format!("observer [{label}] report exceeds reader maximum age")),
+            "{stale_text}"
+        );
+        // Record presentation of the stale alert with the keyed signer so recovery fires once.
+        let presented = entity! {
+            metadata::tag: &KIND_PRESENTED,
+            presentation::persona: *recipient,
+            presentation::event*: stale_ids.iter().copied(),
+        };
+        store
+            .with_local(|local| {
+                crate::storage::Authored::new(local, &node_key)
+                    .commit(sources.presentations.source, presented)
+            })
+            .unwrap();
+        maintain_keyed(&mut store);
+
+        // 3. New fresh keyed report triggers fresh-again recovery with the keyed short label.
+        let report_2 = recorder
+            .record(at(140.0), [store_condition(State::Current, false)])
+            .unwrap();
+        publish_keyed(&mut store, report_2);
+        let obs_fresh = sources.at(store.snapshot().unwrap(), at(145.0)).unwrap();
+        let fresh_report = obs_fresh.report();
+        assert!(
+            fresh_report
+                .text
+                .contains(&format!("- observer [{label}], sample 5s ago: fresh")),
+            "{}",
+            fresh_report.text
+        );
+        let fresh_news = obs_fresh.news(*recipient, &fresh_report);
+        let fresh_text = match fresh_news {
+            News::Report { text, .. } => text,
+            News::Quiet => panic!("expected fresh-again recovery for keyed observer"),
+        };
+        assert!(
+            fresh_text.contains(&format!("observer [{label}] report fresh again")),
+            "{fresh_text}"
+        );
+
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn retained_legacy_and_keyed_observers_coexist_with_distinct_labels() {
+        use crate::schemas::HealthEndpoint;
+        use triblespace::core::signing::Signer;
+
+        let mut f = Fixture::new();
+        let legacy_key = f.signer.verifying_key();
+        let legacy_label =
+            HealthEndpoint::Legacy(Inline::new(legacy_key.to_bytes())).short_label();
+
+        let keyed_signer = Signer::ml_dsa_44_from_seed(&[91; 32]).unwrap();
+        let keyed_handle = keyed_signer.public_key().get_handle();
+        let keyed_label = HealthEndpoint::Keyed(keyed_handle).short_label();
+
+        // Also include a synthetic keyed node whose 32 raw bytes coincide with
+        // the legacy verifying key bytes, confirming no equivalence between kinds.
+        let same_bytes_handle: triblespace::core::capability::keyed::Principal =
+            Inline::new(legacy_key.to_bytes());
+        let same_bytes_keyed_label = HealthEndpoint::Keyed(same_bytes_handle).short_label();
+        assert_ne!(legacy_label, same_bytes_keyed_label);
+
+        let mut legacy_recorder = Recorder::new(legacy_key);
+        let mut keyed_recorder = Recorder::new_keyed(keyed_handle);
+        let mut same_bytes_recorder = Recorder::new_keyed(same_bytes_handle);
+
+        f.publish(
+            legacy_recorder
+                .record(at(0.0), [store_condition(State::Current, false)])
+                .unwrap(),
+        );
+        f.publish(
+            keyed_recorder
+                .record(at(200.0), [store_condition(State::Current, false)])
+                .unwrap(),
+        );
+        f.publish(
+            same_bytes_recorder
+                .record(at(205.0), [store_condition(State::Current, false)])
+                .unwrap(),
+        );
+
+        let rendered = f.observe_at(at(210.0)).report();
+        assert!(
+            rendered.text.contains(&format!(
+                "- observer [{legacy_label}], sample 3m ago: unknown (report too old)"
+            )),
+            "{}",
+            rendered.text
+        );
+        assert!(
+            rendered
+                .text
+                .contains(&format!("- observer [{keyed_label}], sample 10s ago: fresh")),
+            "{}",
+            rendered.text
+        );
+        assert!(
+            rendered.text.contains(&format!(
+                "- observer [{same_bytes_keyed_label}], sample 5s ago: fresh"
+            )),
+            "{}",
+            rendered.text
+        );
     }
 }
