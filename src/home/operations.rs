@@ -793,7 +793,7 @@ where
     Ok(status)
 }
 
-/// Advance this key's own commits into the Rank9 view and freeze it.
+/// Freeze the Home Rank9 projection without read-side upkeep.
 ///
 /// With `notes`, the read answers over what is here and names the
 /// foundations it could not load there; without, it refuses an incomplete
@@ -810,18 +810,9 @@ fn observe(
     let node = writer.key().id();
     let source =
         storage.open_collection_read_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?;
-    let (succinct, rank9) = crate::storage::attach_fact_indexes(writer.store(), source)?;
-    writer
-        .maintain_attached(succinct, runtime)
-        .context("maintain Home fact collection")?;
-    writer
-        .maintain_attached(rank9, runtime)
-        .context("maintain Home fact collection")?;
+    let (_succinct, rank9) = crate::storage::attach_fact_indexes(writer.store(), source)?;
     let snapshot = AcquiringReader::new(
-        writer
-            .store()
-            .snapshot()
-            .context("freeze maintained Home snapshot")?,
+        writer.store().snapshot().context("freeze Home snapshot")?,
         Arc::clone(runtime),
     );
     let facts = match notes {
@@ -1148,6 +1139,70 @@ mod tests {
         reopened.with_authored(|writer, _| {
             assert_eq!(writer.store().snapshot()?.keyed_commits(root)?.len(), 2);
             Ok(())
-        })
+        })?;
+
+        // Absent and malformed unattached keyed foundations: tolerant
+        // `bridge_status()` reports both in notes without upkeep failing first;
+        // strict `rooms()` refuses with IncompleteAttachedRead.
+        let (absent_hex, malformed_hex) = reopened.with_authored(|writer, _| {
+            use crate::storage::NodeKey;
+            use triblespace::core::blob::Blob;
+            use triblespace::core::collection::{
+                empty_metadata_handle, CollectionData, KeyedCommit,
+            };
+            use triblespace::core::repo::KeyedCommitStore;
+            use triblespace::core::signing::{SigningPublicKey, SigningSignature};
+            use triblespace::prelude::blobencodings::RawBytes;
+            let NodeKey::Keyed(node) = writer.key() else {
+                unreachable!();
+            };
+            let signer = node.signer();
+            let absent: CollectionData = Inline::new([0x5a; 32]);
+            let malformed_blob = writer
+                .store()
+                .put::<RawBytes, _>(Blob::<RawBytes>::new(anybytes::Bytes::from_source(
+                    b"not a valid simple archive".to_vec(),
+                )))
+                .map_err(|e| anyhow!("put malformed blob: {e:?}"))?;
+            let malformed: CollectionData = Inline::new(malformed_blob.raw);
+            for data in [absent, malformed] {
+                let (record, pub_blob, sig_blob) =
+                    KeyedCommit::sign(signer, root, data, empty_metadata_handle())?;
+                writer
+                    .store()
+                    .put::<SigningPublicKey, _>(pub_blob)
+                    .map_err(|e| anyhow!("put pubkey: {e:?}"))?;
+                writer
+                    .store()
+                    .put::<SigningSignature, _>(sig_blob)
+                    .map_err(|e| anyhow!("put sig: {e:?}"))?;
+                writer
+                    .store()
+                    .insert_keyed_commit(&record)
+                    .map_err(|e| anyhow!("insert keyed commit: {e:?}"))?;
+            }
+            Ok((hex::encode(absent.raw), hex::encode(malformed.raw)))
+        })?;
+        let reopened_home = Home::with_storage(reopened);
+        let noted = reopened_home.bridge_status()?;
+        assert_eq!(noted.selected()?.bridge_id, "bridge-typed");
+        assert!(
+            noted.notes.iter().any(|note| note.contains(&absent_hex)),
+            "{:?}",
+            noted.notes
+        );
+        assert!(
+            noted.notes.iter().any(|note| note.contains(&malformed_hex)),
+            "{:?}",
+            noted.notes
+        );
+        let strict_err = reopened_home.rooms().unwrap_err();
+        assert!(
+            strict_err
+                .chain()
+                .any(|cause| cause.is::<crate::storage::IncompleteAttachedRead>()),
+            "{strict_err:#}"
+        );
+        Ok(())
     }
 }

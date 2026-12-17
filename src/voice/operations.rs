@@ -245,21 +245,13 @@ impl VoiceStorage<'_> {
                 &node,
                 runtime,
             )?;
-            let (maintained_succinct, maintained_rank9) =
+            let (_maintained_succinct, maintained_rank9) =
                 crate::storage::attach_fact_indexes(writer.store(), collection)?;
-            // Derive this key's own commits into each view; the root is
-            // not acquired, and what the views lack is lag.
-            writer
-                .maintain_attached(maintained_succinct, runtime)
-                .context("maintain Voice fact collection")?;
-            writer
-                .maintain_attached(maintained_rank9, runtime)
-                .context("maintain Voice fact collection")?;
             let store_snapshot = AcquiringReader::new(
                 writer
                     .store()
                     .snapshot()
-                    .context("freeze maintained Voice fact collection")?,
+                    .context("freeze Voice fact collection")?,
                 runtime.clone(),
             );
             let mut notes = Vec::new();
@@ -763,7 +755,16 @@ mod residual_tests {
         let directory = tempfile::tempdir().unwrap();
         let storage = storage(directory.path());
         let voice = Voice::with_storage(storage.clone());
-        malformed_in(&storage, COLLECTION_SCOPE_ID);
+        let pending = malformed_in(&storage, COLLECTION_SCOPE_ID);
+        let noted = voice.routes().unwrap();
+        assert!(
+            noted.notes.iter().any(|note| note.contains(&pending)),
+            "{:?}",
+            noted.notes
+        );
+        let error = voice.route(Channel::Say).unwrap_err();
+        assert!(refuses_incomplete(&error, &pending), "{error:#}");
+        crate::storage::residual_fixture::malformed_attachment_in(&storage, COLLECTION_SCOPE_ID);
         let error = voice.routes().unwrap_err();
         assert!(is_fault(&error), "{error:#}");
         storage.close().unwrap();
@@ -849,6 +850,76 @@ mod residual_tests {
         reopened.with_authored(|writer, _| {
             assert_eq!(writer.store().snapshot()?.keyed_commits(root)?.len(), 2);
             Ok(())
-        })
+        })?;
+
+        // Absent and malformed unattached keyed foundations: tolerant `routes()`
+        // reports both in notes without upkeep failing first; strict `route()`
+        // refuses with IncompleteAttachedRead.
+        let (absent_hex, malformed_hex) = reopened.with_authored(|writer, _| {
+            use crate::storage::NodeKey;
+            use triblespace::core::blob::Blob;
+            use triblespace::core::collection::{
+                empty_metadata_handle, CollectionData, KeyedCommit,
+            };
+            use triblespace::core::repo::KeyedCommitStore;
+            use triblespace::core::signing::{SigningPublicKey, SigningSignature};
+            use triblespace::prelude::blobencodings::RawBytes;
+            let NodeKey::Keyed(node) = writer.key() else {
+                unreachable!();
+            };
+            let signer = node.signer();
+            let absent: CollectionData = Inline::new([0x5a; 32]);
+            let malformed_blob = writer
+                .store()
+                .put::<RawBytes, _>(Blob::<RawBytes>::new(anybytes::Bytes::from_source(
+                    b"not a valid simple archive".to_vec(),
+                )))
+                .map_err(|e| anyhow::anyhow!("put malformed blob: {e:?}"))?;
+            let malformed: CollectionData = Inline::new(malformed_blob.raw);
+            for data in [absent, malformed] {
+                let (record, pub_blob, sig_blob) =
+                    KeyedCommit::sign(signer, root, data, empty_metadata_handle())?;
+                writer
+                    .store()
+                    .put::<SigningPublicKey, _>(pub_blob)
+                    .map_err(|e| anyhow::anyhow!("put pubkey: {e:?}"))?;
+                writer
+                    .store()
+                    .put::<SigningSignature, _>(sig_blob)
+                    .map_err(|e| anyhow::anyhow!("put sig: {e:?}"))?;
+                writer
+                    .store()
+                    .insert_keyed_commit(&record)
+                    .map_err(|e| anyhow::anyhow!("insert keyed commit: {e:?}"))?;
+            }
+            Ok((hex::encode(absent.raw), hex::encode(malformed.raw)))
+        })?;
+        let noted = reopened_voice.routes()?;
+        assert_eq!(
+            noted
+                .iter()
+                .find(|policy| policy.channel == Channel::Say)
+                .unwrap()
+                .devices,
+            devices
+        );
+        assert!(
+            noted.notes.iter().any(|note| note.contains(&absent_hex)),
+            "{:?}",
+            noted.notes
+        );
+        assert!(
+            noted.notes.iter().any(|note| note.contains(&malformed_hex)),
+            "{:?}",
+            noted.notes
+        );
+        let strict_err = reopened_voice.route(Channel::Say).unwrap_err();
+        assert!(
+            strict_err
+                .chain()
+                .any(|cause| cause.is::<crate::storage::IncompleteAttachedRead>()),
+            "{strict_err:#}"
+        );
+        Ok(())
     }
 }

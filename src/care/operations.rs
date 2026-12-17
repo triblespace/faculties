@@ -516,13 +516,7 @@ fn observe_relations(
     let node = writer.key().id();
     let source =
         storage.open_collection_read_as(writer.store(), RELATIONS_SCOPE_ID, &node, runtime)?;
-    let (succinct, rank9) = crate::storage::attach_fact_indexes(writer.store(), source)?;
-    writer
-        .maintain_attached(succinct, runtime)
-        .context("maintain Relations fact collection")?;
-    writer
-        .maintain_attached(rank9, runtime)
-        .context("maintain Relations fact collection")?;
+    let (_succinct, rank9) = crate::storage::attach_fact_indexes(writer.store(), source)?;
     let snapshot = writer
         .store()
         .snapshot()
@@ -827,6 +821,59 @@ mod tests {
                 2
             );
             Ok(())
-        })
+        })?;
+
+        // An unattached absent/malformed keyed foundation in Relations causes
+        // strict subject resolution in Care to refuse with IncompleteAttachedRead.
+        reopened.with_authored(|writer, _| {
+            use crate::storage::NodeKey;
+            use triblespace::core::blob::Blob;
+            use triblespace::core::collection::{
+                empty_metadata_handle, CollectionData, KeyedCommit,
+            };
+            use triblespace::core::repo::KeyedCommitStore;
+            use triblespace::core::signing::{SigningPublicKey, SigningSignature};
+            use triblespace::prelude::blobencodings::RawBytes;
+            let NodeKey::Keyed(node) = writer.key() else {
+                unreachable!();
+            };
+            let signer = node.signer();
+            let absent: CollectionData = Inline::new([0x5a; 32]);
+            let malformed_blob = writer
+                .store()
+                .put::<RawBytes, _>(Blob::<RawBytes>::new(anybytes::Bytes::from_source(
+                    b"not a valid simple archive".to_vec(),
+                )))
+                .map_err(|e| anyhow::anyhow!("put malformed blob: {e:?}"))?;
+            let malformed: CollectionData = Inline::new(malformed_blob.raw);
+            for data in [absent, malformed] {
+                let (record, pub_blob, sig_blob) =
+                    KeyedCommit::sign(signer, relations_root, data, empty_metadata_handle())?;
+                writer
+                    .store()
+                    .put::<SigningPublicKey, _>(pub_blob)
+                    .map_err(|e| anyhow::anyhow!("put pubkey: {e:?}"))?;
+                writer
+                    .store()
+                    .put::<SigningSignature, _>(sig_blob)
+                    .map_err(|e| anyhow::anyhow!("put sig: {e:?}"))?;
+                writer
+                    .store()
+                    .insert_keyed_commit(&record)
+                    .map_err(|e| anyhow::anyhow!("insert keyed commit: {e:?}"))?;
+            }
+            Ok(())
+        })?;
+        let strict_err = Care::with_storage(reopened)
+            .table(&subject, None, None)
+            .err()
+            .context("strict Care subject resolution must refuse unread Relations foundations")?;
+        assert!(
+            strict_err
+                .chain()
+                .any(|cause| cause.is::<crate::storage::IncompleteAttachedRead>()),
+            "{strict_err:#}"
+        );
+        Ok(())
     }
 }

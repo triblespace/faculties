@@ -309,19 +309,11 @@ impl WebStorage<'_> {
                 &node,
                 runtime,
             )?;
-            let (profiles_succinct, profiles_rank9) =
+            let (_profiles_succinct, profiles_rank9) =
                 crate::storage::attach_fact_indexes(writer.store(), source)?;
             let secrets_collection =
                 self.storage
                     .open_secrets_read_as(writer.store(), &node, runtime)?;
-            // Derive this key's own commits into each view; the root is
-            // not acquired, and what the views lack is lag.
-            writer
-                .maintain_attached(profiles_succinct, runtime)
-                .context("maintain Profiles fact collection")?;
-            writer
-                .maintain_attached(profiles_rank9, runtime)
-                .context("maintain Profiles fact collection")?;
             let secrets = writer
                 .observe_secrets(secrets_collection, runtime)
                 .context("observe configured Secrets collection")?;
@@ -1109,6 +1101,59 @@ mod tests {
                 .iter()
                 .all(|commit| Author::Keyed(commit.public_key()) == writer.author()));
             Ok(())
-        })
+        })?;
+
+        // An unattached absent/malformed keyed foundation in Profiles causes
+        // strict credential resolution to refuse with IncompleteAttachedRead.
+        switched.with_authored(|writer, _| {
+            use crate::storage::NodeKey;
+            use triblespace::core::blob::Blob;
+            use triblespace::core::collection::{
+                empty_metadata_handle, CollectionData, KeyedCommit,
+            };
+            use triblespace::core::repo::KeyedCommitStore;
+            use triblespace::core::signing::{SigningPublicKey, SigningSignature};
+            use triblespace::prelude::blobencodings::RawBytes;
+            let NodeKey::Keyed(node) = writer.key() else {
+                unreachable!();
+            };
+            let signer = node.signer();
+            let absent: CollectionData = Inline::new([0x5a; 32]);
+            let malformed_blob = writer
+                .store()
+                .put::<RawBytes, _>(Blob::<RawBytes>::new(anybytes::Bytes::from_source(
+                    b"not a valid simple archive".to_vec(),
+                )))
+                .map_err(|e| anyhow!("put malformed blob: {e:?}"))?;
+            let malformed: CollectionData = Inline::new(malformed_blob.raw);
+            for data in [absent, malformed] {
+                let (record, pub_blob, sig_blob) =
+                    KeyedCommit::sign(signer, profiles_root, data, empty_metadata_handle())?;
+                writer
+                    .store()
+                    .put::<SigningPublicKey, _>(pub_blob)
+                    .map_err(|e| anyhow!("put pubkey: {e:?}"))?;
+                writer
+                    .store()
+                    .put::<SigningSignature, _>(sig_blob)
+                    .map_err(|e| anyhow!("put sig: {e:?}"))?;
+                writer
+                    .store()
+                    .insert_keyed_commit(&record)
+                    .map_err(|e| anyhow!("insert keyed commit: {e:?}"))?;
+            }
+            Ok(())
+        })?;
+        let strict_err = WebStorage { storage: &switched }
+            .open_web_secrets()
+            .err()
+            .context("strict Profiles credential read must refuse unread foundations")?;
+        assert!(
+            strict_err
+                .chain()
+                .any(|cause| cause.is::<crate::storage::IncompleteAttachedRead>()),
+            "{strict_err:#}"
+        );
+        Ok(())
     }
 }

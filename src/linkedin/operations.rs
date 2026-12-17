@@ -329,21 +329,13 @@ impl RelationsStorage<'_> {
                 &node,
                 runtime,
             )?;
-            let (maintained_succinct, maintained_rank9) =
+            let (_maintained_succinct, maintained_rank9) =
                 crate::storage::attach_fact_indexes(writer.store(), collection)?;
-            // Derive this key's own commits into each view; the root is
-            // not acquired, and what the views lack is lag.
-            writer
-                .maintain_attached(maintained_succinct, runtime)
-                .context("maintain Relations fact collection")?;
-            writer
-                .maintain_attached(maintained_rank9, runtime)
-                .context("maintain Relations fact collection")?;
             let reader = AcquiringReader::new(
                 writer
                     .store()
                     .snapshot()
-                    .context("freeze maintained Relations fact collection")?,
+                    .context("freeze Relations fact collection")?,
                 runtime.clone(),
             );
             let mut notes = Vec::new();
@@ -2110,6 +2102,71 @@ mod tests {
         reopened.with_authored(|writer, _| {
             assert_eq!(writer.store().snapshot()?.keyed_commits(root)?.len(), 2);
             Ok(())
-        })
+        })?;
+
+        // Absent and malformed unattached keyed foundations: tolerant `review()`
+        // reports both in notes without upkeep failing first; strict `import()`
+        // refuses with IncompleteAttachedRead.
+        let (absent_hex, malformed_hex) = reopened.with_authored(|writer, _| {
+            use crate::storage::NodeKey;
+            use triblespace::core::blob::Blob;
+            use triblespace::core::collection::{
+                empty_metadata_handle, CollectionData, KeyedCommit,
+            };
+            use triblespace::core::repo::KeyedCommitStore;
+            use triblespace::core::signing::{SigningPublicKey, SigningSignature};
+            use triblespace::prelude::blobencodings::RawBytes;
+            let NodeKey::Keyed(node) = writer.key() else {
+                unreachable!();
+            };
+            let signer = node.signer();
+            let absent: CollectionData = Inline::new([0x5a; 32]);
+            let malformed_blob = writer
+                .store()
+                .put::<RawBytes, _>(Blob::<RawBytes>::new(anybytes::Bytes::from_source(
+                    b"not a valid simple archive".to_vec(),
+                )))
+                .map_err(|e| anyhow!("put malformed blob: {e:?}"))?;
+            let malformed: CollectionData = Inline::new(malformed_blob.raw);
+            for data in [absent, malformed] {
+                let (record, pub_blob, sig_blob) =
+                    KeyedCommit::sign(signer, root, data, empty_metadata_handle())?;
+                writer
+                    .store()
+                    .put::<SigningPublicKey, _>(pub_blob)
+                    .map_err(|e| anyhow!("put pubkey: {e:?}"))?;
+                writer
+                    .store()
+                    .put::<SigningSignature, _>(sig_blob)
+                    .map_err(|e| anyhow!("put sig: {e:?}"))?;
+                writer
+                    .store()
+                    .insert_keyed_commit(&record)
+                    .map_err(|e| anyhow!("insert keyed commit: {e:?}"))?;
+            }
+            Ok((hex::encode(absent.raw), hex::encode(malformed.raw)))
+        })?;
+        let noted = reopened_faculty.review(10)?;
+        assert!(noted.pairs.is_empty());
+        assert!(
+            noted.notes.iter().any(|note| note.contains(&absent_hex)),
+            "{:?}",
+            noted.notes
+        );
+        assert!(
+            noted.notes.iter().any(|note| note.contains(&malformed_hex)),
+            "{:?}",
+            noted.notes
+        );
+        let strict_err = reopened_faculty
+            .import(&[connection("Third", "linkedin.com/in/third", "")], false)
+            .unwrap_err();
+        assert!(
+            strict_err
+                .chain()
+                .any(|cause| cause.is::<crate::storage::IncompleteAttachedRead>()),
+            "{strict_err:#}"
+        );
+        Ok(())
     }
 }
