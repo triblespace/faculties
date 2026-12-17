@@ -187,3 +187,92 @@ fn in_ranges_holds_exactly_the_covered_ids() {
     assert_eq!(held, vec![1, 2, 3, 6, 7, 10]);
     assert!(!in_ranges(&Vec::new(), 1));
 }
+
+#[test]
+fn typed_feed_commits_ensures_indexes_and_reopens_without_legacy_key() -> Result<()> {
+    use crate::storage::{Author, KeyedWriteRefused, Storage};
+    use triblespace::core::{repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44, signing_key_file};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("feed.pile");
+    std::fs::File::create(&path)?;
+    let key = dir.path().join("self.key");
+    let other = dir.path().join("other.key");
+    signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+    signing_key_file::init_typed(&other, SCHEME_ML_DSA_44)?;
+
+    let storage = Storage::shared_local(path.clone(), Some(key.clone()));
+    let root = storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        Ok(storage
+            .open_collection_write_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?
+            .handle())
+    })?;
+    let storage = storage.with_collections([(DEFAULT_SCOPE_ID, root)].into());
+    let feed = Feed::new(storage.clone());
+
+    let at1 = crate::clock::point(Epoch::from_unix_seconds(100.0))?;
+    let mut first = law_fragment(HACKER_NEWS);
+    let (v1, _) = version_fragment(HACKER_NEWS, &story(10, "marigold quartz"))?;
+    first += v1;
+    first += cutoff_fragment(HACKER_NEWS.id, 10, at1);
+    // Commit without ensuring, then close and reopen to exercise ensure() on ML-DSA-44.
+    feed.commit(first, "first typed batch", false)?;
+    storage.close()?;
+
+    let reopened = Storage::shared_local(path.clone(), Some(key.clone()))
+        .with_collections([(DEFAULT_SCOPE_ID, root)].into());
+    let feed = Feed::new(reopened.clone());
+    feed.ensure()?;
+    let seen = feed.read(|facts, _, notes| {
+        assert!(notes.is_empty(), "{notes:?}");
+        Ok(numbers_with_versions(facts, HACKER_NEWS.id)?)
+    })?;
+    assert_eq!(seen, BTreeSet::from([10]));
+
+    let (title_docs, text_docs) = feed.index()?;
+    assert_eq!((title_docs, text_docs), (1, 0));
+    let (hits, notes) = feed.search("marigold")?;
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(hits.len(), 1);
+
+    // A later ensured commit must advance the already-registered BM25 cover automatically.
+    let mut second_item = story(11, "bergamot");
+    second_item.content = Some("cardamom infusion".into());
+    let (v2, _) = version_fragment(HACKER_NEWS, &second_item)?;
+    feed.commit(v2, "second typed batch", true)?;
+    reopened.close()?;
+
+    let denied = Feed::new(
+        Storage::new(path.clone(), Some(other)).with_collections([(DEFAULT_SCOPE_ID, root)].into()),
+    );
+    let (v3, _) = version_fragment(HACKER_NEWS, &story(12, "unadmitted"))?;
+    for error in [
+        denied.commit(v3, "refused", true).unwrap_err(),
+        denied.index().unwrap_err(),
+    ] {
+        assert_eq!(
+            error
+                .downcast_ref::<KeyedWriteRefused>()
+                .context("expected WRITE refusal")?
+                .collection,
+            root
+        );
+    }
+
+    let final_storage =
+        Storage::shared_local(path, Some(key)).with_collections([(DEFAULT_SCOPE_ID, root)].into());
+    let feed = Feed::new(final_storage.clone());
+    let (hits2, notes2) = feed.search("cardamom")?;
+    assert!(notes2.is_empty(), "{notes2:?}");
+    assert_eq!(hits2.len(), 1);
+    final_storage.with_authored(|writer, _| {
+        let commits = writer.store().snapshot()?.keyed_commits(root)?;
+        assert_eq!(commits.len(), 2);
+        assert!(commits
+            .iter()
+            .all(|commit| Author::Keyed(commit.public_key()) == writer.author()));
+        Ok(())
+    })?;
+    final_storage.close()
+}

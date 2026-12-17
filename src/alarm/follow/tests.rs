@@ -84,11 +84,10 @@ fn an_alarm_follower_runs_r1_records_jp_reply_as_the_ack_and_ends() {
                 T0 + 3 * MINUTE + 30 * SECOND,
                 Some("100000000000000901"),
             );
-            fixture.storage.with_store(|pile, signer, runtime| {
+            fixture.storage.with_authored(|writer, runtime| {
                 commit_to(
                     &fixture.storage,
-                    pile,
-                    signer,
+                    writer,
                     runtime,
                     DISCORD_SCOPE_ID,
                     "Discord",
@@ -508,11 +507,10 @@ fn reply(fixture: &crate::alarm::operations::tests::Fixture, at: i128) -> Result
     );
     fixture
         .storage
-        .with_store(|pile, signer, runtime| {
+        .with_authored(|writer, runtime| {
             commit_to(
                 &fixture.storage,
-                pile,
-                signer,
+                writer,
                 runtime,
                 DISCORD_SCOPE_ID,
                 "Discord",
