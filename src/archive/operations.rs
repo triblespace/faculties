@@ -1134,7 +1134,6 @@ fn brings_input(facts: &FactArchive, node: Id) -> bool {
 /// for a reader that shows many nodes at once. A stop's predecessors are
 /// stopped, and so are theirs while the node between brings no input.
 /// Withholds from every reader; no provider is declared here.
-#[cfg_attr(not(feature = "widgets"), allow(dead_code))]
 pub(crate) fn classifier_stopped(facts: &FactArchive) -> BTreeSet<Id> {
     let mut stopped = BTreeSet::new();
     for (_, stop) in CLASSIFIER_STOPS {
@@ -5375,6 +5374,24 @@ mod tests {
         printed(|out| {
             compact::run_thread_compact(storage(fixture), id, max_bytes, Reading::default(), out)
         })
+    }
+
+    #[test]
+    fn compact_preserves_stop_notices_and_unaffected_input() {
+        let fixture = fixture();
+        stopped_session(&fixture);
+        let id = holder(&fixture, "violet lantern probe");
+        let retry = holder(&fixture, "copper bell retry");
+        let view = compact_of(&fixture, &retry, 8192).unwrap();
+        assert!(view.contains("plain opening words"), "{view}");
+        assert!(
+            view.contains(&format!(
+                "withheld {id}: a safety classifier stopped a claude-test-9 turn"
+            )),
+            "{view}"
+        );
+        assert!(!view.contains("violet lantern probe"), "{view}");
+        assert!(!view.contains("copper bell retry"), "{view}");
     }
 
     /// Under a small cap the compact view is within it, keeps the newest
