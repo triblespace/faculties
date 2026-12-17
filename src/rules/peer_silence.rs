@@ -790,7 +790,25 @@ impl Observer {
         let mut sensed = Fragment::empty();
         let mut raise_candidates = Vec::new();
         let mut recover_candidates = Vec::new();
+        let mut pending_placements: Vec<(HostKey, TrackedWarning, Id)> = Vec::new();
         let mut recheck_at: Option<i128> = None;
+
+        // Complete any already-written demand Message whose SPAWN placement
+        // was interrupted, regardless of whether the peer is currently fresh or
+        // stale again (Astra dcaf20e6). `spawn.demand` matches the existing
+        // Message and preserves protection against any later explicit rest.
+        for (&peer, warnings) in &ledger.pending_recovery_placement {
+            for &warning in warnings {
+                pending_placements.push((peer, warning, recovery_event_id(host, warning.alert)));
+            }
+        }
+        for (&peer, warnings) in &ledger.open {
+            for &warning in warnings {
+                if !warning.placement_applied {
+                    pending_placements.push((peer, warning, warning_event_id(host, warning.alert)));
+                }
+            }
+        }
 
         for &peer in &watch.peers {
             let Some(&(report, reported_at)) = reports.get(&peer) else {
@@ -830,13 +848,7 @@ impl Observer {
                 };
             }
             if now_ns < report_fresh_until_ns(reported_at, watch.seconds) {
-                for warning in ledger.open.get(&peer).into_iter().flatten().chain(
-                    ledger
-                        .pending_recovery_placement
-                        .get(&peer)
-                        .into_iter()
-                        .flatten(),
-                ) {
+                for warning in ledger.open.get(&peer).into_iter().flatten() {
                     if warning.report != report {
                         recover_candidates.push((peer, *warning, report, reported_at));
                     }
@@ -850,12 +862,30 @@ impl Observer {
             mutated = true;
         }
 
+        let now_point: Inline<inlineencodings::NsTAIInterval> =
+            (now_ns, now_ns).try_to_inline().expect("point interval");
+        for (_peer, warning, event_id) in pending_placements {
+            let open_brief_text = if warning.brief == watch.brief {
+                brief_text.clone()
+            } else {
+                read_rules_text(storage, warning.brief)?
+            };
+            spawn.demand(
+                &open_brief_text,
+                warning.spawner,
+                host,
+                event_id,
+                "",
+                now_point,
+                &[],
+            )?;
+            mutated = true;
+        }
+
         if !raise_candidates.is_empty() || !recover_candidates.is_empty() {
             // Re-read current SWARM_HEALTH completely before acting on any
             // historical conclusion (Sol's 10:00 -> 10:05 -> 10:11 rule).
             let current = latest_peer_reports(storage)?;
-            let now_point: Inline<inlineencodings::NsTAIInterval> =
-                (now_ns, now_ns).try_to_inline().expect("point interval");
 
             for (peer, report, reported_at, alert) in raise_candidates {
                 let still_silent = current.get(&peer).is_some_and(|&(cur_report, cur_at)| {
@@ -865,43 +895,10 @@ impl Observer {
                 if !still_silent {
                     continue;
                 }
-                let open_for_peer = ledger.open.get(&peer);
-                if let Some(existing) = open_for_peer.and_then(|rows| rows.first()) {
-                    // This peer already has an open warning Message in MESSAGE.
-                    // Do not send a second warning (even if the brief changed or
-                    // a late still-stale report arrived); only finish an
-                    // interrupted SPAWN placement for that open warning if needed.
-                    if !existing.placement_applied {
-                        let open_brief = if existing.brief == watch.brief {
-                            brief_text.clone()
-                        } else {
-                            read_rules_text(storage, existing.brief)?
-                        };
-                        let w_ev = warning_event_id(host, existing.alert);
-                        let age_secs = i64::try_from(
-                            now_ns.saturating_sub(nanos(reported_at)) / 1_000_000_000,
-                        )
-                        .unwrap_or(i64::MAX);
-                        let peer_hex = hex::encode(peer.raw);
-                        let short_peer = &peer_hex[..12];
-                        let body = format!(
-                            "Peer [{short_peer}] ({peer_hex}) has been silent for {age_secs}s \
-                             (threshold {}s; last health report {:x}). \
-                             Read rules_peer_silence_list to check current status before acting. \
-                             Silence alert {:x}.",
-                            watch.seconds, existing.report, existing.alert
-                        );
-                        spawn.demand(
-                            &open_brief,
-                            existing.spawner,
-                            host,
-                            w_ev,
-                            &body,
-                            now_point,
-                            &[],
-                        )?;
-                        mutated = true;
-                    }
+                if ledger.open.get(&peer).is_some_and(|rows| !rows.is_empty()) {
+                    // This peer already has an open warning Message in MESSAGE;
+                    // do not author a second warning (any interrupted placement
+                    // for it was already retried above).
                     continue;
                 }
                 let w_ev = warning_event_id(host, alert);
@@ -1719,12 +1716,15 @@ mod tests {
             "Monitor A should still be at Rest immediately after interrupted recovery"
         );
 
-        // Close & reopen storage with a fresh Observer and a DIFFERENT fresh report R_fresh2!
+        // Close & reopen storage with a fresh Observer when R_fresh2 (at t0+80)
+        // is ALREADY 61s old / stale at t0 + 141 (Astra dcaf20e6): completing
+        // the already-written recovery demand placement must NOT depend on
+        // current freshness!
         storage.close().unwrap();
         let _r_fresh2 = publish_peer_report(&storage, &peer_signer, epoch_at_secs(t0 + 80), true);
         let mut resumed = Observer::default();
         resumed
-            .observe(&spawn, host, epoch_at_secs(t0 + 81))
+            .observe(&spawn, host, epoch_at_secs(t0 + 141))
             .unwrap();
 
         let final_msgs = demand_messages_with_recipient(&storage);
