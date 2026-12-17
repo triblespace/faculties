@@ -806,3 +806,54 @@ fn a_new_colony_secret_is_grantable_by_secret_to_an_outsider() {
         assert_eq!(item_password(&after, item.secret, host).unwrap(), PASSWORD);
     }
 }
+
+/// A vault controls onward delivery. It cannot revoke the sealer's initial
+/// envelope. In particular, changing the vault alone does not retire a host
+/// that still seals new versions, even without a per-version grant.
+#[test]
+fn vault_only_sealing_wraps_for_the_sealer_even_outside_the_vault_quorum() -> Result<()> {
+    let mut colony = colony();
+    let vault = resource::colony_vault(&AdmissionPolicy::direct(colony.b.verifying_key()));
+    let sealed = resource::seal_version(
+        &colony.a,
+        "synthetic vault-only",
+        RAW,
+        at(1),
+        Delivery::Vault(vault.resource),
+    )?;
+    let id = sealed.secret;
+    colony.store.commit(
+        colony.collection.source(),
+        &colony.a,
+        vault.fragment + sealed.fragment,
+    )?;
+
+    let before = view(&mut colony);
+    assert_eq!(before.open(id, &colony.a)?, RAW);
+    assert!(before.open(id, &colony.b).is_err());
+    assert_eq!(
+        maintain_recipient_envelopes(
+            &mut colony.store,
+            &colony.a,
+            &before,
+            colony.collection,
+            &colony.a,
+            now(),
+        )?,
+        1
+    );
+    let after = view(&mut colony);
+    assert_eq!(proof_count(&after), 0);
+    assert_eq!(after.open(id, &colony.a)?, RAW);
+    assert_eq!(after.open(id, &colony.b)?, RAW);
+    assert!(after.open(id, &colony.c).is_err());
+    assert_eq!(
+        wrap_recipients(after.facts().unwrap(), id),
+        [
+            colony.a.verifying_key().to_bytes(),
+            colony.b.verifying_key().to_bytes(),
+        ]
+        .into()
+    );
+    Ok(())
+}
