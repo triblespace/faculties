@@ -3,11 +3,8 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
-use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use anyhow::{anyhow, bail, Context, Result};
-use triblespace::core::collection::CollectionStoreExt;
 use triblespace::core::metadata;
 use triblespace::core::query::TriblePattern;
 use triblespace::core::repo::SnapshotSource;
@@ -85,15 +82,13 @@ impl Store {
         operation: impl FnOnce(&FactArchive, &AcquiringReader<FacultySnapshot>) -> Result<T>,
     ) -> Result<Noted<T>> {
         let mut notes = Vec::new();
-        let result = self.storage.with_store(|pile, signer, runtime| {
-            let source = self.storage.open_collection_read(
-                pile,
-                DEFAULT_SCOPE_ID,
-                signer.verifying_key(),
-                runtime,
-            )?;
-            let collection_succinct = pile.attach(source, simple_to_succinct())?;
-            let collection_rank9 = pile.attach(source, raw_to_rank9(collection_succinct))?;
+        let result = self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let pile = writer.store();
+            let source =
+                self.storage
+                    .open_collection_read_as(pile, DEFAULT_SCOPE_ID, &node, runtime)?;
+            let (_, collection_rank9) = crate::storage::attach_fact_indexes(pile, source)?;
             let store_snapshot = AcquiringReader::new(
                 pile.snapshot().context("freeze Schemas fact collection")?,
                 std::sync::Arc::clone(runtime),
@@ -164,5 +159,55 @@ mod tests {
         crate::storage::residual_fixture::malformed_attachment_in(&storage, DEFAULT_SCOPE_ID);
         assert!(is_fault(&store.list().unwrap_err()));
         storage.close().unwrap();
+    }
+
+    #[test]
+    fn typed_schemas_lists_and_shows_without_legacy_key() -> Result<()> {
+        use triblespace::core::{signing::SCHEME_ML_DSA_44, signing_key_file};
+        use triblespace::prelude::entity;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("schemas.pile");
+        std::fs::File::create(&path)?;
+        let key = dir.path().join("self.key");
+        let other = dir.path().join("other.key");
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        signing_key_file::init_typed(&other, SCHEME_ML_DSA_44)?;
+
+        let bootstrap = Storage::shared_local(path.clone(), Some(key.clone()));
+        let (root, schema_id) = bootstrap.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let collection = bootstrap.open_collection_write_as(
+                writer.store(),
+                DEFAULT_SCOPE_ID,
+                &node,
+                runtime,
+            )?;
+            let fragment = entity! { metadata::name: "thyme_schema" };
+            let id = fragment.root().expect("schema entity root");
+            writer.commit(collection, fragment)?;
+            writer.ensure_downstream(collection)?;
+            Ok((collection.handle(), id))
+        })?;
+        bootstrap.close()?;
+
+        let reopened = Storage::shared_local(path.clone(), Some(key))
+            .with_collections([(DEFAULT_SCOPE_ID, root)].into());
+        let store = Store::with_storage(reopened.clone());
+        let listed = store.list()?;
+        assert!(listed.notes.is_empty(), "{:?}", listed.notes);
+        assert_eq!(listed.value.len(), 1);
+        assert_eq!(listed.value[0].id, schema_id);
+        assert_eq!(listed.value[0].names, vec!["thyme_schema".to_owned()]);
+        let shown = store.show(&format!("{schema_id:x}"))?;
+        assert!(shown.notes.is_empty(), "{:?}", shown.notes);
+        assert_eq!(shown.value.id, schema_id);
+        reopened.close()?;
+
+        let denied = Store::with_storage(
+            Storage::new(path, Some(other)).with_collections([(DEFAULT_SCOPE_ID, root)].into()),
+        );
+        assert!(denied.list().is_err());
+        Ok(())
     }
 }
