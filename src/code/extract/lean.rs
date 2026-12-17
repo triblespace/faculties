@@ -743,6 +743,22 @@ fn parse_decl_header(tokens: &[Token], start: usize) -> Option<DeclHeader> {
     }
 }
 
+fn is_end_scope_name(tokens: &[Token], idx: usize) -> bool {
+    let Some(tok) = tokens.get(idx) else {
+        return false;
+    };
+    if tok.kind != TokKind::Ident {
+        return false;
+    }
+    if LEAN_KEYWORDS.contains(&tok.text.as_str())
+        || MODIFIER_KEYWORDS.contains(&tok.text.as_str())
+        || NON_ITEM_COMMANDS.contains(&tok.text.as_str())
+    {
+        return false;
+    }
+    parse_decl_header(tokens, idx).is_none()
+}
+
 fn is_non_item_boundary(tokens: &[Token], idx: usize) -> bool {
     let Some(tok) = tokens.get(idx) else {
         return false;
@@ -948,11 +964,18 @@ pub(super) fn extract_lean(source: &str) -> Extracted {
 
         if can_start_boundary {
             // Check `end [Name]` first so it closes both any open decl and its scope.
+            // Lean permits `end` with a scope name on the next line, so do not
+            // require same-line; instead avoid consuming a keyword or command that
+            // starts the following declaration after a bare `end`.
             if tok.kind == TokKind::Ident && tok.text == "end" {
                 flush_decl(&mut open_decl, i, &code_tokens, &mut out);
-                let end_end = read_qualified_name(&code_tokens, i + 1)
-                    .map(|(_, next)| next)
-                    .unwrap_or(i + 1);
+                let end_end = if is_end_scope_name(&code_tokens, i + 1) {
+                    read_qualified_name(&code_tokens, i + 1)
+                        .map(|(_, next)| next)
+                        .unwrap_or(i + 1)
+                } else {
+                    i + 1
+                };
                 if let Some(scope) = scope_stack.pop() {
                     if let ScopeEntry::Namespace {
                         item_idx,
@@ -1237,6 +1260,51 @@ end Outer
         assert!(ex.parse_error.is_none());
         let item = named(&ex, "step'");
         assert!(item.mentions.contains("x'"));
+    }
+
+    #[test]
+    fn bare_end_does_not_eat_following_declaration() {
+        let src = r#"namespace Goals
+section
+def beforeEnd : Nat := 1
+end
+def afterEnd : Nat := 2
+end
+private def topLevel : Nat := 3
+"#;
+        let ex = extract_lean(src);
+        assert!(ex.parse_error.is_none());
+        let goals_idx = ex
+            .items
+            .iter()
+            .position(|it| it.name.as_deref() == Some("Goals"))
+            .unwrap();
+        assert_eq!(named(&ex, "beforeEnd").parent, Some(goals_idx));
+        assert_eq!(named(&ex, "afterEnd").parent, Some(goals_idx));
+        assert_eq!(named(&ex, "topLevel").parent, None);
+        assert_eq!(named(&ex, "topLevel").visibility, Visibility::Private);
+        assert_eq!(named(&ex, "Goals").span.2, 6);
+    }
+
+    #[test]
+    fn multiline_end_with_namespace_name_closes_namespace() {
+        let src = r#"namespace Goals
+def beforeEnd : Nat := 1
+end
+Goals
+def afterEnd : Nat := 2
+"#;
+        let ex = extract_lean(src);
+        assert!(ex.parse_error.is_none());
+        let goals_idx = ex
+            .items
+            .iter()
+            .position(|it| it.name.as_deref() == Some("Goals"))
+            .unwrap();
+        assert_eq!(named(&ex, "Goals").span.0, 1);
+        assert_eq!(named(&ex, "Goals").span.2, 4);
+        assert_eq!(named(&ex, "beforeEnd").parent, Some(goals_idx));
+        assert_eq!(named(&ex, "afterEnd").parent, None);
     }
 
     #[test]
