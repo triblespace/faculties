@@ -635,6 +635,32 @@ impl Authored<'_> {
         self.commit(collection, fragment)
     }
 
+    /// Index encrypted evidence as this host without opening any credentials.
+    /// The caller reads its other collections from the very same snapshot.
+    pub(crate) fn observe_secrets(
+        &mut self,
+        collection: crate::secrets::storage::SecretsCollection,
+        runtime: &std::sync::Arc<tokio::runtime::Runtime>,
+    ) -> Result<crate::secrets::SecretsSnapshot<super::AcquiringReader<super::FacultySnapshot>>>
+    {
+        let snapshot = match self.key {
+            NodeKey::Legacy(signer) => runtime.block_on(collection.ensure(self.store, signer))?,
+            NodeKey::Keyed(node) => runtime.block_on(async {
+                let signer = node.signer();
+                self.store
+                    .ensure_attached_keyed(collection.succinct(), signer)
+                    .await?;
+                self.store
+                    .ensure_attached_keyed(collection.rank9(), signer)
+                    .await
+            })?,
+        };
+        crate::secrets::storage::snapshot_acquiring(
+            super::AcquiringReader::new(snapshot, runtime.clone()),
+            collection,
+        )
+    }
+
     /// Bring `attached`'s cover up to its root's frontier as the node: a
     /// legacy node's ATTACH, as the compatibility path does, or a keyed
     /// node's keyed ATTACH by H, the only attachments its store believes.

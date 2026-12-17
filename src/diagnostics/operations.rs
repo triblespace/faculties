@@ -1,8 +1,6 @@
 //! Finite Diagnostics inspections over one maintained immutable multi-collection view.
 //! Domain observations are shared with the existing Diagnostics model and widgets.
 use crate::out::Out;
-use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
-use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 #[derive(Clone, Debug)]
 pub struct Diagnostics {
@@ -38,8 +36,8 @@ impl Diagnostics {
         out: &mut Out<'_>,
         operation: impl FnOnce(&DiagnosticsSnapshot, &mut Out<'_>) -> Result<()>,
     ) -> Result<()> {
-        self.storage.with_store(|store, signer, runtime| {
-            let snapshot = DiagnosticsSnapshot::load(&self.storage, store, signer, runtime)?;
+        self.storage.with_authored(|writer, runtime| {
+            let snapshot = DiagnosticsSnapshot::load(&self.storage, writer, runtime)?;
             out.notes(&snapshot.notes)?;
             operation(&snapshot, out)
                 .map_err(|error| crate::storage::with_unread_notes(error, &snapshot.notes))
@@ -102,14 +100,15 @@ use crate::schemas::memory::DEFAULT_SCOPE_ID as MEMORY_SCOPE_ID;
 use crate::schemas::message::DEFAULT_SCOPE_ID as MESSAGE_SCOPE_ID;
 use crate::schemas::relations::DEFAULT_SCOPE_ID as RELATIONS_SCOPE_ID;
 use crate::schemas::triage::cog;
-use crate::secrets::{storage as secret_storage, SecretsSnapshot};
+use crate::secrets::SecretsSnapshot;
 #[cfg(test)]
 use crate::storage::{load_signer, open_pile_strict};
-use crate::storage::{AcquiringReader, FactArchive, FacultySnapshot, FacultyStore};
+use crate::storage::{AcquiringReader, Authored, FactArchive, FacultySnapshot};
 use anybytes::View;
 use anyhow::{anyhow, bail, Context, Result};
 use hifitime::Epoch;
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use triblespace::core::collection::CollectionStoreExt;
 use triblespace::core::query::TriblePattern;
 use triblespace::core::repo::BlobStoreGet;
@@ -148,15 +147,13 @@ struct DiagnosticsSnapshot {
 impl DiagnosticsSnapshot {
     fn load(
         storage: &crate::storage::Storage,
-        pile: &mut FacultyStore,
-        signer: &ed25519_dalek::SigningKey,
+        writer: &mut Authored<'_>,
         runtime: &std::sync::Arc<tokio::runtime::Runtime>,
     ) -> Result<Self> {
         // Loading is deliberately strict: a diagnostic read must never mint a
         // new identity, create a pile, or admit somebody else's COMMITs.
         let mut registered = Vec::new();
-        let mut succinct = Vec::new();
-        let mut rank9 = Vec::new();
+        let node = writer.key().id();
         for (scope, label) in [
             (COGNITION_SCOPE_ID, "Cognition"),
             (PROFILES_SCOPE_ID, "Profiles"),
@@ -165,50 +162,27 @@ impl DiagnosticsSnapshot {
             (MESSAGE_SCOPE_ID, "Message"),
         ] {
             let source = storage
-                .open_collection_read(pile, scope, signer.verifying_key(), runtime)
+                .open_collection_read_as(writer.store(), scope, &node, runtime)
                 .with_context(|| format!("register {label} collection"))?;
-            let succinct_collection = pile
-                .attach(source, simple_to_succinct())
-                .with_context(|| format!("register succinct {label} collection"))?;
-            let rank9_collection = pile
-                .attach(source, raw_to_rank9(succinct_collection))
-                .with_context(|| format!("register Rank9 {label} collection"))?;
-            registered.push((scope, label));
-            succinct.push(succinct_collection);
-            rank9.push(rank9_collection);
+            let (succinct, rank9) = crate::storage::attach_fact_indexes(writer.store(), source)?;
+            registered.push((scope, label, succinct, rank9));
         }
-
-        let secrets_collection =
-            storage.open_secrets_collection(pile, signer.verifying_key(), runtime, false)?;
-        // Carry each root and attach its frontier; a commit left unattached
-        // is read from its own bytes.
-        let snapshot = runtime.block_on(async {
-            for (index, (_, label)) in registered.iter().enumerate() {
-                crate::storage::tolerate_own_lag(
-                    pile.maintain_attached(succinct[index], signer).await,
-                )
+        let secrets_collection = storage.open_secrets_read_as(writer.store(), &node, runtime)?;
+        for (_, label, succinct, rank9) in &registered {
+            writer
+                .maintain_attached(*succinct, runtime)
                 .with_context(|| format!("maintain {label} succinct fact archive"))?;
-                crate::storage::tolerate_own_lag(
-                    pile.maintain_attached(rank9[index], signer).await,
-                )
+            writer
+                .maintain_attached(*rank9, runtime)
                 .with_context(|| format!("maintain {label} fact archive"))?;
-            }
-            let snapshot = secrets_collection
-                .ensure(pile, signer)
-                .await
-                .context("observe configured Secrets collection")?;
-            Ok::<_, anyhow::Error>(snapshot)
-        })?;
-
-        // Secrets attachment already owns the one later immutable snapshot.
-        // Reuse it so facts, attachments, and credentials inhabit literally
-        // the same known-prefix observation.
-        let store_snapshot = AcquiringReader::new(snapshot, std::sync::Arc::clone(runtime));
-        let secrets =
-            secret_storage::snapshot_acquiring(store_snapshot.clone(), secrets_collection)?;
+        }
+        let secrets = writer
+            .observe_secrets(secrets_collection, runtime)
+            .context("observe configured Secrets collection")?;
+        let store_snapshot = secrets.store_snapshot().clone();
         let mut collections = BTreeMap::new();
         let mut notes = Vec::new();
-        for ((scope, label), collection) in registered.iter().zip(&rank9) {
+        for (scope, label, _, collection) in &registered {
             let archive = crate::storage::acquire_facts_noted(
                 &store_snapshot,
                 *collection,
@@ -230,7 +204,7 @@ impl DiagnosticsSnapshot {
     #[cfg(test)]
     fn open(pile_path: &Path, key: Option<&Path>) -> Result<Self> {
         let storage = crate::storage::Storage::new(pile_path.to_owned(), key.map(Path::to_owned));
-        storage.with_store(|pile, signer, runtime| Self::load(&storage, pile, signer, runtime))
+        storage.with_authored(|writer, runtime| Self::load(&storage, writer, runtime))
     }
 
     fn view(&self, scope: Id, label: &str) -> Result<CollectionView> {
@@ -1296,6 +1270,83 @@ mod tests {
             metadata::description: "an additive fact the reader does not model",
         };
         fragment
+    }
+
+    #[test]
+    fn typed_diagnostics_reads_selected_facts_and_delivered_secret_metadata() -> Result<()> {
+        use crate::storage::{CollectionRoutes, Storage};
+        use triblespace::core::{signing::SCHEME_ML_DSA_44, signing_key_file};
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("diagnostics.pile");
+        File::create(&path)?;
+        // An independent owner publishes a real wrapped version. Diagnostics
+        // needs its identity, never that owner's key or the plaintext.
+        let (root, version) = {
+            let owner = ed25519_dalek::SigningKey::from_bytes(&[37; 32]);
+            let mut store = open_pile_strict(&path)?;
+            let secrets =
+                crate::storage::open_secrets_collection(&mut store, owner.verifying_key())?;
+            let version = crate::secrets::storage::add_secret(
+                &mut store,
+                &owner,
+                secrets,
+                "fixture",
+                b"wrapped",
+                point(1.0),
+            )?;
+            store.close()?;
+            (secrets.handle(), version)
+        };
+        let key = directory.path().join("self.key");
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let storage = Storage::new(path.clone(), Some(key));
+        let (fragment, id) = chunk("violet", 10.0);
+        let mut routes = CollectionRoutes::default();
+        storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let mut fragment = Some(fragment);
+            for scope in [
+                COGNITION_SCOPE_ID,
+                PROFILES_SCOPE_ID,
+                MEMORY_SCOPE_ID,
+                RELATIONS_SCOPE_ID,
+                MESSAGE_SCOPE_ID,
+            ] {
+                let source =
+                    storage.open_collection_write_as(writer.store(), scope, &node, runtime)?;
+                routes.insert(scope, source.handle());
+                if scope == MEMORY_SCOPE_ID {
+                    writer.commit(source, fragment.take().unwrap())?;
+                }
+            }
+            Ok(())
+        })?;
+        routes.insert(crate::secrets::DEFAULT_SCOPE_ID, root);
+        let selected = storage.with_collections(routes.clone());
+        let snapshot = selected.with_authored(|writer, runtime| {
+            DiagnosticsSnapshot::load(&selected, writer, runtime)
+        })?;
+        let memory = snapshot.memory()?;
+        assert_eq!(chunk_text(&memory.reader, &memory.facts, id)?, "violet");
+        assert_eq!(snapshot.secrets().collection(), root);
+        assert!(snapshot.secrets().contains(version));
+        assert_eq!(snapshot.secrets().lag().rank9, 0);
+        drop(snapshot);
+        let reopened = selected.with_authored(|writer, runtime| {
+            DiagnosticsSnapshot::load(&selected, writer, runtime)
+        })?;
+        assert!(reopened.secrets().contains(version));
+        drop(reopened);
+
+        let other = directory.path().join("other.key");
+        signing_key_file::init_typed(&other, SCHEME_ML_DSA_44)?;
+        let denied = Storage::new(path, Some(other)).with_collections(routes);
+        let error = denied
+            .with_authored(|writer, runtime| DiagnosticsSnapshot::load(&denied, writer, runtime))
+            .err()
+            .context("unexpected access to private diagnostics")?;
+        assert!(error.is::<crate::storage::KeyedReadRefused>(), "{error:#}");
+        Ok(())
     }
 
     #[test]

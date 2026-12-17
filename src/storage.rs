@@ -924,6 +924,32 @@ impl Storage {
             .context("register maintained Secrets descriptors")
     }
 
+    /// READ controls replication, not possession of delivered wraps. A
+    /// switched node can still name its original private Secrets root. Without
+    /// a historical identity the root must be selected explicitly: an ordinary
+    /// keyed private descriptor would omit the separate delivery policy.
+    pub(crate) fn open_secrets_read_as(
+        &self,
+        store: &mut FacultyStore,
+        node: &NodeId,
+        runtime: &Arc<tokio::runtime::Runtime>,
+    ) -> Result<crate::secrets::storage::SecretsCollection> {
+        if let Some(place) = node.place() {
+            return self.open_secrets_collection(store, place, runtime, false);
+        }
+        let scope = crate::secrets::DEFAULT_SCOPE_ID;
+        let handle = self
+            .collection_handle(scope)?
+            .context("a typed-only node needs an explicit Secrets collection")?;
+        let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
+        let source = if self.collections.is_some() {
+            crate::collection_names::open_workspace_in(&reader, handle)?
+        } else {
+            crate::collection_names::open_exact_in(&reader, scope, handle)?
+        };
+        crate::secrets::storage::SecretsCollection::from_source(store, source)
+    }
+
     /// Retain one store across a compound operation without holding a borrow
     /// over parsing, external I/O or output. A CLI creates and closes a local
     /// owner for this scope; an already-shared application owner is reused and
