@@ -30,9 +30,9 @@ use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
 #[cfg(test)]
 use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
+use crate::storage::Commit;
 use anybytes::View;
 use anyhow::{anyhow, bail, Context, Result};
-use triblespace::core::collection::{CollectionCommit, CollectionStoreExt};
 use triblespace::core::metadata;
 use triblespace::core::query::TriblePattern;
 use triblespace::core::repo::BlobStoreGet;
@@ -64,9 +64,10 @@ pub fn collection_handle(
 pub fn collection_handle_with_storage(
     storage: &Storage,
 ) -> Result<triblespace::core::collection::records::CollectionHandle> {
-    storage.with_store(|pile, signer, runtime| {
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
         storage
-            .open_collection_read(pile, DEFAULT_SCOPE_ID, signer.verifying_key(), runtime)
+            .open_collection_read_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)
             .map(|collection| collection.handle())
             .context("open Habit collection")
     })
@@ -1314,11 +1315,7 @@ where
 /// ordinary write path deliberately performs no ambient catalog preflight and
 /// does not re-hash a derived entity id: readers are open-world, so a fact
 /// they cannot model is ignored rather than guarded against here.
-pub fn publish(
-    pile_path: &Path,
-    key_path: Option<&Path>,
-    fragment: Fragment,
-) -> Result<CollectionCommit> {
+pub fn publish(pile_path: &Path, key_path: Option<&Path>, fragment: Fragment) -> Result<Commit> {
     publish_with_storage(
         &Storage::new(pile_path.to_owned(), key_path.map(Path::to_owned)),
         fragment,
@@ -1329,19 +1326,16 @@ pub fn publish(
 /// Targets this signer is admitted to maintain are carried before success is
 /// returned. If that upkeep fails, the error identifies the already-committed
 /// fragment; it does not imply that publication was rolled back.
-pub fn publish_with_storage(storage: &Storage, fragment: Fragment) -> Result<CollectionCommit> {
-    storage.with_store(|pile, signer, runtime| {
-        let collection = storage.open_collection_write(
-            pile,
-            DEFAULT_SCOPE_ID,
-            signer.verifying_key(),
-            runtime,
-        )?;
-        let commit = pile
-            .commit(collection, signer, fragment)
+pub fn publish_with_storage(storage: &Storage, fragment: Fragment) -> Result<Commit> {
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let collection =
+            storage.open_collection_write_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?;
+        let commit = writer
+            .commit(collection, fragment)
             .context("commit Habit fragment")?;
-        runtime
-            .block_on(crate::storage::ensure_downstream(pile, collection, signer))
+        writer
+            .ensure_downstream(collection)
             .context("Habit facts were committed, but ensuring their derived views failed")?;
         Ok(commit)
     })
@@ -1718,7 +1712,7 @@ mod tests {
             }
         }
 
-        fn publish(&self, fragment: Fragment) -> CollectionCommit {
+        fn publish(&self, fragment: Fragment) -> Commit {
             publish(&self.pile, Some(&self.key), fragment).unwrap()
         }
 

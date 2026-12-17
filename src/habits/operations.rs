@@ -4,17 +4,23 @@
 use crate::storage::FactRead;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+#[cfg(test)]
 use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+#[cfg(test)]
 use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use crate::clock;
 use crate::habits::{self, DeclaredState, Habit, State};
 use crate::schemas::habit::{Condition, DEFAULT_SCOPE_ID};
-use crate::storage::{AcquiringReader, FactArchive, FacultySnapshot, FacultyStore, Storage};
+use crate::storage::{AcquiringReader, Authored, FactArchive, FacultySnapshot, Storage};
 use anyhow::{anyhow, bail, Context, Result};
+#[cfg(test)]
 use ed25519_dalek::SigningKey;
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
-use triblespace::core::collection::{Collection, CollectionCommit, CollectionStoreExt};
+use triblespace::core::collection::Collection;
+#[cfg(test)]
+use triblespace::core::collection::{CollectionCommit, CollectionStoreExt};
+#[cfg(test)]
 use triblespace::core::repo::pile::Pile;
 use triblespace::core::repo::{BlobStoreGet, BlobStoreList, SnapshotSource};
 use triblespace::prelude::*;
@@ -118,64 +124,7 @@ impl Habits {
             .map_err(anyhow::Error::msg)?
             .cooldown_secs;
         let carried = script.map(|bytes| (habits::script_digest(bytes), bytes.len()));
-        let needs_relations = !personas
-            .iter()
-            .all(|input| Id::from_hex(input.trim()).is_some());
-        with_habits(&self.storage, needs_relations, |session| {
-            // Exact ids need no Relations membership. Resolve labels only when
-            // the caller supplied them; an omitted audience stays global.
-            let mut targets = Vec::new();
-            if personas
-                .iter()
-                .all(|input| Id::from_hex(input.trim()).is_some())
-            {
-                targets.extend(
-                    personas
-                        .iter()
-                        .filter_map(|input| Id::from_hex(input.trim())),
-                );
-            } else {
-                let source = self.storage.open_collection_local(
-                    session.pile,
-                    crate::schemas::relations::DEFAULT_SCOPE_ID,
-                    session.signer.verifying_key(),
-                )?;
-                let succinct = session.pile.attach(source, simple_to_succinct())?;
-                let rank9 = session.pile.attach(source, raw_to_rank9(succinct))?;
-                // Derive this key's own commits into each view; the root is
-                // not acquired, and a persona the views lack is lag.
-                session.runtime.block_on(async {
-                    crate::storage::tolerate_own_lag(
-                        session
-                            .pile
-                            .maintain_attached(succinct, session.signer)
-                            .await,
-                    )?;
-                    crate::storage::tolerate_own_lag(
-                        session.pile.maintain_attached(rank9, session.signer).await,
-                    )
-                })?;
-                let snapshot =
-                    AcquiringReader::new(session.pile.snapshot()?, session.runtime.clone());
-                let (facts, unread) =
-                    crate::storage::acquire_facts_read(&snapshot, rank9)?.into_parts();
-                session
-                    .notes
-                    .extend(crate::storage::unread_foundations_note(
-                        "Relations",
-                        &unread,
-                    ));
-                for input in personas {
-                    let input = input.trim();
-                    targets.push(match Id::from_hex(input) {
-                        Some(id) => id,
-                        None => crate::relations::resolve_person(&snapshot, &facts, input, true)?
-                            .require_unique("persona", input)?,
-                    });
-                }
-            }
-            targets.sort_unstable();
-            targets.dedup();
+        with_habits(&self.storage, personas, |session, targets| {
             let definitions = habits::definitions(&session.reader, &session.facts)?;
             let superseded = habits::superseded_definition_ids(&session.facts);
             let mut retiring = supersedes
@@ -224,7 +173,7 @@ impl Habits {
     /// Inspect one definition by id or label. A label names its live revision;
     /// superseded history stays readable by id, or by a label nothing live carries.
     pub fn show(&self, selector: &str) -> Result<HabitObservation> {
-        with_habits(&self.storage, false, |session| {
+        with_habits(&self.storage, &[], |session, _| {
             let definitions = habits::definitions(&session.reader, &session.facts)?;
             let superseded = habits::superseded_definition_ids(&session.facts);
             let id = select_habit(&definitions, &superseded, selector, true)?.id;
@@ -242,7 +191,7 @@ impl Habits {
     /// true, stored predicates run in the pile directory after the frozen
     /// observation has been acquired and storage closed.
     pub fn list(&self, evaluate_conditions: bool) -> Result<HabitList> {
-        let (rows, superseded, notes) = with_habits(&self.storage, false, |session| {
+        let (rows, superseded, notes) = with_habits(&self.storage, &[], |session, _| {
             let rows = habits::rows(&session.reader, &session.facts)?;
             let ids = habits::definition_ids(&session.facts);
             let superseded = habits::superseded_definition_ids(&session.facts);
@@ -270,7 +219,7 @@ impl Habits {
         })
     }
     pub fn done(&self, selector: &str) -> Result<HabitOccurrence> {
-        with_habits(&self.storage, false, |session| {
+        with_habits(&self.storage, &[], |session, _| {
             let definitions = habits::definitions(&session.reader, &session.facts)?;
             let superseded = habits::superseded_definition_ids(&session.facts);
             let habit = select_habit(&definitions, &superseded, selector, false)?.clone();
@@ -289,7 +238,7 @@ impl Habits {
     /// head beside it, which the activation reports as a fork once both are
     /// here.
     pub fn set_state(&self, selector: &str, state: DeclaredState) -> Result<HabitStateChange> {
-        with_habits(&self.storage, false, |session| {
+        with_habits(&self.storage, &[], |session, _| {
             let definitions = habits::definitions(&session.reader, &session.facts)?;
             let superseded = habits::superseded_definition_ids(&session.facts);
             let habit = select_habit(&definitions, &superseded, selector, false)?.clone();
@@ -321,13 +270,12 @@ impl Habits {
     /// never calls the store invalid, because every fact it can see is an
     /// ordinary member of an open-world union. Nothing is executed.
     pub fn check(&self) -> Result<HabitCheck> {
-        self.storage.with_store(|pile, signer, runtime| {
-            let collection = self.storage.open_collection_read(
-                pile,
-                DEFAULT_SCOPE_ID,
-                signer.verifying_key(),
-                runtime,
-            )?;
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let pile = writer.store();
+            let collection =
+                self.storage
+                    .open_collection_read_as(pile, DEFAULT_SCOPE_ID, &node, runtime)?;
             let reader = AcquiringReader::new(
                 pile.snapshot().context("freeze Habit check snapshot")?,
                 runtime.clone(),
@@ -367,42 +315,34 @@ impl Habits {
 }
 
 /// One command-scoped view over the maintained Habit relation.
-struct HabitSession<'a> {
-    pile: &'a mut FacultyStore,
+struct HabitSession<'a, 'store> {
+    writer: &'a mut Authored<'store>,
     runtime: &'a std::sync::Arc<tokio::runtime::Runtime>,
     collection: Collection<SimpleArchive>,
-    signer: &'a SigningKey,
     facts: FactArchive,
     reader: AcquiringReader<FacultySnapshot>,
     /// What the Habit (and, for `add`, Relations) reads could not load.
     notes: Vec<String>,
 }
 
-impl HabitSession<'_> {
-    fn commit(&mut self, fragment: Fragment) -> Result<CollectionCommit> {
-        crate::collection_names::require_command_write_admission_acquiring(
-            self.pile,
-            self.collection,
-            self.signer,
-            "Habit",
-            "habit list",
-            self.runtime,
-        )?;
-        let commit = self
-            .pile
-            .commit(self.collection, self.signer, fragment)
-            .context("commit Habit fragment")?;
-        self.runtime
-            .block_on(crate::storage::ensure_downstream(
-                self.pile,
+impl HabitSession<'_, '_> {
+    fn commit(&mut self, fragment: Fragment) -> Result<()> {
+        self.writer
+            .commit_command(
                 self.collection,
-                self.signer,
-            ))
-            .context("Habit facts were committed, but ensuring their derived views failed")?;
-        Ok(commit)
+                fragment,
+                "Habit",
+                "habit list",
+                self.runtime,
+            )
+            .context("commit Habit fragment")?;
+        self.writer
+            .ensure_downstream(self.collection)
+            .context("Habit facts were committed, but ensuring their derived views failed")
     }
 }
 
+#[cfg(test)]
 /// Publish first, then ensure the derived views before reporting success.
 ///
 /// Source publication remains unconditional: an unadmitted COMMIT is still a
@@ -427,29 +367,45 @@ pub(super) fn commit_habit_fragment(
 
 fn with_habits<T>(
     storage: &Storage,
-    needs_relations: bool,
-    operation: impl FnOnce(&mut HabitSession<'_>) -> Result<T>,
+    personas: &[String],
+    operation: impl FnOnce(&mut HabitSession<'_, '_>, Vec<Id>) -> Result<T>,
 ) -> Result<T> {
-    storage.with_store(|store, signer, runtime| {
-        let collection = storage.open_collection_read(
-            store,
-            DEFAULT_SCOPE_ID,
-            signer.verifying_key(),
-            runtime,
-        )?;
-        if needs_relations {
-            storage.open_collection_read(
-                store,
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let collection =
+            storage.open_collection_read_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?;
+        // Only labels need Relations. Use the same authorized root for the
+        // lookup and the same frozen observation as the Habit definitions.
+        let mut targets = Vec::new();
+        let mut labels = Vec::new();
+        for input in personas {
+            let input = input.trim();
+            match Id::from_hex(input) {
+                Some(id) => targets.push(id),
+                None => labels.push(input),
+            }
+        }
+        let relations = if labels.is_empty() {
+            None
+        } else {
+            let source = storage.open_collection_read_as(
+                writer.store(),
                 crate::schemas::relations::DEFAULT_SCOPE_ID,
-                signer.verifying_key(),
+                &node,
                 runtime,
             )?;
-        }
-        let pile = store;
-        let maintained_succinct = pile.attach(collection, simple_to_succinct())?;
-        let maintained_rank9 = pile.attach(collection, raw_to_rank9(maintained_succinct))?;
+            let (succinct, rank9) = crate::storage::attach_fact_indexes(writer.store(), source)?;
+            writer.maintain_attached(succinct, runtime)?;
+            writer.maintain_attached(rank9, runtime)?;
+            Some(rank9)
+        };
+        let (_, maintained_rank9) =
+            crate::storage::attach_fact_indexes(writer.store(), collection)?;
         let reader = AcquiringReader::new(
-            pile.snapshot().context("freeze Habit fact collection")?,
+            writer
+                .store()
+                .snapshot()
+                .context("freeze Habit fact collection")?,
             runtime.clone(),
         );
         // Every command reads what is here: a foundation the
@@ -459,17 +415,34 @@ fn with_habits<T>(
             .context("read maintained Habit fact collection")?
             .into_parts();
         let mut session = HabitSession {
-            pile,
+            writer,
             runtime,
             collection,
-            signer,
             facts,
             reader,
             notes: crate::storage::unread_foundations_note("Habits", &unread)
                 .into_iter()
                 .collect(),
         };
-        let result = operation(&mut session);
+        let result = (|| {
+            if let Some(rank9) = relations {
+                let facts = crate::storage::acquire_facts_noted(
+                    &session.reader,
+                    rank9,
+                    "Relations",
+                    &mut session.notes,
+                )?;
+                for label in labels {
+                    targets.push(
+                        crate::relations::resolve_person(&session.reader, &facts, label, true)?
+                            .require_unique("persona", label)?,
+                    );
+                }
+            }
+            targets.sort_unstable();
+            targets.dedup();
+            operation(&mut session, targets)
+        })();
         result.map_err(|error| {
             session
                 .notes
@@ -595,6 +568,87 @@ mod tests {
     use triblespace::core::collection::{CollectionRead, CollectionRecord};
 
     #[test]
+    fn typed_habits_resolve_only_selected_people_and_reopen_without_a_retired_key() -> Result<()> {
+        use crate::relations::{ProfileInput, Relations};
+        use crate::storage::{Author, Commit};
+        use triblespace::core::{
+            repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44, signing_key_file,
+        };
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("habit.pile");
+        let key = dir.path().join("self.key");
+        std::fs::File::create(&path)?;
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let storage = Storage::shared_local(path, Some(key));
+        let person = Relations::with_storage(storage.clone())
+            .add(
+                ProfileInput {
+                    label: "Fern".into(),
+                    ..Default::default()
+                },
+                None,
+                &[],
+            )?
+            .person;
+        let root = habits::collection_handle_with_storage(&storage)?;
+        let only_habits = Habits::with_storage(
+            storage
+                .clone()
+                .with_collections([(DEFAULT_SCOPE_ID, root)].into()),
+        );
+        let by_name = ["Fern".to_string()];
+        let by_id = format!("{person:x}");
+        // The ambient Relations root has Fern, but the explicit routes do not.
+        let error = only_habits
+            .add("wrong", "every 1h", "water", None, &[], &by_name)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("unconfigured"), "{error:#}");
+        let habit = only_habits.add("fern", "every 1h", "water", None, &[], &[by_id.clone()])?;
+        let api = Habits::with_storage(storage.clone());
+        let again = api.add(
+            "fern",
+            "every 1h",
+            "water",
+            None,
+            &[],
+            &[by_id, "Fern".into()],
+        )?;
+        assert_eq!(again.personas, [person]);
+        assert_eq!(again.id, habit.id);
+        assert!(again.already_present);
+        api.done("fern")?;
+        api.set_state("fern", DeclaredState::Paused)?;
+        let (fragment, _) = habits::habit_fragment("rose", "every 2h", "water", None, &[], &[])?;
+        assert!(matches!(
+            habits::publish_with_storage(&storage, fragment)?,
+            Commit::Keyed(_)
+        ));
+        storage.close()?;
+
+        assert_eq!(api.show("fern")?.definition.personas, [person]);
+        assert_eq!(api.list(false)?.entries.len(), 2);
+        let check = api.check()?;
+        assert!(check.notes.is_empty());
+        assert_eq!(
+            (
+                check.audit.definitions,
+                check.audit.completions,
+                check.audit.assertions
+            ),
+            (2, 1, 1)
+        );
+        storage.with_authored(|writer, _| {
+            let commits = writer.store().snapshot()?.keyed_commits(root)?;
+            assert_eq!(commits.len(), 4);
+            assert!(commits
+                .iter()
+                .all(|commit| Author::Keyed(commit.public_key()) == writer.author()));
+            Ok(())
+        })?;
+        storage.close()
+    }
+
+    #[test]
     fn permanent_cli_has_no_branch_scope_head_or_migration_surface() {
         let command = Cli::command();
         for forbidden in ["branch", "branch_id", "scope", "head", "migrate"] {
@@ -622,7 +676,7 @@ mod tests {
         habits::publish(&pile, Some(&key), successor).unwrap();
 
         let storage = Storage::new(pile.clone(), Some(key.clone()));
-        let (definitions, superseded) = with_habits(&storage, false, |session| {
+        let (definitions, superseded) = with_habits(&storage, &[], |session, _| {
             Ok((
                 habits::definitions(&session.reader, &session.facts)?,
                 habits::superseded_definition_ids(&session.facts),
