@@ -4,13 +4,9 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
-use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
-use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use anyhow::{anyhow, bail, Context, Result};
-use ed25519_dalek::SigningKey;
 use serde_json::Value;
-use triblespace::core::collection::{CollectionCommit, CollectionStoreExt};
 use triblespace::core::metadata;
 use triblespace::core::query::TriblePattern;
 use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
@@ -22,7 +18,7 @@ use zeroize::Zeroizing;
 use super::bridge::{self, Bridge, BridgeConfig, Change, Discovered, Group, Light, Scene};
 use super::tls::{self, Fingerprint, Transport, Trust};
 use crate::schemas::home::{home, Sha256, DEFAULT_SCOPE_ID, KIND_ACTION, KIND_BRIDGE};
-use crate::storage::{AcquiringReader, FactArchive, FacultyAccess, FacultyStore, Noted, Storage};
+use crate::storage::{AcquiringReader, Authored, Commit, FactArchive, Noted, Storage};
 
 type TextHandle = Inline<Handle<UTF8String>>;
 type CertificateHash = Inline<inlineencodings::Hash<Sha256>>;
@@ -277,9 +273,9 @@ impl Home {
     /// would be missed, so the notes name each such foundation. Binding and
     /// connecting read the binding completely.
     pub fn bridge_status(&self) -> Result<Noted<BindingStatus>> {
-        self.storage.with_store(|pile, signer, runtime| {
+        self.storage.with_authored(|writer, runtime| {
             let mut notes = Vec::new();
-            let (facts, reader) = observe(&self.storage, pile, signer, runtime, Some(&mut notes))?;
+            let (facts, reader) = observe(&self.storage, writer, runtime, Some(&mut notes))?;
             Ok(Noted {
                 value: binding_status(&facts, &reader)
                     .map_err(|error| crate::storage::with_unread_notes(error, &notes))?,
@@ -319,8 +315,8 @@ impl Home {
         };
         let certificate = config.certificate;
         self.storage.scope(|storage| {
-            let earlier = storage.with_store(|pile, signer, runtime| {
-                let (facts, reader) = observe(storage, pile, signer, runtime, None)?;
+            let earlier = storage.with_authored(|writer, runtime| {
+                let (facts, reader) = observe(storage, writer, runtime, None)?;
                 binding_status(&facts, &reader)
             })?;
             if self.pin.is_none()
@@ -345,8 +341,8 @@ impl Home {
             Bridge::new(base.clone(), username, Trust::Pin(certificate))?
                 .get("config")
                 .context("prove the username with the bridge")?;
-            storage.with_store(|pile, signer, runtime| {
-                let (facts, reader) = observe(storage, pile, signer, runtime, None)?;
+            storage.with_authored(|writer, runtime| {
+                let (facts, reader) = observe(storage, writer, runtime, None)?;
                 let status = binding_status(&facts, &reader)?;
                 if let Ok(current) = status.selected() {
                     if current.bridge_id == config.bridge_id
@@ -359,7 +355,7 @@ impl Home {
                 let fragment =
                     binding_fragment(&config.bridge_id, secret, certificate, status.heads);
                 let revision = fragment.root().expect("binding has one intrinsic root");
-                commit(storage, pile, signer, runtime, fragment)?;
+                commit(storage, writer, runtime, fragment)?;
                 Ok(Binding {
                     revision,
                     bridge_id: config.bridge_id.clone(),
@@ -426,8 +422,8 @@ impl Home {
                 if self.address.is_some() && (self.secret.is_some() || self.username.is_some()) {
                     None
                 } else {
-                    Some(storage.with_store(|pile, signer, runtime| {
-                        let (facts, reader) = observe(storage, pile, signer, runtime, None)?;
+                    Some(storage.with_authored(|writer, runtime| {
+                        let (facts, reader) = observe(storage, writer, runtime, None)?;
                         binding_status(&facts, &reader)?.selected()
                     })?)
                 };
@@ -578,8 +574,8 @@ impl Home {
     pub fn record(&self, report: &ActionReport) -> Result<Id> {
         let fragment = action_fragment(report, crate::clock::point_now()?);
         let action = fragment.root().expect("action has one intrinsic root");
-        self.storage.with_store(|pile, signer, runtime| {
-            commit(&self.storage, pile, signer, runtime, fragment)?;
+        self.storage.with_authored(|writer, runtime| {
+            commit(&self.storage, writer, runtime, fragment)?;
             Ok(action)
         })
     }
@@ -797,34 +793,26 @@ where
     Ok(status)
 }
 
-/// Advance this key's own commits into the Rank9 view and freeze it.
+/// Freeze the Home Rank9 projection without read-side upkeep.
 ///
 /// With `notes`, the read answers over what is here and names the
 /// foundations it could not load there; without, it refuses an incomplete
 /// read: a pin check, a rebinding and a connection decide on the binding.
 fn observe(
     storage: &Storage,
-    pile: &mut FacultyStore,
-    signer: &SigningKey,
+    writer: &mut Authored<'_>,
     runtime: &Arc<tokio::runtime::Runtime>,
     notes: Option<&mut Vec<String>>,
 ) -> Result<(
     FactArchive,
     AcquiringReader<crate::storage::FacultySnapshot>,
 )> {
+    let node = writer.key().id();
     let source =
-        storage.open_collection_read(pile, DEFAULT_SCOPE_ID, signer.verifying_key(), runtime)?;
-    let succinct = pile.attach(source, simple_to_succinct())?;
-    let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
-    pile.with_local(|local| {
-        pollster::block_on(async {
-            crate::storage::tolerate_own_lag(local.maintain_attached(succinct, signer).await)?;
-            crate::storage::tolerate_own_lag(local.maintain_attached(rank9, signer).await)
-        })
-        .context("maintain Home fact collection")
-    })?;
+        storage.open_collection_read_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?;
+    let (_succinct, rank9) = crate::storage::attach_fact_indexes(writer.store(), source)?;
     let snapshot = AcquiringReader::new(
-        pile.snapshot().context("freeze maintained Home snapshot")?,
+        writer.store().snapshot().context("freeze Home snapshot")?,
         Arc::clone(runtime),
     );
     let facts = match notes {
@@ -837,35 +825,19 @@ fn observe(
 
 fn commit(
     storage: &Storage,
-    pile: &mut FacultyStore,
-    signer: &SigningKey,
+    writer: &mut Authored<'_>,
     runtime: &Arc<tokio::runtime::Runtime>,
     fragment: Fragment,
-) -> Result<CollectionCommit> {
+) -> Result<Commit> {
+    let node = writer.key().id();
     let collection =
-        storage.open_collection_write(pile, DEFAULT_SCOPE_ID, signer.verifying_key(), runtime)?;
-    crate::collection_names::require_command_write_admission_acquiring(
-        pile,
-        collection,
-        signer,
-        "Home",
-        "home bridge",
-        runtime,
-    )?;
-    let commit = pile
-        .commit(collection, signer, fragment)
+        storage.open_collection_write_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?;
+    let commit = writer
+        .commit_command(collection, fragment, "Home", "home bridge", runtime)
         .context("commit Home record")?;
-    {
-        let mut local = pile.store();
-        drop(
-            pollster::block_on(crate::storage::ensure_downstream(
-                &mut *local,
-                collection,
-                signer,
-            ))
-            .context("Home facts were committed, but ensuring their derived views failed")?,
-        );
-    }
+    writer
+        .ensure_downstream(collection)
+        .context("Home facts were committed, but ensuring their derived views failed")?;
     Ok(commit)
 }
 
@@ -888,9 +860,7 @@ mod tests {
         let secret = triblespace::prelude::genid().id;
         let binding = binding_fragment("bridge-1", secret, Fingerprint([7; 32]), []);
         storage
-            .with_store(|pile, signer, runtime| {
-                commit(&storage, pile, signer, runtime, binding).map(drop)
-            })
+            .with_authored(|writer, runtime| commit(&storage, writer, runtime, binding).map(drop))
             .unwrap();
         let away = strand_in(&storage, DEFAULT_SCOPE_ID, unrelated_fragment());
         let home = Home::with_storage(storage.clone());
@@ -1077,5 +1047,162 @@ mod tests {
             "{error}"
         );
         assert_eq!(trust(None, None, true).unwrap(), Trust::Observe);
+    }
+
+    #[test]
+    fn typed_home_binding_and_action_sign_with_active_key_and_reopen() -> Result<()> {
+        use crate::storage::Author;
+        use triblespace::core::{
+            repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44, signing_key_file,
+        };
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("home.pile");
+        std::fs::File::create(&path)?;
+        let key = dir.path().join("self.key");
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let base = Storage::new(path.clone(), Some(key.clone()));
+        let root = base.with_authored(|writer, _| {
+            let crate::storage::NodeKey::Keyed(node) = writer.key() else {
+                unreachable!();
+            };
+            Ok(Storage::register_keyed_private(
+                writer.store(),
+                DEFAULT_SCOPE_ID,
+                node.public_key(),
+            )?
+            .handle())
+        })?;
+        let selected = base.with_collections([(DEFAULT_SCOPE_ID, root)].into());
+        let secret = triblespace::prelude::genid().id;
+        let pin = Fingerprint([9; 32]);
+        selected.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let source = selected.open_collection_write_as(
+                writer.store(),
+                DEFAULT_SCOPE_ID,
+                &node,
+                runtime,
+            )?;
+            writer.commit(source, binding_fragment("bridge-typed", secret, pin, []))?;
+            writer.ensure_downstream(source)
+        })?;
+        let home = Home::with_storage(selected);
+        let report = ActionReport {
+            bridge_id: Some("bridge-typed".into()),
+            target: "groups/1/action".into(),
+            group: group("1", "Desk", "Room", &["1"]),
+            scene: None,
+            body: serde_json::json!({ "on": true }),
+            response: serde_json::json!([{ "success": { "/groups/1/action/on": true } }]),
+            errors: Vec::new(),
+        };
+        let action = home.record(&report)?;
+
+        let reopened = Storage::new(path.clone(), Some(key))
+            .with_collections([(DEFAULT_SCOPE_ID, root)].into());
+        let status = Home::with_storage(reopened.clone()).bridge_status()?;
+        assert!(status.notes.is_empty(), "{:?}", status.notes);
+        let bound = status.selected()?;
+        assert_eq!(bound.bridge_id, "bridge-typed");
+        assert_eq!(bound.secret, secret);
+        assert_eq!(bound.pin, Some(pin));
+        reopened.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let source = reopened.open_collection_read_as(
+                writer.store(),
+                DEFAULT_SCOPE_ID,
+                &node,
+                runtime,
+            )?;
+            let (_, rank9) = crate::storage::attach_fact_indexes(writer.store(), source)?;
+            let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
+            let facts = crate::storage::acquire_facts(&reader, rank9)?;
+            assert!(exists!(
+                pattern!(&facts, [{ action @ metadata::tag: KIND_ACTION }])
+            ));
+            let commits = writer.store().snapshot()?.keyed_commits(root)?;
+            assert_eq!(commits.len(), 2);
+            assert!(commits
+                .iter()
+                .all(|commit| Author::Keyed(commit.public_key()) == writer.author()));
+            Ok(())
+        })?;
+
+        let other_dir = tempfile::tempdir()?;
+        let other_key = other_dir.path().join("other.key");
+        signing_key_file::init_typed(&other_key, SCHEME_ML_DSA_44)?;
+        let outsider = Home::with_storage(
+            Storage::new(path, Some(other_key)).with_collections([(DEFAULT_SCOPE_ID, root)].into()),
+        );
+        assert!(outsider.bridge_status().is_err());
+        assert!(outsider.record(&report).is_err());
+        reopened.with_authored(|writer, _| {
+            assert_eq!(writer.store().snapshot()?.keyed_commits(root)?.len(), 2);
+            Ok(())
+        })?;
+
+        // Absent and malformed unattached keyed foundations: tolerant
+        // `bridge_status()` reports both in notes without upkeep failing first;
+        // strict `rooms()` refuses with IncompleteAttachedRead.
+        let (absent_hex, malformed_hex) = reopened.with_authored(|writer, _| {
+            use crate::storage::NodeKey;
+            use triblespace::core::blob::Blob;
+            use triblespace::core::collection::{
+                empty_metadata_handle, CollectionData, KeyedCommit,
+            };
+            use triblespace::core::repo::KeyedCommitStore;
+            use triblespace::core::signing::{SigningPublicKey, SigningSignature};
+            use triblespace::prelude::blobencodings::RawBytes;
+            let NodeKey::Keyed(node) = writer.key() else {
+                unreachable!();
+            };
+            let signer = node.signer();
+            let absent: CollectionData = Inline::new([0x5a; 32]);
+            let malformed_blob = writer
+                .store()
+                .put::<RawBytes, _>(Blob::<RawBytes>::new(anybytes::Bytes::from_source(
+                    b"not a valid simple archive".to_vec(),
+                )))
+                .map_err(|e| anyhow!("put malformed blob: {e:?}"))?;
+            let malformed: CollectionData = Inline::new(malformed_blob.raw);
+            for data in [absent, malformed] {
+                let (record, pub_blob, sig_blob) =
+                    KeyedCommit::sign(signer, root, data, empty_metadata_handle())?;
+                writer
+                    .store()
+                    .put::<SigningPublicKey, _>(pub_blob)
+                    .map_err(|e| anyhow!("put pubkey: {e:?}"))?;
+                writer
+                    .store()
+                    .put::<SigningSignature, _>(sig_blob)
+                    .map_err(|e| anyhow!("put sig: {e:?}"))?;
+                writer
+                    .store()
+                    .insert_keyed_commit(&record)
+                    .map_err(|e| anyhow!("insert keyed commit: {e:?}"))?;
+            }
+            Ok((hex::encode(absent.raw), hex::encode(malformed.raw)))
+        })?;
+        let reopened_home = Home::with_storage(reopened);
+        let noted = reopened_home.bridge_status()?;
+        assert_eq!(noted.selected()?.bridge_id, "bridge-typed");
+        assert!(
+            noted.notes.iter().any(|note| note.contains(&absent_hex)),
+            "{:?}",
+            noted.notes
+        );
+        assert!(
+            noted.notes.iter().any(|note| note.contains(&malformed_hex)),
+            "{:?}",
+            noted.notes
+        );
+        let strict_err = reopened_home.rooms().unwrap_err();
+        assert!(
+            strict_err
+                .chain()
+                .any(|cause| cause.is::<crate::storage::IncompleteAttachedRead>()),
+            "{strict_err:#}"
+        );
+        Ok(())
     }
 }

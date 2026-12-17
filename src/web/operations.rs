@@ -2,7 +2,9 @@
 use crate::storage::FactRead;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+#[cfg(test)]
 use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+#[cfg(test)]
 use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use crate::clock;
@@ -10,7 +12,9 @@ use crate::schemas::headspace::{
     playground_config, DEFAULT_SCOPE_ID as PROFILES_SCOPE_ID, KIND_CONFIG_ID, KIND_LIVE_RECORD,
 };
 use crate::schemas::web::{web_schema, DEFAULT_SCOPE_ID};
-use crate::secrets::{storage as secret_storage, SecretsSnapshot};
+#[cfg(test)]
+use crate::secrets::storage as secret_storage;
+use crate::secrets::SecretsSnapshot;
 #[cfg(test)]
 use crate::storage::load_signer;
 use anyhow::{anyhow, bail, Context, Result};
@@ -19,6 +23,7 @@ use reqwest::blocking::Client;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use serde::Deserialize;
 use serde_json::json;
+#[cfg(test)]
 use triblespace::core::collection::CollectionStoreExt;
 use triblespace::core::metadata;
 use triblespace::core::query::TriblePattern;
@@ -296,78 +301,58 @@ impl WebStorage<'_> {
     /// Resolve Profiles once and decrypt exactly the credential versions it
     /// names. Labels and timestamps never participate in runtime selection.
     fn open_web_secrets(&self) -> Result<ApiKeys> {
-        self.storage.with_store(|store, signer, runtime| {
-            let source = self.storage.open_collection_read(
-                store,
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let source = self.storage.open_collection_read_as(
+                writer.store(),
                 PROFILES_SCOPE_ID,
-                signer.verifying_key(),
+                &node,
                 runtime,
             )?;
-            let secrets_collection = self.storage.open_secrets_collection(
-                store,
-                signer.verifying_key(),
-                runtime,
-                false,
-            )?;
-            let pile = store;
-            let (profiles_rank9, secrets) = runtime.block_on(async {
-                let profiles_succinct = pile.attach(source, simple_to_succinct())?;
-                let profiles_rank9 = pile.attach(source, raw_to_rank9(profiles_succinct))?;
-
-                // Derive this key's own commits into each view; the root is
-                // not acquired, and what the views lack is lag.
-                crate::storage::tolerate_own_lag(
-                    pile.maintain_attached(profiles_succinct, signer).await,
-                )
-                .context("maintain Profiles fact collection")?;
-                crate::storage::tolerate_own_lag(
-                    pile.maintain_attached(profiles_rank9, signer).await,
-                )
-                .context("maintain Profiles fact collection")?;
-
-                let secrets = secret_storage::ensure_and_snapshot(pile, secrets_collection, signer)
-                    .await
-                    .context("observe configured Secrets collection")?;
-
-                Ok::<_, anyhow::Error>((profiles_rank9, secrets))
-            })?;
+            let (_profiles_succinct, profiles_rank9) =
+                crate::storage::attach_fact_indexes(writer.store(), source)?;
+            let secrets_collection =
+                self.storage
+                    .open_secrets_read_as(writer.store(), &node, runtime)?;
+            let secrets = writer
+                .observe_secrets(secrets_collection, runtime)
+                .context("observe configured Secrets collection")?;
             // Every query shares one frozen prefix. Only exact payload reads
             // acquire bytes; no key or message selection is retried. Profiles
             // is read completely: it selects the API key a search sends, and a
             // newer binding held in a foundation that is away would leave a
             // superseded key selected.
-            let reader = crate::storage::AcquiringReader::new(
-                secrets.store_snapshot().clone(),
-                runtime.clone(),
-            );
+            let reader = secrets.store_snapshot().clone();
             let facts = crate::storage::acquire_facts(&reader, profiles_rank9)
                 .context("read maintained Profiles collection")?;
-            let secrets = secret_storage::snapshot_acquiring(reader, secrets_collection)?;
             let versions = web_secret_versions(&facts)?;
+            if versions.tavily.is_empty() && versions.exa.is_empty() {
+                return Ok(ApiKeys::default());
+            }
+            let opening_key = self.storage.envelope_key_for(writer.key())?;
             Ok(ApiKeys {
-                tavily: open_web_secret(&secrets, signer, &versions.tavily, "Tavily")?,
-                exa: open_web_secret(&secrets, signer, &versions.exa, "Exa")?,
+                tavily: open_web_secret(&secrets, &opening_key, &versions.tavily, "Tavily")?,
+                exa: open_web_secret(&secrets, &opening_key, &versions.exa, "Exa")?,
             })
         })
     }
 
     fn store(&self, mut fragment: Fragment, description: &'static str) -> Result<()> {
-        self.storage.with_store(|store, signer, runtime| {
-            let collection = self.storage.open_collection_write(
-                store,
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let collection = self.storage.open_collection_write_as(
+                writer.store(),
                 DEFAULT_SCOPE_ID,
-                signer.verifying_key(),
+                &node,
                 runtime,
             )?;
-            let pile = store;
             fragment.describe_with(entity! { metadata::description: description });
-            pile.commit(collection, signer, fragment)
+            writer
+                .commit(collection, fragment)
                 .context("commit Web observation")?;
-            drop(
-                runtime
-                    .block_on(crate::storage::ensure_downstream(pile, collection, signer))
-                    .context("Web facts were committed, but ensuring their derived views failed")?,
-            );
+            writer
+                .ensure_downstream(collection)
+                .context("Web facts were committed, but ensuring their derived views failed")?;
             Ok(())
         })
     }
@@ -928,5 +913,247 @@ mod tests {
             1
         );
         pile.close().unwrap();
+    }
+
+    #[test]
+    fn typed_web_observations_and_credentials_separate_signing_from_delivery_key() -> Result<()> {
+        use crate::storage::{open_pile_strict, Author, Storage};
+        use triblespace::core::{
+            collection::AdmissionPolicy, repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44,
+            signing_key_file,
+        };
+        let dir = tempfile::tempdir()?;
+        let pile_path = dir.path().join("web.pile");
+        File::create(&pile_path)?;
+        let owner_path = dir.path().join("owner.key");
+        initialize_signer(&pile_path, Some(&owner_path))?;
+        let owner = load_signer(&pile_path, Some(&owner_path))?;
+        let (vault, version) = {
+            let mut store = open_pile_strict(&pile_path)?;
+            let vault = secret_storage::SecretsCollection::register(
+                &mut store,
+                crate::collection_names::require_name(crate::secrets::DEFAULT_SCOPE_ID),
+                crate::collection_names::private_policy(owner.verifying_key()).with_capability(
+                    crate::secrets::key_delivery_definition(),
+                    AdmissionPolicy::direct(owner.verifying_key()),
+                ),
+            )?;
+            let version = secret_storage::add_secret(
+                &mut store,
+                &owner,
+                vault,
+                "tavily",
+                b"tavily-secret-value",
+                clock::point_now()?,
+            )?;
+            store.close()?;
+            (vault.handle(), version)
+        };
+
+        let key = dir.path().join("self.key");
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let base = Storage::new(pile_path.clone(), Some(key.clone()));
+        let (web_root, profiles_root) = base.with_authored(|writer, _| {
+            let crate::storage::NodeKey::Keyed(node) = writer.key() else {
+                unreachable!();
+            };
+            let web = Storage::register_keyed_private(
+                writer.store(),
+                DEFAULT_SCOPE_ID,
+                node.public_key(),
+            )?
+            .handle();
+            let profiles = Storage::register_keyed_private(
+                writer.store(),
+                PROFILES_SCOPE_ID,
+                node.public_key(),
+            )?
+            .handle();
+            Ok((web, profiles))
+        })?;
+        let selected = base.with_collections(
+            [
+                (DEFAULT_SCOPE_ID, web_root),
+                (PROFILES_SCOPE_ID, profiles_root),
+                (crate::secrets::DEFAULT_SCOPE_ID, vault),
+            ]
+            .into(),
+        );
+
+        let web_storage = WebStorage { storage: &selected };
+        let empty = web_storage.open_web_secrets()?;
+        assert!(empty.tavily.is_none() && empty.exa.is_none());
+
+        web_storage.store(
+            fetch_fragment(
+                Provider::Exa,
+                "https://typed.example.test",
+                "typed body",
+                clock::point(Epoch::from_unix_seconds(2.0))?,
+            ),
+            "typed Web observation",
+        )?;
+
+        let reopened = Storage::new(pile_path.clone(), Some(key.clone())).with_collections(
+            [
+                (DEFAULT_SCOPE_ID, web_root),
+                (PROFILES_SCOPE_ID, profiles_root),
+                (crate::secrets::DEFAULT_SCOPE_ID, vault),
+            ]
+            .into(),
+        );
+        reopened.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let source = reopened.open_collection_read_as(
+                writer.store(),
+                DEFAULT_SCOPE_ID,
+                &node,
+                runtime,
+            )?;
+            let (_, rank9) = crate::storage::attach_fact_indexes(writer.store(), source)?;
+            let reader =
+                crate::storage::AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
+            let facts = crate::storage::acquire_facts(&reader, rank9)?;
+            assert_eq!(
+                find!(
+                    (entity: Id),
+                    pattern!(&facts, [{ ?entity @ metadata::tag: web_schema::kind_fetch }])
+                )
+                .count(),
+                1
+            );
+            let commits = writer.store().snapshot()?.keyed_commits(web_root)?;
+            assert_eq!(commits.len(), 1);
+            assert!(commits
+                .iter()
+                .all(|commit| Author::Keyed(commit.public_key()) == writer.author()));
+            Ok(())
+        })?;
+
+        let other_dir = tempfile::tempdir()?;
+        let other_key = other_dir.path().join("other.key");
+        signing_key_file::init_typed(&other_key, SCHEME_ML_DSA_44)?;
+        let outsider = Storage::new(pile_path.clone(), Some(other_key))
+            .with_collections([(DEFAULT_SCOPE_ID, web_root)].into());
+        assert!(WebStorage { storage: &outsider }
+            .store(
+                fetch_fragment(
+                    Provider::Exa,
+                    "https://denied.example.test",
+                    "denied",
+                    clock::point(Epoch::from_unix_seconds(3.0))?,
+                ),
+                "denied Web observation",
+            )
+            .is_err());
+
+        // Bind a wrapped Tavily version in keyed Profiles. Without a retained
+        // delivery key, opening refuses; once retained, opening succeeds while
+        // Web writes still sign with the active ML-DSA-44 key.
+        reopened.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let profiles = reopened.open_collection_write_as(
+                writer.store(),
+                PROFILES_SCOPE_ID,
+                &node,
+                runtime,
+            )?;
+            writer.commit(
+                profiles,
+                config_fragment(id(0xc1), None, Some(version), None),
+            )?;
+            writer.ensure_downstream(profiles)
+        })?;
+        let error = WebStorage { storage: &reopened }
+            .open_web_secrets()
+            .err()
+            .context("unexpected credential decryption without a delivery key")?;
+        assert!(error.to_string().contains("delivery key"), "{error:#}");
+
+        std::fs::rename(
+            owner_path,
+            key.with_file_name(signing_key_file::switch::RETIRED_NAME),
+        )?;
+        let switched = Storage::new(pile_path, Some(key)).with_collections(
+            [
+                (DEFAULT_SCOPE_ID, web_root),
+                (PROFILES_SCOPE_ID, profiles_root),
+                (crate::secrets::DEFAULT_SCOPE_ID, vault),
+            ]
+            .into(),
+        );
+        let opened = WebStorage { storage: &switched }.open_web_secrets()?;
+        assert_eq!(opened.tavily.as_deref(), Some("tavily-secret-value"));
+        assert!(opened.exa.is_none());
+        WebStorage { storage: &switched }.store(
+            fetch_fragment(
+                Provider::Tavily,
+                "https://switched.example.test",
+                "switched body",
+                clock::point(Epoch::from_unix_seconds(4.0))?,
+            ),
+            "switched Web observation",
+        )?;
+        switched.with_authored(|writer, _| {
+            let commits = writer.store().snapshot()?.keyed_commits(web_root)?;
+            assert_eq!(commits.len(), 2);
+            assert!(commits
+                .iter()
+                .all(|commit| Author::Keyed(commit.public_key()) == writer.author()));
+            Ok(())
+        })?;
+
+        // An unattached absent/malformed keyed foundation in Profiles causes
+        // strict credential resolution to refuse with IncompleteAttachedRead.
+        switched.with_authored(|writer, _| {
+            use crate::storage::NodeKey;
+            use triblespace::core::blob::Blob;
+            use triblespace::core::collection::{
+                empty_metadata_handle, CollectionData, KeyedCommit,
+            };
+            use triblespace::core::repo::KeyedCommitStore;
+            use triblespace::core::signing::{SigningPublicKey, SigningSignature};
+            use triblespace::prelude::blobencodings::RawBytes;
+            let NodeKey::Keyed(node) = writer.key() else {
+                unreachable!();
+            };
+            let signer = node.signer();
+            let absent: CollectionData = Inline::new([0x5a; 32]);
+            let malformed_blob = writer
+                .store()
+                .put::<RawBytes, _>(Blob::<RawBytes>::new(anybytes::Bytes::from_source(
+                    b"not a valid simple archive".to_vec(),
+                )))
+                .map_err(|e| anyhow!("put malformed blob: {e:?}"))?;
+            let malformed: CollectionData = Inline::new(malformed_blob.raw);
+            for data in [absent, malformed] {
+                let (record, pub_blob, sig_blob) =
+                    KeyedCommit::sign(signer, profiles_root, data, empty_metadata_handle())?;
+                writer
+                    .store()
+                    .put::<SigningPublicKey, _>(pub_blob)
+                    .map_err(|e| anyhow!("put pubkey: {e:?}"))?;
+                writer
+                    .store()
+                    .put::<SigningSignature, _>(sig_blob)
+                    .map_err(|e| anyhow!("put sig: {e:?}"))?;
+                writer
+                    .store()
+                    .insert_keyed_commit(&record)
+                    .map_err(|e| anyhow!("insert keyed commit: {e:?}"))?;
+            }
+            Ok(())
+        })?;
+        let strict_err = WebStorage { storage: &switched }
+            .open_web_secrets()
+            .err()
+            .context("strict Profiles credential read must refuse unread foundations")?;
+        assert!(
+            strict_err
+                .chain()
+                .any(|cause| cause.is::<crate::storage::IncompleteAttachedRead>()),
+            "{strict_err:#}"
+        );
+        Ok(())
     }
 }

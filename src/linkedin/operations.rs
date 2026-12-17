@@ -45,14 +45,18 @@ use crate::schemas::relations::DEFAULT_SCOPE_ID;
 use crate::storage;
 #[cfg(test)]
 use crate::storage::FactView;
-use crate::storage::{AcquiringReader, FactArchive, FacultySnapshot, FacultyStore};
+use crate::storage::{AcquiringReader, Authored, FactArchive, FacultySnapshot};
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
+#[cfg(test)]
 use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+#[cfg(test)]
 use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
-use triblespace::core::collection::{Collection, CollectionStoreExt};
+use triblespace::core::collection::Collection;
+#[cfg(test)]
+use triblespace::core::collection::CollectionStoreExt;
 use triblespace::core::metadata;
 use triblespace::core::repo::SnapshotSource;
 use triblespace::macros::entity;
@@ -311,40 +315,27 @@ impl RelationsStorage<'_> {
         &self,
         complete: bool,
         operation: impl FnOnce(
-            &mut FacultyStore,
+            &mut Authored<'_>,
             Collection<SimpleArchive>,
-            &ed25519_dalek::SigningKey,
             &RelationsView,
             &std::sync::Arc<tokio::runtime::Runtime>,
         ) -> Result<T>,
     ) -> Result<T> {
-        self.storage.with_store(|store, signer, runtime| {
-            let collection = self.storage.open_collection_read(
-                store,
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let collection = self.storage.open_collection_read_as(
+                writer.store(),
                 DEFAULT_SCOPE_ID,
-                signer.verifying_key(),
+                &node,
                 runtime,
             )?;
-            let pile = store;
-            let maintained_rank9 = runtime.block_on(async {
-                let maintained_succinct = pile.attach(collection, simple_to_succinct())?;
-                let maintained_rank9 =
-                    pile.attach(collection, raw_to_rank9(maintained_succinct))?;
-                // Derive this key's own commits into each view; the root is
-                // not acquired, and what the views lack is lag.
-                crate::storage::tolerate_own_lag(
-                    pile.maintain_attached(maintained_succinct, signer).await,
-                )
-                .context("maintain Relations fact collection")?;
-                crate::storage::tolerate_own_lag(
-                    pile.maintain_attached(maintained_rank9, signer).await,
-                )
-                .context("maintain Relations fact collection")?;
-                Ok::<_, anyhow::Error>(maintained_rank9)
-            })?;
+            let (_maintained_succinct, maintained_rank9) =
+                crate::storage::attach_fact_indexes(writer.store(), collection)?;
             let reader = AcquiringReader::new(
-                pile.snapshot()
-                    .context("freeze maintained Relations fact collection")?,
+                writer
+                    .store()
+                    .snapshot()
+                    .context("freeze Relations fact collection")?,
                 runtime.clone(),
             );
             let mut notes = Vec::new();
@@ -364,13 +355,13 @@ impl RelationsStorage<'_> {
                 reader,
                 notes,
             };
-            operation(pile, collection, signer, &view, runtime)
+            operation(writer, collection, &view, runtime)
         })
     }
 
     /// A read over what is here, for display.
     fn with_view<T>(&self, operation: impl FnOnce(&RelationsView) -> Result<T>) -> Result<T> {
-        self.with_store(false, |_, _, _, view, _| operation(view))
+        self.with_store(false, |_, _, view, _| operation(view))
     }
 
     /// Publish at most one complete, locally constructed Relations fragment.
@@ -379,26 +370,16 @@ impl RelationsStorage<'_> {
         description: &'static str,
         operation: impl FnOnce(&RelationsView) -> Result<(Option<Fragment>, T)>,
     ) -> Result<T> {
-        self.with_store(true, |pile, collection, signer, view, runtime| {
+        self.with_store(true, |writer, collection, view, runtime| {
             let (fragment, value) = operation(view)?;
             if let Some(mut fragment) = fragment {
                 fragment.describe_with(entity! { metadata::description: description });
-                crate::collection_names::require_command_write_admission_acquiring(
-                    pile,
-                    collection,
-                    signer,
-                    "Relations",
-                    "relations list",
-                    runtime,
-                )?;
-                pile.commit(collection, signer, fragment)
+                writer
+                    .commit_command(collection, fragment, "Relations", "relations list", runtime)
                     .context("commit authored Relations fragment")?;
-                drop(
-                    runtime.block_on(crate::storage::ensure_downstream(pile, collection, signer))
-                        .context(
-                        "Relations facts were committed, but ensuring their derived views failed",
-                    )?,
-                );
+                writer.ensure_downstream(collection).context(
+                    "Relations facts were committed, but ensuring their derived views failed",
+                )?;
             }
             Ok(value)
         })
@@ -2053,5 +2034,139 @@ mod tests {
         let row = connection("First", "linkedin.com/in/first", "");
         let error = ingest(fixture.storage(), &[row], true).unwrap_err();
         assert!(format!("{error:#}").contains("mixed same/distinct verdict fork"));
+    }
+
+    #[test]
+    fn typed_linkedin_import_review_and_resolve_sign_with_active_key_and_reopen() -> Result<()> {
+        use crate::storage::{Author, Storage};
+        use triblespace::core::{
+            repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44, signing_key_file,
+        };
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("linkedin.pile");
+        std::fs::File::create(&path)?;
+        let key = dir.path().join("self.key");
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let base = Storage::new(path.clone(), Some(key.clone()));
+        let root = base.with_authored(|writer, _| {
+            let crate::storage::NodeKey::Keyed(node) = writer.key() else {
+                unreachable!();
+            };
+            Ok(Storage::register_keyed_private(
+                writer.store(),
+                DEFAULT_SCOPE_ID,
+                node.public_key(),
+            )?
+            .handle())
+        })?;
+        let selected = base.with_collections([(DEFAULT_SCOPE_ID, root)].into());
+        let faculty = LinkedIn::with_storage(selected);
+        let rows = vec![
+            connection("Ada Lovelace", "linkedin.com/in/ada-one", ""),
+            connection("Ada Lovelace", "linkedin.com/in/ada-two", ""),
+        ];
+        let imported = faculty.import(&rows, false)?;
+        assert_eq!(imported.created, 2);
+        let review = faculty.review(10)?;
+        assert_eq!(review.pairs.len(), 1);
+        let pair = &review.pairs[0];
+        faculty.resolve(
+            &fmt_id(pair.first.person),
+            &fmt_id(pair.second.person),
+            false,
+        )?;
+
+        let reopened = Storage::new(path.clone(), Some(key))
+            .with_collections([(DEFAULT_SCOPE_ID, root)].into());
+        let reopened_faculty = LinkedIn::with_storage(reopened.clone());
+        assert!(reopened_faculty.review(10)?.pairs.is_empty());
+        reopened.with_authored(|writer, _| {
+            let commits = writer.store().snapshot()?.keyed_commits(root)?;
+            assert_eq!(commits.len(), 2);
+            assert!(commits
+                .iter()
+                .all(|commit| Author::Keyed(commit.public_key()) == writer.author()));
+            Ok(())
+        })?;
+
+        let other_dir = tempfile::tempdir()?;
+        let other_key = other_dir.path().join("other.key");
+        signing_key_file::init_typed(&other_key, SCHEME_ML_DSA_44)?;
+        let outsider = LinkedIn::with_storage(
+            Storage::new(path, Some(other_key)).with_collections([(DEFAULT_SCOPE_ID, root)].into()),
+        );
+        assert!(outsider.review(10).is_err());
+        assert!(outsider
+            .import(&[connection("Other", "linkedin.com/in/other", "")], false)
+            .is_err());
+        reopened.with_authored(|writer, _| {
+            assert_eq!(writer.store().snapshot()?.keyed_commits(root)?.len(), 2);
+            Ok(())
+        })?;
+
+        // Absent and malformed unattached keyed foundations: tolerant `review()`
+        // reports both in notes without upkeep failing first; strict `import()`
+        // refuses with IncompleteAttachedRead.
+        let (absent_hex, malformed_hex) = reopened.with_authored(|writer, _| {
+            use crate::storage::NodeKey;
+            use triblespace::core::blob::Blob;
+            use triblespace::core::collection::{
+                empty_metadata_handle, CollectionData, KeyedCommit,
+            };
+            use triblespace::core::repo::KeyedCommitStore;
+            use triblespace::core::signing::{SigningPublicKey, SigningSignature};
+            use triblespace::prelude::blobencodings::RawBytes;
+            let NodeKey::Keyed(node) = writer.key() else {
+                unreachable!();
+            };
+            let signer = node.signer();
+            let absent: CollectionData = Inline::new([0x5a; 32]);
+            let malformed_blob = writer
+                .store()
+                .put::<RawBytes, _>(Blob::<RawBytes>::new(anybytes::Bytes::from_source(
+                    b"not a valid simple archive".to_vec(),
+                )))
+                .map_err(|e| anyhow!("put malformed blob: {e:?}"))?;
+            let malformed: CollectionData = Inline::new(malformed_blob.raw);
+            for data in [absent, malformed] {
+                let (record, pub_blob, sig_blob) =
+                    KeyedCommit::sign(signer, root, data, empty_metadata_handle())?;
+                writer
+                    .store()
+                    .put::<SigningPublicKey, _>(pub_blob)
+                    .map_err(|e| anyhow!("put pubkey: {e:?}"))?;
+                writer
+                    .store()
+                    .put::<SigningSignature, _>(sig_blob)
+                    .map_err(|e| anyhow!("put sig: {e:?}"))?;
+                writer
+                    .store()
+                    .insert_keyed_commit(&record)
+                    .map_err(|e| anyhow!("insert keyed commit: {e:?}"))?;
+            }
+            Ok((hex::encode(absent.raw), hex::encode(malformed.raw)))
+        })?;
+        let noted = reopened_faculty.review(10)?;
+        assert!(noted.pairs.is_empty());
+        assert!(
+            noted.notes.iter().any(|note| note.contains(&absent_hex)),
+            "{:?}",
+            noted.notes
+        );
+        assert!(
+            noted.notes.iter().any(|note| note.contains(&malformed_hex)),
+            "{:?}",
+            noted.notes
+        );
+        let strict_err = reopened_faculty
+            .import(&[connection("Third", "linkedin.com/in/third", "")], false)
+            .unwrap_err();
+        assert!(
+            strict_err
+                .chain()
+                .any(|cause| cause.is::<crate::storage::IncompleteAttachedRead>()),
+            "{strict_err:#}"
+        );
+        Ok(())
     }
 }

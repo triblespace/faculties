@@ -7,14 +7,18 @@ use crate::schemas::voice::{CHANNEL_SAY, CHANNEL_SHOUT, COLLECTION_SCOPE_ID};
 #[cfg(test)]
 use crate::storage::open_pile_strict_as;
 use crate::storage::FacultySnapshot;
-use crate::storage::{AcquiringReader, FactArchive, FacultyStore, Noted};
+use crate::storage::{AcquiringReader, Authored, Commit, FactArchive, Noted};
 use crate::voice as voice_model;
 use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
+#[cfg(test)]
 use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+#[cfg(test)]
 use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
-use triblespace::core::collection::{Collection, CollectionCommit, CollectionStoreExt};
+use triblespace::core::collection::Collection;
+#[cfg(test)]
+use triblespace::core::collection::CollectionStoreExt;
 use triblespace::core::metadata;
 use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
 use triblespace::prelude::*;
@@ -193,46 +197,33 @@ struct VoiceStorage<'a> {
     storage: &'a crate::storage::Storage,
 }
 
-struct VoiceSession<'a> {
-    pile: &'a mut FacultyStore,
+struct VoiceSession<'a, 'b> {
+    writer: &'a mut Authored<'b>,
     runtime: &'a std::sync::Arc<tokio::runtime::Runtime>,
     collection: Collection<SimpleArchive>,
-    signer: &'a ed25519_dalek::SigningKey,
     facts: FactArchive,
     reader: AcquiringReader<FacultySnapshot>,
     /// What a read over what is here could not load.
     notes: Vec<String>,
 }
 
-impl VoiceSession<'_> {
-    fn commit(
-        &mut self,
-        mut fragment: Fragment,
-        description: &'static str,
-    ) -> Result<CollectionCommit> {
+impl VoiceSession<'_, '_> {
+    fn commit(&mut self, mut fragment: Fragment, description: &'static str) -> Result<Commit> {
         voice_model::validate_staged_payloads(&mut fragment)?;
         fragment.describe_with(entity! { metadata::description: description });
-        crate::collection_names::require_command_write_admission_acquiring(
-            self.pile,
-            self.collection,
-            self.signer,
-            "Voice",
-            "voice route show",
-            self.runtime,
-        )?;
         let commit = self
-            .pile
-            .commit(self.collection, self.signer, fragment)
+            .writer
+            .commit_command(
+                self.collection,
+                fragment,
+                "Voice",
+                "voice route show",
+                self.runtime,
+            )
             .context("commit Voice fragment")?;
-        drop(
-            self.runtime
-                .block_on(crate::storage::ensure_downstream(
-                    self.pile,
-                    self.collection,
-                    self.signer,
-                ))
-                .context("Voice facts were committed, but ensuring their derived views failed")?,
-        );
+        self.writer
+            .ensure_downstream(self.collection)
+            .context("Voice facts were committed, but ensuring their derived views failed")?;
         Ok(commit)
     }
 }
@@ -244,60 +235,45 @@ impl VoiceStorage<'_> {
     fn with_session<T>(
         &self,
         complete: bool,
-        operation: impl FnOnce(&mut VoiceSession<'_>) -> Result<T>,
+        operation: impl FnOnce(&mut VoiceSession<'_, '_>) -> Result<T>,
     ) -> Result<T> {
-        self.storage.with_store(|store, signer, runtime| {
-            let collection = self.storage.open_collection_read(
-                store,
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let collection = self.storage.open_collection_read_as(
+                writer.store(),
                 COLLECTION_SCOPE_ID,
-                signer.verifying_key(),
+                &node,
                 runtime,
             )?;
-            let pile = store;
-            let result = (|| {
-                let maintained_succinct = pile.attach(collection, simple_to_succinct())?;
-                let maintained_rank9 =
-                    pile.attach(collection, raw_to_rank9(maintained_succinct))?;
-                // Derive this key's own commits into each view; the root is
-                // not acquired, and what the views lack is lag.
-                runtime
-                    .block_on(async {
-                        crate::storage::tolerate_own_lag(
-                            pile.maintain_attached(maintained_succinct, signer).await,
-                        )?;
-                        crate::storage::tolerate_own_lag(
-                            pile.maintain_attached(maintained_rank9, signer).await,
-                        )
-                    })
-                    .context("maintain Voice fact collection")?;
-                let store_snapshot = AcquiringReader::new(
-                    pile.snapshot()
-                        .context("freeze maintained Voice fact collection")?,
-                    runtime.clone(),
-                );
-                let mut notes = Vec::new();
-                let facts = if complete {
-                    crate::storage::acquire_facts(&store_snapshot, maintained_rank9)
-                } else {
-                    crate::storage::acquire_facts_noted(
-                        &store_snapshot,
-                        maintained_rank9,
-                        "Voice",
-                        &mut notes,
-                    )
-                }
-                .context("read maintained Voice fact collection")?;
-                operation(&mut VoiceSession {
-                    pile,
-                    runtime,
-                    collection,
-                    signer,
-                    facts,
-                    reader: store_snapshot,
-                    notes,
-                })
-            })();
-            result
+            let (_maintained_succinct, maintained_rank9) =
+                crate::storage::attach_fact_indexes(writer.store(), collection)?;
+            let store_snapshot = AcquiringReader::new(
+                writer
+                    .store()
+                    .snapshot()
+                    .context("freeze Voice fact collection")?,
+                runtime.clone(),
+            );
+            let mut notes = Vec::new();
+            let facts = if complete {
+                crate::storage::acquire_facts(&store_snapshot, maintained_rank9)
+            } else {
+                crate::storage::acquire_facts_noted(
+                    &store_snapshot,
+                    maintained_rank9,
+                    "Voice",
+                    &mut notes,
+                )
+            }
+            .context("read maintained Voice fact collection")?;
+            operation(&mut VoiceSession {
+                writer,
+                runtime,
+                collection,
+                facts,
+                reader: store_snapshot,
+                notes,
+            })
         })
     }
 }
@@ -350,7 +326,11 @@ fn route_set_fragment(
     generation
 }
 
-fn store_route(session: &mut VoiceSession<'_>, channel: &str, devices: &[String]) -> Result<()> {
+fn store_route(
+    session: &mut VoiceSession<'_, '_>,
+    channel: &str,
+    devices: &[String],
+) -> Result<()> {
     let generation = route_set_fragment(channel, devices, now_tai()?);
     session.commit(generation, "voice route set")?;
     Ok(())
@@ -775,9 +755,171 @@ mod residual_tests {
         let directory = tempfile::tempdir().unwrap();
         let storage = storage(directory.path());
         let voice = Voice::with_storage(storage.clone());
-        malformed_in(&storage, COLLECTION_SCOPE_ID);
+        let pending = malformed_in(&storage, COLLECTION_SCOPE_ID);
+        let noted = voice.routes().unwrap();
+        assert!(
+            noted.notes.iter().any(|note| note.contains(&pending)),
+            "{:?}",
+            noted.notes
+        );
+        let error = voice.route(Channel::Say).unwrap_err();
+        assert!(refuses_incomplete(&error, &pending), "{error:#}");
+        crate::storage::residual_fixture::malformed_attachment_in(&storage, COLLECTION_SCOPE_ID);
         let error = voice.routes().unwrap_err();
         assert!(is_fault(&error), "{error:#}");
         storage.close().unwrap();
+    }
+
+    #[test]
+    fn typed_voice_routes_and_utterances_sign_with_active_key_and_reopen() -> Result<()> {
+        use crate::schemas::voice::KIND_UTTERANCE;
+        use crate::storage::{Author, Storage};
+        use triblespace::core::{
+            repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44, signing_key_file,
+        };
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("voice.pile");
+        std::fs::File::create(&path)?;
+        let key = dir.path().join("self.key");
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let base = Storage::new(path.clone(), Some(key.clone()));
+        let root = base.with_authored(|writer, _| {
+            let crate::storage::NodeKey::Keyed(node) = writer.key() else {
+                unreachable!();
+            };
+            Ok(Storage::register_keyed_private(
+                writer.store(),
+                COLLECTION_SCOPE_ID,
+                node.public_key(),
+            )?
+            .handle())
+        })?;
+        let selected = base.with_collections([(COLLECTION_SCOPE_ID, root)].into());
+        let voice = Voice::with_storage(selected.clone());
+        let devices = vec!["AirPods Max".to_owned()];
+        voice.set_route(Channel::Say, &devices)?;
+        let utterance = voice.record(Channel::Say, "sage", None, "voice: typed test")?;
+
+        let reopened = Storage::new(path.clone(), Some(key))
+            .with_collections([(COLLECTION_SCOPE_ID, root)].into());
+        let reopened_voice = Voice::with_storage(reopened.clone());
+        assert_eq!(reopened_voice.route(Channel::Say)?, devices);
+        let noted = reopened_voice.routes()?;
+        assert!(noted.notes.is_empty(), "{:?}", noted.notes);
+        assert_eq!(
+            noted
+                .iter()
+                .find(|policy| policy.channel == Channel::Say)
+                .unwrap()
+                .devices,
+            devices
+        );
+        reopened.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let source = reopened.open_collection_read_as(
+                writer.store(),
+                COLLECTION_SCOPE_ID,
+                &node,
+                runtime,
+            )?;
+            let (_, rank9) = crate::storage::attach_fact_indexes(writer.store(), source)?;
+            let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
+            let facts = crate::storage::acquire_facts(&reader, rank9)?;
+            assert!(exists!(
+                pattern!(&facts, [{ utterance @ metadata::tag: KIND_UTTERANCE }])
+            ));
+            let commits = writer.store().snapshot()?.keyed_commits(root)?;
+            assert_eq!(commits.len(), 2);
+            assert!(commits
+                .iter()
+                .all(|commit| Author::Keyed(commit.public_key()) == writer.author()));
+            Ok(())
+        })?;
+
+        let other_dir = tempfile::tempdir()?;
+        let other_key = other_dir.path().join("other.key");
+        signing_key_file::init_typed(&other_key, SCHEME_ML_DSA_44)?;
+        let outsider = Voice::with_storage(
+            Storage::new(path, Some(other_key))
+                .with_collections([(COLLECTION_SCOPE_ID, root)].into()),
+        );
+        assert!(outsider.route(Channel::Say).is_err());
+        assert!(outsider
+            .record(Channel::Say, "denied", None, "voice: denied")
+            .is_err());
+        reopened.with_authored(|writer, _| {
+            assert_eq!(writer.store().snapshot()?.keyed_commits(root)?.len(), 2);
+            Ok(())
+        })?;
+
+        // Absent and malformed unattached keyed foundations: tolerant `routes()`
+        // reports both in notes without upkeep failing first; strict `route()`
+        // refuses with IncompleteAttachedRead.
+        let (absent_hex, malformed_hex) = reopened.with_authored(|writer, _| {
+            use crate::storage::NodeKey;
+            use triblespace::core::blob::Blob;
+            use triblespace::core::collection::{
+                empty_metadata_handle, CollectionData, KeyedCommit,
+            };
+            use triblespace::core::repo::KeyedCommitStore;
+            use triblespace::core::signing::{SigningPublicKey, SigningSignature};
+            use triblespace::prelude::blobencodings::RawBytes;
+            let NodeKey::Keyed(node) = writer.key() else {
+                unreachable!();
+            };
+            let signer = node.signer();
+            let absent: CollectionData = Inline::new([0x5a; 32]);
+            let malformed_blob = writer
+                .store()
+                .put::<RawBytes, _>(Blob::<RawBytes>::new(anybytes::Bytes::from_source(
+                    b"not a valid simple archive".to_vec(),
+                )))
+                .map_err(|e| anyhow::anyhow!("put malformed blob: {e:?}"))?;
+            let malformed: CollectionData = Inline::new(malformed_blob.raw);
+            for data in [absent, malformed] {
+                let (record, pub_blob, sig_blob) =
+                    KeyedCommit::sign(signer, root, data, empty_metadata_handle())?;
+                writer
+                    .store()
+                    .put::<SigningPublicKey, _>(pub_blob)
+                    .map_err(|e| anyhow::anyhow!("put pubkey: {e:?}"))?;
+                writer
+                    .store()
+                    .put::<SigningSignature, _>(sig_blob)
+                    .map_err(|e| anyhow::anyhow!("put sig: {e:?}"))?;
+                writer
+                    .store()
+                    .insert_keyed_commit(&record)
+                    .map_err(|e| anyhow::anyhow!("insert keyed commit: {e:?}"))?;
+            }
+            Ok((hex::encode(absent.raw), hex::encode(malformed.raw)))
+        })?;
+        let noted = reopened_voice.routes()?;
+        assert_eq!(
+            noted
+                .iter()
+                .find(|policy| policy.channel == Channel::Say)
+                .unwrap()
+                .devices,
+            devices
+        );
+        assert!(
+            noted.notes.iter().any(|note| note.contains(&absent_hex)),
+            "{:?}",
+            noted.notes
+        );
+        assert!(
+            noted.notes.iter().any(|note| note.contains(&malformed_hex)),
+            "{:?}",
+            noted.notes
+        );
+        let strict_err = reopened_voice.route(Channel::Say).unwrap_err();
+        assert!(
+            strict_err
+                .chain()
+                .any(|cause| cause.is::<crate::storage::IncompleteAttachedRead>()),
+            "{strict_err:#}"
+        );
+        Ok(())
     }
 }

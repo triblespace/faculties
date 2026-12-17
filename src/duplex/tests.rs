@@ -224,6 +224,73 @@ fn recorded_utterance_is_observed_by_a_preparing_voice_read() {
 }
 
 #[test]
+fn typed_record_utterance_signs_with_active_key_maintains_rank9_and_refuses_outsider() -> Result<()>
+{
+    use crate::schemas::voice::{utterance, CHANNEL_SHOUT, COLLECTION_SCOPE_ID, KIND_UTTERANCE};
+    use crate::storage::{AcquiringReader, Author, Storage};
+    use triblespace::core::{
+        metadata, repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44, signing_key_file,
+    };
+    use triblespace::prelude::*;
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("voice.pile");
+    std::fs::File::create(&path)?;
+    let key = directory.path().join("self.key");
+    signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+
+    record_utterance(&path, Some(&key), "typed duplex utterance")?;
+
+    let reopened = Storage::new(path.clone(), Some(key));
+    let root = reopened.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let source = reopened.open_collection_read_as(
+            writer.store(),
+            COLLECTION_SCOPE_ID,
+            &node,
+            runtime,
+        )?;
+        let (_, rank9) = crate::storage::attach_fact_indexes(writer.store(), source)?;
+        // Read Rank9 directly on cold reopen without read-side upkeep to confirm
+        // record_utterance ran downstream keyed maintenance.
+        let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
+        let facts = crate::storage::acquire_facts(&reader, rank9)?;
+        let texts: Vec<String> = find!(
+            (entity: Id, text_handle: Inline<inlineencodings::Handle<blobencodings::UTF8String>>),
+            pattern!(&facts, [{
+                ?entity @
+                metadata::tag: KIND_UTTERANCE,
+                utterance::channel: CHANNEL_SHOUT,
+                utterance::text: ?text_handle,
+            }])
+        )
+        .map(|(_, handle)| {
+            let text: anybytes::View<str> = reader.get(handle).unwrap();
+            text.to_string()
+        })
+        .collect();
+        assert_eq!(texts, vec!["typed duplex utterance"]);
+        let commits = writer.store().snapshot()?.keyed_commits(source.handle())?;
+        assert_eq!(commits.len(), 1);
+        assert!(commits
+            .iter()
+            .all(|commit| Author::Keyed(commit.public_key()) == writer.author()));
+        Ok(source.handle())
+    })?;
+
+    let other_dir = tempfile::tempdir()?;
+    let other_key = other_dir.path().join("other.key");
+    signing_key_file::init_typed(&other_key, SCHEME_ML_DSA_44)?;
+    let outsider =
+        Storage::new(path, Some(other_key)).with_collections([(COLLECTION_SCOPE_ID, root)].into());
+    assert!(record_utterance_in(&outsider, "denied duplex utterance").is_err());
+    reopened.with_authored(|writer, _| {
+        assert_eq!(writer.store().snapshot()?.keyed_commits(root)?.len(), 1);
+        Ok(())
+    })
+}
+
+#[test]
 fn wav_header_states_its_own_length() {
     let header = wav_header(1920 * 2);
     assert_eq!(&header[0..4], b"RIFF");

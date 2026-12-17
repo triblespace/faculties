@@ -1248,44 +1248,38 @@ fn accept_inject_drain(
 /// One utterance, one commit — the exact record shape `voice shout` writes, so
 /// nothing that reads the collection has to learn a new one.
 fn record_utterance(pile_path: &Path, key: Option<&Path>, text: &str) -> Result<()> {
+    record_utterance_in(
+        &crate::storage::Storage::new(pile_path.to_owned(), key.map(Path::to_owned)),
+        text,
+    )
+}
+
+fn record_utterance_in(storage: &crate::storage::Storage, text: &str) -> Result<()> {
     use crate::schemas::voice::{CHANNEL_SHOUT, COLLECTION_SCOPE_ID};
-    use triblespace::core::collection::CollectionStoreExt;
     use triblespace::core::metadata;
     use triblespace::prelude::*;
 
     let stamp = clock::point_now()?;
     let mut fragment = crate::voice::utterance_fragment(CHANNEL_SHOUT, text, None, stamp)?;
+    crate::voice::validate_staged_payloads(&mut fragment)?;
+    fragment.describe_with(entity! { metadata::description: "duplex spoke" });
 
-    crate::storage::Storage::new(pile_path.to_owned(), key.map(Path::to_owned)).with_store(
-        |pile, signer, runtime| {
-            let collection = crate::collection_names::open_configured_acquiring(
-                pile,
-                COLLECTION_SCOPE_ID,
-                signer.verifying_key(),
-                runtime,
-            )?;
-            crate::voice::validate_staged_payloads(&mut fragment)?;
-            fragment.describe_with(entity! { metadata::description: "duplex spoke" });
-            crate::collection_names::require_command_write_admission_acquiring(
-                pile,
-                collection,
-                signer,
-                "Duplex",
-                "voice route show",
-                runtime,
-            )?;
-            pile.commit(collection, signer, fragment)
-                .context("commit the utterance")?;
-            drop(
-                runtime
-                    .block_on(crate::storage::ensure_downstream(pile, collection, signer))
-                    .context(
-                        "Duplex utterance was committed, but ensuring its derived views failed",
-                    )?,
-            );
-            Ok(())
-        },
-    )
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let collection = storage.open_collection_write_as(
+            writer.store(),
+            COLLECTION_SCOPE_ID,
+            &node,
+            runtime,
+        )?;
+        writer
+            .commit_command(collection, fragment, "Duplex", "voice route show", runtime)
+            .context("commit the utterance")?;
+        writer
+            .ensure_downstream(collection)
+            .context("Duplex utterance was committed, but ensuring its derived views failed")?;
+        Ok(())
+    })
 }
 
 // ── the loop ───────────────────────────────────────────────────────────────
