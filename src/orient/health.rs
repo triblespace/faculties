@@ -1781,6 +1781,7 @@ impl HealthObservation {
             push_stream_line(&mut stream, &reason);
         }
         News::Report {
+            messages_only: false,
             recipient: persona,
             text,
             stream,

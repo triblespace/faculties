@@ -14,6 +14,8 @@
 //!   known here.
 //! - `settled`: the bound conversation confirmed its complete write; the
 //!   claim's receipts were recorded first.
+//! - `handled`: every message was acknowledged by the observer independently
+//!   of transport evidence. Whether the provider presented it remains unknown.
 //! - `released`: an operator reconciled it as not presented; its events may
 //!   be selected again.
 //! - `withdrawn`: the trusted transport proved it was never handed to the
@@ -53,6 +55,7 @@ pub struct Binding {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeliveryState {
     Offered,
+    Handled,
     Settled,
     Released,
     Withdrawn,
@@ -61,6 +64,7 @@ pub enum DeliveryState {
 impl DeliveryState {
     fn label(self) -> &'static str {
         match self {
+            Self::Handled => "handled",
             Self::Offered => "offered",
             Self::Settled => "settled",
             Self::Released => "released",
@@ -69,6 +73,7 @@ impl DeliveryState {
     }
     fn parse(label: &str) -> Result<Self> {
         Ok(match label {
+            "handled" => Self::Handled,
             "offered" => Self::Offered,
             "settled" => Self::Settled,
             "released" => Self::Released,
@@ -312,6 +317,7 @@ impl DeliveryLedger {
         let _lock = self.lock()?;
         let mut entry = self.owned(binding, delivery)?;
         match entry.state {
+            DeliveryState::Handled => bail!("independently handled delivery cannot be settled"),
             DeliveryState::Settled => return Ok(Settlement::AlreadySettled),
             DeliveryState::Released => return Err(ReleasedDelivery.into()),
             DeliveryState::Withdrawn => return Err(WithdrawnDelivery.into()),
@@ -330,6 +336,7 @@ impl DeliveryLedger {
         let _lock = self.lock()?;
         let mut entry = self.owned(binding, delivery)?;
         match entry.state {
+            DeliveryState::Handled => bail!("independently handled delivery cannot be released"),
             DeliveryState::Released => Ok(()),
             DeliveryState::Settled => bail!("a settled Orient delivery cannot be released"),
             DeliveryState::Withdrawn => bail!("a withdrawn Orient delivery stays withdrawn"),
@@ -362,6 +369,7 @@ impl DeliveryLedger {
         let _lock = self.lock()?;
         let mut entry = self.owned(binding, delivery)?;
         match entry.state {
+            DeliveryState::Handled => bail!("independently handled delivery cannot be withdrawn"),
             DeliveryState::Withdrawn => Ok(()),
             DeliveryState::Settled => bail!("a settled Orient delivery cannot be withdrawn"),
             DeliveryState::Released => bail!("a released Orient delivery cannot be withdrawn"),
@@ -371,6 +379,41 @@ impl DeliveryLedger {
                 self.write(&entry)
             }
         }
+    }
+
+    /// Reconcile a fenced predecessor without asserting a presentation or
+    /// a non-delivery. Finish the matching handoff first. A crash before
+    /// the ledger write leaves the same offer held for an idempotent retry.
+    pub fn finish_read_messages(
+        &self,
+        owner: &OwnerLock,
+        original: &DeliveryEntry,
+        orient: &super::Orient,
+        finish_handoff: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if owner.file().with_extension("deliveries") != self.dir
+            || Self::path(
+                self.dir.parent().context("missing owner directory")?,
+                orient.pile_path(),
+                original.binding.persona,
+            )? != self.dir
+            || original.claim.observer != original.binding.persona
+            || original.binding.run.is_none()
+            || original.state != DeliveryState::Offered
+        {
+            bail!("read recovery requires the original run and its owner");
+        }
+        if !orient.messages_read(&original.claim)? {
+            bail!("incomplete Message acknowledgement evidence; delivery remains held");
+        }
+        let _lock = self.lock()?;
+        let mut entry = self.owned(&original.binding, original.delivery)?;
+        if entry != *original {
+            bail!("delivery changed during read recovery");
+        }
+        finish_handoff()?;
+        entry.state = DeliveryState::Handled;
+        self.write(&entry)
     }
 
     fn owned(&self, binding: &Binding, delivery: Id) -> Result<DeliveryEntry> {
@@ -411,6 +454,9 @@ fn encode(entry: &DeliveryEntry) -> serde_json::Value {
         "report": entry.report,
         "claimed_at": entry.claimed_at,
     });
+    if entry.claim.messages_only {
+        value["messages_only"] = serde_json::Value::Bool(true);
+    }
     // Absent until withdrawn, so every other file is written as before.
     if let Some(evidence) = &entry.withdrawal {
         value["withdrawal"] = serde_json::Value::String(evidence.clone());
@@ -481,6 +527,8 @@ fn decode(value: &serde_json::Value) -> Result<DeliveryEntry> {
             conversation: text(binding, "conversation")?,
         },
         claim: PresentationClaim {
+            // Older ledgers have no event-kind witness and remain held.
+            messages_only: value.get("messages_only").and_then(|v| v.as_bool()) == Some(true),
             observer: id(value, "observer")?,
             collection: triblespace::core::collection::records::CollectionHandle::new(collection),
             events,
@@ -519,6 +567,7 @@ mod tests {
             delivery: *ufoid(),
             binding: binding.clone(),
             claim: PresentationClaim {
+                messages_only: false,
                 observer: binding.persona,
                 collection: triblespace::core::collection::records::CollectionHandle::new([3; 32]),
                 events: vec![*ufoid(), *ufoid()],

@@ -508,6 +508,35 @@ impl Orient {
             runtime.block_on(cmd_attention(&self.storage, pile, signer, persona))
         })
     }
+    /// Positive evidence for each original envelope from the exact observer.
+    /// Missing data or a read by another member of the group is insufficient.
+    pub fn messages_read(&self, claim: &PresentationClaim) -> Result<bool> {
+        if !claim.messages_only || claim.events.is_empty() || !claim.habits.is_empty() {
+            return Ok(false);
+        }
+        self.storage.with_store(|pile, signer, runtime| {
+            runtime.block_on(async {
+                let receipts = ReceiptSource::open(&self.storage, pile, signer).await?;
+                if receipts.source.handle() != claim.collection {
+                    return Err(ReceiptRouteWithdrawn.into());
+                }
+                let source =
+                    OrientSource::open(&self.storage, pile, signer, MESSAGE_SCOPE_ID, "Message")
+                        .await?;
+                let messages = source.observe(&pile.snapshot()?)?;
+                let facts = messages.view();
+                Ok(claim.events.iter().copied().all(|event| {
+                    exists!(pattern!(facts, [
+                        { event @ metadata::tag: &KIND_MESSAGE_ID },
+                        { _?receipt @ metadata::tag: &KIND_READ_ID,
+                          local_message::about_message: &event,
+                          local_message::reader: &claim.observer },
+                    ]))
+                }))
+            })
+        })
+    }
+
     pub fn baseline(&self, persona: &str) -> Result<BaselineReceipt> {
         self.storage.with_store(|pile, signer, runtime| {
             runtime.block_on(cmd_baseline(
@@ -4853,6 +4882,14 @@ impl AttentionView {
         self.events.keys().copied()
     }
 
+    fn messages_only(&self) -> bool {
+        !self.events.is_empty()
+            && self
+                .events
+                .values()
+                .all(|e| matches!(e, AttentionEvent::Message(_)))
+    }
+
     /// Everything this observer has not already been shown.
     ///
     /// An ordinary join against the receipt facts. It used to be a membership
@@ -5610,6 +5647,9 @@ pub struct PresentationClaim {
     pub observer: Id,
     pub collection: CollectionHandle,
     pub events: Vec<Id>,
+    /// Every event was a Message at selection time. Never inferred from
+    /// rendered text, a later inbox snapshot, or the absence of other news.
+    pub messages_only: bool,
     /// Due occurrences of intentions this report presents: each habit with
     /// the TAI second its due began. They have no event id; their receipts
     /// join on the pair ([`orient_model::habit_receipt_fragment`]).
@@ -5625,6 +5665,7 @@ enum News {
         recipient: Id,
         text: String,
         stream: String,
+        messages_only: bool,
         events: Vec<Id>,
     },
 }
@@ -5797,6 +5838,7 @@ fn prepare_news_once(query: &OrientQuery<'_>, persona_id: Id) -> Result<News> {
         recipient: persona_id,
         text,
         stream,
+        messages_only: pending.messages_only(),
         events: pending.ids().collect(),
     })
 }
@@ -5921,6 +5963,7 @@ async fn apply_prepared_news_claimed<S: FacultyAccess>(
             text,
             stream,
             events,
+            ..
         } => {
             if habits.recipient.is_some_and(|habits| habits != *recipient) {
                 bail!("a habit report prepared for another persona than its news");
@@ -5961,6 +6004,13 @@ async fn apply_prepared_news_claimed<S: FacultyAccess>(
         on_claim(&PresentationClaim {
             observer: recipient,
             collection: collection.handle(),
+            messages_only: matches!(
+                prepared,
+                News::Report {
+                    messages_only: true,
+                    ..
+                }
+            ) && habits.text.is_empty(),
             events: events.to_vec(),
             habits: habits.due.to_vec(),
         })?;
@@ -9458,6 +9508,7 @@ mod tests {
                 receipts,
                 false,
                 &News::Report {
+                    messages_only: false,
                     recipient: anyone(),
                     text: "Selected workspace news\n".to_owned(),
                     stream: "Selected workspace news\n".to_owned(),
@@ -10220,6 +10271,7 @@ mod tests {
             let persona = id(77);
             let event = id(78);
             let news = News::Report {
+                messages_only: false,
                 recipient: persona,
                 text: "News: one delivery\n".to_owned(),
                 stream: "News: one delivery\n".to_owned(),
@@ -12082,6 +12134,7 @@ mod tests {
             let persona = id(101);
             let event = id(102);
             let news = News::Report {
+                messages_only: false,
                 recipient: persona,
                 text: "News: one delivery\n".to_owned(),
                 stream: "News: one delivery\n".to_owned(),
@@ -14442,6 +14495,18 @@ mod tests {
     }
 
     #[test]
+    fn message_recovery_classifies_the_whole_selected_batch() {
+        let mut view = AttentionView::default();
+        assert!(!view.messages_only());
+        view.insert(AttentionEvent::Message(id(1)));
+        view.insert(AttentionEvent::Message(id(2)));
+        assert!(view.messages_only());
+        view.insert(AttentionEvent::Discord(id(3)));
+        assert!(!view.messages_only());
+        assert!(view.pending(&presented([id(3)]), anyone()).messages_only());
+    }
+
+    #[test]
     fn projected_receipt_ids_are_subtracted_from_attention() {
         let first = id(1);
         let second = id(2);
@@ -14776,6 +14841,7 @@ mod tests {
             .source;
         let event = id(4);
         let news = News::Report {
+            messages_only: false,
             recipient: anyone(),
             text: "frozen report\n".to_owned(),
             stream: "frozen report\n".to_owned(),
@@ -14833,6 +14899,7 @@ mod tests {
             .unwrap()
             .source;
         let news = News::Report {
+            messages_only: false,
             recipient: anyone(),
             text: "fixed\n".to_owned(),
             stream: "fixed\n".to_owned(),
@@ -14882,6 +14949,7 @@ mod tests {
         let persona = id(3);
         let event = id(4);
         let news = News::Report {
+            messages_only: false,
             recipient: persona,
             text: "News: retry me\n".to_owned(),
             stream: "News: retry me\n".to_owned(),
@@ -14926,6 +14994,7 @@ mod tests {
         let persona = id(5);
         let event = id(6);
         let news = News::Report {
+            messages_only: false,
             recipient: persona,
             text: "News: peek\n".to_owned(),
             stream: "News: peek\n".to_owned(),
