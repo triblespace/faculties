@@ -374,6 +374,36 @@ impl Secrets {
         })
     }
 
+    /// Reopen on both sides of detached encryption. Check explicit routes
+    /// before registering any index descriptors, even on an exact retry.
+    fn protected_import_collection(
+        &self,
+        writer: &mut crate::storage::Authored<'_>,
+        runtime: &std::sync::Arc<tokio::runtime::Runtime>,
+    ) -> Result<secret_storage::SecretsCollection> {
+        use super::onepassword::preflight_protected_write;
+        let key = writer.key();
+        let explicit = self.storage.collection_handle(secrets::DEFAULT_SCOPE_ID)?;
+        if let Some(handle) = explicit {
+            let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
+            let source = triblespace::core::collection::Collection::open(&reader, handle)?;
+            preflight_protected_write(&reader, source, key)?;
+        } else if matches!(key, NodeKey::Keyed(_)) {
+            anyhow::bail!("keyed protected import requires an explicit keyed Secrets collection");
+        }
+        let collection = self.write_collection(writer, runtime)?;
+        if let Some(handle) = explicit {
+            anyhow::ensure!(
+                collection.handle() == handle,
+                "protected import destination changed"
+            );
+        } else {
+            let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
+            preflight_protected_write(&reader, collection.source(), key)?;
+        }
+        Ok(collection)
+    }
+
     /// Local user-held protection, distinct from the ordinary node-readable
     /// importer. `None` means NEW; `Some(receipt)` verifies an exact retry.
     /// No password or source bytes enter tool arguments or public metadata.
@@ -389,22 +419,14 @@ impl Secrets {
         };
         let archive = super::onepassword::OnePasswordArchive::parse(bytes, limits)
             .map_err(ProtectedImportRejection::parse)?;
-        let (observed, signer) = self
-            .storage()
-            .with_store(|pile, signer, runtime| {
-                let collection = self.storage.open_secrets_collection(
-                    pile,
-                    signer.verifying_key(),
-                    runtime,
-                    true,
-                )?;
-                // No view maintenance here: retries must not append incidental
-                // derived work. The acquiring reader outlives this short lease.
-                let observed = secret_storage::snapshot_acquiring(
-                    AcquiringReader::new(pile.snapshot()?, runtime.clone()),
-                    collection,
-                )?;
-                Ok((observed, signer.clone()))
+        let (observed, author) = self
+            .storage
+            .with_authored(|writer, runtime| {
+                let collection = self.protected_import_collection(writer, runtime)?;
+                // Keep the frozen observation across preparation without holding the lease.
+                let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
+                let observed = secret_storage::snapshot_acquiring(reader, collection)?;
+                Ok((observed, writer.author()))
             })
             .map_err(|error| {
                 ProtectedImportRejection::from_error(
@@ -415,26 +437,16 @@ impl Secrets {
             })?;
         let created_at = clock::point_now().map_err(ProtectedImportRejection::preparation)?;
         let prepared = archive
-            .prepare_protected(&observed, &signer, created_at, protection, previous_receipt)
+            .prepare_protected(&observed, author, created_at, protection, previous_receipt)
             .map_err(ProtectedImportRejection::preparation)?;
         let receipt = prepared.receipt();
-        self.storage()
-            .with_store(|pile, signer, runtime| {
-                let collection = self.storage.open_secrets_collection(
-                    pile,
-                    signer.verifying_key(),
-                    runtime,
-                    true,
-                )?;
-                let mut report = prepared.publish(pile, signer, collection)?;
+        self.storage
+            .with_authored(|writer, runtime| {
+                let collection = self.protected_import_collection(writer, runtime)?;
+                let mut report = prepared.publish_authored(writer, collection)?;
                 if !report.reused {
-                    report.view_maintenance_pending = runtime
-                        .block_on(crate::storage::ensure_downstream(
-                            pile,
-                            collection.source(),
-                            signer,
-                        ))
-                        .is_err();
+                    report.view_maintenance_pending =
+                        writer.ensure_downstream(collection.source()).is_err();
                 }
                 Ok(report)
             })
