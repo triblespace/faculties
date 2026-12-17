@@ -1657,17 +1657,46 @@ mod tests {
         })
     }
 
-    // Model a successor that already carries an older vault. The policies
-    // here are explicit inputs, independent of the collection signing key.
+    // Rehearse a mint with an explicit delivery binding beside keyed READ and
+    // WRITE. Only the new seal uses it. The carried version keeps its own vault.
+    // No production path infers this binding from the collection's signing keys.
     #[test]
     fn switched_delivery_keeps_each_versions_audience_after_a_vault_change() -> Result<()> {
         use crate::storage::{Author, Storage};
         use secrets::record::Delivery;
         use secrets::resource::{colony_vault, find_colony_vault, seal_version};
         use triblespace::core::{
+            blob::encodings::simplearchive::SimpleArchive,
+            capability::{capability_action, policy::resource_policies},
+            collection::{
+                descriptor, successor::quorum_binding, CollectionStoreExt, ACTION_READ,
+                ACTION_WRITE,
+            },
+            repo::BlobStoreGet,
+        };
+        use triblespace::core::{
             collection::AdmissionPolicy, repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44,
             signing_key_file,
         };
+
+        fn audience_for_seal(facts: &TribleSet, holder: VerifyingKey) -> Result<AdmissionPolicy> {
+            let root = descriptor::entity(facts)?;
+            let mut candidates =
+                resource_policies(facts, root, Some(secrets::key_delivery_capability()));
+            let (_, policy) = candidates.next().context("missing delivery policy")?;
+            anyhow::ensure!(
+                candidates.all(|(_, other)| other == policy),
+                "conflicting delivery policies"
+            );
+            // A root contributes only its own vote. This fixture has no grants.
+            anyhow::ensure!(
+                policy.invoke_threshold() == Some(1),
+                "need a direct delivery quorum"
+            );
+            anyhow::ensure!(policy.has_root(holder), "sealer outside the delivery roots");
+            Ok(policy)
+        }
+
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("scratch.pile");
         std::fs::File::create(&path)?;
@@ -1684,9 +1713,59 @@ mod tests {
         };
         let old = audience(&former)?;
         let new = audience(&current)?;
-        let (root, first) = storage.with_authored(|writer, runtime| {
-            let node = writer.key().id();
-            let source = storage.open_collection_write_as(writer.store(), scope, &node, runtime)?;
+        let (root, first) = storage.with_authored(|writer, _| {
+            let crate::storage::NodeId::Keyed { public, .. } = writer.key().id() else {
+                unreachable!()
+            };
+            let bind = |policy: &AdmissionPolicy| {
+                let mut binding = policy.binding(secrets::key_delivery_capability());
+                binding.put::<SimpleArchive, _>(secrets::key_delivery_definition().facts().clone());
+                binding
+            };
+            let mint = |extra: Fragment| -> Result<Fragment> {
+                let read = quorum_binding(
+                    entity! { capability_action: ACTION_READ },
+                    [public.clone()],
+                    1,
+                )?;
+                let write = quorum_binding(
+                    entity! { capability_action: ACTION_WRITE },
+                    [public.clone()],
+                    1,
+                )?;
+                Ok(descriptor::named_with_policies::<SimpleArchive>(
+                    crate::collection_names::require_name(scope),
+                    read + write + extra,
+                ))
+            };
+            let sealer = holder.verifying_key();
+            let denied = |extra, who| -> Result<String> {
+                Ok(audience_for_seal(mint(extra)?.facts(), who)
+                    .unwrap_err()
+                    .to_string())
+            };
+            assert_eq!(
+                denied(Fragment::empty(), sealer)?,
+                "missing delivery policy"
+            );
+            assert_eq!(
+                denied(bind(&old) + bind(&new), sealer)?,
+                "conflicting delivery policies"
+            );
+            assert_eq!(
+                denied(bind(&new), former.verifying_key())?,
+                "sealer outside the delivery roots"
+            );
+            let joint = AdmissionPolicy::quorum([sealer, current.verifying_key()], 2, None)?;
+            assert_eq!(
+                denied(bind(&joint), sealer)?,
+                "need a direct delivery quorum"
+            );
+            let descriptor = mint(bind(&new))?;
+            let source = writer
+                .store()
+                .register_collection::<SimpleArchive>(descriptor)
+                .map_err(|error| anyhow::anyhow!("register scratch successor: {error:?}"))?;
             let vault = colony_vault(&old);
             let sealed = seal_version(
                 &holder,
@@ -1709,7 +1788,12 @@ mod tests {
             let reader = observed.store_snapshot();
             assert!(find_colony_vault(reader, facts, &old).is_some());
             assert!(find_colony_vault(reader, facts, &new).is_none());
-            let vault = colony_vault(&new);
+            let descriptor: TribleSet = reader
+                .get(root)
+                .map_err(|error| anyhow::anyhow!("read successor: {error:?}"))?;
+            let policy = audience_for_seal(&descriptor, holder.verifying_key())?;
+            assert_eq!(policy, new);
+            let vault = colony_vault(&policy);
             let sealed = seal_version(
                 &holder,
                 "after",
