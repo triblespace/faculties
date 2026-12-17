@@ -1183,6 +1183,9 @@ pub struct ScriptFacts<'a> {
     /// server that fails to start says why; its stdout is the protocol.
     pub log: &'a str,
     pub spawn: &'a str,
+    /// Optional fixed leading arguments inserted after `spawn` (for example
+    /// `["zooid"]` when `spawn` is an `erlkonig` binary).
+    pub spawn_args: &'a [String],
     /// The `faculties` binary, absolute. The script run as `mcp` is the
     /// zooid's own stdio MCP server, started by the agent from its MCP
     /// config, in the same environment as the CLI calls and settlement.
@@ -1260,11 +1263,16 @@ pub fn unit_script(facts: &ScriptFacts<'_>) -> String {
         q(facts.name),
         q(facts.path)
     ));
+    let mut spawn_cmd = q(facts.spawn);
+    for arg in facts.spawn_args {
+        spawn_cmd.push(' ');
+        spawn_cmd.push_str(&q(arg));
+    }
     script.push_str("if [ \"${1:-}\" = settle ]; then\n");
     script.push_str(&format!(
         "  exec {} settle {} --run {:x} --code \"${{EXIT_CODE:-}}\" --status \"${{EXIT_STATUS:-}}\" \
          --result \"${{SERVICE_RESULT:-}}\" --report {}{}\n",
-        q(facts.spawn),
+        spawn_cmd,
         q(facts.name),
         facts.run,
         q(facts.report),
@@ -1284,7 +1292,7 @@ pub fn unit_script(facts: &ScriptFacts<'_>) -> String {
     script.push_str(&format!(
         "if [ \"${{1:-}}\" = next ]; then PATH={}; exec {} next-context {} --after {:x}; fi\n",
         q(facts.next_path),
-        q(facts.spawn),
+        spawn_cmd,
         q(facts.name),
         facts.run
     ));
@@ -1293,7 +1301,7 @@ pub fn unit_script(facts: &ScriptFacts<'_>) -> String {
     // so only stderr goes to the log.
     script.push_str(&format!(
         "if [ \"${{1:-}}\" = inbox ]; then exec {} inbox {} --run {:x} --hook \"${{2:-}}\" 2>> {}; fi\n",
-        q(facts.spawn),
+        spawn_cmd,
         q(facts.name),
         facts.run,
         q(facts.log)
@@ -1978,6 +1986,7 @@ mod tests {
             report: "/s/n.report",
             log: "/s/n.log",
             spawn: "zooid",
+            spawn_args: &[],
             faculties: "/b/faculties",
             home: None,
             feed: false,
@@ -2068,6 +2077,7 @@ mod tests {
             report: &path("n.report"),
             log: &log,
             spawn: &spawn,
+            spawn_args: &[],
             faculties: "/b/faculties",
             home: None,
             feed: false,
@@ -2126,6 +2136,7 @@ mod tests {
             report: "/s/n.report",
             log: "/s/n.log",
             spawn: "zooid",
+            spawn_args: &[],
             faculties: "/b/faculties",
             home: None,
             feed: false,
@@ -2142,5 +2153,60 @@ mod tests {
         // Nor for the MCP server, which needs no codex home.
         assert!(script.find("= mcp ]").unwrap() < home);
         assert!(home < script.find("exec codex").unwrap());
+    }
+    #[test]
+    fn unit_script_includes_quoted_spawn_args_for_embedded_zooid() {
+        let run = *genid();
+        let spawn_args = vec!["zooid".to_owned()];
+        let script = unit_script(&ScriptFacts {
+            name: "liora-gpt",
+            run,
+            pile: "/tmp/self.pile",
+            key: "/tmp/self.key",
+            path: "/usr/bin:/bin",
+            next_path: "/usr/bin:/bin",
+            colony_env: None,
+            routes: &[],
+            agent: &["agy".into()],
+            agent_env: &[],
+            agent_secrets: &[],
+            secrets: "secrets",
+            usage: None,
+            stdout_is_report: true,
+            prompt: "/tmp/p",
+            report: "/tmp/r",
+            log: "/tmp/l",
+            spawn: "/Applications/Erlkonig App/Contents/MacOS/erlkonig",
+            spawn_args: &spawn_args,
+            faculties: "/opt/faculties",
+            home: None,
+            feed: false,
+            feed_args: &[],
+            parent_input: true,
+            prompt_arg: None,
+            hosted_mcp: Some((
+                "/Applications/Erlkonig App/Contents/MacOS/erlkonig",
+                "/tmp/cred",
+                "http://127.0.0.1:41773/",
+            )),
+        });
+        assert!(
+            script.contains(
+                "exec '/Applications/Erlkonig App/Contents/MacOS/erlkonig' zooid settle liora-gpt"
+            ),
+            "{script}"
+        );
+        assert!(
+            script.contains(
+                "exec '/Applications/Erlkonig App/Contents/MacOS/erlkonig' zooid next-context liora-gpt"
+            ),
+            "{script}"
+        );
+        assert!(
+            script.contains(
+                "exec '/Applications/Erlkonig App/Contents/MacOS/erlkonig' zooid inbox liora-gpt"
+            ),
+            "{script}"
+        );
     }
 }

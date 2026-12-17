@@ -834,14 +834,22 @@ fn read_brief(source: &str) -> Result<String> {
 }
 
 pub fn run() -> Result<()> {
-    let arguments: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    run_from(std::env::args_os())
+}
+
+pub fn run_from<I, T>(args: I) -> Result<()>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString>,
+{
+    let arguments: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
     if arguments
         .get(1)
         .is_some_and(|word| word == "delivery-adapter")
     {
         return run_delivery_adapter(&arguments[2..]);
     }
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(arguments);
     let Some(command) = cli.command else {
         Cli::command().print_help()?;
         println!();
