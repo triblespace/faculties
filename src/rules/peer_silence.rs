@@ -38,6 +38,7 @@ use triblespace::prelude::*;
 
 use crate::schemas::archive::archive as author;
 use crate::schemas::message::{DEFAULT_SCOPE_ID as MESSAGE, KIND_MESSAGE_ID};
+use crate::schemas::rules::KEYED_PEER_SILENCE_REVISION;
 use crate::schemas::rules::{
     rules, DEFAULT_SCOPE_ID as RULES, ENVIRONMENT_ANCHOR, KIND_PEER_SILENCE_RECOVERY,
     KIND_PEER_SILENCE_WARNING, KIND_PEER_SILENCE_WATCH, PEER_SILENCE_REVISION,
@@ -46,8 +47,10 @@ use crate::schemas::spawn::{spawn as placement, DEFAULT_SCOPE_ID as SPAWN, KIND_
 use crate::schemas::swarm_health::{
     self as health_schema, attrs as health_attrs, DEFAULT_SCOPE_ID as SWARM_HEALTH,
 };
+use crate::schemas::HealthEndpoint;
 use crate::spawn::{HostKey, Spawn};
 use crate::storage::{self, AcquiringReader, Storage};
+use triblespace::core::capability::keyed::Principal;
 
 #[derive(Clone, PartialEq, Eq)]
 struct WatchConfig {
@@ -55,13 +58,13 @@ struct WatchConfig {
     spawner: Id,
     host: HostKey,
     seconds: u64,
-    peers: BTreeSet<HostKey>,
+    peers: BTreeSet<HealthEndpoint>,
 }
 
 /// One watched peer that is currently past its silence deadline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SilentPeer {
-    pub peer: HostKey,
+    pub peer: HealthEndpoint,
     pub report: Id,
     pub reported_at: Epoch,
     pub deadline_ns: i128,
@@ -74,7 +77,7 @@ pub struct SilentPeer {
 pub struct WatchStatus {
     pub installed: bool,
     pub silent: Vec<SilentPeer>,
-    pub never_reported: Vec<HostKey>,
+    pub never_reported: Vec<HealthEndpoint>,
 }
 
 /// Deterministic `demand_event` ID for a host's silence warning on `alert`.
@@ -155,9 +158,14 @@ fn active_watch(facts: &TribleSet, host: HostKey) -> Result<Option<(Id, WatchCon
         seconds > 0 && rows.next().is_none(),
         "ambiguous or zero peer-silence watch configuration {id:x}"
     );
-    let peers: BTreeSet<HostKey> = find!(
+    let peers: BTreeSet<HealthEndpoint> = find!(
         peer: HostKey,
         pattern!(facts, [{ id @ rules::watched_peer: ?peer }])
+    )
+    .map(HealthEndpoint::Legacy)
+    .chain(
+        find!(peer: Principal, pattern!(facts, [{ id @ rules::watched_peer_key: ?peer }]))
+            .map(HealthEndpoint::Keyed),
     )
     .collect();
     Ok(Some((
@@ -177,9 +185,11 @@ fn active_watch(facts: &TribleSet, host: HostKey) -> Result<Option<(Id, WatchCon
 pub fn program() -> Result<Fragment> {
     let header: String = [
         ("observed_peer", rules::observed_peer.id()),
+        ("observed_peer_key", rules::observed_peer_key.id()),
         ("latest_report", rules::latest_report.id()),
         ("silence_deadline", rules::silence_deadline.id()),
         ("silent_peer", rules::silent_peer.id()),
+        ("silent_peer_key", rules::silent_peer_key.id()),
         ("silent_after", rules::silent_after.id()),
         ("alerted_in", rules::alerted_in.id()),
     ]
@@ -196,7 +206,7 @@ pub fn program() -> Result<Fragment> {
 
 /// Install or update this host's peer-silence watch in `RULES`.
 ///
-/// Selects `PEER_SILENCE_REVISION` in `ENVIRONMENT_ANCHOR` once if absent
+/// Selects both endpoint revisions in `ENVIRONMENT_ANCHOR` when needed
 /// (inheriting predecessor `created_at` and all `rules::idle` attributes so
 /// `idle`'s activation clock is preserved and concurrent first installs
 /// converge without forking), and publishes a per-host
@@ -209,12 +219,12 @@ pub fn install(
     spawner: &str,
     host: HostKey,
     seconds: u64,
-    peers: &[HostKey],
+    peers: &[HealthEndpoint],
 ) -> Result<()> {
     ensure!(seconds > 0, "peer-silence interval must be positive");
-    let watched: BTreeSet<HostKey> = peers.iter().copied().collect();
+    let watched: BTreeSet<HealthEndpoint> = peers.iter().copied().collect();
     ensure!(
-        !watched.contains(&host),
+        !watched.contains(&HealthEndpoint::Legacy(host)),
         "a host cannot watch itself for peer silence"
     );
     let (_, _, brief_handle) = crate::spawn::spawn_core(brief)?;
@@ -237,15 +247,24 @@ pub fn install(
             .context("peer-silence requires a named placement host")?
             .to_inline();
         ensure!(local == host, "install on the designated host");
+        if let storage::Author::Keyed(handle) = node.author() {
+            ensure!(
+                !desired.peers.contains(&HealthEndpoint::Keyed(handle)),
+                "a host cannot watch itself for peer silence"
+            );
+        }
         let root = storage.open_collection_write_as(writer.store(), RULES, &node, runtime)?;
         let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
         let facts: TribleSet = reader.collection_acquiring(root)?.view()?;
 
         let previous_env = environment_reading(&facts)?;
+        let programs = [PEER_SILENCE_REVISION, KEYED_PEER_SILENCE_REVISION];
         let rule_selected = previous_env.is_some_and(|env_id| {
-            exists!(pattern!(&facts, [
-                { env_id @ environment::selects: PEER_SILENCE_REVISION }
-            ]))
+            programs.iter().all(|&revision| {
+                exists!(pattern!(&facts, [
+                    { env_id @ environment::selects: revision }
+                ]))
+            })
         });
         let previous_watch = active_watch(&facts, host)?;
         let watch_unchanged = previous_watch
@@ -259,7 +278,7 @@ pub fn install(
         let now_point = crate::clock::point_now()?;
         if !rule_selected {
             fragment += program()?;
-            let mut revisions = vec![PEER_SILENCE_REVISION];
+            let mut revisions = programs.to_vec();
             let mut prev_created_at: Option<Inline<inlineencodings::NsTAIInterval>> = None;
             let mut prev_zooid = None;
             let mut prev_under = None;
@@ -318,14 +337,22 @@ pub fn install(
         if !watch_unchanged {
             fragment.put::<blobencodings::UTF8String, _>(brief.to_owned());
             let prev_watch_id = previous_watch.map(|(id, _, _)| id);
-            let watched_vec: Vec<HostKey> = desired.peers.iter().copied().collect();
+            let mut legacy = Vec::new();
+            let mut keyed = Vec::new();
+            for peer in &desired.peers {
+                match *peer {
+                    HealthEndpoint::Legacy(key) => legacy.push(key),
+                    HealthEndpoint::Keyed(handle) => keyed.push(handle),
+                }
+            }
             fragment += entity! {
                 metadata::tag: KIND_PEER_SILENCE_WATCH,
                 placement::host: desired.host,
                 placement::brief: desired.brief,
                 author::author: desired.spawner,
                 rules::peer_silence_seconds: desired.seconds,
-                rules::watched_peer*: watched_vec,
+                rules::watched_peer*: legacy,
+                rules::watched_peer_key*: keyed,
                 metadata::supersedes?: prev_watch_id,
                 metadata::created_at: now_point,
             };
@@ -358,7 +385,7 @@ fn report_fresh_until_ns(reported_at: Epoch, seconds: u64) -> i128 {
 /// descriptors and writes zero bytes to the pile. Refuses partial/lagging reads
 /// with [`storage::IncompleteAttachedRead`] so silence is never inferred from
 /// incomplete observations.
-fn latest_peer_reports(storage: &Storage) -> Result<BTreeMap<HostKey, (Id, Epoch)>> {
+fn latest_peer_reports(storage: &Storage) -> Result<BTreeMap<HealthEndpoint, (Id, Epoch)>> {
     storage.with_authored(|writer, runtime| {
         let node = writer.key().id();
         let source =
@@ -418,21 +445,28 @@ fn latest_peer_reports(storage: &Storage) -> Result<BTreeMap<HostKey, (Id, Epoch
             .into());
         }
         let latest = selected_latest.view::<LwwIndex>()?.query()?;
-        let mut by_peer: BTreeMap<HostKey, (Id, Epoch)> = BTreeMap::new();
-        for (report, _node, endpoint, created) in find!(
-            (report: Id, node: Id, endpoint: HostKey, created: (Epoch, Epoch)),
-            and!(
-                latest.has(report),
-                pattern!(&facts, [
-                    { ?report @
-                        metadata::tag: &health_schema::KIND_REPORT,
-                        health_attrs::node: ?node,
-                        metadata::created_at: ?created,
-                    },
-                    { ?node @ health_attrs::endpoint: ?endpoint },
-                ])
-            )
-        ) {
+        let mut by_peer: BTreeMap<HealthEndpoint, (Id, Epoch)> = BTreeMap::new();
+        macro_rules! reports {
+            ($attr:ident, $ty:ty, $kind:ident) => {
+                find!(
+                    (report: Id, node: Id, endpoint: $ty, created: (Epoch, Epoch)),
+                    and!(
+                        latest.has(report),
+                        pattern!(&facts, [
+                            { ?report @
+                                metadata::tag: &health_schema::KIND_REPORT,
+                                health_attrs::node: ?node,
+                                metadata::created_at: ?created,
+                            },
+                            { ?node @ health_attrs::$attr: ?endpoint },
+                        ])
+                    )
+                ).map(|(report, _, endpoint, created)| (report, HealthEndpoint::$kind(endpoint), created))
+            };
+        }
+        for (report, endpoint, created) in
+            reports!(endpoint, HostKey, Legacy).chain(reports!(endpoint_key, Principal, Keyed))
+        {
             let reported_at = created.1;
             match by_peer.get(&endpoint) {
                 Some((prev_report, prev_at))
@@ -460,11 +494,11 @@ struct TrackedWarning {
 struct WarningLedger {
     /// Warnings whose durable warning `Message` exists in `MESSAGE` and whose
     /// recovery `Message` does not yet exist.
-    open: BTreeMap<HostKey, Vec<TrackedWarning>>,
+    open: BTreeMap<HealthEndpoint, Vec<TrackedWarning>>,
     /// Recoveries whose durable recovery `Message` exists in `MESSAGE` (so the
     /// warning is closed for new outages) but whose `SPAWN` placement step was
     /// interrupted before tagging `demand_event: recovery_event_id`.
-    pending_recovery_placement: BTreeMap<HostKey, Vec<TrackedWarning>>,
+    pending_recovery_placement: BTreeMap<HealthEndpoint, Vec<TrackedWarning>>,
 }
 
 /// Derive open warnings and interrupted recovery placements directly from
@@ -501,30 +535,37 @@ fn read_warning_ledger(
     })?;
 
     let mut ledger = WarningLedger::default();
-    let mut seen: BTreeSet<(HostKey, Id, Id)> = BTreeSet::new();
-    for (peer, alert, report, brief, spawner) in find!(
-        (
-            peer: HostKey,
-            alert: Id,
-            report: Id,
-            brief: crate::spawn::TextHandle,
-            spawner: Id
-        ),
-        temp!((watch_id, tick), pattern!(rules_facts, [
-            { ?watch_id @
-                metadata::tag: KIND_PEER_SILENCE_WATCH,
-                placement::host: host,
-                placement::brief: ?brief,
-                author::author: ?spawner,
-            },
-            { ?tick @ rules::observed_under: ?watch_id },
-            { ?alert @
-                rules::silent_peer: ?peer,
-                rules::silent_after: ?report,
-                rules::alerted_in: ?tick,
-            },
-        ]))
-    ) {
+    let mut seen: BTreeSet<(HealthEndpoint, Id, Id)> = BTreeSet::new();
+    macro_rules! warnings {
+        ($attr:ident, $ty:ty, $kind:ident) => {
+            find!(
+                (
+                    peer: $ty,
+                    alert: Id,
+                    report: Id,
+                    brief: crate::spawn::TextHandle,
+                    spawner: Id
+                ),
+                temp!((watch_id, tick), pattern!(rules_facts, [
+                    { ?watch_id @
+                        metadata::tag: KIND_PEER_SILENCE_WATCH,
+                        placement::host: host,
+                        placement::brief: ?brief,
+                        author::author: ?spawner,
+                    },
+                    { ?tick @ rules::observed_under: ?watch_id },
+                    { ?alert @
+                        rules::$attr: ?peer,
+                        rules::silent_after: ?report,
+                        rules::alerted_in: ?tick,
+                    },
+                ]))
+            ).map(|(peer, alert, report, brief, spawner)| (HealthEndpoint::$kind(peer), alert, report, brief, spawner))
+        };
+    }
+    for (peer, alert, report, brief, spawner) in
+        warnings!(silent_peer, HostKey, Legacy).chain(warnings!(silent_peer_key, Principal, Keyed))
+    {
         let zooid = zooid_for_brief(brief);
         if !seen.insert((peer, alert, zooid)) {
             continue;
@@ -797,7 +838,7 @@ impl Observer {
         let mut sensed = Fragment::empty();
         let mut raise_candidates = Vec::new();
         let mut recover_candidates = Vec::new();
-        let mut pending_placements: Vec<(HostKey, TrackedWarning, Id)> = Vec::new();
+        let mut pending_placements: Vec<(HealthEndpoint, TrackedWarning, Id)> = Vec::new();
         let mut recheck_at: Option<i128> = None;
 
         // Complete any already-written demand Message whose SPAWN placement
@@ -825,34 +866,43 @@ impl Observer {
             let time: Inline<inlineencodings::NsTAIInterval> = (deadline, deadline)
                 .try_to_inline()
                 .expect("point interval");
-            let observed = find!(tick: Id, pattern!(&facts, [{ ?tick @
-                rules::observed_under: watch_id,
-                rules::observed_peer: peer,
-                rules::latest_report: report,
-                rules::silence_deadline: time,
-            }]))
-            .next();
-            if let Some(tick) = observed {
-                if let Some(alert) = find!(alert: Id, pattern!(&facts, [{ ?alert @
-                    rules::silent_peer: peer,
-                    rules::silent_after: report,
-                    rules::alerted_in: tick,
-                }]))
-                .next()
-                {
-                    if now_ns >= deadline {
-                        raise_candidates.push((peer, report, reported_at, alert));
+            // The keyed rule uses its own typed predicates. Keep old ticks
+            // and alert cores usable through a rolling upgrade.
+            macro_rules! sense {
+                ($key:ident, $observed:ident, $silent:ident) => {{
+                    let observed = find!(tick: Id, pattern!(&facts, [{ ?tick @
+                        rules::observed_under: watch_id,
+                        rules::$observed: $key,
+                        rules::latest_report: report,
+                        rules::silence_deadline: time,
+                    }])).next();
+                    if let Some(tick) = observed {
+                        find!(alert: Id, pattern!(&facts, [{ ?alert @
+                            rules::$silent: $key,
+                            rules::silent_after: report,
+                            rules::alerted_in: tick,
+                        }])).next()
                     } else {
-                        recheck_at = Some(recheck_at.map_or(deadline, |t| t.min(deadline)));
+                        sensed += entity! {
+                            rules::observed_under: watch_id,
+                            rules::$observed: $key,
+                            rules::latest_report: report,
+                            rules::silence_deadline: time,
+                        };
+                        None
                     }
+                }};
+            }
+            let alert = match peer {
+                HealthEndpoint::Legacy(key) => sense!(key, observed_peer, silent_peer),
+                HealthEndpoint::Keyed(key) => sense!(key, observed_peer_key, silent_peer_key),
+            };
+            if let Some(alert) = alert {
+                if now_ns >= deadline {
+                    raise_candidates.push((peer, report, reported_at, alert));
+                } else {
+                    recheck_at = Some(recheck_at.map_or(deadline, |t| t.min(deadline)));
                 }
-            } else {
-                sensed += entity! {
-                    rules::observed_under: watch_id,
-                    rules::observed_peer: peer,
-                    rules::latest_report: report,
-                    rules::silence_deadline: time,
-                };
             }
             if now_ns < report_fresh_until_ns(reported_at, watch.seconds) {
                 for warning in ledger.open.get(&peer).into_iter().flatten() {
@@ -912,8 +962,8 @@ impl Observer {
                 let age_secs =
                     i64::try_from(now_ns.saturating_sub(nanos(reported_at)) / 1_000_000_000)
                         .unwrap_or(i64::MAX);
-                let peer_hex = hex::encode(peer.raw);
-                let short_peer = &peer_hex[..12];
+                let peer_hex = peer.to_string();
+                let short_peer = peer.short_label();
                 let body = format!(
                     "Peer [{short_peer}] ({peer_hex}) has been silent for {age_secs}s \
                      (threshold {}s; last health report {report:x}). \
@@ -950,8 +1000,8 @@ impl Observer {
                 let age_secs =
                     i64::try_from(now_ns.saturating_sub(nanos(fresh_at)).max(0) / 1_000_000_000)
                         .unwrap_or(0);
-                let peer_hex = hex::encode(peer.raw);
-                let short_peer = &peer_hex[..12];
+                let peer_hex = peer.to_string();
+                let short_peer = peer.short_label();
                 let body = format!(
                     "Peer [{short_peer}] ({peer_hex}) is reporting fresh again \
                      (health report {fresh_report:x}, {age_secs}s old), clearing silence alert {:x}. \
@@ -1016,6 +1066,8 @@ mod tests {
         DeclareWish, DespawnRequest, LaunchConfig, Place, PlaceWish, Spawn, SpawnRequest,
     };
 
+    const WATCHER: &str = "test-watcher";
+
     fn epoch_at_secs(secs: i64) -> Epoch {
         Epoch::from_tai_seconds(secs as f64)
     }
@@ -1052,7 +1104,7 @@ mod tests {
         Relations::with_storage(storage.clone())
             .add(
                 ProfileInput {
-                    label: "liora-agy".into(),
+                    label: WATCHER.into(),
                     affinities: vec!["zooid".into()],
                     ..Default::default()
                 },
@@ -1198,7 +1250,11 @@ mod tests {
     #[test]
     fn peer_silence_program_parses_and_is_weakly_acyclic() {
         let frag = program().unwrap();
-        let analysis = analyze_rules(frag.facts(), [PEER_SILENCE_REVISION]).unwrap();
+        let analysis = analyze_rules(
+            frag.facts(),
+            [PEER_SILENCE_REVISION, KEYED_PEER_SILENCE_REVISION],
+        )
+        .unwrap();
         assert!(matches!(
             analysis.termination,
             TerminationVerdict::WeaklyAcyclic { .. }
@@ -1213,17 +1269,33 @@ mod tests {
             .verifying_key()
             .to_inline();
 
-        assert!(install(&storage, "watch brief", "liora-agy", host, 0, &[peer]).is_err());
-        assert!(install(&storage, "watch brief", "liora-agy", host, 360, &[host]).is_err());
+        assert!(install(
+            &storage,
+            "watch brief",
+            WATCHER,
+            host,
+            0,
+            &[HealthEndpoint::Legacy(peer)]
+        )
+        .is_err());
+        assert!(install(
+            &storage,
+            "watch brief",
+            WATCHER,
+            host,
+            360,
+            &[HealthEndpoint::Legacy(host)]
+        )
+        .is_err());
 
-        crate::rules::idle::install_brief(&storage, "idle brief", "liora-agy", host, 3600).unwrap();
+        crate::rules::idle::install_brief(&storage, "idle brief", WATCHER, host, 3600).unwrap();
         install(
             &storage,
             "peer watch brief",
-            "liora-agy",
+            WATCHER,
             host,
             360,
-            &[peer],
+            &[HealthEndpoint::Legacy(peer)],
         )
         .unwrap();
 
@@ -1241,10 +1313,10 @@ mod tests {
         install(
             &storage,
             "peer watch brief",
-            "liora-agy",
+            WATCHER,
             host,
             180,
-            &[peer, peer2],
+            &[HealthEndpoint::Legacy(peer), HealthEndpoint::Legacy(peer2)],
         )
         .unwrap();
         let facts2 = rules_facts(&storage);
@@ -1253,7 +1325,7 @@ mod tests {
         assert_eq!(watch.seconds, 180);
         assert_eq!(watch.peers.len(), 2);
 
-        crate::rules::idle::install_brief(&storage, "idle brief", "liora-agy", host, 1800).unwrap();
+        crate::rules::idle::install_brief(&storage, "idle brief", WATCHER, host, 1800).unwrap();
         let facts3 = rules_facts(&storage);
         let env3 = environment_reading(&facts3).unwrap().unwrap();
         assert!(exists!(pattern!(&facts3, [
@@ -1262,6 +1334,29 @@ mod tests {
         let (_, watch3, _) = active_watch(&facts3, host).unwrap().unwrap();
         assert_eq!(watch3.seconds, 180);
         assert_eq!(watch3.peers.len(), 2);
+    }
+
+    #[test]
+    fn legacy_report_cannot_satisfy_keyed_watch_with_equal_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (storage, _spawn, _signer, host) = setup_workspace(&dir, 42);
+        let signer = SigningKey::from_bytes(&[53; 32]);
+        let key: HostKey = signer.verifying_key().to_inline();
+        let legacy = HealthEndpoint::Legacy(key);
+        let keyed = HealthEndpoint::Keyed(Inline::new(key.raw));
+        install(&storage, "both", WATCHER, host, 60, &[legacy, keyed]).unwrap();
+        let (_, watch, at) = active_watch(&rules_facts(&storage), host).unwrap().unwrap();
+        assert_eq!(watch.peers, BTreeSet::from([legacy, keyed]));
+        let report = publish_peer_report(&storage, &signer, at, true);
+        let status = list(
+            &storage,
+            epoch_at_secs(at.to_tai_seconds().ceil() as i64 + 61),
+        )
+        .unwrap();
+        assert_eq!(status.never_reported, [keyed]);
+        assert_eq!(status.silent.len(), 1);
+        assert_eq!(status.silent[0].peer, legacy);
+        assert_eq!(status.silent[0].report, report);
     }
 
     #[test]
@@ -1278,10 +1373,10 @@ mod tests {
         install(
             &storage,
             "peer monitor brief",
-            "liora-agy",
+            WATCHER,
             host,
             60,
-            &[peer],
+            &[HealthEndpoint::Legacy(peer)],
         )
         .unwrap();
         let (_, _, installed_at) = active_watch(&rules_facts(&storage), host).unwrap().unwrap();
@@ -1314,7 +1409,7 @@ mod tests {
         assert!(msgs[0].1.contains(&format!("{r2:x}")), "{}", msgs[0].1);
         let listed = list(&storage, epoch_at_secs(t0 + 110)).unwrap();
         assert_eq!(listed.silent.len(), 1);
-        assert_eq!(listed.silent[0].peer, peer);
+        assert_eq!(listed.silent[0].peer, HealthEndpoint::Legacy(peer));
         assert_eq!(listed.silent[0].report, r2);
         assert!(listed.silent[0].open_alert.is_some());
 
@@ -1417,12 +1512,12 @@ mod tests {
                 "idle clock check",
                 AddOptions {
                     status: "doing",
-                    persona: Some("liora-agy"),
+                    persona: Some(WATCHER),
                     ..Default::default()
                 },
             )
             .unwrap();
-        crate::rules::idle::install_brief(&storage, "idle brief", "liora-agy", host, 60).unwrap();
+        crate::rules::idle::install_brief(&storage, "idle brief", WATCHER, host, 60).unwrap();
         let idle_env_id = environment_reading(&rules_facts(&storage))
             .unwrap()
             .unwrap();
@@ -1434,7 +1529,15 @@ mod tests {
         .unwrap();
 
         std::thread::sleep(Duration::from_secs(1));
-        install(&storage, "peer brief", "liora-agy", host, 60, &[peer]).unwrap();
+        install(
+            &storage,
+            "peer brief",
+            WATCHER,
+            host,
+            60,
+            &[HealthEndpoint::Legacy(peer)],
+        )
+        .unwrap();
 
         let just_before = idle_at.0 + hifitime::Duration::from_milliseconds(59_900.0);
         let exact_due = idle_at.0 + hifitime::Duration::from_seconds(60.0);
@@ -1456,9 +1559,25 @@ mod tests {
         let d2 = tempfile::tempdir().unwrap();
         let (s1, _, _, h1) = setup_workspace(&d1, 63);
         let (s2, _, _, h2) = setup_workspace(&d2, 64);
-        install(&s1, "brief host 1", "liora-agy", h1, 60, &[h2]).unwrap();
+        install(
+            &s1,
+            "brief host 1",
+            WATCHER,
+            h1,
+            60,
+            &[HealthEndpoint::Legacy(h2)],
+        )
+        .unwrap();
         std::thread::sleep(Duration::from_millis(20));
-        install(&s2, "brief host 2", "liora-agy", h2, 120, &[h1]).unwrap();
+        install(
+            &s2,
+            "brief host 2",
+            WATCHER,
+            h2,
+            120,
+            &[HealthEndpoint::Legacy(h1)],
+        )
+        .unwrap();
         let mut merged = rules_facts(&s1);
         merged += rules_facts(&s2);
         let sole_env = environment_reading(&merged).unwrap().unwrap();
@@ -1518,7 +1637,7 @@ mod tests {
         Relations::with_storage(st1.clone())
             .add(
                 ProfileInput {
-                    label: "liora-agy".into(),
+                    label: WATCHER.into(),
                     affinities: vec!["zooid".into()],
                     ..Default::default()
                 },
@@ -1526,7 +1645,7 @@ mod tests {
                 &[],
             )
             .unwrap();
-        crate::rules::idle::install_brief(&st1, "shared idle", "liora-agy", hk1, 3600).unwrap();
+        crate::rules::idle::install_brief(&st1, "shared idle", WATCHER, hk1, 3600).unwrap();
         std::fs::copy(&p1, &p2).unwrap();
         let st2 = Storage::new(p2, Some(k2)).with_collections(routes);
         st2.with_store(|store, signer, runtime| {
@@ -1538,9 +1657,25 @@ mod tests {
         })
         .unwrap();
 
-        install(&st1, "peer watch 1", "liora-agy", hk1, 60, &[hk2]).unwrap();
+        install(
+            &st1,
+            "peer watch 1",
+            WATCHER,
+            hk1,
+            60,
+            &[HealthEndpoint::Legacy(hk2)],
+        )
+        .unwrap();
         std::thread::sleep(Duration::from_millis(20));
-        install(&st2, "peer watch 2", "liora-agy", hk2, 90, &[hk1]).unwrap();
+        install(
+            &st2,
+            "peer watch 2",
+            WATCHER,
+            hk2,
+            90,
+            &[HealthEndpoint::Legacy(hk1)],
+        )
+        .unwrap();
         let mut merged_pred = rules_facts(&st1);
         merged_pred += rules_facts(&st2);
         let sole_pred = environment_reading(&merged_pred).unwrap().unwrap();
@@ -1569,7 +1704,15 @@ mod tests {
         let peer_signer = SigningKey::from_bytes(&[72; 32]);
         let peer: HostKey = peer_signer.verifying_key().to_inline();
 
-        install(&storage, "monitor A", "liora-agy", host, 60, &[peer]).unwrap();
+        install(
+            &storage,
+            "monitor A",
+            WATCHER,
+            host,
+            60,
+            &[HealthEndpoint::Legacy(peer)],
+        )
+        .unwrap();
         let (_, _, installed_at) = active_watch(&rules_facts(&storage), host).unwrap().unwrap();
         let t0 = installed_at.to_tai_seconds().ceil() as i64 + 10;
 
@@ -1584,7 +1727,15 @@ mod tests {
         obs.observe(&spawn, host, epoch_at_secs(t0 + 180)).unwrap();
         assert_eq!(demand_messages(&storage).len(), 1);
 
-        install(&storage, "monitor A", "liora-agy", host, 61, &[peer]).unwrap();
+        install(
+            &storage,
+            "monitor A",
+            WATCHER,
+            host,
+            61,
+            &[HealthEndpoint::Legacy(peer)],
+        )
+        .unwrap();
         let (_, _, edited_at) = active_watch(&rules_facts(&storage), host).unwrap().unwrap();
         let check_t = (edited_at.to_tai_seconds().ceil() as i64 + 1).max(t0 + 241);
         obs.observe(&spawn, host, epoch_at_secs(check_t)).unwrap();
@@ -1597,7 +1748,7 @@ mod tests {
             read_warning_ledger(&storage, &rules_facts(&storage), host, false)
                 .unwrap()
                 .open
-                .contains_key(&peer),
+                .contains_key(&HealthEndpoint::Legacy(peer)),
             "open warning must remain open after watch edit with only stale backlog"
         );
 
@@ -1609,7 +1760,7 @@ mod tests {
             !read_warning_ledger(&storage, &rules_facts(&storage), host, false)
                 .unwrap()
                 .open
-                .contains_key(&peer)
+                .contains_key(&HealthEndpoint::Legacy(peer))
         );
     }
 
@@ -1621,7 +1772,15 @@ mod tests {
         let peer: HostKey = peer_signer.verifying_key().to_inline();
         let pile_path = dir.path().join("test.pile");
 
-        install(&storage, "ro monitor", "liora-agy", host, 60, &[peer]).unwrap();
+        install(
+            &storage,
+            "ro monitor",
+            WATCHER,
+            host,
+            60,
+            &[HealthEndpoint::Legacy(peer)],
+        )
+        .unwrap();
 
         let before_empty = std::fs::read(&pile_path).unwrap();
         let status_empty = list(&storage, epoch_at_secs(10_000)).unwrap();
@@ -1631,7 +1790,10 @@ mod tests {
             "list() mutated pile on empty SWARM_HEALTH"
         );
         assert!(status_empty.installed);
-        assert_eq!(status_empty.never_reported, vec![peer]);
+        assert_eq!(
+            status_empty.never_reported,
+            vec![HealthEndpoint::Legacy(peer)]
+        );
 
         let (_, _, installed_at) = active_watch(&rules_facts(&storage), host).unwrap().unwrap();
         let t0 = installed_at.to_tai_seconds().ceil() as i64 + 10;
@@ -1669,7 +1831,15 @@ mod tests {
         let (_, zooid_b, _) = crate::spawn::spawn_core(brief_b).unwrap();
         let name_a = crate::spawn::name_for(handle_a);
 
-        install(&storage, brief_a, "liora-agy", host, 60, &[peer]).unwrap();
+        install(
+            &storage,
+            brief_a,
+            WATCHER,
+            host,
+            60,
+            &[HealthEndpoint::Legacy(peer)],
+        )
+        .unwrap();
         let (_, _, installed_at) = active_watch(&rules_facts(&storage), host).unwrap().unwrap();
         let t0 = installed_at.to_tai_seconds().ceil() as i64 + 10;
 
@@ -1686,7 +1856,15 @@ mod tests {
 
         // Swap watch brief A -> B while warning is open; re-observing the same
         // stale report must NOT warn Monitor B.
-        install(&storage, brief_b, "liora-agy", host, 60, &[peer]).unwrap();
+        install(
+            &storage,
+            brief_b,
+            WATCHER,
+            host,
+            60,
+            &[HealthEndpoint::Legacy(peer)],
+        )
+        .unwrap();
         let mut obs_after_swap = Observer::default();
         obs_after_swap
             .observe(&spawn, host, epoch_at_secs(t0 + 62))
@@ -1702,7 +1880,7 @@ mod tests {
         spawn
             .despawn(&DespawnRequest {
                 name: name_a.clone(),
-                persona: "liora-agy".into(),
+                persona: WATCHER.into(),
                 reason: None,
                 report: None,
             })
@@ -1795,12 +1973,20 @@ mod tests {
                 name: None,
                 place: PlaceWish::At(Place::Host(foreign_host)),
                 declare: DeclareWish::default(),
-                spawner: "liora-agy".into(),
+                spawner: WATCHER.into(),
                 occurrence: None,
             })
             .unwrap();
 
-        install(&storage, brief, "liora-agy", host, 60, &[peer]).unwrap();
+        install(
+            &storage,
+            brief,
+            WATCHER,
+            host,
+            60,
+            &[HealthEndpoint::Legacy(peer)],
+        )
+        .unwrap();
         let (_, _, installed_at) = active_watch(&rules_facts(&storage), host).unwrap().unwrap();
         let t0 = installed_at.to_tai_seconds().ceil() as i64 + 10;
 
@@ -1822,7 +2008,7 @@ mod tests {
         spawn
             .despawn(&DespawnRequest {
                 name,
-                persona: "liora-agy".into(),
+                persona: WATCHER.into(),
                 reason: None,
                 report: None,
             })
@@ -1839,7 +2025,7 @@ mod tests {
             read_warning_ledger(&storage, &rules_facts(&storage), host, false)
                 .unwrap()
                 .open
-                .contains_key(&peer)
+                .contains_key(&HealthEndpoint::Legacy(peer))
         );
     }
 }

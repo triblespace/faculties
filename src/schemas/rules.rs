@@ -59,6 +59,9 @@ pub const SENSOR_IDLE_REVISION: Id = id_hex!("23E41A56FD1E22727CFE140B7DB83962")
 /// 2026-12-17 (goal `1d03b3a7`).
 pub const PEER_SILENCE_REVISION: Id = id_hex!("CFAA890D1015F5D429E8A27716626969");
 
+/// The same clock rule for a peer reporting a typed signing-key handle.
+pub const KEYED_PEER_SILENCE_REVISION: Id = id_hex!("27C83400FE39CAFD08E588EAFBD76849");
+
 /// Kind marker of one host's peer-silence watch configuration register entry.
 /// Minted with `trible genid` on 2026-12-17.
 pub const KIND_PEER_SILENCE_WATCH: Id = id_hex!("3E3102A377C2FED96488EB084B6CC5AF");
@@ -105,14 +108,20 @@ pub mod rules {
         "FC6C946B8D63157194072CA3F962676D" as peer_silence_seconds: inlineencodings::U256BE;
         /// Peer endpoint watched by a host's peer-silence watch config (repeated).
         "C6B18C11A25DF05539BF0965AB3CD5A5" as watched_peer: inlineencodings::ED25519PublicKey;
+        /// Typed signing-key counterpart of `watched_peer`.
+        "3F29619008796530FAB1D1814B0D494B" as watched_peer_key: inlineencodings::Handle<triblespace::core::signing::SigningPublicKey>;
         /// Peer endpoint observed in `swarm_health` by the peer-silence sensor.
         "8C43612F25A6125D7AE1F1FF40DD7AF2" as observed_peer: inlineencodings::ED25519PublicKey;
+        /// Typed signing-key counterpart of `observed_peer`.
+        "2E693350DCB7D898B23A4D176E4290DB" as observed_peer_key: inlineencodings::Handle<triblespace::core::signing::SigningPublicKey>;
         /// Latest `swarm_health` report entity seen for `observed_peer`.
         "5CF4674BF23233D7E8F100966746163F" as latest_report: inlineencodings::GenId;
         /// Time at which `latest_report` would be old enough to conclude peer silence.
         "7AB06D2B0064B4683F039DD41DBC2BEC" as silence_deadline: inlineencodings::NsTAIInterval;
         /// Peer-silence conclusion core, together with `silent_after`.
         "7D11420BBC752A496BA1F848F85DA0FF" as silent_peer: inlineencodings::ED25519PublicKey;
+        /// Typed signing-key counterpart of `silent_peer`.
+        "C738459440195ADB74379805E245A527" as silent_peer_key: inlineencodings::Handle<triblespace::core::signing::SigningPublicKey>;
         /// Latest report entity after which `silent_peer` went silent.
         "DA0F03F6624173811B50D84F4ABE3FCF" as silent_after: inlineencodings::GenId;
         /// Peer-silence conclusion annotation: observation that triggered the alert.

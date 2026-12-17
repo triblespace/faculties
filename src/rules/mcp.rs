@@ -35,8 +35,8 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "rules_peer_silence_install",
-        description: "Install or update this host's peer-silence Avalanche watch over swarm_health with a fixed brief, spawner, silence threshold in seconds, and explicit 64-hex peer endpoint keys (empty peers disarms this host's watch).",
-        input_schema: r#"{"type":"object","properties":{"brief":{"type":"string","minLength":1},"spawner":{"type":"string","minLength":1},"host":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"},"seconds":{"type":"integer","minimum":1},"peers":{"type":"array","items":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"}}},"required":["brief","spawner","host","seconds","peers"],"additionalProperties":false}"#,
+        description: "Install or update this host's peer-silence Avalanche watch over swarm_health with a fixed brief, spawner, silence threshold in seconds, and explicit peer endpoints (64 hex for legacy, keyed: followed by 64 hex for signing-key handles) (empty peers disarms this host's watch).",
+        input_schema: r#"{"type":"object","properties":{"brief":{"type":"string","minLength":1},"spawner":{"type":"string","minLength":1},"host":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"},"seconds":{"type":"integer","minimum":1},"peers":{"type":"array","items":{"type":"string","pattern":"^(keyed:)?[0-9a-fA-F]{64}$"}}},"required":["brief","spawner","host","seconds","peers"],"additionalProperties":false}"#,
     },
     Tool {
         name: "rules_peer_silence_list",
@@ -234,7 +234,7 @@ impl Faculty for Rules {
                 let peers: Vec<_> = args
                     .peers
                     .iter()
-                    .map(|raw| crate::spawn::declaration::parse_host(raw))
+                    .map(|raw| raw.parse())
                     .collect::<Result<_>>()?;
                 super::peer_silence::install(
                     &self.storage,
@@ -268,7 +268,7 @@ impl Faculty for Rules {
                     return output.line("No current silent peers.");
                 }
                 for peer in status.silent {
-                    let full = hex::encode(peer.peer.raw);
+                    let full = peer.peer;
                     let alert = peer
                         .open_alert
                         .map(|id| format!(" alert={id:x}"))
@@ -279,7 +279,7 @@ impl Faculty for Rules {
                     ))?;
                 }
                 for peer in status.never_reported {
-                    output.line(format!("never_reported {}", hex::encode(peer.raw)))?;
+                    output.line(format!("never_reported {peer}"))?;
                 }
                 Ok(())
             }

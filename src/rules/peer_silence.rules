@@ -25,3 +25,29 @@ rule @peer_silence {
   core @c_report (?alert @silent_after ?report);
   emits @e_support (?alert @alerted_in ?observation);
 }
+
+// Separate premises and alert cores keep pre-switch warnings addressable.
+alias keyed_peer_silence = id"27C83400FE39CAFD08E588EAFBD76849";
+alias keyed_observation = id"831ED857812FDAE958D06A6D9CC6F8C3";
+alias keyed_peer = id"30C80BFA16885629D418DA2FBA275B25";
+alias keyed_report = id"877FC76B882C044CEA500FD9327B9659";
+alias keyed_deadline = id"4D27B30D88F66CEAB71CC61295D24312";
+alias keyed_alert = id"B97AC5E93032FE351CF064F6AFD055AE";
+alias keyed_m_peer = id"5E8A6627F02732DE3DCB1E4DE5D6E2FE";
+alias keyed_m_report = id"6FEB21D2FBCA94C42E700103679744CD";
+alias keyed_m_deadline = id"B02B7B89D653830EA8E932C7BD11D2EB";
+alias keyed_elapsed = id"73F68F6E8A005387795D5E31122CBF34";
+alias keyed_c_peer = id"A16C74F4A8965AE86CA2790436D85901";
+alias keyed_c_report = id"DCB3F4DE7B166BECD669D0CF2F467614";
+alias keyed_e_support = id"D13D55940390B994E06D3ADDD61C6FDA";
+
+rule @keyed_peer_silence {
+  operation POSITIVE;
+  matches @keyed_m_peer (?keyed_observation @observed_peer_key ?keyed_peer);
+  matches @keyed_m_report (?keyed_observation @latest_report ?keyed_report);
+  matches @keyed_m_deadline (?keyed_observation @silence_deadline ?keyed_deadline);
+  constraint @keyed_elapsed CLOCK_ELAPSED(?keyed_deadline, ?keyed_deadline);
+  core @keyed_c_peer (?keyed_alert @silent_peer_key ?keyed_peer);
+  core @keyed_c_report (?keyed_alert @silent_after ?keyed_report);
+  emits @keyed_e_support (?keyed_alert @alerted_in ?keyed_observation);
+}
