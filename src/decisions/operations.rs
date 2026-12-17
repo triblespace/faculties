@@ -2,7 +2,9 @@
 #[cfg(test)]
 use crate::storage::FactView;
 use std::path::PathBuf;
+#[cfg(test)]
 use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+#[cfg(test)]
 use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use crate::clock;
@@ -12,11 +14,13 @@ use crate::decisions::{
     self, DecisionGenesis, FactorRecord, FactorSide, IntervalValue, Resolution, ResolutionSnapshot,
 };
 use crate::schemas::decide::DEFAULT_SCOPE_ID;
-use crate::storage::{AcquiringReader, FactArchive, FacultySnapshot, FacultyStore, Noted};
+use crate::storage::{AcquiringReader, Authored, FactArchive, FacultySnapshot, Noted};
 use anyhow::{anyhow, bail, Context, Result};
 use hifitime::Epoch;
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
-use triblespace::core::collection::{Collection, CollectionStoreExt};
+use triblespace::core::collection::Collection;
+#[cfg(test)]
+use triblespace::core::collection::CollectionStoreExt;
 use triblespace::core::metadata;
 use triblespace::core::repo::SnapshotSource;
 use triblespace::prelude::*;
@@ -367,56 +371,39 @@ impl DecisionsStorage<'_> {
     fn with_store<T>(
         &self,
         operation: impl FnOnce(
-            &mut FacultyStore,
+            &mut Authored<'_>,
             Collection<SimpleArchive>,
-            &ed25519_dalek::SigningKey,
             &CollectionView,
             &std::sync::Arc<tokio::runtime::Runtime>,
         ) -> Result<T>,
     ) -> Result<T> {
-        self.storage.with_store(|pile, signer, runtime| {
-            let result = (|| {
-                let collection = self.storage.open_collection_read(
-                    pile,
-                    DEFAULT_SCOPE_ID,
-                    signer.verifying_key(),
-                    runtime,
-                )?;
-                let maintained_succinct = pile.attach(collection, simple_to_succinct())?;
-                let maintained_rank9 =
-                    pile.attach(collection, raw_to_rank9(maintained_succinct))?;
-                let store_snapshot = AcquiringReader::new(
-                    pile.snapshot()
-                        .context("freeze Decisions fact collection")?,
-                    runtime.clone(),
-                );
-                let facts = match self.notes {
-                    Some(notes) => crate::storage::acquire_facts_noted(
-                        &store_snapshot,
-                        maintained_rank9,
-                        "Decisions",
-                        &mut notes.borrow_mut(),
-                    ),
-                    None => crate::storage::acquire_facts(&store_snapshot, maintained_rank9),
-                }
-                .context("read maintained Decisions fact collection")?;
-                operation(
-                    pile,
-                    collection,
-                    signer,
-                    &CollectionView {
-                        facts,
-                        reader: store_snapshot,
-                    },
-                    runtime,
-                )
-            })();
-            result
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let pile = writer.store();
+            let source =
+                self.storage
+                    .open_collection_read_as(pile, DEFAULT_SCOPE_ID, &node, runtime)?;
+            let (_, rank9) = crate::storage::attach_fact_indexes(pile, source)?;
+            let reader = AcquiringReader::new(
+                pile.snapshot().context("freeze Decisions facts")?,
+                runtime.clone(),
+            );
+            let facts = match self.notes {
+                Some(notes) => crate::storage::acquire_facts_noted(
+                    &reader,
+                    rank9,
+                    "Decisions",
+                    &mut notes.borrow_mut(),
+                ),
+                None => crate::storage::acquire_facts(&reader, rank9),
+            }
+            .context("read Decisions facts")?;
+            operation(writer, source, &CollectionView { facts, reader }, runtime)
         })
     }
 
     fn with_view<T>(&self, operation: impl FnOnce(&CollectionView) -> Result<T>) -> Result<T> {
-        self.with_store(|_, _, _, view, _| operation(view))
+        self.with_store(|_, _, view, _| operation(view))
     }
 
     fn update<T>(
@@ -424,26 +411,15 @@ impl DecisionsStorage<'_> {
         description: &'static str,
         operation: impl FnOnce(&CollectionView) -> Result<(Fragment, T)>,
     ) -> Result<T> {
-        self.with_store(|pile, collection, signer, view, runtime| {
+        self.with_store(|writer, collection, view, runtime| {
             let (mut fragment, value) = operation(view)?;
             fragment.describe_with(entity! { metadata::description: description });
-            crate::collection_names::require_command_write_admission_acquiring(
-                pile,
-                collection,
-                signer,
-                "Decisions",
-                "decisions show",
-                runtime,
-            )?;
-            pile.commit(collection, signer, fragment)
+            writer
+                .commit_command(collection, fragment, "Decisions", "decisions show", runtime)
                 .context("commit authored Decisions fragment")?;
-            drop(
-                runtime
-                    .block_on(crate::storage::ensure_downstream(pile, collection, signer))
-                    .context(
-                        "Decisions facts were committed, but ensuring their derived views failed",
-                    )?,
-            );
+            writer.ensure_downstream(collection).context(
+                "Decisions facts were committed, but ensuring their derived views failed",
+            )?;
             Ok(value)
         })
     }

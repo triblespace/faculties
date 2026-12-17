@@ -564,18 +564,8 @@ impl KnowledgeStorage<'_> {
                 &node,
                 runtime,
             )?;
-            if let crate::storage::NodeKey::Legacy(signer) = writer.key() {
-                crate::collection_names::require_command_write_admission_acquiring(
-                    writer.store(),
-                    collection,
-                    signer,
-                    "Knowledge",
-                    "knowledge show",
-                    runtime,
-                )?;
-            }
             let commit = writer
-                .commit(collection, fragment)
+                .commit_command(collection, fragment, "Knowledge", "knowledge show", runtime)
                 .context("publish Knowledge fragment")?;
             runtime
                 .block_on(async {

@@ -594,6 +594,30 @@ impl Authored<'_> {
         Ok(())
     }
 
+    /// Publish a command after checking WRITE on its exact destination.
+    /// Legacy commands acquire missing evidence and name the reader in a
+    /// refusal. Keyed commits already check WRITE immediately before append.
+    pub(crate) fn commit_command(
+        &mut self,
+        collection: Collection<SimpleArchive>,
+        fragment: Fragment,
+        faculty: &str,
+        reader_hint: &str,
+        runtime: &std::sync::Arc<tokio::runtime::Runtime>,
+    ) -> Result<Commit> {
+        if let NodeKey::Legacy(signer) = self.key {
+            crate::collection_names::require_command_write_admission_acquiring(
+                self.store,
+                collection,
+                signer,
+                faculty,
+                reader_hint,
+                runtime,
+            )?;
+        }
+        self.commit(collection, fragment)
+    }
+
     /// Bring `attached`'s cover up to its root's frontier as the node: a
     /// legacy node's ATTACH, as the compatibility path does, or a keyed
     /// node's keyed ATTACH by H, the only attachments its store believes.

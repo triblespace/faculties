@@ -853,21 +853,8 @@ impl GoalsStorage<'_> {
                 .map_err(|error| with_notes(error, &notes))?;
             let (fragment, value) = author(prepared)?;
             if let Some(fragment) = fragment {
-                // Preserve the command's acquiring admission check on legacy
-                // nodes. A keyed commit checks WRITE itself, even when the
-                // old key is still present for reading historical records.
-                if let NodeKey::Legacy(signer) = writer.key() {
-                    crate::collection_names::require_command_write_admission_acquiring(
-                        writer.store(),
-                        goals_source,
-                        signer,
-                        "Goals",
-                        "goals list",
-                        runtime,
-                    )?;
-                }
                 writer
-                    .commit(goals_source, fragment)
+                    .commit_command(goals_source, fragment, "Goals", "goals list", runtime)
                     .context("commit Goals collection fragment")?;
                 runtime
                     .block_on(async {

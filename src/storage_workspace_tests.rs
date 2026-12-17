@@ -541,3 +541,78 @@ fn worker_close_retires_session_while_ui_clones_keep_frozen_bytes() {
     drop(ui_clone); // No Session remains for this thread to close.
     assert!(frozen.contains_blob(handle).unwrap());
 }
+
+#[test]
+fn typed_calendar_and_decisions_stay_on_the_selected_roots() -> Result<()> {
+    use crate::decisions::{Decisions, FactorSide};
+    use crate::events::{AddOptions, Events};
+    use crate::schemas::{decide, planner};
+    use triblespace::core::{repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44, signing_key_file};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("routes.pile");
+    let key = dir.path().join("self.key");
+    std::fs::File::create(&path)?;
+    signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+    let storage = Storage::shared_local(path, Some(key));
+    let routes = |label: &str| -> Result<CollectionRoutes> {
+        storage.with_authored(|writer, _| {
+            let NodeKey::Keyed(node) = writer.key() else {
+                unreachable!()
+            };
+            [planner::DEFAULT_SCOPE_ID, decide::DEFAULT_SCOPE_ID]
+                .into_iter()
+                .map(|role| {
+                    let name = format!("{label} {}", crate::collection_names::require_name(role));
+                    let root = Storage::register_keyed_private_named(
+                        writer.store(),
+                        &name,
+                        node.public_key(),
+                    )?;
+                    Ok((role, root.handle()))
+                })
+                .collect()
+        })
+    };
+    let personal = routes("personal")?;
+    let other = routes("other")?;
+    let selected = storage.clone().with_collections(personal.clone());
+    let events = Events::with_storage(selected.clone());
+    let decisions = Decisions::with_storage(selected);
+    let window = crate::events::event_window("2026-12-17", Some("2026-12-18"))?;
+    let options = AddOptions::new("bluebell", window);
+    let event = format!("{:x}", events.add(&options)?.event);
+    events.note(&event, "agenda")?;
+    let question = format!("{:x}", decisions.propose("bluebell?", None, None)?.decision);
+    decisions.factor(&question, "in bloom", FactorSide::Pro)?;
+    storage.close()?;
+
+    assert_eq!(events.show(&event)?.value.notes.len(), 1);
+    assert_eq!(decisions.show(&question)?.value.factors.len(), 1);
+    let missing = storage
+        .clone()
+        .with_collections(CollectionRoutes::default());
+    assert!(Events::with_storage(missing.clone())
+        .add(&options)
+        .unwrap_err()
+        .to_string()
+        .contains("unconfigured"));
+    assert!(Decisions::with_storage(missing)
+        .propose("missing", None, None)
+        .unwrap_err()
+        .to_string()
+        .contains("unconfigured"));
+    storage.with_authored(|writer, _| {
+        let snapshot = writer.store().snapshot()?;
+        for (role, root) in personal {
+            let commits = snapshot.keyed_commits(root)?;
+            assert_eq!(commits.len(), 2);
+            assert!(commits
+                .iter()
+                .all(|commit| Author::Keyed(commit.public_key()) == writer.author()));
+            assert!(snapshot.keyed_commits(other[&role])?.is_empty());
+        }
+        Ok(())
+    })?;
+    storage.close()
+}

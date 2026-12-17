@@ -3,7 +3,9 @@
 use crate::storage::FactView;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+#[cfg(test)]
 use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+#[cfg(test)]
 use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use crate::clock;
@@ -15,15 +17,17 @@ use crate::events::{
     STATUS_CANCELLED, STATUS_CONFIRMED, STATUS_TENTATIVE, TRANSP_OPAQUE,
 };
 use crate::schemas::planner::{event, DEFAULT_SCOPE_ID, KIND_EVENT_ID, KIND_EXPORT_ID};
-use crate::storage::{AcquiringReader, FactArchive, FacultySnapshot, FacultyStore, Noted};
+use crate::storage::{AcquiringReader, Authored, FactArchive, FacultySnapshot, Noted};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use hifitime::Epoch;
 use rrule::{RRule, RRuleSet, Tz, Unvalidated};
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
+use triblespace::core::collection::Collection;
 #[cfg(test)]
 use triblespace::core::collection::CollectionSnapshotExt;
-use triblespace::core::collection::{Collection, CollectionStoreExt};
+#[cfg(test)]
+use triblespace::core::collection::CollectionStoreExt;
 use triblespace::core::metadata;
 use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
 use triblespace::prelude::*;
@@ -416,62 +420,43 @@ impl EventsStorage<'_> {
     fn with_store<T>(
         &self,
         operation: impl FnOnce(
-            &mut FacultyStore,
+            &mut Authored<'_>,
             Collection<SimpleArchive>,
-            &ed25519_dalek::SigningKey,
             &LoadedEvents,
             &std::sync::Arc<tokio::runtime::Runtime>,
         ) -> Result<T>,
     ) -> Result<T> {
-        self.storage.with_store(|pile, signer, runtime| {
-            let result = (|| {
-                let source = self.storage.open_collection_read(
-                    pile,
-                    DEFAULT_SCOPE_ID,
-                    signer.verifying_key(),
-                    runtime,
-                )?;
-                let collection_succinct = pile.attach(source, simple_to_succinct())?;
-                let collection_rank9 = pile.attach(source, raw_to_rank9(collection_succinct))?;
-                // Keep the existing upkeep step, then select one observation
-                // whose missing residual bytes the foreground read can fetch.
-                runtime
-                    .block_on(async {
-                        crate::storage::tolerate_own_lag(
-                            pile.maintain_attached(collection_succinct, signer).await,
-                        )?;
-                        crate::storage::tolerate_own_lag(
-                            pile.maintain_attached(collection_rank9, signer).await,
-                        )
-                    })
-                    .context("maintain Events fact collection")?;
-                let store_snapshot = AcquiringReader::new(
-                    pile.snapshot()
-                        .context("freeze maintained Events fact collection")?,
-                    runtime.clone(),
-                );
-                let facts = match self.notes {
-                    Some(notes) => crate::storage::acquire_facts_noted(
-                        &store_snapshot,
-                        collection_rank9,
-                        "Events",
-                        &mut notes.borrow_mut(),
-                    ),
-                    None => crate::storage::acquire_facts(&store_snapshot, collection_rank9),
-                }
-                .context("attach maintained Events fact collection")?;
-                let loaded = LoadedEvents {
-                    facts,
-                    reader: store_snapshot,
-                };
-                operation(pile, source, signer, &loaded, runtime)
-            })();
-            result
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let pile = writer.store();
+            let source =
+                self.storage
+                    .open_collection_read_as(pile, DEFAULT_SCOPE_ID, &node, runtime)?;
+            let (succinct, rank9) = crate::storage::attach_fact_indexes(pile, source)?;
+            // Preserve Events' existing distinction between an absent foundation
+            // and malformed resident bytes before taking the read snapshot.
+            writer.maintain_attached(succinct, runtime)?;
+            writer.maintain_attached(rank9, runtime)?;
+            let reader = AcquiringReader::new(
+                writer.store().snapshot().context("freeze Events facts")?,
+                runtime.clone(),
+            );
+            let facts = match self.notes {
+                Some(notes) => crate::storage::acquire_facts_noted(
+                    &reader,
+                    rank9,
+                    "Events",
+                    &mut notes.borrow_mut(),
+                ),
+                None => crate::storage::acquire_facts(&reader, rank9),
+            }
+            .context("read Events facts")?;
+            operation(writer, source, &LoadedEvents { facts, reader }, runtime)
         })
     }
 
     fn with_view<T>(&self, operation: impl FnOnce(&LoadedEvents) -> Result<T>) -> Result<T> {
-        self.with_store(|_, _, _, loaded, _| operation(loaded))
+        self.with_store(|_, _, loaded, _| operation(loaded))
     }
 
     fn update<T>(
@@ -479,27 +464,16 @@ impl EventsStorage<'_> {
         description: &'static str,
         operation: impl FnOnce(&LoadedEvents) -> Result<(Option<Fragment>, T)>,
     ) -> Result<T> {
-        self.with_store(|pile, collection, signer, loaded, runtime| {
+        self.with_store(|writer, collection, loaded, runtime| {
             let (fragment, value) = operation(loaded)?;
             if let Some(mut fragment) = fragment {
                 fragment.describe_with(entity! { metadata::description: description });
-                crate::collection_names::require_command_write_admission_acquiring(
-                    pile,
-                    collection,
-                    signer,
-                    "Events",
-                    "events list",
-                    runtime,
-                )?;
-                pile.commit(collection, signer, fragment)
+                writer
+                    .commit_command(collection, fragment, "Events", "events list", runtime)
                     .context("commit authored Events fragment")?;
-                drop(
-                    runtime
-                        .block_on(crate::storage::ensure_downstream(pile, collection, signer))
-                        .context(
-                            "Events facts were committed, but ensuring their derived views failed",
-                        )?,
-                );
+                writer.ensure_downstream(collection).context(
+                    "Events facts were committed, but ensuring their derived views failed",
+                )?;
             }
             Ok(value)
         })
