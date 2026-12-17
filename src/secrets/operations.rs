@@ -1669,6 +1669,101 @@ mod tests {
         })
     }
 
+    // Model a successor that already carries an older vault. The policies
+    // here are explicit inputs, independent of the collection signing key.
+    #[test]
+    fn switched_delivery_keeps_each_versions_audience_after_a_vault_change() -> Result<()> {
+        use crate::storage::{Author, Storage};
+        use secrets::record::Delivery;
+        use secrets::resource::{colony_vault, find_colony_vault, seal_version};
+        use triblespace::core::{
+            collection::AdmissionPolicy, repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44,
+            signing_key_file,
+        };
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("scratch.pile");
+        std::fs::File::create(&path)?;
+        let key = dir.path().join("self.key");
+        let retired = dir.path().join(signing_key_file::switch::RETIRED_NAME);
+        let holder = crate::storage::initialize_signer(&path, Some(&retired))?;
+        let former = SigningKey::from_bytes(&[24; 32]);
+        let current = SigningKey::from_bytes(&[25; 32]);
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let storage = Storage::new(path, Some(key));
+        let scope = secrets::DEFAULT_SCOPE_ID;
+        let audience = |peer: &SigningKey| {
+            AdmissionPolicy::quorum([holder.verifying_key(), peer.verifying_key()], 1, None)
+        };
+        let old = audience(&former)?;
+        let new = audience(&current)?;
+        let (root, first) = storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let source = storage.open_collection_write_as(writer.store(), scope, &node, runtime)?;
+            let vault = colony_vault(&old);
+            let sealed = seal_version(
+                &holder,
+                "before",
+                b"basil",
+                clock::point_now()?,
+                Delivery::OwnAndVault(vault.resource),
+            )?;
+            writer.commit(source, vault.fragment + sealed.fragment)?;
+            Ok((source.handle(), sealed.secret))
+        })?;
+        let selected = storage.with_collections([(scope, root)].into());
+        let faculty = Secrets::with_storage(selected.clone());
+        assert_eq!(faculty.maintain()?, 1);
+        let second = selected.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let collection = selected.open_secrets_read_as(writer.store(), &node, runtime)?;
+            let observed = writer.observe_secrets(collection, runtime)?;
+            let facts = observed.facts().unwrap();
+            let reader = observed.store_snapshot();
+            assert!(find_colony_vault(reader, facts, &old).is_some());
+            assert!(find_colony_vault(reader, facts, &new).is_none());
+            let vault = colony_vault(&new);
+            let sealed = seal_version(
+                &holder,
+                "after",
+                b"thyme",
+                clock::point_now()?,
+                Delivery::OwnAndVault(vault.resource),
+            )?;
+            writer.commit(collection.source(), vault.fragment + sealed.fragment)?;
+            Ok(sealed.secret)
+        })?;
+        // Visit all bindings, including the direct grant on each version.
+        assert_eq!(faculty.maintain()?, 1);
+        assert_eq!(faculty.maintain()?, 0);
+        selected.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let collection = selected.open_secrets_read_as(writer.store(), &node, runtime)?;
+            let observed = writer.observe_secrets(collection, runtime)?;
+            let facts = observed.facts().unwrap();
+            for (id, allowed, excluded, value) in [
+                (first, &former, &current, b"basil"),
+                (second, &current, &former, b"thyme"),
+            ] {
+                assert_eq!(observed.open(id, allowed)?, value);
+                assert!(observed.open(id, excluded).is_err());
+                assert_eq!(
+                    secrets::wrap_recipients(facts, id),
+                    [
+                        holder.verifying_key().to_bytes(),
+                        allowed.verifying_key().to_bytes()
+                    ]
+                    .into()
+                );
+            }
+            let commits = writer.store().snapshot()?.keyed_commits(root)?;
+            assert_eq!(commits.len(), 4);
+            assert!(commits
+                .iter()
+                .all(|c| Author::Keyed(c.public_key()) == writer.author()));
+            Ok(())
+        })
+    }
+
     #[test]
     fn protected_facade_releases_lease_and_never_retains_unlock_or_delivers_node_wrap() {
         use std::sync::{
