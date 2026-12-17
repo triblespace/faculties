@@ -948,38 +948,40 @@ impl LaunchConfig {
         }
     }
 
-    /// The absolute `faculties` binary: [`Self::faculties`] itself when
-    /// absolute, else the first executable of that name on [`Self::path`].
-    fn faculties_binary(&self) -> Result<PathBuf> {
+    fn executable(&self, program: &Path) -> Option<PathBuf> {
         use std::os::unix::fs::PermissionsExt as _;
         let executable = |path: &Path| {
             std::fs::metadata(path)
                 .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
                 .unwrap_or(false)
         };
+        if program.is_absolute() {
+            return executable(program).then(|| program.to_owned());
+        }
+        self.path
+            .split(':')
+            .filter(|dir| dir.starts_with('/'))
+            .map(|dir| Path::new(dir).join(program))
+            .find(|candidate| executable(candidate))
+    }
+
+    fn faculties_binary(&self) -> Result<PathBuf> {
+        if let Some(path) = self.executable(&self.faculties) {
+            return Ok(path);
+        }
         if self.faculties.is_absolute() {
-            if executable(&self.faculties) {
-                return Ok(self.faculties.clone());
-            }
             bail!(
                 "the faculties binary {} is not an executable file; a zooid would have no MCP \
                  tools. Nothing was started.",
                 self.faculties.display()
             );
         }
-        self.path
-            .split(':')
-            .filter(|dir| dir.starts_with('/'))
-            .map(|dir| Path::new(dir).join(&self.faculties))
-            .find(|candidate| executable(candidate))
-            .ok_or_else(|| {
-                anyhow!(
-                    "no executable {} on the zooid's PATH ({}); a zooid would have no MCP tools. \
+        Err(anyhow!(
+            "no executable {} on the zooid's PATH ({}); a zooid would have no MCP tools. \
                      Nothing was started.",
-                    self.faculties.display(),
-                    self.path
-                )
-            })
+            self.faculties.display(),
+            self.path
+        ))
     }
 
     /// An agy zooid's own home ([`super::agy::prepare_home`]).
@@ -4184,7 +4186,17 @@ impl Spawn {
                 },
             };
             // A next context's wake prefers its own writing, for the whole context.
-            let preferred_author = context.next_context.then_some(persona);
+            let returning = if !context.next_context && zooid.realising.is_some() {
+                self.observe(|facts, _| {
+                    Ok(exists!(pattern!(facts, [{ _?prior @
+                        metadata::tag: KIND_RUN, attrs::of: spawn, attrs::persona: persona,
+                        metadata::finished_at: _?end,
+                    }])))
+                })?
+            } else {
+                false
+            };
+            let preferred_author = (context.next_context || returning).then_some(persona);
             // A scheduled context exits after its reply. Ordinary Claude and agy
             // runs receive news between turns, as does Codex under a node.
             // Standalone Codex uses its single-turn exec path.
@@ -5503,6 +5515,43 @@ impl Spawn {
         }
     }
 
+    /// An addressed listener can wait for capacity because its work is a
+    /// durable Message. Never turn an unknown quota into a speculative run.
+    pub(super) fn demand_offer(&self, view: &SpawnView, head: Id) -> Result<Choice> {
+        let quota = crate::quota::operations::Quota::with_storage(self.storage.clone()).show()?;
+        let offers = self.launch.offers();
+        let excluded = view
+            .runs
+            .last()
+            .filter(|run| run.realises.contains(&head))
+            .and_then(|_| provider_error_rollover(view, view.runs.len() - 1))
+            .map(|(_, _, excluded)| excluded)
+            .unwrap_or_default();
+        let available: Vec<_> = offers
+            .into_iter()
+            .filter(|offer| {
+                let program = match offer.provider {
+                    Provider::Claude => &self.launch.claude,
+                    Provider::Codex => &self.launch.codex,
+                    Provider::Agy if self.launch.agy_token.as_ref().is_none_or(|p| p.is_file()) => {
+                        &self.launch.agy
+                    }
+                    _ => return false,
+                };
+                self.launch.executable(program).is_some()
+                    && offer_headroom(&quota, offer)
+                        .0
+                        .is_some_and(|left| left > 0.0)
+            })
+            .collect();
+        if excluded.is_empty() {
+            if let Ok(choice) = choose_provider(&quota, &available) {
+                return Ok(choice);
+            }
+        }
+        choose_fallback_provider(&quota, &available, &excluded)
+    }
+
     /// `zooid next-context`, the waiter's work: once `name`'s unit is gone
     /// (waiting at most `wait`, reading it every `poll`), start its next context
     /// after `after` if that context is still due one ([`next_context_due`]),
@@ -6479,7 +6528,7 @@ impl Spawn {
     /// unlinked). Launch holds it from the persona check until the run
     /// record is published; settlement from reading the zooid's newer runs
     /// until the retire is decided. A launch on another host is not covered.
-    fn zooid_lock(&self, name: &str) -> Result<std::fs::File> {
+    pub(super) fn zooid_lock(&self, name: &str) -> Result<std::fs::File> {
         std::fs::create_dir_all(&self.launch.state_dir)
             .with_context(|| format!("create {}", self.launch.state_dir.display()))?;
         let path = self.launch.file(name, "lock");
@@ -7812,19 +7861,30 @@ pub(super) fn observe_scope<T>(
 ) -> Result<T> {
     storage.with_store(|pile, signer, runtime| {
         let source = storage.open_collection_read(pile, scope, signer.verifying_key(), runtime)?;
-        let succinct = pile.attach(source, simple_to_succinct())?;
-        let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
-        runtime
-            .block_on(async {
-                crate::storage::tolerate_own_lag(pile.maintain_attached(succinct, signer).await)?;
-                crate::storage::tolerate_own_lag(pile.maintain_attached(rank9, signer).await)
-            })
-            .with_context(|| format!("maintain {label} fact collection"))?;
-        let snapshot = AcquiringReader::new(pile.snapshot()?, Arc::clone(runtime));
-        let facts = crate::storage::acquire_facts(&snapshot, rank9)
-            .with_context(|| format!("read {label} Rank9 collection"))?;
+        let (snapshot, facts) = scope_facts(pile, signer, runtime, source, label)?;
         read(&facts, &snapshot, source.handle())
     })
+}
+
+pub(super) fn scope_facts(
+    pile: &mut crate::storage::FacultyStore,
+    signer: &ed25519_dalek::SigningKey,
+    runtime: &Arc<tokio::runtime::Runtime>,
+    source: triblespace::core::collection::Collection<blobencodings::SimpleArchive>,
+    label: &str,
+) -> Result<(AcquiringReader<FacultySnapshot>, FactArchive)> {
+    let succinct = pile.attach(source, simple_to_succinct())?;
+    let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
+    runtime
+        .block_on(async {
+            crate::storage::tolerate_own_lag(pile.maintain_attached(succinct, signer).await)?;
+            crate::storage::tolerate_own_lag(pile.maintain_attached(rank9, signer).await)
+        })
+        .with_context(|| format!("maintain {label} fact collection"))?;
+    let snapshot = AcquiringReader::new(pile.snapshot()?, Arc::clone(runtime));
+    let facts = crate::storage::acquire_facts(&snapshot, rank9)
+        .with_context(|| format!("read {label} Rank9 collection"))?;
+    Ok((snapshot, facts))
 }
 
 /// [`observe_scope`] over what is here, for a view a person
@@ -8861,6 +8921,12 @@ pub fn next_context_due_with_cause(
     } else if let Some(Ok(())) = limit {
         NextContextCause::LimitReached
     } else if let Some((failed_provider, reason, excluded)) = provider_error_rollover(view, at) {
+        // A demand listener has a durable Message. Only an unpresented event
+        // can submit its recovery slot. Next would bypass that limit, and
+        // could repeat a refused provider switch on every placement pass.
+        if matches!(view.declared.heads.as_slice(), [head] if head.addressed_only) {
+            return Err("addressed work resumes through its pending demand".to_owned());
+        }
         // Every eligible provider failed with no account named, so no login
         // of any of them is left; a chain that failed on named accounts is
         // decided at launch, against this host's offers.

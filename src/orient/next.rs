@@ -259,6 +259,7 @@ impl Next {
                     Ok(())
                 };
                 runtime.block_on(observe_wait(
+                    false,
                     storage, &mut store, &signer, &crate::habits::ConditionPlace::of(storage), Some(&self.persona),
                     &self.options, self.orient.health_max_age, self.orient.service_events_collection,
                     false, self.control.deadline(), &mut Out::new(&mut emit), None,

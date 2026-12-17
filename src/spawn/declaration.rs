@@ -43,7 +43,7 @@ use crate::relations::Relations;
 use crate::schemas::archive::archive as archive_attrs;
 use crate::schemas::spawn::{
     spawn as attrs, DEFAULT_SCOPE_ID, KIND_DECLARATION, KIND_OCCURRENCE, KIND_RUN, KIND_SPAWN,
-    PLACE_ANY_HOST, PLACE_AT_REST, TAG_DESPAWN, TAG_SCHEDULED,
+    PLACE_ANY_HOST, PLACE_AT_REST, TAG_ADDRESSED_ONLY, TAG_DESPAWN, TAG_SCHEDULED,
 };
 use crate::storage::{FactArchive, Storage};
 use std::path::PathBuf;
@@ -121,6 +121,7 @@ pub fn declaration_fragment(declaration: &DeclarationFacts) -> (Fragment, Id) {
     let handle = |text: &Option<String>| text.as_deref().map(super::text_handle);
     let core = entity! { _ @
         metadata::tag: KIND_DECLARATION,
+        metadata::tag?: launch.addressed_only.then_some(TAG_ADDRESSED_ONLY),
         metadata::tag?: launch.scheduled.then_some(TAG_SCHEDULED),
         attrs::zooid: declaration.zooid,
         attrs::host?: declaration.place.host(),
@@ -240,6 +241,7 @@ pub struct Declaration {
     pub effort: Vec<String>,
     pub relative_workdir: Vec<String>,
     pub scheduled: bool,
+    pub addressed_only: bool,
     /// The cover share and context window it asks for (from 2026-12-12;
     /// older declarations ask none).
     pub cover_percent: Vec<f64>,
@@ -303,6 +305,7 @@ impl Declaration {
             && self.effort == one(&launch.effort)
             && self.relative_workdir == one(&launch.relative_workdir)
             && self.scheduled == launch.scheduled
+            && self.addressed_only == launch.addressed_only
             && self
                 .cover_percent
                 .iter()
@@ -351,6 +354,7 @@ impl Declaration {
         };
         Ok(LaunchWish {
             scheduled: self.scheduled,
+            addressed_only: self.addressed_only,
             provider: one("providers", &self.provider)?
                 .map(|name| Provider::parse(&name))
                 .transpose()?,
@@ -379,7 +383,7 @@ impl Declaration {
 }
 
 pub(super) fn declaration_view<R: BlobStoreGet + ?Sized>(
-    facts: &FactArchive,
+    facts: &impl TriblePattern,
     reader: &R,
     id: Id,
 ) -> Declaration {
@@ -390,6 +394,7 @@ pub(super) fn declaration_view<R: BlobStoreGet + ?Sized>(
             .collect()
     };
     Declaration {
+        addressed_only: exists!(pattern!(facts, [{ id @ metadata::tag: TAG_ADDRESSED_ONLY }])),
         scheduled: exists!(pattern!(facts, [{ id @ metadata::tag: TAG_SCHEDULED }])),
         id,
         zooid: find!(id_: Id, pattern!(facts, [{ id @ attrs::zooid: ?id_ }])).collect(),
@@ -445,7 +450,7 @@ pub struct Declared {
 }
 
 pub(super) fn declared_view<R: BlobStoreGet + ?Sized>(
-    facts: &FactArchive,
+    facts: &impl TriblePattern,
     reader: &R,
     zooid: Id,
 ) -> Declared {
@@ -985,6 +990,7 @@ impl DeclareWish {
 pub struct LaunchWish {
     /// A hosted context returns after one turn and leaves the declaration standing.
     pub scheduled: bool,
+    pub addressed_only: bool,
     pub provider: Option<Provider>,
     pub effort: Option<String>,
     pub relative_workdir: Option<String>,
@@ -994,6 +1000,7 @@ impl LaunchWish {
     /// Asks nothing.
     pub fn is_empty(&self) -> bool {
         !self.scheduled
+            && !self.addressed_only
             && self.provider.is_none()
             && self.effort.is_none()
             && self.relative_workdir.is_none()
@@ -1008,6 +1015,7 @@ impl LaunchWish {
         };
         Ok(LaunchWish {
             scheduled: self.scheduled,
+            addressed_only: self.addressed_only,
             provider: self.provider,
             effort,
             relative_workdir: self
@@ -2037,6 +2045,12 @@ impl Spawn {
             (None, None, Some(name)) => Provider::parse(&name)?,
             (None, None, None) => Provider::Claude,
         };
+        let (provider, account) = if launch.addressed_only && provider == Provider::Auto {
+            let choice = self.demand_offer(&view, head.id)?;
+            (choice.provider, choice.account)
+        } else {
+            (provider, None)
+        };
         let mut declared_cover = head.cover()?;
         // A host overriding the declared provider needs its own capacity.
         // An explicit cover on this realisation still takes precedence.
@@ -2094,7 +2108,7 @@ impl Spawn {
                     first_only: request.first_only && occurrence.is_none(),
                     occurrence: occurrence.map(|o| o.id),
                     provider_switch: None,
-                    account: None,
+                    account,
                 },
             },
             goal,
@@ -2965,4 +2979,15 @@ mod tests {
             Ok(PlaceWish::At(Place::Host(host))) if host == f.host
         ));
     }
+}
+
+#[cfg(test)]
+thread_local! { static INTERRUPT_DEMAND: std::cell::Cell<bool> = const {std::cell::Cell::new(false)}; }
+#[cfg(test)]
+pub(crate) fn interrupt_next_demand() {
+    INTERRUPT_DEMAND.with(|s| s.set(true));
+}
+#[cfg(test)]
+pub(super) fn interrupt_demand_publication() -> bool {
+    INTERRUPT_DEMAND.with(|s| s.replace(false))
 }

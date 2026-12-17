@@ -246,6 +246,8 @@ pub const KIND_OCCURRENCE: Id = id_hex!("DBDECB78E00C485E6844851521CF5979");
 pub const KIND_DECLARATION: Id = id_hex!("A7F535F42DC69D7A690B4BD84C0525D9");
 /// A standing declaration whose hosted contexts end after one turn. In the declaration core.
 pub const TAG_SCHEDULED: Id = id_hex!("1E17DFC0A51CB8D0EEBB460E17C171BC");
+/// A rule-created listener whose claimed news is limited to addressed messages.
+pub const TAG_ADDRESSED_ONLY: Id = id_hex!("86E72061664019BFB4D0E9F6AE764EAB");
 /// Place of a declaration: any host. Minted 2026-11-24.
 pub const PLACE_ANY_HOST: Id = id_hex!("92D2A583D862BA9028E1E3141C12DC8B");
 /// Place of a declaration: none, the zooid rests. Minted 2026-11-24.
@@ -255,6 +257,9 @@ pub mod spawn {
     use super::*;
 
     attributes! {
+        /// The stable business event responsible for a demand message or its realised placement.
+        "E104A3B019B82D2261D263FC4ADBAA18" as demand_event: inlineencodings::GenId;
+
         /// The brief, verbatim: the spawn's identity core and its first
         /// prompt. On a brief revision ([`super::KIND_BRIEF`]), the brief it
         /// records, in its core. On a run, the brief that run started from

@@ -25,8 +25,8 @@ use crate::storage::Storage;
 const TOOLS: &[Tool] = &[
     Tool {
         name: "rules_idle_install",
-        description: "Activate the stored idle-doing rule for an existing zooid's exact standing declaration on this node. The interval is in seconds. Does not spawn or move the recipient.",
-        input_schema: r#"{"type":"object","properties":{"zooid":{"type":"string","pattern":"^[0-9a-fA-F]{32}$"},"declaration":{"type":"string","pattern":"^[0-9a-fA-F]{32}$"},"host":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"},"seconds":{"type":"integer","minimum":1}},"required":["zooid","declaration","host","seconds"],"additionalProperties":false}"#,
+        description: "Activate the idle rule with a fixed brief and its spawner, or keep an exact legacy placement.",
+        input_schema: r#"{"type":"object","properties":{"brief":{"type":"string","minLength":1},"spawner":{"type":"string","minLength":1},"zooid":{"type":"string","pattern":"^[0-9a-fA-F]{32}$"},"declaration":{"type":"string","pattern":"^[0-9a-fA-F]{32}$"},"host":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"},"seconds":{"type":"integer","minimum":1}},"required":["host","seconds"],"oneOf":[{"required":["brief","spawner"]},{"required":["zooid","declaration"]}],"additionalProperties":false}"#,
     },
     Tool {
         name: "rules_idle_list",
@@ -98,8 +98,10 @@ struct EmptyArguments {}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct IdleInstall {
-    zooid: String,
-    declaration: String,
+    brief: Option<String>,
+    spawner: Option<String>,
+    zooid: Option<String>,
+    declaration: Option<String>,
     host: String,
     seconds: u64,
 }
@@ -162,12 +164,36 @@ impl Faculty for Rules {
         match name {
             "rules_idle_install" => {
                 let args: IdleInstall = decode_arguments(arguments)?;
-                let zooid = parse_id("zooid", &args.zooid)?;
-                let declaration = parse_id("declaration", &args.declaration)?;
                 let host = crate::spawn::declaration::parse_host(&args.host)?;
-                super::idle::install(&self.storage, zooid, declaration, host, args.seconds)?;
+                match (args.brief, args.spawner, args.zooid, args.declaration) {
+                    (Some(brief), Some(spawner), None, None) => super::idle::install_brief(
+                        &self.storage,
+                        &brief,
+                        &spawner,
+                        host,
+                        args.seconds,
+                    )?,
+                    (None, None, Some(zooid), Some(declaration)) => {
+                        let zooid = parse_id("zooid", &zooid)?;
+                        let declaration = parse_id("declaration", &declaration)?;
+                        super::idle::install(
+                            &self.storage,
+                            zooid,
+                            declaration,
+                            host,
+                            args.seconds,
+                        )?;
+                        return output.line(format!(
+                            "Idle rule active for {zooid:x} under {declaration:x} after {} seconds",
+                            args.seconds
+                        ));
+                    }
+                    _ => {
+                        anyhow::bail!("choose brief and spawner, or a legacy zooid and declaration")
+                    }
+                }
                 output.line(format!(
-                    "Idle rule active for {zooid:x} under {declaration:x} after {} seconds",
+                    "Idle rule active for the fixed brief after {} seconds",
                     args.seconds
                 ))
             }

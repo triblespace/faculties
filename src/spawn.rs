@@ -21,6 +21,7 @@ pub mod colony;
 pub mod continuation;
 pub mod cover;
 pub mod declaration;
+mod demand;
 pub mod drive_task;
 pub mod handoff;
 mod hosted;
