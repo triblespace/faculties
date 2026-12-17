@@ -244,6 +244,8 @@ pub const KIND_OCCURRENCE: Id = id_hex!("DBDECB78E00C485E6844851521CF5979");
 /// Minted with `trible genid` on 2026-11-24:
 /// `A7F535F42DC69D7A690B4BD84C0525D9`.
 pub const KIND_DECLARATION: Id = id_hex!("A7F535F42DC69D7A690B4BD84C0525D9");
+/// A standing declaration whose hosted contexts end after one turn. In the declaration core.
+pub const TAG_SCHEDULED: Id = id_hex!("1E17DFC0A51CB8D0EEBB460E17C171BC");
 /// Place of a declaration: any host. Minted 2026-11-24.
 pub const PLACE_ANY_HOST: Id = id_hex!("92D2A583D862BA9028E1E3141C12DC8B");
 /// Place of a declaration: none, the zooid rests. Minted 2026-11-24.

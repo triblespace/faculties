@@ -109,6 +109,9 @@ enum Command {
         /// else claude).
         #[arg(long)]
         provider: Option<String>,
+        /// Return after one turn and keep the declaration available for its next slot.
+        #[arg(long)]
+        scheduled: bool,
         /// The effort its contexts ask for, on the declaration.
         #[arg(long)]
         effort: Option<String>,
@@ -990,6 +993,7 @@ pub fn run() -> Result<()> {
                 provider,
                 effort,
                 relative_workdir,
+                scheduled,
                 cover,
                 window,
                 slot,
@@ -1009,6 +1013,7 @@ pub fn run() -> Result<()> {
                         model_label,
                         reason: why,
                         launch: super::LaunchWish {
+                            scheduled,
                             provider: provider.as_deref().map(Provider::parse).transpose()?,
                             effort,
                             relative_workdir,

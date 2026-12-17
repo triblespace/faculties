@@ -592,6 +592,31 @@ pub fn preamble(
     text
 }
 
+/// The one-turn host closes the run after the reply. The standing declaration
+/// carries forward to the next occurrence.
+fn scheduled_preamble(
+    name: &str,
+    spawner: &str,
+    by_files: bool,
+    previous: Option<&PreviousContext>,
+) -> String {
+    let wake = if by_files {
+        "Read the complete wake from the files listed under # Wake before beginning."
+    } else {
+        "Your wake is above."
+    };
+    let mut text = format!(
+        "You are {name}, the zooid scheduled by {spawner}. {wake} You have the faculties MCP tools. \
+         Use {name} where a write takes a persona or sender. This run handles one scheduled turn. \
+         Your final reply ends the run and reaches {spawner}. Leave your declaration standing \
+         for the next occurrence. There is no news feed to wait on.\n"
+    );
+    if let Some(previous) = previous {
+        text.push_str(&previous_context_text(previous));
+    }
+    text
+}
+
 /// Why a next context switched providers after a provider-level error.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderSwitch {

@@ -591,6 +591,7 @@ fn here_and_this_hosts_key_declare_the_same_launch() {
         provider: Some(Provider::Claude),
         effort: Some("medium".to_owned()),
         relative_workdir: Some("scratch/./hn".to_owned()),
+        ..Default::default()
     };
     let here = spawn_at(
         &f.spawn,
@@ -791,6 +792,7 @@ fn a_new_declaration_with_no_prior_run_starts_on_another_host_in_its_own_layout(
         provider: Some(Provider::Codex),
         effort: Some("medium".to_owned()),
         relative_workdir: Some("scratch/hn-morning".to_owned()),
+        ..Default::default()
     };
     let spawned = spawn_at(
         &h.a.spawn,
@@ -1486,4 +1488,165 @@ fn a_faulty_read_after_the_write_still_fails_the_call() {
     });
     let error = h.b.spawn(&slot_request("occ-fault", "second")).unwrap_err();
     assert!(!is_pending(&error), "a fault is not a pend: {error:#}");
+}
+
+#[test]
+fn scheduled_hosted_turns_keep_the_declaration_and_attach_only_the_new_slot() -> Result<()> {
+    for provider in [Provider::Codex, Provider::Claude] {
+        let f = fixture();
+        let name = "scheduled-reader";
+        let wish = LaunchWish {
+            scheduled: true,
+            provider: Some(provider),
+            ..Default::default()
+        };
+        let placed = spawn_slot(&f.spawn, name, None, wish.clone());
+        let again = spawn_slot(&f.spawn, name, None, wish.clone());
+        assert!(again.declaring.already);
+        f.storage.close()?;
+
+        let storage = Storage::new(
+            f.storage.path().to_owned(),
+            f.storage.key_path().map(Path::to_owned),
+        );
+        let mut launch = f.spawn.launch.clone();
+        launch.parent_owned = true;
+        // The fake CLI reads the actual one-shot stdin and writes the report by
+        // the same route as the provider. No inbox event is supplied.
+        use std::os::unix::fs::PermissionsExt;
+        let fake = f.directory.path().join("bin/one-turn");
+        std::fs::write(
+            &fake,
+            r#"#!/bin/sh
+set -eu
+grep -q 'Leave your declaration standing' || exit 3
+case "$1" in
+  exec) shift; while [ "$1" != -o ]; do shift; done; printf 'scheduled reply' > "$2" ;;
+  -p) printf '%s\n' '{"type":"result","subtype":"success","result":"scheduled reply"}' ;;
+  *) exit 4 ;;
+esac
+"#,
+        )?;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))?;
+        launch.codex = fake.clone();
+        launch.claude = fake;
+        launch.hosted_mcp = Some(HostedMcp {
+            program: f.directory.path().join("bin/faculties"),
+            credential_dir: f.directory.path().join("hosted-mcp"),
+            url: "http://127.0.0.1:41234/".to_owned(),
+        });
+        let owner = Spawn::new(storage, launch)
+            .with_launcher(f.launcher.clone())
+            .with_renderer(Arc::new(StubRenderer::default()));
+        let view = owner.show(name)?;
+        assert_eq!(view.declared.heads[0].launch()?, wish);
+        let mut request = realising(name, None, Some(f.directory.path().join("lane")));
+        request.first_only = true;
+        request.declaration = Some(placed.declaration());
+        let first = started(owner.realise(&request)?);
+        assert!(first.occurrence.is_none());
+        let child = first.child.as_ref().unwrap();
+        assert!(!child.fed);
+        let script = std::fs::read_to_string(&child.args[0])?;
+        assert!(script.contains("mcp-stdio --credential"), "{script}");
+        assert!(script.contains(&format!("{name}-{:x}.mcp-token", first.run)));
+        assert!(
+            !script.contains("app-server") && !script.contains("stream-json"),
+            "{script}"
+        );
+        let prompt = std::fs::read_to_string(owner.launch.file(name, "prompt"))?;
+        assert!(prompt.contains("Leave your declaration standing"));
+        let finish_turn = |run: &Launched| -> Result<()> {
+            let child = run.child.as_ref().unwrap();
+            let status = child.command()?.status()?;
+            assert!(status.success());
+            assert!(std::fs::read_to_string(&run.report)?.contains("scheduled reply"));
+            if provider == Provider::Claude {
+                claude_transcript(
+                    &f,
+                    &claude_session_in_script(&f, run).unwrap(),
+                    "scheduled reply",
+                );
+            }
+            let finished = owner.finish(
+                name,
+                run.run,
+                super::super::parent::ChildExit::from_status(status),
+            )?;
+            assert!(finished.next.is_none());
+            Ok(())
+        };
+        finish_turn(&first)?;
+        assert!(matches!(
+            refused(owner.realise(&request)?),
+            Refusal::AlreadyRealised { .. }
+        ));
+        let due = spawn_slot(&owner, name, Some("next"), wish);
+        assert_eq!(due.declaration(), placed.declaration());
+        let next = started(owner.realise(&request)?);
+        assert_eq!(next.occurrence, Some(due.submitted.unwrap().occurrence));
+        assert_ne!(next.run, first.run);
+        assert!(!next.child.as_ref().unwrap().fed);
+        finish_turn(&next)?;
+        assert!(matches!(
+            refused(owner.realise(&request)?),
+            Refusal::AlreadyRealised { .. }
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn scheduled_declaration_rejects_unsupported_provider_and_realisation_override() -> Result<()> {
+    let f = fixture();
+    let name = "scheduled-provider";
+    let ordinary = spawn_slot(&f.spawn, name, None, medium());
+    let request = |provider| SpawnRequest {
+        name: Some(name.into()),
+        brief: None,
+        place: PlaceWish::Here,
+        spawner: "agent-cc".into(),
+        declare: DeclareWish {
+            launch: LaunchWish {
+                scheduled: true,
+                provider: Some(provider),
+                ..medium()
+            },
+            ..Default::default()
+        },
+        occurrence: None,
+    };
+    for provider in [Provider::Agy, Provider::Local, Provider::Mistral] {
+        let error = f.spawn.spawn(&request(provider)).unwrap_err();
+        assert!(
+            error.to_string().contains("scheduled runs require"),
+            "{error}"
+        );
+    }
+    assert_eq!(
+        f.spawn.show(name)?.declared.heads[0].id,
+        ordinary.declaration()
+    );
+    let mut embedded = request(Provider::Claude);
+    embedded.declare.model_spec = Some(*genid());
+    assert!(f
+        .spawn
+        .spawn(&embedded)
+        .unwrap_err()
+        .to_string()
+        .contains("embedded model"));
+    let scheduled = f.spawn.spawn(&request(Provider::Auto))?;
+    assert_ne!(scheduled.declaration(), ordinary.declaration());
+    let mut launch = realising(name, None, Some(f.directory.path().join("lane")));
+    launch.provider = Some(Provider::Agy);
+    let error = f.spawn.realise(&launch).unwrap_err();
+    assert!(
+        error.to_string().contains("scheduled runs require"),
+        "{error}"
+    );
+    assert!(f.spawn.show(name)?.runs.is_empty());
+    let next = spawn_slot(&f.spawn, name, None, medium());
+    assert_ne!(next.declaration(), scheduled.declaration());
+    assert!(!f.spawn.show(name)?.declared.heads[0].scheduled);
+    Ok(())
 }

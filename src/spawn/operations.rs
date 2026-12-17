@@ -4028,19 +4028,19 @@ impl Spawn {
         // where it lives, then a context starts. The zooid's own facts go
         // first so its declaration is never about a zooid nobody can name,
         // and the declaration stands even if the start below fails.
-        let declaring = match &zooid.declare {
+        let (declaring, placement) = match &zooid.declare {
             Some(wish) => {
                 self.publish(spawn_fragment.clone())?;
                 let (place, host_label) =
                     self.resolve_place(super::declaration::PlaceWish::Here)?;
-                Some(self.declare_zooid(spawn, place, host_label, wish, spawner)?)
+                let declared = self.declare_zooid(spawn, place, host_label, wish, spawner)?;
+                let placement = (declared.declaration, wish.launch.scheduled);
+                (Some(declared), Some(placement))
             }
-            None => None,
+            None => (None, self.standing_here(spawn)?),
         };
-        let realises = match &declaring {
-            Some(declaring) => Some(declaring.declaration),
-            None => self.standing_here(spawn)?,
-        };
+        let realises = placement.map(|(id, _)| id);
+        let scheduled = placement.is_some_and(|(_, scheduled)| scheduled);
         if let Some(expected) = zooid.realising {
             if realises != Some(expected) {
                 let standing = self.standing_heads(spawn)?;
@@ -4055,6 +4055,12 @@ impl Spawn {
                     )));
                 }
             }
+        }
+        if scheduled && !matches!(provider, Provider::Codex | Provider::Claude) {
+            bail!(
+                "scheduled runs require claude or codex; resolved {}",
+                provider.name()
+            );
         }
         if let Some(occurrence) = zooid.occurrence {
             // Again under the lock: a realiser that read the occurrence
@@ -4179,15 +4185,12 @@ impl Spawn {
             };
             // A next context's wake prefers its own writing, for the whole context.
             let preferred_author = context.next_context.then_some(persona);
-            // Every agy and every Claude zooid is fed: it hears colony news
-            // between its turns, and its context's end is watched, so it can
-            // go on past it. Node-parented Codex uses app-server and claimed
-            // rollout-verified delivery; standalone Codex retains its one-shot
-            // exec contract. A node that parents the run holds its input and
-            // settles through handoff's provider-matched evidence; otherwise
-            // the run's own feeder writes it.
-            let fed = matches!(provider, Provider::Agy | Provider::Claude)
-                || (provider == Provider::Codex && launch.parent_owned);
+            // A scheduled context exits after its reply. Ordinary Claude and agy
+            // runs receive news between turns, as does Codex under a node.
+            // Standalone Codex uses its single-turn exec path.
+            let fed = !scheduled
+                && (matches!(provider, Provider::Agy | Provider::Claude)
+                    || (provider == Provider::Codex && launch.parent_owned));
             // A fed Claude's feeder is told whose events it writes, and
             // where its context ends.
             let feed_args = if provider == Provider::Codex {
@@ -4228,14 +4231,21 @@ impl Spawn {
                 )?),
                 None => None,
             };
-            let preamble = super::preamble(
-                &name,
-                spawner_label,
-                provider == Provider::Local,
-                fed,
-                wake_by_files,
-                previous.as_ref(),
-            );
+            let preamble_for = |by_files| {
+                if scheduled {
+                    super::scheduled_preamble(&name, spawner_label, by_files, previous.as_ref())
+                } else {
+                    super::preamble(
+                        &name,
+                        spawner_label,
+                        provider == Provider::Local,
+                        fed,
+                        by_files,
+                        previous.as_ref(),
+                    )
+                }
+            };
+            let preamble = preamble_for(wake_by_files);
             let assemble = |wake: &str| super::assemble_prompt(wake, &preamble, &brief.text);
             // A local executor reads its own wake: its first input is the rest.
             let first_input = (provider == Provider::Local)
@@ -4282,14 +4292,7 @@ impl Spawn {
                         _ => false,
                     });
             let preamble = if wake_by_files && provider != Provider::Agy {
-                super::preamble(
-                    &name,
-                    spawner_label,
-                    provider == Provider::Local,
-                    fed,
-                    true,
-                    previous.as_ref(),
-                )
+                preamble_for(true)
             } else {
                 preamble
             };
@@ -4497,8 +4500,8 @@ impl Spawn {
                 Provider::Claude => {
                     std::fs::write(&mcp_config, claude_mcp_config(&script_path))
                         .with_context(|| format!("write {}", mcp_config.display()))?;
-                    // Every Claude zooid is fed and hears its news between
-                    // its turns: no inbox hooks hold up its turns.
+                    // News for fed runs arrives through the feeder. A scheduled
+                    // turn also needs no inbox hooks.
                     std::fs::write(&settings, "{}\n")
                         .with_context(|| format!("write {}", settings.display()))?;
                 }
