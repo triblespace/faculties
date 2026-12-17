@@ -111,6 +111,8 @@ enum Command {
         /// Print the declaration's source lines.
         #[arg(long)]
         source: bool,
+        #[command(flatten)]
+        filter: FilterArgs,
     },
     /// Post one declaration's exact catalogued source to a Discord channel,
     /// so a caller passes a reference and never the text. The bytes come from
@@ -355,8 +357,12 @@ fn execute_in(storage: &crate::storage::Storage, cli: Cli, out: &mut Out<'_>) ->
             };
             super::navigate::render::references(&code.references(&selection, &filter)?, limit, out)
         }
-        Command::Show { selector, source } => {
-            let detail = code.show(&selector, source)?;
+        Command::Show {
+            selector,
+            source,
+            filter,
+        } => {
+            let detail = code.show_at(&selector, source, &filter.into())?;
             render::detail(&detail, out)
         }
         Command::Share {
