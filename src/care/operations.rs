@@ -5,12 +5,10 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
-use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use anyhow::{bail, Context, Result};
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use triblespace::core::collection::{CollectionHandle, CollectionStoreExt};
+use triblespace::core::collection::CollectionHandle;
 use triblespace::core::metadata;
 use triblespace::core::repo::SnapshotSource;
 use triblespace::prelude::*;
@@ -25,7 +23,7 @@ use crate::schemas::care::{care as attrs, KIND_OBSERVATION, KIND_OBSERVATION_REC
 use crate::schemas::relations::DEFAULT_SCOPE_ID as RELATIONS_SCOPE_ID;
 use crate::secrets::record::{self, Delivery, OpenedRecord};
 use crate::secrets::resource::{self, DeliveryLimits, SecretTarget};
-use crate::storage::{AcquiringReader, FacultySnapshot, FacultyStore, Storage};
+use crate::storage::{AcquiringReader, Authored, FacultySnapshot, Storage};
 
 type Reader = AcquiringReader<FacultySnapshot>;
 
@@ -115,14 +113,22 @@ struct Opened {
 impl Opened {
     fn read(
         storage: &Storage,
-        pile: &mut FacultyStore,
-        signer: &SigningKey,
+        writer: &mut Authored<'_>,
         runtime: &Arc<tokio::runtime::Runtime>,
     ) -> Result<Self> {
-        let collection =
-            storage.open_secrets_collection(pile, signer.verifying_key(), runtime, false)?;
-        let snapshot =
-            crate::secrets::acquiring_snapshot(pile, collection, signer, runtime, false)?;
+        let node = writer.key().id();
+        let collection = storage.open_secrets_read_as(writer.store(), &node, runtime)?;
+        Self::read_from(storage, writer, collection, None, runtime)
+    }
+
+    fn read_from(
+        storage: &Storage,
+        writer: &mut Authored<'_>,
+        collection: crate::secrets::storage::SecretsCollection,
+        holder: Option<&SigningKey>,
+        runtime: &Arc<tokio::runtime::Runtime>,
+    ) -> Result<Self> {
+        let snapshot = writer.observe_secrets(collection, runtime)?;
         let reader = snapshot.store_snapshot().clone();
         let mut opened = Self {
             reader: reader.clone(),
@@ -136,8 +142,19 @@ impl Opened {
         let ids: BTreeSet<Id> = find!(id: Id,
             pattern!(public, [{ ?id @ metadata::tag: &KIND_OBSERVATION_RECORD }]))
         .collect();
+        if ids.is_empty() {
+            return Ok(opened);
+        }
+        let loaded_holder;
+        let holder = match holder {
+            Some(holder) => holder,
+            None => {
+                loaded_holder = storage.envelope_key_for(writer.key())?;
+                &loaded_holder
+            }
+        };
         for id in ids {
-            match record::open(reader.clone(), public, id, signer) {
+            match record::open(reader.clone(), public, id, holder) {
                 Ok(records) => {
                     for opened_record in records {
                         opened.facts.union(opened_record.facts().clone());
@@ -202,25 +219,37 @@ impl Care {
             .as_deref()
             .map(str::trim)
             .filter(|note| !note.is_empty());
-        self.storage.with_store(|pile, signer, runtime| {
-            let subject = resolve_subject(&self.storage, pile, signer, runtime, &input.subject)?;
+        self.storage.with_authored(|writer, runtime| {
+            let subject = resolve_subject(&self.storage, writer, runtime, &input.subject)?;
+            let holder = self.storage.envelope_key_for(writer.key())?;
+            let legacy = matches!(writer.key(), crate::storage::NodeKey::Legacy(_));
+            let collection = self.storage.open_secrets_collection(
+                writer.store(),
+                holder.verifying_key(),
+                runtime,
+                legacy,
+            )?;
+            if !legacy {
+                writer.preflight_write(collection.source(), runtime)?;
+            }
             let sealed_at = clock::point_now()?;
             let mut public = Fragment::empty();
-            let existing = Opened::read(&self.storage, pile, signer, runtime)?
-                .groups(subject, Some(kind))
-                .into_iter()
-                .next();
+            let existing =
+                Opened::read_from(&self.storage, writer, collection, Some(&holder), runtime)?
+                    .groups(subject, Some(kind))
+                    .into_iter()
+                    .next();
             let group = match existing {
                 Some(group) => group,
                 None => {
-                    let created = resource::create_signer_vault(signer, GROUP_LABEL, sealed_at)?;
+                    let created = resource::create_signer_vault(&holder, GROUP_LABEL, sealed_at)?;
                     public += created.fragment;
                     created.resource
                 }
             };
             let mut observation = None;
             let sealed = record::seal(
-                signer,
+                &holder,
                 RECORD_LABEL,
                 sealed_at,
                 Delivery::Vault(group),
@@ -265,23 +294,12 @@ impl Care {
             public += entity! { ExclusiveId::force_ref(&record) @
                 metadata::tag: &KIND_OBSERVATION_RECORD,
             };
-            let collection = self.storage.open_secrets_collection(
-                pile,
-                signer.verifying_key(),
-                runtime,
-                true,
-            )?;
-            pile.commit(collection.source(), signer, public)
+            writer
+                .commit(collection.source(), public)
                 .context("publish sealed care observation")?;
-            drop(
-                runtime
-                    .block_on(crate::storage::ensure_downstream(
-                        pile,
-                        collection.source(),
-                        signer,
-                    ))
-                    .context("Care observation committed, but ensuring its views failed")?,
-            );
+            writer
+                .ensure_downstream(collection.source())
+                .context("Care observation committed, but ensuring its views failed")?;
             Ok(Added {
                 observation: observation.expect("the builder ran"),
                 record,
@@ -300,9 +318,9 @@ impl Care {
             .map(|raw| select(KINDS, raw, "kind"))
             .transpose()?
             .map(|term| term.id);
-        let (subject, groups) = self.storage.with_store(|pile, signer, runtime| {
-            let subject = resolve_subject(&self.storage, pile, signer, runtime, subject)?;
-            let groups = Opened::read(&self.storage, pile, signer, runtime)?.groups(subject, kind);
+        let (subject, groups) = self.storage.with_authored(|writer, runtime| {
+            let subject = resolve_subject(&self.storage, writer, runtime, subject)?;
+            let groups = Opened::read(&self.storage, writer, runtime)?.groups(subject, kind);
             Ok((subject, groups))
         })?;
         if groups.is_empty() {
@@ -338,9 +356,9 @@ impl Care {
             .map(|raw| select(KINDS, raw, "kind"))
             .transpose()?
             .map(|term| term.id);
-        self.storage.with_store(|pile, signer, runtime| {
-            let subject = resolve_subject(&self.storage, pile, signer, runtime, subject)?;
-            let opened = Opened::read(&self.storage, pile, signer, runtime)?;
+        self.storage.with_authored(|writer, runtime| {
+            let subject = resolve_subject(&self.storage, writer, runtime, subject)?;
+            let opened = Opened::read(&self.storage, writer, runtime)?;
             let facts = &opened.facts;
             let vocabulary = super::vocabulary();
             let text = |handle: TextHandle| {
@@ -475,12 +493,11 @@ fn parse_recipient(raw: &str) -> Result<VerifyingKey> {
 
 fn resolve_subject(
     storage: &Storage,
-    pile: &mut FacultyStore,
-    signer: &SigningKey,
+    writer: &mut Authored<'_>,
     runtime: &Arc<tokio::runtime::Runtime>,
     selector: &str,
 ) -> Result<Id> {
-    let (snapshot, facts) = observe_relations(storage, pile, signer, runtime)?;
+    let (snapshot, facts) = observe_relations(storage, writer, runtime)?;
     match relations::resolve_person(&snapshot, &facts, selector, true)? {
         SelectorOutcome::Unique(id) => Ok(id),
         outcome => outcome.require_unique("person", selector),
@@ -493,23 +510,23 @@ fn resolve_subject(
 /// held in a foundation that is away would not be seen to make it ambiguous.
 fn observe_relations(
     storage: &Storage,
-    pile: &mut FacultyStore,
-    signer: &SigningKey,
+    writer: &mut Authored<'_>,
     runtime: &Arc<tokio::runtime::Runtime>,
 ) -> Result<(Reader, crate::storage::FactArchive)> {
+    let node = writer.key().id();
     let source =
-        storage.open_collection_read(pile, RELATIONS_SCOPE_ID, signer.verifying_key(), runtime)?;
-    let succinct = pile.attach(source, simple_to_succinct())?;
-    let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
-    {
-        let mut local = pile.store();
-        pollster::block_on(async {
-            crate::storage::tolerate_own_lag(local.maintain_attached(succinct, signer).await)?;
-            crate::storage::tolerate_own_lag(local.maintain_attached(rank9, signer).await)
-        })
+        storage.open_collection_read_as(writer.store(), RELATIONS_SCOPE_ID, &node, runtime)?;
+    let (succinct, rank9) = crate::storage::attach_fact_indexes(writer.store(), source)?;
+    writer
+        .maintain_attached(succinct, runtime)
         .context("maintain Relations fact collection")?;
-    }
-    let snapshot = pile.snapshot().context("freeze Relations snapshot")?;
+    writer
+        .maintain_attached(rank9, runtime)
+        .context("maintain Relations fact collection")?;
+    let snapshot = writer
+        .store()
+        .snapshot()
+        .context("freeze Relations snapshot")?;
     let snapshot = AcquiringReader::new(snapshot, Arc::clone(runtime));
     let facts = crate::storage::acquire_facts(&snapshot, rank9)
         .context("read Relations Rank9 collection")?;
@@ -660,5 +677,156 @@ mod tests {
             })
             .unwrap();
         assert!(care.grant(&other, "not-a-key", None).is_err());
+    }
+
+    #[test]
+    fn typed_and_switched_care_sign_observations_with_active_key_and_separate_delivery_key(
+    ) -> Result<()> {
+        use crate::storage::Author;
+        use triblespace::core::{
+            repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44, signing_key_file,
+        };
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("care.pile");
+        std::fs::File::create(&path)?;
+        let key = dir.path().join("self.key");
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let base = Storage::new(path.clone(), Some(key.clone()));
+        let (relations_root, secrets_root) = base.with_authored(|writer, _| {
+            let crate::storage::NodeKey::Keyed(node) = writer.key() else {
+                unreachable!();
+            };
+            let relations = Storage::register_keyed_private(
+                writer.store(),
+                RELATIONS_SCOPE_ID,
+                node.public_key(),
+            )?
+            .handle();
+            let secrets = Storage::register_keyed_private(
+                writer.store(),
+                crate::secrets::DEFAULT_SCOPE_ID,
+                node.public_key(),
+            )?
+            .handle();
+            Ok((relations, secrets))
+        })?;
+        let selected = base.with_collections(
+            [
+                (RELATIONS_SCOPE_ID, relations_root),
+                (crate::secrets::DEFAULT_SCOPE_ID, secrets_root),
+            ]
+            .into(),
+        );
+        let person = Relations::with_storage(selected.clone()).add(
+            ProfileInput {
+                label: "Care Subject".into(),
+                ..Default::default()
+            },
+            None,
+            &[],
+        )?;
+        let subject = format!("{:x}", person.person);
+        let care = Care::with_storage(selected.clone());
+        let empty = care.table(&subject, None, None)?;
+        assert!(empty.rows.is_empty());
+        assert_eq!(empty.unreadable, 0);
+
+        let reading = |value: f64| AddInput {
+            subject: subject.clone(),
+            kind: "systolic".into(),
+            value,
+            unit: "mm[Hg]".into(),
+            observed: "2026-10-30T21:29".into(),
+            reported: Some("2026-10-30T21:31".into()),
+            method: "measured-device".into(),
+            note: Some(format!("note {value}")),
+            ..Default::default()
+        };
+        let error = care
+            .add(&reading(120.0))
+            .err()
+            .context("unexpected care sealing without a delivery key")?;
+        assert!(error.to_string().contains("delivery key"), "{error:#}");
+        selected.with_authored(|writer, _| {
+            assert!(writer
+                .store()
+                .snapshot()?
+                .keyed_commits(secrets_root)?
+                .is_empty());
+            Ok(())
+        })?;
+
+        // Retain an Ed25519 delivery key beside the active ML-DSA-44 key: Care
+        // seals with the delivery holder and signs Secrets commits as the active
+        // ML-DSA-44 node.
+        let retired = key.with_file_name(signing_key_file::switch::RETIRED_NAME);
+        crate::storage::initialize_signer(&path, Some(&retired))?;
+        let switched = Storage::new(path.clone(), Some(key.clone())).with_collections(
+            [
+                (RELATIONS_SCOPE_ID, relations_root),
+                (crate::secrets::DEFAULT_SCOPE_ID, secrets_root),
+            ]
+            .into(),
+        );
+        let switched_care = Care::with_storage(switched.clone());
+        let first = switched_care.add(&reading(120.0))?;
+        let second = switched_care.add(&reading(118.0))?;
+        assert_eq!(first.group, second.group);
+
+        let reopened = Storage::new(path.clone(), Some(key)).with_collections(
+            [
+                (RELATIONS_SCOPE_ID, relations_root),
+                (crate::secrets::DEFAULT_SCOPE_ID, secrets_root),
+            ]
+            .into(),
+        );
+        let table = Care::with_storage(reopened.clone()).table(&subject, None, None)?;
+        assert_eq!(table.unreadable, 0);
+        assert_eq!(table.rows.len(), 2);
+        let notes: BTreeSet<_> = table
+            .rows
+            .iter()
+            .filter_map(|row| row.note.as_deref())
+            .collect();
+        assert_eq!(notes, BTreeSet::from(["note 120", "note 118"]));
+        reopened.with_authored(|writer, _| {
+            let commits = writer.store().snapshot()?.keyed_commits(secrets_root)?;
+            assert_eq!(commits.len(), 2);
+            assert!(commits
+                .iter()
+                .all(|commit| Author::Keyed(commit.public_key()) == writer.author()));
+            Ok(())
+        })?;
+
+        // Another ML-DSA-44 key (even with the same retained delivery key) lacks
+        // keyed WRITE on the Secrets root and must be refused without appending.
+        let other_dir = tempfile::tempdir()?;
+        let other_key = other_dir.path().join("self.key");
+        signing_key_file::init_typed(&other_key, SCHEME_ML_DSA_44)?;
+        std::fs::copy(
+            &retired,
+            other_key.with_file_name(signing_key_file::switch::RETIRED_NAME),
+        )?;
+        let outsider = Care::with_storage(
+            Storage::new(path, Some(other_key)).with_collections(
+                [
+                    (RELATIONS_SCOPE_ID, relations_root),
+                    (crate::secrets::DEFAULT_SCOPE_ID, secrets_root),
+                ]
+                .into(),
+            ),
+        );
+        assert!(outsider.add(&reading(115.0)).is_err());
+        reopened.with_authored(|writer, _| {
+            assert_eq!(
+                writer
+                    .store()
+                    .snapshot()?
+                    .keyed_commits(secrets_root)?
+                    .len(),
+                2
+            );
+            Ok(())
+        })
     }
 }
