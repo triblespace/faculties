@@ -594,6 +594,30 @@ impl Authored<'_> {
         Ok(())
     }
 
+    /// Before an external effect, check WRITE with the same evidence as
+    /// command publication. A legacy evidence fetch error must remain visible.
+    pub(crate) fn preflight_command(
+        &mut self,
+        collection: Collection<SimpleArchive>,
+        faculty: &str,
+        reader_hint: &str,
+        runtime: &std::sync::Arc<tokio::runtime::Runtime>,
+    ) -> Result<()> {
+        match self.key {
+            NodeKey::Legacy(signer) => {
+                crate::collection_names::require_command_write_admission_acquiring(
+                    self.store,
+                    collection,
+                    signer,
+                    faculty,
+                    reader_hint,
+                    runtime,
+                )
+            }
+            NodeKey::Keyed(_) => self.preflight_write(collection, runtime),
+        }
+    }
+
     /// Publish a command after checking WRITE on its exact destination.
     /// Legacy commands acquire missing evidence and name the reader in a
     /// refusal. Keyed commits already check WRITE immediately before append.
@@ -605,15 +629,8 @@ impl Authored<'_> {
         reader_hint: &str,
         runtime: &std::sync::Arc<tokio::runtime::Runtime>,
     ) -> Result<Commit> {
-        if let NodeKey::Legacy(signer) = self.key {
-            crate::collection_names::require_command_write_admission_acquiring(
-                self.store,
-                collection,
-                signer,
-                faculty,
-                reader_hint,
-                runtime,
-            )?;
+        if matches!(self.key, NodeKey::Legacy(_)) {
+            self.preflight_command(collection, faculty, reader_hint, runtime)?;
         }
         self.commit(collection, fragment)
     }

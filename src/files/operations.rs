@@ -316,28 +316,6 @@ fn with_files_access<T>(
     })
 }
 
-fn preflight_files_write(
-    writer: &mut Authored<'_>,
-    collection: Collection<SimpleArchive>,
-    runtime: &std::sync::Arc<tokio::runtime::Runtime>,
-) -> Result<()> {
-    match writer.key() {
-        // Keep the command's exact-byte admission check. A backend failure
-        // fetching legacy evidence must still reach the caller as an error.
-        NodeKey::Legacy(signer) => {
-            crate::collection_names::require_command_write_admission_acquiring(
-                writer.store(),
-                collection,
-                signer,
-                "Files",
-                "files",
-                runtime,
-            )
-        }
-        NodeKey::Keyed(_) => writer.preflight_write(collection, runtime),
-    }
-}
-
 fn ensure_files_after_commit(
     writer: &mut Authored<'_>,
     collection: Collection<SimpleArchive>,
@@ -2009,10 +1987,10 @@ impl Files {
 
     /// Prove that this process may publish to the selected Files collection,
     /// before an outbound side effect that must not be repeated (a paid image
-    /// generation). Nothing is written by the check itself.
+    /// generation). The check publishes no Files commit.
     pub fn preflight_write(&self) -> Result<()> {
         with_files_access(&self.storage, true, |writer, collection, runtime| {
-            preflight_files_write(writer, collection, runtime)
+            writer.preflight_command(collection, "Files", "files", runtime)
         })
     }
 
@@ -2031,7 +2009,7 @@ impl Files {
     pub fn publish(&self, fragment: Fragment) -> Result<Published> {
         let mut appended = None;
         let result = with_files_access(&self.storage, true, |writer, collection, runtime| {
-            preflight_files_write(writer, collection, runtime)?;
+            writer.preflight_command(collection, "Files", "files", runtime)?;
             #[cfg(test)]
             if publish_fault::take(publish_fault::Fault::BeforeCommit) {
                 anyhow::bail!("injected Files commit failure");

@@ -16,9 +16,11 @@ use anybytes::Bytes;
 use anyhow::{bail, Context, Result};
 use hifitime::Epoch;
 use std::path::PathBuf;
-use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
-use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
-use triblespace::core::collection::{CollectionSnapshotExt, CollectionStoreExt};
+#[cfg(test)]
+use triblespace::core::collection::succinctarchive_union::{raw_to_rank9, simple_to_succinct};
+use triblespace::core::collection::CollectionSnapshotExt;
+#[cfg(test)]
+use triblespace::core::collection::CollectionStoreExt;
 use triblespace::core::metadata;
 use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
 use triblespace::prelude::*;
@@ -375,53 +377,36 @@ struct BodyStorage<'a> {
 
 impl BodyStorage<'_> {
     fn verify_write_ready(&self) -> Result<()> {
-        self.storage.with_store(|store, signer, runtime| {
-            let collection = self.storage.open_collection_write(
-                store,
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let collection = self.storage.open_collection_write_as(
+                writer.store(),
                 DEFAULT_SCOPE_ID,
-                signer.verifying_key(),
+                &node,
                 runtime,
             )?;
-            crate::collection_names::require_command_write_admission_acquiring(
-                store,
-                collection,
-                signer,
-                "Body",
-                "body show",
-                runtime,
-            )?;
-            Ok(())
+            writer.preflight_command(collection, "Body", "body show", runtime)
         })
     }
 
     fn publish(&self, fragment: Fragment) -> Result<()> {
-        self.storage.with_store(|store, signer, runtime| {
-            let collection = self.storage.open_collection_write(
-                store,
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let collection = self.storage.open_collection_write_as(
+                writer.store(),
                 DEFAULT_SCOPE_ID,
-                signer.verifying_key(),
+                &node,
                 runtime,
             )?;
-            crate::collection_names::require_command_write_admission_acquiring(
-                store,
-                collection,
-                signer,
-                "Body",
-                "body show",
-                runtime,
-            )?;
-            let pile = store;
-            pile.commit(collection, signer, fragment)
+            writer
+                .commit_command(collection, fragment, "Body", "body show", runtime)
                 .context("publish native Body collection fragment")?;
             runtime
                 .block_on(async {
-                    let intents = super::intent_register_for_source(pile, collection)?;
-                    crate::storage::seed_attached(pile, intents, signer).await?;
-                    crate::storage::ensure_downstream(pile, collection, signer).await?;
-                    Ok::<_, anyhow::Error>(())
+                    let intents = super::intent_register_for_source(writer.store(), collection)?;
+                    writer.ensure_downstream_with(collection, intents).await
                 })
-                .context("Body facts were committed, but ensuring its derived views failed")?;
-            Ok(())
+                .context("Body facts were committed, but ensuring its derived views failed")
         })
     }
 
@@ -431,15 +416,13 @@ impl BodyStorage<'_> {
         &self,
         f: impl FnOnce(&FactArchive, &AcquiringReader<FacultySnapshot>) -> Result<T>,
     ) -> Result<Noted<T>> {
-        self.storage.with_store(|pile, signer, runtime| {
-            let source = self.storage.open_collection_read(
-                pile,
-                DEFAULT_SCOPE_ID,
-                signer.verifying_key(),
-                runtime,
-            )?;
-            let collection_succinct = pile.attach(source, simple_to_succinct())?;
-            let collection_rank9 = pile.attach(source, raw_to_rank9(collection_succinct))?;
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let pile = writer.store();
+            let source =
+                self.storage
+                    .open_collection_read_as(pile, DEFAULT_SCOPE_ID, &node, runtime)?;
+            let (_, collection_rank9) = crate::storage::attach_fact_indexes(pile, source)?;
             let store_snapshot = AcquiringReader::new(
                 pile.snapshot().context("freeze Body fact collection")?,
                 runtime.clone(),
@@ -462,15 +445,13 @@ impl BodyStorage<'_> {
         &self,
         f: impl FnOnce(&super::BodySnapshot<AcquiringReader<FacultySnapshot>>) -> Result<T>,
     ) -> Result<T> {
-        self.storage.with_store(|pile, signer, runtime| {
-            let source = self.storage.open_collection_read(
-                pile,
-                DEFAULT_SCOPE_ID,
-                signer.verifying_key(),
-                runtime,
-            )?;
-            let succinct = pile.attach(source, simple_to_succinct())?;
-            let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let pile = writer.store();
+            let source =
+                self.storage
+                    .open_collection_read_as(pile, DEFAULT_SCOPE_ID, &node, runtime)?;
+            let (_, rank9) = crate::storage::attach_fact_indexes(pile, source)?;
             let target = super::intent_register_for_source(pile, source)?;
             let store_snapshot = AcquiringReader::new(pile.snapshot()?, runtime.clone());
             let facts = crate::storage::acquire_facts(&store_snapshot, rank9)?;
@@ -502,6 +483,72 @@ mod projection_tests {
     use super::*;
     use crate::storage::{initialize_signer, load_signer, open_pile_strict_as};
     use triblespace::core::collection::lww_register::LwwIndex;
+
+    #[test]
+    fn typed_body_checks_motion_authority_and_reopens_capture_and_intent() -> Result<()> {
+        use crate::storage::{Author, KeyedWriteRefused};
+        use triblespace::core::{
+            repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44, signing_key_file,
+        };
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("body.pile");
+        std::fs::File::create(&path)?;
+        let key = dir.path().join("self.key");
+        let other = dir.path().join("other.key");
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        signing_key_file::init_typed(&other, SCHEME_ML_DSA_44)?;
+        let storage = Storage::shared_local(path.clone(), Some(key));
+        let root = storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            Ok(storage
+                .open_collection_write_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?
+                .handle())
+        })?;
+        let storage = storage.with_collections([(DEFAULT_SCOPE_ID, root)].into());
+        let body = Body::with_storage(storage.clone());
+        body.verify_write_ready()?;
+        let intent = body.set_intent("look at the thyme")?;
+        let capture = body.capture(&CaptureInput {
+            signal: Signal::Audio {
+                bytes: Bytes::from_source(b"thyme".to_vec()),
+                mime: "audio/wav".into(),
+            },
+            pose: "{}".into(),
+            note: None,
+        })?;
+        storage.close()?;
+
+        let denied = Body::with_storage(
+            Storage::new(path, Some(other)).with_collections([(DEFAULT_SCOPE_ID, root)].into()),
+        );
+        for error in [
+            denied.verify_write_ready().unwrap_err(),
+            denied.set_intent("elsewhere").unwrap_err(),
+        ] {
+            assert_eq!(
+                error
+                    .downcast_ref::<KeyedWriteRefused>()
+                    .context("expected WRITE refusal")?
+                    .collection,
+                root
+            );
+        }
+        assert_eq!(body.intent()?.unwrap().id, intent.id);
+        assert_eq!(body.list()?.value.len(), 1);
+        assert_eq!(
+            &body.get(&format!("{:x}", capture.id))?.value.bytes[..],
+            b"thyme"
+        );
+        storage.with_authored(|writer, _| {
+            let commits = writer.store().snapshot()?.keyed_commits(root)?;
+            assert_eq!(commits.len(), 2);
+            assert!(commits
+                .iter()
+                .all(|commit| Author::Keyed(commit.public_key()) == writer.author()));
+            Ok(())
+        })?;
+        storage.close()
+    }
 
     #[test]
     fn body_publication_reaches_facts_and_intent_for_a_preparing_read() {
