@@ -665,9 +665,22 @@ impl Feed {
             writer.preflight_write(source, runtime)?;
             let targets = lexical_targets(writer.store(), source)?;
             for target in targets {
-                writer
-                    .maintain_attached(target, runtime)
-                    .context("maintain a Feed BM25 cover")?;
+                match writer.key() {
+                    crate::storage::NodeKey::Legacy(signer) => {
+                        runtime
+                            .block_on(writer.store().maintain_attached(target, signer))
+                            .context("maintain a Feed BM25 cover")?;
+                    }
+                    crate::storage::NodeKey::Keyed(node) => {
+                        runtime
+                            .block_on(crate::storage::seed_attached_keyed(
+                                writer.store(),
+                                target,
+                                node.signer(),
+                            ))
+                            .context("maintain a Feed BM25 cover")?;
+                    }
+                }
             }
             let snapshot = writer.store().snapshot()?;
             let reader = AcquiringReader::new(snapshot, runtime.clone());

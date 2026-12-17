@@ -276,3 +276,19 @@ fn typed_feed_commits_ensures_indexes_and_reopens_without_legacy_key() -> Result
     })?;
     final_storage.close()
 }
+
+#[test]
+fn feed_index_propagates_unmappable_foundation_error() {
+    use crate::storage::residual_fixture::{malformed_in, storage};
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = storage(dir.path());
+    malformed_in(&storage, DEFAULT_SCOPE_ID);
+    let feed = Feed::new(storage.clone());
+    let err = feed.index().unwrap_err();
+    assert!(
+        format!("{err:#}").contains("maintain a Feed BM25 cover"),
+        "{err:#}"
+    );
+    storage.close().unwrap();
+}

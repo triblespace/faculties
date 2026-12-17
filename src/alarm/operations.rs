@@ -944,23 +944,16 @@ fn show_from(view: &View, alarm: Id) -> Result<ShowView> {
     })
 }
 
-/// The Rank9 view of `scope`, with this key's own commits carried into it.
+/// The Rank9 view of `scope`, attached without read-side upkeep.
 fn attach(
     storage: &Storage,
     writer: &mut Authored<'_>,
     runtime: &Arc<tokio::runtime::Runtime>,
     scope: Id,
-    what: &str,
 ) -> Result<triblespace::core::collection::Collection<Rank9AcceleratedSuccinctArchiveBlob>> {
     let node = writer.key().id();
     let source = storage.open_collection_read_as(writer.store(), scope, &node, runtime)?;
-    let (succinct, rank9) = crate::storage::attach_fact_indexes(writer.store(), source)?;
-    writer
-        .maintain_attached(succinct, runtime)
-        .with_context(|| format!("maintain {what} fact collection"))?;
-    writer
-        .maintain_attached(rank9, runtime)
-        .with_context(|| format!("maintain {what} fact collection"))?;
+    let (_, rank9) = crate::storage::attach_fact_indexes(writer.store(), source)?;
     Ok(rank9)
 }
 
@@ -978,19 +971,13 @@ pub(crate) fn observe(
     strict: bool,
     with_discord: bool,
 ) -> Result<View> {
-    let alarm = attach(storage, writer, runtime, DEFAULT_SCOPE_ID, "Alarm")?;
+    let alarm = attach(storage, writer, runtime, DEFAULT_SCOPE_ID)?;
     let discord = if with_discord {
-        Some(attach(
-            storage,
-            writer,
-            runtime,
-            DISCORD_SCOPE_ID,
-            "Discord",
-        )?)
+        Some(attach(storage, writer, runtime, DISCORD_SCOPE_ID)?)
     } else {
         None
     };
-    let relation = attach(storage, writer, runtime, RELATIONS_SCOPE_ID, "Relations")?;
+    let relation = attach(storage, writer, runtime, RELATIONS_SCOPE_ID)?;
     let reader = AcquiringReader::new(
         writer
             .store()
