@@ -345,6 +345,7 @@ impl Faculty for Spawn {
                 }
                 let (brief, name, spawner) = (args.brief, args.name, args.spawner);
                 let launch = super::LaunchWish {
+                    addressed_only: false,
                     scheduled: args.scheduled,
                     provider: provider(args.provider.as_deref())?,
                     effort: args.effort,

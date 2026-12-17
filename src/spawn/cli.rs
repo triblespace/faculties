@@ -1013,6 +1013,7 @@ pub fn run() -> Result<()> {
                         model_label,
                         reason: why,
                         launch: super::LaunchWish {
+                            addressed_only: false,
                             scheduled,
                             provider: provider.as_deref().map(Provider::parse).transpose()?,
                             effort,

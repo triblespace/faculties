@@ -20,6 +20,7 @@ pub use next::{Next, NextCompletion, NextKind, PendingNext, PreparedReport};
 
 #[derive(Clone, Debug)]
 pub struct Orient {
+    addressed_only: bool,
     storage: Storage,
     health_max_age: Duration,
     service_events_collection: Option<CollectionHandle>,
@@ -210,9 +211,30 @@ impl Orient {
     pub fn with_storage(storage: Storage) -> Self {
         Self {
             storage,
+            addressed_only: false,
             health_max_age: crate::schemas::swarm_health::DEFAULT_MAX_AGE,
             service_events_collection: None,
         }
+    }
+    /// Deliver only ordinary messages addressed to this recipient. Selection
+    /// occurs before presentation claims are prepared or recorded.
+    pub fn with_addressed_messages_only(mut self) -> Self {
+        self.addressed_only = true;
+        self
+    }
+    pub(crate) fn already_presented_in(
+        storage: &Storage,
+        store: &mut crate::storage::FacultyStore,
+        signer: &SigningKey,
+        runtime: &std::sync::Arc<tokio::runtime::Runtime>,
+        persona: Id,
+        event: Id,
+    ) -> Result<bool> {
+        let source = runtime.block_on(ReceiptSource::open(storage, store, signer))?;
+        runtime.block_on(source.maintain(store, signer))?;
+        let reader = crate::storage::AcquiringReader::new(store.snapshot()?, runtime.clone());
+        let facts = crate::storage::acquire_facts(&reader, source.rank9)?;
+        Ok(event_presented(&facts, persona, event))
     }
     /// Choose how long this reader treats the latest health observation as current.
     /// This does not change the report facts or the reporting daemon.
@@ -624,7 +646,8 @@ impl Orient {
                 let result = tokio::select! {
                     result = stop_fut => result.map(|()| OwnerExit::Stopped),
                     result = cmd_observe(
-                        storage, &mut store, &signer, &place, Some(persona), options,
+                        self.addressed_only,
+            storage, &mut store, &signer, &place, Some(persona), options,
                         self.health_max_age, self.service_events_collection, true, deadline, out,
                         claim,
                     ) => result.map(|()| OwnerExit::Deadline),
@@ -1347,6 +1370,7 @@ impl ReceiptObservation {
 }
 
 struct OrientSources {
+    addressed_only: bool,
     messages: OrientSource,
     mail: OrientSource,
     teams: OrientSource,
@@ -1412,6 +1436,7 @@ impl OrientSources {
                 }
             })?;
         Ok(Self {
+            addressed_only: false,
             messages,
             mail,
             teams,
@@ -1464,6 +1489,7 @@ struct OrientFacts {
 /// target collection and Rank9 query view; shared vocabulary never turns those
 /// authority boundaries into an accidental global fact union.
 struct OrientObservation {
+    addressed_only: bool,
     /// Resident payload reader for the selected observation.
     /// Exact acquisition may advance its blob residency without
     /// changing any selected fact view, support, or authorization boundary.
@@ -1515,6 +1541,7 @@ impl OrientObservation {
 
     fn query<'a>(&'a self, snapshot: &'a FacultySnapshot) -> OrientQuery<'a> {
         OrientQuery {
+            addressed_only: self.addressed_only,
             messages: self.facts.messages.view(),
             mail: self.facts.mail.view(),
             teams: self.facts.teams.view(),
@@ -1609,6 +1636,7 @@ fn observe_sources(
     let goals_status = trace_refresh_call("Goals status", "query", || status_index.query())
         .map_err(|error| anyhow!("prepare Goals status register query: {error}"))?;
     Ok(OrientObservation {
+        addressed_only: sources.addressed_only,
         snapshot,
         payloads: DependencyTracker::default(),
         facts: OrientFacts {
@@ -1676,6 +1704,7 @@ fn start_observation(
     sources
         .observations
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let addressed_only = sources.addressed_only;
     let fact_sources = [
         sources.messages,
         sources.mail,
@@ -1789,6 +1818,7 @@ fn start_observation(
             }
         }
         Ok(OrientObservation {
+            addressed_only,
             snapshot,
             payloads,
             facts,
@@ -1811,6 +1841,7 @@ async fn observe_current_sources_acquiring(
 /// Every source remains a separately admitted, maintained Succinct relation.
 /// Cross-source joins are explicit at the query site.
 struct OrientQuery<'a> {
+    addressed_only: bool,
     messages: &'a FactArchive,
     mail: &'a FactArchive,
     teams: &'a FactArchive,
@@ -4857,7 +4888,12 @@ fn load_attention_view(query: &OrientQuery<'_>, persona_id: Id) -> Result<Attent
         .into_iter()
         .collect();
     for row in unread_messages(query, persona_id)? {
-        view.insert(AttentionEvent::Message(row.id));
+        if !query.addressed_only || own_identities.contains(&row.to) {
+            view.insert(AttentionEvent::Message(row.id));
+        }
+    }
+    if query.addressed_only {
+        return Ok(view);
     }
     for wire in native_unread_mail(query, persona_id)?.into_keys() {
         view.insert(AttentionEvent::Mail(wire));
@@ -6649,6 +6685,7 @@ async fn cmd_wait(
     output: &mut Out<'_>,
 ) -> Result<()> {
     cmd_observe(
+        false,
         routing,
         pile,
         signer,
@@ -6669,6 +6706,7 @@ async fn cmd_wait(
 /// re-open the pile, re-arm already-due habits, or discard pending reads after
 /// a delivery. Successful output still precedes the existing receipt COMMIT.
 async fn cmd_observe(
+    addressed_only: bool,
     routing: &Storage,
     pile: &mut impl FacultyAccess,
     signer: &SigningKey,
@@ -6683,6 +6721,7 @@ async fn cmd_observe(
     claim: Option<&mut dyn FnMut(&PresentationClaim) -> Result<()>>,
 ) -> Result<()> {
     let outcome = observe_wait(
+        addressed_only,
         routing,
         pile,
         signer,
@@ -6708,6 +6747,7 @@ async fn cmd_observe(
 }
 
 async fn observe_wait(
+    addressed_only: bool,
     routing: &Storage,
     pile: &mut impl FacultyAccess,
     signer: &SigningKey,
@@ -6736,6 +6776,7 @@ async fn observe_wait(
         .await?
         .with_service_events(pile, signer, service_events_collection)
         .await?;
+    health.addressed_only = addressed_only;
     if continuous {
         // A continuous observer is a window's news path and beats for it; a
         // one-shot wait is not one.
@@ -6758,7 +6799,7 @@ async fn observe_wait(
         let mut pending_habits_seen: Option<HabitObservation> = None;
         let mut last_pending_sweep = Instant::now();
 
-        let sources = loop {
+        let mut sources = loop {
             routing.validate_workspace_at(pile, signer.verifying_key())?;
             let (fired, deadline) = health
                 .poll_in_claimed(
@@ -6787,9 +6828,10 @@ async fn observe_wait(
                     had_ready_frame: false,
                 }),
                 boundary = health::deadline(next_health_change) => { boundary?; }
-                sources = OrientSources::open(routing, pile, signer, options.habit_selection()) => break sources?,
+                sources = OrientSources::open(routing, pile, signer, if addressed_only { HabitSelection::None } else { options.habit_selection() }) => break sources?,
             }
         };
+        sources.addressed_only = addressed_only;
         #[cfg(test)]
         let sources = OrientSources {
             selection_hold: selection_hold.cloned(),
@@ -12314,6 +12356,7 @@ mod tests {
                 tokio::time::timeout(
                     Duration::from_secs(30),
                     cmd_observe(
+                        false,
                         &test_storage(),
                         &mut pile,
                         &fixture.signer,
@@ -12490,6 +12533,7 @@ mod tests {
             tokio::time::timeout(
                 Duration::from_secs(30),
                 cmd_observe(
+                    false,
                     &test_storage(),
                     &mut pile,
                     &fixture.signer,
@@ -13185,6 +13229,7 @@ mod tests {
                     habit_root: None,
                 };
                 runtime.block_on(observe_wait(
+                    false,
                     &storage,
                     &mut pile,
                     signer,

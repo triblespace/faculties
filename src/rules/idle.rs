@@ -3,6 +3,8 @@
 //! Each observed version supplies a candidate and its deadline. Old conclusions remain
 //! evidence; only a fresh match against the current subtree can cause a turn.
 
+use crate::schemas::archive::archive as author;
+use anybytes::View;
 use anyhow::{bail, ensure, Context, Result};
 use hifitime::Epoch;
 use triblespace::core::collection::{CollectionSnapshotExt, CollectionStoreExt, Cover};
@@ -22,9 +24,20 @@ use crate::spawn::{declaration::standing_on, HostKey, OccurrenceWish, Spawn};
 use crate::storage::{AcquiringReader, Storage};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum Recipient {
+    Pinned {
+        zooid: Id,
+        declaration: Id,
+    },
+    Brief {
+        brief: crate::spawn::TextHandle,
+        spawner: Id,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Activation {
-    zooid: Id,
-    declaration: Id,
+    recipient: Recipient,
     host: HostKey,
     seconds: u64,
 }
@@ -47,26 +60,27 @@ fn active(facts: &TribleSet) -> Result<Option<(Id, Activation, Epoch)>> {
     let Some(id) = reading(facts)? else {
         return Ok(None);
     };
-    let mut routes = find!((zooid: Id, declaration: Id, host: HostKey, seconds: u64, at: (Epoch, Epoch)),
-        pattern!(facts, [{ id @
-            environment::selects: IDLE_REVISION,
-            placement::zooid: ?zooid, placement::under: ?declaration,
-            placement::host: ?host, rules::idle_seconds: ?seconds,
-            metadata::created_at: ?at,
-        }])
-    );
-    let Some((zooid, declaration, host, seconds, (at, _))) = routes.next() else {
+    let mut configs = find!((host: HostKey, seconds: u64, at: (Epoch, Epoch)), pattern!(facts, [{ id @
+        environment::selects: IDLE_REVISION, placement::host: ?host, rules::idle_seconds: ?seconds,
+        metadata::created_at: ?at,
+    }]));
+    let Some((host, seconds, (at, _))) = configs.next() else {
         return Ok(None);
     };
     ensure!(
-        seconds > 0 && routes.next().is_none(),
+        seconds > 0 && configs.next().is_none(),
         "ambiguous or zero idle wake configuration"
     );
+    let mut recipients = find!((zooid: Id, declaration: Id), pattern!(facts, [{ id @ placement::zooid: ?zooid, placement::under: ?declaration }]))
+        .map(|(zooid,declaration)| Recipient::Pinned { zooid, declaration })
+        .chain(find!((brief: crate::spawn::TextHandle, spawner: Id), pattern!(facts, [{ id @ placement::brief: ?brief, author::author: ?spawner }]))
+        .map(|(brief,spawner)| Recipient::Brief { brief, spawner }));
+    let recipient = recipients.next().context("missing idle recipient")?;
+    ensure!(recipients.next().is_none(), "ambiguous idle recipient");
     Ok(Some((
         id,
         Activation {
-            zooid,
-            declaration,
+            recipient,
             host,
             seconds,
         },
@@ -108,18 +122,58 @@ pub fn install(
         standing_on(storage, zooid, declaration, host)?.is_some(),
         "idle recipient is not standing here under that declaration"
     );
+    install_config(
+        storage,
+        Activation {
+            recipient: Recipient::Pinned { zooid, declaration },
+            host,
+            seconds,
+        },
+        None,
+    )
+}
+
+/// Install a fixed instruction. Its original brief gives the recipient its identity.
+pub fn install_brief(
+    storage: &Storage,
+    brief: &str,
+    spawner: &str,
+    host: HostKey,
+    seconds: u64,
+) -> Result<()> {
+    ensure!(seconds > 0, "idle interval must be positive");
+    let (_, _, handle) = crate::spawn::spawn_core(brief)?;
+    let author = crate::relations::Relations::with_storage(storage.clone())
+        .person_state(spawner)?
+        .filter(|person| !person.retired)
+        .context("idle spawner must be an active Relations person")?
+        .person;
+    install_config(
+        storage,
+        Activation {
+            recipient: Recipient::Brief {
+                brief: handle,
+                spawner: author,
+            },
+            host,
+            seconds,
+        },
+        Some(brief),
+    )
+}
+
+fn install_config(storage: &Storage, config: Activation, brief_text: Option<&str>) -> Result<()> {
+    let Activation {
+        recipient,
+        host,
+        seconds,
+    } = config;
     storage.with_store(|store, signer, runtime| {
         let local: HostKey = signer.verifying_key().to_inline();
         ensure!(local == host, "install on the designated host");
         let root = storage.open_collection_write(store, RULES, signer.verifying_key(), runtime)?;
         let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
         let facts: TribleSet = reader.collection_acquiring(root)?.view()?;
-        let config = Activation {
-            zooid,
-            declaration,
-            host,
-            seconds,
-        };
         if active(&facts)?.is_some_and(|(_, installed, _)| installed == config) {
             return Ok(());
         }
@@ -132,13 +186,24 @@ pub fn install(
             );
         }
         let mut fragment = program()?;
+        let (zooid, declaration, brief, spawner) = match recipient {
+            Recipient::Pinned { zooid, declaration } => {
+                (Some(zooid), Some(declaration), None, None)
+            }
+            Recipient::Brief { brief, spawner } => (None, None, Some(brief), Some(spawner)),
+        };
+        if let Some(text) = brief_text {
+            fragment.put::<blobencodings::UTF8String, _>(text.to_owned());
+        }
         fragment += entity! {
             environment::reading_of: ENVIRONMENT_ANCHOR,
             environment::selects*: revisions,
             metadata::supersedes?: previous,
             metadata::created_at: crate::clock::point_now()?,
-            placement::zooid: zooid,
-            placement::under: declaration,
+            placement::zooid?: zooid,
+            placement::under?: declaration,
+            placement::brief?: brief,
+            author::author?: spawner,
             placement::host: host,
             rules::idle_seconds: seconds,
         };
@@ -196,6 +261,7 @@ type Frame = Cover<blobencodings::SimpleArchive>;
 #[derive(Default)]
 pub struct Observer {
     seen: Option<(Frame, Option<Frame>)>,
+    spawn_frame: Option<Frame>,
     // Revisit a durable request which predates a wall-clock rollback.
     recheck_at: Option<i128>,
     retry: Option<std::time::Instant>,
@@ -233,15 +299,22 @@ impl Observer {
             if matches!(same, Some((_, None))) {
                 return Ok(None);
             }
-            let mut goals_frame = || -> Result<Frame> {
-                let goals = storage.open_collection_read(store, GOALS, key, runtime)?;
+            let mut frame_for = |scope| -> Result<Frame> {
+                let goals = storage.open_collection_read(store, scope, key, runtime)?;
                 Ok(reader.collection_acquiring(goals)?.cover().clone())
             };
             let mut goals = None;
             if let Some((_, Some(old))) = same {
-                let current = goals_frame()?;
+                let current = frame_for(GOALS)?;
                 if *old == current && self.recheck_at.is_none_or(|at| nanos(now) < at) {
-                    return Ok(None);
+                    match &self.spawn_frame {
+                        None => return Ok(None),
+                        Some(previous) => {
+                            if &frame_for(crate::schemas::spawn::DEFAULT_SCOPE_ID)? == previous {
+                                return Ok(None);
+                            }
+                        }
+                    }
                 }
                 goals = Some(current);
             }
@@ -252,11 +325,32 @@ impl Observer {
             };
             let goals = match goals {
                 Some(frame) => frame,
-                None => goals_frame()?,
+                None => frame_for(GOALS)?,
             };
-            Ok(Some((frame, goals, facts, id, config, at)))
+            let brief_text = match config.recipient {
+                Recipient::Brief { brief, .. } => Some(
+                    reader
+                        .get::<View<str>, blobencodings::UTF8String>(brief)?
+                        .to_string(),
+                ),
+                _ => None,
+            };
+            let placement = if brief_text.is_some() {
+                let root = storage.open_collection_read(
+                    store,
+                    crate::schemas::spawn::DEFAULT_SCOPE_ID,
+                    key,
+                    runtime,
+                )?;
+                Some(reader.collection_acquiring(root)?.cover().clone())
+            } else {
+                None
+            };
+            Ok(Some((
+                frame, goals, facts, id, config, at, brief_text, placement,
+            )))
         })?;
-        let Some((frame, goals, facts, id, config, at)) = changed else {
+        let Some((frame, goals, facts, id, config, at, brief_text, placement)) = changed else {
             return Ok(());
         };
         let current = candidates(storage, config.seconds, at)?;
@@ -307,12 +401,26 @@ impl Observer {
             {
                 continue;
             }
-            let Some(standing) = standing_on(storage, config.zooid, config.declaration, host)?
-            else {
+            let Recipient::Pinned { zooid, declaration } = config.recipient else {
+                if let Recipient::Brief { spawner, .. } = config.recipient {
+                    send_quiet_demand(
+                        spawn,
+                        brief_text.as_deref().expect("loaded brief"),
+                        spawner,
+                        host,
+                        request,
+                        goal,
+                        crate::clock::point_now()?,
+                        &facts,
+                    )?;
+                }
+                continue;
+            };
+            let Some(standing) = standing_on(storage, zooid, declaration, host)? else {
                 break;
             };
             spawn.submit(
-                config.zooid,
+                zooid,
                 &standing,
                 &OccurrenceWish {
                     slot: format!("idle/{request:x}"),
@@ -324,8 +432,45 @@ impl Observer {
                 None,
             )?;
         }
+        self.spawn_frame = placement;
         self.seen = Some((frame, Some(goals)));
         self.recheck_at = recheck_at;
         Ok(())
     }
+}
+
+/// Reuse the previous rule's slot identity across installation revisions.
+/// Every submitted slot keeps its disposition, including failed attempts
+/// and siblings coalesced into a later turn. A fresh
+/// event can upgrade only the exact old placement for the same zooid.
+pub(crate) fn send_quiet_demand(
+    spawn: &Spawn,
+    brief: &str,
+    author: Id,
+    host: HostKey,
+    event: Id,
+    goal: Id,
+    at: crate::spawn::IntervalValue,
+    facts: &TribleSet,
+) -> Result<()> {
+    let (_, zooid, _) = crate::spawn::spawn_core(brief)?;
+    let legacy_slot = format!("idle/{event:x}");
+    let mut previous_policy = Vec::new();
+    for (prior, declaration) in find!((prior: Id, declaration: Id),pattern!(facts,[{_?cfg @
+        environment::selects: IDLE_REVISION, placement::host: host,
+        placement::zooid: ?prior, placement::under: ?declaration,
+    }])) {
+        if spawn
+            .occurrences(prior)?
+            .iter()
+            .any(|o| o.slot.contains(&legacy_slot) && o.under.contains(&declaration))
+        {
+            return Ok(());
+        }
+        if prior == zooid {
+            previous_policy.push(declaration);
+        }
+    }
+    let body = format!("Goal {goal:x} has been quiet. Read rules_idle_list to check its current state. Quiet event {event:x}.");
+    spawn.demand(brief, author, host, event, &body, at, &previous_policy)
 }

@@ -1650,3 +1650,221 @@ fn scheduled_declaration_rejects_unsupported_provider_and_realisation_override()
     assert!(!f.spawn.show(name)?.declared.heads[0].scheduled);
     Ok(())
 }
+
+#[test]
+fn idle_demand_replay_crash_rest_and_competing_placement() -> Result<()> {
+    use crate::message::{ListOptions, Message};
+    let f = fixture();
+    let host = f.spawn.local_host()?;
+    let author = f.spawn.active_persona("agent-cc")?;
+    let brief = "Check on work that has gone quiet.";
+    let (_, zooid, handle) = crate::spawn::spawn_core(brief)?;
+    let name = f.spawn.naming(zooid, handle, author, None)?.name;
+    let goal = *genid();
+    let event = *genid();
+    let send = |event| {
+        crate::rules::idle::send_quiet_demand(
+            &f.spawn,
+            brief,
+            author,
+            host,
+            event,
+            goal,
+            crate::clock::point_now()?,
+            &TribleSet::new(),
+        )
+    };
+    let messages = || Message::with_storage(f.storage.clone()).list(&ListOptions::new(&name));
+    crate::spawn::declaration::interrupt_next_demand();
+    assert!(send(event)
+        .unwrap_err()
+        .to_string()
+        .contains("interrupted after demand message"));
+    assert_eq!(messages()?.entries.len(), 1);
+    f.storage.close()?;
+    send(event)?;
+    let first = f.spawn.show(&name)?;
+    assert!(first.declared.heads[0].addressed_only);
+    assert_eq!(first.id, zooid);
+    let first_id = first.declared.heads[0].id;
+    let mut launch = realising(&name, None, Some(f.directory.path().join("lane")));
+    launch.provider = Some(Provider::Codex);
+    launch.first_only = true;
+    let run = started(f.spawn.realise(&launch)?);
+    let second = *genid();
+    send(second)?;
+    assert_eq!(f.spawn.show(&name)?.declared.heads[0].id, first_id);
+    assert!(f.spawn.occurrences(zooid)?.is_empty());
+    assert_eq!(messages()?.entries.len(), 2);
+    f.settle(&name, &run)?;
+    set_state(&f.launcher, "inactive");
+    send(second)?;
+    let pending = f.spawn.occurrences(zooid)?;
+    assert_eq!(pending.len(), 1);
+    let next = started(f.spawn.realise(&launch)?);
+    assert_eq!(next.occurrence, Some(pending[0].id));
+    f.settle(&name, &next)?;
+    set_state(&f.launcher, "inactive");
+    f.spawn.despawn(&crate::spawn::DespawnRequest {
+        name: name.clone(),
+        persona: "agent-cc".into(),
+        report: None,
+        reason: None,
+    })?;
+    send(event)?;
+    send(second)?;
+    assert_eq!(
+        f.spawn.show(&name)?.declared.heads[0].single_place()?,
+        Place::Rest
+    );
+    send(*genid())?;
+    let placed = f.spawn.show(&name)?;
+    assert_eq!(placed.id, zooid);
+    assert_eq!(placed.declared.heads[0].single_place()?, Place::Host(host));
+    assert_ne!(placed.declared.heads[0].id, first_id);
+    let other = crate::spawn::declaration::parse_host(&"37".repeat(32))?;
+    f.spawn.spawn(&SpawnRequest {
+        brief: None,
+        name: Some(name.clone()),
+        place: PlaceWish::At(Place::Host(other)),
+        declare: Default::default(),
+        spawner: "agent-cc".into(),
+        occurrence: None,
+    })?;
+    let count = messages()?.entries.len();
+    send(*genid())?;
+    assert_eq!(messages()?.entries.len(), count);
+    assert_eq!(
+        f.spawn.show(&name)?.declared.heads[0].single_place()?,
+        Place::Host(other)
+    );
+    Ok(())
+}
+
+#[test]
+fn idle_demand_old_realised_slot_survives_rule_migration() -> Result<()> {
+    let f = fixture();
+    let host = f.spawn.local_host()?;
+    let author = f.spawn.active_persona("agent-cc")?;
+    let event = *genid();
+    let slot = format!("idle/{event:x}");
+    let sibling = *genid();
+    let old = spawn_slot(
+        &f.spawn,
+        "old-reader",
+        Some(&format!("idle/{sibling:x}")),
+        medium(),
+    );
+    spawn_slot(&f.spawn, "old-reader", Some(&slot), medium());
+    let _run = started(f.spawn.realise(&realising(
+        "old-reader",
+        None,
+        Some(f.directory.path().join("lane")),
+    ))?);
+    let config = entity! { _ @
+        crate::schemas::spawn::spawn::zooid:old.zooid, crate::schemas::spawn::spawn::under:old.declaration(),
+        crate::schemas::spawn::spawn::host:host,
+        triblespace::core::reactive::collection::schema::selects:crate::schemas::rules::IDLE_REVISION,
+    };
+    let brief = "Check quiet goals.";
+    let (_, zooid, handle) = crate::spawn::spawn_core(brief)?;
+    let name = f.spawn.naming(zooid, handle, author, None)?.name;
+    let slots = f.spawn.occurrences(old.zooid)?;
+    assert!(matches!(
+        slots[0].disposition,
+        Disposition::Superseded { .. }
+    ));
+    assert!(matches!(slots[1].disposition, Disposition::Started { .. }));
+    for submitted in [sibling, event] {
+        crate::rules::idle::send_quiet_demand(
+            &f.spawn,
+            brief,
+            author,
+            host,
+            submitted,
+            *genid(),
+            crate::clock::point_now()?,
+            config.facts(),
+        )?;
+    }
+    assert_eq!(f.spawn.occurrences(old.zooid)?, slots);
+    assert!(f.spawn.show(&name).is_err());
+    Ok(())
+}
+
+#[test]
+fn idle_demand_reawakening_selects_own_equal_span_memory() -> Result<()> {
+    let renderer = StubRenderer::default();
+    let authors = renderer.authors.clone();
+    let budgets = renderer.calls.clone();
+    let f = fixture_rendering(renderer);
+    let host = f.spawn.local_host()?;
+    let author = f.spawn.active_persona("agent-cc")?;
+    let brief = "Check a quiet goal.";
+    let (_, zooid, handle) = crate::spawn::spawn_core(brief)?;
+    let name = f.spawn.naming(zooid, handle, author, None)?.name;
+    let goal = *genid();
+    let new_spell = || {
+        crate::rules::idle::send_quiet_demand(
+            &f.spawn,
+            brief,
+            author,
+            host,
+            *genid(),
+            goal,
+            crate::clock::point_now()?,
+            &TribleSet::new(),
+        )
+    };
+    new_spell()?;
+    let mut request = realising(&name, None, Some(f.directory.path().join("lane")));
+    request.provider = Some(Provider::Codex);
+    let first = started(f.spawn.realise(&request)?);
+    let first_budget = *budgets.lock().unwrap().last().unwrap();
+    assert_eq!(authors.lock().unwrap().last(), Some(&None));
+    let memories = crate::memory::Memory::with_storage(f.storage.clone());
+    let t = crate::clock::now()?;
+    memories.create_by(
+        "Quiet goal amber",
+        Some((t, t + hifitime::Duration::from_seconds(3.0))),
+        &[],
+        Some(&name),
+    )?;
+    memories.create_by(
+        "Quiet goal green",
+        Some((t, t + hifitime::Duration::from_seconds(3.0))),
+        &[],
+        Some("agent-cc"),
+    )?;
+    f.settle(&name, &first)?;
+    set_state(&f.launcher, "inactive");
+    f.spawn.despawn(&crate::spawn::DespawnRequest {
+        name: name.clone(),
+        persona: "agent-cc".into(),
+        reason: None,
+        report: None,
+    })?;
+    new_spell()?;
+    let later = started(f.spawn.realise(&request)?);
+    assert_eq!(later.persona, first.persona);
+    assert!(f
+        .spawn
+        .show(&name)?
+        .runs
+        .iter()
+        .all(|r| r.previous_context.is_empty()));
+    let preferred = *authors.lock().unwrap().last().unwrap();
+    let later_budget = *budgets.lock().unwrap().last().unwrap();
+    assert_eq!(preferred, Some(first.persona));
+    assert_eq!(later_budget, first_budget);
+    let cover = |preferred_author| {
+        memories.context(&crate::memory_cover::CoverOpts {
+            preferred_author,
+            ..crate::memory_cover::CoverOpts::plain(later_budget)
+        })
+    };
+    assert!(cover(preferred)?.text.contains("Quiet goal amber"));
+    assert!(!cover(preferred)?.text.contains("Quiet goal green"));
+    assert!(cover(Some(author))?.text.contains("Quiet goal green"));
+    Ok(())
+}
