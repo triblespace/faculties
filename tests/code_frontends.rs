@@ -230,3 +230,62 @@ fn history_uses_native_git_on_both_frontends() {
     assert!(cli_text.contains("src/lattice.rs"), "{cli_text}");
     assert!(cli_text.contains("fixture"), "{cli_text}");
 }
+
+#[test]
+fn show_recovers_the_selected_source_after_replacement() {
+    let fixture = Fixture::new();
+    let code = fixture.operations();
+    let name = "force_step_kernel";
+    let old = code.show(name, true).unwrap();
+    let scan = &old.provenance.scans[0];
+    let id = format!("{:x}", old.hit.item);
+    fs::write(
+        fixture.repo.join("src/lattice.rs"),
+        SOURCE.replace("    n\n", "    0\n"),
+    )
+    .unwrap();
+    code.ingest(
+        std::slice::from_ref(&fixture.repo),
+        &IngestOptions {
+            refs: vec!["main".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    fs::remove_dir_all(&fixture.repo).unwrap();
+    assert!(code
+        .show(name, true)
+        .unwrap()
+        .source
+        .unwrap()
+        .contains("    0"));
+    assert!(code.show(&id, true).is_err());
+    for selector in [name, id.as_str()] {
+        let cli_text = render_to_string(|out| {
+            cli::execute(
+                fixture.cli(&[
+                    "show",
+                    selector,
+                    "--source",
+                    "--repo",
+                    &scan.repo,
+                    "--at",
+                    &scan.commit,
+                ]),
+                out,
+            )
+        });
+        let args = serde_json::to_vec(&serde_json::json!({
+            "selector": selector, "source": true, "repo": scan.repo, "at": scan.commit,
+        }))
+        .unwrap();
+        let mcp_text = render_to_string(|out| {
+            fixture
+                .adapter()
+                .call("code_show", Bytes::from_source(args), out)
+        });
+        assert_eq!(cli_text, mcp_text);
+        assert!(cli_text.contains("    n\n"), "{cli_text}");
+        assert!(cli_text.contains(&id), "{cli_text}");
+    }
+}

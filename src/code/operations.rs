@@ -517,20 +517,35 @@ impl Code {
 
     /// Everything the catalogue holds about one item.
     pub fn show(&self, selector: &str, with_source: bool) -> Result<ItemDetail> {
-        self.with_operation(|code| code.show_scoped(selector, with_source))
+        self.show_at(selector, with_source, &Filter::default())
     }
 
-    fn show_scoped(&self, selector: &str, with_source: bool) -> Result<ItemDetail> {
+    /// Resolve and read the declaration in the same selected scans, even
+    /// after a later edit has removed its last current placement.
+    pub fn show_at(
+        &self,
+        selector: &str,
+        with_source: bool,
+        filter: &Filter,
+    ) -> Result<ItemDetail> {
+        self.with_operation(|code| code.show_scoped(selector, with_source, filter))
+    }
+
+    fn show_scoped(
+        &self,
+        selector: &str,
+        with_source: bool,
+        filter: &Filter,
+    ) -> Result<ItemDetail> {
         let observed = self.observe()?;
         let (facts, unread) = read_facts(&observed)?;
         let notes = read_notes(&unread, &[]);
         let reader = observed.snapshot();
         let mut texts = Texts::new(reader);
-        let filter = Filter::default();
-        let scans = select_scans(&facts, &mut texts, &filter)?;
+        let scans = select_scans(&facts, &mut texts, filter)?;
         let provenance = provenance(&facts, &mut texts, &scans, &notes)?;
 
-        let item = resolve_item(&facts, &mut texts, &scans, selector)
+        let item = resolve_item(&facts, &mut texts, &scans, selector, filter)
             .map_err(|error| crate::storage::with_unread_notes(error, &notes))?;
         // Placements of exactly this item, in every selected scan.
         let mut places = Vec::new();
@@ -539,6 +554,7 @@ impl Code {
                 places.push(hit(&facts, &mut texts, scan, located)?);
             }
         }
+        places.retain(|place| keeps(place, filter));
         sort_hits(&mut places);
         places.dedup_by(|left, right| left.location() == right.location());
 
@@ -1549,6 +1565,7 @@ fn resolve_item(
     texts: &mut Texts<'_>,
     scans: &[ScanSummary],
     selector: &str,
+    filter: &Filter,
 ) -> Result<Id> {
     let trimmed = selector.trim();
     if trimmed
@@ -1562,14 +1579,12 @@ fn resolve_item(
     }
     let handle = code::text_handle(trimmed);
     for scan in scans {
-        if let Some(located) = code::definitions_in_scan(facts, scan.id, handle)
-            .into_iter()
-            .next()
-        {
-            return Ok(located.item);
+        for located in code::definitions_in_scan(facts, scan.id, handle) {
+            if filter.kind.is_none() || keeps(&hit(facts, texts, scan, located)?, filter) {
+                return Ok(located.item);
+            }
         }
     }
-    let _ = texts;
     bail!("no catalogued item matches {selector:?}")
 }
 
