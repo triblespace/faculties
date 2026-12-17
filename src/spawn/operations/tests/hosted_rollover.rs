@@ -799,6 +799,33 @@ fn provider_error_rollover_filters_unrunnable_agy_notifies_once_and_recovers_on_
         1,
         "first refusal must notify once: {notices:?}"
     );
+    // Verify the committed Message stores the attrs::reason blob bytes (not a dangling handle).
+    let stored_reason = observe_scope(
+        &f.storage,
+        crate::schemas::message::DEFAULT_SCOPE_ID,
+        "read refusal reason",
+        |facts, reader, _| {
+            let handles: Vec<TextHandle> = find!(
+                (_msg: Id, reason: TextHandle),
+                pattern!(facts, [{ ?_msg @
+                    metadata::tag: crate::schemas::message::KIND_MESSAGE_ID,
+                    attrs::previous_life: first.run,
+                    attrs::reason: ?reason,
+                }])
+            )
+            .map(|(_, reason)| reason)
+            .collect();
+            assert_eq!(handles.len(), 1, "expected 1 refusal reason handle");
+            let text: View<str> = reader.get(handles[0])?;
+            Ok(text.as_ref().to_owned())
+        },
+    )
+    .unwrap();
+    assert!(
+        stored_reason.starts_with("no-eligible-fallback|"),
+        "{stored_reason}"
+    );
+    assert!(stored_reason.contains("agy (no login)"), "{stored_reason}");
 
     // Pass 2 (same ended run, unchanged blocker): still refuses, ZERO new notices.
     let err2 = format!("{:#}", next(&f, &first.name, first.run).unwrap_err());
@@ -903,4 +930,40 @@ fn provider_error_rollover_sends_one_new_notice_when_blocker_changes() {
     // Repeat with the new unchanged blocker -> stays at 2 notices.
     assert!(next(&f, &first.name, first.run).is_err());
     assert_eq!(told_otherwise(&f, &first.name).len(), 2);
+}
+
+#[test]
+fn provider_error_rollover_uses_existing_second_unnamed_codex_login_when_first_is_absent() {
+    use crate::schemas::quota::PROVIDER_CLAUDE;
+
+    let mut f = fixture();
+    let absent_first = f.directory.path().join("absent-codex-auth.json");
+    let unnamed_second = f.directory.path().join("unnamed-codex-auth.json");
+    std::fs::write(&unnamed_second, r#"{"tokens":{}}"#).unwrap();
+    assert_eq!(login_account(&unnamed_second), None);
+    f.spawn = f.relaunch(|launch| {
+        launch.codex_auth = vec![absent_first.clone(), unnamed_second.clone()];
+        launch.agy_token = Some(f.directory.path().join("absent-agy-token"));
+    });
+    record_fresh_quota(&f, PROVIDER_CLAUDE, 100.0);
+
+    let mut request = f.request("A Claude zooid rolling over to a second unnamed Codex login.");
+    request.provider = Provider::Claude;
+    let first = f.spawn.run(&request).unwrap();
+    let session = claude_session_in_script(&f, &first).unwrap();
+    claude_transcript(&f, &session, TEXT);
+    claude_result(&first, &session, "rate_limit", true);
+    set_unit(&f, "inactive");
+    settle_as(&f, &first, provider_failure()).unwrap();
+
+    let NextContext::Started(second) = next(&f, &first.name, first.run).unwrap() else {
+        panic!("rollover did not launch using the existing second unnamed codex login");
+    };
+    assert_eq!(second.provider, Provider::Codex);
+    let home =
+        crate::spawn::hosted::codex_home(&f.spawn.launch.state_dir, &second.name, second.run);
+    assert_eq!(
+        std::fs::read_link(home.join("auth.json")).unwrap(),
+        unnamed_second
+    );
 }

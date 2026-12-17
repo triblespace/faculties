@@ -577,10 +577,28 @@ pub fn prepare_home(
                     link_login(&unified_link, target, configured)?;
                 }
             }
-            if let Ok(meta) = std::fs::symlink_metadata(&session_link) {
-                if meta.file_type().is_symlink() {
+            if let Ok(meta) = std::fs::symlink_metadata(&unified_link) {
+                if meta.file_type().is_symlink() && !unified_link.exists() {
+                    std::fs::remove_file(&unified_link)
+                        .with_context(|| format!("remove dangling {}", unified_link.display()))?;
+                }
+            }
+            match std::fs::symlink_metadata(&session_link) {
+                Ok(meta)
+                    if meta.file_type().is_symlink()
+                        || (meta.file_type().is_file() && meta.len() == 0) =>
+                {
                     std::fs::remove_file(&session_link)
                         .with_context(|| format!("remove stale {}", session_link.display()))?;
+                }
+                Ok(_) => bail!(
+                    "{} exists and is not an empty session marker or link; spawn does not replace it",
+                    session_link.display()
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("inspect {}", session_link.display()))
                 }
             }
         }
@@ -2079,13 +2097,34 @@ mod tests {
         assert!(is_link_to(&home.join(TOKEN_FILE), &unified));
         assert_eq!(std::fs::read_to_string(&unified).unwrap(), v3);
 
-        // Switching host back to legacy-only removes the stale unified-session symlink.
+        // Switching host back to legacy-only after agy replaced the session marker
+        // with a 0-byte regular file removes both the marker and the dangling unified link.
+        let staged_session = home.join(UNIFIED_SESSION_FILE).with_extension("tmp");
+        std::fs::write(&staged_session, "").unwrap();
+        std::fs::rename(&staged_session, home.join(UNIFIED_SESSION_FILE)).unwrap();
+        assert!(std::fs::symlink_metadata(home.join(UNIFIED_SESSION_FILE))
+            .unwrap()
+            .file_type()
+            .is_file());
         std::fs::remove_file(&unified).unwrap();
         std::fs::remove_file(&session).unwrap();
         std::fs::write(&legacy, &v3).unwrap();
         prepare_home(&home, &real, Some(&legacy), "", "").unwrap();
         assert!(is_link_to(&home.join(TOKEN_FILE), &legacy));
         assert!(std::fs::symlink_metadata(home.join(UNIFIED_SESSION_FILE)).is_err());
+        assert!(std::fs::symlink_metadata(home.join(UNIFIED_TOKEN_FILE)).is_err());
+
+        // An unexpected non-empty file at the session marker path is refused and left intact.
+        std::fs::write(home.join(UNIFIED_SESSION_FILE), "unexpected").unwrap();
+        let err = prepare_home(&home, &real, Some(&legacy), "", "").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("not an empty session marker"),
+            "{err:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(UNIFIED_SESSION_FILE)).unwrap(),
+            "unexpected"
+        );
     }
 
     #[test]

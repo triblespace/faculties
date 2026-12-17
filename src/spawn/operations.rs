@@ -3940,7 +3940,7 @@ impl Spawn {
                     let short = &account[..account.len().min(8)];
                     let local: Vec<Offer> = self
                         .launch
-                        .offers()
+                        .runnable_offers()
                         .into_iter()
                         .filter(|offer| offer.provider == Provider::Codex)
                         .collect();
@@ -3962,11 +3962,31 @@ impl Spawn {
                                  login here has known headroom ({error:#}), so it runs on the \
                                  default login"
                             ));
-                            None
+                            self.launch
+                                .codex_auth
+                                .iter()
+                                .find(|login| login.is_file())
+                                .cloned()
                         }
                     }
                 }
             },
+            None if provider == Provider::Codex => {
+                if zooid.provider_switch.is_some() {
+                    self.launch
+                        .codex_auth
+                        .iter()
+                        .find(|login| login.is_file() && login_account(login).is_none())
+                        .or_else(|| self.launch.codex_auth.iter().find(|login| login.is_file()))
+                        .cloned()
+                } else {
+                    self.launch
+                        .codex_auth
+                        .iter()
+                        .find(|login| login.is_file())
+                        .cloned()
+                }
+            }
             None => None,
         };
         let launch = match login {
@@ -5859,10 +5879,12 @@ impl Spawn {
                 text,
                 crate::clock::point_now()?,
             );
+            let reason_handle =
+                fragment.put::<blobencodings::UTF8String, _>(blocker_key.to_owned());
             fragment += entity! { ExclusiveId::force_ref(&message_id) @
                 attrs::previous_life: after,
                 attrs::host: host,
-                attrs::reason: blocker_handle,
+                attrs::reason: reason_handle,
             };
             fragment.describe_with(entity! { metadata::description: "local message" });
             store.commit(msg_root, signer, fragment)?;
