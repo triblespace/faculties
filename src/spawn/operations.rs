@@ -3922,19 +3922,27 @@ impl Spawn {
         // host's default; an account with no login here runs on the default.
         let chosen_launch;
         let mut provider_reason = provider_reason;
-        let login_for = |account: &str| {
-            self.launch
+        let login_for_offer = |account: Option<&str>| match account {
+            Some(account) => self
+                .launch
                 .codex_auth
                 .iter()
-                .find(|login| login_account(login).as_deref() == Some(account))
-                .cloned()
+                .find(|login| login.is_file() && login_account(login).as_deref() == Some(account))
+                .cloned(),
+            None => self
+                .launch
+                .codex_auth
+                .iter()
+                .find(|login| login.is_file() && login_account(login).is_none())
+                .or_else(|| self.launch.codex_auth.iter().find(|login| login.is_file()))
+                .cloned(),
         };
         // An account with no login here is not run on blindly: the default
         // login may be the spent one. This host's own codex logins are
         // scored as `auto` scores them, and the default runs only when none
         // has known headroom.
         let login = match wanted_account.filter(|_| provider == Provider::Codex) {
-            Some(account) => match login_for(&account) {
+            Some(account) => match login_for_offer(Some(&account)) {
                 Some(login) => Some(login),
                 None => {
                     let short = &account[..account.len().min(8)];
@@ -3954,7 +3962,7 @@ impl Spawn {
                                 "; account {short} has no codex login on this host, so {}",
                                 choice.reason.replacen("auto chose", "it chose", 1)
                             ));
-                            choice.account.as_deref().and_then(login_for)
+                            login_for_offer(choice.account.as_deref())
                         }
                         Err(error) => {
                             provider_reason.push_str(&format!(
@@ -3973,12 +3981,7 @@ impl Spawn {
             },
             None if provider == Provider::Codex => {
                 if zooid.provider_switch.is_some() {
-                    self.launch
-                        .codex_auth
-                        .iter()
-                        .find(|login| login.is_file() && login_account(login).is_none())
-                        .or_else(|| self.launch.codex_auth.iter().find(|login| login.is_file()))
-                        .cloned()
+                    login_for_offer(None)
                 } else {
                     self.launch
                         .codex_auth
