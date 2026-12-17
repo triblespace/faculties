@@ -91,6 +91,155 @@ fn medium() -> LaunchWish {
 }
 
 #[test]
+fn idle_rule_rechecks_the_subtree_and_respects_retirement() -> Result<()> {
+    use crate::goals::{goal_fragment, note_fragment, status_fragment};
+    use crate::rules::idle::{install, list, Observer};
+    use crate::schemas::rules::{DEFAULT_SCOPE_ID as RULES, ENVIRONMENT_ANCHOR};
+    use triblespace::core::collection::{CollectionSnapshotExt, CollectionStoreExt};
+    use triblespace::core::reactive::driver::{Bounds, CollectionDriver};
+    use triblespace::core::repo::SnapshotSource;
+
+    let f = fixture();
+    let storage = &f.storage;
+    let name = "occ-idle";
+    let placed = spawn_slot(&f.spawn, name, None, medium());
+    let host = f.spawn.local_host()?;
+    let mut node = realising(name, None, Some(f.directory.path().join("lane")));
+    node.first_only = true;
+    node.declaration = Some(placed.declaration());
+    let initial = started(f.spawn.realise(&node)?);
+    f.settle(name, &initial)?;
+    set_state(&f.launcher, "inactive");
+    let mut observer = Observer::default();
+    observer.observe(&f.spawn, host, crate::clock::now()?)?;
+    assert!(list(storage, crate::clock::now()?)?.is_empty());
+    let activate = || install(storage, placed.zooid, placed.declaration(), host, 60);
+    activate()?;
+    let base = crate::clock::now()?;
+    let epoch = |s: i64| base + hifitime::Duration::from_seconds(s as f64);
+    let at = |s| crate::clock::point(epoch(s)).unwrap();
+    let write = |fragment: Fragment| {
+        storage.with_pile(|pile, signer| {
+            crate::goals::commit_collection(pile, signer, fragment)?;
+            let source = crate::collection_names::open_configured(
+                pile,
+                crate::schemas::compass::DEFAULT_SCOPE_ID,
+                signer.verifying_key(),
+            )?;
+            crate::storage::attach_fact_indexes(pile, source)?;
+            crate::goals::status_register_for_source(pile, source)?;
+            crate::storage::carry_facts(pile, source, signer);
+            Ok(())
+        })
+    };
+    let settle = || {
+        storage.with_store(|store, signer, runtime| {
+            let root =
+                storage.open_collection_read(store, RULES, signer.verifying_key(), runtime)?;
+            let mut driver =
+                CollectionDriver::new(root, ENVIRONMENT_ANCHOR, signer.clone(), Bounds::default());
+            let result = crate::rules::settle(&mut driver, store, 16)?;
+            assert!(result.settled, "{result:?}");
+            Ok(result.firings)
+        })
+    };
+    let rule_members = || {
+        storage.with_store(|store, signer, runtime| {
+            let root =
+                storage.open_collection_read(store, RULES, signer.verifying_key(), runtime)?;
+            Ok(store
+                .snapshot()?
+                .collection(root)?
+                .support()?
+                .members()
+                .count())
+        })
+    };
+    let (mut facts, parent) = goal_fragment("parent", vec![], None, at(0))?;
+    let (child_facts, child) = goal_fragment("child", vec![], Some(parent), at(0))?;
+    let (leaf_facts, leaf) = goal_fragment("leaf", vec![], Some(child), at(0))?;
+    let (other_facts, other) = goal_fragment("sibling", vec![], Some(parent), at(-600))?;
+    facts += child_facts;
+    facts += leaf_facts;
+    facts += other_facts;
+    for goal in [parent, child, other] {
+        facts += status_fragment(goal, "doing", None, at(-600))?;
+    }
+    let note = |t| {
+        note_fragment(leaf, "progress", vec![], vec![], vec![], None, at(t))
+            .unwrap()
+            .0
+    };
+    facts += note(30);
+    write(facts)?;
+    let tick = |o: &mut Observer, t| o.observe(&f.spawn, host, epoch(t));
+    assert!(list(storage, epoch(59))?.is_empty());
+    let installed = rule_members()?;
+    activate()?;
+    tick(&mut observer, 59)?;
+    assert_eq!(rule_members()?, installed);
+    tick(&mut observer, 60)?;
+    assert_eq!(list(storage, epoch(60))?, [other]);
+    assert!(f.spawn.occurrences(placed.zooid)?.is_empty());
+    assert!(settle()? > 0);
+    // Completion after inference, before consumption, invalidates the request.
+    write(status_fragment(other, "done", None, at(61))?)?;
+    tick(&mut observer, 62)?;
+    assert!(f.spawn.occurrences(placed.zooid)?.is_empty());
+    tick(&mut observer, 90)?;
+    assert!(settle()? > 0);
+    // A grandchild's note invalidates both ancestors in the same snapshot.
+    write(note(91))?;
+    tick(&mut observer, 92)?;
+    assert!(list(storage, epoch(150))?.is_empty());
+    assert!(f.spawn.occurrences(placed.zooid)?.is_empty());
+    tick(&mut observer, 151)?;
+    assert!(settle()? > 0);
+    tick(&mut observer, 152)?;
+    let mut quiet = list(storage, epoch(152))?;
+    quiet.sort();
+    let mut expected = [parent, child];
+    expected.sort();
+    assert_eq!(quiet, expected);
+    let occurrences = || f.spawn.occurrences(placed.zooid);
+    assert_eq!(occurrences()?.len(), 2);
+    let wake = started(f.spawn.realise(&node)?);
+    assert!(wake.occurrence.is_some());
+    f.settle(name, &wake)?;
+    set_state(&f.launcher, "inactive");
+    let held = rule_members()?;
+    for t in 153..163 {
+        tick(&mut observer, t)?;
+    }
+    observer = Observer::default();
+    tick(&mut observer, 163)?;
+    assert_eq!(rule_members()?, held);
+    assert_eq!(occurrences()?.len(), 2);
+    assert!(matches!(
+        refused(f.spawn.realise(&node)?),
+        Refusal::AlreadyRealised { .. }
+    ));
+    write(note(164))?;
+    tick(&mut observer, 224)?;
+    assert!(settle()? > 0);
+    tick(&mut observer, 225)?;
+    assert_eq!(occurrences()?.len(), 4);
+    f.spawn.despawn(&crate::spawn::DespawnRequest {
+        name: name.into(),
+        persona: "agent-cc".into(),
+        report: None,
+        reason: None,
+    })?;
+    assert!(activate().is_err());
+    write(note(226))?;
+    tick(&mut observer, 286)?;
+    assert!(settle()? > 0);
+    tick(&mut observer, 287)?;
+    assert_eq!(occurrences()?.len(), 4);
+    Ok(())
+}
+
+#[test]
 fn a_retried_slot_names_one_occurrence_and_starts_nothing() {
     let f = fixture();
     let first = spawn_slot(

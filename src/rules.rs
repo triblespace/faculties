@@ -12,19 +12,18 @@
 //!   and conclude requests whose identity derives from the conclusion alone.
 //! - **The driver** is triblespace's `CollectionDriver`, stepped by [`settle`].
 //! - **Effectors** act on conclusions. A conclusion is a request, never
-//!   permission; an effector revalidates before acting. There is none here:
-//!   the ignite effector that started a run for a concluded goal was removed
-//!   on 2026-11-24. Conclusions are published
-//!   and nothing acts on them.
+//!   permission. [`idle::Observer`] revalidates the current subtree and
+//!   exact placement before submitting a turn. Ignite remains observational.
 //!
-//! The driver runs whatever the pile's current reading selects. The text in
-//! `src/rules/*.rules` is a seed, published by `rules tick` only when no
-//! reading exists; a revised rule is a new revision under a new reading.
+//! The driver runs whatever the pile's current reading selects. `rules tick`
+//! seeds ignite only if no reading exists. [`idle::install`] explicitly
+//! selects the idle rule and binds its recipient in a new reading.
 //!
 //! Requests are tick-free: `run_for(goal)` is one enduring request per goal
 //! regardless of how many ticks observe it.
 
 pub mod cli;
+pub mod idle;
 pub mod mcp;
 pub mod view;
 

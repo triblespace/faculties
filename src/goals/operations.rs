@@ -333,6 +333,51 @@ impl Goals {
             })
     }
 
+    /// Last dated activity on each doing goal or any descendant, in one
+    /// complete observation. Tag-only annotations have no event clock.
+    pub(crate) fn doing_activity(&self) -> Result<Vec<(Id, Epoch, Id)>> {
+        self.storage().with_view(|space, _, status| {
+            let paths = parent_paths(space)?;
+            let doing = crate::schemas::compass::text_handle("doing");
+            let mut rows = Vec::new();
+            for goal in find!(goal: Id, temp!((current), and!(
+                pattern!(space, [
+                    { ?goal @ metadata::tag: KIND_GOAL_ID },
+                    { ?current @ board::status_of: ?goal, board::status: doing },
+                ]),
+                status.has(current),
+            ))) {
+                if !latest_status_event(space, status, goal)
+                    .is_some_and(|(_, word, _)| word == doing)
+                {
+                    continue;
+                }
+                let root: Inline<inlineencodings::GenId> = goal.to_inline();
+                let creations = find!((member: Id, at: (Epoch, Epoch)), and!(
+                    or!(member.is(root), paths.constraint(member, root)),
+                    pattern!(space, [{ ?member @
+                        metadata::tag: KIND_GOAL_ID, metadata::created_at: ?at,
+                    }]),
+                ));
+                let changes = find!((event: Id, at: (Epoch, Epoch)), temp!((member), and!(
+                    or!(member.is(root), paths.constraint(member, root)),
+                    pattern!(space, [{ ?event @ metadata::created_at: ?at }]),
+                    or!(
+                        pattern!(space, [{ ?event @ metadata::tag: KIND_STATUS_ID, board::status_of: ?member }]),
+                        pattern!(space, [{ ?event @ metadata::tag: KIND_NOTE_ID, board::task: ?member }]),
+                        pattern!(space, [{ ?event @ metadata::tag: crate::schemas::compass::KIND_PRIORITY_ID, board::priority_of: ?member }]),
+                    ),
+                )));
+                if let Some((at, event)) = creations.chain(changes)
+                    .map(|(event, (at, _))| (at, event)).max()
+                {
+                    rows.push((goal, at, event));
+                }
+            }
+            Ok(rows)
+        })
+    }
+
     /// Show priority layers and direct relations across status columns.
     /// Filters select displayed goals, never remove ordering evidence.
     pub fn priorities(&self, options: ListOptions<'_>) -> Result<Board> {

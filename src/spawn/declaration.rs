@@ -1581,6 +1581,31 @@ impl Spawned {
     }
 }
 
+/// An automatic schedule can use only the placement it was explicitly given.
+/// A move, a fork or a rest disarms it. Never re-declare on a timer.
+pub(crate) fn standing_on(
+    storage: &Storage,
+    zooid: Id,
+    expected: Id,
+    host: HostKey,
+) -> Result<Option<Declaring>> {
+    observe_scope(storage, DEFAULT_SCOPE_ID, "Spawn", |facts, reader, _| {
+        let declared = declared_view(facts, reader, zooid);
+        let [head] = declared.heads.as_slice() else {
+            return Ok(None);
+        };
+        Ok((head.id == expected
+            && head.zooid == [zooid]
+            && matches!(head.single_place(), Ok(Place::Host(h)) if h == host))
+        .then(|| Declaring {
+            declaration: head.id,
+            place: Place::Host(host),
+            follows: head.follows.clone(),
+            already: true,
+        }))
+    })
+}
+
 impl Spawn {
     /// `zooid spawn`. Spawning a zooid is declaring it (JP, 29 and 30 Nov:
     /// "spawn doesn't start a local process it just needs to be a zooid
@@ -1701,12 +1726,12 @@ impl Spawn {
     /// occurrence: one already there is returned and nothing is written,
     /// whatever its annotations say. A host-local working directory is
     /// allowed only while the zooid is placed on this host.
-    pub(super) fn submit(
+    pub(crate) fn submit(
         &self,
         zooid: Id,
         declaring: &Declaring,
         wish: &OccurrenceWish,
-        author: Id,
+        author: impl Into<Option<Id>>,
     ) -> Result<Submitted> {
         let slot = super::occurrence::slot_text(&wish.slot)?;
         if declaring.place == Place::Rest {
@@ -1756,7 +1781,7 @@ impl Spawn {
                 slot: slot.clone(),
                 under: Some(declaring.declaration),
                 local,
-                author: Some(author),
+                author: author.into(),
                 submitted_at: Some(crate::clock::point_now()?),
                 reason: wish.reason.clone(),
             });
