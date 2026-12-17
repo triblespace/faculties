@@ -338,6 +338,7 @@ fn executable_stdio_exposes_native_faculties_without_opening_the_pile_or_drive()
         "feed_show",
         "feed_search",
         "feed_coverage",
+        "posture_git",
         "posture_scan",
         "quota_record",
         "quota_show",

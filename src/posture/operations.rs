@@ -8,27 +8,27 @@ use crate::decisions::{self, Resolution};
 #[cfg(test)]
 use crate::posture_finding::finding_id;
 use crate::posture_finding::{
-    commit_message_location, finding_entity, git_probe, Carrier, GitObjects, Inner, Location,
+    Carrier, GitObjects, Inner, Location, commit_message_location, finding_entity, git_probe,
 };
 use crate::schemas::decide::DEFAULT_SCOPE_ID as DEFAULT_DECISIONS_SCOPE_ID;
 #[cfg(any(feature = "local-embed", test))]
 use crate::schemas::embeddings::{self, Embedding768};
-use crate::schemas::posture::{
-    modality, posture, DEFAULT_POLICY_SCOPE_ID, DEFAULT_SCAN_SCOPE_ID, DOC_UNSUPPORTED,
-    EXEMPLAR_PROTECTED, KIND_CHANNEL, KIND_DOCUMENT, KIND_FINDING, KIND_LEGACY_BRIDGE,
-    KIND_OMISSION, KIND_POLICY_REVISION, KIND_SCAN, KIND_SIGHTING, KIND_TERM, OUTCOME_EXAMINED,
-    OUTCOME_PARSE_FAILED, TERM_RELEASED,
-};
 #[cfg(test)]
 use crate::schemas::posture::{CARRIER_CONTAINER_MEMBER, CARRIER_GIT_BLOB, CARRIER_GIT_COMMIT};
+use crate::schemas::posture::{
+    DEFAULT_POLICY_SCOPE_ID, DEFAULT_SCAN_SCOPE_ID, DOC_UNSUPPORTED, EXEMPLAR_PROTECTED,
+    KIND_CHANNEL, KIND_DOCUMENT, KIND_FINDING, KIND_LEGACY_BRIDGE, KIND_OMISSION,
+    KIND_POLICY_REVISION, KIND_SCAN, KIND_SIGHTING, KIND_TERM, OUTCOME_EXAMINED,
+    OUTCOME_PARSE_FAILED, TERM_RELEASED, modality, posture,
+};
 #[cfg(any(feature = "local-embed", test))]
 use crate::schemas::posture::{EXEMPLAR_BENIGN, KIND_EXEMPLAR};
 #[cfg(test)]
-use crate::storage::open_pile_strict;
-#[cfg(test)]
 use crate::storage::FactView;
+#[cfg(test)]
+use crate::storage::open_pile_strict;
 use crate::storage::{AcquiringReader, FactArchive, FacultySnapshot, Noted};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use hifitime::Epoch;
 use lopdf::{Dictionary, Document, Object};
 use regex::Regex;
@@ -42,7 +42,7 @@ use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
 use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 use triblespace::core::collection::{Collection, CollectionCommit, CollectionStoreExt};
 use triblespace::core::metadata;
-use triblespace::core::query::register::{maximal, ObservationOrder};
+use triblespace::core::query::register::{ObservationOrder, maximal};
 type PileSnapshot = AcquiringReader<FacultySnapshot>;
 use triblespace::core::repo::BlobStoreGet;
 use triblespace::prelude::*;
@@ -435,9 +435,7 @@ impl Posture {
     /// Audits an explicit local Git repository and publishes its complete scan
     /// before returning. A blocked report is data, never process::exit.
     pub fn git(&self, repo: &Path, revisions: &[String], channel: &str) -> Result<GitReport> {
-        if revisions.is_empty() {
-            bail!("Git audit requires at least one revision");
-        }
+        validate_git_revisions(revisions)?;
         self.with_operation(|storage| cmd_git(storage, revisions, channel, repo))
     }
     /// Explicit host operation; may query GitHub visibility through gh.
@@ -511,6 +509,40 @@ pub fn validate_vocab(term: &str, channel: &str) -> Result<()> {
 }
 pub fn validate_channel(channel: &str) -> Result<()> {
     canonical_channel(channel)?;
+    Ok(())
+}
+pub fn validate_git_revisions(revisions: &[String]) -> Result<()> {
+    if revisions.is_empty() {
+        bail!("Git audit requires at least one revision");
+    }
+    for rev in revisions {
+        if rev.trim().is_empty() {
+            bail!("revision argument cannot be empty");
+        }
+        if rev.contains('\0') {
+            bail!("revision argument cannot contain NUL bytes");
+        }
+        if rev.starts_with("--channel") || rev.starts_with("--repo") {
+            bail!(
+                "{rev} was read as a revision, not an option; put --channel/--repo before the revisions"
+            );
+        }
+        if let Some(flag) = rev.strip_prefix('-') {
+            let allowed = matches!(
+                rev.as_str(),
+                "--not" | "--remotes" | "--branches" | "--tags" | "--all"
+            ) || rev
+                .strip_prefix("--remotes=")
+                .or_else(|| rev.strip_prefix("--branches="))
+                .or_else(|| rev.strip_prefix("--tags="))
+                .is_some_and(|value| !value.is_empty());
+            if !allowed {
+                bail!(
+                    "unsupported git flag '-{flag}' in revision list; pass revision expressions and --not/--remotes/--branches/--tags/--all only"
+                );
+            }
+        }
+    }
     Ok(())
 }
 pub fn validate_exemplar(text: &str, channel: &str) -> Result<()> {
@@ -1854,11 +1886,7 @@ fn pdf_value_text(doc: &Document, obj: &Object) -> Option<String> {
     };
     let s = s.trim().to_string();
     // An absent or blank field is a clean result, not a finding.
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
+    if s.is_empty() { None } else { Some(s) }
 }
 
 /// `file` is the carrier for information-dictionary findings: lopdf hands back
@@ -4113,7 +4141,9 @@ fn write_term_state(
         .map(|register| register.heads)
         .unwrap_or_default();
     if !protected && heads.is_empty() {
-        bail!("{term_text:?} has never been protected on channel {channel_name:?}; nothing to release");
+        bail!(
+            "{term_text:?} has never been protected on channel {channel_name:?}; nothing to release"
+        );
     }
     let receipt = |member: Id, published: bool, superseded: usize| PolicyReceipt {
         channel_id,
@@ -5108,11 +5138,7 @@ fn install_hooks(
         }
         let rel = String::from_utf8_lossy(&out.stdout).trim().to_string();
         let p = PathBuf::from(&rel);
-        if p.is_absolute() {
-            p
-        } else {
-            repo.join(p)
-        }
+        if p.is_absolute() { p } else { repo.join(p) }
     };
     let hooks = git_dir.join("hooks");
     std::fs::create_dir_all(&hooks).map_err(|e| anyhow!("create {}: {e}", hooks.display()))?;
@@ -5967,11 +5993,13 @@ fn policy_and_scan_actions_are_one_commit_a_preparing_reader_observes() {
                 })?;
                 let selected = snapshot.attached(rank9)?;
                 let facts = selected.facts()?;
-                assert!(find!(
-                    id: Id,
-                    pattern!(&facts, [{ ?id @ metadata::tag: &kind }])
-                )
-                .any(|id| id == expected));
+                assert!(
+                    find!(
+                        id: Id,
+                        pattern!(&facts, [{ ?id @ metadata::tag: &kind }])
+                    )
+                    .any(|id| id == expected)
+                );
                 assert_eq!(
                     source.admitted(&snapshot)?.len(),
                     1,
