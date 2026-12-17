@@ -21,8 +21,8 @@ use triblespace::core::{
     inline::{Inline, InlineEncoding, encodings::hash::Handle},
     repo::{
         BlobStoreGet, BlobStoreList, BlobStorePut, CapabilityProofStore, KeyedAttachStore,
-        KeyedCommitStore, KeyedProofStore, SnapshotSource, SnapshotStep, StorageClose,
-        StorageFlush, WantRequest, WantStore,
+        KeyedCommitStore, KeyedMergeStore, KeyedProofStore, SnapshotSource, SnapshotStep,
+        StorageClose, StorageFlush, WantRequest, WantStore,
         async_store::AsyncBlobStoreAcquire,
         pile::{Pile, PileSnapshot, ReadError},
     },
@@ -257,6 +257,24 @@ impl KeyedAttachStore for SharedPile {
             .lock()
             .expect("shared pile mutex poisoned")
             .attach_keyed(signer, attached, node, attachment)
+    }
+}
+
+impl KeyedMergeStore for SharedPile {
+    type KeyedMergeError = <Pile as KeyedMergeStore>::KeyedMergeError;
+
+    fn merge_keyed(
+        &mut self,
+        signer: &Signer,
+        collection: CollectionHandle,
+        inputs: [triblespace::core::collection::CollectionData;
+            triblespace::core::collection::MERGE_INPUTS],
+        result: triblespace::core::collection::CollectionData,
+    ) -> Result<triblespace::core::collection::KeyedMerge, Self::KeyedMergeError> {
+        self.0
+            .lock()
+            .expect("shared pile mutex poisoned")
+            .merge_keyed(signer, collection, inputs, result)
     }
 }
 

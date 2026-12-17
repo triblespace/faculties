@@ -264,6 +264,22 @@ impl triblespace::core::repo::KeyedAttachStore for BorrowedStore {
     }
 }
 
+impl triblespace::core::repo::KeyedMergeStore for BorrowedStore {
+    type KeyedMergeError = BorrowError;
+
+    fn merge_keyed(
+        &mut self,
+        signer: &Signer,
+        collection: CollectionHandle,
+        inputs: [triblespace::core::collection::CollectionData;
+            triblespace::core::collection::MERGE_INPUTS],
+        result: triblespace::core::collection::CollectionData,
+    ) -> std::result::Result<triblespace::core::collection::KeyedMerge, BorrowError> {
+        self.local(|store| Ok(store.merge_keyed(signer, collection, inputs, result)?))
+            .map_err(BorrowError)
+    }
+}
+
 impl CapabilityProofStore for BorrowedStore {
     type InsertError = BorrowError;
     fn insert_proof(&mut self, proof: CapabilityProof) -> std::result::Result<(), BorrowError> {

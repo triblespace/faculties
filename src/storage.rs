@@ -88,7 +88,7 @@ use triblespace::core::repo::{
     BlobStoreGet, BlobStoreList, CapabilityProofRead, MissingBlob, SnapshotSource, StorageClose,
     Store, StoreRead,
 };
-use triblespace::core::repo::{KeyedAttachStore, KeyedProofRead};
+use triblespace::core::repo::{KeyedAttachStore, KeyedMergeStore, KeyedProofRead};
 use triblespace::core::signing::{Signer, SigningPublicKey, SCHEME_ED25519, SCHEME_ML_DSA_44};
 use triblespace::core::signing_key_file;
 use triblespace::core::trible::{Fragment, TribleSet};
@@ -5016,6 +5016,26 @@ where
         .await
         .map(drop)
         .map_err(|error| anyhow!("seed a keyed attached collection: {error}"))
+}
+
+/// [`seed_attached_keyed`] with local keyed MERGE: carries the parent root to
+/// its 8-way LSM fixed point under `signer` before signing keyed ATTACHes for
+/// the resulting compressed frontier. Used by background maintenance so warm
+/// reads stay bounded without carrying on every foreground write.
+pub async fn maintain_attached_keyed<S, T>(
+    pile: &mut S,
+    target: Collection<T>,
+    signer: &Signer,
+) -> Result<()>
+where
+    S: Store + AsyncBlobStoreAcquire + KeyedAttachStore + KeyedMergeStore + Send,
+    T: CollectionAttachment,
+    Handle<T>: InlineEncoding,
+{
+    pile.maintain_attached_keyed(target, signer)
+        .await
+        .map(drop)
+        .map_err(|error| anyhow!("maintain a keyed attached collection: {error}"))
 }
 
 /// What one keyed upkeep pass did for a source.

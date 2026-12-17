@@ -144,13 +144,20 @@ where
                 let attached = registered.0.runs(algorithm);
                 let kind = if attached { "attached index" } else { "index" };
                 let pending = match registered.pending(&snapshot, index, algorithm) {
-                    Ok(0) => continue,
                     Ok(pending) => pending,
                     Err(error) => {
                         sink(&format!("maintain: {kind} {} not read: {error}", short(index)));
                         continue;
                     }
                 };
+                let needs_carry = pending == 0
+                    && attached
+                    && matches!(key, NodeKey::Keyed(_))
+                    && algorithm == ARCHIVE_TEXT_BM25_MAPPING_V3
+                    && needs_keyed_carry(&snapshot, index);
+                if pending == 0 && !needs_carry {
+                    continue;
+                }
                 let started = Instant::now();
                 let result = match key {
                     NodeKey::Legacy(signer) => runtime.block_on(registered.maintain(
@@ -164,7 +171,7 @@ where
                                 continue;
                             }
                         };
-                        runtime.block_on(store.ensure_attached_keyed_with::<ArchiveTextBm25Mapping>(
+                        runtime.block_on(store.maintain_attached_keyed_with::<ArchiveTextBm25Mapping>(
                             target, node.signer(),
                         ))
                     }
@@ -203,6 +210,33 @@ where
 
 fn short(handle: CollectionHandle) -> String {
     hex::encode(&handle.raw[..8])
+}
+
+/// Whether an attached collection's parent root still has at least one full
+/// 8-way merge group (`MERGE_FAN_IN`) on its frontier, so background keyed
+/// maintenance should carry the root and re-attach the compressed frontier
+/// even when every current foundation already has an unmerged attachment
+/// (`pending == 0`).
+fn needs_keyed_carry(snapshot: &crate::storage::FacultySnapshot, attached: CollectionHandle) -> bool {
+    use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
+    use triblespace::core::collection::{descriptor, CollectionSnapshotExt, MERGE_FAN_IN};
+    use triblespace::core::repo::BlobStoreGet;
+    let Ok(facts) = BlobStoreGet::get::<triblespace::core::trible::TribleSet, _>(snapshot, attached)
+    else {
+        return false;
+    };
+    let Ok(parents) = descriptor::parents(&facts) else {
+        return false;
+    };
+    let [parent_handle] = parents.as_slice() else {
+        return false;
+    };
+    let Ok(parent) = Collection::<SimpleArchive>::open(snapshot, *parent_handle) else {
+        return false;
+    };
+    snapshot
+        .collection(parent)
+        .is_ok_and(|view| view.cover().members().len() >= MERGE_FAN_IN)
 }
 
 pub mod workspace;
@@ -273,4 +307,87 @@ pub fn cpu_mappings() -> CpuMappings {
             ),
         ),
     )
+}
+
+#[cfg(test)]
+mod keyed_carry_tests {
+    use super::*;
+    use triblespace::core::collection::{CollectionSnapshotExt, CollectionStoreExt};
+    use triblespace::core::signing::SCHEME_ML_DSA_44;
+    use triblespace::core::signing_key_file;
+    use triblespace::prelude::entity;
+
+    /// A fully seeded (`residual == 0`), unmerged keyed Archive BM25 index must
+    /// still be carried and compressed by `Upkeep::pass` (Astra review d656a826).
+    #[test]
+    fn upkeep_pass_compacts_a_fully_seeded_unmerged_keyed_bm25_index() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pile = dir.path().join("archive-bm25-carry.pile");
+        std::fs::File::create(&pile)?;
+        let key = dir.path().join("self.key");
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let storage = Storage::shared_local(pile, Some(key));
+        let (source, target) = storage.with_authored(|writer, runtime| {
+            let NodeKey::Keyed(node) = writer.key() else {
+                unreachable!()
+            };
+            let source =
+                Storage::register_keyed_private_named(writer.store(), "archive", node.public_key())?;
+            for i in 0..9 {
+                let text = format!("archive keyed document {i}");
+                writer.commit(
+                    source,
+                    entity! { _ @ crate::schemas::blockdag::content_fact::payload: text.as_str() },
+                )?;
+            }
+            let target = writer.store().attach(source, ArchiveTextBm25Mapping)?;
+            // Seed unmerged: every foundation gets its own keyed ATTACH (residual == 0, 9 cover members).
+            runtime.block_on(
+                writer
+                    .store()
+                    .ensure_attached_keyed_with::<ArchiveTextBm25Mapping>(target, node.signer()),
+            )?;
+            Ok((source, target))
+        })?;
+
+        let (before_residual, before_cover, before_merges) = storage.with_authored(|writer, _| {
+            let snap = writer.store().snapshot()?;
+            let att = snap.attached(target)?;
+            let out = (
+                att.residual().len(),
+                att.cover().members().len(),
+                snap.inner().keyed_merges(source.handle())?.len(),
+            );
+            Ok(out)
+        })?;
+        assert_eq!(before_residual, 0, "index is fully seeded before upkeep");
+        assert_eq!(before_cover, 9, "all 9 foundations are unmerged");
+        assert_eq!(before_merges, 0);
+
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink_lines = lines.clone();
+        Upkeep::new(
+            (),
+            Arc::new(move |line: &str| {
+                sink_lines.lock().unwrap().push(line.to_owned());
+            }),
+        )
+        .pass(&storage)?;
+
+        let (after_residual, after_cover, after_merges) = storage.with_authored(|writer, _| {
+            let snap = writer.store().snapshot()?;
+            let att = snap.attached(target)?;
+            let out = (
+                att.residual().len(),
+                att.cover().members().len(),
+                snap.inner().keyed_merges(source.handle())?.len(),
+            );
+            Ok(out)
+        })?;
+        storage.close()?;
+        assert_eq!(after_residual, 0);
+        assert_eq!(after_merges, 1, "parent root carried 8 -> 1");
+        assert_eq!(after_cover, 2, "BM25 cover compressed from 9 down to 2");
+        Ok(())
+    }
 }
