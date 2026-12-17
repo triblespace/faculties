@@ -142,22 +142,30 @@ impl Secrets {
         self.publish_protected(sealed)
     }
 
+    fn write_collection(
+        &self,
+        writer: &mut crate::storage::Authored<'_>,
+        runtime: &std::sync::Arc<tokio::runtime::Runtime>,
+    ) -> Result<secret_storage::SecretsCollection> {
+        let key = writer.key();
+        match key {
+            NodeKey::Legacy(signer) => self.storage.open_secrets_collection(
+                writer.store(),
+                signer.verifying_key(),
+                runtime,
+                true,
+            ),
+            // A keyed commit checks WRITE on the selected source itself.
+            NodeKey::Keyed(_) => {
+                self.storage
+                    .open_secrets_read_as(writer.store(), &key.id(), runtime)
+            }
+        }
+    }
+
     fn publish_protected(&self, sealed: secrets::SealedVersion) -> Result<Id> {
         self.storage.with_authored(|writer, runtime| {
-            let key = writer.key();
-            let collection = match key {
-                NodeKey::Legacy(signer) => self.storage.open_secrets_collection(
-                    writer.store(),
-                    signer.verifying_key(),
-                    runtime,
-                    true,
-                )?,
-                // A keyed commit checks WRITE on the selected source itself.
-                NodeKey::Keyed(_) => {
-                    self.storage
-                        .open_secrets_read_as(writer.store(), &key.id(), runtime)?
-                }
-            };
+            let collection = self.write_collection(writer, runtime)?;
             writer
                 .commit(collection.source(), sealed.fragment)
                 .context("publish protected secret")?;
@@ -183,14 +191,35 @@ impl Secrets {
             let collection =
                 self.storage
                     .open_secrets_read_as(writer.store(), &key.id(), runtime)?;
-            let snapshot = match key {
-                NodeKey::Legacy(signer) => {
-                    acquiring_snapshot(writer.store(), collection, signer, runtime, false)?
-                }
-                NodeKey::Keyed(_) => writer.observe_secrets(collection, runtime)?,
-            };
+            let snapshot = Self::observe(writer, collection, runtime)?;
             read(collection, snapshot, key)
         })
+    }
+
+    fn observe(
+        writer: &mut crate::storage::Authored<'_>,
+        collection: secret_storage::SecretsCollection,
+        runtime: &std::sync::Arc<tokio::runtime::Runtime>,
+    ) -> Result<secrets::SecretsSnapshot<AcquiringReader<FacultySnapshot>>> {
+        match writer.key() {
+            NodeKey::Legacy(signer) => {
+                acquiring_snapshot(writer.store(), collection, signer, runtime, false)
+            }
+            NodeKey::Keyed(_) => writer.observe_secrets(collection, runtime),
+        }
+    }
+
+    /// An update can report an existing fulfilment without committing, so
+    /// check WRITE before inspecting the request, just as on legacy opens.
+    fn request_for_update(
+        writer: &mut crate::storage::Authored<'_>,
+        collection: secret_storage::SecretsCollection,
+        runtime: &std::sync::Arc<tokio::runtime::Runtime>,
+    ) -> Result<secrets::SecretsSnapshot<AcquiringReader<FacultySnapshot>>> {
+        if matches!(writer.key(), NodeKey::Keyed(_)) {
+            writer.preflight_write(collection.source(), runtime)?;
+        }
+        Self::observe(writer, collection, runtime)
     }
 
     fn prepare_protected(
@@ -515,27 +544,20 @@ impl Secrets {
     /// which separates "never delivered here" from "delivered but unusable".
     /// User-protected versions are not ordinary deliveries and are skipped.
     pub fn unopenable_items(&self) -> Result<Vec<UnopenableItem>> {
-        self.storage().with_store(|pile, signer, runtime| {
+        self.with_observed(|_, snapshot, key| {
             use secrets::schema::*;
-            let collection = self.storage.open_secrets_collection(
-                pile,
-                signer.verifying_key(),
-                runtime,
-                false,
-            )?;
-            let snapshot = acquiring_snapshot(pile, collection, signer, runtime, false)?;
             let Some(facts) = snapshot.facts() else {
                 return Ok(Vec::new());
             };
             let reader = snapshot.store_snapshot();
-            let own = signer.verifying_key().to_bytes();
+            let holder = key.id().place().map(|_| self.storage.envelope_key_for(key)).transpose()?;
             let mut seen = std::collections::BTreeSet::new();
             let mut rows = Vec::new();
             for row in secrets::item::rows(facts) {
                 let (id, body) = (row.id, row.body);
                 if !seen.insert((id, body))
                     || exists!(pattern!(facts, [{ id @ protected_envelope: _?envelope }]))
-                    || secrets::item::open_exact(reader.clone(), facts, id, body, signer).is_ok()
+                    || holder.as_ref().is_some_and(|signer| secrets::item::open_exact(reader.clone(), facts, id, body, signer).is_ok())
                 {
                     continue;
                 }
@@ -545,13 +567,13 @@ impl Secrets {
                     body,
                     name: secrets::read_text(reader, row.name).ok(),
                     created_at: row.created_at,
-                    own_envelope: recipients.contains(&own),
+                    own_envelope: holder.as_ref().is_some_and(|signer| recipients.contains(&signer.verifying_key().to_bytes())),
                     body_resident: reader
                         .get::<Blob<secrets::encrypted::Encrypted<blobencodings::SimpleArchive>>, _>(body)
                         .is_ok(),
                     recipients: recipients.into_iter().collect(),
-                    opens_as_record: secrets::record::open(reader.clone(), facts, id, signer)
-                        .is_ok_and(|records| records.iter().any(|record| record.body() == body)),
+                    opens_as_record: holder.as_ref().is_some_and(|signer| secrets::record::open(reader.clone(), facts, id, signer)
+                        .is_ok_and(|records| records.iter().any(|record| record.body() == body))),
                 });
             }
             Ok(rows)
@@ -728,17 +750,13 @@ impl Secrets {
         roles.sort();
         roles.dedup();
         let private = roles.iter().any(|role| role.field_role().is_some());
-        self.storage().with_store(|pile, signer, runtime| {
+        self.with_observed(|_, snapshot, key| {
             use secrets::item::PrivateText;
             use secrets::schema::*;
             use triblespace::core::metadata;
-            let collection = self.storage.open_secrets_collection(
-                pile,
-                signer.verifying_key(),
-                runtime,
-                false,
-            )?;
-            let snapshot = acquiring_snapshot(pile, collection, signer, runtime, false)?;
+            let holder = (private && key.id().place().is_some())
+                .then(|| self.storage.envelope_key_for(key))
+                .transpose()?;
             let mut report = FindReport::default();
             let Some(facts) = snapshot.facts() else {
                 return Ok(report);
@@ -777,7 +795,7 @@ impl Secrets {
                 if private {
                     if exists!(pattern!(facts, [{ id @ protected_envelope: _?envelope }])) {
                         report.protected += 1;
-                    } else {
+                    } else if let Some(signer) = holder.as_ref() {
                         match secrets::item::open_exact(reader.clone(), facts, id, body, signer) {
                             Err(_)
                                 if secrets::record::open(reader.clone(), facts, id, signer)
@@ -812,6 +830,8 @@ impl Secrets {
                                 }
                             }
                         }
+                    } else {
+                        report.unopenable += 1;
                     }
                 }
                 if hit.iter().all(|hit| *hit) {
@@ -1180,17 +1200,10 @@ impl Secrets {
             .storage
             .selected_workspace()
             .map(|workspace| workspace.id);
-        self.storage().with_store(|pile, signer, runtime| {
-            let collection = self.storage.open_secrets_collection(
-                pile,
-                signer.verifying_key(),
-                runtime,
-                true,
-            )?;
-            let id = secret_storage::declare_request(
-                pile,
-                signer,
-                collection,
+        self.storage.with_authored(|writer, runtime| {
+            let collection = self.write_collection(writer, runtime)?;
+            let (id, fragment) = secrets::request::declare(
+                collection.handle(),
                 secrets::request::RequestInput {
                     label,
                     reason,
@@ -1201,17 +1214,14 @@ impl Secrets {
                     created_at: clock::point_now()?,
                 },
             )?;
-            drop(
-                runtime
-                    .block_on(crate::storage::ensure_downstream(
-                        pile,
-                        collection.source(),
-                        signer,
-                    ))
-                    .with_context(|| {
-                        format!("Request {id:x} was committed, but ensuring its views failed")
-                    })?,
-            );
+            writer
+                .commit(collection.source(), fragment)
+                .context("publish secret request")?;
+            writer
+                .ensure_downstream(collection.source())
+                .with_context(|| {
+                    format!("Request {id:x} was committed, but ensuring its views failed")
+                })?;
             Ok(id)
         })
     }
@@ -1225,18 +1235,9 @@ impl Secrets {
         ) -> Result<T>,
         empty: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        self.storage().with_store(|pile, signer, runtime| {
-            let collection = self.storage.open_secrets_collection(
-                pile,
-                signer.verifying_key(),
-                runtime,
-                false,
-            )?;
-            let snapshot = acquiring_snapshot(pile, collection, signer, runtime, false)?;
-            match snapshot.facts() {
-                Some(facts) => operation(snapshot.store_snapshot(), facts, collection.handle()),
-                None => empty(),
-            }
+        self.with_observed(|collection, snapshot, _| match snapshot.facts() {
+            Some(facts) => operation(snapshot.store_snapshot(), facts, collection.handle()),
+            None => empty(),
         })
     }
 
@@ -1348,18 +1349,11 @@ impl Secrets {
             .storage
             .selected_workspace()
             .map(|workspace| workspace.id);
-        self.storage().with_store(|pile, signer, runtime| {
-            let collection = self.storage.open_secrets_collection(
-                pile,
-                signer.verifying_key(),
-                runtime,
-                true,
-            )?;
-            let fulfilment = secret_storage::fulfil_request_protected(
-                pile,
-                signer,
+        self.storage.with_authored(|writer, runtime| {
+            let collection = self.write_collection(writer, runtime)?;
+            secret_storage::fulfil_protected_with(
+                Self::request_for_update(writer, collection, runtime)?,
                 collection,
-                |pile| acquiring_snapshot(pile, collection, signer, runtime, false),
                 request,
                 workspace,
                 expected_fields,
@@ -1368,58 +1362,36 @@ impl Secrets {
                 by,
                 clock::point_now()?,
                 protection,
-            )?;
-            if !fulfilment.reused {
-                drop(
-                    runtime
-                        .block_on(crate::storage::ensure_downstream(
-                            pile,
-                            collection.source(),
-                            signer,
-                        ))
-                        .with_context(|| {
-                            format!(
-                                "Protected request {request:x} was fulfilled by item {:x}, but ensuring its views failed",
-                                fulfilment.items[0]
-                            )
-                        })?,
-                );
-            }
-            Ok(fulfilment)
+                |sealed| {
+                    let item = sealed.secret;
+                    writer.commit(collection.source(), sealed.fragment)
+                        .context("publish protected secret request fulfilment")?;
+                    writer.ensure_downstream(collection.source()).with_context(|| {
+                        format!("Protected request {request:x} was fulfilled by item {item:x}, but ensuring its views failed")
+                    })
+                },
+            )
         })
     }
 
     /// Durably decline one open request. Dismissing a form writes nothing.
     pub fn request_decline(&self, request: Id, by: Option<Id>) -> Result<()> {
-        self.storage().with_store(|pile, signer, runtime| {
-            let collection = self.storage.open_secrets_collection(
-                pile,
-                signer.verifying_key(),
-                runtime,
-                true,
-            )?;
-            secret_storage::decline_request(
-                pile,
-                signer,
+        self.storage.with_authored(|writer, runtime| {
+            let collection = self.write_collection(writer, runtime)?;
+            let fragment = secret_storage::checked_decline(
+                &Self::request_for_update(writer, collection, runtime)?,
                 collection,
-                |pile| acquiring_snapshot(pile, collection, signer, runtime, false),
                 request,
                 by,
             )?;
-            drop(
-                runtime
-                    .block_on(crate::storage::ensure_downstream(
-                        pile,
-                        collection.source(),
-                        signer,
-                    ))
-                    .with_context(|| {
-                        format!(
-                            "Decline of {request:x} was committed, but ensuring its views failed"
-                        )
-                    })?,
-            );
-            Ok(())
+            writer
+                .commit(collection.source(), fragment)
+                .context("publish request decline")?;
+            writer
+                .ensure_downstream(collection.source())
+                .with_context(|| {
+                    format!("Decline of {request:x} was committed, but ensuring its views failed")
+                })
         })
     }
 }
@@ -1572,6 +1544,10 @@ mod tests {
         let items = locked.list_items()?;
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, item);
+        let report = locked.find_items(&["login"], &[])?;
+        assert_eq!(report.protected, 1);
+        assert_eq!(report.matches[0].id, item);
+        assert!(locked.unopenable_items()?.is_empty());
         let body = items[0].body;
         assert_eq!(locked.open_item(item)?, [body]);
         assert!(locked
@@ -2620,6 +2596,105 @@ mod tests {
         );
         drop(snapshot);
         pile.close().unwrap();
+    }
+
+    #[test]
+    fn requests_reopen_decline_and_save_protected_with_only_the_active_key() -> Result<()> {
+        use crate::storage::{Author, KeyedWriteRefused, Storage};
+        use secrets::request::{FieldKind, ProvidedValue, RequestedField};
+        use triblespace::core::{
+            repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44, signing_key_file,
+        };
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("requests.pile");
+        std::fs::File::create(&path)?;
+        let key = dir.path().join("self.key");
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let base = Storage::new(path.clone(), Some(key.clone()));
+        let scope = secrets::DEFAULT_SCOPE_ID;
+        let root = base.with_authored(|writer, _| {
+            let NodeKey::Keyed(node) = writer.key() else {
+                unreachable!()
+            };
+            Ok(Storage::register_keyed_private(writer.store(), scope, node.public_key())?.handle())
+        })?;
+        let selected =
+            |key| Storage::new(path.clone(), Some(key)).with_collections([(scope, root)].into());
+        let requester = genid().id;
+        let recipient = genid().id;
+        let ask = |faculty: &Secrets, label| {
+            faculty.request_declare(
+                label,
+                "Synthetic fixture",
+                requester,
+                recipient,
+                &[RequestedField {
+                    name: "Token",
+                    kind: FieldKind::CustomSecret,
+                    required: true,
+                }],
+            )
+        };
+        let faculty = Secrets::with_storage(selected(key.clone()));
+        let declined = ask(&faculty, "decline")?;
+        let saved = ask(&faculty, "save")?;
+        assert_eq!(faculty.requests_pending(recipient)?.len(), 2);
+        let field = faculty.request_form(saved)?.fields[0].id;
+        let save = |faculty: &Secrets| {
+            faculty.request_fulfil_protected(
+                saved,
+                &[field],
+                &[ProvidedValue {
+                    field,
+                    value: "synthetic",
+                }],
+                &[],
+                Some(recipient),
+                Protection {
+                    password: b"synthetic passphrase",
+                    device: None,
+                },
+            )
+        };
+        faculty.request_decline(declined, Some(recipient))?;
+        let first = save(&faculty)?;
+        assert!(!first.reused);
+        assert_eq!(first.delivered, 0);
+        drop(faculty);
+
+        let storage = selected(key);
+        let reopened = Secrets::with_storage(storage.clone());
+        assert!(reopened.requests_pending(recipient)?.is_empty());
+        assert!(reopened.request_form(declined)?.declined);
+        assert_eq!(reopened.request_form(saved)?.fulfilled_by, first.items);
+        let again = save(&reopened)?;
+        assert!(again.reused);
+        assert_eq!(again.items, first.items);
+        assert!(reopened
+            .request_decline(saved, None)
+            .unwrap_err()
+            .to_string()
+            .contains("already fulfilled"));
+
+        let other = dir.path().join("other.key");
+        signing_key_file::init_typed(&other, SCHEME_ML_DSA_44)?;
+        let stranger = Secrets::with_storage(selected(other));
+        for error in [
+            ask(&stranger, "unauthorized").unwrap_err(),
+            stranger.request_decline(declined, None).unwrap_err(),
+            stranger.request_decline(saved, None).unwrap_err(),
+            save(&stranger).unwrap_err(),
+        ] {
+            assert!(error.is::<KeyedWriteRefused>(), "{error:#}");
+        }
+        storage.with_authored(|writer, _| {
+            let commits = writer.store().snapshot()?.keyed_commits(root)?;
+            assert_eq!(commits.len(), 4);
+            assert!(commits
+                .iter()
+                .all(|c| Author::Keyed(c.public_key()) == writer.author()));
+            Ok(())
+        })
     }
 
     #[test]

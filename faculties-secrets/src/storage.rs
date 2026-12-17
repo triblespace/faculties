@@ -720,7 +720,42 @@ where
     S: Store + CollectionStoreExt,
     R: BlobStoreGet + CapabilityProofRead,
 {
-    let view = observe(store)?;
+    fulfil_protected_with(
+        observe(store)?,
+        collection,
+        request,
+        workspace,
+        expected_fields,
+        values,
+        added,
+        by,
+        created_at,
+        protection,
+        |sealed| {
+            store
+                .commit(collection.source, signing_key, sealed.fragment)
+                .map_err(|error| anyhow!("publish protected secret request fulfilment: {error}"))?;
+            Ok(())
+        },
+    )
+}
+
+/// Validate and seal a protected reply against one observation. The caller
+/// signs the complete fragment in the selected collection, only on first save.
+#[allow(clippy::too_many_arguments)]
+pub fn fulfil_protected_with<R: BlobStoreGet>(
+    view: SecretsSnapshot<R>,
+    collection: SecretsCollection,
+    request: triblespace::core::id::Id,
+    workspace: Option<triblespace::core::id::Id>,
+    expected_fields: &[triblespace::core::id::Id],
+    values: &[super::request::ProvidedValue<'_>],
+    added: &[super::request::AddedField<'_>],
+    by: Option<triblespace::core::id::Id>,
+    created_at: IntervalValue,
+    protection: super::protected::Protection<'_>,
+    publish: impl FnOnce(super::SealedVersion) -> Result<()>,
+) -> Result<Fulfilment> {
     if !view.lag().is_current() {
         bail!(
             "the Secrets view lags its source ({}); retry once it is current",
@@ -753,11 +788,10 @@ where
     drop(view);
     let mut sealed = super::protected::prepare_laid_out(&label, &laid, created_at, protection)?;
     sealed.fragment += super::request::fulfils_fragment(sealed.secret, request, by);
-    store
-        .commit(collection.source, signing_key, sealed.fragment)
-        .map_err(|error| anyhow!("publish protected secret request fulfilment: {error}"))?;
+    let item = sealed.secret;
+    publish(sealed)?;
     Ok(Fulfilment {
-        items: vec![sealed.secret],
+        items: vec![item],
         reused: false,
         delivered: 0,
     })
@@ -778,6 +812,22 @@ where
     R: BlobStoreGet + CapabilityProofRead,
 {
     let view = observe(store)?;
+    let fragment = checked_decline(&view, collection, request, by)?;
+    drop(view);
+    store
+        .commit(collection.source, signing_key, fragment)
+        .map_err(|error| anyhow!("publish request decline: {error}"))?;
+    Ok(())
+}
+
+/// Prepare a decline only for a request in the selected destination that
+/// has no visible fulfilment. The publisher supplies its own signing scheme.
+pub fn checked_decline<R>(
+    view: &SecretsSnapshot<R>,
+    collection: SecretsCollection,
+    request: triblespace::core::id::Id,
+    by: Option<triblespace::core::id::Id>,
+) -> Result<super::Fragment> {
     let facts = view
         .facts()
         .ok_or_else(|| anyhow!("request {request:X} is not in this collection's view"))?;
@@ -797,15 +847,7 @@ where
     if !super::request::fulfilments(facts, request).is_empty() {
         bail!("request {request:X} is already fulfilled");
     }
-    drop(view);
-    store
-        .commit(
-            collection.source,
-            signing_key,
-            super::request::decline_fragment(request, by),
-        )
-        .map_err(|error| anyhow!("publish request decline: {error}"))?;
-    Ok(())
+    Ok(super::request::decline_fragment(request, by))
 }
 
 /// One existing version bound to the colony vault by adoption.
