@@ -17,7 +17,7 @@ use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use anyhow::{bail, Context, Result};
 use hifitime::Epoch;
-use triblespace::core::collection::{CollectionCommit, CollectionStoreExt};
+use triblespace::core::collection::CollectionRecordFingerprint;
 use triblespace::core::id::Id;
 use triblespace::core::query::TriblePattern;
 use triblespace::core::repo::pile::PileSnapshot;
@@ -241,23 +241,30 @@ pub struct PortableSeed {
 #[derive(Clone, Debug)]
 pub struct ImportReport {
     pub generation: [u8; 32],
-    pub knowledge_commit: CollectionCommit,
-    pub goals_commit: CollectionCommit,
+    pub knowledge_commit: crate::storage::Commit,
+    pub goals_commit: crate::storage::Commit,
+}
+
+fn commit_fingerprint(commit: crate::storage::Commit) -> CollectionRecordFingerprint {
+    use triblespace::core::collection::CollectionRecord;
+    match commit {
+        crate::storage::Commit::Legacy(record) => CollectionRecord::Commit(record).fingerprint(),
+        crate::storage::Commit::Keyed(record) => record.fingerprint(),
+    }
 }
 
 pub(crate) fn render_import(report: &ImportReport, out: &mut crate::out::Out<'_>) -> Result<()> {
-    use triblespace::core::collection::CollectionRecord;
     out.line(format!(
         "bootstrap generation {}",
         hex::encode(report.generation)
     ))?;
     out.line(format!(
         "knowledge COMMIT record fingerprint {}",
-        CollectionRecord::Commit(report.knowledge_commit).fingerprint()
+        commit_fingerprint(report.knowledge_commit)
     ))?;
     out.line(format!(
         "goals COMMIT record fingerprint {}",
-        CollectionRecord::Commit(report.goals_commit).fingerprint()
+        commit_fingerprint(report.goals_commit)
     ))
 }
 
@@ -357,10 +364,10 @@ fn normalize_source(content: &str, roots: &BTreeMap<Id, Id>) -> String {
 /// fixed source authorship. A revision read several ways is a source revision
 /// when any reading is, and replays exactly when any reading matches the seed.
 fn knowledge_fragment<P: TriblePattern, R: BlobStoreGet>(
-    key: &ed25519_dalek::VerifyingKey,
+    author_key: crate::storage::Author,
     current: Option<(&P, &R)>,
 ) -> Result<(Fragment, Vec<Id>)> {
-    let (mut out, author) = knowledge_model::author_record(key);
+    let (mut out, author) = knowledge_model::node_author_record(author_key);
 
     let mut roots = BTreeMap::new();
     let mut root_ids = Vec::with_capacity(KNOWLEDGE_SEED.len());
@@ -477,8 +484,10 @@ fn goals_fragment() -> Result<Fragment> {
 
 /// Build the exact self-contained logical seed for one recipient author.
 pub fn build(key: &ed25519_dalek::VerifyingKey) -> Result<PortableSeed> {
-    let (knowledge, knowledge_roots) =
-        knowledge_fragment(key, None::<(&TribleSet, &PileSnapshot)>)?;
+    let (knowledge, knowledge_roots) = knowledge_fragment(
+        crate::storage::Author::Legacy(*key),
+        None::<(&TribleSet, &PileSnapshot)>,
+    )?;
     Ok(PortableSeed {
         knowledge,
         goals: goals_fragment()?,
@@ -525,7 +534,8 @@ pub fn import(pile_path: &Path, key_path: Option<&Path>) -> Result<ImportReport>
 
 /// Import using the caller's explicit store owner, without reopening a shared pile.
 pub fn import_with_storage(storage: &crate::storage::Storage) -> Result<ImportReport> {
-    storage.with_store(|pile, signer, runtime| {
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
         if storage.collection_routes().is_some() {
             // This import reconciles existing facts before publishing. Check
             // both rights before maintaining views or committing either root.
@@ -533,28 +543,26 @@ pub fn import_with_storage(storage: &crate::storage::Storage) -> Result<ImportRe
                 crate::schemas::wiki::DEFAULT_SCOPE_ID,
                 crate::schemas::compass::DEFAULT_SCOPE_ID,
             ] {
-                storage.open_collection_read(pile, scope, signer.verifying_key(), runtime)?;
+                storage.open_collection_read_as(writer.store(), scope, &node, runtime)?;
             }
         }
-        let knowledge_source = storage.open_collection_write(
-            pile,
+        let knowledge_source = storage.open_collection_write_as(
+            writer.store(),
             crate::schemas::wiki::DEFAULT_SCOPE_ID,
-            signer.verifying_key(),
+            &node,
             runtime,
         )?;
-        let goals_source = storage.open_collection_write(
-            pile,
+        let goals_source = storage.open_collection_write_as(
+            writer.store(),
             crate::schemas::compass::DEFAULT_SCOPE_ID,
-            signer.verifying_key(),
+            &node,
             runtime,
         )?;
-        let latest = knowledge_model::latest_for_source(pile, knowledge_source)?;
+        writer.preflight_write(knowledge_source, runtime)?;
+        writer.preflight_write(goals_source, runtime)?;
+        let latest = knowledge_model::latest_for_source(writer.store(), knowledge_source)?;
         runtime
-            .block_on(async {
-                crate::storage::seed_attached(pile, latest, signer).await?;
-                crate::storage::ensure_downstream(pile, knowledge_source, signer).await?;
-                Ok::<_, anyhow::Error>(())
-            })
+            .block_on(writer.ensure_downstream_with(knowledge_source, latest))
             .context("ensure Knowledge before bootstrap import")?;
 
         // Read every admitted foundation through one fixed snapshot, even if
@@ -573,10 +581,11 @@ pub fn import_with_storage(storage: &crate::storage::Storage) -> Result<ImportRe
                 }
                 Ok(facts)
             };
-        let before = crate::storage::AcquiringReader::new(pile.snapshot()?, runtime.clone());
+        let before =
+            crate::storage::AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
         let knowledge_before = read_all(knowledge_source, &before)?;
         let (knowledge, knowledge_roots) =
-            knowledge_fragment(&signer.verifying_key(), Some((&knowledge_before, &before)))?;
+            knowledge_fragment(writer.author(), Some((&knowledge_before, &before)))?;
         let seed = PortableSeed {
             knowledge,
             goals: goals_fragment()?,
@@ -584,27 +593,20 @@ pub fn import_with_storage(storage: &crate::storage::Storage) -> Result<ImportRe
         };
         let expected_knowledge = seed.knowledge.facts().clone();
         let expected_goals = seed.goals.facts().clone();
-        let knowledge_commit = pile.commit(knowledge_source, signer, seed.knowledge)?;
+        let knowledge_commit = writer.commit(knowledge_source, seed.knowledge)?;
         runtime
-            .block_on(async {
-                crate::storage::seed_attached(pile, latest, signer).await?;
-                crate::storage::ensure_downstream(pile, knowledge_source, signer).await?;
-                Ok::<_, anyhow::Error>(())
-            })
+            .block_on(writer.ensure_downstream_with(knowledge_source, latest))
             .context("Bootstrap Knowledge was committed, but ensuring its views failed")?;
-        let goals_commit = pile
-            .commit(goals_source, signer, seed.goals)
+        let goals_commit = writer
+            .commit(goals_source, seed.goals)
             .context("Knowledge bootstrap facts were committed, but Goals publication failed")?;
+        let status = goals::status_register_for_source(writer.store(), goals_source)?;
         runtime
-            .block_on(async {
-                let status = goals::status_register_for_source(pile, goals_source)?;
-                crate::storage::seed_attached(pile, status, signer).await?;
-                crate::storage::ensure_downstream(pile, goals_source, signer).await?;
-                Ok::<_, anyhow::Error>(())
-            })
+            .block_on(writer.ensure_downstream_with(goals_source, status))
             .context("Bootstrap Goals were committed, but ensuring its views failed")?;
 
-        let after = crate::storage::AcquiringReader::new(pile.snapshot()?, runtime.clone());
+        let after =
+            crate::storage::AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
         let knowledge_after = read_all(knowledge_source, &after)?;
         // The seed's own texts must be readable; whatever else the collection
         // holds is read open-world by its readers, never checked here.
@@ -1208,5 +1210,121 @@ mod tests {
             import(&pile_path, Some(&key)).unwrap().knowledge_commit,
             replay.knowledge_commit
         );
+    }
+
+    #[test]
+    fn typed_bootstrap_imports_replays_and_reopens_without_legacy_key() -> Result<()> {
+        use crate::goals::operations::Goals;
+        use crate::knowledge::operations::Knowledge;
+        use crate::out::{Out, Part};
+        use crate::storage::{Author, Storage};
+        use triblespace::core::{
+            repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44, signing_key_file,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("bootstrap.pile");
+        File::create(&path)?;
+        let key = dir.path().join("self.key");
+        let other = dir.path().join("other.key");
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        signing_key_file::init_typed(&other, SCHEME_ML_DSA_44)?;
+
+        let wiki_scope = crate::schemas::wiki::DEFAULT_SCOPE_ID;
+        let goals_scope = crate::schemas::compass::DEFAULT_SCOPE_ID;
+        let bootstrap = Storage::shared_local(path.clone(), Some(key.clone()));
+        let (wiki_root, goals_root) = bootstrap.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let wiki = bootstrap
+                .open_collection_write_as(writer.store(), wiki_scope, &node, runtime)?
+                .handle();
+            let goals = bootstrap
+                .open_collection_write_as(writer.store(), goals_scope, &node, runtime)?
+                .handle();
+            Ok((wiki, goals))
+        })?;
+        let routes = [(wiki_scope, wiki_root), (goals_scope, goals_root)];
+        let storage = bootstrap.with_collections(routes.into());
+
+        let first = import_with_storage(&storage)?;
+        let second = import_with_storage(&storage)?;
+        assert_eq!(
+            first.knowledge_commit.data(),
+            second.knowledge_commit.data()
+        );
+        assert_eq!(first.goals_commit.data(), second.goals_commit.data());
+
+        let mut rendered = String::new();
+        render_import(
+            &first,
+            &mut Out::new(&mut |part| {
+                if let Part::Text { text } = part {
+                    rendered.push_str(&text);
+                }
+                Ok(())
+            }),
+        )?;
+        assert!(rendered.contains("knowledge COMMIT record fingerprint"));
+        assert!(rendered.contains("goals COMMIT record fingerprint"));
+        storage.close()?;
+
+        // Missing explicit Goals route refuses cleanly without mutating Knowledge.
+        let missing_goals = Storage::new(path.clone(), Some(key.clone()))
+            .with_collections([(wiki_scope, wiki_root)].into());
+        assert!(import_with_storage(&missing_goals).is_err());
+
+        // Unauthorized ML-DSA-44 key refuses cleanly.
+        let denied = Storage::new(path.clone(), Some(other)).with_collections(routes.into());
+        assert!(import_with_storage(&denied).is_err());
+
+        // Reopen with only the ML-DSA-44 key and read back via Knowledge and Goals.
+        let reopened = Storage::shared_local(path, Some(key)).with_collections(routes.into());
+        let knowledge = Knowledge::with_storage(reopened.clone());
+        let entries = knowledge.list(&crate::knowledge::operations::ListOptions {
+            tags: vec!["bootstrap".to_owned()],
+            ..Default::default()
+        })?;
+        assert!(entries.notes.is_empty(), "{:?}", entries.notes);
+        for spec in KNOWLEDGE_SEED {
+            assert!(
+                entries.value.contains(spec.title),
+                "missing bootstrap knowledge title {:?}",
+                spec.title
+            );
+        }
+        let health =
+            crate::knowledge::health::KnowledgeHealth::with_storage(reopened.clone()).health()?;
+        assert!(health.notes.is_empty(), "{:?}", health.notes);
+        assert_eq!(health.value.entries, KNOWLEDGE_SEED.len());
+        assert_eq!(health.value.links.missing, 0);
+
+        let goals_api = Goals::with_storage(reopened.clone());
+        let listed_goals = goals_api.list(crate::goals::operations::ListOptions {
+            all: true,
+            ..Default::default()
+        })?;
+        for spec in GOALS_SEED {
+            assert!(
+                listed_goals.contains(spec.title),
+                "missing bootstrap goal title {:?}",
+                spec.title
+            );
+        }
+
+        reopened.with_authored(|writer, _| {
+            let snap = writer.store().snapshot()?;
+            let wiki_commits = snap.keyed_commits(wiki_root)?;
+            assert!(!wiki_commits.is_empty());
+            assert!(wiki_commits
+                .iter()
+                .all(|commit| Author::Keyed(commit.public_key()) == writer.author()));
+            let goals_commits = snap.keyed_commits(goals_root)?;
+            assert!(!goals_commits.is_empty());
+            assert!(goals_commits
+                .iter()
+                .all(|commit| Author::Keyed(commit.public_key()) == writer.author()));
+            Ok(())
+        })?;
+        reopened.close()
     }
 }
