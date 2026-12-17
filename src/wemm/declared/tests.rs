@@ -1880,3 +1880,429 @@ fn keyed_daemon_resumes_a_declared_index_without_a_legacy_secret() -> Result<()>
     assert!(daemon.pass()?.retry_at.is_none());
     check(0)
 }
+
+/// End-to-end WeMM keyed DERIVE qualification (ORDER.md §4.4 / C0):
+/// - Pure ML-DSA-44 successor source + derived WeMM index (ZERO Ed25519 keys).
+/// - Real 4096-dim NVFP4 quantized rows via `RowStandIn` (no GPU required).
+/// - Unadmitted producer (`Host C`, READ-only on source & target):
+///   (1) `Daemon::pass` refuses at `check index WRITE` before binding any model
+///       (`binds.is_empty()`), writes 0 `KeyedDerive` leaves, leaves backlog untouched.
+///   (2) Raw validly-signed `KeyedDerive` from `Host C` carrying a rogue NVFP4 row
+///       is completely ignored by cold `Host B`'s `wemm::Asked::cosines`
+///       (`missing == 2`, empty cosines).
+/// - Authorized producer (`Host A`) derives both new successor source facts via
+///   `Daemon::pass`, replicates into `Host B`'s pile (pile union, with `Host C`'s
+///   rogue leaf still present), and cold-reopened `Host B` scores ONLY `Host A`'s
+///   authorized rows via `wemm::Asked::cosines` (`missing == 0`, cosine > 0.95 for
+///   the queried text handle, zero hits for `Host C`'s rogue handle).
+#[test]
+fn keyed_wemm_derive_replicates_to_cold_second_holder_and_rejects_unadmitted_producer() -> Result<()>
+{
+    use crate::wemm::Asked;
+    use triblespace::core::blob::encodings::utf8string::UTF8String;
+    use triblespace::core::blob::TryFromBlob;
+    use triblespace::core::capability::capability_action;
+    use triblespace::core::collection::descriptor::named_with_policies;
+    use triblespace::core::collection::successor::quorum_binding;
+    use triblespace::core::collection::{
+        KeyedDerive, KeyedFoundation, ACTION_READ, ACTION_WRITE,
+    };
+    use triblespace::core::inline::encodings::hash::Handle;
+    use triblespace::core::inline::Inline;
+    use triblespace::core::repo::{BlobStoreGet, BlobStorePut, KeyedCommitRead};
+    use triblespace::core::signing::{
+        SigningPublicKey, SigningSignature, SCHEME_ML_DSA_44,
+    };
+    use triblespace::core::signing_key_file;
+    use triblespace::core::trible::TribleSet;
+    use triblespace::prelude::{find, pattern};
+    use triblespace_search::nvfp4::NvFp4CosineSet;
+
+    /// Stand-in WeMM mapping that emits real 4096-dim NVFP4 quantized unit-basis
+    /// rows matching `TestBinder::embed_text` (`vector[text.len() % 4096] = 1.0`).
+    struct RowStandIn(WemmIndex<Embedding>);
+
+    impl DeriveMapping for RowStandIn {
+        type Source = SimpleArchive;
+        type Target = NvFp4CosineSet<Embedding>;
+
+        fn fragment(&self) -> Fragment {
+            self.0.fragment()
+        }
+
+        fn bind(source: &Fragment, target: &Fragment) -> Result<Self, CollectionOperationError> {
+            WemmIndex::<Embedding>::bind(source, target).map(Self)
+        }
+
+        fn computable_here(&self) -> bool {
+            BOUND.get() == Some(self.0.identity())
+        }
+
+        fn map<R: StoreRead>(
+            &self,
+            source: &Blob<SimpleArchive>,
+            reader: &R,
+        ) -> Result<Blob<Self::Target>, CollectionOperationError> {
+            assert!(self.computable_here(), "mapped under another model");
+            let facts: TribleSet = source
+                .clone()
+                .try_from_blob()
+                .map_err(|e| CollectionOperationError::Fatal(format!("decode source: {e:?}")))?;
+            let mut rows = Vec::new();
+            for h in find!(
+                h: Inline<Handle<UTF8String>>,
+                pattern!(&facts, [{ _?e @ metadata::name: ?h }])
+            ) {
+                let text: anybytes::View<str> = reader
+                    .get(h)
+                    .map_err(|e| CollectionOperationError::Fatal(format!("read name: {e:?}")))?;
+                let mut vector = vec![0.0_f32; 4096];
+                vector[text.as_ref().len() % 4096] = 1.0;
+                let row = mary::nn::nvfp4_cosine::QuantizedRow::quantize(&vector, 4096)
+                    .map_err(|e| CollectionOperationError::Fatal(format!("quantize: {e}")))?;
+                rows.push((h.raw, row));
+            }
+            NvFp4CosineSet::from_quantized_rows_4096(rows)
+                .map_err(|e| CollectionOperationError::Fatal(e.to_string()))
+        }
+    }
+
+    struct RowBinder {
+        log: Arc<Mutex<Log>>,
+    }
+
+    impl Binder for RowBinder {
+        type Model = WemmIdentity;
+
+        fn bind(&mut self, identity: WemmIdentity) -> Result<WemmIdentity> {
+            self.log.lock().unwrap().binds.push(identity);
+            Ok(identity)
+        }
+
+        fn keeps_every_bind(&self) -> bool {
+            false
+        }
+
+        fn maintain<'a, S>(
+            &self,
+            model: &WemmIdentity,
+            pile: &'a mut S,
+            target: Target,
+            _backlog: usize,
+            signer: &'a impl Backfill<S>,
+            budget: Budget,
+        ) -> Derivation<'a, S>
+        where
+            S: Store + AsyncBlobStoreAcquire + Send,
+        {
+            let (log, model) = (self.log.clone(), *model);
+            let inner = WithBound {
+                model,
+                inner: signer.backfill::<RowStandIn>(pile, target, budget),
+            };
+            Box::pin(async move {
+                let after = inner.await?;
+                log.lock()
+                    .unwrap()
+                    .maintained
+                    .push((model, target.handle()));
+                Ok(after)
+            })
+        }
+
+        fn embed_text(
+            &self,
+            model: &WemmIdentity,
+            text: &str,
+        ) -> Result<std::result::Result<Vec<f32>, String>> {
+            self.log
+                .lock()
+                .unwrap()
+                .embedded
+                .push((*model, text.to_owned()));
+            let mut vector = vec![0.0_f32; 4096];
+            vector[text.len() % 4096] = 1.0;
+            Ok(Ok(vector))
+        }
+
+        fn embed_content(
+            &self,
+            model: &WemmIdentity,
+            bytes: &[u8],
+        ) -> Result<std::result::Result<Vec<f32>, String>> {
+            self.log
+                .lock()
+                .unwrap()
+                .embedded_content
+                .push((*model, bytes.to_vec()));
+            let mut vector = vec![0.0_f32; 4096];
+            vector[bytes.len() % 4096] = 1.0;
+            Ok(Ok(vector))
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let key_a_path = dir.path().join("host_a.key");
+    let key_b_path = dir.path().join("host_b.key");
+    let key_c_path = dir.path().join("host_c.key");
+    let signer_a = signing_key_file::init_typed(&key_a_path, SCHEME_ML_DSA_44)?;
+    let signer_b = signing_key_file::init_typed(&key_b_path, SCHEME_ML_DSA_44)?;
+    let signer_c = signing_key_file::init_typed(&key_c_path, SCHEME_ML_DSA_44)?;
+
+    let pile_a = dir.path().join("host_a.pile");
+    let pile_b = dir.path().join("host_b.pile");
+    let pile_c = dir.path().join("host_c.pile");
+    for p in [&pile_a, &pile_b, &pile_c] {
+        std::fs::File::create(p)?;
+    }
+
+    let model = identity(7, GB10_NATIVE_BF16_PROFILE);
+    // Shared keyed successor source: READ by A/B/C, WRITE by A only (so B is
+    // a READ-only second holder and C is an unadmitted producer).
+    let source_desc = named_with_policies::<SimpleArchive>(
+        "memory-successor",
+        quorum_binding(
+            entity! { capability_action: ACTION_READ },
+            [
+                signer_a.public_key(),
+                signer_b.public_key(),
+                signer_c.public_key(),
+            ],
+            1,
+        )? + quorum_binding(
+            entity! { capability_action: ACTION_WRITE },
+            [signer_a.public_key()],
+            1,
+        )?,
+    );
+
+    let alpha_text = "wemm-successor-alpha"; // len 20
+    let beta_text = "wemm-successor-beta-long"; // len 24
+    let rogue_doc_handle = [0xEE_u8; 32];
+
+    // Step 1: Host A writes 2 new successor source facts and registers the WeMM index,
+    // seeding 0 leaves on `pile_c` copy first and 1 leaf on `pile_a` (discoverable).
+    let storage_a = Storage::shared_local(pile_a.clone(), Some(key_a_path.clone()));
+    let (source, target, alpha_handle, alpha_locator) = storage_a.with_authored(|writer, _| {
+        let source = writer
+            .store()
+            .register_collection::<SimpleArchive>(source_desc.clone())?;
+        let mut frag_a = entity! { _ @ metadata::name: alpha_text };
+        let alpha_h = frag_a.put::<UTF8String, _>(alpha_text.to_owned());
+        let commit_a = writer.commit(source, frag_a)?;
+        let crate::storage::Commit::Keyed(kc_a) = commit_a else {
+            panic!("expected keyed commit on successor source");
+        };
+        let frag_b = entity! { _ @ metadata::name: beta_text };
+        writer.commit(source, frag_b)?;
+        let before = writer.store().snapshot()?;
+        let (_, target) = super::super::register_index(
+            writer.store(),
+            source,
+            &[metadata::name.id()],
+            model,
+            &before,
+        )?;
+        Ok((source, target, alpha_h.raw, SourceLocator::of(kc_a.data().raw)))
+    })?;
+    storage_a.close()?;
+
+    // Step 2: Copy pre-derivation pile to Host B and Host C.
+    // On Host C (unadmitted producer): inject a raw validly-signed KeyedDerive for
+    // `alpha_locator` carrying a rogue NVFP4 row (so the index is discoverable AND
+    // we test both write-side refusal before model bind AND reader-side rejection).
+    std::fs::copy(&pile_a, &pile_c)?;
+    let rogue_blob = {
+        let mut v = vec![0.0_f32; 4096];
+        v[alpha_text.len() % 4096] = 1.0;
+        let row = mary::nn::nvfp4_cosine::QuantizedRow::quantize(&v, 4096).unwrap();
+        NvFp4CosineSet::<Embedding>::from_quantized_rows_4096([(rogue_doc_handle, row)]).unwrap()
+    };
+    {
+        let mut raw_c = triblespace::core::repo::pile::Pile::open_as_keyed(
+            &pile_c,
+            signer_c.public_key().get_handle(),
+        )?;
+        raw_c.refresh()?;
+        raw_c.put::<SigningPublicKey, _>(signer_c.public_key())?;
+        let rogue_out = raw_c.put::<NvFp4CosineSet<Embedding>, _>(rogue_blob)?;
+        let (rogue_claim, _, rogue_sig) = KeyedDerive::sign(
+            &signer_c,
+            target.handle(),
+            alpha_locator,
+            Inline::new(rogue_out.raw),
+        )?;
+        raw_c.put::<SigningSignature, _>(rogue_sig)?;
+        raw_c.insert_keyed_derive(&rogue_claim)?;
+        raw_c.close()?;
+    }
+
+    // Negative control 1 (write-side on Host C): Upkeep::pass must refuse at
+    // `check index WRITE` BEFORE binding any model and leave underived == 2.
+    {
+        let storage_c = Storage::shared_local(pile_c.clone(), Some(key_c_path.clone()));
+        let log_c = Arc::new(Mutex::new(Log::default()));
+        let lines_c = Arc::new(Mutex::new(Vec::new()));
+        let sink_c = collector(&lines_c);
+        let reg_c = Registration::checked(
+            config(1, &[model]),
+            RowBinder {
+                log: Arc::clone(&log_c),
+            },
+            sink_c.clone(),
+        )?;
+        let mut upkeep_c = Upkeep::alone(reg_c, sink_c);
+        let _ = upkeep_c.pass(&storage_c)?;
+        let lines_c = lines_c.lock().unwrap().clone();
+        assert!(
+            lines_c.iter().any(|l| {
+                l.contains(&short(target.handle())) && l.contains("check index WRITE")
+            }),
+            "expected unadmitted Host C WRITE refusal in pass lines: {lines_c:?}",
+        );
+        assert!(
+            log_c.lock().unwrap().binds.is_empty(),
+            "unadmitted producer must never bind a GPU model"
+        );
+        storage_c.with_authored(|writer, _| {
+            let snap = writer.store().snapshot()?;
+            assert_eq!(underived(&snap, source, target)?, 2);
+            Ok(())
+        })?;
+        storage_c.close()?;
+    }
+
+    // Copy Host C's pile (holding source facts + Host C's rogue KeyedDerive, NO Host A leaves)
+    // to Host B. Negative control 2 (cold reader on Host B): Asked::cosines must report
+    // missing == 2 and ZERO cosines from Host C's rogue leaf!
+    std::fs::copy(&pile_c, &pile_b)?;
+    {
+        let storage_b = Storage::shared_local(pile_b.clone(), Some(key_b_path.clone()));
+        let log_b = Arc::new(Mutex::new(Log::default()));
+        let lines_b = Arc::new(Mutex::new(Vec::new()));
+        let sink_b = collector(&lines_b);
+        let reg_b = Registration::checked(
+            config(1, &[model]),
+            RowBinder {
+                log: Arc::clone(&log_b),
+            },
+            sink_b.clone(),
+        )?;
+        let upkeep_b = Upkeep::alone(reg_b, sink_b);
+        // Prime Host B's local query embedding cache for `alpha_text`.
+        let _ = Asked::text_as(&storage_b, model, alpha_text, Duration::ZERO);
+        let answered = storage_b
+            .with_authored(|writer, rt| upkeep_b.other().serve_queries(writer, rt))?;
+        assert_eq!(answered, 1);
+        let asked = Asked::text_as(&storage_b, model, alpha_text, Duration::ZERO)?;
+        let scores = storage_b.with_authored(|writer, rt| {
+            asked.cosines(writer.store(), source, &[metadata::name.id()], rt)
+        })?;
+        assert_eq!(
+            scores.missing, 2,
+            "Host C's rogue KeyedDerive must leave both source facts underived on Host B"
+        );
+        assert!(
+            scores.cosines.is_empty(),
+            "Host C's rogue NVFP4 row must never appear in Host B's cosines"
+        );
+        storage_b.close()?;
+    }
+
+    // Step 3: Authorized Host A seeds discovery + runs Upkeep::pass -> derives both
+    // successor source facts with real NVFP4 quantized rows via ML-DSA-44 KeyedDerive.
+    {
+        let storage_a = Storage::shared_local(pile_a.clone(), Some(key_a_path.clone()));
+        let log_a = Arc::new(Mutex::new(Log::default()));
+        // Make target discoverable by seeding the first leaf via `node.backfill`,
+        // then let `Upkeep::pass` derive the remaining leaf.
+        storage_a.with_authored(|writer, rt| {
+            let crate::storage::NodeKey::Keyed(node) = writer.key() else {
+                unreachable!()
+            };
+            let (_, _) = rt.block_on(WithBound {
+                model,
+                inner: node.backfill::<RowStandIn>(
+                    writer.store(),
+                    target,
+                    Budget::SourceBytes(1),
+                ),
+            })?;
+            Ok(())
+        })?;
+        let lines_a = Arc::new(Mutex::new(Vec::new()));
+        let sink_a = collector(&lines_a);
+        let reg_a = Registration::checked(
+            config(1, &[model]),
+            RowBinder {
+                log: Arc::clone(&log_a),
+            },
+            sink_a.clone(),
+        )?;
+        let mut upkeep_a = Upkeep::alone(reg_a, sink_a);
+        let _ = upkeep_a.pass(&storage_a)?;
+        let _ = upkeep_a.pass(&storage_a)?;
+        storage_a.with_authored(|writer, _| {
+            let snap = writer.store().snapshot()?;
+            assert_eq!(underived(&snap, source, target)?, 0);
+            let leaves = snap.keyed_foundations(target.handle())?;
+            assert_eq!(leaves.len(), 2);
+            for leaf in leaves {
+                let KeyedFoundation::Derive(d) = leaf else {
+                    panic!("expected KeyedDerive")
+                };
+                assert_eq!(d.public_key(), signer_a.public_key().get_handle());
+                d.verify(&*snap)?;
+            }
+            Ok(())
+        })?;
+        storage_a.close()?;
+    }
+
+    // Step 4: Replicate Host A's pile into Host B via pile concatenation (pile union),
+    // keeping Host C's rogue KeyedDerive present in Host B's pile, then cold-reopen Host B
+    // with ONLY Host B's ML-DSA-44 key (no Host A key, no model bound).
+    {
+        use std::io::Write;
+        let bytes_a = std::fs::read(&pile_a)?;
+        let mut f_b = std::fs::OpenOptions::new().append(true).open(&pile_b)?;
+        f_b.write_all(&bytes_a)?;
+        f_b.sync_all()?;
+    }
+
+    {
+        let storage_b = Storage::shared_local(pile_b.clone(), Some(key_b_path.clone()));
+        // Query embedding was already cached on Host B's own keyed wemm-queries collection,
+        // so cold reopen needs ZERO model bind to score the replicated NVFP4 index!
+        let asked = Asked::text_as(&storage_b, model, alpha_text, Duration::ZERO)?;
+        let scores = storage_b.with_authored(|writer, rt| {
+            asked.cosines(writer.store(), source, &[metadata::name.id()], rt)
+        })?;
+        assert_eq!(
+            scores.missing, 0,
+            "cold second holder Host B must have 0 missing foundations after replication"
+        );
+        assert_eq!(
+            scores.cosines.len(),
+            2,
+            "Host B must see strictly the 2 authorized rows (not Host C's rogue row)"
+        );
+        let alpha_score = scores
+            .cosines
+            .cosine(&Inline::<Handle<UTF8String>>::new(alpha_handle))
+            .expect("exact alpha TextHandle must be scored on cold Host B");
+        assert!(
+            alpha_score > 0.95,
+            "expected high cosine for exact matching text, got {alpha_score}"
+        );
+        assert!(
+            scores
+                .cosines
+                .cosine(&Inline::<Handle<UTF8String>>::new(rogue_doc_handle))
+                .is_none(),
+            "unadmitted Host C rogue handle must never appear in cold Host B query results"
+        );
+        storage_b.close()?;
+    }
+    Ok(())
+}
