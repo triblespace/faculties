@@ -55,6 +55,8 @@ pub const KIND_SOURCE_PROVENANCE: Id = id_hex!("02B3830DB64357ED4D6A6AA6ABCCF271
 pub mod attrs {
     use super::*;
     attributes! {
+        // A typed node's author description. Ed25519 authors keep attestation::signed_by.
+        "0D7FAA32A1A29A1D77D8498227416D53" as author_key: inlineencodings::Handle<triblespace::core::signing::SigningPublicKey>;
         // Revision DAG.
         //
         // `supersedes` is NOT minted here: the canonical

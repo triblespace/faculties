@@ -35,7 +35,7 @@ use anyhow::{anyhow, bail, Context, Result};
 #[cfg(test)]
 use hifitime::Epoch;
 use triblespace::core::collection::latest::LatestIndex;
-use triblespace::core::collection::{CollectionCommit, CollectionSnapshotExt, CollectionStoreExt};
+use triblespace::core::collection::{CollectionSnapshotExt, CollectionStoreExt};
 use triblespace::core::metadata;
 use triblespace::core::query::TriblePattern;
 use triblespace::core::repo::pile::PileSnapshot;
@@ -474,6 +474,7 @@ struct KnowledgeView {
 }
 
 impl KnowledgeStorage<'_> {
+    #[cfg(test)]
     fn with_pile<T>(
         &self,
         f: impl FnOnce(
@@ -503,28 +504,20 @@ impl KnowledgeStorage<'_> {
         search_need: Option<super::index::Need>,
         prepare: impl FnMut(&KnowledgeView, &[FactArchive]) -> Result<T>,
     ) -> Result<T> {
-        // One validated signer per operation: it chooses the path and runs the read.
-        let signer = match self.storage.node_signer()? {
-            crate::storage::NodeSigner::Keyed(signer) => {
-                return self.keyed_views(signer, scopes, search_need, prepare);
-            }
-            crate::storage::NodeSigner::Legacy(signer) => signer,
-        };
-        self.storage.with_store_as(signer, |pile, signer, runtime| {
-            let source = self.storage.open_collection_read(
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let pile = writer.store();
+            let source = self.storage.open_collection_read_as(
                 pile,
                 schema::DEFAULT_SCOPE_ID,
-                signer.verifying_key(),
+                &node,
                 runtime,
             )?;
             let mut auxiliaries = Vec::with_capacity(scopes.len());
             for &(scope, label) in scopes {
-                let collection = self.storage.open_collection_read(
-                    pile,
-                    scope,
-                    signer.verifying_key(),
-                    runtime,
-                )?;
+                let collection = self
+                    .storage
+                    .open_collection_read_as(pile, scope, &node, runtime)?;
                 auxiliaries.push((collection, label));
             }
             views_in_with_search(
@@ -537,43 +530,6 @@ impl KnowledgeStorage<'_> {
                 prepare,
             )
         })
-    }
-
-    /// [`Self::views`] as a typed ML-DSA-44 node key: a resident-only store
-    /// opened as the key's handle, each collection the explicitly configured
-    /// one with READ decided for the key, and the same read over what the
-    /// store believes, which is this key's own keyed attachments.
-    fn keyed_views<T>(
-        &self,
-        signer: triblespace::core::signing::Signer,
-        scopes: &[(Id, &str)],
-        search_need: Option<super::index::Need>,
-        prepare: impl FnMut(&KnowledgeView, &[FactArchive]) -> Result<T>,
-    ) -> Result<T> {
-        self.storage
-            .with_keyed_store_as(signer, |pile, signer, runtime| {
-                let source = self.storage.open_collection_read_keyed(
-                    pile,
-                    schema::DEFAULT_SCOPE_ID,
-                    signer,
-                )?;
-                let mut auxiliaries = Vec::with_capacity(scopes.len());
-                for &(scope, label) in scopes {
-                    let collection = self
-                        .storage
-                        .open_collection_read_keyed(pile, scope, signer)?;
-                    auxiliaries.push((collection, label));
-                }
-                views_in_with_search(
-                    pile,
-                    source,
-                    &auxiliaries,
-                    runtime,
-                    self.notes,
-                    search_need,
-                    prepare,
-                )
-            })
     }
 
     fn view<T>(&self, mut prepare: impl FnMut(&KnowledgeView) -> Result<T>) -> Result<T> {
@@ -599,31 +555,32 @@ impl KnowledgeStorage<'_> {
         })
     }
 
-    fn publish(&self, fragment: Fragment) -> Result<CollectionCommit> {
-        self.with_pile(|pile, signer, runtime| {
-            let collection = self.storage.open_collection_write(
-                pile,
+    fn publish(&self, fragment: Fragment) -> Result<crate::storage::Commit> {
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let collection = self.storage.open_collection_write_as(
+                writer.store(),
                 schema::DEFAULT_SCOPE_ID,
-                signer.verifying_key(),
+                &node,
                 runtime,
             )?;
-            crate::collection_names::require_command_write_admission_acquiring(
-                pile,
-                collection,
-                signer,
-                "Knowledge",
-                "knowledge show",
-                runtime,
-            )?;
-            let commit = pile
-                .commit(collection, signer, fragment)
+            if let crate::storage::NodeKey::Legacy(signer) = writer.key() {
+                crate::collection_names::require_command_write_admission_acquiring(
+                    writer.store(),
+                    collection,
+                    signer,
+                    "Knowledge",
+                    "knowledge show",
+                    runtime,
+                )?;
+            }
+            let commit = writer
+                .commit(collection, fragment)
                 .context("publish Knowledge fragment")?;
             runtime
                 .block_on(async {
-                    let latest = knowledge_model::latest_for_source(pile, collection)?;
-                    crate::storage::seed_attached(pile, latest, signer).await?;
-                    crate::storage::ensure_downstream(pile, collection, signer).await?;
-                    Ok::<_, anyhow::Error>(())
+                    let latest = knowledge_model::latest_for_source(writer.store(), collection)?;
+                    writer.ensure_downstream_with(collection, latest).await
                 })
                 .context(
                     "Knowledge fragment was committed, but ensuring its derived views failed",
@@ -633,8 +590,9 @@ impl KnowledgeStorage<'_> {
     }
 
     fn author_fragment(&self) -> Result<(Fragment, Id)> {
-        self.storage
-            .with_store(|_, signer, _| Ok(knowledge_model::author_record(&signer.verifying_key())))
+        Ok(knowledge_model::node_author_record(
+            self.storage.node_key()?.author(),
+        ))
     }
 }
 
@@ -3246,11 +3204,13 @@ fn similar_scores(
     scorer: crate::wemm::Scorer<'_>,
     query: &str,
 ) -> Result<(Vec<(f64, Id)>, Option<String>)> {
-    storage.with_pile(|pile, signer, runtime| {
-        let source = storage.storage.open_collection_read(
+    storage.storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let pile = writer.store();
+        let source = storage.storage.open_collection_read_as(
             pile,
             schema::DEFAULT_SCOPE_ID,
-            signer.verifying_key(),
+            &node,
             runtime,
         )?;
         let query = crate::wemm::Query::Text(query);
@@ -3271,11 +3231,13 @@ fn cmd_similar(
     scorer: crate::wemm::Scorer<'_>,
     query: String,
 ) -> Result<String> {
-    storage.with_pile(|pile, signer, runtime| {
-        let source = storage.storage.open_collection_read(
+    storage.storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let pile = writer.store();
+        let source = storage.storage.open_collection_read_as(
             pile,
             schema::DEFAULT_SCOPE_ID,
-            signer.verifying_key(),
+            &node,
             runtime,
         )?;
         let query = crate::wemm::Query::Text(&query);
@@ -3401,6 +3363,55 @@ mod tests {
     use std::fs::File;
     use triblespace::core::blob::MemoryBlobStoreSnapshot;
     use triblespace::core::repo::{BlobStoreList, MissingBlob, WantRead};
+
+    #[test]
+    fn typed_knowledge_reopens_with_its_author_and_search_covers() -> Result<()> {
+        use triblespace::core::{signing::SCHEME_ML_DSA_44, signing_key_file};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("knowledge.pile");
+        File::create(&path)?;
+        let key = dir.path().join("self.key");
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let owner = Storage::shared_local(path, Some(key));
+        let knowledge = Knowledge::with_storage(owner.clone());
+        let first = knowledge.create("Freesia", "Yellow flowers", &[], false)?;
+        assert_eq!(crate::knowledge::index::index(&owner)?, [1; 4]);
+        knowledge.create("Violet", "Small blossoms", &[], false)?;
+        owner.close()?;
+        assert!(knowledge
+            .show(&format!("{first:x}"), true)?
+            .value
+            .contains("Yellow flowers"));
+        assert!(knowledge
+            .search("blossoms", false, false)?
+            .value
+            .contains("Violet"));
+        let health = crate::knowledge::health::KnowledgeHealth::with_storage(owner.clone());
+        assert_eq!(health.health()?.value.entries, 2);
+        let crate::storage::Author::Keyed(handle) = owner.node_key()?.author() else {
+            unreachable!()
+        };
+        for need in [
+            crate::knowledge::index::Need::Word,
+            crate::knowledge::index::Need::Trigram,
+        ] {
+            knowledge.storage().search_view(need, |view| {
+                use triblespace::core::repo::KeyedCommitRead;
+                assert!(view.search_covers.is_some());
+                let commits = view.reader.keyed_commits(view.source)?;
+                assert_eq!(commits.len(), 2);
+                assert!(commits.iter().all(|commit| commit.public_key() == handle));
+                let author = knowledge_model::revision_records(&view.facts, first)[0].author.unwrap();
+                assert!(find!(key: Inline<inlineencodings::Handle<triblespace::core::signing::SigningPublicKey>>,
+                    pattern!(&view.facts, [{ author @ schema::attrs::author_key: ?key }])
+                ).any(|key| key == handle));
+                let model = FrontierModel::load(&view.reader, &view.facts, &view.latest)?;
+                assert_eq!(model.classify(author), LinkClass::Unwritten(Some(knowledge_model::OtherKind::Author)));
+                Ok(())
+            })?;
+        }
+        owner.close()
+    }
 
     #[test]
     fn typst_validation_world_refuses_external_sources_and_files() {

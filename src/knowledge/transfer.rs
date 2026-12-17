@@ -213,6 +213,7 @@ fn gather_revision<P: TriblePattern>(space: &P, revision: Id) -> Gathered {
             continue;
         };
         carry(space, author, &attestation::signed_by, &mut facts);
+        carry(space, author, &attrs::author_key, &mut facts);
     }
     for tag in tags {
         let Ok(tag) = tag.try_from_inline::<Id>() else {

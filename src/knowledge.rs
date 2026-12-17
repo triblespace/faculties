@@ -551,6 +551,17 @@ pub fn entry_history<P: TriblePattern>(space: &P, entry: &EntryRecord) -> Vec<Re
     output
 }
 
+pub(crate) fn node_author_record(author: crate::storage::Author) -> (Fragment, Id) {
+    match author {
+        crate::storage::Author::Legacy(key) => author_record(&key),
+        crate::storage::Author::Keyed(key) => {
+            let fragment = entity! { attrs::author_key: key };
+            let author = fragment.root().expect("author description root");
+            (fragment, author)
+        }
+    }
+}
+
 pub fn author_record(key: &VerifyingKey) -> (Fragment, Id) {
     let key: PublicKeyValue = (*key).to_inline();
     let fragment = entity! { attestation::signed_by: key };
@@ -945,6 +956,12 @@ impl FrontierModel {
         for id in find!(
             id: Id,
             pattern!(facts, [{ ?id @ attestation::signed_by: _?key }])
+        ) {
+            kinds.insert(id, OtherKind::Author);
+        }
+        for id in find!(
+            id: Id,
+            pattern!(facts, [{ ?id @ attrs::author_key: _?key }])
         ) {
             kinds.insert(id, OtherKind::Author);
         }

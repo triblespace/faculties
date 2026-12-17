@@ -206,26 +206,18 @@ pub(crate) fn complete_covers(
 /// keep them current via `ensure_downstream`. Returns
 /// `[title_word_docs, body_word_docs, title_trigram_docs, body_trigram_docs]`.
 pub fn index(storage: &Storage) -> Result<[usize; 4]> {
-    storage.with_store(|store, signer, runtime| {
-        let collection = storage.open_collection_write(
-            store,
-            DEFAULT_SCOPE_ID,
-            signer.verifying_key(),
-            runtime,
-        )?;
-        let covers = attach_covers(store, collection)?;
-        let snapshot = runtime.block_on(async {
-            let mut last = None;
-            for target in covers.all() {
-                last = Some(
-                    store
-                        .maintain_attached(target, signer)
-                        .await
-                        .context("maintain a Knowledge BM25 cover")?,
-                );
-            }
-            Ok::<_, anyhow::Error>(last.expect("four covers"))
-        })?;
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let collection =
+            storage.open_collection_write_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?;
+        writer.preflight_write(collection, runtime)?;
+        let covers = attach_covers(writer.store(), collection)?;
+        for target in covers.all() {
+            writer
+                .maintain_attached(target, runtime)
+                .context("maintain a Knowledge BM25 cover")?;
+        }
+        let snapshot = writer.store().snapshot()?;
         let reader = AcquiringReader::new(snapshot, runtime.clone());
         let count_word = |col| -> Result<usize> {
             let view = reader.attached_acquiring(col)?.view::<WordView>()?;

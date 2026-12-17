@@ -330,11 +330,13 @@ fn with_model<T>(
     use triblespace::core::collection::{CollectionSnapshotExt, CollectionStoreExt};
     use triblespace::core::repo::SnapshotSource;
 
-    storage.with_store(|pile, signer, runtime| {
-        let source = storage.open_collection_read(
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let pile = writer.store();
+        let source = storage.open_collection_read_as(
             pile,
             crate::schemas::wiki::DEFAULT_SCOPE_ID,
-            signer.verifying_key(),
+            &node,
             runtime,
         )?;
         let succinct = pile.attach(source, simple_to_succinct())?;
