@@ -2490,7 +2490,7 @@ fn owner_routed_hooks_validate_and_upgrade_standalone_without_clobbering_foreign
         install_owner_hooks(foreign.path(), &owner, "github-public", None, true, false).is_err()
     );
 
-    // CLI rejects partial --erlkonig-* flags without opening a pile.
+    // CLI rejects partial --erlkonig-* flags without requiring --pile.
     use clap::Parser as _;
     let cli = Cli::try_parse_from([
         "posture",
@@ -2508,6 +2508,23 @@ fn owner_routed_hooks_validate_and_upgrade_standalone_without_clobbering_foreign
             .contains("--erlkonig-url, --erlkonig-data-dir, and --erlkonig-workspace"),
         "{err:#}"
     );
+
+    // Complete owner flags work through CLI without --pile or PILE env.
+    let cli_ok = Cli::try_parse_from([
+        "posture",
+        "hook",
+        "--repo",
+        repo.path().to_str().unwrap(),
+        "--pre-push",
+        "--erlkonig-url",
+        "http://127.0.0.1:41773/",
+        "--erlkonig-data-dir",
+        data_dir.path().to_str().unwrap(),
+        "--erlkonig-workspace",
+        "private",
+    ])
+    .unwrap();
+    crate::posture::cli::execute(cli_ok, &mut crate::out::Out::new(&mut sink)).unwrap();
 }
 
 /// Execute the generated owner-routed pre-push hook against a real git repo
