@@ -1013,6 +1013,12 @@ CLI and MCP use the same operations: `secrets_grant` accepts `secret` or
 `resource`, and `secrets_maintain` accepts `secrets` and `resources` arrays.
 No command here silently grants replication access or creates a new inbox.
 
+On a switched node, `maintain` uses the retained Ed25519 delivery key to
+open existing envelopes. The active ML-DSA-44 key needs WRITE on the selected
+Secrets collection and signs the new envelopes' commit. Recipients still come
+from each version's bound resource policy and delivery proofs. This operation
+does not convert recipient keys or issue new grants.
+
 ### Structured Secrets
 
 `faculties-secrets` also supports native private item relations: repeated

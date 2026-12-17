@@ -934,29 +934,35 @@ impl Secrets {
         self.maintain_selected(&[])
     }
     pub fn maintain_selected(&self, selected: &[SecretTarget]) -> Result<usize> {
-        self.storage().with_store(|pile, signer, runtime| {
-            let collection = self.storage.open_secrets_collection(pile, signer.verifying_key(), runtime, true)?;
-            let snapshot = acquiring_snapshot(pile, collection, signer, runtime, true)?;
-            let count = secret_storage::maintain_selected_recipient_envelopes(
-                pile,
-                signer,
+        self.storage.with_authored(|writer, runtime| {
+            let holder = self.storage.envelope_key_for(writer.key())?;
+            let legacy = matches!(writer.key(), crate::storage::NodeKey::Legacy(_));
+            let collection = self.storage.open_secrets_collection(
+                writer.store(),
+                holder.verifying_key(),
+                runtime,
+                legacy,
+            )?;
+            let snapshot = if legacy {
+                acquiring_snapshot(writer.store(), collection, &holder, runtime, true)?
+            } else {
+                writer.preflight_write(collection.source(), runtime)?;
+                writer.observe_secrets(collection, runtime)?
+            };
+            let (fragment, count) = secret_storage::prepare_recipient_envelopes(
                 &snapshot,
                 collection,
-                signer,
+                &holder,
                 selected,
                 clock::now()?,
             )?;
             if count != 0 {
-                drop(
-                    runtime.block_on(crate::storage::ensure_downstream(
-                        pile,
-                        collection.source(),
-                        signer,
-                    ))
-                    .context(
-                        "Recipient envelopes were committed, but ensuring their derived views failed",
-                    )?,
-                );
+                writer
+                    .commit(collection.source(), fragment)
+                    .context("publish additive recipient envelopes")?;
+                writer.ensure_downstream(collection.source()).context(
+                    "Recipient envelopes were committed, but ensuring their derived views failed",
+                )?;
             }
             Ok(count)
         })
@@ -1526,6 +1532,69 @@ pub(crate) fn acquiring_snapshot(
 mod tests {
     use super::*;
     use triblespace::core::metadata;
+
+    #[test]
+    fn switched_maintenance_delivers_only_selected_existing_bindings_as_active_author() -> Result<()>
+    {
+        use crate::storage::{Author, Storage};
+        use triblespace::core::{
+            collection::AdmissionPolicy, repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44,
+            signing_key_file,
+        };
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("scratch.pile");
+        std::fs::File::create(&path)?;
+        let key = dir.path().join("self.key");
+        let retired = dir.path().join(signing_key_file::switch::RETIRED_NAME);
+        let holder = crate::storage::initialize_signer(&path, Some(&retired))?;
+        let peer = SigningKey::from_bytes(&[23; 32]);
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let storage = Storage::new(path, Some(key));
+        let scope = secrets::DEFAULT_SCOPE_ID;
+        // The collection's writer and the carried vault's recipients differ.
+        let (root, first, second) = storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let source = storage.open_collection_write_as(writer.store(), scope, &node, runtime)?;
+            let policy =
+                AdmissionPolicy::quorum([holder.verifying_key(), peer.verifying_key()], 1, None)?;
+            let vault = secrets::resource::colony_vault(&policy);
+            let seal = |name| {
+                secrets::resource::seal_version(
+                    &holder,
+                    name,
+                    b"sage",
+                    clock::point_now()?,
+                    secrets::record::Delivery::Vault(vault.resource),
+                )
+            };
+            let a = seal("first")?;
+            let b = seal("second")?;
+            let mut fragment = vault.fragment;
+            fragment += a.fragment;
+            fragment += b.fragment;
+            writer.commit(source, fragment)?;
+            Ok((source.handle(), a.secret, b.secret))
+        })?;
+        let selected = storage.with_collections([(scope, root)].into());
+        let faculty = Secrets::with_storage(selected.clone());
+        let target = [SecretTarget::Secret(first)];
+        assert_eq!(faculty.maintain_selected(&target)?, 1);
+        assert_eq!(faculty.maintain_selected(&target)?, 0);
+        selected.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let collection = selected.open_secrets_read_as(writer.store(), &node, runtime)?;
+            let observed = writer.observe_secrets(collection, runtime)?;
+            assert_eq!(observed.open(first, &peer)?, b"sage");
+            assert!(observed.open(second, &peer).is_err());
+            assert_eq!(observed.open(second, &holder)?, b"sage");
+            let commits = writer.store().snapshot()?.keyed_commits(root)?;
+            assert_eq!(commits.len(), 2);
+            assert!(commits
+                .iter()
+                .all(|c| Author::Keyed(c.public_key()) == writer.author()));
+            Ok(())
+        })
+    }
 
     #[test]
     fn protected_facade_releases_lease_and_never_retains_unlock_or_delivers_node_wrap() {

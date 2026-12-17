@@ -536,12 +536,15 @@ impl Storage {
     /// Open an existing Ed25519 delivery envelope. The delivery identity
     /// stays with the old wraps even when a different key signs new facts.
     pub(crate) fn envelope_key(&self) -> Result<SigningKey> {
-        let key = self.node_key()?;
+        self.envelope_key_for(&self.node_key()?)
+    }
+
+    pub(crate) fn envelope_key_for(&self, key: &NodeKey) -> Result<SigningKey> {
         let expected = key
             .id()
             .place()
             .context("no Ed25519 delivery key for this node")?;
-        let opening = self.compat_signer(&key)?;
+        let opening = self.compat_signer(key)?;
         anyhow::ensure!(
             opening.verifying_key() == expected,
             "delivery key changed while opening credentials"

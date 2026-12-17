@@ -358,11 +358,35 @@ where
     S: Store + CollectionStoreExt,
     R: BlobStoreGet + CapabilityProofRead,
 {
+    let (fragment, count) =
+        prepare_recipient_envelopes(secrets, collection, holder, selected, now)?;
+    if count == 0 {
+        return Ok(0);
+    }
+    store
+        .commit(collection.source, signing_key, fragment)
+        .map_err(|error| anyhow!("publish additive recipient envelopes: {error}"))?;
+    Ok(count)
+}
+
+/// Compute missing wraps under the existing resource policies. The holder
+/// opens envelopes only. The caller publishes this fragment to the same
+/// collection with its own admitted writer, skipping an empty result.
+pub fn prepare_recipient_envelopes<R>(
+    secrets: &SecretsSnapshot<R>,
+    collection: SecretsCollection,
+    holder: &SigningKey,
+    selected: &[SecretTarget],
+    now: Epoch,
+) -> Result<(triblespace::core::trible::Fragment, usize)>
+where
+    R: BlobStoreGet + CapabilityProofRead,
+{
     if secrets.collection() != collection.handle() {
         bail!("Secrets snapshot belongs to a different collection");
     }
     let Some(facts) = secrets.facts() else {
-        return Ok(0);
+        return Ok((triblespace::core::trible::Fragment::empty(), 0));
     };
     let secret_ids = find!(
         id: triblespace::core::id::Id,
@@ -394,13 +418,7 @@ where
             fragment += envelopes.fragment;
         }
     }
-    if count == 0 {
-        return Ok(0);
-    }
-    store
-        .commit(collection.source, signing_key, fragment)
-        .map_err(|error| anyhow!("publish additive recipient envelopes: {error}"))?;
-    Ok(count)
+    Ok((fragment, count))
 }
 
 /// The colony vault of one Secrets collection: found in the observed facts,
