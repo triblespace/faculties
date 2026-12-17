@@ -729,6 +729,25 @@ pub fn run_claimed_owner(
     owner_dir: &std::path::Path,
     stop: OwnerStop,
 ) -> Result<OwnerExit> {
+    let mut owner = OwnerLock::acquire(owner_dir, orient.pile_path(), binding.persona)?;
+    run_claimed_owner_locked(
+        orient, binding, ledger, transport, options, &mut owner, stop,
+    )
+}
+
+/// Run the same delivery loop under the caller’s exclusive lock. A host
+/// reconciling an earlier claim or withdrawing a refused handoff can keep
+/// ownership across all three operations. The mutable borrow excludes a
+/// second loop sharing the same guard.
+pub fn run_claimed_owner_locked(
+    orient: &super::Orient,
+    binding: &super::ledger::Binding,
+    ledger: &super::ledger::DeliveryLedger,
+    transport: &mut dyn ClaimedTransport,
+    options: &OwnerOptions,
+    owner: &mut OwnerLock,
+    stop: OwnerStop,
+) -> Result<OwnerExit> {
     use super::ledger::{DeliveryEntry, DeliveryLedger, DeliveryState};
     use std::cell::RefCell;
     if options.evaluate_habits && options.habit_root.is_none() {
@@ -745,7 +764,13 @@ pub fn run_claimed_owner(
         })
         .transpose()?;
     let persona = binding.persona;
-    let _lock = OwnerLock::acquire(owner_dir, orient.pile_path(), persona)?;
+    let owner_dir = owner
+        .file()
+        .parent()
+        .context("missing Orient owner directory")?;
+    if owner.file() != OwnerLock::path(owner_dir, orient.pile_path(), persona)? {
+        anyhow::bail!("the owner lock is not this persona's on this pile");
+    }
     if ledger.dir() != DeliveryLedger::path(owner_dir, orient.pile_path(), persona)? {
         anyhow::bail!("the delivery ledger is not this persona's on this pile");
     }

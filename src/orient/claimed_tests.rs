@@ -1789,3 +1789,46 @@ fn independent_reads_finish_only_the_exact_message_offer_without_presentation() 
     assert!(ledger.withdraw(&lock, &a, offer.delivery, "no").is_err());
     assert!(f.receipts().is_empty());
 }
+
+#[test]
+fn a_borrowed_owner_lock_must_match_and_stays_held_after_the_loop_returns() {
+    use super::delivery::{run_claimed_owner_locked, OwnerBusy, OwnerLock};
+    let f = Fixture::new();
+    let dir = f.path("owners");
+    let binding = binding(f.ada);
+    let ledger = ledger(&f, f.ada);
+    let mut transport = Recording {
+        ledger: ledger.dir().to_owned(),
+        offers: mpsc::channel().0,
+        admitted: Arc::new(Mutex::new(0)),
+        refuse: true,
+    };
+    let mut run = |lock: &mut OwnerLock| {
+        let cancel = OwnerCancel::new();
+        cancel.cancel();
+        run_claimed_owner_locked(
+            &f.orient(),
+            &binding,
+            &ledger,
+            &mut transport,
+            &OwnerOptions {
+                poll_interval: Duration::from_millis(10),
+                run_for: Some(Duration::from_secs(2)),
+                evaluate_habits: false,
+                habit_root: None,
+            },
+            lock,
+            OwnerStop::Cancel(cancel),
+        )
+    };
+    let mut other = OwnerLock::acquire(&dir, &f.pile, f.bea).unwrap();
+    assert!(run(&mut other)
+        .unwrap_err()
+        .to_string()
+        .contains("owner lock"));
+    let mut owner = OwnerLock::acquire(&dir, &f.pile, f.ada).unwrap();
+    run(&mut owner).unwrap();
+    assert!(OwnerLock::acquire(&dir, &f.pile, f.ada)
+        .unwrap_err()
+        .is::<OwnerBusy>());
+}
