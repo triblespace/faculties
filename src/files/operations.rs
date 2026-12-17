@@ -4,8 +4,7 @@
 
 use crate::clock;
 #[cfg(test)]
-use crate::collection_names::open_exact_in;
-use crate::collection_names::{configured_handle, open, open_configured_acquiring};
+use crate::collection_names::{open, open_exact_in};
 use crate::files as file_capability;
 use crate::out::Out;
 use crate::schemas::files::{file, DEFAULT_SCOPE_ID, KIND_DIRECTORY, KIND_FILE, KIND_IMPORT};
@@ -14,8 +13,8 @@ use crate::storage::FactRead;
 use crate::storage::{
     read, AcquiringReader, FactArchive, FacultySnapshot, FacultyStore, Noted, Storage,
 };
+use crate::storage::{Authored, Commit, NodeKey};
 use anyhow::{bail, Context, Result};
-use ed25519_dalek::SigningKey;
 use hifitime::efmt::consts::ISO8601_DATE;
 use hifitime::efmt::Formatter;
 use hifitime::Epoch;
@@ -26,7 +25,7 @@ use std::path::{Path, PathBuf};
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
 use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
 use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
-use triblespace::core::collection::{Collection, CollectionCommit, CollectionStoreExt};
+use triblespace::core::collection::{Collection, CollectionStoreExt};
 use triblespace::core::metadata;
 use triblespace::core::query::TriblePattern;
 use triblespace::core::repo::async_store::AsyncBlobStoreAcquire;
@@ -296,84 +295,56 @@ fn tags_of<P: TriblePattern, R: BlobStoreGet>(
 
 // ── native collection boundary ───────────────────────────────────────────
 
-/// Register the Files collection for append-only work through its storage
-/// handle. Commands that construct a complete fragment locally do not
-/// pay to reconstruct the existing collection value.
-fn with_files_store<T>(
-    storage: &Storage,
-    f: impl FnOnce(
-        &mut FacultyStore,
-        Collection<SimpleArchive>,
-        &SigningKey,
-        &std::sync::Arc<tokio::runtime::Runtime>,
-    ) -> Result<T>,
-) -> Result<T> {
-    with_files_access(storage, false, f)
-}
-
-fn with_files_write_store<T>(
-    storage: &Storage,
-    f: impl FnOnce(
-        &mut FacultyStore,
-        Collection<SimpleArchive>,
-        &SigningKey,
-        &std::sync::Arc<tokio::runtime::Runtime>,
-    ) -> Result<T>,
-) -> Result<T> {
-    with_files_access(storage, true, f)
-}
-
+/// Files reads and writes select the same node identity and workspace.
 fn with_files_access<T>(
     storage: &Storage,
     write: bool,
     f: impl FnOnce(
-        &mut FacultyStore,
+        &mut Authored<'_>,
         Collection<SimpleArchive>,
-        &SigningKey,
         &std::sync::Arc<tokio::runtime::Runtime>,
     ) -> Result<T>,
 ) -> Result<T> {
-    // Authority is durable and explicit: ordinary Files commands never mint a
-    // new signer and never fall back to an ephemeral identity.
-    storage.with_store(|store, signer, runtime| {
-        let collection = if storage.collection_routes().is_some() {
-            if write {
-                storage.open_collection_write(
-                    store,
-                    DEFAULT_SCOPE_ID,
-                    signer.verifying_key(),
-                    runtime,
-                )?
-            } else {
-                storage.open_collection_read(
-                    store,
-                    DEFAULT_SCOPE_ID,
-                    signer.verifying_key(),
-                    runtime,
-                )?
-            }
-        } else if configured_handle(DEFAULT_SCOPE_ID)?.is_some() {
-            open_configured_acquiring(store, DEFAULT_SCOPE_ID, signer.verifying_key(), runtime)?
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let collection = if write {
+            storage.open_collection_write_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?
         } else {
-            open(store, DEFAULT_SCOPE_ID, signer.verifying_key())
-                .context("register signer-private Files descriptor")?
+            storage.open_collection_read_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?
         };
-        f(store, collection, signer, runtime)
+        f(writer, collection, runtime)
     })
 }
 
-fn ensure_files_after_commit(
-    store: &mut FacultyStore,
+fn preflight_files_write(
+    writer: &mut Authored<'_>,
     collection: Collection<SimpleArchive>,
-    signer: &SigningKey,
-    runtime: &tokio::runtime::Runtime,
+    runtime: &std::sync::Arc<tokio::runtime::Runtime>,
 ) -> Result<()> {
-    drop(
-        runtime
-            .block_on(crate::storage::ensure_downstream(store, collection, signer))
-            .context("Files facts were committed, but ensuring their derived views failed")?,
-    );
-    Ok(())
+    match writer.key() {
+        // Keep the command's exact-byte admission check. A backend failure
+        // fetching legacy evidence must still reach the caller as an error.
+        NodeKey::Legacy(signer) => {
+            crate::collection_names::require_command_write_admission_acquiring(
+                writer.store(),
+                collection,
+                signer,
+                "Files",
+                "files",
+                runtime,
+            )
+        }
+        NodeKey::Keyed(_) => writer.preflight_write(collection, runtime),
+    }
+}
+
+fn ensure_files_after_commit(
+    writer: &mut Authored<'_>,
+    collection: Collection<SimpleArchive>,
+) -> Result<()> {
+    writer
+        .ensure_downstream(collection)
+        .context("Files facts were committed, but ensuring their derived views failed")
 }
 
 /// Attach one immutable shard-preserving Files view for commands whose result
@@ -389,13 +360,15 @@ fn with_files_view<T>(
     f: impl FnOnce(
         &mut FacultyStore,
         Collection<SimpleArchive>,
-        &SigningKey,
+        &NodeKey,
         &FactArchive,
         &FacultySnapshot,
         &std::sync::Arc<tokio::runtime::Runtime>,
     ) -> Result<T>,
 ) -> Result<T> {
-    with_files_store(storage, |store, collection, signer, runtime| {
+    with_files_access(storage, false, |writer, collection, runtime| {
+        let signer = writer.key();
+        let store = writer.store();
         files_view_in(store, collection, signer, runtime, None, f)
     })
 }
@@ -409,14 +382,16 @@ fn with_files_view_noted<T>(
     f: impl FnOnce(
         &mut FacultyStore,
         Collection<SimpleArchive>,
-        &SigningKey,
+        &NodeKey,
         &FactArchive,
         &FacultySnapshot,
         &std::sync::Arc<tokio::runtime::Runtime>,
     ) -> Result<T>,
 ) -> Result<Noted<T>> {
     let mut notes = Vec::new();
-    match with_files_store(storage, |store, collection, signer, runtime| {
+    match with_files_access(storage, false, |writer, collection, runtime| {
+        let signer = writer.key();
+        let store = writer.store();
         files_view_in(store, collection, signer, runtime, Some(&mut notes), f)
     }) {
         Ok(value) => Ok(Noted { value, notes }),
@@ -429,13 +404,13 @@ fn with_files_view_noted<T>(
 fn files_view_in<T>(
     store: &mut FacultyStore,
     collection: Collection<SimpleArchive>,
-    signer: &SigningKey,
+    signer: &NodeKey,
     runtime: &std::sync::Arc<tokio::runtime::Runtime>,
     notes: Option<&mut Vec<String>>,
     f: impl FnOnce(
         &mut FacultyStore,
         Collection<SimpleArchive>,
-        &SigningKey,
+        &NodeKey,
         &FactArchive,
         &FacultySnapshot,
         &std::sync::Arc<tokio::runtime::Runtime>,
@@ -778,10 +753,8 @@ fn cmd_add_dry_run(
 }
 
 fn cmd_add(
-    pile: &mut FacultyStore,
+    writer: &mut Authored<'_>,
     collection: Collection<SimpleArchive>,
-    signer: &SigningKey,
-    runtime: &std::sync::Arc<tokio::runtime::Runtime>,
     path: &Path,
     mime_override: Option<&str>,
     tags: &[String],
@@ -817,11 +790,12 @@ fn cmd_add(
         change += entity! { ExclusiveId::force_ref(&import_id) @ file::tag: t.as_str() };
     }
 
-    pile.commit(collection, signer, change)
+    writer
+        .commit(collection, change)
         .context("commit Files import")?;
     // Saving never embeds: on 2026-10-06 one save on a gb10 spent 76 minutes
     // embedding the whole backlog. Rows come from `faculties maintain` only.
-    ensure_files_after_commit(pile, collection, signer, runtime)?;
+    ensure_files_after_commit(writer, collection)?;
 
     if walk.dirs > 0 {
         out.line(format!(
@@ -850,10 +824,8 @@ fn cmd_add(
 }
 
 fn cmd_fetch(
-    pile: &mut FacultyStore,
+    writer: &mut Authored<'_>,
     collection: Collection<SimpleArchive>,
-    signer: &SigningKey,
-    runtime: &tokio::runtime::Runtime,
     url: &str,
     mime_override: Option<&str>,
     name_override: Option<&str>,
@@ -929,9 +901,10 @@ fn cmd_fetch(
         .first()
         .copied()
         .context("staged file content")?;
-    pile.commit(collection, signer, change)
+    writer
+        .commit(collection, change)
         .context("commit fetched file")?;
-    ensure_files_after_commit(pile, collection, signer, runtime)?;
+    ensure_files_after_commit(writer, collection)?;
     out.line(format!(
         "{}  {}  ({})",
         handle_hex(content),
@@ -1165,10 +1138,9 @@ fn extract_tree<P: TriblePattern, R: BlobStoreGet>(
 }
 
 fn cmd_tag<P: TriblePattern>(
-    pile: &mut FacultyStore,
+    writer: &mut Authored<'_>,
     runtime: &tokio::runtime::Runtime,
     collection: Collection<SimpleArchive>,
-    signer: &SigningKey,
     space: &P,
     reader: &FacultySnapshot,
     id: &str,
@@ -1182,13 +1154,14 @@ fn cmd_tag<P: TriblePattern>(
         return Ok(());
     }
 
-    let name = runtime.block_on(read(pile, reader, |reader| {
+    let name = runtime.block_on(read(writer.store(), reader, |reader| {
         Ok(display(names_of(space, reader, eid)?, &fmt_id(eid)))
     }))?;
     let change = entity! { ExclusiveId::force_ref(&eid) @ file::tag: tag_name };
-    pile.commit(collection, signer, change)
+    writer
+        .commit(collection, change)
         .context("commit Files tag")?;
-    ensure_files_after_commit(pile, collection, signer, runtime)?;
+    ensure_files_after_commit(writer, collection)?;
 
     out.line(format!("Tagged {name} with '{tag_name}'"))?;
     Ok(())
@@ -1888,24 +1861,24 @@ impl SimilarityOptions<'_> {
 #[derive(Debug)]
 pub enum Published {
     /// Committed, and the derived views were ensured.
-    Current(CollectionCommit),
+    Current(Commit),
     /// Committed; ensuring the derived views failed with `upkeep`. The facts
     /// stand and readers fall back to them until maintenance catches up.
     Lagging {
-        commit: CollectionCommit,
+        commit: Commit,
         upkeep: anyhow::Error,
     },
     /// Committed; closing the store afterwards failed with `close` (a
     /// one-shot [`Storage`] closes it when the operation ends). The commit
     /// was appended, but its durability is not established.
     Unconfirmed {
-        commit: CollectionCommit,
+        commit: Commit,
         close: anyhow::Error,
     },
 }
 
 impl Published {
-    pub fn commit(&self) -> CollectionCommit {
+    pub fn commit(&self) -> Commit {
         match self {
             Self::Current(commit)
             | Self::Lagging { commit, .. }
@@ -2010,10 +1983,8 @@ impl Files {
         if dry_run {
             return cmd_add_dry_run(path, tags, limits, out);
         }
-        with_files_write_store(&self.storage, |store, collection, signer, runtime| {
-            cmd_add(
-                store, collection, signer, runtime, path, mime, tags, limits, out,
-            )
+        with_files_access(&self.storage, true, |writer, collection, _| {
+            cmd_add(writer, collection, path, mime, tags, limits, out)
         })
     }
 
@@ -2027,11 +1998,11 @@ impl Files {
         tags: &[String],
     ) -> Result<Id> {
         let (change, file_id, _) = stage_byte_import(bytes, name, mime, tags, "resident bytes")?;
-        with_files_write_store(&self.storage, |store, collection, signer, runtime| {
-            store
-                .commit(collection, signer, change)
+        with_files_access(&self.storage, true, |writer, collection, _| {
+            writer
+                .commit(collection, change)
                 .context("commit Files byte import")?;
-            ensure_files_after_commit(store, collection, signer, runtime)?;
+            ensure_files_after_commit(writer, collection)?;
             Ok(file_id)
         })
     }
@@ -2040,10 +2011,8 @@ impl Files {
     /// before an outbound side effect that must not be repeated (a paid image
     /// generation). Nothing is written by the check itself.
     pub fn preflight_write(&self) -> Result<()> {
-        with_files_write_store(&self.storage, |store, collection, signer, runtime| {
-            crate::collection_names::require_command_write_admission_acquiring(
-                store, collection, signer, "Files", "files", runtime,
-            )
+        with_files_access(&self.storage, true, |writer, collection, runtime| {
+            preflight_files_write(writer, collection, runtime)
         })
     }
 
@@ -2061,19 +2030,17 @@ impl Files {
     /// commit's durability is not established.
     pub fn publish(&self, fragment: Fragment) -> Result<Published> {
         let mut appended = None;
-        let result = with_files_write_store(&self.storage, |store, collection, signer, runtime| {
-            crate::collection_names::require_command_write_admission_acquiring(
-                store, collection, signer, "Files", "files", runtime,
-            )?;
+        let result = with_files_access(&self.storage, true, |writer, collection, runtime| {
+            preflight_files_write(writer, collection, runtime)?;
             #[cfg(test)]
             if publish_fault::take(publish_fault::Fault::BeforeCommit) {
                 anyhow::bail!("injected Files commit failure");
             }
-            let commit = store
-                .commit(collection, signer, fragment)
+            let commit = writer
+                .commit(collection, fragment)
                 .context("commit Files fragment")?;
             appended = Some(commit);
-            let upkeep = ensure_files_after_commit(store, collection, signer, runtime);
+            let upkeep = ensure_files_after_commit(writer, collection);
             #[cfg(test)]
             let upkeep = if publish_fault::take(publish_fault::Fault::AfterCommit) {
                 Err(anyhow::anyhow!("injected Files upkeep failure"))
@@ -2121,14 +2088,17 @@ impl Files {
         let tagged = with_files_view_noted(
             &self.storage,
             |store, collection, signer, facts, snapshot, rt| {
-                self.storage.open_collection_write(
-                    store,
-                    DEFAULT_SCOPE_ID,
-                    signer.verifying_key(),
-                    rt,
-                )?;
+                self.storage
+                    .open_collection_write_as(store, DEFAULT_SCOPE_ID, &signer.id(), rt)?;
                 cmd_tag(
-                    store, rt, collection, signer, facts, snapshot, id, name, out,
+                    &mut Authored::new(store, signer),
+                    rt,
+                    collection,
+                    facts,
+                    snapshot,
+                    id,
+                    name,
+                    out,
                 )
             },
         )?;
@@ -2137,12 +2107,10 @@ impl Files {
 
     pub fn fetch(&self, options: &FetchOptions<'_>, out: &mut Out<'_>) -> Result<()> {
         anyhow::ensure!(options.max_bytes > 0, "max_bytes must be positive");
-        with_files_write_store(&self.storage, |store, collection, signer, runtime| {
+        with_files_access(&self.storage, true, |writer, collection, _| {
             cmd_fetch(
-                store,
+                writer,
                 collection,
-                signer,
-                runtime,
                 options.url,
                 options.mime,
                 options.name,
@@ -2534,7 +2502,6 @@ mod tests {
         assert!(skip_reason(&Error::other("disk")).starts_with("unreadable ("));
     }
     use crate::storage::{initialize_signer, load_signer, runtime};
-    #[cfg(feature = "local-embed")]
     use ed25519_dalek::SigningKey;
     use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -2595,6 +2562,63 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.dir);
         }
+    }
+
+    // Raw, deliberately unmaintained legacy commits for partial-view tests.
+    fn with_legacy_fixture<T>(
+        storage: &Storage,
+        f: impl FnOnce(&mut FacultyStore, Collection<SimpleArchive>, &SigningKey) -> Result<T>,
+    ) -> Result<T> {
+        storage.with_store(|store, signer, _| {
+            let collection = open(store, DEFAULT_SCOPE_ID, signer.verifying_key())?;
+            f(store, collection, signer)
+        })
+    }
+
+    #[test]
+    fn typed_files_publish_and_reopen_without_a_retired_key() -> Result<()> {
+        use triblespace::core::{
+            repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44, signing_key_file,
+        };
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("files.pile");
+        fs::File::create(&path)?;
+        let key = dir.path().join("self.key");
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let storage = Storage::shared_local(path, Some(key));
+        let files = Files::with_storage(storage.clone());
+        files.preflight_write()?;
+        let id = files.add_bytes(
+            anybytes::Bytes::from_source(b"freesia".to_vec()),
+            "bloom.txt",
+            "text/plain",
+            &[],
+        )?;
+        let mut discard = |_| Ok(());
+        files.tag(&format!("{id:x}"), "flower", &mut Out::new(&mut discard))?;
+        let staged = file_capability::stage(b"violet".to_vec(), "second.txt", "text/plain")?;
+        assert!(matches!(
+            files.publish(staged)?,
+            Published::Current(Commit::Keyed(_))
+        ));
+        storage.close()?;
+        assert_eq!(
+            files.get(&format!("{id:x}"))?.value.bytes.as_ref(),
+            b"freesia"
+        );
+        assert!(files
+            .list(&["flower".into()], None)?
+            .value
+            .contains("bloom.txt"));
+        with_files_view(&storage, |_, source, key, _, snapshot, _| {
+            let commits = snapshot.keyed_commits(source.handle())?;
+            assert_eq!(commits.len(), 3);
+            assert!(commits
+                .iter()
+                .all(|commit| crate::storage::Author::Keyed(commit.public_key()) == key.author()));
+            Ok(())
+        })?;
+        storage.close()
     }
 
     #[test]
@@ -3348,7 +3372,7 @@ mod tests {
 
         // The first fixture is a raw commit the worker has carried into the
         // views; the second is a raw commit nobody has carried yet.
-        with_files_store(&owner, |store, collection, signer, _| {
+        with_legacy_fixture(&owner, |store, collection, signer| {
             store
                 .commit(collection, signer, first)
                 .context("commit first fixture")?;
@@ -3376,7 +3400,7 @@ mod tests {
                 files_view_in(
                     store,
                     collection,
-                    signer,
+                    &NodeKey::Legacy(signer.clone()),
                     runtime,
                     None,
                     |_, _, _, _, _, _| Ok(()),
@@ -3385,7 +3409,7 @@ mod tests {
             .expect_err("foreign ATTACHes must not satisfy the strict reader");
 
         // Each host explicitly maintains its own cover before strict reading.
-        with_files_store(&owner, |store, collection, signer, _| {
+        with_legacy_fixture(&owner, |store, collection, signer| {
             crate::storage::carry_facts(store, collection, signer);
             Ok(())
         })
@@ -3403,7 +3427,7 @@ mod tests {
                 files_view_in(
                     store,
                     collection,
-                    signer,
+                    &NodeKey::Legacy(signer.clone()),
                     runtime,
                     None,
                     |_, _, _, space, _, _| {
@@ -3426,7 +3450,7 @@ mod tests {
         let first_id = first.root().unwrap();
         let second_id = second.root().unwrap();
 
-        with_files_store(&storage, |store, collection, signer, _| {
+        with_legacy_fixture(&storage, |store, collection, signer| {
             store
                 .commit(collection, signer, first)
                 .context("commit first fixture")?;
@@ -3483,7 +3507,7 @@ mod tests {
     fn committed(fragment: Fragment) -> (TestPile, Files) {
         let fixture = TestPile::new();
         let storage = Storage::new(fixture.path.clone(), None);
-        with_files_store(&storage, |store, collection, signer, _| {
+        with_legacy_fixture(&storage, |store, collection, signer| {
             store
                 .commit(collection, signer, fragment)
                 .context("commit fixture")?;
@@ -3816,7 +3840,7 @@ mod tests {
         let file = file_capability::stage(b"same".to_vec(), "same.txt", "text/plain").unwrap();
         let file_id = file.root().unwrap();
 
-        with_files_store(&storage, |store, collection, signer, _| {
+        with_legacy_fixture(&storage, |store, collection, signer| {
             let first = store
                 .commit(collection, signer, file.clone())
                 .context("first replay")?;
