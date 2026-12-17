@@ -7,8 +7,8 @@ use std::collections::BTreeSet;
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
-use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
-use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
+#[cfg(test)]
+use triblespace::core::collection::succinctarchive_union::{raw_to_rank9, simple_to_succinct};
 
 use crate::clock;
 #[cfg(test)]
@@ -21,18 +21,21 @@ use crate::schemas::{
     decide as decide_schema, files as files_schema, mail as mail_schema,
     relations as relations_schema,
 };
-use crate::secrets::{storage as secret_storage, SecretsSnapshot};
+#[cfg(test)]
+use crate::secrets::storage as secret_storage;
+use crate::secrets::SecretsSnapshot;
 #[cfg(test)]
 use crate::storage::{load_signer, open_pile_strict_as};
 use crate::storage::{AcquiringReader, FactArchive, FacultySnapshot, Noted};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use ed25519_dalek::SigningKey;
 use lettre::address::{Address as SmtpAddress, Envelope as LettreEnvelope};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{SmtpTransport, Transport};
 use triblespace::core::blob::encodings::succinctarchive::Rank9AcceleratedSuccinctArchiveBlob;
-use triblespace::core::collection::{Collection, CollectionStoreExt};
+use triblespace::core::collection::Collection;
+#[cfg(test)]
+use triblespace::core::collection::CollectionStoreExt;
 use triblespace::core::metadata;
 use triblespace::core::query::TriblePattern;
 type PileSnapshot = AcquiringReader<FacultySnapshot>;
@@ -428,7 +431,6 @@ struct Views {
 
 struct Storage {
     storage: crate::storage::Storage,
-    signer: SigningKey,
     scopes: Scopes,
     notices: RefCell<Vec<String>>,
     /// What reads through [`Self::views_read`] could not load.
@@ -440,10 +442,9 @@ struct Storage {
 
 impl Storage {
     fn from_storage(storage: crate::storage::Storage, scopes: Scopes) -> Result<Self> {
-        let signer = storage.with_store(|_, signer, _| Ok(signer.clone()))?;
+        let node = storage.node_key()?.id();
         Ok(Self {
-            storage,
-            signer,
+            storage: storage.with_expected_signer(node),
             scopes,
             notices: RefCell::new(Vec::new()),
             notes: RefCell::new(Vec::new()),
@@ -485,101 +486,63 @@ impl Storage {
                 crate::storage::acquire_facts(snapshot, rank9)
             }
         };
-        self.storage.with_store(|store, _, runtime| {
-            for scope in [
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let mail_collection = self.storage.open_collection_read_as(
+                writer.store(),
                 self.scopes.mail,
-                self.scopes.files,
-                self.scopes.decisions,
-                self.scopes.relations,
-            ] {
-                self.storage.open_collection_read(
-                    store,
-                    scope,
-                    self.signer.verifying_key(),
-                    runtime,
-                )?;
-            }
-            let secrets_collection = self.storage.open_secrets_collection(
-                store,
-                self.signer.verifying_key(),
+                &node,
                 runtime,
-                false,
             )?;
-            let pile = store;
-            let (
-                mail_facts,
-                files_facts,
-                decisions_facts,
-                relations_facts,
-                store_snapshot,
-                secrets,
-            ) = {
-                let mail_collection = self.storage.open_collection_local(
-                    pile,
-                    self.scopes.mail,
-                    self.signer.verifying_key(),
-                )?;
-                let files_collection = self.storage.open_collection_local(
-                    pile,
-                    self.scopes.files,
-                    self.signer.verifying_key(),
-                )?;
-                let decisions_collection = self.storage.open_collection_local(
-                    pile,
-                    self.scopes.decisions,
-                    self.signer.verifying_key(),
-                )?;
-                let relations_collection = self.storage.open_collection_local(
-                    pile,
-                    self.scopes.relations,
-                    self.signer.verifying_key(),
-                )?;
-                let mail_succinct = pile.attach(mail_collection, simple_to_succinct())?;
-                let mail_rank9 = pile.attach(mail_collection, raw_to_rank9(mail_succinct))?;
-                let files_succinct = pile.attach(files_collection, simple_to_succinct())?;
-                let files_rank9 = pile.attach(files_collection, raw_to_rank9(files_succinct))?;
-                let decisions_succinct = pile.attach(decisions_collection, simple_to_succinct())?;
-                let decisions_rank9 =
-                    pile.attach(decisions_collection, raw_to_rank9(decisions_succinct))?;
-                let relations_succinct = pile.attach(relations_collection, simple_to_succinct())?;
-                let relations_rank9 =
-                    pile.attach(relations_collection, raw_to_rank9(relations_succinct))?;
-                // Select the stored Mail/Files/Decide/Relations cover through
-                // the same final snapshot as the explicit Secrets upkeep below.
-                // Raw residual foundations stay pending; writers attach their
-                // source's frontier after publication.
-                let secrets = runtime.block_on(async {
-                    let secrets =
-                        secret_storage::ensure_and_snapshot(pile, secrets_collection, &self.signer)
-                            .await
-                            .context("observe configured Secrets collection")?;
-                    Ok::<_, anyhow::Error>(secrets)
-                })?;
-                // Secrets attachment owns the final immutable pile snapshot. Attach
-                // every maintained view through that same world so Mail
-                // facts, file payloads, decisions, relations, and credentials can
-                // never be assembled from different store prefixes.
-                let store_snapshot =
-                    AcquiringReader::new(secrets.store_snapshot().clone(), runtime.clone());
-                let secrets =
-                    secret_storage::snapshot_acquiring(store_snapshot.clone(), secrets_collection)?;
-                let mail_facts = read(&store_snapshot, mail_rank9, "Mail")
-                    .context("read maintained Mail fact collection")?;
-                let files_facts = read(&store_snapshot, files_rank9, "Files")
-                    .context("read maintained Files fact collection")?;
-                let decisions_facts = read(&store_snapshot, decisions_rank9, "Decisions")
-                    .context("read maintained Decide fact collection")?;
-                let relations_facts = read(&store_snapshot, relations_rank9, "Relations")
-                    .context("read maintained Relations fact collection")?;
-                (
-                    mail_facts,
-                    files_facts,
-                    decisions_facts,
-                    relations_facts,
-                    store_snapshot,
-                    secrets,
-                )
-            };
+            let files_collection = self.storage.open_collection_read_as(
+                writer.store(),
+                self.scopes.files,
+                &node,
+                runtime,
+            )?;
+            let decisions_collection = self.storage.open_collection_read_as(
+                writer.store(),
+                self.scopes.decisions,
+                &node,
+                runtime,
+            )?;
+            let relations_collection = self.storage.open_collection_read_as(
+                writer.store(),
+                self.scopes.relations,
+                &node,
+                runtime,
+            )?;
+            let secrets_collection =
+                self.storage
+                    .open_secrets_read_as(writer.store(), &node, runtime)?;
+            let (_, mail_rank9) =
+                crate::storage::attach_fact_indexes(writer.store(), mail_collection)?;
+            let (_, files_rank9) =
+                crate::storage::attach_fact_indexes(writer.store(), files_collection)?;
+            let (_, decisions_rank9) =
+                crate::storage::attach_fact_indexes(writer.store(), decisions_collection)?;
+            let (_, relations_rank9) =
+                crate::storage::attach_fact_indexes(writer.store(), relations_collection)?;
+            // Select the stored Mail/Files/Decide/Relations cover through
+            // the same final snapshot as the explicit Secrets upkeep below.
+            // Raw residual foundations stay pending; writers attach their
+            // source's frontier after publication.
+            let secrets = writer
+                .observe_secrets(secrets_collection, runtime)
+                .context("observe configured Secrets collection")?;
+            // Secrets attachment owns the final immutable pile snapshot. Attach
+            // every maintained view through that same world so Mail
+            // facts, file payloads, decisions, relations, and credentials can
+            // never be assembled from different store prefixes.
+            let store_snapshot = secrets.store_snapshot().clone();
+            let mail_facts = read(&store_snapshot, mail_rank9, "Mail")
+                .context("read maintained Mail fact collection")?;
+            let files_facts = read(&store_snapshot, files_rank9, "Files")
+                .context("read maintained Files fact collection")?;
+            let decisions_facts = read(&store_snapshot, decisions_rank9, "Decisions")
+                .context("read maintained Decide fact collection")?;
+            let relations_facts = read(&store_snapshot, relations_rank9, "Relations")
+                .context("read maintained Relations fact collection")?;
             Ok(Views {
                 mail: CollectionView {
                     facts: mail_facts,
@@ -603,10 +566,18 @@ impl Storage {
     }
 
     fn add_login_item(&self, name: &str, username: &str, password: &str) -> Result<Id> {
-        self.storage.with_store(|store, _, runtime| {
+        self.storage.with_authored(|writer, runtime| {
+            // The vault still signs both the version and recipient deliveries
+            // with its envelope key. Never sign these with a retired key.
+            let crate::storage::NodeKey::Legacy(signer) = writer.key() else {
+                bail!(
+                    "keyed Secrets publication is unavailable; bind an existing exact Secrets \
+                     Login item version with --secret-version"
+                );
+            };
             let collection = self.storage.open_secrets_collection(
-                store,
-                self.signer.verifying_key(),
+                writer.store(),
+                signer.verifying_key(),
                 runtime,
                 true,
             )?;
@@ -623,8 +594,8 @@ impl Storage {
                 },
             ];
             crate::secrets::add_item_to_colony(
-                store,
-                &self.signer,
+                writer.store(),
+                signer,
                 collection,
                 runtime,
                 name,
@@ -638,31 +609,20 @@ impl Storage {
     }
 
     fn publish(&self, scope: Id, fragment: Fragment, description: &str) -> Result<()> {
-        self.storage.with_store(|store, _, runtime| {
-            let collection = self.storage.open_collection_write(
-                store,
-                scope,
-                self.signer.verifying_key(),
-                runtime,
-            )?;
-            let pile = store;
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let collection =
+                self.storage
+                    .open_collection_write_as(writer.store(), scope, &node, runtime)?;
             let mut fragment = fragment;
             fragment.describe_with(entity! { metadata::description: description.to_owned() });
-            pile.commit(collection, &self.signer, fragment)
+            writer
+                .commit(collection, fragment)
                 .with_context(|| format!("commit collection {scope:x}"))?;
             self.published.set(true);
-            drop(
-                runtime
-                    .block_on(crate::storage::ensure_downstream(
-                        pile,
-                        collection,
-                        &self.signer,
-                    ))
-                    .context(
-                        "Mail facts were committed, but ensuring their derived views failed",
-                    )?,
-            );
-            Ok(())
+            writer
+                .ensure_downstream(collection)
+                .context("Mail facts were committed, but ensuring their derived views failed")
         })
     }
 
@@ -1302,12 +1262,13 @@ fn cmd_send_with<S: mail::SmtpSubmit>(
         draft_id,
         attachment_limit,
     )?;
+    let opening_key = storage.storage.envelope_key()?;
     let account = mail::open_account(
         &views.mail.reader,
         &views.mail.facts,
         &views.secrets,
         record.account,
-        &storage.signer,
+        &opening_key,
     )?;
     let envelope_from = draft.envelope_from.clone();
     let (to, cc, bcc) = (draft.to.clone(), draft.cc.clone(), draft.bcc.clone());
@@ -1583,12 +1544,13 @@ where
                 "mail account {address} ({anchor:x}) has a POP-era configuration {config_id:x} with no IMAP endpoint and cannot fetch. POP was removed so that no mailbox is ever drained; re-set the account with `mail account set --account {anchor:x} --imap-endpoint <host>:993 ...` (MCP: mail_account_set with imap_endpoint)"
             );
         };
+        let opening_key = storage.storage.envelope_key()?;
         let account = mail::open_account(
             &views.mail.reader,
             &views.mail.facts,
             &views.secrets,
             anchor,
-            &storage.signer,
+            &opening_key,
         )
         .with_context(|| format!("open IMAP account {anchor:x}"))?;
         accounts.push((account, endpoint_handle, config.username));
@@ -3419,5 +3381,234 @@ mod tests {
             format!("{err:#}").contains("unknown Secrets credential version"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn typed_mail_binds_drafts_opens_delivered_login_and_refuses_plaintext_secrets() -> Result<()> {
+        use crate::secrets::item::{FieldInput, FieldValue, ItemInput};
+        use crate::secrets::schema::{ROLE_PASSWORD, ROLE_USERNAME};
+        use crate::secrets::Secrets;
+        use crate::storage::{initialize_signer, Author};
+        use triblespace::core::{
+            repo::KeyedCommitRead, signing::SCHEME_ML_DSA_44, signing_key_file,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("mail.pile");
+        std::fs::File::create(&path)?;
+        let owner_key = dir.path().join("owner.key");
+        let owner = initialize_signer(&path, Some(&owner_key))?;
+        let vault_storage =
+            crate::storage::Storage::shared_local(path.clone(), Some(owner_key.clone()));
+        let login_version = Secrets::with_storage(vault_storage.clone()).add_item(
+            "mail/scratch",
+            ItemInput {
+                fields: &[
+                    FieldInput {
+                        role: ROLE_USERNAME,
+                        label: None,
+                        value: FieldValue::Text("alice@example.test"),
+                    },
+                    FieldInput {
+                        role: ROLE_PASSWORD,
+                        label: None,
+                        value: FieldValue::Text("scratch-mail-pass"),
+                    },
+                ],
+                attachments: &[],
+            },
+        )?;
+        let vault_root = vault_storage.with_store(|pile, _, runtime| {
+            Ok(vault_storage
+                .open_secrets_collection(pile, owner.verifying_key(), runtime, false)?
+                .source()
+                .handle())
+        })?;
+        vault_storage.close()?;
+
+        let key = dir.path().join("self.key");
+        let other = dir.path().join("other.key");
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        signing_key_file::init_typed(&other, SCHEME_ML_DSA_44)?;
+
+        let bootstrap = crate::storage::Storage::shared_local(path.clone(), Some(key.clone()));
+        let (mail_root, files_root, decisions_root, relations_root) =
+            bootstrap.with_authored(|writer, runtime| {
+                let node = writer.key().id();
+                let mail = bootstrap
+                    .open_collection_write_as(
+                        writer.store(),
+                        mail_schema::DEFAULT_SCOPE_ID,
+                        &node,
+                        runtime,
+                    )?
+                    .handle();
+                let files = bootstrap
+                    .open_collection_write_as(
+                        writer.store(),
+                        files_schema::DEFAULT_SCOPE_ID,
+                        &node,
+                        runtime,
+                    )?
+                    .handle();
+                let decisions = bootstrap
+                    .open_collection_write_as(
+                        writer.store(),
+                        decide_schema::DEFAULT_SCOPE_ID,
+                        &node,
+                        runtime,
+                    )?
+                    .handle();
+                let relations = bootstrap
+                    .open_collection_write_as(
+                        writer.store(),
+                        relations_schema::DEFAULT_SCOPE_ID,
+                        &node,
+                        runtime,
+                    )?
+                    .handle();
+                Ok((mail, files, decisions, relations))
+            })?;
+        let routes = [
+            (mail_schema::DEFAULT_SCOPE_ID, mail_root),
+            (files_schema::DEFAULT_SCOPE_ID, files_root),
+            (decide_schema::DEFAULT_SCOPE_ID, decisions_root),
+            (relations_schema::DEFAULT_SCOPE_ID, relations_root),
+            (crate::secrets::DEFAULT_SCOPE_ID, vault_root),
+        ];
+        let selected = bootstrap.with_collections(routes.into());
+        let mail = Mail::with_storage(selected.clone());
+
+        let account_opts =
+            |account: Option<String>, cred: Option<Id>, quiet: bool| AccountOptions {
+                account,
+                address: "alice@example.test".into(),
+                display_name: "Alice".into(),
+                imap_endpoint: "imap.example.test:993".into(),
+                smtp_endpoint: "smtp.example.test:465".into(),
+                username: Some("alice@example.test".into()),
+                credential_version: cred,
+                disabled: false,
+                quiet,
+            };
+
+        // Typed-only (no retained delivery key): bind existing Login version, draft, list, outbox.
+        let receipt = mail.account_set(account_opts(None, Some(login_version), false))?;
+        let draft = mail.draft(DraftRequest {
+            account: format!("{:x}", receipt.account),
+            to: vec!["bob@example.test".into()],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Typed mail draft".into(),
+            body: "Drafted under ML-DSA-44".into(),
+            attachments: Vec::new(),
+        })?;
+        let accounts = mail.account_list()?;
+        assert!(accounts.notes.is_empty(), "{:?}", accounts.notes);
+        assert_eq!(accounts.value.len(), 1);
+        let outbox = mail.outbox()?;
+        assert!(outbox.notes.is_empty(), "{:?}", outbox.notes);
+        assert_eq!(outbox.value.len(), 1);
+        assert_eq!(outbox.value[0].draft, draft.draft);
+
+        // Fresh plaintext password creation must refuse on a typed/switched node (no legacy fallback).
+        let pw_err = mail
+            .account_set_with_password(
+                account_opts(Some(format!("{:x}", receipt.account)), None, false),
+                "fresh-plaintext-pass".into(),
+            )
+            .unwrap_err();
+        assert!(
+            format!("{pw_err:#}").contains("keyed Secrets publication"),
+            "{pw_err:#}"
+        );
+
+        // Without the retained delivery key, opening the delivered credential fails cleanly.
+        let open_err = mail
+            .with_operation(|storage| {
+                let views = storage.views()?;
+                let opening_key = storage.storage.envelope_key()?;
+                mail::open_account(
+                    &views.mail.reader,
+                    &views.mail.facts,
+                    &views.secrets,
+                    receipt.account,
+                    &opening_key,
+                )
+            })
+            .unwrap_err();
+        assert!(
+            format!("{open_err:#}").contains("delivery key"),
+            "{open_err:#}"
+        );
+
+        // Retain the delivery key beside self.key and reopen (simulating process restart):
+        // opening the delivered Login item now succeeds, plaintext Secrets publication STILL
+        // refuses, and new Mail commits stay ML-DSA-44-signed.
+        selected.close()?;
+        std::fs::rename(
+            owner_key,
+            key.with_file_name(signing_key_file::switch::RETIRED_NAME),
+        )?;
+        let switched = crate::storage::Storage::shared_local(path.clone(), Some(key.clone()))
+            .with_collections(routes.into());
+        let mail = Mail::with_storage(switched.clone());
+        let opened = mail.with_operation(|storage| {
+            let views = storage.views()?;
+            let opening_key = storage.storage.envelope_key()?;
+            mail::open_account(
+                &views.mail.reader,
+                &views.mail.facts,
+                &views.secrets,
+                receipt.account,
+                &opening_key,
+            )
+        })?;
+        assert_eq!(opened.username, "alice@example.test");
+        assert_eq!(opened.password.as_str(), "scratch-mail-pass");
+
+        let switched_pw_err = mail
+            .account_set_with_password(
+                account_opts(Some(format!("{:x}", receipt.account)), None, false),
+                "still-refused".into(),
+            )
+            .unwrap_err();
+        assert!(
+            format!("{switched_pw_err:#}").contains("keyed Secrets publication"),
+            "{switched_pw_err:#}"
+        );
+
+        mail.account_set(account_opts(
+            Some(format!("{:x}", receipt.account)),
+            Some(login_version),
+            true,
+        ))?;
+        switched.close()?;
+
+        // Unauthorized ML-DSA-44 key is refused on read/write.
+        let denied = Mail::with_storage(
+            crate::storage::Storage::new(path.clone(), Some(other)).with_collections(routes.into()),
+        );
+        assert!(denied.account_list().is_err());
+
+        // Cold reopen confirms all Mail and Decisions commits are ML-DSA-44-signed by active key.
+        let reopened =
+            crate::storage::Storage::shared_local(path, Some(key)).with_collections(routes.into());
+        reopened.with_authored(|writer, _| {
+            let snap = writer.store().snapshot()?;
+            let mail_commits = snap.keyed_commits(mail_root)?;
+            assert_eq!(mail_commits.len(), 3); // account_set + draft + quiet toggle
+            assert!(mail_commits
+                .iter()
+                .all(|commit| Author::Keyed(commit.public_key()) == writer.author()));
+            let decide_commits = snap.keyed_commits(decisions_root)?;
+            assert_eq!(decide_commits.len(), 1); // draft decision
+            assert_eq!(
+                Author::Keyed(decide_commits[0].public_key()),
+                writer.author()
+            );
+            Ok(())
+        })?;
+        reopened.close()
     }
 }
