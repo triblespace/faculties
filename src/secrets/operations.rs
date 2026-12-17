@@ -1780,7 +1780,17 @@ mod tests {
         let selected = storage.with_collections([(scope, root)].into());
         let faculty = Secrets::with_storage(selected.clone());
         assert_eq!(faculty.maintain()?, 1);
-        let second = selected.with_authored(|writer, runtime| {
+        // Give a non-root authority over the old vault before either new
+        // version exists. A newly minted collection does not scope this grant.
+        let guest = SigningKey::from_bytes(&[26; 32]);
+        let old_resource = colony_vault(&old).resource;
+        faculty.grant(
+            SecretTarget::Resource(old_resource),
+            guest.verifying_key(),
+            DeliveryLimits::default(),
+            false,
+        )?;
+        let (second, reused) = selected.with_authored(|writer, runtime| {
             let node = writer.key().id();
             let collection = selected.open_secrets_read_as(writer.store(), &node, runtime)?;
             let observed = writer.observe_secrets(collection, runtime)?;
@@ -1801,11 +1811,26 @@ mod tests {
                 clock::point_now()?,
                 Delivery::OwnAndVault(vault.resource),
             )?;
-            writer.commit(collection.source(), vault.fragment + sealed.fragment)?;
-            Ok(sealed.secret)
+            // Contrast the successor policy with an independently reconstructed
+            // copy of the old one in the same commit, with the same signer.
+            let repeated = colony_vault(&audience(&former)?);
+            assert_eq!(repeated.resource, old_resource);
+            let reuse = seal_version(
+                &holder,
+                "same roots",
+                b"lemon",
+                clock::point_now()?,
+                Delivery::OwnAndVault(repeated.resource),
+            )?;
+            writer.commit(
+                collection.source(),
+                vault.fragment + sealed.fragment + reuse.fragment,
+            )?;
+            Ok((sealed.secret, reuse.secret))
         })?;
         // Visit all bindings, including the direct grant on each version.
-        assert_eq!(faculty.maintain()?, 1);
+        // Guest on first, current on second, former and guest on reuse.
+        assert_eq!(faculty.maintain()?, 4);
         assert_eq!(faculty.maintain()?, 0);
         selected.with_authored(|writer, runtime| {
             let node = writer.key().id();
@@ -1813,19 +1838,23 @@ mod tests {
             let observed = writer.observe_secrets(collection, runtime)?;
             let facts = observed.facts().unwrap();
             for (id, allowed, excluded, value) in [
+                (reused, &former, &current, b"lemon"),
                 (first, &former, &current, b"basil"),
                 (second, &current, &former, b"thyme"),
             ] {
                 assert_eq!(observed.open(id, allowed)?, value);
                 assert!(observed.open(id, excluded).is_err());
-                assert_eq!(
-                    secrets::wrap_recipients(facts, id),
-                    [
-                        holder.verifying_key().to_bytes(),
-                        allowed.verifying_key().to_bytes()
-                    ]
-                    .into()
-                );
+                let mut expected = std::collections::BTreeSet::from([
+                    holder.verifying_key().to_bytes(),
+                    allowed.verifying_key().to_bytes(),
+                ]);
+                if id == second {
+                    assert!(observed.open(id, &guest).is_err());
+                } else {
+                    assert_eq!(observed.open(id, &guest)?, value);
+                    expected.insert(guest.verifying_key().to_bytes());
+                }
+                assert_eq!(secrets::wrap_recipients(facts, id), expected);
             }
             let commits = writer.store().snapshot()?.keyed_commits(root)?;
             assert_eq!(commits.len(), 4);
