@@ -77,6 +77,13 @@ pub trait ScopedFaculty {
     /// every session bound to that grant.
     fn check(&self, grant: Id) -> Result<()>;
 
+    /// Optional grant-scoped dynamic tools resolved live per `tools/list` and
+    /// `tools/call` for this exact grant without leaking across grants.
+    fn dynamic_tools(&self, grant: Id) -> Result<Vec<super::DynamicTool>> {
+        let _ = grant;
+        Ok(Vec::new())
+    }
+
     /// Optional host-input preparation for a validated scoped `tools/call`.
     fn prepare_host_input(
         &self,
@@ -1022,7 +1029,15 @@ impl<'a> Worker<'a> {
             Command::Post(bytes) => {
                 if let Some(id) = session_id {
                     let session = self.sessions.get_mut(&id).expect("validated above");
-                    let response = session.rpc.route(bytes);
+                    let response = match principal {
+                        Principal::Node => session.rpc.route(bytes),
+                        Principal::Scoped(grant) => {
+                            let scoped = self.scoped.expect("checked above");
+                            session
+                                .rpc
+                                .route_with_dynamic(bytes, Some(&|| scoped.dynamic_tools(grant)))
+                        }
+                    };
                     session.touched = Instant::now();
                     match response {
                         Ok(super::Routed::Reply(response)) => rpc_response(response),
@@ -2729,5 +2744,156 @@ mod tests {
         live.store(false, Ordering::SeqCst);
         worker.expire();
         assert!(!worker.sessions.contains_key("scoped-sess"));
+    }
+
+    #[test]
+    fn scoped_dynamic_tools_are_isolated_per_grant_and_update_live() {
+        use std::sync::Mutex;
+        use triblespace::core::id::genid;
+        struct BaseCatalog;
+        impl Faculty for BaseCatalog {
+            fn tools(&self) -> &[super::super::Tool] {
+                &[super::super::Tool {
+                    name: "base_ping",
+                    description: "static base tool",
+                    input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+                }]
+            }
+            fn call(
+                &self,
+                _: &str,
+                _: super::super::Bytes,
+                _: &mut crate::out::Out<'_>,
+            ) -> Result<()> {
+                bail!("unused")
+            }
+        }
+        struct PerGrantScoped {
+            catalog: BaseCatalog,
+            grant_a: Id,
+            tools_a: Mutex<Vec<super::super::DynamicTool>>,
+        }
+        impl ScopedFaculty for PerGrantScoped {
+            fn catalog(&self) -> &dyn Faculty {
+                &self.catalog
+            }
+            fn check(&self, _grant: Id) -> Result<()> {
+                Ok(())
+            }
+            fn dynamic_tools(&self, grant: Id) -> Result<Vec<super::super::DynamicTool>> {
+                if grant == self.grant_a {
+                    Ok(self.tools_a.lock().unwrap().clone())
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            fn call(
+                &self,
+                grant: Id,
+                name: &str,
+                _arguments: super::super::Bytes,
+                out: &mut crate::out::Out<'_>,
+            ) -> Result<()> {
+                out.text(format!("{grant:X}:{name}"))
+            }
+        }
+
+        let grant_a = genid().id;
+        let grant_b = genid().id;
+        let scoped = PerGrantScoped {
+            catalog: BaseCatalog,
+            grant_a,
+            tools_a: Mutex::new(vec![super::super::DynamicTool {
+                name: "kiln_only_a".to_owned(),
+                description: "grant A custom tool".to_owned(),
+                input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#
+                    .to_owned(),
+            }]),
+        };
+        let mut rpc_a = Server::new(&[scoped.catalog()]).unwrap();
+        let mut rpc_b = Server::new(&[scoped.catalog()]).unwrap();
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#;
+        let ready = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        for rpc in [&mut rpc_a, &mut rpc_b] {
+            rpc.dispatch(super::super::Bytes::from(init.as_bytes().to_vec()))
+                .unwrap();
+            rpc.dispatch(super::super::Bytes::from(ready.as_bytes().to_vec()))
+                .unwrap();
+        }
+        let list_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
+        let call_req = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"kiln_only_a","arguments":{}}}"#;
+
+        // Grant A sees kiln_only_a in tools/list and routes tools/call; Grant B sees neither.
+        let list_a = match rpc_a
+            .route_with_dynamic(
+                super::super::Bytes::from(list_req.as_bytes().to_vec()),
+                Some(&|| scoped.dynamic_tools(grant_a)),
+            )
+            .unwrap()
+        {
+            super::super::Routed::Reply(Some(reply)) => reply,
+            _ => panic!("unexpected non-reply for list_a"),
+        };
+        assert!(list_a.contains("kiln_only_a"), "{list_a}");
+        let list_b = match rpc_b
+            .route_with_dynamic(
+                super::super::Bytes::from(list_req.as_bytes().to_vec()),
+                Some(&|| scoped.dynamic_tools(grant_b)),
+            )
+            .unwrap()
+        {
+            super::super::Routed::Reply(Some(reply)) => reply,
+            _ => panic!("unexpected non-reply for list_b"),
+        };
+        assert!(!list_b.contains("kiln_only_a"), "{list_b}");
+
+        match rpc_a
+            .route_with_dynamic(
+                super::super::Bytes::from(call_req.as_bytes().to_vec()),
+                Some(&|| scoped.dynamic_tools(grant_a)),
+            )
+            .unwrap()
+        {
+            super::super::Routed::Call(call) => assert_eq!(call.name, "kiln_only_a"),
+            _ => panic!("expected Call for grant A"),
+        }
+        match rpc_b
+            .route_with_dynamic(
+                super::super::Bytes::from(call_req.as_bytes().to_vec()),
+                Some(&|| scoped.dynamic_tools(grant_b)),
+            )
+            .unwrap()
+        {
+            super::super::Routed::Reply(Some(reply)) => {
+                assert!(reply.contains("-32602") && reply.contains("Unknown tool"), "{reply}");
+            }
+            _ => panic!("expected Unknown tool reply for grant B"),
+        }
+
+        // Withdraw live on Grant A -> disappears from tools/list and refuses tools/call.
+        scoped.tools_a.lock().unwrap().clear();
+        let list_a2 = match rpc_a
+            .route_with_dynamic(
+                super::super::Bytes::from(list_req.as_bytes().to_vec()),
+                Some(&|| scoped.dynamic_tools(grant_a)),
+            )
+            .unwrap()
+        {
+            super::super::Routed::Reply(Some(reply)) => reply,
+            _ => panic!("unexpected non-reply for list_a2"),
+        };
+        assert!(!list_a2.contains("kiln_only_a"), "{list_a2}");
+        match rpc_a
+            .route_with_dynamic(
+                super::super::Bytes::from(call_req.as_bytes().to_vec()),
+                Some(&|| scoped.dynamic_tools(grant_a)),
+            )
+            .unwrap()
+        {
+            super::super::Routed::Reply(Some(reply)) => {
+                assert!(reply.contains("-32602") && reply.contains("Unknown tool"), "{reply}");
+            }
+            _ => panic!("expected Unknown tool reply after withdrawal"),
+        }
     }
 }

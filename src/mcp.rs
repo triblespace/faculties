@@ -403,6 +403,16 @@ impl<'a> Server<'a> {
 
     /// Answer one message, or validate a `tools/call` without running it.
     fn route(&mut self, bytes: Bytes) -> Result<Routed> {
+        self.route_with_dynamic(bytes, None)
+    }
+
+    /// Like [`Self::route`], additionally merging caller-scoped dynamic tools
+    /// resolved for the current principal (e.g. a hosted `ScopedFaculty` grant).
+    fn route_with_dynamic(
+        &mut self,
+        bytes: Bytes,
+        extra_dynamic: Option<&dyn Fn() -> Result<Vec<DynamicTool>>>,
+    ) -> Result<Routed> {
         let reply = |response: Result<String>| response.map(Some).map(Routed::Reply);
         if bytes.len() > self.limits.request_bytes {
             bail!("MCP request exceeds {} bytes", self.limits.request_bytes);
@@ -477,8 +487,8 @@ impl<'a> Server<'a> {
             "tools/list" | "tools/call" if self.state != State::Ready => {
                 Err(RpcError::new(-32000, "MCP initialization is not complete"))
             }
-            "tools/list" => self.list(request.params, self.result_budget(&id)),
-            "tools/call" => match self.prepare(request.params) {
+            "tools/list" => self.list(request.params, self.result_budget(&id), extra_dynamic),
+            "tools/call" => match self.prepare(request.params, extra_dynamic) {
                 Ok((faculty_index, name, arguments)) => {
                     return Ok(Routed::Call(Call {
                         faculty_index,
@@ -526,7 +536,12 @@ impl<'a> Server<'a> {
         ))
     }
 
-    fn list(&self, params: Option<Bytes>, budget: usize) -> std::result::Result<String, RpcError> {
+    fn list(
+        &self,
+        params: Option<Bytes>,
+        budget: usize,
+        extra_dynamic: Option<&dyn Fn() -> Result<Vec<DynamicTool>>>,
+    ) -> std::result::Result<String, RpcError> {
         if let Some(params) = params {
             let cursor = fields::<1>(params, ["cursor"])?;
             if cursor[0].is_some() {
@@ -583,6 +598,27 @@ impl<'a> Server<'a> {
                 push_descriptor(&descriptor)?;
             }
         }
+        if let Some(extra) = extra_dynamic {
+            let dynamic = extra().map_err(|error| RpcError::new(-32603, &brief(&error)))?;
+            for tool in dynamic {
+                if tool.name.is_empty() {
+                    return Err(RpcError::new(
+                        -32603,
+                        "dynamic MCP tool name must not be empty",
+                    ));
+                }
+                if !seen.insert(tool.name.clone()) {
+                    return Err(RpcError::new(
+                        -32603,
+                        &format!("duplicate MCP tool name {:?}", tool.name),
+                    ));
+                }
+                let descriptor =
+                    tool_descriptor_parts(&tool.name, &tool.description, &tool.input_schema)
+                        .map_err(|error| RpcError::new(-32603, &brief(&error)))?;
+                push_descriptor(&descriptor)?;
+            }
+        }
         result.push_str("]}");
         Ok(result)
     }
@@ -590,6 +626,7 @@ impl<'a> Server<'a> {
     fn prepare(
         &self,
         params: Option<Bytes>,
+        extra_dynamic: Option<&dyn Fn() -> Result<Vec<DynamicTool>>>,
     ) -> std::result::Result<(usize, String, Bytes), RpcError> {
         let params = fields::<2>(required_params(params)?, ["name", "arguments"])?;
         let name = required_string(params[0].clone(), "name")?;
@@ -604,6 +641,19 @@ impl<'a> Server<'a> {
                 for tool in dynamic {
                     if tool.name == name {
                         if matched.replace((index, tool)).is_some() {
+                            return Err(RpcError::new(
+                                -32603,
+                                &format!("duplicate MCP tool name {name:?}"),
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(extra) = extra_dynamic {
+                let dynamic = extra().map_err(|error| RpcError::new(-32603, &brief(&error)))?;
+                for tool in dynamic {
+                    if tool.name == name {
+                        if matched.replace((0, tool)).is_some() {
                             return Err(RpcError::new(
                                 -32603,
                                 &format!("duplicate MCP tool name {name:?}"),
