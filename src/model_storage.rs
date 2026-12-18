@@ -65,28 +65,22 @@ pub(crate) fn models_in(
         .with_context(|| format!("freeze the model collection in {}", path.display()))
 }
 
-/// Freeze the model collection directly from an already-open [`crate::storage::Storage`]
-/// (sharing its underlying `SharedPile` without opening a second file descriptor).
+/// Freeze an explicit model collection directly from an already-open
+/// [`crate::storage::Storage`] (sharing its underlying `SharedPile` without
+/// opening a second file descriptor).
 ///
-/// When `storage` is workspace-routed, resolves the workspace's `models` role and
-/// verifies the workspace pin; otherwise falls back to `TRIBLESPACE_COLLECTION_MODELS`.
 /// Strictly local-only: uses the local snapshot directly, never network acquisition.
 #[cfg(any(
     feature = "voice-breeze",
     feature = "discord-hearing",
     feature = "wemm"
 ))]
-pub(crate) fn models_from_storage(
+pub(crate) fn models_in_from_storage(
     storage: &crate::storage::Storage,
+    handle: triblespace::core::collection::CollectionHandle,
 ) -> Result<mary::model_collection::ModelSnapshot<crate::storage::FacultySnapshot>> {
     use crate::schemas::models::COLLECTION_SCOPE_ID;
     use triblespace::core::repo::SnapshotSource;
-    let handle = match storage.collection_routes() {
-        Some(routes) => *routes
-            .get(&COLLECTION_SCOPE_ID)
-            .context("the selected workspace has no models role")?,
-        None => models_handle()?,
-    };
     storage.with_store(|store, signer, _| {
         let snapshot = store.snapshot()?;
         storage.validate_workspace_in(&snapshot, signer.verifying_key())?;
@@ -104,9 +98,39 @@ pub(crate) fn models_from_storage(
                 handle,
             )?
         };
-        mary::model_collection::snapshot_model_collection_for(&snapshot, collection)
-            .with_context(|| format!("freeze the model collection in {}", storage.path().display()))
+        mary::model_collection::snapshot_model_collection_for(&snapshot, collection).with_context(
+            || {
+                format!(
+                    "freeze the model collection in {}",
+                    storage.path().display()
+                )
+            },
+        )
     })
+}
+
+/// Freeze the model collection directly from an already-open [`crate::storage::Storage`]
+/// (sharing its underlying `SharedPile` without opening a second file descriptor).
+///
+/// When `storage` is workspace-routed, resolves the workspace's `models` role and
+/// verifies the workspace pin; otherwise falls back to `TRIBLESPACE_COLLECTION_MODELS`.
+/// Strictly local-only: uses the local snapshot directly, never network acquisition.
+#[cfg(any(
+    feature = "voice-breeze",
+    feature = "discord-hearing",
+    feature = "wemm"
+))]
+pub(crate) fn models_from_storage(
+    storage: &crate::storage::Storage,
+) -> Result<mary::model_collection::ModelSnapshot<crate::storage::FacultySnapshot>> {
+    use crate::schemas::models::COLLECTION_SCOPE_ID;
+    let handle = match storage.collection_routes() {
+        Some(routes) => *routes
+            .get(&COLLECTION_SCOPE_ID)
+            .context("the selected workspace has no models role")?,
+        None => models_handle()?,
+    };
+    models_in_from_storage(storage, handle)
 }
 
 #[cfg(any(feature = "local-embed", feature = "voice", feature = "imagine"))]

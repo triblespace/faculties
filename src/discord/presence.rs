@@ -90,6 +90,13 @@ impl Members {
         self.changes(dispatch, now_ms).unwrap_or_default()
     }
 
+    /// Whether at least one non-bot member is currently known to be in the
+    /// tracked voice channel (retaining the pre-reconnect set between READY and
+    /// GUILD_CREATE so brief reconnects do not falsely report an empty channel).
+    pub fn any_present(&self) -> bool {
+        !self.present.as_ref().unwrap_or(&self.remembered).is_empty()
+    }
+
     fn changes(&mut self, dispatch: &Value, now_ms: u64) -> Option<Vec<PresenceChange>> {
         let d = &dispatch["d"];
         match dispatch["t"].as_str()? {

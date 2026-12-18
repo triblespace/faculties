@@ -391,13 +391,15 @@ pub struct Session {
     tokenizer: Option<Id>,
     model: PathBuf,
     backing: BackingIdentity,
-    _source: mary::model_collection::ModelPileSnapshot,
+    /// Keeps the mapped model pile snapshot alive while weights alias its pages
+    /// (`WeightResidence::PileAliased`); dropped once copied under `DeviceCopy`.
+    _source: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 /// Everything a binding needs that is decided on the CPU: the frozen model
 /// collection, the selected root, and the assets read from that root.
-pub struct Resolved {
-    pub snapshot: mary::model_collection::ModelPileSnapshot,
+pub struct Resolved<S = triblespace::core::repo::pile::PileSnapshot> {
+    pub snapshot: mary::model_collection::ModelSnapshot<S>,
     pub collection: Collection<SimpleArchive>,
     pub root: Id,
     pub assets: Assets,
@@ -429,12 +431,12 @@ fn resolve_workspace(
     resolve_snapshot(pile, handle, root, snapshot)
 }
 
-fn resolve_snapshot(
+fn resolve_snapshot<S: BlobStoreGet>(
     pile: &Path,
     handle: CollectionHandle,
     root: Id,
-    snapshot: mary::model_collection::ModelPileSnapshot,
-) -> Result<Resolved> {
+    snapshot: mary::model_collection::ModelSnapshot<S>,
+) -> Result<Resolved<S>> {
     let collection = Collection::<SimpleArchive>::open(snapshot.store(), handle)
         .map_err(|error| anyhow::anyhow!("open the model collection: {error}"))?;
     anyhow::ensure!(
@@ -842,32 +844,70 @@ impl Session {
         residence: WeightResidence,
         copy_min_free: u64,
     ) -> Result<Self> {
+        let request = Self::identity_request(identity, residence, copy_min_free)?;
+        Self::bind(pile, request, &CopyHost::this_host())
+    }
+
+    /// Bind an explicit [`WemmIdentity`] directly from an already-open
+    /// [`crate::storage::Storage`] without opening a second file descriptor on
+    /// the pile. Under [`WeightResidence::DeviceCopy`], the snapshot is dropped
+    /// once all tensors are copied to CUDA device memory.
+    pub fn bind_identity_from_storage(
+        storage: &crate::storage::Storage,
+        identity: WemmIdentity,
+        residence: WeightResidence,
+        copy_min_free: u64,
+    ) -> Result<Self> {
+        let request = Self::identity_request(identity, residence, copy_min_free)?;
+        let pile = storage.path().to_path_buf();
+        Self::bind_resolving(
+            &pile,
+            request,
+            &CopyHost::this_host(),
+            |path, handle, root| {
+                resolve_snapshot(
+                    path,
+                    handle,
+                    root,
+                    crate::model_storage::models_in_from_storage(storage, handle)?,
+                )
+            },
+        )
+    }
+
+    fn identity_request(
+        identity: WemmIdentity,
+        residence: WeightResidence,
+        copy_min_free: u64,
+    ) -> Result<BindRequest> {
         let profile = WemmProfile::of(identity.kernel_profile).with_context(|| {
             format!(
                 "kernel profile {:X} is not one this build runs (bf16, w4a4, w4a4-vw4a16)",
                 identity.kernel_profile
             )
         })?;
-        let request = BindRequest {
+        Ok(BindRequest {
             collection: identity.model_collection,
             root: identity.model_root,
             profile,
             residence,
             copy_min_free,
-        };
-        Self::bind(pile, request, &CopyHost::this_host())
+        })
     }
 
     fn bind(pile: &Path, request: BindRequest, host: &CopyHost) -> Result<Self> {
         Self::bind_resolving(pile, request, host, resolve)
     }
 
-    fn bind_resolving(
+    fn bind_resolving<S>(
         pile: &Path,
         request: BindRequest,
         host: &CopyHost,
-        resolve: impl FnOnce(&Path, CollectionHandle, Id) -> Result<Resolved>,
-    ) -> Result<Self> {
+        resolve: impl FnOnce(&Path, CollectionHandle, Id) -> Result<Resolved<S>>,
+    ) -> Result<Self>
+    where
+        S: BlobStoreGet + Send + Sync + 'static,
+    {
         #[cfg(test)]
         if FORBID_IN_PROCESS_LOAD.with(Cell::get) {
             panic!("in-process WeMM model load is forbidden on query call sites");
@@ -992,6 +1032,10 @@ impl Session {
         // staging, completed inside from_frozen_with, so the next bind's
         // MemAvailable reading already sees them: only now may it read.
         drop(admission);
+        let source: Option<Box<dyn std::any::Any + Send + Sync>> = match residence {
+            WeightResidence::PileAliased => Some(Box::new(snapshot)),
+            WeightResidence::DeviceCopy => None,
+        };
         Ok(Self {
             runtime: Arc::new(Mutex::new(runtime)),
             identity,
@@ -1000,7 +1044,7 @@ impl Session {
             tokenizer,
             model,
             backing,
-            _source: snapshot,
+            _source: source,
         })
     }
 

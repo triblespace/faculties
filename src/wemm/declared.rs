@@ -363,6 +363,7 @@ pub struct SessionBinder {
     pub pile: std::path::PathBuf,
     pub residence: mary::nn::cuda_bf16_alias::WeightResidence,
     pub copy_min_free: u64,
+    storage: Option<crate::storage::Storage>,
 }
 
 impl SessionBinder {
@@ -381,7 +382,20 @@ impl SessionBinder {
             pile: pile.to_path_buf(),
             residence,
             copy_min_free,
+            storage: None,
         })
+    }
+
+    /// Construct a binder that resolves model collections directly from an
+    /// already-open [`crate::storage::Storage`] without opening a second pile FD.
+    pub fn from_storage(
+        storage: crate::storage::Storage,
+        copy_weights: Option<&std::ffi::OsStr>,
+        copy_min_free: Option<&std::ffi::OsStr>,
+    ) -> Result<Self> {
+        let mut binder = Self::from_values(storage.path(), copy_weights, copy_min_free)?;
+        binder.storage = Some(storage);
+        Ok(binder)
     }
 
     pub fn from_env(pile: &std::path::Path) -> Result<Self> {
@@ -397,8 +411,17 @@ impl Binder for SessionBinder {
     type Model = Arc<Session>;
 
     fn bind(&mut self, identity: WemmIdentity) -> Result<Arc<Session>> {
-        let session =
-            Session::bind_identity(&self.pile, identity, self.residence, self.copy_min_free)?;
+        let session = match &self.storage {
+            Some(storage) => Session::bind_identity_from_storage(
+                storage,
+                identity,
+                self.residence,
+                self.copy_min_free,
+            )?,
+            None => {
+                Session::bind_identity(&self.pile, identity, self.residence, self.copy_min_free)?
+            }
+        };
         session.start_probe_from_env()?;
         Ok(Arc::new(session))
     }

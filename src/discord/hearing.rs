@@ -100,6 +100,8 @@ pub struct Config {
     pub voice_messages: Option<mpsc::Receiver<VoiceMessage>>,
     /// Whose voice messages are heard: nobody's when empty.
     pub voice_messages_from: std::collections::BTreeSet<u64>,
+    /// Optional shared voice activity signal for co-resident background GPU workers.
+    pub activity: Option<Arc<super::live::VoiceActivity>>,
 }
 
 /// The songbird decoding hearing needs: mono at [`RATE`], as 16-bit samples
@@ -134,11 +136,12 @@ pub fn start(
     ] {
         driver.add_global_event(songbird::Event::Core(event), receiver.clone());
     }
-    let (pile, storage, unstored, voice_messages) = (
+    let (pile, storage, unstored, voice_messages, activity) = (
         config.pile,
         config.storage,
         config.unstored,
         config.voice_messages,
+        config.activity,
     );
     if voice_messages.is_some() {
         eprintln!(
@@ -161,7 +164,15 @@ pub fn start(
                 let _ = inbox.send(Work::Capturing);
                 Ok(Box::new(ear))
             };
-            hear(moments, voice_messages, load, channel, &intake, &unstored);
+            hear_with_activity(
+                moments,
+                voice_messages,
+                load,
+                channel,
+                &intake,
+                &unstored,
+                activity.as_deref(),
+            );
         })
         .context("spawn the hearing thread")?;
     Ok(())
@@ -793,6 +804,7 @@ fn hear_moment<'a>(
 /// Voice messages are transcribed a piece per pass, after every moment that
 /// has come is heard and while no utterance is being recognized; one still
 /// waiting or part way through when the handler lets go is not heard.
+#[cfg_attr(not(test), allow(dead_code))]
 fn hear(
     moments: mpsc::Receiver<Moment>,
     voice_messages: Option<mpsc::Receiver<VoiceMessage>>,
@@ -800,6 +812,26 @@ fn hear(
     channel: u64,
     intake: &Inbox,
     unstored: &Path,
+) {
+    hear_with_activity(
+        moments,
+        voice_messages,
+        load,
+        channel,
+        intake,
+        unstored,
+        None,
+    );
+}
+
+fn hear_with_activity(
+    moments: mpsc::Receiver<Moment>,
+    voice_messages: Option<mpsc::Receiver<VoiceMessage>>,
+    load: impl FnOnce() -> Result<Box<dyn Transcribe>>,
+    channel: u64,
+    intake: &Inbox,
+    unstored: &Path,
+    activity: Option<&super::live::VoiceActivity>,
 ) {
     let started = Instant::now();
     let ear = match load() {
@@ -831,15 +863,26 @@ fn hear(
         // Every tick that has come is heard before another piece is.
         let disconnected = loop {
             match next {
-                Ok(moment) => hear_moment(
-                    &*ear,
-                    &mut active,
-                    &mut listener,
-                    moment,
-                    channel,
-                    intake,
-                    unstored,
-                ),
+                Ok(moment) => {
+                    let has_audio = moment
+                        .heard
+                        .iter()
+                        .any(|item| matches!(item, Heard::Audio { .. }));
+                    let _busy = if has_audio || active.is_some() {
+                        activity.map(super::live::VoiceActivity::begin_gpu_work)
+                    } else {
+                        None
+                    };
+                    hear_moment(
+                        &*ear,
+                        &mut active,
+                        &mut listener,
+                        moment,
+                        channel,
+                        intake,
+                        unstored,
+                    );
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => break false,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break true,
             }
@@ -858,6 +901,7 @@ fn hear(
                 .map(Pieces::new);
         }
         if let Some(pieces) = pending.as_mut() {
+            let _busy = activity.map(super::live::VoiceActivity::begin_gpu_work);
             if pieces.hear_next(&*ear) {
                 if let Some(pieces) = pending.take() {
                     pieces.store(intake, unstored);
