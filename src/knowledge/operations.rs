@@ -317,7 +317,6 @@ impl Knowledge {
     /// (`crate::wemm::resident`): this process binds no model.
     #[cfg(feature = "wemm")]
     pub fn similar(&self, query: &str) -> Result<Noted<String>> {
-        self.storage.require_ambient_models("knowledge similar")?;
         let asked =
             crate::wemm::Asked::text(&self.storage, query, crate::wemm::resident::SIMILAR_WAIT)?;
         self.read(|storage| cmd_similar(storage, crate::wemm::Scorer::Asked(&asked), query.into()))
