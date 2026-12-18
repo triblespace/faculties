@@ -539,6 +539,7 @@ pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
                     about,
                     keep_standing_beliefs,
                     preferred_author,
+                    neutral_sealed_min_level: None,
                 },
                 out,
             )?;

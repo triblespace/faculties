@@ -111,6 +111,8 @@ pub struct WakePairsOptions {
     pub keep_standing_beliefs: bool,
     /// The successor's authenticated Relations persona. No attention is recorded.
     pub preferred_author: Option<Id>,
+    /// Minimum finished bucket level kept neutral for cross-resident prefix sharing.
+    pub neutral_sealed_min_level: Option<u32>,
 }
 impl Default for WakePairsOptions {
     fn default() -> Self {
@@ -124,6 +126,7 @@ impl Default for WakePairsOptions {
             about: None,
             keep_standing_beliefs: false,
             preferred_author: None,
+            neutral_sealed_min_level: None,
         }
     }
 }
@@ -8411,6 +8414,7 @@ async fn cmd_wake_pairs(
     cover_opts.raw_memory = options.raw_memory;
     cover_opts.about = options.about.clone();
     cover_opts.preferred_author = options.preferred_author;
+    cover_opts.neutral_sealed_min_level = options.neutral_sealed_min_level;
     let selection = wake_selection(
         routing,
         storage,

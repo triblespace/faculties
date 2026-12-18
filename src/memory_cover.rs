@@ -641,6 +641,12 @@ pub struct CoverOpts {
     pub about: Option<String>,
     /// Prefer this explicit writer among comparable recollections in a successor wake.
     pub preferred_author: Option<Id>,
+    /// Minimum finished bucket level (`sealed_level`) kept neutral (ignoring
+    /// `about` and `preferred_author`) so residents share an identical prefix.
+    /// `None` tints all buckets; `Some(1)` keeps older finished buckets
+    /// (`level >= 1`) neutral while leaving `level == 0` and open personal;
+    /// `Some(0)` keeps all finished buckets (`level >= 0`) neutral.
+    pub neutral_sealed_min_level: Option<u32>,
     /// `--filter <query>`: keep ONLY chunks whose similarity exceeds the threshold.
     pub filter: Option<String>,
     /// `--remove <query>`: the anti-filter — drop chunks whose similarity exceeds it.
@@ -665,6 +671,7 @@ impl CoverOpts {
             raw_memory: false,
             about: None,
             preferred_author: None,
+            neutral_sealed_min_level: None,
             filter: None,
             remove: None,
             sim_threshold: DEFAULT_SIM_THRESHOLD,
@@ -1438,6 +1445,21 @@ where
             )
         })
         .collect();
+    let neutral_representatives: Option<Vec<usize>> = opts.neutral_sealed_min_level.map(|_| {
+        classes
+            .iter()
+            .map(|members| {
+                select_recollection(
+                    &raw_spans,
+                    members,
+                    &member_costs,
+                    None,
+                    &member_eligible,
+                    None,
+                )
+            })
+            .collect()
+    });
     let preferred: Option<Vec<_>> = authored.as_ref().filter(|ids| !ids.is_empty()).map(|ids| {
         representatives
             .iter()
@@ -1450,11 +1472,26 @@ where
         &class_eligible,
         budget_chars,
         preferred.as_deref(),
+        opts.neutral_sealed_min_level,
     );
     let used = cut.used;
     let finished = cut.finished;
     let finished_levels = cut.finished_levels;
     let cover = cut.cover;
+    let rep_at = |at: usize, class_idx: usize| -> usize {
+        let neutral = finished_levels.get(at).is_some_and(|&level| {
+            opts.neutral_sealed_min_level
+                .is_some_and(|min| level >= min)
+        });
+        if neutral {
+            neutral_representatives
+                .as_ref()
+                .expect("neutral representatives computed when neutral_sealed_min_level is set")
+                [class_idx]
+        } else {
+            representatives[class_idx]
+        }
+    };
 
     // The selected order is the emitted order, and that is time order. Ranges
     // may overlap, leave gaps, or lie inside one another.
@@ -1491,7 +1528,8 @@ where
     // out of the stored/ingested cover text.
     let selected_ids: std::collections::HashSet<Id> = cover
         .iter()
-        .map(|&i| raw_spans[representatives[i]].2)
+        .enumerate()
+        .map(|(at, &i)| raw_spans[rep_at(at, i)].2)
         .filter(|id| chunks_with_impressions.contains(id))
         .collect();
     let (impressions_by_chunk, impression_diags) =
@@ -1501,7 +1539,7 @@ where
     let mut entries = Vec::with_capacity(cover.len());
     for (at, &i) in cover.iter().enumerate() {
         let (s, e, _) = spans[i];
-        let id = raw_spans[representatives[i]].2;
+        let id = raw_spans[rep_at(at, i)].2;
         writeln!(out)?;
         // Ranges are the drill key (`memory <from>..<to>`); the opaque hex id is
         // boot-theatre noise in the wake, so it stays out of the cover line.
@@ -3138,5 +3176,175 @@ mod recall_lookup_tests {
             payload_reads, 0,
             "memory_cover must never read NVFP4 payload blobs (selected or unselected)"
         );
+    }
+
+    /// `neutral_sealed_min_level` keeps older finished buckets byte-identical
+    /// across different authors and `--about` cues (including both equal-span
+    /// representative choice and cheaper-authored-overlap substitution in
+    /// `fill_piece`), while preserving personal selection in younger levels and
+    /// the open tail.
+    #[test]
+    fn neutral_sealed_min_level_keeps_older_buckets_identical_while_leaving_level_0_personal() {
+        use crate::schemas::archive::archive;
+
+        let author_a = Id::new([0xA1; 16]).unwrap();
+        let author_b = Id::new([0xB2; 16]).unwrap();
+        let piece_s = (fill::PIECE_NS / 1_000_000_000) as f64;
+        // Anchor `now = 200` (a multiple of 4 so level 0 holds 4 pieces [196..200)
+        // and level 1 holds pieces [180..196), cleanly separated).
+        let now_piece = 200i64;
+        let t_of = |piece_idx: i64, offset_s: f64| -> Epoch {
+            let secs = (piece_idx as f64) * piece_s + offset_s;
+            Epoch::from_tai_seconds(secs)
+        };
+
+        let mut space = Fragment::empty();
+        let mut add_chunk = |start: Epoch, end: Epoch, text: &str, author: Option<Id>| -> Id {
+            let start_i: Inline<NsTAIInterval> = (start, start).try_to_inline().unwrap();
+            let end_i: Inline<NsTAIInterval> = (end, end).try_to_inline().unwrap();
+            let (mut frag, id) = chunk_fragment(ChunkDraft {
+                content: ChunkDraftContent::Text(text.to_owned()),
+                start_at: start_i,
+                end_at: end_i,
+                tags: BTreeSet::new(),
+                references: BTreeSet::new(),
+                about_exec_result: None,
+                about_archive_message: None,
+                observed_at: BTreeSet::from([end_i]),
+                aliases: BTreeSet::new(),
+                corrects: None,
+            })
+            .unwrap();
+            if let Some(a) = author {
+                frag += entity! { ExclusiveId::force_ref(&id) @ archive::author: a };
+            }
+            space += frag;
+            id
+        };
+
+        // 1) Oldest anchor in level 2 (piece 160) so buckets >= 3.
+        add_chunk(
+            t_of(160, 10.0),
+            t_of(160, 100.0),
+            "oldest anchor memory",
+            None,
+        );
+
+        // 2) Level 1 (piece 184): equal-span pair authored by A vs B (same length so
+        //    neutral tie-break is purely deterministic by ID, while author preference
+        //    and --about would flip it if not neutralized).
+        let l1_a = add_chunk(
+            t_of(184, 100.0),
+            t_of(184, 400.0),
+            "level-one alpha sailing harbor timber",
+            Some(author_a),
+        );
+        let l1_b = add_chunk(
+            t_of(184, 100.0),
+            t_of(184, 400.0),
+            "level-one bravo espresso copper roast",
+            Some(author_b),
+        );
+
+        // 3) Level 0 (piece 197): equal-span pair authored by A vs B.
+        let l0_a = add_chunk(
+            t_of(197, 100.0),
+            t_of(197, 400.0),
+            "level-zero alpha sailing harbor timber",
+            Some(author_a),
+        );
+        let l0_b = add_chunk(
+            t_of(197, 100.0),
+            t_of(197, 400.0),
+            "level-zero bravo espresso copper roast",
+            Some(author_b),
+        );
+
+        // 4) Open piece (piece 200): equal-span pair authored by A vs B, setting `now = 200`.
+        let open_a = add_chunk(
+            t_of(200, 100.0),
+            t_of(200, 400.0),
+            "open alpha sailing harbor timber",
+            Some(author_a),
+        );
+        let open_b = add_chunk(
+            t_of(200, 100.0),
+            t_of(200, 400.0),
+            "open bravo espresso copper roast",
+            Some(author_b),
+        );
+
+        let mut blobs = space.blobs().clone();
+        let snap = blobs.snapshot().unwrap();
+
+        let run = |author: Id, about: &str, min_lvl: Option<u32>| {
+            let mut opts = CoverOpts::plain(40_000);
+            opts.preferred_author = Some(author);
+            opts.about = Some(about.to_owned());
+            opts.neutral_sealed_min_level = min_lvl;
+            render_cover_report(space.facts(), &snap, &opts, &mut |_| Ok(None)).unwrap()
+        };
+
+        // Current (None): A and B diverge in level 1, level 0, and open.
+        let cur_a = run(author_a, "sailing", None);
+        let cur_b = run(author_b, "espresso", None);
+        let ids_of = |r: &CoverReport| -> Vec<(Option<u32>, Id)> {
+            r.entries
+                .iter()
+                .map(|e| (e.sealed_level, e.chunk))
+                .collect()
+        };
+        assert!(ids_of(&cur_a).contains(&(Some(1), l1_a)));
+        assert!(ids_of(&cur_b).contains(&(Some(1), l1_b)));
+        assert_ne!(l1_a, l1_b);
+
+        // Some(1): level >= 1 entries (both IDs and rendered text) are IDENTICAL
+        // across A and B, while level 0 and open still pick each author's own chunk.
+        let ge1_a = run(author_a, "sailing", Some(1));
+        let ge1_b = run(author_b, "espresso", Some(1));
+        let ge1_prefix_a: Vec<_> = ge1_a
+            .entries
+            .iter()
+            .filter(|e| e.sealed_level.is_some_and(|l| l >= 1))
+            .map(|e| (e.sealed_level, e.chunk, e.body.clone()))
+            .collect();
+        let ge1_prefix_b: Vec<_> = ge1_b
+            .entries
+            .iter()
+            .filter(|e| e.sealed_level.is_some_and(|l| l >= 1))
+            .map(|e| (e.sealed_level, e.chunk, e.body.clone()))
+            .collect();
+        assert!(!ge1_prefix_a.is_empty());
+        assert_eq!(
+            ge1_prefix_a, ge1_prefix_b,
+            "level >= 1 entries must be byte-identical under Some(1)"
+        );
+        assert!(ids_of(&ge1_a).contains(&(Some(0), l0_a)));
+        assert!(ids_of(&ge1_b).contains(&(Some(0), l0_b)));
+        assert!(ids_of(&ge1_a).contains(&(None, open_a)));
+        assert!(ids_of(&ge1_b).contains(&(None, open_b)));
+
+        // Some(0): ALL finished entries (level >= 0) are IDENTICAL across A and B,
+        // while open (sealed_level == None) still picks each author's own chunk.
+        let ge0_a = run(author_a, "sailing", Some(0));
+        let ge0_b = run(author_b, "espresso", Some(0));
+        let ge0_prefix_a: Vec<_> = ge0_a
+            .entries
+            .iter()
+            .filter(|e| e.sealed_level.is_some())
+            .map(|e| (e.sealed_level, e.chunk, e.body.clone()))
+            .collect();
+        let ge0_prefix_b: Vec<_> = ge0_b
+            .entries
+            .iter()
+            .filter(|e| e.sealed_level.is_some())
+            .map(|e| (e.sealed_level, e.chunk, e.body.clone()))
+            .collect();
+        assert_eq!(
+            ge0_prefix_a, ge0_prefix_b,
+            "all finished entries must be byte-identical under Some(0)"
+        );
+        assert!(ids_of(&ge0_a).contains(&(None, open_a)));
+        assert!(ids_of(&ge0_b).contains(&(None, open_b)));
     }
 }
