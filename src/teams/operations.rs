@@ -556,9 +556,6 @@ impl Teams {
     #[cfg(feature = "wemm")]
     pub fn similar(&self, text: &str, limit: usize) -> Result<Noted<Vec<super::index::SearchHit>>> {
         anyhow::ensure!(!text.trim().is_empty(), "teams similar requires a query");
-        self.config
-            .storage
-            .require_ambient_models("teams similar")?;
         let asked = crate::wemm::Asked::text(
             &self.config.storage,
             text,
@@ -2155,13 +2152,10 @@ pub fn validate_send_filename(filename: &str) -> Result<()> {
     if filename.starts_with(' ') || filename.ends_with(' ') || filename.ends_with('.') {
         bail!("attachment filename {filename:?} must not start/end with space or end with '.'");
     }
-    if filename
-        .chars()
-        .any(|c| c.is_control() || matches!(c, '/' | '\\' | '"' | '*' | ':' | '<' | '>' | '?' | '|'))
-    {
-        bail!(
-            "attachment filename {filename:?} contains characters forbidden by OneDrive/Teams"
-        );
+    if filename.chars().any(|c| {
+        c.is_control() || matches!(c, '/' | '\\' | '"' | '*' | ':' | '<' | '>' | '?' | '|')
+    }) {
+        bail!("attachment filename {filename:?} contains characters forbidden by OneDrive/Teams");
     }
     Ok(())
 }
@@ -2309,8 +2303,7 @@ fn resolve_chat_recipients(
         if !status.is_success() {
             bail!("read chat members failed: status={status} body={body}");
         }
-        let parsed: JsonValue =
-            serde_json::from_str(&body).context("parse chat members JSON")?;
+        let parsed: JsonValue = serde_json::from_str(&body).context("parse chat members JSON")?;
         if let Some(items) = parsed.get("value").and_then(JsonValue::as_array) {
             for member in items {
                 let user_id = member
@@ -2384,7 +2377,16 @@ fn upload_error_hint(status: reqwest::StatusCode) -> &'static str {
     }
 }
 
-fn parse_drive_item_response(body: &str, fallback_name: &str) -> Result<(String, String, Option<String>, Option<String>, Option<String>)> {
+fn parse_drive_item_response(
+    body: &str,
+    fallback_name: &str,
+) -> Result<(
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+)> {
     let parsed: JsonValue = serde_json::from_str(body).context("parse OneDrive driveItem JSON")?;
     let item_id = parsed
         .get("id")
@@ -2460,7 +2462,12 @@ fn upload_chat_attachment(
                 }
             }))
             .send()
-            .with_context(|| format!("POST OneDrive createUploadSession for {}", attachment.filename))?;
+            .with_context(|| {
+                format!(
+                    "POST OneDrive createUploadSession for {}",
+                    attachment.filename
+                )
+            })?;
         let session_status = session_resp.status();
         let session_body = session_resp.text().unwrap_or_default();
         if !session_status.is_success() {
@@ -2492,7 +2499,9 @@ fn upload_chat_attachment(
                 .header(reqwest::header::CONTENT_RANGE, content_range)
                 .body(chunk)
                 .send()
-                .with_context(|| format!("PUT OneDrive upload chunk for {}", attachment.filename))?;
+                .with_context(|| {
+                    format!("PUT OneDrive upload chunk for {}", attachment.filename)
+                })?;
             let chunk_status = chunk_resp.status();
             let chunk_body = chunk_resp.text().unwrap_or_default();
             if !chunk_status.is_success() {
@@ -2636,7 +2645,8 @@ fn send_message_with_base(
             Vec::new(),
         )
     } else {
-        let recipients = resolve_chat_recipients(&client, token, graph_base, chat_id, self_user_id)?;
+        let recipients =
+            resolve_chat_recipients(&client, token, graph_base, chat_id, self_user_id)?;
         let shared_labels: Vec<String> = recipients.iter().map(|r| r.label.clone()).collect();
         let mut uploaded = Vec::with_capacity(attachments.len());
         for attachment in attachments {
@@ -6804,9 +6814,13 @@ mod tests {
         assert!(extract_etag_guid("no-guid-here").is_err());
 
         assert!(validate_send_filename("Scan 2026-12 (1).pdf").is_ok());
-        for bad in ["", ".", "..", "a/b.pdf", "a\\b.pdf", "a:b.pdf", "lead ", "trail.", "a\nb.pdf"]
-        {
-            assert!(validate_send_filename(bad).is_err(), "expected err for {bad:?}");
+        for bad in [
+            "", ".", "..", "a/b.pdf", "a\\b.pdf", "a:b.pdf", "lead ", "trail.", "a\nb.pdf",
+        ] {
+            assert!(
+                validate_send_filename(bad).is_err(),
+                "expected err for {bad:?}"
+            );
         }
         assert_eq!(
             escape_html("Hi <team> & \"friends\"\nline 2"),
@@ -6850,7 +6864,10 @@ mod tests {
                 }),
             ),
             // 4. POST /me/drive/items/drive-item-001/invite
-            (200, json!({ "value": [{ "id": "perm-1", "roles": ["read"] }] })),
+            (
+                200,
+                json!({ "value": [{ "id": "perm-1", "roles": ["read"] }] }),
+            ),
             // 5. POST /chats/{chat_id}/messages
             (201, json!({ "id": "teams-msg-42" })),
         ]);
@@ -6871,7 +6888,9 @@ mod tests {
         let requests = mock.finish();
         assert_eq!(requests.len(), 5);
         assert_eq!(requests[0].method, "GET");
-        assert!(requests[0].path.starts_with("/chats/19%3Achat-one%40thread.v2/members"));
+        assert!(requests[0]
+            .path
+            .starts_with("/chats/19%3Achat-one%40thread.v2/members"));
         assert_eq!(requests[1].method, "PUT");
         assert_eq!(
             requests[1].path,
@@ -6897,7 +6916,10 @@ mod tests {
             }])
         );
         assert_eq!(requests[4].method, "POST");
-        assert_eq!(requests[4].path, "/chats/19%3Achat-one%40thread.v2/messages");
+        assert_eq!(
+            requests[4].path,
+            "/chats/19%3Achat-one%40thread.v2/messages"
+        );
         let msg_json: JsonValue = serde_json::from_slice(&requests[4].body).unwrap();
         assert_eq!(msg_json["body"]["contentType"], "html");
         assert_eq!(
@@ -6922,7 +6944,10 @@ mod tests {
             sent.attachments[0].attachment_id,
             "d0ac524a-a974-4f2e-99c0-1244ef79da86"
         );
-        assert_eq!(sent.attachments[0].shared_with, vec!["colleague@example.test"]);
+        assert_eq!(
+            sent.attachments[0].shared_with,
+            vec!["colleague@example.test"]
+        );
     }
 
     #[test]
@@ -6944,7 +6969,10 @@ mod tests {
             }],
         )
         .unwrap_err();
-        assert!(err.to_string().contains("no other identifiable recipients"), "{err:#}");
+        assert!(
+            err.to_string().contains("no other identifiable recipients"),
+            "{err:#}"
+        );
         let solo_reqs = mock_solo.finish();
         assert_eq!(solo_reqs.len(), 1, "must not upload if no recipients exist");
 
@@ -6980,7 +7008,11 @@ mod tests {
         assert!(err.to_string().contains("drive-item-999"), "{err:#}");
         assert!(err.to_string().contains("Files.ReadWrite"), "{err:#}");
         let fail_reqs = mock_invite_fail.finish();
-        assert_eq!(fail_reqs.len(), 3, "must not POST /messages when invite fails");
+        assert_eq!(
+            fail_reqs.len(),
+            3,
+            "must not POST /messages when invite fails"
+        );
     }
 
     #[test]
@@ -7010,10 +7042,7 @@ mod tests {
                 200,
                 json!({ "value": [{ "userId": "recipient-guid-only" }] }),
             ),
-            (
-                200,
-                json!({ "uploadUrl": "PLACEHOLDER" }),
-            ),
+            (200, json!({ "uploadUrl": "PLACEHOLDER" })),
             (202, json!({ "nextExpectedRanges": ["3276800-"] })),
             (
                 201,
@@ -7060,7 +7089,10 @@ mod tests {
             big_reqs[2].headers
         );
         assert!(
-            !big_reqs[2].headers.iter().any(|(k, _)| k == "authorization"),
+            !big_reqs[2]
+                .headers
+                .iter()
+                .any(|(k, _)| k == "authorization"),
             "pre-authenticated uploadUrl must not receive Bearer token"
         );
         assert_eq!(big_reqs[3].method, "PUT");
@@ -7078,6 +7110,9 @@ mod tests {
             }])
         );
         assert_eq!(sent_big.message_id.as_deref(), Some("big-msg-1"));
-        assert_eq!(sent_big.attachments[0].shared_with, vec!["recipient-guid-only"]);
+        assert_eq!(
+            sent_big.attachments[0].shared_with,
+            vec!["recipient-guid-only"]
+        );
     }
 }

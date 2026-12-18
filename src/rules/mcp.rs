@@ -46,12 +46,12 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "rules_schedule_install",
         description: "Install or update a host-scoped clock-driven scheduled-occurrence Avalanche rule (cadence: \"daily HH:MM <IANA-TZ>\" or \"every <duration>\"). Places the zooid on this host with provider (default \"auto\") and submits one deterministic slot occurrence each time the schedule comes due.",
-        input_schema: r#"{"type":"object","properties":{"key":{"type":"string","minLength":1},"cadence":{"type":"string","minLength":1},"host":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"},"spawner":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"brief":{"type":"string","minLength":1},"provider":{"type":"string","enum":["claude","codex","mistral","agy","auto","local"],"default":"auto"},"effort":{"type":"string","enum":["low","medium","high","xhigh","max"]},"relative_workdir":{"type":"string","minLength":1},"scheduled":{"type":"boolean","default":false},"why":{"type":"string","minLength":1}},"required":["key","cadence","host","spawner"],"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"schedule_key":{"type":"string","minLength":1},"cadence":{"type":"string","minLength":1},"host":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"},"spawner":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"brief":{"type":"string","minLength":1},"provider":{"type":"string","enum":["claude","codex","mistral","agy","auto","local"],"default":"auto"},"effort":{"type":"string","enum":["low","medium","high","xhigh","max"]},"relative_workdir":{"type":"string","minLength":1},"scheduled":{"type":"boolean","default":false},"why":{"type":"string","minLength":1}},"required":["schedule_key","cadence","host","spawner"],"additionalProperties":false}"#,
     },
     Tool {
         name: "rules_schedule_disable",
         description: "Disable (disarm) a scheduled-occurrence rule by key on this host without disturbing other schedules or rules.",
-        input_schema: r#"{"type":"object","properties":{"key":{"type":"string","minLength":1},"host":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"}},"required":["key","host"],"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"schedule_key":{"type":"string","minLength":1},"host":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"}},"required":["schedule_key","host"],"additionalProperties":false}"#,
     },
     Tool {
         name: "rules_schedule_list",
@@ -148,7 +148,7 @@ fn default_schedule_provider() -> String {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ScheduleInstall {
-    key: String,
+    schedule_key: String,
     cadence: String,
     host: String,
     spawner: String,
@@ -166,7 +166,7 @@ struct ScheduleInstall {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ScheduleDisable {
-    key: String,
+    schedule_key: String,
     host: String,
 }
 
@@ -335,7 +335,7 @@ impl Faculty for Rules {
                 let anchor = super::schedule::install(
                     &self.storage,
                     &super::schedule::ScheduleSpec {
-                        key: args.key.clone(),
+                        key: args.schedule_key.clone(),
                         cadence: cadence.clone(),
                         host,
                         spawner: args.spawner,
@@ -350,7 +350,7 @@ impl Faculty for Rules {
                 )?;
                 output.line(format!(
                     "Schedule {:?} active on {} (anchor={anchor:x}, cadence={cadence}, provider={})",
-                    args.key.trim(),
+                    args.schedule_key.trim(),
                     &args.host[..12],
                     provider.name()
                 ))
@@ -358,17 +358,17 @@ impl Faculty for Rules {
             "rules_schedule_disable" => {
                 let args: ScheduleDisable = decode_arguments(arguments)?;
                 let host = crate::spawn::declaration::parse_host(&args.host)?;
-                let disabled = super::schedule::disable(&self.storage, host, &args.key)?;
+                let disabled = super::schedule::disable(&self.storage, host, &args.schedule_key)?;
                 if disabled {
                     output.line(format!(
                         "Schedule {:?} disabled on {}",
-                        args.key.trim(),
+                        args.schedule_key.trim(),
                         &args.host[..12]
                     ))
                 } else {
                     output.line(format!(
                         "Schedule {:?} was not active on {}",
-                        args.key.trim(),
+                        args.schedule_key.trim(),
                         &args.host[..12]
                     ))
                 }
@@ -879,7 +879,7 @@ rule @r {{
             &rules,
             "rules_schedule_install",
             serde_json::json!({
-                "key": "daily-read",
+                "schedule_key": "daily-read",
                 "cadence": "daily 07:30 Europe/Berlin",
                 "host": host_hex,
                 "spawner": "agent-owner",
@@ -906,7 +906,7 @@ rule @r {{
             &rules,
             "rules_schedule_disable",
             serde_json::json!({
-                "key": "daily-read",
+                "schedule_key": "daily-read",
                 "host": host_hex
             }),
         )

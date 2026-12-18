@@ -522,6 +522,29 @@ fn identity_in(model_collection: CollectionHandle) -> Result<WemmIdentity> {
     })
 }
 
+fn identity_for_storage(storage: &crate::storage::Storage) -> Result<WemmIdentity> {
+    use crate::schemas::models::COLLECTION_SCOPE_ID;
+    match storage.collection_routes() {
+        Some(routes) => {
+            let models = *routes
+                .get(&COLLECTION_SCOPE_ID)
+                .context("the selected workspace has no models role")?;
+            let identity = identity_in(models)?;
+            storage.with_store(|store, signer, runtime| {
+                let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
+                crate::collection_names::open_workspace_read_in(
+                    &reader,
+                    signer.verifying_key(),
+                    models,
+                )?;
+                Ok(())
+            })?;
+            Ok(identity)
+        }
+        None => identity_from_env(),
+    }
+}
+
 /// A text or content query embedded by the resident maintainer
 /// ([`resident::text_embedding`], [`resident::content_embedding`]), ready to
 /// score any index of its model on the CPU. Holds no model and no device.
@@ -540,10 +563,11 @@ enum AskedFor {
 }
 
 impl Asked {
-    /// `text`, embedded by the model the environment names
-    /// ([`identity_from_env`]), waiting at most `wait` for the maintainer.
+    /// `text`, embedded by the model the selected workspace's `models` role
+    /// (with READ admission) or the standalone environment names, waiting at
+    /// most `wait` for the maintainer.
     pub fn text(storage: &crate::storage::Storage, text: &str, wait: Duration) -> Result<Self> {
-        Self::text_as(storage, identity_from_env()?, text, wait)
+        Self::text_as(storage, identity_for_storage(storage)?, text, wait)
     }
 
     /// `text`, embedded by the model `identity` names.
@@ -564,14 +588,24 @@ impl Asked {
     }
 
     /// The stored `content`, read the way the index reads it and embedded
-    /// by the model the environment names, waiting at most `wait` for the
-    /// maintainer.
+    /// by the model the selected workspace's `models` role (with READ
+    /// admission) or the standalone environment names, waiting at most `wait`
+    /// for the maintainer.
     pub fn content(
         storage: &crate::storage::Storage,
         content: resident::ContentHandle,
         wait: Duration,
     ) -> Result<Self> {
-        let identity = identity_from_env()?;
+        Self::content_as(storage, identity_for_storage(storage)?, content, wait)
+    }
+
+    /// The stored `content`, embedded by the model `identity` names.
+    pub fn content_as(
+        storage: &crate::storage::Storage,
+        identity: WemmIdentity,
+        content: resident::ContentHandle,
+        wait: Duration,
+    ) -> Result<Self> {
         let profile = known_profile(identity)?;
         let embedding = resident::content_embedding(storage, identity, content, wait)?;
         Ok(Self {
@@ -848,12 +882,12 @@ impl Session {
         Self::bind(pile, request, &CopyHost::this_host())
     }
 
-    /// Bind an explicit [`WemmIdentity`] directly from an already-open
-    /// [`crate::storage::Storage`] without opening a second file descriptor on
-    /// the pile. Under [`WeightResidence::DeviceCopy`], the snapshot is dropped
-    /// once all tensors are copied to CUDA device memory.
-    pub fn bind_identity_from_storage(
+    /// Bind from the observation that selected the work. The caller already
+    /// holds the storage session for this pass or query.
+    fn bind_identity_from_snapshot(
         storage: &crate::storage::Storage,
+        snapshot: &impl StoreRead,
+        subject: ed25519_dalek::VerifyingKey,
         identity: WemmIdentity,
         residence: WeightResidence,
         copy_min_free: u64,
@@ -869,7 +903,7 @@ impl Session {
                     path,
                     handle,
                     root,
-                    crate::model_storage::models_in_from_storage(storage, handle)?,
+                    crate::model_storage::models_in_snapshot(storage, snapshot, subject, handle)?,
                 )
             },
         )
@@ -3377,7 +3411,7 @@ mod tests {
                     signer,
                     runtime,
                     |_| true,
-                    |_, input| Ok(Some(stand_in_embedding(input))),
+                    |_, input, _| Ok(Some(stand_in_embedding(input))),
                 )
             })
             .unwrap()
@@ -4204,6 +4238,209 @@ mod tests {
 
         std::fs::write(dir.join("stop"), b"").unwrap();
         assert!(child.wait().unwrap().success());
+        fixture.storage.close().unwrap();
+    }
+
+    /// Workspace-routed `memory similar` must refuse when the workspace lacks a
+    /// `models` role or READ admission on it (without writing any query), and
+    /// succeed via the workspace's explicit `models` route once admitted.
+    #[test]
+    fn workspace_memory_similar_routes_models_role_checks_read_and_ranks() {
+        if !isolated("workspace_memory_similar_routes_models_role_checks_read_and_ranks") {
+            return;
+        }
+        use crate::memory::Memory;
+        use crate::schemas::{memory, models};
+        use std::collections::BTreeMap;
+
+        let fixture = fixture();
+        let _env = fixture.env();
+        // Remove ambient TRIBLESPACE_COLLECTION_MODELS to prove workspace routing
+        // resolves the explicit models role rather than falling back to env.
+        unsafe {
+            std::env::remove_var("TRIBLESPACE_COLLECTION_MODELS");
+        }
+
+        let mem_handle = fixture
+            .storage
+            .with_store(|store, signer, _| {
+                let col = crate::collection_names::open_configured(
+                    store,
+                    memory::DEFAULT_SCOPE_ID,
+                    signer.verifying_key(),
+                )?;
+                Ok(col.handle())
+            })
+            .unwrap();
+
+        // 1) Workspace without a models role fails closed before asking.
+        let mut no_models = BTreeMap::new();
+        no_models.insert(memory::DEFAULT_SCOPE_ID, mem_handle);
+        let ws_no_models = fixture.storage.clone().with_collections(no_models);
+        let err = Memory::with_storage(ws_no_models)
+            .similar("baking bread", &mut crate::out::Out::new(&mut |_| Ok(())))
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("no models role"),
+            "missing models role should fail closed: {err:#}"
+        );
+        assert_eq!(fixture.queries(), 0, "refused call must write no query");
+
+        // 2) Workspace whose models role denies READ to this signer fails closed.
+        let denied_models = fixture
+            .storage
+            .with_store(|store, _, _| {
+                let foreign = SigningKey::from_bytes(&[0x99; 32]);
+                let policy = crate::collection_names::private_policy(foreign.verifying_key());
+                let col = store.collection("models-foreign", policy)?;
+                Ok(col.handle())
+            })
+            .unwrap();
+        let mut denied_routes = BTreeMap::new();
+        denied_routes.insert(memory::DEFAULT_SCOPE_ID, mem_handle);
+        denied_routes.insert(models::COLLECTION_SCOPE_ID, denied_models);
+        let ws_denied = fixture.storage.clone().with_collections(denied_routes);
+        let err = Memory::with_storage(ws_denied)
+            .similar("baking bread", &mut crate::out::Out::new(&mut |_| Ok(())))
+            .unwrap_err();
+        assert!(
+            !format!("{err:#}").contains("did not answer"),
+            "unauthorized models role must fail on READ admission, not wait: {err:#}"
+        );
+        assert_eq!(
+            fixture.queries(),
+            0,
+            "unauthorized call must write no query"
+        );
+
+        // 3) Admitted workspace models + Memory routes succeed without loading a model.
+        let mut admitted_routes = BTreeMap::new();
+        admitted_routes.insert(memory::DEFAULT_SCOPE_ID, mem_handle);
+        admitted_routes.insert(
+            models::COLLECTION_SCOPE_ID,
+            fixture.identity.model_collection,
+        );
+        let ws_admitted = fixture.storage.clone().with_collections(admitted_routes);
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let maintainer = {
+            let (storage, stop) = (fixture.storage.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    serve_once(&storage);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+        };
+
+        let output = forbid_in_process_load(|| {
+            resident::with_wait(Duration::from_secs(20), || {
+                text_of(|out| Memory::with_storage(ws_admitted).similar("baking bread", out))
+            })
+        })
+        .unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        maintainer.join().unwrap();
+        let first_hit = output
+            .lines()
+            .find(|line| line.contains(SOURDOUGH) || line.contains(BICYCLE))
+            .expect("workspace memory similar must return ranked hits");
+        assert!(
+            first_hit.contains(SOURDOUGH),
+            "SOURDOUGH must rank first for 'baking bread', got:\n{output}"
+        );
+        assert_eq!(fixture.queries(), 1);
+        fixture.storage.close().unwrap();
+    }
+
+    /// Combining two distinct semantic queries in one `memory context` call
+    /// (e.g., `--remove` and `--about` over same-span alternatives) must cache
+    /// per query string rather than reusing the first `Asked` answer for the
+    /// second query.
+    #[test]
+    fn memory_context_caches_distinct_semantic_queries_independently() {
+        if !isolated("memory_context_caches_distinct_semantic_queries_independently") {
+            return;
+        }
+        use crate::memory::Memory;
+        use crate::memory_cover::CoverOpts;
+        use crate::schemas::{memory, models};
+        use std::collections::BTreeMap;
+
+        let fixture = fixture();
+        let _env = fixture.env();
+        unsafe {
+            std::env::remove_var("TRIBLESPACE_COLLECTION_MODELS");
+        }
+
+        let mem_handle = fixture
+            .storage
+            .with_store(|store, signer, _| {
+                let col = crate::collection_names::open_configured(
+                    store,
+                    memory::DEFAULT_SCOPE_ID,
+                    signer.verifying_key(),
+                )?;
+                Ok(col.handle())
+            })
+            .unwrap();
+        let mut routes = BTreeMap::new();
+        routes.insert(memory::DEFAULT_SCOPE_ID, mem_handle);
+        routes.insert(
+            models::COLLECTION_SCOPE_ID,
+            fixture.identity.model_collection,
+        );
+        let ws_storage = fixture.storage.clone().with_collections(routes);
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let maintainer = {
+            let (storage, stop) = (fixture.storage.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    serve_once(&storage);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+        };
+
+        let opts = CoverOpts {
+            remove: Some("ownership".to_owned()),
+            about: Some("baking bread".to_owned()),
+            sim_threshold: 0.5,
+            ..CoverOpts::plain(20_000)
+        };
+        let report = forbid_in_process_load(|| {
+            resident::with_wait(Duration::from_secs(20), || {
+                Memory::with_storage(ws_storage).context(&opts)
+            })
+        })
+        .unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        maintainer.join().unwrap();
+
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .all(|d| !d.contains("WeMM unavailable") && !d.contains("scores only the query")),
+            "distinct queries in one cover render must not collide: {:?}",
+            report.diagnostics
+        );
+        assert!(
+            report.text.contains(SOURDOUGH),
+            "--about 'baking bread' must select SOURDOUGH over same-span BICYCLE:\n{}",
+            report.text
+        );
+        assert!(
+            !report.text.contains(BICYCLE),
+            "same-span alternative BICYCLE must not be selected alongside SOURDOUGH:\n{}",
+            report.text
+        );
+        assert_eq!(
+            fixture.queries(),
+            2,
+            "both distinct queries (--remove and --about) should be asked once each"
+        );
         fixture.storage.close().unwrap();
     }
 }

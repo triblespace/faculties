@@ -315,7 +315,12 @@ pub trait Binder: Send {
     /// A bound model, shared by the registration and the maintenance it runs.
     type Model: Clone + Send + Sync + 'static;
     /// Bind exactly the model `identity` names, or say why not.
-    fn bind(&mut self, identity: WemmIdentity) -> Result<Self::Model>;
+    fn bind(
+        &mut self,
+        identity: WemmIdentity,
+        snapshot: &impl StoreRead,
+        subject: ed25519_dalek::VerifyingKey,
+    ) -> Result<Self::Model>;
     /// Whether whatever a bind registers stays until the process exits, so
     /// that this process must never bind a second model: true for weights
     /// aliased from the pile, whose external registrations the CUDA runtime
@@ -410,10 +415,17 @@ impl SessionBinder {
 impl Binder for SessionBinder {
     type Model = Arc<Session>;
 
-    fn bind(&mut self, identity: WemmIdentity) -> Result<Arc<Session>> {
+    fn bind(
+        &mut self,
+        identity: WemmIdentity,
+        snapshot: &impl StoreRead,
+        subject: ed25519_dalek::VerifyingKey,
+    ) -> Result<Arc<Session>> {
         let session = match &self.storage {
-            Some(storage) => Session::bind_identity_from_storage(
+            Some(storage) => Session::bind_identity_from_snapshot(
                 storage,
+                snapshot,
+                subject,
                 identity,
                 self.residence,
                 self.copy_min_free,
@@ -616,7 +628,13 @@ impl<B: Binder> Registration<B> {
     /// Bind `identity` for `index` if it is not bound, or say why not.
     /// `None` when it cannot be bound now, with a line saying why the first
     /// time.
-    fn ensure_bound(&self, state: &mut State<B>, identity: WemmIdentity) -> Option<usize> {
+    fn ensure_bound(
+        &self,
+        state: &mut State<B>,
+        identity: WemmIdentity,
+        snapshot: &impl StoreRead,
+        subject: ed25519_dalek::VerifyingKey,
+    ) -> Option<usize> {
         if let Some(slot) = state.bound.iter().position(|b| b.identity == identity) {
             return Some(slot);
         }
@@ -705,7 +723,7 @@ impl<B: Binder> Registration<B> {
             // reach this release for another model.
             drop(released);
         }
-        match state.binder.bind(identity) {
+        match state.binder.bind(identity, snapshot, subject) {
             Ok(model) => {
                 state.first_bound.get_or_insert(identity);
                 state.binds += 1;
@@ -753,10 +771,12 @@ impl<B: Binder> Registration<B> {
             signer,
             runtime,
             |identity| self.config.lists(identity),
-            |identity, input| {
+            |identity, input, snapshot| {
                 let model = {
                     let mut state = self.state();
-                    let Some(slot) = self.ensure_bound(&mut state, identity) else {
+                    let Some(slot) =
+                        self.ensure_bound(&mut state, identity, snapshot, signer.verifying_key())
+                    else {
                         return Ok(None);
                     };
                     state.bound[slot].model.clone()
@@ -937,8 +957,9 @@ impl<B: Binder> Mappings for Registration<B> {
         let work = {
             let mut state = self.state();
             match Self::found(&state, handle) {
-                Some((identity, (_, source, Some(backlog)))) if backlog > 0 => {
-                    self.ensure_bound(&mut state, identity).map(|slot| {
+                Some((identity, (_, source, Some(backlog)))) if backlog > 0 => self
+                    .ensure_bound(&mut state, identity, snapshot, signer.verifying_key())
+                    .map(|slot| {
                         state.bound[slot].served = state.passes;
                         (
                             identity,
@@ -946,8 +967,7 @@ impl<B: Binder> Mappings for Registration<B> {
                             backlog,
                             state.bound[slot].model.clone(),
                         )
-                    })
-                }
+                    }),
                 _ => None,
             }
         };
