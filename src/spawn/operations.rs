@@ -1618,7 +1618,13 @@ const NO_CONVERSATION: &str = "It left no conversation in its home to archive.";
 /// What says an ended run's conversation was not empty, whatever a search
 /// for its transcript finds now: bytes of its own part a settlement bound
 /// or imported, a capacity end, or a reply.
-fn lived(view: &RunView) -> Option<String> {
+///
+/// When `agy_home` is supplied (during settlement archiving), an agy run with
+/// no bound locator whose sole report is a single stream-json `init` event is
+/// treated as empty only when its conversation SQLite database in `agy_home`
+/// positively confirms zero steps and zero generation metadata (failing closed
+/// on any uncertainty).
+fn lived(view: &RunView, agy_home: Option<&Path>) -> Option<String> {
     // Only its own part: a run that continued a conversation began at the
     // bytes the transcript already held ([`attrs::archive_start`]).
     let start = view.archive_start.iter().copied().max().unwrap_or(0);
@@ -1641,6 +1647,38 @@ fn lived(view: &RunView) -> Option<String> {
                 .is_some_and(super::claude_feed::said_nothing) =>
         {
             None
+        }
+        // An agy run stopped after its single `init` event keeps that report
+        // and has no locator or transcript file; accept it as empty only with
+        // positive zero-step/zero-generation DB evidence for that conversation.
+        None if view.provider.as_slice() == [Provider::Agy.name()]
+            && view.source_locator.is_empty()
+            && start == 0
+            && view.report.len() == 1 =>
+        {
+            let Some(conversation) = view
+                .report_text
+                .as_deref()
+                .and_then(super::agy::init_only_conversation)
+            else {
+                return Some("it replied".to_owned());
+            };
+            let Some(home) = agy_home else {
+                return Some(format!(
+                    "its init-only report named conversation {conversation}, without an agy home \
+                     to verify its database"
+                ));
+            };
+            match super::agy::verify_empty_conversation(home, &conversation) {
+                Ok(super::agy::EmptyConversation::Confirmed) => None,
+                Ok(super::agy::EmptyConversation::NotEmpty(why)) => Some(format!(
+                    "its init-only report named conversation {conversation}, and {why}"
+                )),
+                Err(error) => Some(format!(
+                    "its init-only report named conversation {conversation}, and verifying its \
+                     database failed ({error:#})"
+                )),
+            }
         }
         None => (!view.report.is_empty()).then(|| "it replied".to_owned()),
     }
@@ -6010,22 +6048,25 @@ impl Spawn {
             Located::Outside => return (String::new(), None),
             // A search that found no transcript says what is there now; a
             // reply, or bytes a settlement bound, say the context was not empty.
-            Located::Nothing(why) => match lived(view) {
-                Some(evidence) => Err(format!(
-                    "{why} But {evidence}, so its transcript is missing, not empty: nothing \
-                     was recorded as archived, and settling again retries it."
-                )),
-                // Affirmatively nothing: the context is whole in the archive, at 0.
-                None => match self.publish(
-                    entity! { ExclusiveId::force_ref(&view.id) @ attrs::archive_imported: 0u64 }
-                        .into(),
-                ) {
-                    Ok(()) => Ok(why),
-                    Err(error) => Err(format!(
-                        "{why} Recording that failed ({error:#}); settling again records it."
+            Located::Nothing(why) => {
+                let agy_home = (agent == Provider::Agy.name()).then(|| self.launch.agy_home(name));
+                match lived(view, agy_home.as_deref()) {
+                    Some(evidence) => Err(format!(
+                        "{why} But {evidence}, so its transcript is missing, not empty: nothing \
+                         was recorded as archived, and settling again retries it."
                     )),
-                },
-            },
+                    // Affirmatively nothing: the context is whole in the archive, at 0.
+                    None => match self.publish(
+                        entity! { ExclusiveId::force_ref(&view.id) @ attrs::archive_imported: 0u64 }
+                            .into(),
+                    ) {
+                        Ok(()) => Ok(why),
+                        Err(error) => Err(format!(
+                            "{why} Recording that failed ({error:#}); settling again records it."
+                        )),
+                    },
+                }
+            }
             Located::Refused(why) => Err(why),
             Located::Found(found) => self.archive_part(view, newer, &found),
             Located::Vibe => self
@@ -9331,7 +9372,7 @@ fn lost_on_its_node(view: &SpawnView, at: usize, host: HostKey) -> std::result::
             .iter()
             .any(|run| run.id == **previous && lost(run))
     });
-    if let (Some(previous), None) = (after_lost, lived(context)) {
+    if let (Some(previous), None) = (after_lost, lived(context, None)) {
         return Err(format!(
             "it was started after run {previous:x} was lost, and was itself lost before its \
              first turn"
@@ -18217,6 +18258,174 @@ mod tests {
         let run = &f.spawn.show("empty-test").unwrap().runs[0];
         assert_eq!(run.archive_imported, [0]);
         f.spawn.run(&request).unwrap();
+    }
+
+    fn write_agy_conversation_db(home: &Path, conversation: &str, extra_sql: &str) {
+        let db = super::super::agy::conversation_db(home, conversation).unwrap();
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let sql = format!(
+            "PRAGMA journal_mode=WAL;\
+             CREATE TABLE trajectory_meta (trajectory_id text, cascade_id text, trajectory_type integer, source integer, PRIMARY KEY (trajectory_id));\
+             CREATE TABLE steps (idx integer PRIMARY KEY);\
+             CREATE TABLE gen_metadata (idx integer PRIMARY KEY);\
+             CREATE TABLE executor_metadata (idx integer PRIMARY KEY);\
+             CREATE TABLE parent_references (idx integer PRIMARY KEY);\
+             CREATE TABLE trajectory_metadata_blob (id text DEFAULT 'main' PRIMARY KEY, data blob);\
+             CREATE TABLE battle_mode_infos (idx integer PRIMARY KEY);\
+             INSERT INTO trajectory_meta VALUES ('traj-1', '{conversation}', 4, 17);\
+             INSERT INTO trajectory_metadata_blob VALUES ('main', zeroblob(16));\
+             {extra_sql}"
+        );
+        let status = std::process::Command::new("sqlite3")
+            .args(["-batch", "-bail"])
+            .arg(&db)
+            .arg(&sql)
+            .status()
+            .expect("sqlite3 must be installed for agy settlement tests");
+        assert!(status.success(), "sqlite3 fixture setup failed");
+    }
+
+    #[test]
+    fn agy_init_only_empty_run_settles_with_positive_db_evidence_and_keeps_report() {
+        let conv = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let init_report = format!(
+            "{{\"event\":\"init\",\"conversation_id\":\"{conv}\",\"init\":{{\"cwd\":\"/work/project\",\"tools\":[]}}}}\n"
+        );
+        let lost = Exit::from_systemd("", "", super::parent::LOST_RESULT);
+
+        // Fresh settlement with positive empty DB evidence accepts and keeps report.
+        let f = fixture();
+        let mut request = named(&f, "Resident agy, init-only lost.", "init-empty-test", true);
+        request.provider = Provider::Agy;
+        let first = f.spawn.run(&request).unwrap();
+        let home = agy_home_of(&f, "init-empty-test");
+        std::fs::write(&first.report, &init_report).unwrap();
+        write_agy_conversation_db(&home, conv, "");
+        set_unit(&f, "inactive");
+        let settled = settle_as(&f, &first, lost.clone()).unwrap();
+        assert!(settled.report.is_some());
+        let run = &f.spawn.show("init-empty-test").unwrap().runs[0];
+        assert_eq!(run.archive_imported, [0]);
+        assert!(run.source_locator.is_empty());
+        assert_eq!(run.report.len(), 1);
+        assert_eq!(run.report_text.as_deref(), Some(init_report.as_str()));
+        assert!(!super::super::agy::transcript(&home, conv).unwrap().exists());
+        f.spawn.run(&request).unwrap();
+
+        // Retry path for a previously failed lost run: first settlement ran
+        // without verifiable DB evidence (or on an older binary), recorded the
+        // init report and a failed archive outcome, and blocked the next
+        // context; re-settling once the empty DB is verified records
+        // archive_imported=0, preserves the report, does not duplicate the
+        // spawner message, and unblocks the next context.
+        let f = fixture();
+        let mut request = named(
+            &f,
+            "Resident agy, retry init-only.",
+            "init-retry-test",
+            true,
+        );
+        request.provider = Provider::Agy;
+        let first = f.spawn.run(&request).unwrap();
+        let home = agy_home_of(&f, "init-retry-test");
+        std::fs::write(&first.report, &init_report).unwrap();
+        set_unit(&f, "inactive");
+        let first_settle = settle_as(&f, &first, lost.clone()).unwrap();
+        assert!(!first_settle.already_ended);
+        assert!(!first_settle.already_messaged);
+        let run = &f.spawn.show("init-retry-test").unwrap().runs[0];
+        assert!(run.archive_imported.is_empty());
+        assert_eq!(run.report_text.as_deref(), Some(init_report.as_str()));
+        let blocked = f.spawn.run(&request).unwrap_err();
+        assert!(
+            format!("{blocked:#}").contains("not in the archive yet"),
+            "{blocked:#}"
+        );
+
+        write_agy_conversation_db(&home, conv, "");
+        let retry = settle_as(&f, &first, lost).unwrap();
+        assert!(retry.already_ended);
+        assert!(retry.already_messaged);
+        assert_eq!(retry.message, first_settle.message);
+        let run = &f.spawn.show("init-retry-test").unwrap().runs[0];
+        assert_eq!(run.archive_imported, [0]);
+        assert!(run.source_locator.is_empty());
+        assert_eq!(run.report_text.as_deref(), Some(init_report.as_str()));
+        f.spawn.run(&request).unwrap();
+    }
+
+    #[test]
+    fn agy_init_only_refuses_any_missing_real_transcript_or_missing_db_evidence() {
+        let conv = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let init_report = format!(
+            "{{\"event\":\"init\",\"conversation_id\":\"{conv}\",\"init\":{{\"cwd\":\"/work/project\"}}}}\n"
+        );
+        let lost = Exit::from_systemd("", "", super::parent::LOST_RESULT);
+
+        // 1. DB records a step (missing real transcript).
+        let f = fixture();
+        let mut request = named(&f, "Resident agy, step in db.", "init-step-test", true);
+        request.provider = Provider::Agy;
+        let first = f.spawn.run(&request).unwrap();
+        let home = agy_home_of(&f, "init-step-test");
+        std::fs::write(&first.report, &init_report).unwrap();
+        write_agy_conversation_db(&home, conv, "INSERT INTO steps VALUES (0);");
+        set_unit(&f, "inactive");
+        settle_as(&f, &first, lost.clone()).unwrap();
+        let run = &f.spawn.show("init-step-test").unwrap().runs[0];
+        assert!(run.archive_imported.is_empty(), "{:?}", run.archive_outcome);
+        assert!(f.spawn.run(&request).is_err());
+
+        // 2. DB records gen_metadata even with 0 steps.
+        let f = fixture();
+        let mut request = named(&f, "Resident agy, gen in db.", "init-gen-test", true);
+        request.provider = Provider::Agy;
+        let first = f.spawn.run(&request).unwrap();
+        let home = agy_home_of(&f, "init-gen-test");
+        std::fs::write(&first.report, &init_report).unwrap();
+        write_agy_conversation_db(&home, conv, "INSERT INTO gen_metadata VALUES (0);");
+        set_unit(&f, "inactive");
+        settle_as(&f, &first, lost.clone()).unwrap();
+        let run = &f.spawn.show("init-gen-test").unwrap().runs[0];
+        assert!(run.archive_imported.is_empty(), "{:?}", run.archive_outcome);
+        assert!(f.spawn.run(&request).is_err());
+
+        // 3. Report has a second event (step_update) even when DB is empty.
+        let f = fixture();
+        let mut request = named(&f, "Resident agy, step event.", "init-extra-test", true);
+        request.provider = Provider::Agy;
+        let first = f.spawn.run(&request).unwrap();
+        let home = agy_home_of(&f, "init-extra-test");
+        let two_lines = format!(
+            "{init_report}{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"{conv}\",\"step_index\":0}}}}\n"
+        );
+        std::fs::write(&first.report, &two_lines).unwrap();
+        write_agy_conversation_db(&home, conv, "");
+        set_unit(&f, "inactive");
+        settle_as(&f, &first, lost.clone()).unwrap();
+        let run = &f.spawn.show("init-extra-test").unwrap().runs[0];
+        assert!(run.archive_imported.is_empty(), "{:?}", run.archive_outcome);
+        assert!(f.spawn.run(&request).is_err());
+
+        // 4. Brain directory has .system_generated artifacts even when DB is empty.
+        let f = fixture();
+        let mut request = named(&f, "Resident agy, sysgen dir.", "init-sysgen-test", true);
+        request.provider = Provider::Agy;
+        let first = f.spawn.run(&request).unwrap();
+        let home = agy_home_of(&f, "init-sysgen-test");
+        std::fs::write(&first.report, &init_report).unwrap();
+        write_agy_conversation_db(&home, conv, "");
+        std::fs::create_dir_all(
+            home.join(".gemini/antigravity-cli/brain")
+                .join(conv)
+                .join(".system_generated/logs"),
+        )
+        .unwrap();
+        set_unit(&f, "inactive");
+        settle_as(&f, &first, lost).unwrap();
+        let run = &f.spawn.show("init-sysgen-test").unwrap().runs[0];
+        assert!(run.archive_imported.is_empty(), "{:?}", run.archive_outcome);
+        assert!(f.spawn.run(&request).is_err());
     }
 
     /// A writer that takes `whole` writes, then `partial` bytes of the
