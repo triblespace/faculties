@@ -1036,7 +1036,7 @@ impl<'a> Worker<'a> {
                             }
                             match principal {
                                 Principal::Node => {
-                                    let faculty = session.rpc.tools[call.tool].faculty;
+                                    let faculty = session.rpc.faculties[call.faculty_index];
                                     return host_input::route(id, call, faculty);
                                 }
                                 Principal::Scoped(grant) => {

@@ -53,11 +53,25 @@ pub struct Tool {
     pub input_schema: &'static str,
 }
 
+/// An owned MCP tool resolved dynamically from pile or workspace state without
+/// restarting the server or conversation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DynamicTool {
+    pub name: String,
+    pub description: String,
+    pub input_schema: String,
+}
+
 /// A faculty's MCP entrypoint. Store trusted launcher configuration in the
 /// implementing value, not among caller-supplied arguments. Decode and validate
 /// all arguments before performing an operation or emitting output.
 pub trait Faculty {
     fn tools(&self) -> &[Tool];
+    /// Optional tools resolved dynamically per `tools/list` and `tools/call`
+    /// without restarting the MCP session. Default: none.
+    fn dynamic_tools(&self) -> Result<Vec<DynamicTool>> {
+        Ok(Vec::new())
+    }
     /// A launcher may add explicit request context without leaking a dynamic
     /// schema into static storage. Ordinary faculty schemas stay unchanged.
     fn input_schema<'a>(&'a self, tool: &'a Tool) -> &'a str {
@@ -92,6 +106,9 @@ pub struct PendingWork<'a> {
 impl<T: Faculty + ?Sized> Faculty for Arc<T> {
     fn tools(&self) -> &[Tool] {
         (**self).tools()
+    }
+    fn dynamic_tools(&self) -> Result<Vec<DynamicTool>> {
+        (**self).dynamic_tools()
     }
     fn input_schema<'a>(&'a self, tool: &'a Tool) -> &'a str {
         (**self).input_schema(tool)
@@ -151,18 +168,17 @@ pub fn invalid_arguments(message: impl std::fmt::Display) -> anyhow::Error {
     InvalidArguments(<serde_json::Error as serde::de::Error>::custom(message)).into()
 }
 
-struct RegisteredTool<'a> {
+struct RegisteredTool {
     name: &'static str,
     descriptor: String,
-    faculty: &'a dyn Faculty,
-    /// Position of `faculty` in the slice the server was built from.
+    /// Position of the owning faculty in `Server::faculties`.
     index: usize,
 }
 
 /// A validated `tools/call`, detached from the server so it can run while
 /// the transport goes on reading and answering other messages.
 struct Call {
-    tool: usize,
+    faculty_index: usize,
     name: String,
     arguments: Bytes,
     id: String,
@@ -261,7 +277,7 @@ pub fn serve(
                     }
                 }
                 Routed::Call(call) => {
-                    let faculty = faculties[server.tools[call.tool].index];
+                    let faculty = faculties[call.faculty_index];
                     slots.recv().expect("this function owns a slot sender");
                     let cancelled = Arc::new(AtomicBool::new(false));
                     if let Ok(mut map) = running.lock() {
@@ -328,7 +344,8 @@ enum State {
 /// One protocol session. Only tools are advertised; there are no server-side
 /// requests, subscriptions, task execution, or tool-list change notifications.
 pub struct Server<'a> {
-    tools: Vec<RegisteredTool<'a>>,
+    faculties: Vec<&'a dyn Faculty>,
+    tools: Vec<RegisteredTool>,
     limits: Limits,
     state: State,
 }
@@ -356,12 +373,12 @@ impl<'a> Server<'a> {
                 tools.push(RegisteredTool {
                     name: tool.name,
                     descriptor: tool_descriptor(tool, faculty.input_schema(tool))?,
-                    faculty,
                     index,
                 });
             }
         }
         Ok(Self {
+            faculties: faculties.to_vec(),
             tools,
             limits,
             state: State::New,
@@ -376,7 +393,7 @@ impl<'a> Server<'a> {
         match self.route(bytes)? {
             Routed::Reply(response) => Ok(response),
             Routed::Call(call) => {
-                let faculty = self.tools[call.tool].faculty;
+                let faculty = self.faculties[call.faculty_index];
                 call.run(faculty, &AtomicBool::new(false)).map(Some)
             }
             // Sequential dispatch has nothing running to cancel.
@@ -462,9 +479,9 @@ impl<'a> Server<'a> {
             }
             "tools/list" => self.list(request.params, self.result_budget(&id)),
             "tools/call" => match self.prepare(request.params) {
-                Ok((tool, name, arguments)) => {
+                Ok((faculty_index, name, arguments)) => {
                     return Ok(Routed::Call(Call {
-                        tool,
+                        faculty_index,
                         name,
                         arguments,
                         budget: self.result_budget(&id),
@@ -518,10 +535,15 @@ impl<'a> Server<'a> {
                 ));
             }
         }
+        let mut seen: BTreeSet<String> = self
+            .tools
+            .iter()
+            .map(|tool| tool.name.to_owned())
+            .collect();
         let mut result = String::from("{\"tools\":[");
         let mut first = true;
-        for tool in &self.tools {
-            let additional = tool.descriptor.len() + usize::from(!first) + 2;
+        let mut push_descriptor = |descriptor: &str| -> std::result::Result<(), RpcError> {
+            let additional = descriptor.len() + usize::from(!first) + 2;
             if additional > budget.saturating_sub(result.len()) {
                 return Err(RpcError::new(
                     -32603,
@@ -532,7 +554,34 @@ impl<'a> Server<'a> {
                 result.push(',');
             }
             first = false;
-            result.push_str(&tool.descriptor);
+            result.push_str(descriptor);
+            Ok(())
+        };
+        for tool in &self.tools {
+            push_descriptor(&tool.descriptor)?;
+        }
+        for faculty in &self.faculties {
+            let dynamic = faculty
+                .dynamic_tools()
+                .map_err(|error| RpcError::new(-32603, &brief(&error)))?;
+            for tool in dynamic {
+                if tool.name.is_empty() {
+                    return Err(RpcError::new(
+                        -32603,
+                        "dynamic MCP tool name must not be empty",
+                    ));
+                }
+                if !seen.insert(tool.name.clone()) {
+                    return Err(RpcError::new(
+                        -32603,
+                        &format!("duplicate MCP tool name {:?}", tool.name),
+                    ));
+                }
+                let descriptor =
+                    tool_descriptor_parts(&tool.name, &tool.description, &tool.input_schema)
+                        .map_err(|error| RpcError::new(-32603, &brief(&error)))?;
+                push_descriptor(&descriptor)?;
+            }
         }
         result.push_str("]}");
         Ok(result)
@@ -544,18 +593,39 @@ impl<'a> Server<'a> {
     ) -> std::result::Result<(usize, String, Bytes), RpcError> {
         let params = fields::<2>(required_params(params)?, ["name", "arguments"])?;
         let name = required_string(params[0].clone(), "name")?;
-        let tool = self
-            .tools
-            .iter()
-            .position(|tool| name == tool.name)
-            .ok_or_else(|| RpcError::params("Unknown tool"))?;
+        let faculty_index = if let Some(tool) = self.tools.iter().find(|tool| name == tool.name) {
+            tool.index
+        } else {
+            let mut matched = None;
+            for (index, faculty) in self.faculties.iter().enumerate() {
+                let dynamic = faculty
+                    .dynamic_tools()
+                    .map_err(|error| RpcError::new(-32603, &brief(&error)))?;
+                for tool in dynamic {
+                    if tool.name == name {
+                        if matched.replace((index, tool)).is_some() {
+                            return Err(RpcError::new(
+                                -32603,
+                                &format!("duplicate MCP tool name {name:?}"),
+                            ));
+                        }
+                    }
+                }
+            }
+            let Some((index, tool)) = matched else {
+                return Err(RpcError::params("Unknown tool"));
+            };
+            let _ = tool_descriptor_parts(&tool.name, &tool.description, &tool.input_schema)
+                .map_err(|error| RpcError::new(-32603, &brief(&error)))?;
+            index
+        };
         let arguments = params[1]
             .clone()
             .unwrap_or_else(|| Bytes::from(b"{}".to_vec()));
         if !is_object(&arguments) {
             return Err(RpcError::params("arguments must be an object"));
         }
-        Ok((tool, name, arguments))
+        Ok((faculty_index, name, arguments))
     }
 
     fn result_budget(&self, id: &str) -> usize {
@@ -908,21 +978,22 @@ fn fields<const N: usize>(
 }
 
 fn tool_descriptor(tool: &Tool, input_schema: &str) -> Result<String> {
+    tool_descriptor_parts(tool.name, tool.description, input_schema)
+}
+
+fn tool_descriptor_parts(name: &str, description: &str, input_schema: &str) -> Result<String> {
     let schema: serde_json::Value = serde_json::from_str(input_schema)
-        .map_err(|error| anyhow!("invalid input schema for MCP tool {:?}: {error}", tool.name))?;
+        .map_err(|error| anyhow!("invalid input schema for MCP tool {name:?}: {error}"))?;
     if !schema.is_object()
         || schema.get("type").and_then(serde_json::Value::as_str) != Some("object")
     {
-        bail!(
-            "input schema for MCP tool {:?} must declare type object",
-            tool.name
-        );
+        bail!("input schema for MCP tool {name:?} must declare type object");
     }
     // Compact at registration, not on every tools/list. Literal newlines in a
     // readable schema must never introduce extra newline-delimited wire frames.
     Ok(serde_json::to_string(&serde_json::json!({
-        "name": tool.name,
-        "description": tool.description,
+        "name": name,
+        "description": description,
         "inputSchema": schema,
     }))?)
 }
@@ -1103,5 +1174,110 @@ mod native_tests {
                 text: "MCP request was cancelled before invocation".to_owned()
             }]
         );
+    }
+
+    #[test]
+    fn dynamic_tools_appear_update_and_disappear_live_on_one_session() {
+        const STATIC: &[Tool] = &[Tool {
+            name: "static_ping",
+            description: "Built-in ping",
+            input_schema: r#"{"type":"object","additionalProperties":false}"#,
+        }];
+        struct LiveFaculty {
+            dynamic: Mutex<Vec<DynamicTool>>,
+        }
+        impl Faculty for LiveFaculty {
+            fn tools(&self) -> &[Tool] {
+                STATIC
+            }
+            fn dynamic_tools(&self) -> Result<Vec<DynamicTool>> {
+                Ok(self.dynamic.lock().unwrap().clone())
+            }
+            fn call(&self, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()> {
+                let text = std::str::from_utf8(arguments.as_ref())?;
+                out.text(format!("{name}:{text}"))
+            }
+        }
+        let faculty = LiveFaculty {
+            dynamic: Mutex::new(Vec::new()),
+        };
+        let mut server = Server::new(&[&faculty]).unwrap();
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#;
+        server.dispatch(Bytes::from(init.as_bytes().to_vec())).unwrap();
+        server
+            .dispatch(Bytes::from(
+                br#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#.to_vec(),
+            ))
+            .unwrap();
+
+        let rpc = |server: &mut Server<'_>, req: &str| -> serde_json::Value {
+            let reply = server
+                .dispatch(Bytes::from(req.as_bytes().to_vec()))
+                .unwrap()
+                .unwrap();
+            serde_json::from_str(&reply).unwrap()
+        };
+
+        // 1. Initially only static tool is listed; dynamic tool is unknown.
+        let list0 = rpc(&mut server, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#);
+        let names0: Vec<&str> = list0["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names0, vec!["static_ping"]);
+        let miss = rpc(
+            &mut server,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"goals_list","arguments":{}}}"#,
+        );
+        assert_eq!(miss["error"]["code"], -32602);
+
+        // 2. Add dynamic tool live on the same session: appears in tools/list and executes.
+        faculty.dynamic.lock().unwrap().push(DynamicTool {
+            name: "goals_list".to_owned(),
+            description: "Loaded v1".to_owned(),
+            input_schema: r#"{"type":"object","properties":{"all":{"type":"boolean"}},"additionalProperties":false}"#.to_owned(),
+        });
+        let list1 = rpc(&mut server, r#"{"jsonrpc":"2.0","id":4,"method":"tools/list","params":{}}"#);
+        let tools1 = list1["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools1.len(), 2);
+        assert_eq!(tools1[1]["name"], "goals_list");
+        assert_eq!(tools1[1]["description"], "Loaded v1");
+        let call1 = rpc(
+            &mut server,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"goals_list","arguments":{"all":true}}}"#,
+        );
+        assert_eq!(call1["result"]["isError"], false);
+        assert_eq!(
+            call1["result"]["content"][0]["text"],
+            r#"goals_list:{"all":true}"#
+        );
+
+        // 3. Duplicate with static tool is rejected cleanly, never silently shadows.
+        faculty.dynamic.lock().unwrap().push(DynamicTool {
+            name: "static_ping".to_owned(),
+            description: "Shadow attempt".to_owned(),
+            input_schema: r#"{"type":"object"}"#.to_owned(),
+        });
+        let dup = rpc(&mut server, r#"{"jsonrpc":"2.0","id":6,"method":"tools/list","params":{}}"#);
+        assert_eq!(dup["error"]["code"], -32603);
+        assert!(dup["error"]["message"].as_str().unwrap().contains("duplicate"));
+
+        // 4. Remove all dynamic tools: disappears from tools/list AND tools/call is refused.
+        faculty.dynamic.lock().unwrap().clear();
+        let list2 = rpc(&mut server, r#"{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{}}"#);
+        let names2: Vec<&str> = list2["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names2, vec!["static_ping"]);
+        let gone = rpc(
+            &mut server,
+            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"goals_list","arguments":{}}}"#,
+        );
+        assert_eq!(gone["error"]["code"], -32602);
     }
 }
