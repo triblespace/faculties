@@ -1436,9 +1436,7 @@ pub struct Submitted {
 impl Submitted {
     pub(super) fn line(&self, name: &str) -> String {
         let state = match &self.disposition {
-            Some(Disposition::Pending) => {
-                "pending: a host it is placed on starts its next context for it".to_owned()
-            }
+            Some(Disposition::Pending) => "pending".to_owned(),
             None => "disposition not observed yet".to_owned(),
             Some(Disposition::Superseded { by }) => {
                 format!("superseded by {by:x}; it will not start")
@@ -1876,14 +1874,11 @@ impl Spawn {
         )
     }
 
-    /// `zooid realise`: start one context for the zooid `request.name`,
-    /// when its one standing declaration places it on this host, as
-    /// `zooid spawn` used to start one. The run starts from the zooid's brief
-    /// now and records the declaration it realises. Anything else is a
-    /// [`Refusal`] that starts and writes nothing. It is the one entry point
-    /// a host that reads declarations calls, and callable by hand while no
-    /// such host runs. `Err` is a failure: an unreadable store, an unknown
-    /// zooid, a launch that failed.
+    /// Start a context from the current brief when the standing declaration
+    /// places this zooid on this host. The run records that declaration.
+    /// A managed host can request this directly through the library.
+    /// A [`Refusal`] starts and writes nothing. An unreadable store, unknown
+    /// zooid or launch failure returns `Err`.
     pub fn realise(&self, request: &RealiseRequest) -> Result<Realised> {
         let host = self.local_host()?;
         let view = self.show(&request.name)?;
@@ -2867,7 +2862,11 @@ mod tests {
         )
         .unwrap();
         assert!(said.contains("its first here"), "{said}");
-        assert!(said.contains("nothing started"), "{said}");
+        assert!(
+            said.contains(&format!("zooid_show (name: {name})")),
+            "{said}"
+        );
+        assert!(!said.contains("zooid_realise"), "{said}");
         let view = f.spawn.show(&name).unwrap();
         let [head] = view.declared.heads.as_slice() else {
             panic!("{:?}", view.declared);
@@ -2882,6 +2881,32 @@ mod tests {
             .person;
         assert_eq!(head.author, [author]);
         assert!(view.runs.is_empty());
+
+        for tool in mcp
+            .tools()
+            .iter()
+            .filter(|t| matches!(t.name, "zooid_spawn" | "zooid_goal"))
+        {
+            assert!(tool.description.contains("zooid_show"), "{}", tool.name);
+            assert!(!tool.description.contains("zooid_realise"), "{}", tool.name);
+        }
+
+        // The same status lookup works for an already submitted turn.
+        let args = serde_json::json!({
+            "brief": "Read the sample.", "spawner": "agent-cc",
+            "scheduled": true, "provider": "codex", "slot": "sample/1",
+        });
+        let first = call("zooid_spawn", args.clone()).unwrap();
+        let name = first.lines().next().unwrap();
+        let retry = call("zooid_spawn", args).unwrap();
+        assert_eq!(retry.lines().next(), Some(name));
+        assert!(retry.contains("already declares"), "{retry}");
+        assert!(retry.contains("already submitted"), "{retry}");
+        assert!(retry.contains("zooid_show"), "{retry}");
+        assert!(!retry.contains("nothing started"), "{retry}");
+        let shown = call("zooid_show", serde_json::json!({"name": name})).unwrap();
+        assert!(shown.contains("sample/1"), "{shown}");
+        assert!(shown.contains("pending"), "{shown}");
     }
 
     /// The tools give no new zooid a name: `name` addresses a zooid that

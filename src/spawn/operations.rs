@@ -2813,9 +2813,9 @@ impl Spawn {
         ))
         .with_context(|| format!("{name} is declared, but its goal link was not recorded"))?;
         let note = format!(
-            "spawned {name} from goal revision {}: declared ({}), and started when a host it is \
-             placed on realises it (`zooid realise {name}`). `zooid show {name}` reads it; the \
-             goal's status is {name}'s to move.",
+            "spawned {name} from goal revision {}: {}. Erlkönig can start eligible runs automatically. \
+             Check placement and runs with `zooid show {name}` or `zooid_show` (name: {name}). \
+             The goal's status is {name}'s to move.",
             rendered
                 .revision
                 .iter()
@@ -15625,6 +15625,12 @@ mod tests {
             "{}",
             declared_note.text
         );
+
+        assert!(declared_note
+            .text
+            .contains(&format!("zooid show {}", spawned.name)));
+        assert!(declared_note.text.contains("zooid_show"));
+        assert!(!declared_note.text.contains("realise"));
 
         // Realised here, the run notes its launch on the goal, as itself.
         let super::super::Realised::Started(launched) = f

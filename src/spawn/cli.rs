@@ -21,7 +21,7 @@ use super::{
 #[command(
     version = crate::GIT_VERSION,
     name = "zooid",
-    about = "Start a task zooid from a brief, in its own systemd user unit"
+    about = "Declare zooids and inspect their placement and runs"
 )]
 pub(crate) struct Cli {
     #[command(flatten)]
@@ -38,27 +38,20 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Spawn a zooid: declare its brief and where it lives. Starts nothing.
+    /// Declare a zooid's brief and placement and print its name.
     ///
-    /// Spawning is declaring (JP, 30 Nov: "spawn doesn't start a local
-    /// process it just needs to be a zooid declaration that the substrate
-    /// schedules somewhere"). The declaration (place, and the model it binds
-    /// when it binds one) follows every one standing for the zooid; when the
-    /// one standing already says the same, nothing is written. A running
-    /// context is left alone. --here, the default, is this host's own key:
-    /// the same placement as --host with that key. NO CONTEXT STARTS from a
-    /// spawn, here included: a host that reads declarations starts one for a
-    /// zooid placed on it with `zooid realise`, which can also be run by hand
-    /// (no such host runs yet). Moving a zooid is spawning it again with
-    /// another place; `zooid despawn` puts it at rest.
+    /// An Erlkönig node managing the selected host can start an eligible
+    /// context automatically. This command returns without waiting for a
+    /// start. Check placement and recorded runs with `zooid show NAME`.
     ///
-    /// --provider, --effort and --relative-workdir go on the declaration, so a host
-    /// that never saw a run of the zooid starts it as asked, in its own
-    /// layout. --slot submits one due turn (an occurrence) under the
-    /// declaration that stands after the spawn: a timer that owns a standing
-    /// zooid's turns calls `zooid spawn ... --slot SLOT` each time, the same
-    /// slot submitting nothing twice, and the next context started for the
-    /// zooid realises the newest one.
+    /// --here (the default) selects this host's key, just like --host KEY.
+    /// A new declaration follows all standing declarations. An identical
+    /// standing declaration is reused. A running context keeps its brief.
+    /// To move a zooid, spawn it again with another placement. Use
+    /// `zooid despawn` to put it at rest.
+    ///
+    /// --provider, --effort and --relative-workdir travel with the declaration.
+    /// --scheduled limits each run to one turn. --slot submits a due turn.
     ///
     /// A new zooid is named by its brief's hash as two proquints, so an
     /// identical brief is the same zooid. --name addresses someone already
@@ -103,13 +96,12 @@ enum Command {
         /// $PERSONA.
         #[arg(long, value_name = "PERSONA")]
         spawner: Option<String>,
-        /// The provider its contexts ask for, on the declaration (claude,
-        /// codex, mistral, agy, auto or local): the host that realises it
-        /// supplies the login. Without it the host chooses (the latest run's,
-        /// else claude).
+        /// Requested provider (claude, codex, mistral, agy, auto or local).
+        /// The host supplies the login and chooses a provider if omitted.
         #[arg(long)]
         provider: Option<String>,
-        /// Return after one turn and keep the declaration available for its next slot.
+        /// Request one turn per hosted run (Claude, Codex or auto).
+        /// The declaration stays available for later slots.
         #[arg(long)]
         scheduled: bool,
         /// The effort its contexts ask for, on the declaration.
@@ -121,20 +113,16 @@ enum Command {
         #[arg(long, value_name = "RELATIVE")]
         relative_workdir: Option<String>,
         /// The cover's wished share of the worker's context window, in
-        /// percent, on the declaration (e.g. 75). A realising host uses it
-        /// when `realise` names no cover of its own.
+        /// percent, on the declaration (e.g. 75). The host can override it.
         #[arg(long, value_name = "PERCENT")]
         cover: Option<f64>,
         /// The worker model's context window in tokens, on the declaration,
         /// before any other source. Only used with --cover.
         #[arg(long, value_name = "TOKENS", requires = "cover")]
         window: Option<u64>,
-        /// Submit one due turn under the declaration standing after this
-        /// spawn: an occurrence for this slot (e.g.
-        /// nightly-care/wiki/2026-12-02). The same slot again writes nothing
-        /// and exits 0; the next slot is a new occurrence. The next context a
-        /// host starts for the zooid realises it; while one runs it stays
-        /// pending, and a later slot supersedes it.
+        /// Submit a due turn (occurrence) for this slot. Retrying the same
+        /// slot for this zooid reuses the occurrence. While a context runs,
+        /// only the newest unstarted slot stays pending.
         #[arg(long, value_name = "SLOT")]
         slot: Option<String>,
         /// With --slot: an absolute directory on this host for that
@@ -143,18 +131,18 @@ enum Command {
         #[arg(long, value_name = "DIR", requires = "slot")]
         slot_workdir: Option<PathBuf>,
     },
-    /// Start one context for a zooid whose declaration places it on this
-    /// host, the way `zooid spawn` used to start one, and print its name.
+    /// Request a direct start of one context on this host.
     ///
-    /// The entry point a host that reads declarations calls for a zooid
-    /// placed on it; run it by hand while none runs. The context starts from
-    /// the zooid's brief now, in its own systemd user unit, and the run
-    /// records the declaration it realises. It starts nothing, and exits 3,
-    /// when the zooid is not placed on this host (another host, any host,
-    /// several declarations standing, or none), is at rest, binds a model a
-    /// provider harness cannot run, or already runs here. Each flag left out
-    /// takes the zooid's latest run's value, then high, claude and the plain
-    /// cover; a zooid that never ran needs --workdir.
+    /// Erlkönig normally manages starts automatically. Check `zooid show NAME`
+    /// before requesting a separate start. This command prints the name on
+    /// success or explains a refusal and exits 3. It requires a single
+    /// declaration placing the zooid here and no running context here.
+    /// A harness cannot start a zooid bound to a specific model.
+    ///
+    /// The working directory comes from --workdir, the occurrence, the
+    /// declaration or the latest run, in that order. Explicit provider,
+    /// effort and cover options take precedence over the declaration,
+    /// then the latest run.
     Realise {
         name: String,
         /// Directory the context begins in, on this host.
@@ -181,9 +169,7 @@ enum Command {
         /// The cover's wished share of the worker's context window, in
         /// percent, for memories, beliefs and goals together (e.g. 20). Best
         /// effort: goals render whole, so the cover may come out
-        /// larger; the sizing is printed and recorded. Without it the cover
-        /// is the latest run's, else 240,000 journal characters, and up to
-        /// 40,000 of Knowledge readings beside them.
+        /// larger. The sizing is printed and recorded.
         #[arg(long, value_name = "PERCENT")]
         cover: Option<f64>,
         /// The worker model's context window in tokens, before any other
@@ -195,11 +181,9 @@ enum Command {
         /// lifecycle decision depends on it.
         #[arg(long)]
         resident: bool,
-        /// Realise this occurrence (hex id): a due turn its schedule
-        /// submitted. Nothing starts once a run names it, when a later one
-        /// superseded it, or when its declaration no longer stands.
-        /// Without it, the zooid's one pending occurrence, if any, is the one
-        /// realised.
+        /// Request a due turn by occurrence ID (hex). By default the host
+        /// takes the pending occurrence, if any. An occurrence that already
+        /// started or was superseded cannot start again.
         #[arg(long, value_name = "ID")]
         occurrence: Option<String>,
         /// Where a declaration's relative working directory is resolved on
@@ -207,15 +191,15 @@ enum Command {
         #[arg(long, value_name = "DIR")]
         workdir_root: Option<PathBuf>,
     },
-    /// Spawn a zooid for a goal: the brief is rendered from the goal's
-    /// title, its parent chain and its latest notes, plus the zooid's
-    /// authority to note, move and check off the goal itself. Starts nothing.
+    /// Declare a zooid from a goal and print its name.
     ///
-    /// Like `zooid spawn`, it declares the zooid and where it lives, and a
-    /// host it is placed on starts it with `zooid realise`. The zooid records
-    /// the goal revision, the spawner notes the declaration on the goal, and
-    /// each realisation notes its run there. Nothing moves the goal when the
-    /// zooid ends.
+    /// The brief includes the goal's title, parent chain and latest notes.
+    /// The declaration is noted on the goal. As with `zooid spawn`, an
+    /// Erlkönig node can start an eligible context automatically. Check
+    /// placement and recorded runs with `zooid show NAME`.
+    ///
+    /// Each launch adds a separate note. The zooid can note, move and
+    /// complete the goal. Ending a run leaves the goal's status unchanged.
     #[command(group(clap::ArgGroup::new("where").args(["here", "host", "any_host"])))]
     Goal {
         /// The goal id, or a unique prefix of it.
@@ -252,11 +236,9 @@ enum Command {
     ///
     /// Its first brief stays its identity and stays readable; this records a
     /// brief revision following every one standing here, with who recorded
-    /// it, when and why. Its next run, by `zooid spawn --name NAME` or by
-    /// `zooid next-context`, starts from it; a run already going keeps the
-    /// brief it started with. Starts, stops and asks nothing: the way to
-    /// change a resting zooid's brief, or to correct one before a host takes
-    /// it up. `zooid spawn --name NAME --brief FILE` records the same
+    /// it, when and why. The next context uses the new brief. A running
+    /// context keeps its original brief. This command leaves placement
+    /// unchanged. `zooid spawn --name NAME --brief FILE` records the same
     /// revision and then spawns. A zooid named by its first brief's hash
     /// takes another brief like any other: the name claims nothing about its
     /// brief now.
@@ -350,7 +332,7 @@ enum Command {
     /// replacement. It acknowledges nothing and writes no Orient receipt.
     Feed {
         name: String,
-        /// The run being fed (hex id), as `zooid spawn` wrote it into the script.
+        /// The run being fed (hex id), as recorded in the launch script.
         #[arg(long, value_name = "ID")]
         run: String,
         /// Seconds between reads of the news.
@@ -381,7 +363,7 @@ enum Command {
     /// systemd's EXIT_CODE, EXIT_STATUS and SERVICE_RESULT.
     Settle {
         name: String,
-        /// The run being settled (hex id), as `zooid spawn` wrote it into the script.
+        /// The run being settled (hex id), as recorded in the launch script.
         #[arg(long, value_name = "ID")]
         run: String,
         /// `exited`, `killed` or `dumped` (systemd's EXIT_CODE).
@@ -468,8 +450,8 @@ enum Command {
     /// unread messages at most once a minute. Neither acknowledges anything.
     Inbox {
         name: String,
-        /// The run whose hook this is (hex id), as `zooid spawn` wrote it into
-        /// the script. Post's throttle and shown set are per run.
+        /// The run whose hook this is (hex id), as recorded in the launch
+        /// script. Post's throttle and shown set are per run.
         #[arg(long, value_name = "ID")]
         run: String,
         /// `stop` or `post`.
@@ -768,7 +750,7 @@ fn print_spawned(spawned: &Spawned) -> Result<()> {
             out.note(format!("warning: {warning}"))?;
         }
         out.note(format!(
-            "nothing started: a host it is placed on starts it (`zooid realise {}`)",
+            "Erlkönig can start eligible runs automatically. Check placement and runs with `zooid show {}`.",
             spawned.name
         ))
     })
@@ -1258,6 +1240,21 @@ mod tests {
     #[test]
     fn cli_definition_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn declaration_help_points_to_recorded_runs() {
+        let mut command = Cli::command();
+        for sub in ["spawn", "goal"] {
+            let help = command
+                .find_subcommand_mut(sub)
+                .unwrap()
+                .render_long_help()
+                .to_string();
+            assert!(help.contains("Erlkönig"), "{help}");
+            assert!(help.contains("zooid show NAME"), "{help}");
+            assert!(!help.contains("zooid realise"), "{help}");
+        }
     }
 
     #[test]
