@@ -2751,8 +2751,7 @@ impl Spawn {
     }
 
     /// Launch the zooid a brief names. Refuses while its persona is live.
-    /// The library's launch: `zooid realise` and the next context call it;
-    /// `zooid spawn` only declares.
+    /// This is a library operation. `zooid spawn` only declares placement.
     pub fn run(&self, request: &RunRequest) -> Result<Launched> {
         self.run_for_goal(request, None)
     }

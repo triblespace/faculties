@@ -239,37 +239,16 @@ All notable changes to this project will be documented in this file.
   source's Succinct and Rank9 read indexes; the name now says what it does.
   No alias: callers rename, and the Erlkönig app follows in its own commit.
 
-- Spawning a zooid is declaring it, and starts nothing (JP, 29 Nov: "don't
-  you feel like `zooid declare` should be `zooid spawn`"; 30 Nov: "spawn
-  doesn't start a local process it just needs to be a zooid declaration that
-  the substrate schedules somewhere"). `zooid spawn` (and `zooid_spawn`)
-  records the zooid's brief and where it lives: `--here` (the default),
-  `--host KEY` or `--any-host`, plus `--model-spec`, `--model-label` and
-  `--why`. The declaration follows every one standing for the zooid, and
-  nothing is written when the one standing already says the same. `--here`
-  is this host's own key, the same placement as `--host` with that key. No
-  context starts, here included, and a running context is left alone. With
-  `--name`, an existing zooid needs no `--brief` (its brief now stands), and
-  a different brief is recorded first as a brief revision, as `zooid brief`
-  records it; `zooid brief` stays for recording one without spawning.
-  Moving a zooid is spawning it again with another place.
-- `zooid realise NAME` (and `zooid_realise`; library `Spawn::realise`,
-  returning `Realised::Started` or a typed `Realised::Refused`) starts one
-  context for a zooid whose one standing declaration places it on this host,
-  as `zooid spawn` used to: from its brief now, in its own unit, and the run
-  records the declaration it realises (`spawn::realises`). It is the entry
-  point a host that reads declarations calls, and callable by hand while none
-  runs. It starts nothing (exit 3) when the zooid is not placed here (another
-  host, any host, several declarations, none), is at rest, binds a model a
-  provider harness cannot run, or already runs here; a caller may also pass
-  the declaration it observed and ask for a first context only, both checked
-  again under the zooid's lock before the unit starts. `--workdir`,
-  `--effort`, `--provider` and `--cover` moved here from spawn and default to
-  the zooid's latest run's. A next context still starts by itself, declares
-  nothing, and realises the declaration placing it here.
-- `zooid goal` (and `zooid_goal`) declares too and starts nothing: the zooid
-  records the goal revision at once, the spawner notes the declaration on the
-  goal, and each realisation notes its run there, as a goal launch did.
+- `zooid spawn` and `zooid_spawn` declare a brief and placement. Erlkönig
+  starts eligible contexts automatically. Check placement and recorded runs
+  with `zooid show NAME` or `zooid_show`. The manual `zooid realise` command
+  and `zooid_realise` tool are removed. Hosts still use the Rust launch API
+  (`Spawn::realise`).
+- Placement defaults to this host's key. Choose another placement to move
+  the zooid. An unchanged declaration is reused. A running context keeps
+  its original brief.
+- `zooid goal` and `zooid_goal` record the goal revision and declare placement.
+  The declaration and each launch get separate notes on the goal.
 - `zooid declare` and the `zooid_declare` MCP tool are gone, with no alias:
   nothing deployed called them, and running residents keep the binary of
   their own generation. The library's `Spawn::declare` stays. `zooid despawn`

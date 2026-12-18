@@ -12,9 +12,8 @@ use super::operations::{
 };
 use super::{
     inbox_failure, AgentEnd, AgentWatch, BriefRequest, CoverWish, DeclareWish, DespawnRequest,
-    Exit, FeedEnd, FeedRequest, GoalRequest, InboxHook, InboxRequest, LaunchConfig, Launched,
-    NextContext, PlaceWish, Provider, RealiseRequest, Realised, SettleRequest, Spawn, SpawnRequest,
-    Spawned,
+    Exit, FeedEnd, FeedRequest, GoalRequest, InboxHook, InboxRequest, LaunchConfig, NextContext,
+    PlaceWish, Provider, SettleRequest, Spawn, SpawnRequest, Spawned,
 };
 
 #[derive(Parser)]
@@ -130,66 +129,6 @@ enum Command {
         /// here.
         #[arg(long, value_name = "DIR", requires = "slot")]
         slot_workdir: Option<PathBuf>,
-    },
-    /// Request a direct start of one context on this host.
-    ///
-    /// Erlkönig normally manages starts automatically. Check `zooid show NAME`
-    /// before requesting a separate start. This command prints the name on
-    /// success or explains a refusal and exits 3. It requires a single
-    /// declaration placing the zooid here and no running context here.
-    /// A harness cannot start a zooid bound to a specific model.
-    ///
-    /// The working directory comes from --workdir, the occurrence, the
-    /// declaration or the latest run, in that order. Explicit provider,
-    /// effort and cover options take precedence over the declaration,
-    /// then the latest run.
-    Realise {
-        name: String,
-        /// Directory the context begins in, on this host.
-        #[arg(long, value_name = "DIR")]
-        workdir: Option<PathBuf>,
-        /// Claude effort: low, medium, high, xhigh or max.
-        #[arg(long)]
-        effort: Option<String>,
-        /// Who is messaged when the context ends. Default: the latest run's
-        /// spawner, else the declaration's author.
-        #[arg(long, value_name = "PERSONA")]
-        spawner: Option<String>,
-        /// The agent: claude, codex, mistral (opt-in; bills money, capped by
-        /// SPAWN_MISTRAL_MAX_PRICE), agy (opt-in; the Antigravity CLI on this
-        /// host's Google login, its own HOME per zooid, no compaction),
-        /// auto (most quota headroom across claude, codex, agy; never mistral) or local
-        /// (this host's SPAWN_LOCAL_EXECUTOR argv template, with {prompt}, {message},
-        /// {name}, {effort}, {script}, {runtime}, {brief}, {spawner} and {resume} (where its archived history ends)
-        /// replaced; refused without it, never a hosted
-        /// fallback; SPAWN_LOCAL_MAX_RUNTIME, in seconds, optionally bounds the unit). A local
-        /// zooid ends with an optional closing message, not a report.
-        #[arg(long)]
-        provider: Option<String>,
-        /// The cover's wished share of the worker's context window, in
-        /// percent, for memories, beliefs and goals together (e.g. 20). Best
-        /// effort: goals render whole, so the cover may come out
-        /// larger. The sizing is printed and recorded.
-        #[arg(long, value_name = "PERCENT")]
-        cover: Option<f64>,
-        /// The worker model's context window in tokens, before any other
-        /// source (the provider's configuration, a window an earlier run
-        /// recorded). Only used with --cover.
-        #[arg(long, value_name = "TOKENS", requires = "cover")]
-        window: Option<u64>,
-        /// Kept for older callers: it tags the run as it always did. No
-        /// lifecycle decision depends on it.
-        #[arg(long)]
-        resident: bool,
-        /// Request a due turn by occurrence ID (hex). By default the host
-        /// takes the pending occurrence, if any. An occurrence that already
-        /// started or was superseded cannot start again.
-        #[arg(long, value_name = "ID")]
-        occurrence: Option<String>,
-        /// Where a declaration's relative working directory is resolved on
-        /// this host. Default: $ZOOID_WORKDIR_ROOT, else $HOME.
-        #[arg(long, value_name = "DIR")]
-        workdir_root: Option<PathBuf>,
     },
     /// Declare a zooid from a goal and print its name.
     ///
@@ -756,53 +695,6 @@ fn print_spawned(spawned: &Spawned) -> Result<()> {
     })
 }
 
-fn print_launched(launched: &Launched) -> Result<()> {
-    crate::cli::with_output("zooid", |out| {
-        out.line(&launched.name)?;
-        out.note(format!(
-            "started {} (run {:x}, {} prompt chars, {}: {}); report -> {}, log -> {}; \
-             `zooid wait {}` blocks until it ends",
-            launched.unit,
-            launched.run,
-            launched.prompt_chars,
-            launched.provider.name(),
-            launched.provider_reason,
-            launched.report.display(),
-            launched.log.display(),
-            launched.name
-        ))?;
-        match (&launched.model, &launched.model_unset) {
-            (Some(model), _) => out.note(format!("model: {model}"))?,
-            (None, Some(why)) => out.note(format!("model: none named; {why}"))?,
-            (None, None) => {}
-        }
-        if let Some(why) = &launched.unprefixed {
-            out.note(why)?;
-        }
-        if let Some(occurrence) = launched.occurrence {
-            out.note(format!("realises occurrence {occurrence:x}"))?;
-        }
-        if let Some(note) = launched.goal_note {
-            out.note(format!("noted the launch on the goal: {note:x}"))?;
-        }
-        if let Some(why) = &launched.lexical_fallback {
-            out.note(format!(
-                "semantic tint unavailable (used the lexical cue): {why}"
-            ))?;
-        }
-        if let Some(cover) = &launched.cover {
-            out.note(format!("cover sizing: {}", cover.summary))?;
-        }
-        if let Some(declaring) = &launched.declaring {
-            out.note(declaring.line(&launched.name))?;
-        }
-        for warning in &launched.warnings {
-            out.note(format!("warning: {warning}"))?;
-        }
-        Ok(())
-    })
-}
-
 fn read_brief(source: &str) -> Result<String> {
     let mut bytes = Vec::new();
     if source == "-" {
@@ -1018,47 +910,6 @@ where
                     occurrence,
                 })?;
                 print_spawned(&spawned)
-            }
-            Command::Realise {
-                name,
-                workdir,
-                effort,
-                spawner,
-                provider,
-                cover,
-                window,
-                resident,
-                occurrence,
-                workdir_root,
-            } => {
-                let occurrence = occurrence
-                    .map(|text| {
-                        Id::from_hex(text.trim())
-                            .ok_or_else(|| anyhow!("invalid occurrence id {text}"))
-                    })
-                    .transpose()?;
-                match spawn.realise(&RealiseRequest {
-                    name: name.clone(),
-                    workdir,
-                    effort,
-                    provider: provider.as_deref().map(Provider::parse).transpose()?,
-                    cover: CoverWish {
-                        percent: cover,
-                        window,
-                    },
-                    resident,
-                    spawner,
-                    declaration: None,
-                    first_only: false,
-                    occurrence,
-                    workdir_root,
-                })? {
-                    Realised::Started(launched) => print_launched(&launched),
-                    Realised::Refused(refusal) => {
-                        crate::cli::with_output("zooid", |out| out.note(refusal.line(&name)))?;
-                        std::process::exit(3);
-                    }
-                }
             }
             Command::Goal {
                 goal,
@@ -1310,7 +1161,9 @@ mod tests {
     }
 
     #[test]
-    fn declare_is_no_longer_a_command() {
+    fn declaration_and_direct_start_are_not_separate_commands() {
+        assert!(Cli::command().find_subcommand("realise").is_none());
+        assert!(Cli::try_parse_from(["zooid", "--pile", "p", "realise", "a-name"]).is_err());
         assert!(
             Cli::try_parse_from(["zooid", "--pile", "p", "declare", "a-name", "--here"]).is_err()
         );

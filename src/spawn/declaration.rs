@@ -1477,10 +1477,9 @@ pub struct Spawned {
     pub warnings: Vec<String>,
 }
 
-/// `zooid realise`: start a context for one zooid whose declaration places
-/// it on this host. Each unset field defaults to the zooid's latest run's,
-/// then to high effort, claude and the plain cover; a zooid that never ran
-/// needs `workdir`.
+/// A host's request to start a context under the zooid's standing declaration.
+/// The working directory comes from the request, the occurrence, the
+/// declaration or the latest run, in that order.
 #[derive(Clone, Debug)]
 pub struct RealiseRequest {
     pub name: String,
@@ -2014,8 +2013,8 @@ impl Spawn {
             }
             (None, None, None, Some(workdir)) => PathBuf::from(workdir),
             (None, None, None, None) => bail!(
-                "a context of {} needs a working directory (--workdir, or a --relative-workdir on its \
-                 declaration): {}",
+                "a context of {} needs a working directory from the host or --relative-workdir on its \
+                 declaration: {}",
                 view.name,
                 if latest.is_some() {
                     "its latest run records none, or several"
@@ -2851,7 +2850,10 @@ mod tests {
             assert!(error.is::<InvalidArguments>(), "{bad}: {error:#}");
         }
         assert!(f.spawn.show(&name).unwrap().declared.heads.is_empty());
-        // The verb is gone: spawning is declaring.
+        // Spawning declares placement. The host owns the start.
+        assert!(!mcp.tools().iter().any(|tool| tool.name == "zooid_realise"));
+        let error = call("zooid_realise", serde_json::json!({})).unwrap_err();
+        assert!(error.to_string().contains("no tool"), "{error:#}");
         assert!(call("zooid_declare", serde_json::json!({"name": name})).is_err());
         let said = call(
             "zooid_spawn",
