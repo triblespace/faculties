@@ -108,6 +108,8 @@ pub(super) fn classify_provider_error_text(provider: &str, text: &str) -> Option
     }
     if lower.contains("usage limit")
         || lower.contains("hit your limit")
+        || lower.contains("weekly limit")
+        || lower.contains("usage credits")
         || lower.contains("quota")
         || lower.contains("rate limit")
         || lower.contains("rate_limit")
@@ -331,9 +333,14 @@ pub(super) fn codex_rollout_for(home: &Path, bound: Option<&str>) -> Result<Opti
                 bail!("a Codex rollout does not open with session metadata");
             }
             let payload = header.payload;
-            if payload.forked_from_id.is_some() { continue; }
+            if payload.forked_from_id.is_some() {
+                continue;
+            }
             let session = payload.session_id.unwrap_or_else(|| payload.id.clone());
-            if match bound { Some(bound) => session != bound, None => payload.source != "exec" } {
+            if match bound {
+                Some(bound) => session != bound,
+                None => payload.source != "exec",
+            } {
                 continue;
             }
             if !is_uuid(&session)
@@ -585,6 +592,18 @@ mod tests {
         assert!(
             claude_provider_error(v.to_string().as_bytes(), SESSION, &stopped, false).is_none()
         );
+        for text in [
+            "You've hit your weekly limit — resets Monday",
+            "You are out of usage credits for this billing period",
+        ] {
+            let v =
+                json!({"type": "result", "is_error": true, "result": text, "session_id": SESSION});
+            assert_eq!(
+                claude_provider_error(v.to_string().as_bytes(), SESSION, &exit, false).as_deref(),
+                Some("claude quota/rate limit"),
+                "text: {text}"
+            );
+        }
 
         let event = |payload| format!("{}\n", json!({"type": "event_msg", "payload": payload}));
         let started = event(json!({"type": "task_started", "turn_id": ROLLOUT}));
