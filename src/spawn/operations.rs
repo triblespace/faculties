@@ -5611,13 +5611,7 @@ impl Spawn {
     /// durable Message. Never turn an unknown quota into a speculative run.
     pub(super) fn demand_offer(&self, view: &SpawnView, head: Id) -> Result<Choice> {
         let quota = crate::quota::operations::Quota::with_storage(self.storage.clone()).show()?;
-        let excluded = view
-            .runs
-            .last()
-            .filter(|run| run.realises.contains(&head))
-            .and_then(|_| provider_error_rollover(view, view.runs.len() - 1))
-            .map(|(_, _, excluded)| excluded)
-            .unwrap_or_default();
+        let excluded = demand_excluded_offers(view, head);
         let available: Vec<_> = self
             .launch
             .runnable_offers()
@@ -9015,8 +9009,50 @@ pub enum NextContextCause {
     Lost,
 }
 
-fn provider_error_rollover(view: &SpawnView, at: usize) -> Option<(Provider, String, Vec<Offer>)> {
-    let context = &view.runs[at];
+/// The chain of automatic successors ending at `view.runs[at]`, following
+/// explicit `previous_context` links only. An independent start (fresh spawn,
+/// scheduled slot, or demand realisation) has no `previous_context` and ends
+/// the chain there. Tracking visited indices prevents cycles regardless of
+/// start-time ordering and skips unrelated sibling runs (such as a local
+/// relaunch pointing to the same predecessor).
+fn linked_predecessor_chain(view: &SpawnView, at: usize) -> Vec<&RunView> {
+    let mut chain = Vec::new();
+    let mut visited = Vec::new();
+    let mut cur = at;
+    loop {
+        visited.push(cur);
+        let run = &view.runs[cur];
+        chain.push(run);
+        let Some(prev) = view
+            .runs
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(idx, earlier)| {
+                !visited.contains(idx) && run.previous_context.contains(&earlier.id)
+            })
+            .map(|(idx, _)| idx)
+        else {
+            break;
+        };
+        cur = prev;
+    }
+    chain
+}
+
+/// The offer a run failed on: its provider, and its account when it recorded
+/// exactly one (a codex login that names its account).
+fn failed_offer(run: &RunView, provider: Provider) -> Offer {
+    Offer {
+        provider,
+        account: match run.account.as_slice() {
+            [account] => Some(account.clone()),
+            _ => None,
+        },
+    }
+}
+
+fn provider_error_of(context: &RunView) -> Option<(Provider, String)> {
     // A hosted process its feeder stopped after its error result ended by that
     // error: the signal is the stop's ([`hosted::its_result_stands`]).
     let stop_only = context.stopped_unexited && has_hosted_capacity_adapter(context);
@@ -9044,30 +9080,57 @@ fn provider_error_rollover(view: &SpawnView, at: usize) -> Option<(Provider, Str
         .first()
         .cloned()
         .unwrap_or_else(|| format!("{} provider error", failed_provider.name()));
-    // The offer a run failed on: its provider, and its account when it
-    // recorded exactly one (a codex login that names its account).
-    let failed_offer = |run: &RunView, provider| Offer {
-        provider,
-        account: match run.account.as_slice() {
-            [account] => Some(account.clone()),
-            _ => None,
-        },
-    };
-    let mut excluded = vec![failed_offer(context, failed_provider)];
-    for earlier in view.runs[..at].iter().rev() {
-        if !earlier.provider_error_ended {
+    Some((failed_provider, reason))
+}
+
+fn collect_failed_offers<'a>(
+    first: Offer,
+    earlier: impl IntoIterator<Item = &'a RunView>,
+) -> Vec<Offer> {
+    let mut excluded = vec![first];
+    for run in earlier {
+        let Some((provider, _)) = provider_error_of(run) else {
             break;
-        }
-        if let [name] = earlier.provider.as_slice() {
-            if let Ok(p) = Provider::parse(name) {
-                let offer = failed_offer(earlier, p);
-                if !excluded.contains(&offer) {
-                    excluded.push(offer);
-                }
-            }
+        };
+        let offer = failed_offer(run, provider);
+        if !excluded.contains(&offer) {
+            excluded.push(offer);
         }
     }
+    excluded
+}
+
+/// Provider offers failed in the current automatic successor chain ending at `at`.
+fn provider_error_rollover(view: &SpawnView, at: usize) -> Option<(Provider, String, Vec<Offer>)> {
+    let context = &view.runs[at];
+    let (failed_provider, reason) = provider_error_of(context)?;
+    let chain = linked_predecessor_chain(view, at);
+    let excluded = collect_failed_offers(
+        failed_offer(context, failed_provider),
+        chain.into_iter().skip(1),
+    );
     Some((failed_provider, reason, excluded))
+}
+
+/// Provider offers failed in the current contiguous retry chain of an addressed
+/// demand listener realising declaration `head`. Demand retries launch through
+/// `realise` (no `previous_context` link) while their durable message remains
+/// unread, so contiguous failures sharing `head` stay excluded without leaking
+/// across an earlier declaration or a clean run.
+fn demand_excluded_offers(view: &SpawnView, head: Id) -> Vec<Offer> {
+    let Some(last) = view.runs.last().filter(|run| run.realises.contains(&head)) else {
+        return Vec::new();
+    };
+    let Some((failed_provider, _)) = provider_error_of(last) else {
+        return Vec::new();
+    };
+    collect_failed_offers(
+        failed_offer(last, failed_provider),
+        view.runs[..view.runs.len() - 1]
+            .iter()
+            .rev()
+            .take_while(|run| run.realises.contains(&head)),
+    )
 }
 
 pub fn next_context_due(
@@ -9195,9 +9258,8 @@ pub fn next_context_due_with_cause(
             .ok()?;
         Some((to - from).to_seconds())
     };
-    let quick = view.runs[..=at]
-        .iter()
-        .rev()
+    let quick = linked_predecessor_chain(view, at)
+        .into_iter()
         .take_while(|context| {
             span(context).is_some_and(|seconds| quick_context(seconds, context.stopped_unexited))
         })
