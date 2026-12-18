@@ -73,6 +73,23 @@ pub const KIND_PEER_SILENCE_WARNING: Id = id_hex!("E5489229BD7E6FE63804567973119
 /// Minted with `trible genid` on 2026-12-17.
 pub const KIND_PEER_SILENCE_RECOVERY: Id = id_hex!("B535F23A22E2B14A0546DC758EC47058");
 
+/// Stored scheduled-occurrence program (`src/rules/schedule.rules`). This
+/// revision and the schedule vocabulary below were minted with `trible genid`
+/// on 2026-12-18 (goal `ae9b7d50`).
+pub const SCHEDULE_REVISION: Id = id_hex!("A7DB3AD21DA2D5C078656BBABC7FEB88");
+
+/// Kind marker used to derive the stable per-`(host, key)` anchor ID for a
+/// schedule register. Minted with `trible genid` on 2026-12-18.
+pub const KIND_SCHEDULE_ANCHOR: Id = id_hex!("00E6DC3CAFD1217D468A1C3148FF3130");
+
+/// Kind marker of one schedule configuration register entry.
+/// Minted with `trible genid` on 2026-12-18.
+pub const KIND_SCHEDULE: Id = id_hex!("6CE285C6B5F620E1050567DC3FE16187");
+
+/// Tag marker of a disabled/disarmed schedule register entry.
+/// Minted with `trible genid` on 2026-12-18.
+pub const TAG_SCHEDULE_DISABLED: Id = id_hex!("D6DA5B8C595B608D9370C017F9251CB9");
+
 /// Historical ask-jp revision, retained for interpreting stored readings.
 pub const ASK_JP_REVISION: Id = id_hex!("CDE937E729EEDD5B56BA737AECCC1039");
 
@@ -120,6 +137,22 @@ pub mod rules {
         /// Core link to the concluded peer-silence alert entity inside derived
         /// warning and recovery demand-event IDs.
         "5A646EEE09CE0FC5EA76C4E6E8AD28FD" as raised_alert: inlineencodings::GenId;
+        /// Stable per-`(host, key)` anchor that links revisions of a schedule register.
+        "1D8C50613E3C2988C328BA17952E9D76" as schedule_anchor: inlineencodings::GenId;
+        /// Canonical cadence string on a schedule register entry (e.g. `daily 07:30 Europe/Berlin` or `every 3600s`).
+        "1C0F3333D49FD61366F9624C40BEA4CD" as schedule_cadence: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Sensor observation: schedule anchor awaiting its due time.
+        "E35E72E610F987F3A0AF10EB56296DF8" as scheduled_anchor: inlineencodings::GenId;
+        /// Sensor observation: slot name for this scheduled occurrence.
+        "2177138B8C313DE6DA9BF5203876B2D6" as scheduled_slot: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Sensor observation: exact TAI instant when `scheduled_slot` comes due.
+        "294956165398107B903B61340A96E4FB" as schedule_due_at: inlineencodings::NsTAIInterval;
+        /// Schedule conclusion core, together with `due_slot`.
+        "E793B75ED31C3900BF07F2019A3C9CD0" as due_schedule: inlineencodings::GenId;
+        /// Schedule conclusion core: slot name that came due.
+        "B6B6F5F0AEF90CBF7D70CED013646636" as due_slot: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Schedule conclusion support annotation: sensor observation that became due.
+        "000D5BE71434E7D7F9757F6A203DCCE6" as due_in: inlineencodings::GenId;
         /// Sensor: at this tick the goal was eligible for ignition.
         "D2FB20C0266A3F4189A99A5E9BE1484D" as eligible: inlineencodings::GenId;
         /// Sensor: at this tick the weekly Claude quota was under or on pace,

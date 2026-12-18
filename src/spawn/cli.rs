@@ -170,7 +170,7 @@ enum Command {
         /// The agent: claude, codex, mistral (opt-in; bills money, capped by
         /// SPAWN_MISTRAL_MAX_PRICE), agy (opt-in; the Antigravity CLI on this
         /// host's Google login, its own HOME per zooid, no compaction),
-        /// auto (most quota headroom; never mistral or agy) or local
+        /// auto (most quota headroom across claude, codex, agy; never mistral) or local
         /// (this host's SPAWN_LOCAL_EXECUTOR argv template, with {prompt}, {message},
         /// {name}, {effort}, {script}, {runtime}, {brief}, {spawner} and {resume} (where its archived history ends)
         /// replaced; refused without it, never a hosted

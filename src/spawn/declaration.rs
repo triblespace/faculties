@@ -449,7 +449,7 @@ pub struct Declared {
     pub followed: usize,
 }
 
-pub(super) fn declared_view<R: BlobStoreGet + ?Sized>(
+pub(crate) fn declared_view<R: BlobStoreGet + ?Sized>(
     facts: &impl TriblePattern,
     reader: &R,
     zooid: Id,
@@ -2047,6 +2047,9 @@ impl Spawn {
         };
         let (provider, account) = if launch.addressed_only && provider == Provider::Auto {
             let choice = self.demand_offer(&view, head.id)?;
+            (choice.provider, choice.account)
+        } else if launch.scheduled && provider == Provider::Auto {
+            let choice = self.scheduled_auto_offer()?;
             (choice.provider, choice.account)
         } else {
             (provider, None)

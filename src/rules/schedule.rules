@@ -1,0 +1,28 @@
+// One due-occurrence conclusion per schedule anchor and slot. The data
+// premises must hold on the same observation. CLOCK_ELAPSED wakes the owner's
+// CollectionDriver at the exact due instant with zero per-tick writes.
+// Revision, variables and clauses minted with trible genid 2026-12-18.
+alias schedule = id"A7DB3AD21DA2D5C078656BBABC7FEB88";
+alias observation = id"F7E193E92D20403BE5F7A287797468F5";
+alias anchor = id"3F30797D40F9EA5743EF0163C5B2E55B";
+alias slot = id"2D484AAB6E393F6F07788B71FF2ED5C4";
+alias due_at = id"464AEBEC57BAC89FF05337EB181171C1";
+alias due = id"01DB47E7788E9D4E1F572FCA0ABE422B";
+alias m_schedule = id"24B85E56B0E4E8AFDB43D7DF9125ABE1";
+alias m_slot = id"E9C35C13D8DEF84CB83CB34B6461F95A";
+alias m_due_at = id"57005125E7D252EAF52B0C25ECDFEC26";
+alias elapsed = id"BBAE9971D647758C6EBBFA6826BD5998";
+alias c_schedule = id"A9EE6BD9A0406A42B2E54DD585591856";
+alias c_slot = id"F675A1FA1C85240F6F4E5C4FAEC6D878";
+alias e_support = id"86C0F288F2FA2C11C07197E387D21AB1";
+
+rule @schedule {
+  operation POSITIVE;
+  matches @m_schedule (?observation @scheduled_anchor ?anchor);
+  matches @m_slot (?observation @scheduled_slot ?slot);
+  matches @m_due_at (?observation @schedule_due_at ?due_at);
+  constraint @elapsed CLOCK_ELAPSED(?due_at, ?due_at);
+  core @c_schedule (?due @due_schedule ?anchor);
+  core @c_slot (?due @due_slot ?slot);
+  emits @e_support (?due @due_in ?observation);
+}

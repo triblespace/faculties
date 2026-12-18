@@ -1203,12 +1203,11 @@ pub enum Provider {
     /// by [`LaunchConfig::mistral_max_price`].
     Mistral,
     /// The Antigravity CLI (`agy`), headless, on the host's Google login.
-    /// Opt-in only: `auto` never chooses it. Its zooids run with a home of
-    /// their own ([`super::agy`]) and their contexts end before agy would
-    /// compact the conversation.
+    /// Its zooids run with a home of their own ([`super::agy`]) and their
+    /// contexts end before agy would compact the conversation.
     Agy,
-    /// Whichever of claude and codex the latest fresh quota readings show
-    /// with the most headroom. Never mistral or agy.
+    /// Whichever of claude, codex and agy the latest fresh quota readings show
+    /// with the most headroom. Never mistral.
     Auto,
     /// A local model, through the host's configured executor
     /// ([`LaunchConfig::local`]). Refused on a host without one; never falls
@@ -1369,19 +1368,21 @@ fn chosen(offer: &Offer, how: &str, readings: &str) -> Choice {
 /// What `auto` picks among a host's offers: the account with the most
 /// headroom left in its tightest fresh window. Candidates are accounts, not
 /// providers: one spent codex account leaves another codex account free.
-/// Only claude and codex offers are candidates: they draw on plan quotas,
-/// and mistral, which bills money, and agy are only ever run when named.
-/// Unknown is never spare.
+/// Candidates are `claude`, `codex`, and `agy` offers (they draw on plan
+/// quotas); `mistral`, which bills money per token, is only ever run when
+/// named. Unknown is never spare.
 pub fn choose_provider(
     view: &crate::quota::operations::QuotaView,
     offers: &[Offer],
 ) -> Result<Choice> {
     let mut known = Vec::new();
     let mut said = Vec::new();
-    for offer in offers
-        .iter()
-        .filter(|offer| matches!(offer.provider, Provider::Claude | Provider::Codex))
-    {
+    for offer in offers.iter().filter(|offer| {
+        matches!(
+            offer.provider,
+            Provider::Claude | Provider::Codex | Provider::Agy
+        )
+    }) {
         let (headroom, text) = offer_headroom(view, offer);
         said.push(text);
         if let Some(headroom) = headroom {
@@ -1397,7 +1398,7 @@ pub fn choose_provider(
         Some((_, offer)) => Ok(chosen(offer, "auto", &readings)),
         None => bail!(
             "--provider auto found no provider with known headroom ({readings}); name one with \
-             --provider claude or --provider codex"
+             --provider claude, --provider codex, or --provider agy"
         ),
     }
 }
@@ -2826,7 +2827,11 @@ impl Spawn {
     /// The concrete provider, the quota account it runs on when one was
     /// chosen (`None`: the host's default login), and why, before anything
     /// is touched.
-    fn resolve_provider(&self, provider: Provider) -> Result<(Provider, Option<String>, String)> {
+    fn resolve_provider(
+        &self,
+        provider: Provider,
+        scheduled: bool,
+    ) -> Result<(Provider, Option<String>, String)> {
         match provider {
             Provider::Claude | Provider::Codex | Provider::Mistral | Provider::Agy => {
                 Ok((provider, None, format!("{} was asked for", provider.name())))
@@ -2844,7 +2849,13 @@ impl Spawn {
                 let view = crate::quota::operations::Quota::with_storage(self.storage.clone())
                     .show()
                     .context("--provider auto reads the quota faculty")?;
-                let choice = choose_provider(&view, &self.launch.runnable_offers())?;
+                let mut offers = self.launch.runnable_offers();
+                if scheduled {
+                    offers.retain(|offer| {
+                        matches!(offer.provider, Provider::Claude | Provider::Codex)
+                    });
+                }
+                let choice = choose_provider(&view, &offers)?;
                 Ok((choice.provider, choice.account, choice.reason))
             }
         }
@@ -3889,7 +3900,8 @@ impl Spawn {
                 ),
             ),
             None => {
-                let (provider, account, reason) = self.resolve_provider(provider)?;
+                let scheduled = zooid.declare.as_ref().is_some_and(|d| d.launch.scheduled);
+                let (provider, account, reason) = self.resolve_provider(provider, scheduled)?;
                 (provider, account.or_else(|| zooid.account.clone()), reason)
             }
         };
@@ -5628,6 +5640,21 @@ impl Spawn {
             }
         }
         choose_fallback_provider(&quota, &available, &excluded)
+    }
+
+    /// Resolve `Provider::Auto` for a `scheduled: true` declaration, which
+    /// requires `claude` or `codex` (one-shot non-fed turns).
+    pub(super) fn scheduled_auto_offer(&self) -> Result<Choice> {
+        let quota = crate::quota::operations::Quota::with_storage(self.storage.clone())
+            .show()
+            .context("--provider auto reads the quota faculty")?;
+        let offers: Vec<Offer> = self
+            .launch
+            .runnable_offers()
+            .into_iter()
+            .filter(|offer| matches!(offer.provider, Provider::Claude | Provider::Codex))
+            .collect();
+        choose_provider(&quota, &offers)
     }
 
     /// `zooid next-context`, the waiter's work: once `name`'s unit is gone
@@ -15445,6 +15472,60 @@ mod tests {
         assert_eq!(choice.provider, Provider::Claude, "{}", choice.reason);
         let choice = choose_fallback_provider(&readings, &offers, &[codex, claude]).unwrap();
         assert_eq!((choice.provider, choice.account), (Provider::Agy, None));
+    }
+
+    #[test]
+    fn auto_picks_agy_when_gemini_has_fresh_headroom_and_others_are_spent() {
+        use crate::schemas::quota::{PROVIDER_CLAUDE, PROVIDER_CODEX, PROVIDER_GEMINI};
+        let hour = 3_600 * 1_000_000_000_i128;
+        let now = 100 * hour;
+        let view = |groups| crate::quota::operations::QuotaView {
+            now,
+            examined: 0,
+            groups,
+            status_examined: 0,
+            statuses: vec![],
+            status_error: None,
+        };
+        let offers = ambient_offers();
+        // Claude and Codex at 0% left, Gemini at 29.3% left -> auto chooses agy.
+        let choice = choose_provider(
+            &view(vec![
+                group(PROVIDER_CLAUDE, 100.0, now - hour, now + hour),
+                group(PROVIDER_CODEX, 100.0, now - hour, now + hour),
+                group(PROVIDER_GEMINI, 70.7, now - hour, now + hour),
+            ]),
+            &offers,
+        )
+        .unwrap();
+        assert_eq!(choice.provider, Provider::Agy, "{}", choice.reason);
+        assert!(
+            choice.reason.contains("agy 29.3% left"),
+            "{}",
+            choice.reason
+        );
+
+        // When Claude has more fresh headroom than Gemini, auto chooses Claude.
+        let choice = choose_provider(
+            &view(vec![
+                group(PROVIDER_CLAUDE, 20.0, now - hour, now + hour),
+                group(PROVIDER_GEMINI, 70.7, now - hour, now + hour),
+            ]),
+            &offers,
+        )
+        .unwrap();
+        assert_eq!(choice.provider, Provider::Claude, "{}", choice.reason);
+
+        // Stale Gemini reading is unknown, never spare.
+        let err = choose_provider(
+            &view(vec![
+                group(PROVIDER_CLAUDE, 100.0, now - hour, now + hour),
+                group(PROVIDER_GEMINI, 10.0, now - 7 * hour, now + hour),
+            ]),
+            &offers,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("agy unknown"), "{err:#}");
     }
 
     #[test]
