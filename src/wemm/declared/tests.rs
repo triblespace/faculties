@@ -1662,3 +1662,75 @@ fn measure_the_restart_cost_of_the_derive_budget() {
         passes[passes.len() - 1].as_secs_f64() * 1e3
     );
 }
+
+/// Exercise the production binder inside the same Storage lease as the owner.
+/// A real, admitted collection without the requested root gets us through
+/// model resolution without touching CUDA or the device-copy lock.
+fn shared_bind(query_only: bool) {
+    let fixture = Fixture::new(1);
+    let mut model = identity(1, GB10_NATIVE_BF16_PROFILE);
+    model.model_collection = fixture
+        .storage
+        .with_store(|store, _, _| {
+            let name =
+                crate::collection_names::require_name(crate::schemas::models::COLLECTION_SCOPE_ID);
+            let collection: Collection<SimpleArchive> =
+                store.collection(name, fixture.policy.clone())?;
+            Ok(collection.handle())
+        })
+        .unwrap();
+    if query_only {
+        let asked = crate::wemm::resident::with_wait(Duration::ZERO, || {
+            crate::wemm::resident::text_embedding(
+                &fixture.storage,
+                model,
+                "pending",
+                Duration::ZERO,
+            )
+        });
+        assert!(asked.is_err());
+    } else {
+        fixture.name_by_a_record(fixture.declare(model));
+    }
+    let lines = Arc::default();
+    let binder = SessionBinder::from_storage(fixture.storage.clone(), None, None).unwrap();
+    let mut upkeep = Upkeep::alone(
+        Registration::checked(config(1, &[model]), binder, collector(&lines)).unwrap(),
+        collector(&lines),
+    );
+    let storage = fixture.storage.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        if query_only {
+            storage
+                .with_store(|store, signer, rt| {
+                    assert_eq!(upkeep.other().serve_queries(store, signer, rt)?, 0);
+                    Ok(())
+                })
+                .unwrap();
+        } else {
+            upkeep.pass(&storage).unwrap();
+        }
+        tx.send(()).unwrap();
+    });
+    rx.recv_timeout(Duration::from_secs(10))
+        .expect("shared WeMM bind did not return");
+    worker.join().unwrap();
+    let log = lines.lock().unwrap();
+    assert!(
+        log.iter()
+            .any(|line| line.contains("is not stated by the model collection")),
+        "{log:?}"
+    );
+    fixture.storage.with_store(|_, _, _| Ok(())).unwrap();
+}
+
+#[test]
+fn shared_bind_from_pending_index_returns_without_reentry() {
+    shared_bind(false);
+}
+
+#[test]
+fn shared_bind_from_query_alone_returns_without_reentry() {
+    shared_bind(true);
+}
