@@ -102,7 +102,12 @@ impl<F: std::future::Future> std::future::Future for WithBound<F> {
 impl Binder for TestBinder {
     type Model = WemmIdentity;
 
-    fn bind(&mut self, identity: WemmIdentity) -> Result<WemmIdentity> {
+    fn bind(
+        &mut self,
+        identity: WemmIdentity,
+        _snapshot: &impl StoreRead,
+        _subject: ed25519_dalek::VerifyingKey,
+    ) -> Result<WemmIdentity> {
         self.log.lock().unwrap().binds.push(identity);
         std::thread::sleep(self.bind_takes);
         anyhow::ensure!(

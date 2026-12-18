@@ -848,12 +848,12 @@ impl Session {
         Self::bind(pile, request, &CopyHost::this_host())
     }
 
-    /// Bind an explicit [`WemmIdentity`] directly from an already-open
-    /// [`crate::storage::Storage`] without opening a second file descriptor on
-    /// the pile. Under [`WeightResidence::DeviceCopy`], the snapshot is dropped
-    /// once all tensors are copied to CUDA device memory.
-    pub fn bind_identity_from_storage(
+    /// Bind from the observation that selected the work. The caller already
+    /// holds the storage session for this pass or query.
+    fn bind_identity_from_snapshot(
         storage: &crate::storage::Storage,
+        snapshot: &impl StoreRead,
+        subject: ed25519_dalek::VerifyingKey,
         identity: WemmIdentity,
         residence: WeightResidence,
         copy_min_free: u64,
@@ -869,7 +869,7 @@ impl Session {
                     path,
                     handle,
                     root,
-                    crate::model_storage::models_in_from_storage(storage, handle)?,
+                    crate::model_storage::models_in_snapshot(storage, snapshot, subject, handle)?,
                 )
             },
         )
@@ -3377,7 +3377,7 @@ mod tests {
                     signer,
                     runtime,
                     |_| true,
-                    |_, input| Ok(Some(stand_in_embedding(input))),
+                    |_, input, _| Ok(Some(stand_in_embedding(input))),
                 )
             })
             .unwrap()

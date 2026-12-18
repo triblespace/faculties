@@ -467,10 +467,13 @@ pub fn serve(
     signer: &SigningKey,
     runtime: &Arc<tokio::runtime::Runtime>,
     mut serves: impl FnMut(&WemmIdentity) -> bool,
-    mut embed: impl FnMut(WemmIdentity, Input<'_>) -> Result<Embedded>,
+    mut embed: impl FnMut(WemmIdentity, Input<'_>, &crate::storage::FacultySnapshot) -> Result<Embedded>,
 ) -> Result<usize> {
     let collection = open(store, signer.verifying_key())?;
-    let snapshot = AcquiringReader::new(store.snapshot()?, runtime.clone());
+    // Model weights are local-only. Acquire query payloads through a reader
+    // of the same snapshot, without giving the binder a network reader.
+    let local = store.snapshot()?;
+    let snapshot = AcquiringReader::new(local.clone(), runtime.clone());
     let attached = match stored_facts(&snapshot, collection) {
         Ok(attached) => attached,
         // No ask has written through the index yet, so none is pending.
@@ -529,7 +532,7 @@ pub fn serve(
             Read::Text(text) => Input::Text(text.as_ref()),
             Read::Content(bytes) => Input::Content(bytes.as_ref()),
         };
-        let Some(result) = embed(identity, input)? else {
+        let Some(result) = embed(identity, input, &local)? else {
             continue;
         };
         let mut fragment = Fragment::empty();
@@ -570,6 +573,6 @@ pub fn serve_session(
         signer,
         runtime,
         |identity| *identity == bound,
-        |_, input| session.embed_query(input).map(Some),
+        |_, input, _| session.embed_query(input).map(Some),
     )
 }
