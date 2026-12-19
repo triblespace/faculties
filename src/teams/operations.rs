@@ -849,8 +849,19 @@ impl TeamsSession {
             .storage
             .with_authored(|writer, runtime| {
                 let holder = self.credential_holder(writer, runtime)?;
-                let sealed = crate::secrets::resource::seal_version(
-                    &holder,
+                let seal_owner = match writer.key() {
+                    crate::storage::NodeKey::Legacy(_) => {
+                        crate::secrets::resource::SealOwner::Legacy(holder.verifying_key())
+                    }
+                    crate::storage::NodeKey::Keyed(node) => {
+                        crate::secrets::resource::SealOwner::Keyed {
+                            public_key: node.public_key().clone(),
+                            encryption_key: holder.verifying_key(),
+                        }
+                    }
+                };
+                let sealed = crate::secrets::resource::seal_version_as(
+                    &seal_owner,
                     name,
                     plaintext,
                     observed_at,

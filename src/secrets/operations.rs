@@ -242,73 +242,87 @@ impl Secrets {
             )
         })
     }
-    fn storage(&self) -> SecretsStorage<'_> {
-        SecretsStorage {
-            storage: &self.storage,
-        }
+    /// Ensure this switched keyed node's ML-DSA-44 -> encryption-key binding
+    /// is published in the configured Secrets collection so peers can wrap
+    /// envelopes to this host. Idempotent: returns `Ok(None)` when already
+    /// bound (or on a legacy node).
+    pub fn bind_encryption_key(
+        &self,
+    ) -> Result<Option<faculties_secrets::key_binding::BindingPayloadHandle>> {
+        self.storage.with_authored(|writer, runtime| {
+            let NodeKey::Keyed(node) = writer.key() else {
+                return Ok(None);
+            };
+            let holder = self.storage.envelope_key_for(writer.key())?;
+            let collection = self.write_collection(writer, runtime)?;
+            writer.preflight_write(collection.source(), runtime)?;
+            let snapshot = writer.observe_secrets(collection, runtime)?;
+            let Some((payload, fragment)) = faculties_secrets::key_binding::ensure_binding(
+                snapshot.store_snapshot(),
+                snapshot.facts(),
+                node.signer(),
+                holder.verifying_key(),
+            )?
+            else {
+                return Ok(None);
+            };
+            drop(snapshot);
+            writer
+                .commit(collection.source(), fragment)
+                .context("publish ML-DSA-44 encryption-key binding")?;
+            writer
+                .ensure_downstream(collection.source())
+                .context("Encryption-key binding committed, but ensuring views failed")?;
+            Ok(Some(payload))
+        })
     }
+
     /// Encrypt resident bytes once into the colony vault, returning the exact
     /// newly authored version. Every host the collection's READ policy admits
     /// receives an envelope right after the commit, with no grant.
     pub fn add(&self, name: &str, plaintext: &[u8]) -> Result<Id> {
-        self.storage().with_store(|pile, signer, runtime| {
-            let collection = self.storage.open_secrets_collection(
-                pile,
-                signer.verifying_key(),
+        self.storage.with_authored(|writer, runtime| {
+            let collection = self.write_collection(writer, runtime)?;
+            if matches!(writer.key(), NodeKey::Keyed(_)) {
+                writer.preflight_write(collection.source(), runtime)?;
+            }
+            let secret = add_raw_to_colony_authored(
+                &self.storage,
+                writer,
+                collection,
                 runtime,
-                true,
+                name,
+                plaintext,
             )?;
-            let secret = add_raw_to_colony(pile, signer, collection, runtime, name, plaintext)?;
-            drop(
-                runtime
-                    .block_on(crate::storage::ensure_downstream(
-                        pile,
-                        collection.source(),
-                        signer,
-                    ))
-                    .with_context(|| {
-                        format!(
-                            "Encrypted secret {secret:x} was committed and delivered, but ensuring its derived views failed"
-                        )
-                    })?,
-            );
+            writer.ensure_downstream(collection.source()).with_context(|| {
+                format!(
+                    "Encrypted secret {secret:x} was committed and delivered, but ensuring its derived views failed"
+                )
+            })?;
             Ok(secret)
         })
     }
     /// One fresh whole-item key and one immutable structured version, sealed
     /// into the colony vault and delivered to its hosts like [`Self::add`].
     pub fn add_item(&self, public_label: &str, input: secrets::item::ItemInput<'_>) -> Result<Id> {
-        self.storage().with_store(|pile, signer, runtime| {
-            let collection = self.storage.open_secrets_collection(
-                pile,
-                signer.verifying_key(),
-                runtime,
-                true,
-            )?;
-            let id = secret_storage::add_item_to_colony(
-                pile,
-                signer,
+        self.storage.with_authored(|writer, runtime| {
+            let collection = self.write_collection(writer, runtime)?;
+            if matches!(writer.key(), NodeKey::Keyed(_)) {
+                writer.preflight_write(collection.source(), runtime)?;
+            }
+            let id = add_item_to_colony_authored(
+                &self.storage,
+                writer,
                 collection,
-                |pile| acquiring_snapshot(pile, collection, signer, runtime, false),
+                runtime,
                 public_label,
                 input,
-                clock::point_now()?,
-                clock::now()?,
-            )?
-            .secret;
-            drop(
-                runtime
-                    .block_on(crate::storage::ensure_downstream(
-                        pile,
-                        collection.source(),
-                        signer,
-                    ))
-                    .with_context(|| {
-                        format!(
-                            "Encrypted item {id:x} was committed and delivered, but ensuring its derived views failed"
-                        )
-                    })?,
-            );
+            )?;
+            writer.ensure_downstream(collection.source()).with_context(|| {
+                format!(
+                    "Encrypted item {id:x} was committed and delivered, but ensuring its derived views failed"
+                )
+            })?;
             Ok(id)
         })
     }
@@ -321,23 +335,30 @@ impl Secrets {
         limits: super::onepassword::ImportLimits,
     ) -> Result<super::onepassword::ImportReport> {
         let archive = super::onepassword::OnePasswordArchive::parse(bytes, limits)?;
-        self.storage().with_store(|pile, signer, runtime| {
-            let collection = self.storage.open_secrets_collection(
-                pile,
-                signer.verifying_key(),
-                runtime,
-                true,
-            )?;
-            let observed = acquiring_snapshot(pile, collection, signer, runtime, false)?;
+        self.storage.with_authored(|writer, runtime| {
+            let holder = self.storage.envelope_key_for(writer.key())?;
+            let keyed_signer = keyed_signer_of(writer.key());
+            let collection = self.write_collection(writer, runtime)?;
+            if keyed_signer.is_some() {
+                writer.preflight_write(collection.source(), runtime)?;
+            }
+            let observed = Self::observe(writer, collection, runtime)?;
             let colony = secret_storage::colony_vault(&observed, collection)?;
-            let mut report = archive.import_into(
-                pile,
-                signer,
+            let mut report = archive.import_into_with(
+                writer,
+                &holder,
+                keyed_signer,
                 collection,
                 &observed,
                 clock::point_now()?,
                 Some(colony),
+                |writer, fragment| {
+                    writer.commit(collection.source(), fragment)?;
+                    Ok(())
+                },
+                |writer| Self::observe(writer, collection, runtime),
             )?;
+            drop(observed);
             if !report.reused {
                 // Deliver the new versions to every host the colony vault
                 // admits. A failure leaves them published; maintain completes it.
@@ -346,30 +367,28 @@ impl Secrets {
                     .chain(report.item_versions.iter().copied())
                     .map(SecretTarget::Secret)
                     .collect::<Vec<_>>();
-                let after = acquiring_snapshot(pile, collection, signer, runtime, false)?;
-                secret_storage::maintain_selected_recipient_envelopes(
-                    pile,
-                    signer,
+                let after = Self::observe(writer, collection, runtime)?;
+                let (envelopes, count) = secret_storage::prepare_recipient_envelopes(
                     &after,
                     collection,
-                    signer,
+                    &holder,
                     &targets,
                     clock::now()?,
                 )
                 .context(
                     "1Password import committed into the colony vault, but delivery to its other hosts failed; run `secrets maintain`",
                 )?;
+                drop(after);
+                if count != 0 {
+                    writer.commit(collection.source(), envelopes).context(
+                        "1Password import committed into the colony vault, but delivery to its other hosts failed; run `secrets maintain`",
+                    )?;
+                }
             }
             // A failed attachment does not undo publication. Returning the
             // receipt makes committed success explicit; later explicit host
             // upkeep can publish any remaining derived views.
-            report.view_maintenance_pending = runtime
-                .block_on(crate::storage::ensure_downstream(
-                    pile,
-                    collection.source(),
-                    signer,
-                ))
-                .is_err();
+            report.view_maintenance_pending = writer.ensure_downstream(collection.source()).is_err();
             Ok(report)
         })
     }
@@ -463,16 +482,39 @@ impl Secrets {
         recipients: &[VerifyingKey],
         limits: DeliveryLimits,
     ) -> Result<DeliveryReport> {
-        limits.validate()?;
-        if targets.is_empty() {
-            anyhow::bail!("selected delivery requires at least one explicit target");
-        }
         for recipient in recipients {
             if recipient.is_weak()
                 || recipient.to_edwards().compress().to_bytes() != recipient.to_bytes()
             {
                 anyhow::bail!("selected delivery requires canonical, non-weak recipient keys");
             }
+        }
+        let raw: Vec<[u8; 32]> = recipients.iter().map(VerifyingKey::to_bytes).collect();
+        self.grant_selected_with_mode(targets, &raw, limits, true)
+    }
+
+    /// [`Self::grant_selected`] accepting 32-byte recipient keys: Ed25519
+    /// public keys on legacy nodes, or ML-DSA-44 public-key handles on keyed
+    /// nodes.
+    pub fn grant_selected_raw(
+        &self,
+        targets: &[SecretTarget],
+        recipients: &[[u8; 32]],
+        limits: DeliveryLimits,
+    ) -> Result<DeliveryReport> {
+        self.grant_selected_with_mode(targets, recipients, limits, false)
+    }
+
+    fn grant_selected_with_mode(
+        &self,
+        targets: &[SecretTarget],
+        recipients: &[[u8; 32]],
+        limits: DeliveryLimits,
+        legacy_only: bool,
+    ) -> Result<DeliveryReport> {
+        limits.validate()?;
+        if targets.is_empty() {
+            anyhow::bail!("selected delivery requires at least one explicit target");
         }
         let targets = targets
             .iter()
@@ -482,50 +524,82 @@ impl Secrets {
             .collect::<Vec<_>>();
         let recipients = recipients
             .iter()
-            .map(VerifyingKey::to_bytes)
+            .copied()
             .collect::<std::collections::BTreeSet<_>>();
         if recipients.is_empty() {
             return Ok(DeliveryReport::default());
         }
-        self.storage().with_store(|pile, signer, runtime| {
-            let collection = self.storage.open_secrets_collection(
-                pile,
-                signer.verifying_key(),
-                runtime,
-                true,
-            )?;
-            let observed = acquiring_snapshot(pile, collection, signer, runtime, false)?;
+        self.storage.with_authored(|writer, runtime| {
+            let keyed = matches!(writer.key(), NodeKey::Keyed(_));
+            if legacy_only && keyed {
+                anyhow::bail!(
+                    "keyed Secrets grants require ML-DSA-44 public-key handles, not Ed25519 keys"
+                );
+            }
+            let collection = self.write_collection(writer, runtime)?;
+            if keyed {
+                writer.preflight_write(collection.source(), runtime)?;
+            }
+            let observed = Self::observe(writer, collection, runtime)?;
             let mut proofs = std::collections::BTreeSet::new();
-            for target in &targets {
-                for recipient in &recipients {
-                    proofs.extend(secrets::resource::grant(
-                        pile,
-                        signer,
-                        &observed,
-                        *target,
-                        VerifyingKey::from_bytes(recipient).expect("validated public key"),
-                        limits,
-                        false,
-                    )?);
+            match writer.key() {
+                NodeKey::Legacy(signer) => {
+                    for target in &targets {
+                        for recipient in &recipients {
+                            let vk = VerifyingKey::from_bytes(recipient).map_err(|_| {
+                                anyhow::anyhow!("invalid Ed25519 recipient public key")
+                            })?;
+                            proofs.extend(secrets::resource::grant(
+                                writer.store(),
+                                signer,
+                                &observed,
+                                *target,
+                                vk,
+                                limits,
+                                false,
+                            )?);
+                        }
+                    }
+                }
+                NodeKey::Keyed(node) => {
+                    let holder = targets
+                        .iter()
+                        .any(|t| matches!(t, SecretTarget::Secret(_)))
+                        .then(|| self.storage.envelope_key_for(writer.key()))
+                        .transpose()?;
+                    for target in &targets {
+                        for recipient in &recipients {
+                            proofs.extend(secrets::resource::grant_keyed(
+                                writer.store(),
+                                node.signer(),
+                                holder.as_ref(),
+                                &observed,
+                                *target,
+                                Inline::new(*recipient),
+                                limits,
+                                false,
+                            )?);
+                        }
+                    }
                 }
             }
-            let observed = acquiring_snapshot(pile, collection, signer, runtime, false)?;
-            let added_envelopes = secret_storage::maintain_selected_recipient_envelopes(
-                pile,
-                signer,
-                &observed,
+            drop(observed);
+            let holder = self.storage.envelope_key_for(writer.key())?;
+            let after = Self::observe(writer, collection, runtime)?;
+            let (envelopes, added_envelopes) = secret_storage::prepare_recipient_envelopes(
+                &after,
                 collection,
-                signer,
+                &holder,
                 &targets,
                 clock::now()?,
             )?;
-            let view_maintenance_pending = runtime
-                .block_on(crate::storage::ensure_downstream(
-                    pile,
-                    collection.source(),
-                    signer,
-                ))
-                .is_err();
+            drop(after);
+            if added_envelopes != 0 {
+                writer
+                    .commit(collection.source(), envelopes)
+                    .context("publish additive recipient envelopes")?;
+            }
+            let view_maintenance_pending = writer.ensure_downstream(collection.source()).is_err();
             Ok(DeliveryReport {
                 grants: proofs.len(),
                 added_envelopes,
@@ -919,33 +993,37 @@ impl Secrets {
     /// envelopes. Running it again adopts nothing. Plaintext is never printed
     /// or returned, but bodies are decrypted internally to authenticate keys.
     pub fn adopt_colony(&self, commit: bool) -> Result<secret_storage::ColonyAdoption> {
-        self.storage().with_store(|pile, signer, runtime| {
-            let collection = self.storage.open_secrets_collection(
-                pile,
-                signer.verifying_key(),
-                runtime,
-                commit,
-            )?;
-            let report = secret_storage::adopt_into_colony(
-                pile,
-                signer,
+        self.storage.with_authored(|writer, runtime| {
+            let holder = self.storage.envelope_key_for(writer.key())?;
+            let keyed_signer = keyed_signer_of(writer.key());
+            let collection = if commit {
+                let c = self.write_collection(writer, runtime)?;
+                if keyed_signer.is_some() {
+                    writer.preflight_write(c.source(), runtime)?;
+                }
+                c
+            } else {
+                let node = writer.key().id();
+                self.storage
+                    .open_secrets_read_as(writer.store(), &node, runtime)?
+            };
+            let report = secret_storage::adopt_into_colony_with(
+                writer,
+                &holder,
+                keyed_signer,
                 collection,
-                |pile| acquiring_snapshot(pile, collection, signer, runtime, false),
+                |writer| Self::observe(writer, collection, runtime),
+                |writer, fragment| {
+                    writer.commit(collection.source(), fragment)?;
+                    Ok(())
+                },
                 clock::now()?,
                 commit,
             )?;
             if report.committed || report.delivered != 0 {
-                drop(
-                    runtime
-                        .block_on(crate::storage::ensure_downstream(
-                            pile,
-                            collection.source(),
-                            signer,
-                        ))
-                        .context(
-                            "Colony adoption was committed, but ensuring its derived views failed",
-                        )?,
-                );
+                writer.ensure_downstream(collection.source()).context(
+                    "Colony adoption was committed, but ensuring its derived views failed",
+                )?;
             }
             Ok(report)
         })
@@ -958,26 +1036,36 @@ impl Secrets {
         self.storage.with_authored(|writer, runtime| {
             let holder = self.storage.envelope_key_for(writer.key())?;
             let legacy = matches!(writer.key(), crate::storage::NodeKey::Legacy(_));
-            let collection = self.storage.open_secrets_collection(
-                writer.store(),
-                holder.verifying_key(),
-                runtime,
-                legacy,
-            )?;
+            let collection = self.write_collection(writer, runtime)?;
             let snapshot = if legacy {
                 acquiring_snapshot(writer.store(), collection, &holder, runtime, true)?
             } else {
                 writer.preflight_write(collection.source(), runtime)?;
                 writer.observe_secrets(collection, runtime)?
             };
-            let (fragment, count) = secret_storage::prepare_recipient_envelopes(
+            let binding_fragment = match writer.key() {
+                NodeKey::Keyed(node) => faculties_secrets::key_binding::ensure_binding(
+                    snapshot.store_snapshot(),
+                    snapshot.facts(),
+                    node.signer(),
+                    holder.verifying_key(),
+                )?
+                .map(|(_, frag)| frag),
+                NodeKey::Legacy(_) => None,
+            };
+            let (mut fragment, count) = secret_storage::prepare_recipient_envelopes(
                 &snapshot,
                 collection,
                 &holder,
                 selected,
                 clock::now()?,
             )?;
-            if count != 0 {
+            drop(snapshot);
+            let publish_binding = binding_fragment.is_some();
+            if let Some(binding_frag) = binding_fragment {
+                fragment += binding_frag;
+            }
+            if count != 0 || publish_binding {
                 writer
                     .commit(collection.source(), fragment)
                     .context("publish additive recipient envelopes")?;
@@ -997,23 +1085,80 @@ impl Secrets {
         limits: DeliveryLimits,
         delegate: bool,
     ) -> Result<Vec<CapabilityProofId>> {
-        self.storage().with_store(|pile, signer, runtime| {
-            let collection = self.storage.open_secrets_collection(
-                pile,
-                signer.verifying_key(),
-                runtime,
-                false,
-            )?;
+        self.grant_with_mode(target, recipient.to_bytes(), limits, delegate, true)
+    }
+
+    /// Sign resource-specific delivery authority for an ML-DSA-44 principal on
+    /// a keyed node, or an Ed25519 verifying key on a legacy node.
+    pub fn grant_raw(
+        &self,
+        target: SecretTarget,
+        recipient: [u8; 32],
+        limits: DeliveryLimits,
+        delegate: bool,
+    ) -> Result<Vec<CapabilityProofId>> {
+        self.grant_with_mode(target, recipient, limits, delegate, false)
+    }
+
+    fn grant_with_mode(
+        &self,
+        target: SecretTarget,
+        recipient: [u8; 32],
+        limits: DeliveryLimits,
+        delegate: bool,
+        legacy_only: bool,
+    ) -> Result<Vec<CapabilityProofId>> {
+        self.storage.with_authored(|writer, runtime| {
+            let keyed = matches!(writer.key(), NodeKey::Keyed(_));
+            if legacy_only && keyed {
+                anyhow::bail!(
+                    "keyed Secrets grants require an ML-DSA-44 public-key handle, not an Ed25519 key"
+                );
+            }
+            let node = writer.key().id();
+            let collection = self
+                .storage
+                .open_secrets_read_as(writer.store(), &node, runtime)?;
             let snapshot = match target {
                 SecretTarget::Resource(_) => secret_storage::snapshot_acquiring(
-                    AcquiringReader::new(pile.snapshot()?, std::sync::Arc::clone(runtime)),
+                    AcquiringReader::new(
+                        writer.store().snapshot()?,
+                        std::sync::Arc::clone(runtime),
+                    ),
                     collection,
                 )?,
-                SecretTarget::Secret(_) => {
-                    acquiring_snapshot(pile, collection, signer, runtime, false)?
-                }
+                SecretTarget::Secret(_) => Self::observe(writer, collection, runtime)?,
             };
-            secrets::resource::grant(pile, signer, &snapshot, target, recipient, limits, delegate)
+            match writer.key() {
+                NodeKey::Legacy(signer) => {
+                    let vk = VerifyingKey::from_bytes(&recipient)
+                        .map_err(|_| anyhow::anyhow!("invalid Ed25519 recipient public key"))?;
+                    secrets::resource::grant(
+                        writer.store(),
+                        signer,
+                        &snapshot,
+                        target,
+                        vk,
+                        limits,
+                        delegate,
+                    )
+                }
+                NodeKey::Keyed(node) => {
+                    let holder = matches!(target, SecretTarget::Secret(_))
+                        .then(|| self.storage.envelope_key_for(writer.key()))
+                        .transpose()?;
+                    secrets::resource::grant_keyed(
+                        writer.store(),
+                        node.signer(),
+                        holder.as_ref(),
+                        &snapshot,
+                        target,
+                        Inline::new(recipient),
+                        limits,
+                        delegate,
+                    )
+                }
+            }
         })
     }
 }
@@ -1108,11 +1253,6 @@ pub(crate) fn totp_json(code: &secrets::totp::Code) -> Result<String> {
         "issuer": code.issuer,
         "account": code.account,
     }))?)
-}
-
-#[derive(Clone, Copy)]
-struct SecretsStorage<'a> {
-    storage: &'a crate::storage::Storage,
 }
 
 /// One request as a form shows it: public metadata with its text resolved,
@@ -1305,18 +1445,23 @@ impl Secrets {
             .storage
             .selected_workspace()
             .map(|workspace| workspace.id);
-        self.storage().with_store(|pile, signer, runtime| {
-            let collection = self.storage.open_secrets_collection(
-                pile,
-                signer.verifying_key(),
-                runtime,
-                true,
-            )?;
-            let fulfilment = secret_storage::fulfil_request_in_colony(
-                pile,
-                signer,
+        self.storage.with_authored(|writer, runtime| {
+            let holder = self.storage.envelope_key_for(writer.key())?;
+            let keyed_signer = keyed_signer_of(writer.key());
+            let collection = self.write_collection(writer, runtime)?;
+            if keyed_signer.is_some() {
+                writer.preflight_write(collection.source(), runtime)?;
+            }
+            let fulfilment = secret_storage::fulfil_request_in_colony_with(
+                writer,
+                &holder,
+                keyed_signer,
                 collection,
-                |pile| acquiring_snapshot(pile, collection, signer, runtime, false),
+                |writer| Self::observe(writer, collection, runtime),
+                |writer, fragment| {
+                    writer.commit(collection.source(), fragment)?;
+                    Ok(())
+                },
                 request,
                 workspace,
                 expected_fields,
@@ -1327,20 +1472,12 @@ impl Secrets {
                 clock::now()?,
             )?;
             if !fulfilment.reused {
-                drop(
-                    runtime
-                        .block_on(crate::storage::ensure_downstream(
-                            pile,
-                            collection.source(),
-                            signer,
-                        ))
-                        .with_context(|| {
-                            format!(
-                                "Request {request:x} was fulfilled by item {:x}, but ensuring its views failed",
-                                fulfilment.items[0]
-                            )
-                        })?,
-                );
+                writer.ensure_downstream(collection.source()).with_context(|| {
+                    format!(
+                        "Request {request:x} was fulfilled by item {:x}, but ensuring its views failed",
+                        fulfilment.items[0]
+                    )
+                })?;
             }
             Ok(fulfilment)
         })
@@ -1408,35 +1545,36 @@ impl Secrets {
     }
 }
 
-impl SecretsStorage<'_> {
-    fn with_store<T>(
-        self,
-        operation: impl FnOnce(
-            &mut crate::storage::FacultyStore,
-            &SigningKey,
-            &std::sync::Arc<tokio::runtime::Runtime>,
-        ) -> Result<T>,
-    ) -> Result<T> {
-        self.storage.with_store(operation)
+fn keyed_signer_of(key: &NodeKey) -> Option<&triblespace::core::signing::Signer> {
+    match key {
+        NodeKey::Legacy(_) => None,
+        NodeKey::Keyed(node) => Some(node.signer()),
     }
 }
 
 /// Seal one raw version into the colony vault and deliver it to the vault's
-/// hosts: the shared path for `secrets add` and for credentials other
-/// faculties keep in Secrets (Profiles, Mail).
-pub(crate) fn add_raw_to_colony(
-    store: &mut crate::storage::FacultyStore,
-    signer: &SigningKey,
+/// hosts via `Authored` (legacy Ed25519 or keyed ML-DSA-44, zero Ed25519
+/// signing on switched nodes).
+pub(crate) fn add_raw_to_colony_authored(
+    storage: &crate::storage::Storage,
+    writer: &mut crate::storage::Authored<'_>,
     collection: secret_storage::SecretsCollection,
     runtime: &std::sync::Arc<tokio::runtime::Runtime>,
     name: &str,
     plaintext: &[u8],
 ) -> Result<Id> {
-    Ok(secret_storage::add_secret_to_colony(
-        store,
-        signer,
+    let holder = storage.envelope_key_for(writer.key())?;
+    let keyed_signer = keyed_signer_of(writer.key());
+    Ok(secret_storage::add_secret_to_colony_with(
+        writer,
+        &holder,
+        keyed_signer,
         collection,
-        |store| acquiring_snapshot(store, collection, signer, runtime, false),
+        |writer| Secrets::observe(writer, collection, runtime),
+        |writer, fragment| {
+            writer.commit(collection.source(), fragment)?;
+            Ok(())
+        },
         name,
         plaintext,
         clock::point_now()?,
@@ -1445,19 +1583,29 @@ pub(crate) fn add_raw_to_colony(
     .secret)
 }
 
-pub(crate) fn add_item_to_colony(
-    store: &mut crate::storage::FacultyStore,
-    signer: &SigningKey,
+/// Seal one structured item into the colony vault and deliver it to the vault's
+/// hosts via `Authored` (legacy Ed25519 or keyed ML-DSA-44, zero Ed25519
+/// signing on switched nodes).
+pub(crate) fn add_item_to_colony_authored(
+    storage: &crate::storage::Storage,
+    writer: &mut crate::storage::Authored<'_>,
     collection: secret_storage::SecretsCollection,
     runtime: &std::sync::Arc<tokio::runtime::Runtime>,
     public_label: &str,
     input: secrets::item::ItemInput<'_>,
 ) -> Result<Id> {
-    Ok(secret_storage::add_item_to_colony(
-        store,
-        signer,
+    let holder = storage.envelope_key_for(writer.key())?;
+    let keyed_signer = keyed_signer_of(writer.key());
+    Ok(secret_storage::add_item_to_colony_with(
+        writer,
+        &holder,
+        keyed_signer,
         collection,
-        |store| acquiring_snapshot(store, collection, signer, runtime, false),
+        |writer| Secrets::observe(writer, collection, runtime),
+        |writer, fragment| {
+            writer.commit(collection.source(), fragment)?;
+            Ok(())
+        },
         public_label,
         input,
         clock::point_now()?,
@@ -1657,6 +1805,212 @@ mod tests {
         })
     }
 
+    #[test]
+    fn switched_colony_add_item_request_grant_and_maintain_sign_zero_ed25519() -> Result<()> {
+        use crate::storage::{Author, Storage};
+        use secrets::item::{FieldInput, FieldValue, ItemInput};
+        use secrets::request::{FieldKind, ProvidedValue, RequestedField};
+        use triblespace::core::collection::successor::quorum_binding;
+        use triblespace::core::collection::{
+            descriptor, CollectionRead, CollectionRecord, CollectionRecordSelector,
+            CollectionStoreExt, ACTION_READ, ACTION_WRITE,
+        };
+        use triblespace::core::repo::{
+            BlobStorePut, CapabilityProofRead, KeyedCommitRead, SnapshotSource,
+        };
+        use triblespace::core::signing::{Signer, SigningPublicKey, SCHEME_ML_DSA_44};
+        use triblespace::core::signing_key_file;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("scratch.pile");
+        std::fs::File::create(&path)?;
+
+        // Host A (switched: ML-DSA-44 self.key + retained Ed25519 encryption key).
+        let dir_a = dir.path().join("a");
+        std::fs::create_dir_all(&dir_a)?;
+        let key_a = dir_a.join("self.key");
+        let ret_a = dir_a.join(signing_key_file::switch::RETIRED_NAME);
+        let _enc_a = crate::storage::initialize_signer(&path, Some(&ret_a))?;
+        signing_key_file::init_typed(&key_a, SCHEME_ML_DSA_44)?;
+
+        // Host B (switched: ML-DSA-44 self.key + retained Ed25519 encryption key).
+        let dir_b = dir.path().join("b");
+        std::fs::create_dir_all(&dir_b)?;
+        let key_b = dir_b.join("self.key");
+        let ret_b = dir_b.join(signing_key_file::switch::RETIRED_NAME);
+        let _enc_b = crate::storage::initialize_signer(&path, Some(&ret_b))?;
+        signing_key_file::init_typed(&key_b, SCHEME_ML_DSA_44)?;
+
+        // Delegated READ-only guest G (ML-DSA-44 signer + separate encryption key).
+        let guest_signer = Signer::ml_dsa_44_from_seed(&[88; 32]).unwrap();
+        let guest_enc = SigningKey::from_bytes(&[89; 32]);
+        let guest_h = guest_signer.public_key().get_handle();
+
+        let storage_a_base = Storage::new(path.clone(), Some(key_a));
+        let storage_b_base = Storage::new(path.clone(), Some(key_b));
+        let pub_b = match storage_b_base.node_key()? {
+            NodeKey::Keyed(n) => n.public_key().clone(),
+            _ => unreachable!(),
+        };
+
+        // Register a 1-of-2 ML-DSA-44 Secrets collection for {Host A, Host B}.
+        let root = storage_a_base.with_authored(|writer, _| {
+            let pub_a = match writer.key() {
+                NodeKey::Keyed(n) => n.public_key().clone(),
+                _ => unreachable!(),
+            };
+            writer
+                .store()
+                .put::<SigningPublicKey, _>(guest_signer.public_key())?;
+            let read = quorum_binding(
+                entity! { triblespace::core::capability::capability_action: ACTION_READ },
+                [pub_a.clone(), pub_b.clone()],
+                1,
+            )?;
+            let write = quorum_binding(
+                entity! { triblespace::core::capability::capability_action: ACTION_WRITE },
+                [pub_a, pub_b],
+                1,
+            )?;
+            let desc = descriptor::named_with_policies::<blobencodings::SimpleArchive>(
+                "secrets",
+                read + write,
+            );
+            let source = writer
+                .store()
+                .register_collection::<blobencodings::SimpleArchive>(desc)?;
+            Ok(source.handle())
+        })?;
+
+        let scope = secrets::DEFAULT_SCOPE_ID;
+        let storage_a = storage_a_base.with_collections([(scope, root)].into());
+        let storage_b = storage_b_base.with_collections([(scope, root)].into());
+        let sec_a = Secrets::with_storage(storage_a.clone());
+        let sec_b = Secrets::with_storage(storage_b.clone());
+
+        // Host B binds its encryption key explicitly (idempotent on second call).
+        assert!(sec_b.bind_encryption_key()?.is_some());
+        assert!(sec_b.bind_encryption_key()?.is_none());
+
+        // Host A adds a raw secret, a login item, and fulfils a declared request.
+        let raw_id = sec_a.add("pq-raw", b"colony-secret-value")?;
+        let kept_id = sec_a.add("pq-kept", b"colony-only-value")?;
+        let item_id = sec_a.add_item(
+            "pq-login",
+            ItemInput {
+                fields: &[
+                    FieldInput {
+                        role: secrets::schema::ROLE_USERNAME,
+                        label: None,
+                        value: FieldValue::Text("user@colony"),
+                    },
+                    FieldInput {
+                        role: secrets::schema::ROLE_PASSWORD,
+                        label: None,
+                        value: FieldValue::Text("pass-pq-123"),
+                    },
+                ],
+                attachments: &[],
+            },
+        )?;
+        let req_person = fucid().forget();
+        let req_id = sec_a.request_declare(
+            "pq-req",
+            "verify keyed fulfilment",
+            req_person,
+            req_person,
+            &[RequestedField {
+                name: "Token",
+                kind: FieldKind::CustomSecret,
+                required: true,
+            }],
+        )?;
+        let form = sec_a.request_form(req_id)?;
+        let field_id = form.fields[0].id;
+        let ful = sec_a.request_fulfil(
+            req_id,
+            &[field_id],
+            &[ProvidedValue {
+                field: field_id,
+                value: "req-secret-tok",
+            }],
+            &[],
+            Some(req_person),
+        )?;
+        assert!(!ful.reused);
+        assert_eq!(ful.delivered, 1, "delivered to Host B");
+
+        // Host B opens everything without any manual grant.
+        assert_eq!(&*sec_b.get(raw_id)?, b"colony-secret-value");
+        assert_eq!(&*sec_b.get(kept_id)?, b"colony-only-value");
+        assert_eq!(sec_b.open_item(item_id)?.len(), 1);
+        assert_eq!(sec_b.open_item(ful.items[0])?.len(), 1);
+
+        // Legacy Ed25519 grant API refuses on a keyed node.
+        assert!(sec_a
+            .grant(
+                SecretTarget::Secret(raw_id),
+                guest_enc.verifying_key(),
+                DeliveryLimits::default(),
+                false,
+            )
+            .is_err());
+
+        // Offline-signed binding for READ-only guest committed by Host A, then keyed grant + maintain.
+        let (_, guest_bind) = faculties_secrets::key_binding::sign_binding(
+            &guest_signer,
+            guest_enc.verifying_key(),
+            &[],
+        )?;
+        storage_a.with_authored(|writer, _| {
+            let source =
+                triblespace::core::collection::Collection::open(&writer.store().snapshot()?, root)?;
+            writer.commit(source, guest_bind)?;
+            writer.ensure_downstream(source)?;
+            Ok(())
+        })?;
+        let proofs = sec_a.grant_raw(
+            SecretTarget::Secret(raw_id),
+            guest_h.raw,
+            DeliveryLimits::default(),
+            false,
+        )?;
+        assert_eq!(proofs.len(), 1);
+        assert_eq!(sec_a.maintain_selected(&[SecretTarget::Secret(raw_id)])?, 1);
+
+        // Verify guest opens ONLY `raw_id`, zero legacy commits, zero legacy proofs!
+        storage_a.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let collection = storage_a.open_secrets_read_as(writer.store(), &node, runtime)?;
+            let observed = writer.observe_secrets(collection, runtime)?;
+            assert_eq!(observed.open(raw_id, &guest_enc)?, b"colony-secret-value");
+            assert!(observed.open(kept_id, &guest_enc).is_err());
+
+            let snap = writer.store().snapshot()?;
+            assert_eq!(snap.proofs()?.count(), 0, "zero legacy Ed25519 proofs");
+            let sel = [CollectionRecordSelector::Collection(root)]
+                .into_iter()
+                .collect();
+            assert!(
+                !snap
+                    .select_records(&sel)?
+                    .into_iter()
+                    .any(|r| matches!(r, CollectionRecord::Commit(_))),
+                "zero legacy Ed25519 commits"
+            );
+            let commits = snap.keyed_commits(root)?;
+            assert!(!commits.is_empty());
+            let author_a = writer.author();
+            let author_b = storage_b.node_key()?.author();
+            for c in commits {
+                c.verify(&snap)?;
+                let a = Author::Keyed(c.public_key());
+                assert!(a == author_a || a == author_b);
+            }
+            Ok(())
+        })
+    }
+
     // Rehearse a mint with an explicit delivery binding beside keyed READ and
     // WRITE. Only the new seal uses it. The carried version keeps its own vault.
     // No production path infers this binding from the collection's signing keys.
@@ -1780,16 +2134,35 @@ mod tests {
         let selected = storage.with_collections([(scope, root)].into());
         let faculty = Secrets::with_storage(selected.clone());
         assert_eq!(faculty.maintain()?, 1);
-        // Give a non-root authority over the old vault before either new
-        // version exists. A newly minted collection does not scope this grant.
+        // Historical non-root Ed25519 grant over the old vault (pre-cutover
+        // proof carried into the pile). A newly minted collection does not
+        // scope this grant, and `faculty.grant` refuses minting new Ed25519
+        // proofs on a switched node (DESIGN.md §4.2).
         let guest = SigningKey::from_bytes(&[26; 32]);
         let old_resource = colony_vault(&old).resource;
-        faculty.grant(
-            SecretTarget::Resource(old_resource),
-            guest.verifying_key(),
-            DeliveryLimits::default(),
-            false,
-        )?;
+        assert!(faculty
+            .grant(
+                SecretTarget::Resource(old_resource),
+                guest.verifying_key(),
+                DeliveryLimits::default(),
+                false,
+            )
+            .is_err());
+        selected.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let collection = selected.open_secrets_read_as(writer.store(), &node, runtime)?;
+            let observed = writer.observe_secrets(collection, runtime)?;
+            secrets::resource::grant(
+                writer.store(),
+                &holder,
+                &observed,
+                SecretTarget::Resource(old_resource),
+                guest.verifying_key(),
+                DeliveryLimits::default(),
+                false,
+            )?;
+            Ok(())
+        })?;
         let (second, reused) = selected.with_authored(|writer, runtime| {
             let node = writer.key().id();
             let collection = selected.open_secrets_read_as(writer.store(), &node, runtime)?;

@@ -21,7 +21,7 @@ pub fn grant(granted: &Granted, output: &mut Out<'_>) -> Result<()> {
         "granted {} group(s) of {:x} to {}; {} envelope(s) delivered",
         granted.groups.len(),
         granted.subject,
-        hex::encode(granted.recipient.to_bytes()),
+        hex::encode(granted.recipient),
         granted.envelopes
     ))?;
     for group in &granted.groups {

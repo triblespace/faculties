@@ -333,7 +333,8 @@ fn adoption_keeps_version_ids_reaches_the_colony_and_is_idempotent() {
     let original = envelope::recover(old.store_snapshot(), old.facts().unwrap(), raw, &colony.a)
         .unwrap()
         .remove(0);
-    let original_audience = resource::recipients(old.store_snapshot(), &original, now()).unwrap();
+    let original_audience =
+        resource::recipients(old.store_snapshot(), old.facts().unwrap(), &original, now()).unwrap();
     assert_eq!(original_audience, vec![colony.a.verifying_key()]);
     assert!(old.open(raw, &colony.b).is_err());
     let before = old.support().len();
@@ -386,7 +387,13 @@ fn adoption_keeps_version_ids_reaches_the_colony_and_is_idempotent() {
         RAW
     );
     assert_eq!(
-        resource::recipients(after.store_snapshot(), &original, now()).unwrap(),
+        resource::recipients(
+            after.store_snapshot(),
+            after.facts().unwrap(),
+            &original,
+            now()
+        )
+        .unwrap(),
         original_audience
     );
     // Two bindings for A: own and colony, same body and DEK.

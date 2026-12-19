@@ -47,8 +47,8 @@ enum Command {
         check: bool,
         /// Extra explicit recipients for exact archive/item resources; no delegation
         /// or collection access. The retry receipt is not granted to them.
-        #[arg(long, value_parser = parse_recipient)]
-        recipient: Vec<VerifyingKey>,
+        #[arg(long, value_parser = parse_recipient_bytes)]
+        recipient: Vec<[u8; 32]>,
     },
     /// Add a login. Only the explicit label is public; values come from files
     /// (use '-' for at most one stdin input), never literal secret argv values.
@@ -158,8 +158,8 @@ enum Command {
         secret: Option<Id>,
         #[arg(long, value_parser = parse_resource, required_unless_present = "secret")]
         resource: Option<CollectionHandle>,
-        #[arg(long, value_parser = parse_recipient)]
-        recipient: VerifyingKey,
+        #[arg(long, value_parser = parse_recipient_bytes)]
+        recipient: [u8; 32],
         /// Earliest future delivery instant, inclusive (RFC3339).
         #[arg(long)]
         not_before: Option<Epoch>,
@@ -326,6 +326,15 @@ pub(crate) fn parse_resource(raw: &str) -> std::result::Result<CollectionHandle,
     Ok(CollectionHandle::new(bytes))
 }
 
+pub(crate) fn parse_recipient_bytes(raw: &str) -> std::result::Result<[u8; 32], String> {
+    let trimmed = raw.trim().strip_prefix("blake3:").unwrap_or(raw.trim());
+    hex::decode(trimmed)
+        .map_err(|_| "recipient must be a 64-digit public key or key handle".to_owned())?
+        .try_into()
+        .map_err(|_| "recipient must be a 64-digit public key or key handle".to_owned())
+}
+
+#[allow(dead_code)]
 pub(crate) fn parse_recipient(raw: &str) -> std::result::Result<VerifyingKey, String> {
     let bytes: [u8; 32] = hex::decode(raw.trim())
         .map_err(|_| "recipient must be a 64-digit public key")?
@@ -405,7 +414,7 @@ pub fn run() -> Result<()> {
                         .copied()
                         .map(SecretTarget::Resource)
                         .collect::<Vec<_>>();
-                    let delivery = operations.grant_selected(&targets, &recipient, DeliveryLimits::default())
+                    let delivery = operations.grant_selected_raw(&targets, &recipient, DeliveryLimits::default())
                         .map_err(|_| anyhow::anyhow!(
                             "1Password import committed; recipient delivery incomplete; retry the same export and recipients"
                         ))?;
@@ -733,7 +742,7 @@ pub fn run() -> Result<()> {
                     (None, Some(resource)) => SecretTarget::Resource(resource),
                     _ => unreachable!("clap enforces exactly one target"),
                 };
-                let ids = operations.grant(
+                let ids = operations.grant_raw(
                     target,
                     recipient,
                     DeliveryLimits {

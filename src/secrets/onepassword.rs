@@ -393,6 +393,57 @@ impl<'a> OnePasswordArchive<'a> {
         S: Store + CollectionStoreExt,
         R: StoreRead,
     {
+        self.import_into_with(
+            store,
+            signer,
+            None,
+            collection,
+            observed,
+            created_at,
+            colony,
+            |store, fragment| {
+                store.commit(collection.source(), signer, fragment)?;
+                Ok(())
+            },
+            |store| {
+                prepare_attached(
+                    &store.snapshot()?,
+                    collection.succinct(),
+                    signer,
+                    triblespace::core::budget::Budget::Full,
+                )?
+                .publish(store, signer)?;
+                prepare_attached(
+                    &store.snapshot()?,
+                    collection.rank9(),
+                    signer,
+                    triblespace::core::budget::Budget::Full,
+                )?
+                .publish(store, signer)?;
+                super::storage::snapshot(store.snapshot()?, collection)
+            },
+        )
+    }
+
+    /// Import one byte-exact 1PUX export using caller-supplied commit signing
+    /// (legacy Ed25519 or keyed ML-DSA-44) and view-verification hooks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_into_with<C, R, R2>(
+        &self,
+        ctx: &mut C,
+        holder: &SigningKey,
+        keyed_signer: Option<&triblespace::core::signing::Signer>,
+        collection: SecretsCollection,
+        observed: &SecretsSnapshot<R>,
+        created_at: super::IntervalValue,
+        colony: Option<super::storage::ColonyVault>,
+        mut publish: impl FnMut(&mut C, Fragment) -> Result<()>,
+        mut verify_view: impl FnMut(&mut C) -> Result<SecretsSnapshot<R2>>,
+    ) -> Result<ImportReport>
+    where
+        R: StoreRead,
+        R2: StoreRead,
+    {
         let colony_resource = colony.as_ref().map(|colony| colony.resource);
         let delivery = match colony_resource {
             Some(vault) => crate::secrets::record::Delivery::OwnAndVault(vault),
@@ -401,12 +452,29 @@ impl<'a> OnePasswordArchive<'a> {
         if observed.collection() != collection.handle() {
             bail!("1Password import: mismatched collection observation");
         }
-        if let Some(report) = self.verified_receipt(observed, signer)? {
+        if let Some(report) = self.verified_receipt(observed, holder)? {
             return Ok(report);
         }
+        let binding_fragment = match keyed_signer {
+            Some(signer) => faculties_secrets::key_binding::ensure_binding(
+                observed.store_snapshot(),
+                observed.facts(),
+                signer,
+                holder.verifying_key(),
+            )?
+            .map(|(_, frag)| frag),
+            None => None,
+        };
+        let owner = match keyed_signer {
+            Some(signer) => resource::SealOwner::Keyed {
+                public_key: signer.public_key(),
+                encryption_key: holder.verifying_key(),
+            },
+            None => resource::SealOwner::Legacy(holder.verifying_key()),
+        };
         let fingerprint = self.fingerprint();
-        let anchor = resource::seal_version(
-            signer,
+        let anchor = resource::seal_version_as(
+            &owner,
             "1Password original export",
             self.original,
             created_at,
@@ -417,6 +485,9 @@ impl<'a> OnePasswordArchive<'a> {
         let mut fragment = anchor.fragment;
         if let Some(created) = colony.and_then(|colony| colony.created) {
             fragment += created;
+        }
+        if let Some(binding_frag) = binding_fragment {
+            fragment += binding_frag;
         }
         let mut entries = Fragment::empty();
         for (ordinal, (account_path, account, vault_path, vault, item_path, source)) in
@@ -431,8 +502,8 @@ impl<'a> OnePasswordArchive<'a> {
                 source,
             );
             let title = public_title(source);
-            let sealed = item::prepare(
-                signer,
+            let sealed = item::prepare_as(
+                &owner,
                 title,
                 ItemInput {
                     fields: &projection.fields,
@@ -457,8 +528,8 @@ impl<'a> OnePasswordArchive<'a> {
         source_fingerprint: fingerprint, source_archive: archive,
         resource_handle: archive_resource, import_entry*: entries };
         let plaintext: Blob<SimpleArchive> = receipt_facts.into_facts().to_blob();
-        let receipt = resource::seal_version(
-            signer,
+        let receipt = resource::seal_version_as(
+            &owner,
             "1Password import receipt",
             plaintext.bytes.as_ref(),
             created_at,
@@ -468,47 +539,15 @@ impl<'a> OnePasswordArchive<'a> {
         fragment += receipt.fragment;
         fragment += entity! { ExclusiveId::force_ref(&receipt_id) @
         metadata::tag: KIND_1PASSWORD_IMPORT, source_fingerprint: fingerprint };
-        store
-            .commit(collection.source(), signer, fragment)
-            .map_err(|_| {
-                anyhow!(
-                    "1Password import: publication failed; retry the same export to inspect receipt"
-                )
-            })?;
-        // This synchronous writer verifies its publication through stored views.
-        // Publish the ordinary host's two attachment hops before selecting the
-        // receipt; a read must not construct a transient replacement for them.
-        // Completed ATTACHes survive a later failure, just like the source COMMIT.
-        let upkeep = (|| -> Result<()> {
-            prepare_attached(
-                &store.snapshot()?,
-                collection.succinct(),
-                signer,
-                triblespace::core::budget::Budget::Full,
-            )?
-            .publish(store, signer)?;
-            prepare_attached(
-                &store.snapshot()?,
-                collection.rank9(),
-                signer,
-                triblespace::core::budget::Budget::Full,
-            )?
-            .publish(store, signer)?;
-            Ok(())
-        })();
-        upkeep.map_err(|_| {
+        publish(ctx, fragment).map_err(|_| {
+            anyhow!(
+                "1Password import: publication failed; retry the same export to inspect receipt"
+            )
+        })?;
+        let after = verify_view(ctx).map_err(|_| {
             anyhow!("1Password import committed; verification pending; retry the same export")
         })?;
-        let after = super::storage::snapshot(
-            store.snapshot().map_err(|_| {
-                anyhow!("1Password import committed; verification pending; retry the same export")
-            })?,
-            collection,
-        )
-        .map_err(|_| {
-            anyhow!("1Password import committed; verification pending; retry the same export")
-        })?;
-        let mut report = self.verified_receipt(&after, signer)?.ok_or_else(|| {
+        let mut report = self.verified_receipt(&after, holder)?.ok_or_else(|| {
             anyhow!("1Password import committed; verification pending; retry the same export")
         })?;
         report.reused = false;

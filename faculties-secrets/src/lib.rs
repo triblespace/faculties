@@ -31,6 +31,7 @@ use zeroize::Zeroizing;
 pub mod encrypted;
 mod envelope;
 pub mod item;
+pub mod key_binding;
 pub mod protected;
 pub mod record;
 pub mod request;

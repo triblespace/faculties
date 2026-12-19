@@ -567,20 +567,22 @@ impl Storage {
 
     fn add_login_item(&self, name: &str, username: &str, password: &str) -> Result<Id> {
         self.storage.with_authored(|writer, runtime| {
-            // The vault still signs both the version and recipient deliveries
-            // with its envelope key. Never sign these with a retired key.
-            let crate::storage::NodeKey::Legacy(signer) = writer.key() else {
-                bail!(
-                    "keyed Secrets publication is unavailable; bind an existing exact Secrets \
-                     Login item version with --secret-version"
-                );
+            let collection = match writer.key() {
+                crate::storage::NodeKey::Legacy(signer) => self.storage.open_secrets_collection(
+                    writer.store(),
+                    signer.verifying_key(),
+                    runtime,
+                    true,
+                )?,
+                crate::storage::NodeKey::Keyed(_) => {
+                    let node = writer.key().id();
+                    let c = self
+                        .storage
+                        .open_secrets_read_as(writer.store(), &node, runtime)?;
+                    writer.preflight_write(c.source(), runtime)?;
+                    c
+                }
             };
-            let collection = self.storage.open_secrets_collection(
-                writer.store(),
-                signer.verifying_key(),
-                runtime,
-                true,
-            )?;
             let fields = [
                 crate::secrets::item::FieldInput {
                     role: crate::secrets::schema::ROLE_USERNAME,
@@ -593,9 +595,9 @@ impl Storage {
                     value: crate::secrets::item::FieldValue::Text(password),
                 },
             ];
-            crate::secrets::add_item_to_colony(
-                writer.store(),
-                signer,
+            let id = crate::secrets::add_item_to_colony_authored(
+                &self.storage,
+                writer,
                 collection,
                 runtime,
                 name,
@@ -604,7 +606,11 @@ impl Storage {
                     attachments: &[],
                 },
             )
-            .context("publish mailbox Login item to configured Secrets collection")
+            .context("publish mailbox Login item to configured Secrets collection")?;
+            writer
+                .ensure_downstream(collection.source())
+                .context("Mailbox Login item committed, but ensuring its views failed")?;
+            Ok(id)
         })
     }
 
@@ -3511,7 +3517,8 @@ mod tests {
         assert_eq!(outbox.value.len(), 1);
         assert_eq!(outbox.value[0].draft, draft.draft);
 
-        // Fresh plaintext password creation must refuse on a typed/switched node (no legacy fallback).
+        // Fresh plaintext password creation must refuse on a typed node targeting a legacy
+        // Secrets collection (no legacy fallback; refuses on WRITE admission / missing key).
         let pw_err = mail
             .account_set_with_password(
                 account_opts(Some(format!("{:x}", receipt.account)), None, false),
@@ -3519,7 +3526,8 @@ mod tests {
             )
             .unwrap_err();
         assert!(
-            format!("{pw_err:#}").contains("keyed Secrets publication"),
+            format!("{pw_err:#}").contains("does not admit")
+                || format!("{pw_err:#}").contains("delivery key"),
             "{pw_err:#}"
         );
 
@@ -3574,7 +3582,7 @@ mod tests {
             )
             .unwrap_err();
         assert!(
-            format!("{switched_pw_err:#}").contains("keyed Secrets publication"),
+            format!("{switched_pw_err:#}").contains("does not admit"),
             "{switched_pw_err:#}"
         );
 

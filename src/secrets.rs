@@ -6,7 +6,9 @@ pub mod cli;
 pub mod mcp;
 pub mod onepassword;
 mod operations;
-pub(crate) use operations::{acquiring_snapshot, add_item_to_colony, add_raw_to_colony};
+#[cfg(test)]
+pub(crate) use operations::acquiring_snapshot;
+pub(crate) use operations::{add_item_to_colony_authored, add_raw_to_colony_authored};
 pub use operations::{
     DeliveryReport, ItemMetadata, RequestForm, RequestFormField, SecretMetadata, Secrets,
 };

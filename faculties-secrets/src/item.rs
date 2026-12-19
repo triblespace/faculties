@@ -96,8 +96,25 @@ pub fn prepare(
     created_at: IntervalValue,
     delivery: crate::record::Delivery,
 ) -> Result<SealedVersion> {
+    prepare_as(
+        &crate::resource::SealOwner::Legacy(signer.verifying_key()),
+        public_label,
+        input,
+        created_at,
+        delivery,
+    )
+}
+
+/// [`prepare`] for either a legacy Ed25519 or keyed ML-DSA-44 resource owner.
+pub fn prepare_as(
+    owner: &crate::resource::SealOwner,
+    public_label: &str,
+    input: ItemInput<'_>,
+    created_at: IntervalValue,
+    delivery: crate::record::Delivery,
+) -> Result<SealedVersion> {
     prepare_using(public_label, input, created_at, |key, bundle| {
-        super::resource::seal_item_bundle(signer, public_label, key, bundle, created_at, delivery)
+        super::resource::seal_item_bundle_as(owner, public_label, key, bundle, created_at, delivery)
     })
 }
 
@@ -143,8 +160,24 @@ pub fn prepare_laid_out(
     created_at: IntervalValue,
     delivery: crate::record::Delivery,
 ) -> Result<SealedVersion> {
+    prepare_laid_out_as(
+        &crate::resource::SealOwner::Legacy(signer.verifying_key()),
+        public_label,
+        fields,
+        created_at,
+        delivery,
+    )
+}
+
+pub fn prepare_laid_out_as(
+    owner: &crate::resource::SealOwner,
+    public_label: &str,
+    fields: &[LaidOutField<'_>],
+    created_at: IntervalValue,
+    delivery: crate::record::Delivery,
+) -> Result<SealedVersion> {
     prepare_laid_out_using(public_label, fields, created_at, |key, bundle| {
-        super::resource::seal_item_bundle(signer, public_label, key, bundle, created_at, delivery)
+        super::resource::seal_item_bundle_as(owner, public_label, key, bundle, created_at, delivery)
     })
 }
 

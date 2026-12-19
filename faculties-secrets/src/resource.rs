@@ -22,16 +22,27 @@
 
 use std::num::NonZeroUsize;
 
+use triblespace::core::capability::keyed::{KeyedCapabilityProof, Principal};
 use triblespace::core::capability::policy::{
-    resource_handle, resource_policies, resource_policy, AdmissionPolicy,
+    capability_handle, resource_handle, resource_policies, resource_policy, AdmissionPolicy,
+    KIND_ADMISSION_POLICY_OPEN,
 };
 use triblespace::core::capability::{
     capability_action, capability_delegate_action, capability_quorum_authorized_subjects_if,
     CapabilityHandle, CapabilityProof, CapabilityProofId, CapabilityProofPrefix, CapabilityRequest,
-    CapabilityResource,
+    CapabilityResource, QuorumOutcome,
 };
+use triblespace::core::collection::successor::{
+    decide_resource_action_if, ml_dsa_44_bindings, ml_dsa_44_grant_roots,
+    ml_dsa_44_resource_bindings, quorum_binding,
+};
+use triblespace::core::collection::{descriptor as collection_descriptor, ACTION_READ};
 use triblespace::core::repo::{
-    BlobStorePut, CapabilityProofRead, CapabilityProofStore, SnapshotSource,
+    BlobStorePut, CapabilityProofRead, CapabilityProofStore, KeyedProofRead, KeyedProofStore,
+    SnapshotSource,
+};
+use triblespace::core::signing::{
+    PublicKey, Signer, SigningPublicKey, SigningSignature, SCHEME_ML_DSA_44,
 };
 
 use super::*;
@@ -94,6 +105,54 @@ impl DeliveryLimits {
     }
 }
 
+/// Who owns a newly sealed secret's own resource descriptor and receives its
+/// initial envelope. Neither variant performs any Ed25519 signing: envelopes
+/// use X25519 box sealing derived from `encryption_key`.
+#[derive(Clone)]
+pub enum SealOwner {
+    /// Legacy Ed25519-rooted resource descriptor; initial envelope wrapped to
+    /// the same Ed25519 key.
+    Legacy(VerifyingKey),
+    /// Keyed ML-DSA-44-rooted resource descriptor (`public_key`); initial
+    /// envelope wrapped to `encryption_key` (X25519, zero Ed25519 signing).
+    Keyed {
+        public_key: Blob<SigningPublicKey>,
+        encryption_key: VerifyingKey,
+    },
+}
+
+impl SealOwner {
+    pub fn encryption_key(&self) -> VerifyingKey {
+        match self {
+            Self::Legacy(vk) => *vk,
+            Self::Keyed { encryption_key, .. } => *encryption_key,
+        }
+    }
+}
+
+/// Interpret every restriction in one verified capability definition.
+/// Repeated restrictions intersect; unknown facts do not invalidate a definition.
+pub fn definition_is_current(facts: &TribleSet, now: Epoch) -> bool {
+    let now = now.to_tai_duration().total_nanoseconds();
+    let starts = find!(
+        value: IntervalValue,
+        pattern!(facts, [{ delivery_not_before: ?value }])
+    );
+    let ends = find!(
+        value: IntervalValue,
+        pattern!(facts, [{ delivery_expires_at: ?value }])
+    );
+    starts.into_iter().all(|value| {
+        value
+            .try_from_inline::<(i128, i128)>()
+            .is_ok_and(|(lower, upper)| lower == upper && now >= lower)
+    }) && ends.into_iter().all(|value| {
+        value
+            .try_from_inline::<(i128, i128)>()
+            .is_ok_and(|(lower, upper)| lower == upper && now < upper)
+    })
+}
+
 /// Interpret every restriction in every ancestor of this exact signed prefix.
 /// Repeated restrictions intersect; unknown facts do not invalidate a definition.
 pub fn delivery_prefix_is_current<R: BlobStoreGet>(
@@ -101,39 +160,46 @@ pub fn delivery_prefix_is_current<R: BlobStoreGet>(
     prefix: CapabilityProofPrefix<'_>,
     now: Epoch,
 ) -> bool {
-    let now = now.to_tai_duration().total_nanoseconds();
     prefix.capabilities().all(|handle| {
-        let Ok(facts) = reader.get::<TribleSet, _>(handle) else {
-            return false;
-        };
-        let starts = find!(
-            value: IntervalValue,
-            pattern!(&facts, [{ delivery_not_before: ?value }])
-        );
-        let ends = find!(
-            value: IntervalValue,
-            pattern!(&facts, [{ delivery_expires_at: ?value }])
-        );
-        starts.into_iter().all(|value| {
-            value
-                .try_from_inline::<(i128, i128)>()
-                .is_ok_and(|(lower, upper)| lower == upper && now >= lower)
-        }) && ends.into_iter().all(|value| {
-            value
-                .try_from_inline::<(i128, i128)>()
-                .is_ok_and(|(lower, upper)| lower == upper && now < upper)
-        })
+        reader
+            .get::<TribleSet, _>(handle)
+            .is_ok_and(|facts| definition_is_current(&facts, now))
     })
 }
 
-/// Prepare one bound raw secret and the signer's envelope without publishing.
-/// With [`Delivery::Own`] a fresh immutable resource binds the opaque secret
-/// id and exact body under `direct(signer)`; with [`Delivery::Vault`] the
-/// envelope binds that vault's descriptor instead; with
-/// [`Delivery::OwnAndVault`] the signer gets one envelope for each.
-/// Callers may compose its fragment with dependent facts before one commit.
-pub fn seal_version(
-    signer: &SigningKey,
+fn own_descriptor(
+    owner: &SealOwner,
+    fragment: &mut Fragment,
+    build: impl FnOnce(Fragment) -> Fragment,
+) -> Result<CollectionHandle> {
+    match owner {
+        SealOwner::Legacy(verifying) => {
+            // Preserve the published capability definition bytes. The policy
+            // belongs inside this descriptor, not in appendable facts about
+            // the secret entity.
+            let definition = key_delivery_definition();
+            let capability =
+                fragment.put::<blobencodings::SimpleArchive, _>(definition.facts().clone());
+            *fragment += definition;
+            let descriptor = build(AdmissionPolicy::direct(*verifying).binding(capability));
+            Ok(fragment.put::<blobencodings::SimpleArchive, _>(descriptor.facts().clone()))
+        }
+        SealOwner::Keyed { public_key, .. } => {
+            let binding = quorum_binding(key_delivery_definition(), [public_key.clone()], 1)
+                .map_err(|error| anyhow!("keyed own secret resource binding: {error}"))?;
+            let descriptor = build(binding);
+            let resource =
+                fragment.put::<blobencodings::SimpleArchive, _>(descriptor.facts().clone());
+            fragment.blobs_mut().union(descriptor.blobs().clone());
+            Ok(resource)
+        }
+    }
+}
+
+/// Prepare one bound raw secret and the owner's initial envelope without
+/// publishing, using either a legacy Ed25519 or keyed ML-DSA-44 resource owner.
+pub fn seal_version_as(
+    owner: &SealOwner,
     name: &str,
     plaintext: &[u8],
     created_at: IntervalValue,
@@ -153,22 +219,17 @@ pub fn seal_version(
 
     let mut resources = Vec::with_capacity(2);
     if delivery.own() {
-        // Preserve the published capability definition bytes. The policy
-        // belongs inside this descriptor, not in appendable facts about
-        // the secret entity.
-        let definition = key_delivery_definition();
-        let capability =
-            fragment.put::<blobencodings::SimpleArchive, _>(definition.facts().clone());
-        fragment += definition;
-        let descriptor = entity! {
-            metadata::tag: KIND_SECRET_RESOURCE,
-            wrap_secret: secret,
-            secret_body: body,
-            resource_policy*: AdmissionPolicy::direct(signer.verifying_key()).binding(capability),
-        };
-        resources.push(fragment.put::<blobencodings::SimpleArchive, _>(descriptor.facts().clone()));
+        resources.push(own_descriptor(owner, &mut fragment, |binding| {
+            entity! {
+                metadata::tag: KIND_SECRET_RESOURCE,
+                wrap_secret: secret,
+                secret_body: body,
+                resource_policy*: binding,
+            }
+        })?);
     }
     resources.extend(delivery.vault());
+    let recipient = owner.encryption_key();
     for resource in resources {
         fragment += entity! { ExclusiveId::force_ref(&secret) @ resource_handle: resource };
         let binding = envelope::BoundKey {
@@ -177,32 +238,54 @@ pub fn seal_version(
             resource,
             dek: dek.clone(),
         };
-        fragment += envelope::fragment(&binding, signer.verifying_key().to_bytes())?;
+        fragment += envelope::fragment(&binding, recipient.to_bytes())?;
     }
     Ok(SealedVersion {
         fragment,
         secret,
-        recipients: vec![signer.verifying_key()],
+        recipients: vec![recipient],
     })
+}
+
+/// Prepare one bound raw secret and the signer's envelope without publishing.
+/// With [`Delivery::Own`] a fresh immutable resource binds the opaque secret
+/// id and exact body under `direct(signer)`; with [`Delivery::Vault`] the
+/// envelope binds that vault's descriptor instead; with
+/// [`Delivery::OwnAndVault`] the signer gets one envelope for each.
+/// Callers may compose its fragment with dependent facts before one commit.
+pub fn seal_version(
+    signer: &SigningKey,
+    name: &str,
+    plaintext: &[u8],
+    created_at: IntervalValue,
+    delivery: Delivery,
+) -> Result<SealedVersion> {
+    seal_version_as(
+        &SealOwner::Legacy(signer.verifying_key()),
+        name,
+        plaintext,
+        created_at,
+        delivery,
+    )
 }
 
 /// Same immutable S/H/R/DEK envelope contract, with a distinct typed body:
 /// a password-manager item with its own descriptor.
-pub(crate) fn seal_item_bundle(
-    signer: &SigningKey,
+pub(crate) fn seal_item_bundle_as(
+    owner: &SealOwner,
     name: &str,
     key: crate::encrypted::ItemKey,
     bundle: Bundle<crate::encrypted::Encrypted<SimpleArchive>>,
     created_at: IntervalValue,
     delivery: Delivery,
 ) -> Result<SealedVersion> {
-    seal_structured(signer, name, key, bundle, created_at, delivery)
+    seal_structured_as(owner, name, key, bundle, created_at, delivery)
 }
 
 /// Publish-ready structured version S whose root H is `bundle`, delivered
-/// under its own descriptor or a vault descriptor, with the signer's envelope.
-pub(crate) fn seal_structured(
-    signer: &SigningKey,
+/// under its own descriptor or a vault descriptor, with the owner's envelope.
+pub(crate) fn seal_structured_as(
+    owner: &SealOwner,
     name: &str,
     key: crate::encrypted::ItemKey,
     bundle: Bundle<crate::encrypted::Encrypted<SimpleArchive>>,
@@ -220,19 +303,18 @@ pub(crate) fn seal_structured(
     };
     let mut resources = Vec::with_capacity(2);
     if delivery.own() {
-        let definition = key_delivery_definition();
-        let capability = fragment.put::<SimpleArchive, _>(definition.facts().clone());
-        fragment += definition;
-        let descriptor = entity! {
-            metadata::tag: KIND_SECRET_RESOURCE,
-            wrap_secret: secret,
-            structured_body: body,
-            resource_policy*: AdmissionPolicy::direct(signer.verifying_key()).binding(capability),
-        };
-        resources.push(fragment.put::<SimpleArchive, _>(descriptor.facts().clone()));
+        resources.push(own_descriptor(owner, &mut fragment, |binding| {
+            entity! {
+                metadata::tag: KIND_SECRET_RESOURCE,
+                wrap_secret: secret,
+                structured_body: body,
+                resource_policy*: binding,
+            }
+        })?);
     }
     resources.extend(delivery.vault());
     let dek = key.into_dek();
+    let recipient = owner.encryption_key();
     for resource in resources {
         fragment += entity! { ExclusiveId::force_ref(&secret) @ resource_handle: resource };
         fragment += envelope::fragment(
@@ -242,13 +324,13 @@ pub(crate) fn seal_structured(
                 resource,
                 dek: dek.clone(),
             },
-            signer.verifying_key().to_bytes(),
+            recipient.to_bytes(),
         )?;
     }
     Ok(SealedVersion {
         fragment,
         secret,
-        recipients: vec![signer.verifying_key()],
+        recipients: vec![recipient],
     })
 }
 
@@ -318,6 +400,208 @@ pub fn create_signer_vault(
         public_label,
         created_at,
     )
+}
+
+/// A keyed vault descriptor whose key-delivery policy is one or more ML-DSA-44
+/// quorum alternatives. Carries all root key blobs and definition blobs in the
+/// returned fragment.
+fn keyed_vault_descriptor(
+    vault: Id,
+    alternatives: &[(u32, Vec<Blob<SigningPublicKey>>)],
+) -> Result<(Fragment, CollectionHandle)> {
+    use crate::schema::resource_vault;
+    let mut bindings = Fragment::empty();
+    for (threshold, roots) in alternatives {
+        bindings += quorum_binding(key_delivery_definition(), roots.iter().cloned(), *threshold)
+            .map_err(|error| anyhow!("keyed vault binding: {error}"))?;
+    }
+    let descriptor = entity! {
+        metadata::tag: KIND_SECRET_RESOURCE,
+        resource_vault: vault,
+        resource_policy*: bindings,
+    };
+    let mut fragment = Fragment::empty();
+    let resource = fragment.put::<SimpleArchive, _>(descriptor.facts().clone());
+    fragment.blobs_mut().union(descriptor.blobs().clone());
+    Ok((fragment, resource))
+}
+
+/// A keyed vault rooted at one ML-DSA-44 key (`threshold = 1`), as Care uses
+/// on switched nodes.
+pub fn create_keyed_signer_vault(
+    public_key: &Blob<SigningPublicKey>,
+    public_label: &str,
+    created_at: IntervalValue,
+) -> Result<SealedVault> {
+    use crate::schema::KIND_SECRET_VAULT;
+    validate_name("public vault label", public_label)?;
+    point_value("vault creation time", created_at)?;
+    let vault = genid().id;
+    let (mut fragment, resource) = keyed_vault_descriptor(vault, &[(1, vec![public_key.clone()])])?;
+    fragment += entity! { ExclusiveId::force_ref(&vault) @
+        metadata::tag: KIND_SECRET_VAULT,
+        metadata::name: public_label.to_owned(),
+        metadata::created_at: created_at,
+        resource_handle: resource,
+    };
+    Ok(SealedVault {
+        fragment,
+        vault,
+        resource,
+    })
+}
+
+/// The colony vault's key-delivery policy for a keyed (ML-DSA-44) Secrets
+/// collection: the exact set of `(threshold, roots)` READ quorum alternatives
+/// declared on the collection descriptor.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KeyedColonyPolicy {
+    pub alternatives: BTreeSet<(u32, BTreeSet<Principal>)>,
+}
+
+/// Derive the keyed colony vault policy from a keyed Secrets collection's
+/// READ bindings. Refuses Open READ bindings, unreadable definitions, invalid
+/// thresholds, or descriptors with no ML-DSA-44 READ quorum binding.
+pub fn keyed_colony_policy<R: BlobStoreGet>(
+    reader: &R,
+    collection: CollectionHandle,
+) -> Result<KeyedColonyPolicy> {
+    let facts = crate::key_binding::read_descriptor(reader, collection)
+        .ok_or_else(|| anyhow!("read keyed Secrets collection descriptor"))?;
+    let entity = collection_descriptor::entity(&facts).map_err(|error| {
+        anyhow!("keyed Secrets descriptor has no sole collection entity: {error:?}")
+    })?;
+    for def in find!(
+        def: CapabilityHandle,
+        pattern!(&facts, [
+            { entity @ resource_policy: _?binding },
+            { _?binding @ metadata::tag: KIND_ADMISSION_POLICY_OPEN, capability_handle: ?def },
+        ])
+    ) {
+        let def_facts: TribleSet = reader.get(def).map_err(|error| {
+            anyhow!("read Open policy definition on Secrets collection: {error}")
+        })?;
+        if exists!(pattern!(&def_facts, [{ capability_action: ACTION_READ }])) {
+            bail!(
+                "the Secrets collection's READ policy is Open, so it names no finite set of hosts \
+                 to deliver keys to; colony sealing needs a quorum READ policy"
+            );
+        }
+    }
+    let mut alternatives = BTreeSet::new();
+    for binding in ml_dsa_44_bindings(&facts) {
+        let def_facts: TribleSet = reader.get(binding.definition).map_err(|error| {
+            anyhow!("read ML-DSA-44 policy definition on Secrets collection: {error}")
+        })?;
+        if exists!(pattern!(&def_facts, [{ capability_action: ACTION_READ }])) {
+            let Some(roots) = binding.roots else {
+                bail!("keyed Secrets READ binding has invalid threshold");
+            };
+            alternatives.insert((binding.threshold, roots));
+        }
+    }
+    if alternatives.is_empty() {
+        bail!("keyed Secrets collection declares no valid ML-DSA-44 READ quorum policy");
+    }
+    Ok(KeyedColonyPolicy { alternatives })
+}
+
+/// Prepare the intrinsic keyed colony vault for `policy`. Two hosts preparing
+/// it for the same policy produce identical descriptor bytes.
+pub fn keyed_colony_vault<R: BlobStoreGet>(
+    reader: &R,
+    policy: &KeyedColonyPolicy,
+) -> Result<SealedVault> {
+    use crate::schema::{COLONY_VAULT, KIND_SECRET_VAULT};
+    let mut alternatives = Vec::with_capacity(policy.alternatives.len());
+    for (threshold, roots) in &policy.alternatives {
+        let mut blobs = Vec::with_capacity(roots.len());
+        for root in roots {
+            let blob: Blob<SigningPublicKey> = reader.get(*root).map_err(|error| {
+                let hex: String = root.raw.iter().map(|b| format!("{b:02x}")).collect();
+                anyhow!("read ML-DSA-44 root key blob blake3:{hex} for keyed colony vault: {error}")
+            })?;
+            if blob.get_handle() != *root {
+                bail!("ML-DSA-44 root key blob handle mismatch");
+            }
+            blobs.push(blob);
+        }
+        alternatives.push((*threshold, blobs));
+    }
+    let (mut fragment, resource) = keyed_vault_descriptor(COLONY_VAULT, &alternatives)?;
+    fragment += entity! { ExclusiveId::force_ref(&COLONY_VAULT) @
+        metadata::tag: KIND_SECRET_VAULT,
+        metadata::name: COLONY_VAULT_LABEL.to_owned(),
+        resource_handle: resource,
+    };
+    Ok(SealedVault {
+        fragment,
+        vault: COLONY_VAULT,
+        resource,
+    })
+}
+
+/// Find a keyed colony vault for `policy` among the vaults these facts declare.
+/// Rejects any descriptor with unreadable definitions, legacy Ed25519/Open
+/// key-delivery policies, extra ML-DSA-44 roots, or multiple policy carriers.
+pub fn find_keyed_colony_vault<R: BlobStoreGet, P: TriblePattern>(
+    reader: &R,
+    facts: &P,
+    policy: &KeyedColonyPolicy,
+) -> Option<CollectionHandle> {
+    use crate::schema::{resource_vault, COLONY_VAULT, KIND_SECRET_VAULT};
+    find!(resource: CollectionHandle, pattern!(facts, [{
+        _?vault @ metadata::tag: KIND_SECRET_VAULT, resource_handle: ?resource
+    }]))
+    .filter(|resource| {
+        crate::key_binding::read_descriptor(reader, *resource).is_some_and(|descriptor| {
+            let mut carriers = find!(entity: Id, pattern!(&descriptor, [{
+                ?entity @ metadata::tag: KIND_SECRET_RESOURCE, resource_vault: COLONY_VAULT
+            }]));
+            let Some(carrier) = carriers.next() else {
+                return false;
+            };
+            !carriers.any(|other| other != carrier)
+                && certifies_only_keyed(reader, &descriptor, carrier, policy)
+        })
+    })
+    .min()
+}
+
+fn certifies_only_keyed<R: BlobStoreGet>(
+    reader: &R,
+    descriptor: &TribleSet,
+    carrier: Id,
+    policy: &KeyedColonyPolicy,
+) -> bool {
+    // Reject any legacy Ed25519 or Open binding (or unreadable definition) on
+    // any resource entity in the descriptor.
+    for entity in find!(entity: Id, pattern!(descriptor, [{
+        ?entity @ metadata::tag: KIND_SECRET_RESOURCE
+    }])) {
+        for (definition, _found) in resource_policies(descriptor, entity, None) {
+            let Ok(def_facts) = reader.get::<TribleSet, _>(definition) else {
+                return false;
+            };
+            if exists!(pattern!(&def_facts, [{ capability_action: ACTION_KEY_DELIVERY }])) {
+                return false;
+            }
+        }
+    }
+    let bindings = ml_dsa_44_resource_bindings(descriptor, carrier);
+    let mut found = BTreeSet::new();
+    for binding in bindings {
+        let Ok(def_facts) = reader.get::<TribleSet, _>(binding.definition) else {
+            return false;
+        };
+        if exists!(pattern!(&def_facts, [{ capability_action: ACTION_KEY_DELIVERY }])) {
+            let Some(roots) = binding.roots else {
+                return false;
+            };
+            found.insert((binding.threshold, roots));
+        }
+    }
+    !found.is_empty() && found == policy.alternatives
 }
 
 /// Public label of the colony vault entity.
@@ -444,6 +728,14 @@ pub fn is_vault<R: BlobStoreGet>(reader: &R, resource: CollectionHandle) -> bool
     })
 }
 
+/// Whether this exact descriptor carries the colony vault marker.
+pub fn is_colony_vault_descriptor<R: BlobStoreGet>(reader: &R, resource: CollectionHandle) -> bool {
+    reader.get::<TribleSet, _>(resource).is_ok_and(|facts| {
+        exists!(pattern!(&facts, [{ metadata::tag: KIND_SECRET_RESOURCE,
+            crate::schema::resource_vault: crate::schema::COLONY_VAULT }]))
+    })
+}
+
 /// Delivery is decided by R's own policy and the proofs over R, never by which
 /// collection declares the version, so a version carried into another
 /// collection keeps its delivery policy there. The policy grants delivery for
@@ -503,44 +795,139 @@ fn policies<R: BlobStoreGet>(
     policies
 }
 
-pub(crate) fn recipients<R>(
+fn matching_resource_carriers(
+    facts: &TribleSet,
+    bound: Option<(Id, BytesHandle)>,
+    include_vaults: bool,
+) -> BTreeSet<Id> {
+    let raw = find!(
+        (entity: Id, secret: Id, body: BytesHandle),
+        pattern!(facts, [{
+            ?entity @ metadata::tag: KIND_SECRET_RESOURCE,
+            wrap_secret: ?secret,
+            secret_body: ?body,
+        }])
+    );
+    let structured = find!(
+        (entity: Id, secret: Id, body: crate::item::ItemBody),
+        pattern!(facts, [{ ?entity @ metadata::tag: KIND_SECRET_RESOURCE,
+            wrap_secret: ?secret, crate::schema::structured_body: ?body }])
+    )
+    .map(|(entity, secret, body)| (entity, secret, body.transmute()));
+    let mut carriers = BTreeSet::new();
+    for (entity, secret, body) in raw.chain(structured) {
+        if bound.is_none_or(|expected| expected == (secret, body)) {
+            carriers.insert(entity);
+        }
+    }
+    if include_vaults {
+        carriers.extend(find!(entity: Id, pattern!(facts, [{
+            ?entity @ metadata::tag: KIND_SECRET_RESOURCE,
+            crate::schema::resource_vault: _?vault
+        }])));
+    }
+    carriers
+}
+
+pub(crate) fn recipients<R, P>(
     reader: &R,
+    collection_facts: &P,
     binding: &envelope::BoundKey,
     now: Epoch,
 ) -> Result<Vec<VerifyingKey>>
 where
-    R: BlobStoreGet + CapabilityProofRead,
+    R: BlobStoreGet + CapabilityProofRead + KeyedProofRead,
+    P: TriblePattern,
 {
-    let Ok(facts) = reader.get::<TribleSet, _>(binding.resource) else {
+    let Some(descriptor_facts) = crate::key_binding::read_descriptor(reader, binding.resource)
+    else {
         return Ok(Vec::new());
     };
-    let proofs = reader
-        .proofs()
-        .map_err(|error| anyhow!("read delivery proofs: {error}"))?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|error| anyhow!("read delivery proof: {error}"))?;
     let mut recipients = BTreeSet::new();
-    for policy in policies(reader, &facts, Some((binding.secret, binding.body)), true) {
-        let AdmissionPolicy::Quorum(quorum) = policy else {
-            // An open policy cannot enumerate public keys for finite envelopes.
-            continue;
-        };
-        recipients.extend(
-            capability_quorum_authorized_subjects_if(
-                reader,
-                proofs.iter(),
-                quorum.roots().iter().copied(),
-                CapabilityRequest::new(
-                    CapabilityResource::from(binding.resource),
-                    ACTION_KEY_DELIVERY,
-                ),
-                NonZeroUsize::new(quorum.invoke_threshold() as usize).expect("validated quorum"),
-                |prefix| delivery_prefix_is_current(reader, prefix, now),
-            )
-            .into_iter()
-            .map(|key| key.to_bytes()),
-        );
+
+    // Historical legacy Ed25519 delivery policies and proofs remain evaluable
+    // so historical secrets stay deliverable under their original R_old.
+    let legacy_policies = policies(
+        reader,
+        &descriptor_facts,
+        Some((binding.secret, binding.body)),
+        true,
+    );
+    if !legacy_policies.is_empty() {
+        let proofs = reader
+            .proofs()
+            .map_err(|error| anyhow!("read delivery proofs: {error}"))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|error| anyhow!("read delivery proof: {error}"))?;
+        for policy in legacy_policies {
+            let AdmissionPolicy::Quorum(quorum) = policy else {
+                // An open policy cannot enumerate public keys for finite envelopes.
+                continue;
+            };
+            recipients.extend(
+                capability_quorum_authorized_subjects_if(
+                    reader,
+                    proofs.iter(),
+                    quorum.roots().iter().copied(),
+                    CapabilityRequest::new(
+                        CapabilityResource::from(binding.resource),
+                        ACTION_KEY_DELIVERY,
+                    ),
+                    NonZeroUsize::new(quorum.invoke_threshold() as usize)
+                        .expect("validated quorum"),
+                    |prefix| delivery_prefix_is_current(reader, prefix, now),
+                )
+                .into_iter()
+                .map(|key| key.to_bytes()),
+            );
+        }
     }
+
+    // Keyed ML-DSA-44 delivery policies and proofs, resolved through
+    // core::collection::successor::decide_resource_action_if and each
+    // authorized subject's signed encryption-key binding.
+    let grant_roots = ml_dsa_44_grant_roots(&descriptor_facts);
+    if !grant_roots.is_empty() {
+        let carriers = matching_resource_carriers(
+            &descriptor_facts,
+            Some((binding.secret, binding.body)),
+            true,
+        );
+        if !carriers.is_empty() {
+            let keyed_proofs = reader
+                .keyed_proofs(CapabilityResource::from(binding.resource))
+                .map_err(|error| anyhow!("read keyed delivery proofs: {error}"))?;
+            let mut candidates: BTreeSet<Principal> = grant_roots;
+            for proof in &keyed_proofs {
+                candidates.extend(proof.delegates());
+            }
+            for carrier in carriers {
+                for &candidate in &candidates {
+                    if decide_resource_action_if(
+                        reader,
+                        binding.resource,
+                        carrier,
+                        candidate,
+                        ACTION_KEY_DELIVERY,
+                        &keyed_proofs,
+                        |def| definition_is_current(def, now),
+                    ) == QuorumOutcome::Met
+                    {
+                        if let Some(encryption_key) = crate::key_binding::resolve_encryption_key(
+                            reader,
+                            collection_facts,
+                            candidate,
+                        )
+                        .key()
+                        {
+                            recipients.insert(encryption_key.to_bytes());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Ok(recipients
         .into_iter()
         .map(|bytes| VerifyingKey::from_bytes(&bytes).expect("validated key"))
@@ -689,6 +1076,164 @@ where
             store
                 .insert_proof(proof)
                 .map_err(|error| anyhow!("publish delivery proof: {error}"))?;
+        }
+    }
+    Ok(ids.into_iter().collect())
+}
+
+/// Issue ML-DSA-44 keyed delivery proofs for an explicit resource or held
+/// secret without minting any Ed25519 signature.
+///
+/// `holder` is used strictly for X25519 envelope decryption when `target` is
+/// [`SecretTarget::Secret`]; [`SecretTarget::Resource`] needs no decryption
+/// key. When `target` is [`SecretTarget::Secret`], only non-vault own
+/// descriptors matching the exact recovered `(secret, body)` are eligible,
+/// so a single-secret grant never widens to a vault.
+#[allow(clippy::too_many_arguments)]
+pub fn grant_keyed<S, R>(
+    store: &mut S,
+    signer: &Signer,
+    holder: Option<&SigningKey>,
+    secrets: &SecretsSnapshot<R>,
+    target: SecretTarget,
+    recipient: Principal,
+    limits: DeliveryLimits,
+    delegate: bool,
+) -> Result<Vec<CapabilityProofId>>
+where
+    S: BlobStorePut + KeyedProofStore + SnapshotSource,
+    S::Snapshot: BlobStoreGet + KeyedProofRead,
+    R: BlobStoreGet + KeyedProofRead,
+{
+    if signer.scheme() != SCHEME_ML_DSA_44 {
+        bail!(
+            "keyed delivery grant requires an ML-DSA-44 signer; got {:X}",
+            signer.scheme()
+        );
+    }
+    let signer_key_blob = signer.public_key();
+    let signer_principal = signer_key_blob.get_handle();
+    store
+        .put::<SigningPublicKey, _>(signer_key_blob)
+        .map_err(|error| anyhow!("store signer ML-DSA-44 key blob: {error}"))?;
+
+    let resources = match target {
+        SecretTarget::Resource(resource) => BTreeSet::from([(resource, None)]),
+        SecretTarget::Secret(secret) => {
+            let holder = holder.ok_or_else(|| {
+                anyhow!("grant by secret requires this node's decryption key to recover exact bound resources")
+            })?;
+            let facts = secrets
+                .facts()
+                .ok_or_else(|| anyhow!("secret {secret} not found"))?;
+            envelope::recover_all(secrets.store_snapshot(), facts, secret, holder)?
+                .into_iter()
+                .map(|binding| (binding.resource, Some((binding.secret, binding.body))))
+                .collect()
+        }
+    };
+    if resources.is_empty() {
+        bail!("no bound resource for this holder; legacy envelopes remain readable but do not infer new authority");
+    }
+
+    let definition = limits.definition(delegate)?;
+    let capability: CapabilityHandle = store
+        .put(definition.facts().clone())
+        .map_err(|error| anyhow!("store delivery capability definition: {error}"))?;
+    let reader = store
+        .snapshot()
+        .map_err(|error| anyhow!("freeze keyed delivery grant snapshot: {error}"))?;
+
+    // Validate recipient is a resident, canonical ML-DSA-44 public key.
+    let recipient_blob: Blob<SigningPublicKey> = reader
+        .get(recipient)
+        .map_err(|error| anyhow!("recipient ML-DSA-44 public key blob unavailable: {error}"))?;
+    if recipient_blob.get_handle() != recipient {
+        bail!("recipient ML-DSA-44 public key blob handle mismatch");
+    }
+    let recipient_key = PublicKey::try_from_blob(recipient_blob)
+        .map_err(|_| anyhow!("recipient key blob is not a valid SigningPublicKey"))?;
+    if recipient_key.scheme() != SCHEME_ML_DSA_44.raw() || recipient_key.validate().is_err() {
+        bail!("recipient must be a valid ML-DSA-44 key");
+    }
+
+    let mut issued: Vec<(KeyedCapabilityProof, Blob<SigningSignature>)> = Vec::new();
+    for (resource, bound) in resources {
+        let Some(facts) = crate::key_binding::read_descriptor(&reader, resource) else {
+            if bound.is_some() {
+                continue;
+            }
+            bail!("read selected secret resource descriptor");
+        };
+        let carriers = matching_resource_carriers(&facts, bound, bound.is_none());
+        let mut roots = BTreeSet::new();
+        for carrier in carriers {
+            for binding in ml_dsa_44_resource_bindings(&facts, carrier) {
+                let Ok(def_facts) = reader.get::<TribleSet, _>(binding.definition) else {
+                    continue;
+                };
+                if exists!(pattern!(&def_facts, [{ capability_action: ACTION_KEY_DELIVERY }])) {
+                    if let Some(binding_roots) = binding.roots {
+                        roots.extend(binding_roots);
+                    }
+                }
+            }
+        }
+        if roots.is_empty() {
+            continue;
+        }
+        let cap_resource = CapabilityResource::from(resource);
+        if roots.contains(&signer_principal) {
+            let (proof, sig) =
+                KeyedCapabilityProof::new(cap_resource, signer, capability, recipient)
+                    .map_err(|error| anyhow!("sign keyed root delivery proof: {error}"))?;
+            issued.push((proof, sig));
+        }
+        let existing = secrets
+            .store_snapshot()
+            .keyed_proofs(cap_resource)
+            .map_err(|error| anyhow!("read existing keyed delivery proofs: {error}"))?;
+        let mut seen_parents = BTreeSet::new();
+        for proof in &existing {
+            if proof.resource() != cap_resource || !roots.contains(&proof.root()) {
+                continue;
+            }
+            // Inspect every occurrence of signer in the proof (including later
+            // occurrences where a repeated delegate gained onward authority),
+            // deduplicating identical parent prefixes across proofs so hedged
+            // ML-DSA-44 signing does not emit duplicate proofs for one prefix.
+            for parent in proof
+                .prefixes()
+                .filter(|prefix| prefix.subject() == signer_principal)
+            {
+                if !seen_parents.insert(parent.id()) {
+                    continue;
+                }
+                if let Ok((candidate, sig)) = parent.delegate_checked(
+                    &reader,
+                    signer,
+                    capability,
+                    recipient,
+                    SCHEME_ML_DSA_44,
+                ) {
+                    issued.push((candidate, sig));
+                }
+            }
+        }
+    }
+    drop(reader);
+    if issued.is_empty() {
+        bail!("signer has no keyed delegation authority for the selected secret resource");
+    }
+    let mut ids = BTreeSet::new();
+    for (proof, sig) in issued {
+        if ids.insert(proof.id()) {
+            store
+                .put::<SigningSignature, _>(sig)
+                .map_err(|error| anyhow!("store keyed delivery proof signature: {error}"))?;
+            store
+                .insert_keyed_proof(&proof)
+                .map_err(|error| anyhow!("publish keyed delivery proof: {error}"))?;
         }
     }
     Ok(ids.into_iter().collect())
@@ -976,18 +1521,20 @@ mod tests {
                 )
                 .unwrap();
             let current = store.snapshot().unwrap();
+            let empty = TribleSet::new();
             assert_eq!(
-                recipients(&current, &binding, Epoch::from_unix_seconds(100.0)).unwrap(),
+                recipients(&current, &empty, &binding, Epoch::from_unix_seconds(100.0)).unwrap(),
                 vec![bob.verifying_key()]
             );
             // One immutable evidence view supports different delivery instants;
             // changing evaluation time does not need a new storage observation.
             assert!(
-                recipients(&current, &binding, Epoch::from_unix_seconds(150.0))
+                recipients(&current, &empty, &binding, Epoch::from_unix_seconds(150.0))
                     .unwrap()
                     .is_empty()
             );
-            let audience = recipients(&current, &binding, Epoch::from_unix_seconds(40.0)).unwrap();
+            let audience =
+                recipients(&current, &empty, &binding, Epoch::from_unix_seconds(40.0)).unwrap();
             assert!(audience.contains(&bob.verifying_key()));
             assert!(audience.contains(&carol.verifying_key()));
         }

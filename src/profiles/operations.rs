@@ -265,28 +265,35 @@ impl Storage {
 
     fn add_secret(&self, name: &str, plaintext: &[u8]) -> Result<Id> {
         self.storage.with_authored(|writer, runtime| {
-            // The vault still signs both the version and recipient deliveries
-            // with its envelope key. Never sign these with a retired key.
-            let crate::storage::NodeKey::Legacy(signer) = writer.key() else {
-                bail!(
-                    "keyed Secrets publication is unavailable; use an existing exact version with --version"
-                );
+            let collection = match writer.key() {
+                crate::storage::NodeKey::Legacy(signer) => self.storage.open_secrets_collection(
+                    writer.store(),
+                    signer.verifying_key(),
+                    runtime,
+                    true,
+                )?,
+                crate::storage::NodeKey::Keyed(_) => {
+                    let node = writer.key().id();
+                    let c = self
+                        .storage
+                        .open_secrets_read_as(writer.store(), &node, runtime)?;
+                    writer.preflight_write(c.source(), runtime)?;
+                    c
+                }
             };
-            let collection = self.storage.open_secrets_collection(
-                writer.store(),
-                signer.verifying_key(),
-                runtime,
-                true,
-            )?;
-            crate::secrets::add_raw_to_colony(
-                writer.store(),
-                signer,
+            let id = crate::secrets::add_raw_to_colony_authored(
+                &self.storage,
+                writer,
                 collection,
                 runtime,
                 name,
                 plaintext,
             )
-            .context("seal and publish Profiles credential version")
+            .context("seal and publish Profiles credential version")?;
+            writer
+                .ensure_downstream(collection.source())
+                .context("Profiles credential committed, but ensuring its views failed")?;
+            Ok(id)
         })
     }
 
@@ -1082,10 +1089,7 @@ mod tests {
                 &mut out,
             )
             .unwrap_err();
-        assert!(
-            error.to_string().contains("keyed Secrets publication"),
-            "{error:#}"
-        );
+        assert!(format!("{error:#}").contains("does not admit"), "{error:#}");
         profiles.set(&ProfileEdit::Stream(false), &mut out)?;
         selected.with_authored(|writer, _| {
             let commits = writer.store().snapshot()?.keyed_commits(root)?;

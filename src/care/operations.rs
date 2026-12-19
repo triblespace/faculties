@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::SigningKey;
 use triblespace::core::collection::CollectionHandle;
 use triblespace::core::metadata;
 use triblespace::core::repo::SnapshotSource;
@@ -95,7 +95,7 @@ pub struct Table {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Granted {
     pub subject: Id,
-    pub recipient: VerifyingKey,
+    pub recipient: [u8; 32],
     /// The Secrets vault resources granted, one per kind.
     pub groups: Vec<CollectionHandle>,
     /// Envelopes delivered by the maintenance pass that followed.
@@ -242,14 +242,34 @@ impl Care {
             let group = match existing {
                 Some(group) => group,
                 None => {
-                    let created = resource::create_signer_vault(&holder, GROUP_LABEL, sealed_at)?;
+                    let created = match writer.key() {
+                        crate::storage::NodeKey::Legacy(_) => {
+                            resource::create_signer_vault(&holder, GROUP_LABEL, sealed_at)?
+                        }
+                        crate::storage::NodeKey::Keyed(node) => {
+                            resource::create_keyed_signer_vault(
+                                node.public_key(),
+                                GROUP_LABEL,
+                                sealed_at,
+                            )?
+                        }
+                    };
                     public += created.fragment;
                     created.resource
                 }
             };
+            let seal_owner = match writer.key() {
+                crate::storage::NodeKey::Legacy(_) => {
+                    resource::SealOwner::Legacy(holder.verifying_key())
+                }
+                crate::storage::NodeKey::Keyed(node) => resource::SealOwner::Keyed {
+                    public_key: node.public_key().clone(),
+                    encryption_key: holder.verifying_key(),
+                },
+            };
             let mut observation = None;
-            let sealed = record::seal(
-                &holder,
+            let sealed = record::seal_as(
+                &seal_owner,
                 RECORD_LABEL,
                 sealed_at,
                 Delivery::Vault(group),
@@ -330,7 +350,7 @@ impl Care {
         let targets: Vec<SecretTarget> =
             groups.iter().copied().map(SecretTarget::Resource).collect();
         for target in &targets {
-            secrets.grant(*target, recipient, DeliveryLimits::default(), false)?;
+            secrets.grant_raw(*target, recipient, DeliveryLimits::default(), false)?;
         }
         let envelopes = secrets.maintain_selected(&targets)?;
         Ok(Granted {
@@ -481,14 +501,15 @@ fn exact_id(raw: &str, what: &str) -> Result<Id> {
 }
 
 /// An Ed25519 public key as 64 hex characters.
-fn parse_recipient(raw: &str) -> Result<VerifyingKey> {
-    let bytes = hex::decode(raw.trim())
+fn parse_recipient(raw: &str) -> Result<[u8; 32]> {
+    let trimmed = raw.trim().strip_prefix("blake3:").unwrap_or(raw.trim());
+    let bytes = hex::decode(trimmed)
         .ok()
         .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
     let Some(bytes) = bytes else {
-        bail!("--to must be an Ed25519 public key as 64 hex characters");
+        bail!("--to must be a 64-hex public key or ML-DSA-44 key handle");
     };
-    VerifyingKey::from_bytes(&bytes).context("--to is not a valid Ed25519 public key")
+    Ok(bytes)
 }
 
 fn resolve_subject(

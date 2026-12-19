@@ -552,6 +552,12 @@ impl Storage {
         Ok(opening)
     }
 
+    /// Read-only check that this node has a valid encryption key for X25519
+    /// envelope wrapping (without performing any signing or pile write).
+    pub fn check_envelope_key(&self, key: &NodeKey) -> Result<()> {
+        self.envelope_key_for(key).map(|_| ())
+    }
+
     /// The compatibility path's signer (goal 5924d7ad): the legacy key
     /// itself, or on a switched node the retained `self.ed25519.key`, loaded
     /// and signed with explicitly. A typed-only node has none and refuses.

@@ -407,8 +407,8 @@ impl Faculty for Secrets {
                         ))
                     }
                 };
-                let recipient =
-                    super::cli::parse_recipient(&args.recipient).map_err(invalid_arguments)?;
+                let recipient = super::cli::parse_recipient_bytes(&args.recipient)
+                    .map_err(invalid_arguments)?;
                 let parse_time = |raw: String| {
                     raw.parse()
                         .map_err(|_| invalid_arguments("invalid delivery timestamp"))
@@ -419,7 +419,7 @@ impl Faculty for Secrets {
                 };
                 for id in self
                     .operations
-                    .grant(target, recipient, limits, args.delegate)?
+                    .grant_raw(target, recipient, limits, args.delegate)?
                 {
                     out.line(format!("AUTH blake3:{}", hex::encode(id.raw)))?;
                 }

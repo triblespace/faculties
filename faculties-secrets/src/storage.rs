@@ -23,10 +23,13 @@ use triblespace::core::collection::{
 };
 use triblespace::core::repo::async_store::AsyncBlobStoreAcquire;
 use triblespace::core::repo::SnapshotSource;
-use triblespace::core::repo::{BlobStoreGet, CapabilityProofRead, Store, StoreRead};
+use triblespace::core::repo::{
+    BlobStoreGet, CapabilityProofRead, KeyedProofRead, Store, StoreRead,
+};
+use triblespace::core::signing::Signer;
 use triblespace::macros::{find, pattern};
 
-use super::resource::SecretTarget;
+use super::resource::{SealOwner, SecretTarget};
 use super::{IntervalValue, SecretsLag, SecretsSnapshot};
 
 /// One logical Secrets policy boundary and its ordinary maintained encodings.
@@ -331,7 +334,7 @@ pub fn maintain_recipient_envelopes<S, R>(
 ) -> Result<usize>
 where
     S: Store + CollectionStoreExt,
-    R: BlobStoreGet + CapabilityProofRead,
+    R: BlobStoreGet + CapabilityProofRead + KeyedProofRead,
 {
     maintain_selected_recipient_envelopes(store, signing_key, secrets, collection, holder, &[], now)
 }
@@ -356,7 +359,7 @@ pub fn maintain_selected_recipient_envelopes<S, R>(
 ) -> Result<usize>
 where
     S: Store + CollectionStoreExt,
-    R: BlobStoreGet + CapabilityProofRead,
+    R: BlobStoreGet + CapabilityProofRead + KeyedProofRead,
 {
     let (fragment, count) =
         prepare_recipient_envelopes(secrets, collection, holder, selected, now)?;
@@ -380,7 +383,7 @@ pub fn prepare_recipient_envelopes<R>(
     now: Epoch,
 ) -> Result<(triblespace::core::trible::Fragment, usize)>
 where
-    R: BlobStoreGet + CapabilityProofRead,
+    R: BlobStoreGet + CapabilityProofRead + KeyedProofRead,
 {
     if secrets.collection() != collection.handle() {
         bail!("Secrets snapshot belongs to a different collection");
@@ -411,7 +414,8 @@ where
             {
                 continue;
             }
-            let recipients = super::resource::recipients(secrets.store_snapshot(), &binding, now)?;
+            let recipients =
+                super::resource::recipients(secrets.store_snapshot(), facts, &binding, now)?;
             let envelopes =
                 super::envelope::missing(secrets.store_snapshot(), facts, &binding, recipients)?;
             count += envelopes.recipients.len();
@@ -435,16 +439,41 @@ pub struct ColonyVault {
 /// this collection's own READ policy, so every host that may replicate the
 /// collection is also a delivery recipient of its members.
 ///
-/// Finding is a query over vault entities in the observed collection whose
-/// descriptor carries the colony marker and exactly this policy, never a
-/// lookup of a computed handle. Duplicates are allowed; the smallest handle
-/// wins. An Open READ policy names no finite recipients and is refused.
+/// Works uniformly for both legacy Ed25519 Secrets collections and keyed
+/// ML-DSA-44 Secrets collections. Finding is a query over vault entities in
+/// the observed collection whose descriptor carries the colony marker and
+/// exactly this policy, never a lookup of a computed handle. Duplicates are
+/// allowed; the smallest handle wins. An Open READ policy names no finite
+/// recipients and is refused.
 pub fn colony_vault<R: BlobStoreGet>(
     secrets: &SecretsSnapshot<R>,
     collection: SecretsCollection,
 ) -> Result<ColonyVault> {
     if secrets.collection() != collection.handle() {
         bail!("Secrets snapshot belongs to a different collection");
+    }
+    if let Some(desc) =
+        super::key_binding::read_descriptor(secrets.store_snapshot(), collection.handle())
+    {
+        if super::key_binding::descriptor_has_ml_dsa_44_bindings(&desc) {
+            let policy = super::resource::keyed_colony_policy(
+                secrets.store_snapshot(),
+                collection.handle(),
+            )?;
+            if let Some(resource) = secrets.facts().and_then(|facts| {
+                super::resource::find_keyed_colony_vault(secrets.store_snapshot(), facts, &policy)
+            }) {
+                return Ok(ColonyVault {
+                    resource,
+                    created: None,
+                });
+            }
+            let vault = super::resource::keyed_colony_vault(secrets.store_snapshot(), &policy)?;
+            return Ok(ColonyVault {
+                resource: vault.resource,
+                created: Some(vault.fragment),
+            });
+        }
     }
     let read = collection
         .source
@@ -503,58 +532,141 @@ pub struct ColonyAdd {
 }
 
 /// Seal into the colony vault (creating it in the same commit when absent)
-/// together with the version's own direct(signer) descriptor, publish, then
-/// wrap the new DEK for every recipient the vault admits. The own binding is
-/// the shape adopt leaves on older versions: it keeps a grant naming this one
-/// version possible, and such a grant never widens to the vault.
-///
-/// `observe` reads the collection at the store's current boundary; it is
-/// called once before sealing and once after the commit. A failure after
-/// the commit leaves the version published; `maintain` completes delivery.
-fn seal_into_colony<S, R>(
-    store: &mut S,
-    signing_key: &SigningKey,
+/// together with the version's own descriptor, publish via `publish`, then
+/// wrap the new DEK for every recipient the vault admits. When `keyed_signer`
+/// is supplied, also ensures the author's ML-DSA-44 encryption-key binding is
+/// published in the same commit so peers can wrap to this host.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_into_colony_with<C, R>(
+    ctx: &mut C,
+    holder: &SigningKey,
+    keyed_signer: Option<&Signer>,
     collection: SecretsCollection,
-    mut observe: impl FnMut(&mut S) -> Result<SecretsSnapshot<R>>,
+    mut observe: impl FnMut(&mut C) -> Result<SecretsSnapshot<R>>,
+    mut publish: impl FnMut(&mut C, triblespace::core::trible::Fragment) -> Result<()>,
     now: Epoch,
-    seal: impl FnOnce(super::record::Delivery) -> Result<super::SealedVersion>,
+    seal: impl FnOnce(&SealOwner, super::record::Delivery) -> Result<super::SealedVersion>,
 ) -> Result<ColonyAdd>
 where
-    S: Store + CollectionStoreExt,
-    R: BlobStoreGet + CapabilityProofRead,
+    R: BlobStoreGet + CapabilityProofRead + KeyedProofRead,
 {
-    let vault = colony_vault(&observe(store)?, collection)?;
-    // The shape adopt leaves: an own direct(signer) binding, so one version
-    // can still be granted by itself, plus the colony-vault binding.
-    let sealed = seal(super::record::Delivery::OwnAndVault(vault.resource))?;
+    let before = observe(ctx)?;
+    let vault = colony_vault(&before, collection)?;
+    let binding_fragment = match keyed_signer {
+        Some(signer) => super::key_binding::ensure_binding(
+            before.store_snapshot(),
+            before.facts(),
+            signer,
+            holder.verifying_key(),
+        )?
+        .map(|(_, frag)| frag),
+        None => None,
+    };
+    drop(before);
+    let owner = match keyed_signer {
+        Some(signer) => SealOwner::Keyed {
+            public_key: signer.public_key(),
+            encryption_key: holder.verifying_key(),
+        },
+        None => SealOwner::Legacy(holder.verifying_key()),
+    };
+    // The shape adopt leaves: an own descriptor binding, so one version can
+    // still be granted by itself, plus the colony-vault binding.
+    let sealed = seal(&owner, super::record::Delivery::OwnAndVault(vault.resource))?;
     let secret = sealed.secret;
     let mut fragment = sealed.fragment;
     if let Some(created) = vault.created {
         fragment += created;
     }
-    store
-        .commit(collection.source, signing_key, fragment)
-        .map_err(|error| anyhow!("publish encrypted colony version: {error}"))?;
+    if let Some(binding_frag) = binding_fragment {
+        fragment += binding_frag;
+    }
+    publish(ctx, fragment).context("publish encrypted colony version")?;
     let receipt = CommittedUndelivered {
         secret,
         vault: vault.resource,
     };
-    let observed = observe(store).context(receipt)?;
-    let delivered = maintain_selected_recipient_envelopes(
-        store,
-        signing_key,
+    let observed = observe(ctx).context(receipt)?;
+    let (envelopes, delivered) = prepare_recipient_envelopes(
         &observed,
         collection,
-        signing_key,
+        holder,
         &[SecretTarget::Secret(secret)],
         now,
     )
     .context(receipt)?;
+    drop(observed);
+    if delivered != 0 {
+        publish(ctx, envelopes)
+            .context("publish additive recipient envelopes")
+            .context(receipt)?;
+    }
     Ok(ColonyAdd {
         secret,
         vault: vault.resource,
         delivered,
     })
+}
+
+fn seal_into_colony<S, R>(
+    store: &mut S,
+    signing_key: &SigningKey,
+    collection: SecretsCollection,
+    observe: impl FnMut(&mut S) -> Result<SecretsSnapshot<R>>,
+    now: Epoch,
+    seal: impl FnOnce(super::record::Delivery) -> Result<super::SealedVersion>,
+) -> Result<ColonyAdd>
+where
+    S: Store + CollectionStoreExt,
+    R: BlobStoreGet + CapabilityProofRead + KeyedProofRead,
+{
+    seal_into_colony_with(
+        store,
+        signing_key,
+        None,
+        collection,
+        observe,
+        |store, fragment| {
+            store
+                .commit(collection.source, signing_key, fragment)
+                .map_err(|error| anyhow!("commit colony secret fragment: {error}"))?;
+            Ok(())
+        },
+        now,
+        |_, delivery| seal(delivery),
+    )
+}
+
+/// Publish one raw version into the colony vault with caller-supplied commit
+/// signing (legacy or keyed ML-DSA-44) and deliver it at once.
+#[allow(clippy::too_many_arguments)]
+pub fn add_secret_to_colony_with<C, R>(
+    ctx: &mut C,
+    holder: &SigningKey,
+    keyed_signer: Option<&Signer>,
+    collection: SecretsCollection,
+    observe: impl FnMut(&mut C) -> Result<SecretsSnapshot<R>>,
+    publish: impl FnMut(&mut C, triblespace::core::trible::Fragment) -> Result<()>,
+    name: &str,
+    plaintext: &[u8],
+    created_at: IntervalValue,
+    now: Epoch,
+) -> Result<ColonyAdd>
+where
+    R: BlobStoreGet + CapabilityProofRead + KeyedProofRead,
+{
+    seal_into_colony_with(
+        ctx,
+        holder,
+        keyed_signer,
+        collection,
+        observe,
+        publish,
+        now,
+        |owner, delivery| {
+            super::resource::seal_version_as(owner, name, plaintext, created_at, delivery)
+        },
+    )
 }
 
 /// Publish one raw version into the colony vault and deliver it at once.
@@ -571,11 +683,41 @@ pub fn add_secret_to_colony<S, R>(
 ) -> Result<ColonyAdd>
 where
     S: Store + CollectionStoreExt,
-    R: BlobStoreGet + CapabilityProofRead,
+    R: BlobStoreGet + CapabilityProofRead + KeyedProofRead,
 {
     seal_into_colony(store, signing_key, collection, observe, now, |delivery| {
         super::resource::seal_version(signing_key, name, plaintext, created_at, delivery)
     })
+}
+
+/// Publish one structured item into the colony vault with caller-supplied
+/// commit signing (legacy or keyed ML-DSA-44) and deliver it at once.
+#[allow(clippy::too_many_arguments)]
+pub fn add_item_to_colony_with<C, R>(
+    ctx: &mut C,
+    holder: &SigningKey,
+    keyed_signer: Option<&Signer>,
+    collection: SecretsCollection,
+    observe: impl FnMut(&mut C) -> Result<SecretsSnapshot<R>>,
+    publish: impl FnMut(&mut C, triblespace::core::trible::Fragment) -> Result<()>,
+    public_label: &str,
+    input: super::item::ItemInput<'_>,
+    created_at: IntervalValue,
+    now: Epoch,
+) -> Result<ColonyAdd>
+where
+    R: BlobStoreGet + CapabilityProofRead + KeyedProofRead,
+{
+    seal_into_colony_with(
+        ctx,
+        holder,
+        keyed_signer,
+        collection,
+        observe,
+        publish,
+        now,
+        |owner, delivery| super::item::prepare_as(owner, public_label, input, created_at, delivery),
+    )
 }
 
 /// Publish one structured item into the colony vault and deliver it at once.
@@ -592,7 +734,7 @@ pub fn add_item_to_colony<S, R>(
 ) -> Result<ColonyAdd>
 where
     S: Store + CollectionStoreExt,
-    R: BlobStoreGet + CapabilityProofRead,
+    R: BlobStoreGet + CapabilityProofRead + KeyedProofRead,
 {
     seal_into_colony(store, signing_key, collection, observe, now, |delivery| {
         super::item::prepare(signing_key, public_label, input, created_at, delivery)
@@ -633,12 +775,16 @@ pub struct Fulfilment {
 /// missing required value, a request naming another workspace than
 /// `workspace` (the selected one), and fields other than `expected_fields` (the
 /// field ids the form showed, in order). No value is echoed in any error.
+/// Save one request into the colony vault using caller-supplied commit signing
+/// (legacy or keyed ML-DSA-44).
 #[allow(clippy::too_many_arguments)]
-pub fn fulfil_request_in_colony<S, R>(
-    store: &mut S,
-    signing_key: &SigningKey,
+pub fn fulfil_request_in_colony_with<C, R>(
+    ctx: &mut C,
+    holder: &SigningKey,
+    keyed_signer: Option<&Signer>,
     collection: SecretsCollection,
-    mut observe: impl FnMut(&mut S) -> Result<SecretsSnapshot<R>>,
+    mut observe: impl FnMut(&mut C) -> Result<SecretsSnapshot<R>>,
+    publish: impl FnMut(&mut C, triblespace::core::trible::Fragment) -> Result<()>,
     request: triblespace::core::id::Id,
     workspace: Option<triblespace::core::id::Id>,
     expected_fields: &[triblespace::core::id::Id],
@@ -649,10 +795,9 @@ pub fn fulfil_request_in_colony<S, R>(
     now: Epoch,
 ) -> Result<Fulfilment>
 where
-    S: Store + CollectionStoreExt,
-    R: BlobStoreGet + CapabilityProofRead,
+    R: BlobStoreGet + CapabilityProofRead + KeyedProofRead,
 {
-    let view = observe(store)?;
+    let view = observe(ctx)?;
     if !view.lag().is_current() {
         bail!(
             "the Secrets view lags its source ({}); retry once it is current",
@@ -683,17 +828,68 @@ where
         &mut names,
     )?;
     drop(view);
-    let added = seal_into_colony(store, signing_key, collection, observe, now, |delivery| {
-        let mut sealed =
-            super::item::prepare_laid_out(signing_key, &label, &laid, created_at, delivery)?;
-        sealed.fragment += super::request::fulfils_fragment(sealed.secret, request, by);
-        Ok(sealed)
-    })?;
+    let added = seal_into_colony_with(
+        ctx,
+        holder,
+        keyed_signer,
+        collection,
+        observe,
+        publish,
+        now,
+        |owner, delivery| {
+            let mut sealed =
+                super::item::prepare_laid_out_as(owner, &label, &laid, created_at, delivery)?;
+            sealed.fragment += super::request::fulfils_fragment(sealed.secret, request, by);
+            Ok(sealed)
+        },
+    )?;
     Ok(Fulfilment {
         items: vec![added.secret],
         reused: false,
         delivered: added.delivered,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn fulfil_request_in_colony<S, R>(
+    store: &mut S,
+    signing_key: &SigningKey,
+    collection: SecretsCollection,
+    observe: impl FnMut(&mut S) -> Result<SecretsSnapshot<R>>,
+    request: triblespace::core::id::Id,
+    workspace: Option<triblespace::core::id::Id>,
+    expected_fields: &[triblespace::core::id::Id],
+    values: &[super::request::ProvidedValue<'_>],
+    added: &[super::request::AddedField<'_>],
+    by: Option<triblespace::core::id::Id>,
+    created_at: IntervalValue,
+    now: Epoch,
+) -> Result<Fulfilment>
+where
+    S: Store + CollectionStoreExt,
+    R: BlobStoreGet + CapabilityProofRead + KeyedProofRead,
+{
+    fulfil_request_in_colony_with(
+        store,
+        signing_key,
+        None,
+        collection,
+        observe,
+        |store, fragment| {
+            store
+                .commit(collection.source, signing_key, fragment)
+                .map_err(|error| anyhow!("commit request fulfilment: {error}"))?;
+            Ok(())
+        },
+        request,
+        workspace,
+        expected_fields,
+        values,
+        added,
+        by,
+        created_at,
+        now,
+    )
 }
 
 /// Save one request as a user-protected structured item (no node wrap, no
@@ -898,25 +1094,42 @@ pub struct AdoptionSkip {
 /// the vault. A second run adopts nothing, because the holder's colony
 /// binding is then present. Plaintext is never returned, but bodies are
 /// decrypted internally to authenticate each recovered key.
-pub fn adopt_into_colony<S, R>(
-    store: &mut S,
-    signing_key: &SigningKey,
+/// Bind existing versions to the colony vault with caller-supplied commit
+/// signing (legacy or keyed ML-DSA-44). On a keyed Secrets collection,
+/// versions bound to a retired legacy colony vault are also eligible for
+/// additive binding to the keyed colony vault while non-colony vaults (e.g.
+/// Care) remain untouched.
+#[allow(clippy::too_many_arguments)]
+pub fn adopt_into_colony_with<C, R>(
+    ctx: &mut C,
+    holder: &SigningKey,
+    keyed_signer: Option<&Signer>,
     collection: SecretsCollection,
-    mut observe: impl FnMut(&mut S) -> Result<SecretsSnapshot<R>>,
+    mut observe: impl FnMut(&mut C) -> Result<SecretsSnapshot<R>>,
+    mut publish: impl FnMut(&mut C, triblespace::core::trible::Fragment) -> Result<()>,
     now: Epoch,
     commit: bool,
 ) -> Result<ColonyAdoption>
 where
-    S: Store + CollectionStoreExt,
-    R: BlobStoreGet + CapabilityProofRead,
+    R: BlobStoreGet + CapabilityProofRead + KeyedProofRead,
 {
     use triblespace::core::capability::policy::resource_handle;
     use triblespace::core::id::{ExclusiveId, Id};
     use triblespace::core::metadata;
     use triblespace::macros::{entity, exists};
 
-    let observed = observe(store)?;
+    let observed = observe(ctx)?;
     let vault = colony_vault(&observed, collection)?;
+    let binding_fragment = match keyed_signer {
+        Some(signer) => super::key_binding::ensure_binding(
+            observed.store_snapshot(),
+            observed.facts(),
+            signer,
+            holder.verifying_key(),
+        )?
+        .map(|(_, frag)| frag),
+        None => None,
+    };
     let mut report = ColonyAdoption {
         vault: vault.resource,
         vault_created: vault.created.is_some(),
@@ -942,7 +1155,7 @@ where
             ) {
                 continue;
             }
-            let bindings = super::envelope::recover_all(reader, facts, secret, signing_key)?;
+            let bindings = super::envelope::recover_all(reader, facts, secret, holder)?;
             if bindings.is_empty() {
                 continue;
             }
@@ -952,8 +1165,21 @@ where
             let mut in_vault = false;
             let mut unknown = None;
             for binding in &bindings {
+                if binding.resource == vault.resource {
+                    in_vault = true;
+                    continue;
+                }
                 match super::resource::vault_status(reader, binding.resource) {
-                    Ok(true) => in_vault = true,
+                    Ok(true) => {
+                        let retired_colony = keyed_signer.is_some()
+                            && super::resource::is_colony_vault_descriptor(
+                                reader,
+                                binding.resource,
+                            );
+                        if !retired_colony {
+                            in_vault = true;
+                        }
+                    }
                     Ok(false) => {}
                     Err(error) => {
                         unknown.get_or_insert(format!(
@@ -987,7 +1213,7 @@ where
                         resource: vault.resource,
                         dek: binding.dek,
                     },
-                    signing_key.verifying_key().to_bytes(),
+                    holder.verifying_key().to_bytes(),
                 )?;
                 let name = if is_structured {
                     super::item::rows(facts)
@@ -1019,10 +1245,14 @@ where
         if let Some(created) = vault.created {
             fragment += created;
         }
-        store
-            .commit(collection.source, signing_key, fragment)
-            .map_err(|error| anyhow!("publish colony adoption: {error}"))?;
+        if let Some(binding_frag) = binding_fragment {
+            fragment += binding_frag;
+        }
+        publish(ctx, fragment).context("publish colony adoption")?;
     } else {
+        if let Some(binding_frag) = binding_fragment {
+            publish(ctx, binding_frag).context("publish encryption-key binding")?;
+        }
         report.vault_created = false;
     }
     report.committed = !report.adopted.is_empty();
@@ -1041,23 +1271,61 @@ where
     } else {
         format!("colony delivery did not complete; run `secrets maintain --resource {vault_hex}`")
     };
-    let observed = observe(store).context(pending.clone())?;
-    report.delivered = maintain_selected_recipient_envelopes(
-        store,
-        signing_key,
+    let observed = observe(ctx).context(pending.clone())?;
+    let (envelopes, delivered) = prepare_recipient_envelopes(
         &observed,
         collection,
-        signing_key,
+        holder,
         &[SecretTarget::Resource(vault.resource)],
         now,
     )
-    .context(pending)?;
+    .context(pending.clone())?;
+    drop(observed);
+    if delivered != 0 {
+        publish(ctx, envelopes)
+            .context("publish additive recipient envelopes")
+            .context(pending)?;
+    }
+    report.delivered = delivered;
     Ok(report)
+}
+
+pub fn adopt_into_colony<S, R>(
+    store: &mut S,
+    signing_key: &SigningKey,
+    collection: SecretsCollection,
+    observe: impl FnMut(&mut S) -> Result<SecretsSnapshot<R>>,
+    now: Epoch,
+    commit: bool,
+) -> Result<ColonyAdoption>
+where
+    S: Store + CollectionStoreExt,
+    R: BlobStoreGet + CapabilityProofRead + KeyedProofRead,
+{
+    adopt_into_colony_with(
+        store,
+        signing_key,
+        None,
+        collection,
+        observe,
+        |store, fragment| {
+            store
+                .commit(collection.source, signing_key, fragment)
+                .map_err(|error| anyhow!("commit colony adoption fragment: {error}"))?;
+            Ok(())
+        },
+        now,
+        commit,
+    )
 }
 
 #[cfg(test)]
 #[path = "vault_tests.rs"]
 mod vault_tests;
+
+#[cfg(test)]
+#[path = "keyed_tests.rs"]
+mod keyed_tests;
 
 #[cfg(test)]
 mod tests {

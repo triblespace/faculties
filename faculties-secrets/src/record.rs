@@ -58,13 +58,30 @@ pub fn seal(
     delivery: Delivery,
     build: impl FnOnce(&mut ItemSealer<'_>) -> Result<TribleSet>,
 ) -> Result<SealedVersion> {
+    seal_as(
+        &crate::resource::SealOwner::Legacy(signer.verifying_key()),
+        public_label,
+        created_at,
+        delivery,
+        build,
+    )
+}
+
+/// [`seal`] for either a legacy Ed25519 or keyed ML-DSA-44 resource owner.
+pub fn seal_as(
+    owner: &crate::resource::SealOwner,
+    public_label: &str,
+    created_at: IntervalValue,
+    delivery: Delivery,
+    build: impl FnOnce(&mut ItemSealer<'_>) -> Result<TribleSet>,
+) -> Result<SealedVersion> {
     validate_name("public record label", public_label)?;
     point_value("record creation time", created_at)?;
     let key = ItemKey::generate(genid().id);
     let mut sealer = ItemSealer::new(&key);
     let facts = build(&mut sealer)?;
     let bundle = sealer.finish_facts(facts)?;
-    crate::resource::seal_structured(signer, public_label, key, bundle, created_at, delivery)
+    crate::resource::seal_structured_as(owner, public_label, key, bundle, created_at, delivery)
 }
 
 /// A decrypted relation plus its held key, fixed reader and the resource it

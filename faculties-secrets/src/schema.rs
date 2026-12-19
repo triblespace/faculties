@@ -62,6 +62,19 @@ pub const COLONY_VAULT: Id = id_hex!("769702E076F1F74C0FA2659FA433CCB8");
 /// Bound recipient-envelope format. Minted with `trible genid` on 2026-09-14.
 pub const BOUND_ENVELOPE_MAGIC: [u8; 16] = id_hex!("0AFF57FBB4533A0E74171F2B7893BDC9").raw();
 
+/// Domain separator for subject-signed encryption-key bindings (ML-DSA-44 signature
+/// over `KEY_BINDING_DOMAIN_MAGIC || payload_handle.raw`).
+/// Minted with `trible genid` on 2026-12-19: `52370598B53FCEAF804FB64357B6D32D`.
+pub const KEY_BINDING_DOMAIN_MAGIC: [u8; 16] = id_hex!("52370598B53FCEAF804FB64357B6D32D").raw();
+
+/// Signed payload entity kind declaring one ML-DSA-44 subject's recipient encryption key.
+/// Minted with `trible genid` on 2026-12-19: `B3FB5311CBC026A4779BD489B6620146`.
+pub const KIND_ENCRYPTION_KEY_BINDING: Id = id_hex!("B3FB5311CBC026A4779BD489B6620146");
+
+/// Collection-fact attestation entity carrying a subject-signed encryption-key binding.
+/// Minted with `trible genid` on 2026-12-19: `500679308A229B5E6464382E69859D30`.
+pub const KIND_KEY_BINDING_ATTESTATION: Id = id_hex!("500679308A229B5E6464382E69859D30");
+
 // Structured item markers/roles minted with installed `trible genid`, 2026-10-17.
 pub const KIND_ITEM: Id = id_hex!("BA875912DAD2AF6779DC00175D2942AF");
 pub const KIND_ITEM_VERSION: Id = id_hex!("103651E249CC495CE716A26C3689B26D");
@@ -155,6 +168,23 @@ attributes! {
     /// Latest delivery instant, exclusive. Minted 2026-09-14.
     "17757D913DFEE244444735ED933953CE" as pub delivery_expires_at:
         inlineencodings::NsTAIInterval;
+
+    // Subject-signed encryption-key bindings: anchors minted with `trible genid`, 2026-12-19.
+    /// The ML-DSA-44 signing principal whose recipient encryption key is bound.
+    "A291EFA76714A473AFB87864D014A942" as pub key_binding_subject:
+        inlineencodings::Handle<triblespace::core::signing::SigningPublicKey>;
+    /// The canonical, non-weak Ed25519 public key whose X25519 key receives DEK envelopes.
+    "C9E042868EEC87C5AC5BFD6DC7385886" as pub key_binding_recipient:
+        inlineencodings::ED25519PublicKey;
+    /// Prior signed encryption-key binding payload handle superseded by this binding.
+    "7575BFCE4C548DF3B86B9C34BB526065" as pub key_binding_supersedes:
+        inlineencodings::Handle<blobencodings::SimpleArchive>;
+    /// Canonical SimpleArchive payload blob carrying the signed encryption-key binding.
+    "3E08887018030BCE400342A3230FEE12" as pub key_binding_payload:
+        inlineencodings::Handle<blobencodings::SimpleArchive>;
+    /// Detached ML-DSA-44 signature over `KEY_BINDING_DOMAIN_MAGIC || payload.raw`.
+    "F0A126A7232301AAA54CFB22F1442AA7" as pub key_binding_signature:
+        inlineencodings::Handle<triblespace::core::signing::SigningSignature>;
 }
 
 #[cfg(test)]

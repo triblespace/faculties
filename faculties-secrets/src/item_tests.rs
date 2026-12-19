@@ -183,8 +183,8 @@ fn totp_binds_exact_field_child_and_tolerates_open_world_relations() {
     private += entity! { field_text: detached, metadata::tag: unknown_role };
     let bundle = sealer.finish_facts(private.into_facts()).unwrap();
     let body = bundle.root();
-    let sealed = resource::seal_item_bundle(
-        &signer,
+    let sealed = resource::seal_item_bundle_as(
+        &resource::SealOwner::Legacy(signer.verifying_key()),
         "synthetic TOTP",
         key,
         bundle,
@@ -410,8 +410,8 @@ fn missing_selected_child_fails_locally_and_unknown_repeated_opaque_facts_remain
     field_text*: [first, second], metadata::tag: unknown };
     let bundle = sealer.finish_facts(private.into_facts()).unwrap();
     let body = bundle.root();
-    let sealed = resource::seal_item_bundle(
-        &signer,
+    let sealed = resource::seal_item_bundle_as(
+        &resource::SealOwner::Legacy(signer.verifying_key()),
         "public opaque",
         key,
         bundle,
@@ -584,8 +584,8 @@ fn valid_competing_bodies_are_disclosed_and_missing_or_foreign_resources_do_not_
         .finish_facts(entity! { metadata::tag: KIND_ITEM }.into_facts())
         .unwrap();
     let competing_body = bundle.root();
-    let mut competing = resource::seal_item_bundle(
-        &attacker,
+    let mut competing = resource::seal_item_bundle_as(
+        &resource::SealOwner::Legacy(attacker.verifying_key()),
         "public competing",
         competing_key,
         bundle,
