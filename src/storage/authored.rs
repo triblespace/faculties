@@ -91,6 +91,13 @@ impl KeyedNode {
         self.place
     }
 
+    pub fn id(&self) -> NodeId {
+        NodeId::Keyed {
+            public: self.public.clone(),
+            place: self.place,
+        }
+    }
+
     pub(crate) fn signer(&self) -> &Signer {
         &self.signer
     }

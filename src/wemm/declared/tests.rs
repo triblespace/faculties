@@ -105,8 +105,24 @@ impl Binder for TestBinder {
     fn bind(
         &mut self,
         identity: WemmIdentity,
-        _snapshot: &impl StoreRead,
+        _snapshot: &(impl StoreRead + triblespace::core::repo::KeyedProofRead),
         _node: &crate::storage::NodeId,
+    ) -> Result<WemmIdentity> {
+        self.log.lock().unwrap().binds.push(identity);
+        std::thread::sleep(self.bind_takes);
+        anyhow::ensure!(
+            !self.unbindable.contains(&identity.model_root),
+            "WEMM_ROOT {:X} is not stated by the model collection",
+            identity.model_root
+        );
+        Ok(identity)
+    }
+
+    fn bind_legacy(
+        &mut self,
+        identity: WemmIdentity,
+        _snapshot: &impl StoreRead,
+        _subject: ed25519_dalek::VerifyingKey,
     ) -> Result<WemmIdentity> {
         self.log.lock().unwrap().binds.push(identity);
         std::thread::sleep(self.bind_takes);
@@ -1978,8 +1994,18 @@ fn keyed_wemm_derive_replicates_to_cold_second_holder_and_rejects_unadmitted_pro
         fn bind(
             &mut self,
             identity: WemmIdentity,
-            _snapshot: &impl StoreRead,
+            _snapshot: &(impl StoreRead + triblespace::core::repo::KeyedProofRead),
             _node: &crate::storage::NodeId,
+        ) -> Result<WemmIdentity> {
+            self.log.lock().unwrap().binds.push(identity);
+            Ok(identity)
+        }
+
+        fn bind_legacy(
+            &mut self,
+            identity: WemmIdentity,
+            _snapshot: &impl StoreRead,
+            _subject: ed25519_dalek::VerifyingKey,
         ) -> Result<WemmIdentity> {
             self.log.lock().unwrap().binds.push(identity);
             Ok(identity)

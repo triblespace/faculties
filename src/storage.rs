@@ -854,6 +854,20 @@ impl Storage {
         crate::collection_names::open_workspace_read_as(snapshot, node, handle)
     }
 
+    #[cfg(feature = "wemm")]
+    pub(crate) fn read_selected_legacy_in<S: StoreRead>(
+        &self,
+        snapshot: &S,
+        subject: VerifyingKey,
+        scope: Id,
+        handle: CollectionHandle,
+    ) -> Result<Collection<SimpleArchive>> {
+        if self.collection_routes().is_none() {
+            crate::collection_names::open_exact_in(snapshot, scope, handle)?;
+        }
+        crate::collection_names::open_workspace_read_in(snapshot, subject, handle)
+    }
+
     /// Open the exact selected root for a native read using frozen admission
     /// evidence. CLI behavior remains the existing configured/default opener.
     pub fn open_collection_read<S>(

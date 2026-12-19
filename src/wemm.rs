@@ -888,7 +888,7 @@ impl Session {
     /// holds the storage session for this pass or query.
     fn bind_identity_from_snapshot(
         storage: &crate::storage::Storage,
-        snapshot: &impl StoreRead,
+        snapshot: &(impl StoreRead + triblespace::core::repo::KeyedProofRead),
         node: &crate::storage::NodeId,
         identity: WemmIdentity,
         residence: WeightResidence,
@@ -906,6 +906,33 @@ impl Session {
                     handle,
                     root,
                     crate::model_storage::models_in_snapshot(storage, snapshot, node, handle)?,
+                )
+            },
+        )
+    }
+
+    fn bind_identity_from_legacy_snapshot(
+        storage: &crate::storage::Storage,
+        snapshot: &impl StoreRead,
+        subject: ed25519_dalek::VerifyingKey,
+        identity: WemmIdentity,
+        residence: WeightResidence,
+        copy_min_free: u64,
+    ) -> Result<Self> {
+        let request = Self::identity_request(identity, residence, copy_min_free)?;
+        let pile = storage.path().to_path_buf();
+        Self::bind_resolving(
+            &pile,
+            request,
+            &CopyHost::this_host(),
+            |path, handle, root| {
+                resolve_snapshot(
+                    path,
+                    handle,
+                    root,
+                    crate::model_storage::models_in_legacy_snapshot(
+                        storage, snapshot, subject, handle,
+                    )?,
                 )
             },
         )

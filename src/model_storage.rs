@@ -72,7 +72,9 @@ pub(crate) fn models_in(
     feature = "discord-hearing",
     feature = "wemm"
 ))]
-pub(crate) fn models_in_snapshot<S: triblespace::core::repo::StoreRead>(
+pub(crate) fn models_in_snapshot<
+    S: triblespace::core::repo::StoreRead + triblespace::core::repo::KeyedProofRead,
+>(
     storage: &crate::storage::Storage,
     snapshot: &S,
     node: &crate::storage::NodeId,
@@ -80,6 +82,24 @@ pub(crate) fn models_in_snapshot<S: triblespace::core::repo::StoreRead>(
 ) -> Result<mary::model_collection::ModelSnapshot<S>> {
     use crate::schemas::models::COLLECTION_SCOPE_ID;
     let collection = storage.read_selected_in(snapshot, node, COLLECTION_SCOPE_ID, handle)?;
+    mary::model_collection::snapshot_model_collection_for(snapshot, collection).with_context(|| {
+        format!(
+            "freeze the model collection in {}",
+            storage.path().display()
+        )
+    })
+}
+
+#[cfg(feature = "wemm")]
+pub(crate) fn models_in_legacy_snapshot<S: triblespace::core::repo::StoreRead>(
+    storage: &crate::storage::Storage,
+    snapshot: &S,
+    subject: ed25519_dalek::VerifyingKey,
+    handle: triblespace::core::collection::CollectionHandle,
+) -> Result<mary::model_collection::ModelSnapshot<S>> {
+    use crate::schemas::models::COLLECTION_SCOPE_ID;
+    let collection =
+        storage.read_selected_legacy_in(snapshot, subject, COLLECTION_SCOPE_ID, handle)?;
     mary::model_collection::snapshot_model_collection_for(snapshot, collection).with_context(|| {
         format!(
             "freeze the model collection in {}",

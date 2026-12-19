@@ -318,8 +318,16 @@ pub trait Binder: Send {
     fn bind(
         &mut self,
         identity: WemmIdentity,
-        snapshot: &impl StoreRead,
+        snapshot: &(impl StoreRead + triblespace::core::repo::KeyedProofRead),
         node: &crate::storage::NodeId,
+    ) -> Result<Self::Model>;
+    /// Legacy `Mappings::maintain` entry point, where the generic store
+    /// snapshot only guarantees [`StoreRead`] and the author is Ed25519.
+    fn bind_legacy(
+        &mut self,
+        identity: WemmIdentity,
+        snapshot: &impl StoreRead,
+        subject: ed25519_dalek::VerifyingKey,
     ) -> Result<Self::Model>;
     /// Whether whatever a bind registers stays until the process exits, so
     /// that this process must never bind a second model: true for weights
@@ -418,7 +426,7 @@ impl Binder for SessionBinder {
     fn bind(
         &mut self,
         identity: WemmIdentity,
-        snapshot: &impl StoreRead,
+        snapshot: &(impl StoreRead + triblespace::core::repo::KeyedProofRead),
         node: &crate::storage::NodeId,
     ) -> Result<Arc<Session>> {
         let session = match &self.storage {
@@ -426,6 +434,29 @@ impl Binder for SessionBinder {
                 storage,
                 snapshot,
                 node,
+                identity,
+                self.residence,
+                self.copy_min_free,
+            )?,
+            None => {
+                Session::bind_identity(&self.pile, identity, self.residence, self.copy_min_free)?
+            }
+        };
+        session.start_probe_from_env()?;
+        Ok(Arc::new(session))
+    }
+
+    fn bind_legacy(
+        &mut self,
+        identity: WemmIdentity,
+        snapshot: &impl StoreRead,
+        subject: ed25519_dalek::VerifyingKey,
+    ) -> Result<Arc<Session>> {
+        let session = match &self.storage {
+            Some(storage) => Session::bind_identity_from_legacy_snapshot(
+                storage,
+                snapshot,
+                subject,
                 identity,
                 self.residence,
                 self.copy_min_free,
@@ -632,8 +663,7 @@ impl<B: Binder> Registration<B> {
         &self,
         state: &mut State<B>,
         identity: WemmIdentity,
-        snapshot: &impl StoreRead,
-        node: &crate::storage::NodeId,
+        bind: impl FnOnce(&mut B) -> Result<B::Model>,
     ) -> Option<usize> {
         if let Some(slot) = state.bound.iter().position(|b| b.identity == identity) {
             return Some(slot);
@@ -723,7 +753,7 @@ impl<B: Binder> Registration<B> {
             // reach this release for another model.
             drop(released);
         }
-        match state.binder.bind(identity, snapshot, node) {
+        match bind(&mut state.binder) {
             Ok(model) => {
                 state.first_bound.get_or_insert(identity);
                 state.binds += 1;
@@ -773,8 +803,9 @@ impl<B: Binder> Registration<B> {
             |identity, input, snapshot| {
                 let model = {
                     let mut state = self.state();
-                    let Some(slot) = self.ensure_bound(&mut state, identity, snapshot, &node)
-                    else {
+                    let Some(slot) = self.ensure_bound(&mut state, identity, |binder| {
+                        binder.bind(identity, snapshot, &node)
+                    }) else {
                         return Ok(None);
                     };
                     state.bound[slot].model.clone()
@@ -829,7 +860,10 @@ impl<B: Binder> crate::maintenance::NodeMappings for Registration<B> {
         if let Err(error) = admitted {
             return Box::pin(async move { Err(error) });
         }
-        self.maintain_as(store, snapshot, index, node, &node.id())
+        let node_id = node.id();
+        self.maintain_as(store, snapshot, index, node, |binder, identity| {
+            binder.bind(identity, snapshot, &node_id)
+        })
     }
 }
 
@@ -849,7 +883,7 @@ impl<B: Binder> Registration<B> {
         snapshot: &S::Snapshot,
         handle: CollectionHandle,
         signer: &'a impl Backfill<S>,
-        node: &crate::storage::NodeId,
+        bind: impl FnOnce(&mut B, WemmIdentity) -> Result<B::Model>,
     ) -> Maintenance<'a, S>
     where
         S: Store + AsyncBlobStoreAcquire + Send,
@@ -865,7 +899,7 @@ impl<B: Binder> Registration<B> {
             let mut state = self.state();
             match Self::found(&state, handle) {
                 Some((identity, (_, source, Some(backlog)))) if backlog > 0 => self
-                    .ensure_bound(&mut state, identity, snapshot, node)
+                    .ensure_bound(&mut state, identity, |binder| bind(binder, identity))
                     .map(|slot| {
                         state.bound[slot].served = state.passes;
                         (
@@ -1044,13 +1078,9 @@ impl<B: Binder> Mappings for Registration<B> {
     where
         S: Store + AsyncBlobStoreAcquire + Send,
     {
-        self.maintain_as(
-            pile,
-            snapshot,
-            handle,
-            signer,
-            &crate::storage::NodeId::Legacy(signer.verifying_key()),
-        )
+        self.maintain_as(pile, snapshot, handle, signer, |binder, identity| {
+            binder.bind_legacy(identity, snapshot, signer.verifying_key())
+        })
     }
 
     /// The next attempt of every failed model that still has work, also one
