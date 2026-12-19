@@ -24,6 +24,7 @@ pub mod delivery;
 mod delivery_tests;
 pub mod http;
 pub mod input;
+pub mod notifications;
 pub mod object;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -342,12 +343,15 @@ enum State {
 }
 
 /// One protocol session. Only tools are advertised; there are no server-side
-/// requests, subscriptions, task execution, or tool-list change notifications.
+/// requests, subscriptions, or task execution. When `tools_list_changed` is
+/// opted in by an HTTP transport carrying a live notification hub, `initialize`
+/// advertises `capabilities.tools.listChanged = true`.
 pub struct Server<'a> {
     faculties: Vec<&'a dyn Faculty>,
     tools: Vec<RegisteredTool>,
     limits: Limits,
     state: State,
+    tools_list_changed: bool,
 }
 
 impl<'a> Server<'a> {
@@ -382,7 +386,16 @@ impl<'a> Server<'a> {
             tools,
             limits,
             state: State::New,
+            tools_list_changed: false,
         })
+    }
+
+    /// Advertise `capabilities.tools.listChanged = true` on `initialize`.
+    /// Only enable on transports that actually push
+    /// `notifications/tools/list_changed` to subscribed sessions.
+    pub fn with_tools_list_changed(mut self, enabled: bool) -> Self {
+        self.tools_list_changed = enabled;
+        self
     }
 
     /// Dispatch one complete JSON-RPC message. HTTP may include JSON whitespace;
@@ -530,8 +543,13 @@ impl<'a> Server<'a> {
         // If the client's version is unsupported, MCP negotiation returns a
         // supported version; the client decides whether it can continue.
         self.state = State::AwaitingInitialized;
+        let tools_cap = if self.tools_list_changed {
+            "{\"listChanged\":true}"
+        } else {
+            "{}"
+        };
         Ok(format!(
-            "{{\"protocolVersion\":{},\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"faculties\",\"version\":{}}}}}",
+            "{{\"protocolVersion\":{},\"capabilities\":{{\"tools\":{tools_cap}}},\"serverInfo\":{{\"name\":\"faculties\",\"version\":{}}}}}",
             quote(PROTOCOL_VERSION), quote(crate::GIT_VERSION)
         ))
     }

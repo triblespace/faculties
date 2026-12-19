@@ -21,6 +21,11 @@ const MAX_PENDING_CALLS: usize = 16;
 
 pub(super) enum Inbox {
     Request(Work),
+    OpenNotifications {
+        session: String,
+        principal: Principal,
+        reply: oneshot::Sender<Response>,
+    },
     Ready(u64, Result<Bytes>, ReadSlot),
     PendingReady(u64, Result<()>),
     Stopping,
@@ -249,6 +254,14 @@ impl<'a> Inputs<'a> {
                 self.stopping = true;
                 self.cancel();
                 self.cancel_all_pending();
+            }
+            Inbox::OpenNotifications {
+                session,
+                principal,
+                reply,
+            } => {
+                let response = worker.open_notifications(&session, principal);
+                let _ = reply.send(response);
             }
             Inbox::Ready(serial, bytes, _slot) => {
                 if self.waiting.as_ref().is_some_and(|w| w.serial == serial) {
