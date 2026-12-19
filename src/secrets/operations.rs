@@ -279,7 +279,8 @@ impl Secrets {
 
     /// Encrypt resident bytes once into the colony vault, returning the exact
     /// newly authored version. Every host the collection's READ policy admits
-    /// receives an envelope right after the commit, with no grant.
+    /// (and on a keyed collection, whose signed encryption-key binding resolves
+    /// completely) receives an envelope right after the commit, with no grant.
     pub fn add(&self, name: &str, plaintext: &[u8]) -> Result<Id> {
         self.storage.with_authored(|writer, runtime| {
             let collection = self.write_collection(writer, runtime)?;

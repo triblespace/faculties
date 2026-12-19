@@ -84,7 +84,8 @@ enum Command {
     /// same groups reach that key at the next delivery maintenance.
     Grant {
         subject: String,
-        /// Recipient Ed25519 public key, 64 hex characters.
+        /// Recipient key, 64 hex characters (Ed25519 public key on legacy
+        /// nodes, or ML-DSA-44 public-key handle on keyed nodes).
         #[arg(long)]
         to: String,
         /// Only this kind's group.

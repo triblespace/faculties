@@ -707,3 +707,209 @@ fn planted_widening_vault_rejected_and_historical_colony_adopts_while_care_stays
     assert!(second.adopted.is_empty());
     assert_eq!(second.delivered, 0);
 }
+
+#[test]
+fn keyed_delivery_withholds_on_unavailable_rotation_and_delivers_once_blobs_arrive() {
+    use std::collections::BTreeSet;
+    use triblespace::core::blob::TryFromBlob;
+    use triblespace::core::capability::CapabilityResource;
+    use triblespace::core::inline::{encodings::hash::Handle, Inline};
+    use triblespace::core::repo::{BlobStoreGet, CapabilityProofRead, KeyedProofRead};
+    use triblespace::core::signing::SigningSignature;
+
+    #[derive(Debug)]
+    struct PartialGetError(String);
+    impl std::fmt::Display for PartialGetError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+    impl std::error::Error for PartialGetError {}
+
+    struct PartialReader<R> {
+        inner: R,
+        hidden: BTreeSet<[u8; 32]>,
+    }
+    impl<R: BlobStoreGet> BlobStoreGet for PartialReader<R> {
+        type GetError<E: std::error::Error + Send + Sync + 'static> = PartialGetError;
+        fn get<T, S>(
+            &self,
+            handle: Inline<Handle<S>>,
+        ) -> std::result::Result<T, Self::GetError<<T as TryFromBlob<S>>::Error>>
+        where
+            S: triblespace::core::blob::BlobEncoding + 'static,
+            T: TryFromBlob<S>,
+            Handle<S>: triblespace::core::inline::InlineEncoding,
+        {
+            if self.hidden.contains(&handle.raw) {
+                return Err(PartialGetError(
+                    "partial replication: blob not local".into(),
+                ));
+            }
+            self.inner
+                .get::<T, S>(handle)
+                .map_err(|error| PartialGetError(error.to_string()))
+        }
+    }
+    impl<R: CapabilityProofRead> CapabilityProofRead for PartialReader<R> {
+        type ProofsError = R::ProofsError;
+        type ProofIter<'a>
+            = R::ProofIter<'a>
+        where
+            Self: 'a;
+        fn proofs<'a>(&'a self) -> std::result::Result<Self::ProofIter<'a>, Self::ProofsError> {
+            self.inner.proofs()
+        }
+    }
+    impl<R: KeyedProofRead> KeyedProofRead for PartialReader<R> {
+        type KeyedProofsError = R::KeyedProofsError;
+        fn keyed_proofs(
+            &self,
+            resource: CapabilityResource,
+        ) -> std::result::Result<
+            Vec<triblespace::core::capability::keyed::KeyedCapabilityProof>,
+            Self::KeyedProofsError,
+        > {
+            self.inner.keyed_proofs(resource)
+        }
+        fn keyed_proof_resources(
+            &self,
+        ) -> std::result::Result<Vec<CapabilityResource>, Self::KeyedProofsError> {
+            self.inner.keyed_proof_resources()
+        }
+    }
+
+    let mut col = keyed_colony();
+    let collection = col.collection;
+    let now = Epoch::from_unix_seconds(50.0);
+
+    // Hosts B and C publish initial bindings; then B rotates to enc_b2.
+    let (b_p1, b_bind1) = sign_binding(&col.b.signer, col.b.enc.verifying_key(), &[]).unwrap();
+    let (_, c_bind) = sign_binding(&col.c.signer, col.c.enc.verifying_key(), &[]).unwrap();
+    let enc_b2 = SigningKey::from_bytes(&[199; 32]);
+    let (b_p2, b_bind2) = sign_binding(&col.b.signer, enc_b2.verifying_key(), &[b_p1]).unwrap();
+    let b_sig2: Inline<Handle<SigningSignature>> = find!(
+        s: Inline<Handle<SigningSignature>>,
+        pattern!(b_bind2.facts(), [{
+            _?att @
+                metadata::tag: crate::schema::KIND_KEY_BINDING_ATTESTATION,
+                crate::schema::key_binding_subject: col.b.signer.public_key().get_handle(),
+                crate::schema::key_binding_payload: b_p2,
+                crate::schema::key_binding_signature: ?s,
+        }])
+    )
+    .next()
+    .unwrap();
+    commit_keyed(&mut col.store, collection, &col.b, b_bind1).unwrap();
+    commit_keyed(&mut col.store, collection, &col.c, c_bind).unwrap();
+    commit_keyed(&mut col.store, collection, &col.b, b_bind2).unwrap();
+
+    // Host A seals a colony secret without delivering yet.
+    let before = observe_keyed(&mut col.store, collection, &col.a).unwrap();
+    let vault = colony_vault(&before, collection).unwrap();
+    drop(before);
+    let owner = SealOwner::Keyed {
+        public_key: col.a.signer.public_key(),
+        encryption_key: col.a.enc.verifying_key(),
+    };
+    let sealed = resource::seal_version_as(
+        &owner,
+        "partial-repl secret",
+        b"synthetic-partial-secret",
+        at(50),
+        record::Delivery::OwnAndVault(vault.resource),
+    )
+    .unwrap();
+    let mut frag = sealed.fragment;
+    if let Some(created) = vault.created {
+        frag += created;
+    }
+    commit_keyed(&mut col.store, collection, &col.a, frag).unwrap();
+
+    // Partial replication 1: B's rotated signature blob is not local yet.
+    // Delivery must still wrap to C, and must withhold B (never wrapping to retired col.b.enc).
+    let full = observe_keyed(&mut col.store, collection, &col.a).unwrap();
+    let partial_no_sig2 = SecretsSnapshot::new(
+        PartialReader {
+            inner: full.store_snapshot().clone(),
+            hidden: BTreeSet::from([b_sig2.raw]),
+        },
+        full.collection(),
+        full.support().clone(),
+        full.lag(),
+        full.facts().cloned(),
+    );
+    let (env_no_sig2, count_no_sig2) = prepare_recipient_envelopes(
+        &partial_no_sig2,
+        collection,
+        &col.a.enc,
+        &[SecretTarget::Secret(sealed.secret)],
+        now,
+    )
+    .unwrap();
+    assert_eq!(
+        count_no_sig2, 1,
+        "only Host C should receive an envelope while Host B's rotated signature is unavailable"
+    );
+
+    // Partial replication 2: B's rotated signature verifies, but B's rotated payload blob is missing.
+    let partial_no_p2 = SecretsSnapshot::new(
+        PartialReader {
+            inner: full.store_snapshot().clone(),
+            hidden: BTreeSet::from([b_p2.raw]),
+        },
+        full.collection(),
+        full.support().clone(),
+        full.lag(),
+        full.facts().cloned(),
+    );
+    let (_, count_no_p2) = prepare_recipient_envelopes(
+        &partial_no_p2,
+        collection,
+        &col.a.enc,
+        &[SecretTarget::Secret(sealed.secret)],
+        now,
+    )
+    .unwrap();
+    assert_eq!(
+        count_no_p2, 1,
+        "only Host C should receive an envelope while Host B's rotated payload is unavailable"
+    );
+    drop(full);
+
+    // Commit the partial delivery: C opens it; neither retired col.b.enc nor enc_b2 has an envelope yet.
+    commit_keyed(&mut col.store, collection, &col.a, env_no_sig2).unwrap();
+    let after_partial = observe_keyed(&mut col.store, collection, &col.a).unwrap();
+    assert_eq!(
+        after_partial.open(sealed.secret, &col.c.enc).unwrap(),
+        b"synthetic-partial-secret"
+    );
+    assert!(
+        after_partial.open(sealed.secret, &col.b.enc).is_err(),
+        "retired enc_b1 must NOT have received an envelope during partial replication"
+    );
+    assert!(after_partial.open(sealed.secret, &enc_b2).is_err());
+
+    // Once B's rotated blobs are local, maintenance delivers exactly one envelope to enc_b2.
+    let (env_full, count_full) = prepare_recipient_envelopes(
+        &after_partial,
+        collection,
+        &col.a.enc,
+        &[SecretTarget::Secret(sealed.secret)],
+        now,
+    )
+    .unwrap();
+    assert_eq!(count_full, 1);
+    drop(after_partial);
+    commit_keyed(&mut col.store, collection, &col.a, env_full).unwrap();
+
+    let final_view = observe_keyed(&mut col.store, collection, &col.a).unwrap();
+    assert_eq!(
+        final_view.open(sealed.secret, &enc_b2).unwrap(),
+        b"synthetic-partial-secret"
+    );
+    assert!(
+        final_view.open(sealed.secret, &col.b.enc).is_err(),
+        "retired enc_b1 still cannot open the post-rotation secret"
+    );
+}

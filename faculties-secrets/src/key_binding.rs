@@ -55,17 +55,15 @@ pub enum EncryptionKeyResolution {
         keys: BTreeSet<RecipientPublicKey>,
         heads: BTreeSet<BindingPayloadHandle>,
     },
-    /// No verified binding signed by this subject is present in the observed facts.
+    /// One or more observed attestations for this subject (or the subject's
+    /// public-key blob itself) could not be read from the store yet, so causal
+    /// head resolution is incomplete. Fail closed rather than selecting an
+    /// earlier readable binding.
+    Unavailable { missing_blobs: BTreeSet<[u8; 32]> },
+    /// No verified binding signed by this subject is present in the observed
+    /// facts, and no observed attestation for this subject was blocked on
+    /// unavailable blobs.
     Missing,
-}
-
-impl EncryptionKeyResolution {
-    pub fn key(&self) -> Option<VerifyingKey> {
-        match self {
-            Self::Resolved { key, .. } => Some(*key),
-            Self::Conflict { .. } | Self::Missing => None,
-        }
-    }
 }
 
 fn validate_recipient_key(recipient: VerifyingKey) -> Result<()> {
@@ -146,6 +144,12 @@ pub fn ensure_binding<R: BlobStoreGet, P: TriblePattern>(
         EncryptionKeyResolution::Resolved { key, .. } if key == recipient => return Ok(None),
         EncryptionKeyResolution::Resolved { heads, .. }
         | EncryptionKeyResolution::Conflict { heads, .. } => heads.into_iter().collect(),
+        EncryptionKeyResolution::Unavailable { missing_blobs } => {
+            bail!(
+                "cannot update encryption-key binding: {} observed binding blob(s) are unavailable locally",
+                missing_blobs.len()
+            );
+        }
         EncryptionKeyResolution::Missing => Vec::new(),
     };
     sign_binding(signer, recipient, &supersedes).map(Some)
@@ -154,18 +158,42 @@ pub fn ensure_binding<R: BlobStoreGet, P: TriblePattern>(
 /// Resolve `subject`'s current recipient encryption key from verified ML-DSA-44
 /// attestations in `facts`.
 ///
-/// Only attestations whose detached signature verifies against `subject`'s
-/// validated ML-DSA-44 public key blob are considered. Unverified, forged, or
-/// malformed attestations are ignored. Maximal heads are computed solely over
-/// verified payloads; if two or more verified maximal heads disagree on the
-/// recipient key, returns `Conflict` (fail closed).
+/// Distinguishes unavailable blobs from read-and-invalid attestations:
+/// - If any observed attestation for `subject` has an unreadable signature or
+///   (after signature verification) unreadable payload blob, or if `subject`'s
+///   own public-key blob cannot be read while attestations exist, returns
+///   `Unavailable` rather than selecting an earlier readable binding.
+/// - Attestations whose signature or payload is read and fails verification
+///   are ignored without poisoning valid readable bindings.
+/// - Maximal heads are computed solely over verified payloads; if two or more
+///   verified maximal heads disagree on the recipient key, returns `Conflict`.
 pub fn resolve_encryption_key<R: BlobStoreGet, P: TriblePattern>(
     reader: &R,
     facts: &P,
     subject: Principal,
 ) -> EncryptionKeyResolution {
-    let Ok(key_blob) = reader.get::<Blob<SigningPublicKey>, _>(subject) else {
+    let attestations: Vec<(BindingPayloadHandle, Inline<Handle<SigningSignature>>)> = find!(
+        (
+            payload: BindingPayloadHandle,
+            signature: Inline<Handle<SigningSignature>>,
+        ),
+        pattern!(facts, [{
+            _?att @
+                metadata::tag: KIND_KEY_BINDING_ATTESTATION,
+                key_binding_subject: subject,
+                key_binding_payload: ?payload,
+                key_binding_signature: ?signature,
+        }])
+    )
+    .collect();
+    if attestations.is_empty() {
         return EncryptionKeyResolution::Missing;
+    }
+
+    let Ok(key_blob) = reader.get::<Blob<SigningPublicKey>, _>(subject) else {
+        return EncryptionKeyResolution::Unavailable {
+            missing_blobs: BTreeSet::from([subject.raw]),
+        };
     };
     if key_blob.get_handle() != subject {
         return EncryptionKeyResolution::Missing;
@@ -182,25 +210,22 @@ pub fn resolve_encryption_key<R: BlobStoreGet, P: TriblePattern>(
         BindingPayloadHandle,
         (VerifyingKey, BTreeSet<BindingPayloadHandle>),
     > = BTreeMap::new();
+    let mut invalid_payloads: BTreeSet<BindingPayloadHandle> = BTreeSet::new();
+    let mut unread_by_payload: BTreeMap<BindingPayloadHandle, BTreeSet<[u8; 32]>> = BTreeMap::new();
 
-    for (payload, signature) in find!(
-        (
-            payload: BindingPayloadHandle,
-            signature: Inline<Handle<SigningSignature>>,
-        ),
-        pattern!(facts, [{
-            _?att @
-                metadata::tag: KIND_KEY_BINDING_ATTESTATION,
-                key_binding_subject: subject,
-                key_binding_payload: ?payload,
-                key_binding_signature: ?signature,
-        }])
-    ) {
-        if verified.contains_key(&payload) {
+    for (payload, signature) in attestations {
+        if verified.contains_key(&payload) || invalid_payloads.contains(&payload) {
             continue;
         }
-        let Ok(sig_blob) = reader.get::<Blob<SigningSignature>, _>(signature) else {
-            continue;
+        let sig_blob = match reader.get::<Blob<SigningSignature>, _>(signature) {
+            Ok(blob) => blob,
+            Err(_) => {
+                unread_by_payload
+                    .entry(payload)
+                    .or_default()
+                    .insert(signature.raw);
+                continue;
+            }
         };
         if sig_blob.get_handle() != signature {
             continue;
@@ -208,19 +233,39 @@ pub fn resolve_encryption_key<R: BlobStoreGet, P: TriblePattern>(
         if signing::verify(&public_key, &signed_message(payload), &sig_blob.bytes).is_err() {
             continue;
         }
-        let Ok(payload_blob) = reader.get::<Blob<SimpleArchive>, _>(payload) else {
-            continue;
+        let payload_blob = match reader.get::<Blob<SimpleArchive>, _>(payload) {
+            Ok(blob) => blob,
+            Err(_) => {
+                unread_by_payload
+                    .entry(payload)
+                    .or_default()
+                    .insert(payload.raw);
+                continue;
+            }
         };
         if payload_blob.get_handle() != payload {
+            invalid_payloads.insert(payload);
             continue;
         }
         let Ok(payload_facts) = TribleSet::try_from_blob(payload_blob) else {
+            invalid_payloads.insert(payload);
             continue;
         };
         let Some((recipient, supersedes)) = parse_payload(&payload_facts, subject) else {
+            invalid_payloads.insert(payload);
             continue;
         };
         verified.insert(payload, (recipient, supersedes));
+    }
+
+    let mut missing_blobs: BTreeSet<[u8; 32]> = BTreeSet::new();
+    for (payload, blobs) in unread_by_payload {
+        if !verified.contains_key(&payload) && !invalid_payloads.contains(&payload) {
+            missing_blobs.extend(blobs);
+        }
+    }
+    if !missing_blobs.is_empty() {
+        return EncryptionKeyResolution::Unavailable { missing_blobs };
     }
 
     if verified.is_empty() {
@@ -459,6 +504,150 @@ mod tests {
             ensure_binding(&store.snapshot().unwrap(), Some(&facts), &alice, e3)
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[derive(Debug)]
+    struct FilteredError(String);
+    impl std::fmt::Display for FilteredError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+    impl std::error::Error for FilteredError {}
+
+    struct WithoutBlobs<R> {
+        inner: R,
+        hidden: BTreeSet<[u8; 32]>,
+    }
+    impl<R: BlobStoreGet> BlobStoreGet for WithoutBlobs<R> {
+        type GetError<E: std::error::Error + Send + Sync + 'static> = FilteredError;
+        fn get<T, S>(
+            &self,
+            handle: Inline<Handle<S>>,
+        ) -> std::result::Result<T, Self::GetError<<T as TryFromBlob<S>>::Error>>
+        where
+            S: triblespace::core::blob::BlobEncoding + 'static,
+            T: TryFromBlob<S>,
+            Handle<S>: triblespace::core::inline::InlineEncoding,
+        {
+            if self.hidden.contains(&handle.raw) {
+                return Err(FilteredError("blob not yet local".into()));
+            }
+            self.inner
+                .get::<T, S>(handle)
+                .map_err(|error| FilteredError(error.to_string()))
+        }
+    }
+
+    #[test]
+    fn unavailable_rotation_blobs_fail_closed_and_proven_invalid_attestations_do_not() {
+        let alice = Signer::ml_dsa_44_from_seed(&[41; 32]).unwrap();
+        let mallory = Signer::ml_dsa_44_from_seed(&[42; 32]).unwrap();
+        let alice_h = alice.public_key().get_handle();
+        let e1 = SigningKey::from_bytes(&[43; 32]).verifying_key();
+        let e2 = SigningKey::from_bytes(&[44; 32]).verifying_key();
+        let e_bad = SigningKey::from_bytes(&[45; 32]).verifying_key();
+        let mut store = MemoryRepo::default();
+        let mut facts = TribleSet::new();
+
+        // Initial binding p1 -> e1, then rotation p2 -> e2 superseding p1.
+        let (p1, frag1) = sign_binding(&alice, e1, &[]).unwrap();
+        commit_fragment(&mut store, &mut facts, frag1);
+        let (p2, frag2) = sign_binding(&alice, e2, &[p1]).unwrap();
+        let sig2: Inline<Handle<SigningSignature>> = find!(
+            s: Inline<Handle<SigningSignature>>,
+            pattern!(frag2.facts(), [{
+                _?att @
+                    metadata::tag: KIND_KEY_BINDING_ATTESTATION,
+                    key_binding_subject: alice_h,
+                    key_binding_payload: p2,
+                    key_binding_signature: ?s,
+            }])
+        )
+        .next()
+        .unwrap();
+        commit_fragment(&mut store, &mut facts, frag2);
+
+        let full = store.snapshot().unwrap();
+        assert_eq!(
+            resolve_encryption_key(&full, &facts, alice_h),
+            EncryptionKeyResolution::Resolved {
+                key: e2,
+                heads: BTreeSet::from([p2]),
+            }
+        );
+
+        // Partial replication case 1: p2's signature blob has not arrived yet.
+        // Must NOT fall back to the older readable binding p1 -> e1.
+        let no_sig2 = WithoutBlobs {
+            inner: full.clone(),
+            hidden: BTreeSet::from([sig2.raw]),
+        };
+        assert_eq!(
+            resolve_encryption_key(&no_sig2, &facts, alice_h),
+            EncryptionKeyResolution::Unavailable {
+                missing_blobs: BTreeSet::from([sig2.raw]),
+            }
+        );
+        assert!(
+            ensure_binding(&no_sig2, Some(&facts), &alice, e2).is_err(),
+            "ensure_binding must refuse rather than minting a conflicting binding while blobs are unavailable"
+        );
+
+        // Partial replication case 2: p2's signature verifies, but p2's payload blob is missing.
+        let no_p2 = WithoutBlobs {
+            inner: full.clone(),
+            hidden: BTreeSet::from([p2.raw]),
+        };
+        assert_eq!(
+            resolve_encryption_key(&no_p2, &facts, alice_h),
+            EncryptionKeyResolution::Unavailable {
+                missing_blobs: BTreeSet::from([p2.raw]),
+            }
+        );
+
+        // Partial replication case 3: alice's public-key blob itself is unavailable while attestations exist.
+        let no_pk = WithoutBlobs {
+            inner: full.clone(),
+            hidden: BTreeSet::from([alice_h.raw]),
+        };
+        assert_eq!(
+            resolve_encryption_key(&no_pk, &facts, alice_h),
+            EncryptionKeyResolution::Unavailable {
+                missing_blobs: BTreeSet::from([alice_h.raw]),
+            }
+        );
+
+        // Proven-invalid forged attestation whose payload blob is missing must NOT
+        // make alice Unavailable: the signature blob is read and fails verification.
+        let forged_payload = entity! {
+            metadata::tag: KIND_ENCRYPTION_KEY_BINDING,
+            key_binding_subject: alice_h,
+            key_binding_recipient: e_bad,
+        };
+        let mut forged_frag = Fragment::empty();
+        let forged_p = forged_frag.put::<SimpleArchive, _>(forged_payload.facts().clone());
+        let forged_sig = forged_frag
+            .put::<SigningSignature, _>(mallory.sign(&signed_message(forged_p)).unwrap());
+        forged_frag += entity! {
+            metadata::tag: KIND_KEY_BINDING_ATTESTATION,
+            key_binding_subject: alice_h,
+            key_binding_payload: forged_p,
+            key_binding_signature: forged_sig,
+        };
+        commit_fragment(&mut store, &mut facts, forged_frag);
+        let full_with_forged = store.snapshot().unwrap();
+        let hide_forged_payload = WithoutBlobs {
+            inner: full_with_forged,
+            hidden: BTreeSet::from([forged_p.raw]),
+        };
+        assert_eq!(
+            resolve_encryption_key(&hide_forged_payload, &facts, alice_h),
+            EncryptionKeyResolution::Resolved {
+                key: e2,
+                heads: BTreeSet::from([p2]),
+            }
         );
     }
 }

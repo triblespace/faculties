@@ -913,14 +913,22 @@ where
                         |def| definition_is_current(def, now),
                     ) == QuorumOutcome::Met
                     {
-                        if let Some(encryption_key) = crate::key_binding::resolve_encryption_key(
+                        match crate::key_binding::resolve_encryption_key(
                             reader,
                             collection_facts,
                             candidate,
-                        )
-                        .key()
-                        {
-                            recipients.insert(encryption_key.to_bytes());
+                        ) {
+                            crate::key_binding::EncryptionKeyResolution::Resolved {
+                                key, ..
+                            } => {
+                                recipients.insert(key.to_bytes());
+                            }
+                            // Fail closed: withhold delivery for this subject when its
+                            // binding is missing, conflicting, or has unavailable blobs
+                            // (never fall back to an earlier readable binding).
+                            crate::key_binding::EncryptionKeyResolution::Unavailable { .. }
+                            | crate::key_binding::EncryptionKeyResolution::Conflict { .. }
+                            | crate::key_binding::EncryptionKeyResolution::Missing => {}
                         }
                     }
                 }
