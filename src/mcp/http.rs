@@ -84,6 +84,14 @@ pub trait ScopedFaculty {
         Ok(Vec::new())
     }
 
+    /// Optional opaque notification scope (for example, the pinned workspace ID)
+    /// used to route `notifications/tools/list_changed` strictly to sessions
+    /// bound to that scope without leaking changes across grants.
+    fn notification_scope(&self, grant: Id) -> Option<Id> {
+        let _ = grant;
+        None
+    }
+
     /// Optional host-input preparation for a validated scoped `tools/call`.
     fn prepare_host_input(
         &self,
@@ -191,6 +199,9 @@ pub struct Config {
     /// Opt-in Orient news delivery to bound conversations
     /// ([`super::delivery`]). `None` keeps the endpoint tools-only.
     delivery: Option<super::delivery::Delivery>,
+    /// Opt-in live `notifications/tools/list_changed` pub/sub over `GET` SSE
+    /// streams ([`super::notifications::ToolListChanges`]). Off by default.
+    tool_list_changes: Option<super::notifications::ToolListChanges>,
     /// Optional server-side authenticator for scoped (non-node) bearers.
     scoped_auth: Option<Arc<dyn ScopedAuth>>,
 }
@@ -215,6 +226,17 @@ impl Config {
         self
     }
 
+    /// Advertise `capabilities.tools.listChanged = true` and serve
+    /// `notifications/tools/list_changed` over authenticated `GET` SSE streams.
+    /// Off by default.
+    pub fn with_tool_list_changes(
+        mut self,
+        changes: super::notifications::ToolListChanges,
+    ) -> Self {
+        self.tool_list_changes = Some(changes);
+        self
+    }
+
     /// Accept scoped bearer credentials resolved by `auth` into restricted
     /// server-side sessions (requires bearer authentication on the endpoint).
     pub fn with_scoped_auth(mut self, auth: Arc<dyn ScopedAuth>) -> Self {
@@ -225,6 +247,7 @@ impl Config {
     fn with_access(bind: SocketAddr, access: Access) -> Self {
         Self {
             delivery: None,
+            tool_list_changes: None,
             scoped_auth: None,
             bind,
             access,
@@ -462,10 +485,12 @@ impl Endpoint {
             .enable_all()
             .build()
             .context("create MCP HTTP I/O runtime")?;
-        // Delivery streams never end on their own; stop them when shutdown
-        // begins, so the graceful drain is not held open by an idle client.
+        // Delivery and notification streams never end on their own; stop them
+        // when shutdown begins, so graceful drain is not held open by idle clients.
         let stopping = self.config.delivery.clone();
         let joining = self.config.delivery.clone();
+        let stopping_changes = self.config.tool_list_changes.clone();
+        let joining_changes = self.config.tool_list_changes.clone();
         let (tx, mut rx) = mpsc::channel(self.config.max_requests);
         let inbox = tx.downgrade();
         let shutdown_inbox = inbox.clone();
@@ -473,6 +498,9 @@ impl Endpoint {
             shutdown.await;
             if let Some(delivery) = stopping {
                 delivery.shutdown();
+            }
+            if let Some(changes) = stopping_changes {
+                changes.shutdown();
             }
             if let Some(tx) = shutdown_inbox.upgrade() {
                 let _ = tx.send(Inbox::Stopping).await;
@@ -499,6 +527,7 @@ impl Endpoint {
             admission: Arc::new(Semaphore::new(self.config.max_requests)),
             tx,
             delivery: self.config.delivery.clone(),
+            tool_list_changes: self.config.tool_list_changes.clone(),
             scoped_auth: self.config.scoped_auth.clone(),
         });
         let app = Router::new()
@@ -513,6 +542,7 @@ impl Endpoint {
             max_sessions: self.config.max_sessions,
             idle_timeout: self.config.session_idle_timeout,
             delivery: self.config.delivery,
+            tool_list_changes: self.config.tool_list_changes,
         };
         std::thread::scope(|scope| {
             let io = scope.spawn(move || {
@@ -537,6 +567,9 @@ impl Endpoint {
                 .map_err(|_| anyhow::anyhow!("MCP HTTP I/O thread panicked"))?;
             // Stream owners hold Orient stores and owner locks: the endpoint
             // has stopped only once they have, or it says that they have not.
+            if let Some(changes) = joining_changes {
+                changes.shutdown();
+            }
             if let Some(delivery) = joining {
                 delivery.shutdown();
                 delivery.join(Duration::from_secs(30))?;
@@ -594,6 +627,7 @@ struct HttpState {
     admission: Arc<Semaphore>,
     tx: mpsc::Sender<Inbox>,
     delivery: Option<super::delivery::Delivery>,
+    tool_list_changes: Option<super::notifications::ToolListChanges>,
     scoped_auth: Option<Arc<dyn ScopedAuth>>,
 }
 
@@ -740,6 +774,55 @@ async fn handle_request(state: Arc<HttpState>, request: Request) -> Response {
                 return delivery.open_stream(headers, session.as_deref(), state.response_bytes);
             }
         }
+    }
+    // Live `notifications/tools/list_changed` SSE stream for ordinary Node and
+    // Scoped sessions. Validates session and scoped grant on the worker thread
+    // under a transient admission permit, then releases that permit before
+    // returning the long-lived streaming response.
+    if method == Method::GET && state.tool_list_changes.is_some() {
+        if !accepts(headers, "text/event-stream") {
+            return error(
+                StatusCode::NOT_ACCEPTABLE,
+                "GET Accept must include text/event-stream",
+            );
+        }
+        let Some(session_id) = session else {
+            return error(StatusCode::BAD_REQUEST, "Mcp-Session-Id is required");
+        };
+        let admission = match state.admission.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                return error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "MCP HTTP admission limit reached; request was not dispatched",
+                )
+            }
+        };
+        let (reply, response) = oneshot::channel();
+        if state
+            .tx
+            .try_send(Inbox::OpenNotifications {
+                session: session_id,
+                principal,
+                reply,
+            })
+            .is_err()
+        {
+            drop(admission);
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "MCP HTTP worker is unavailable; request was not dispatched",
+            );
+        }
+        let response = match response.await {
+            Ok(response) => response,
+            Err(_) => error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "MCP HTTP worker stopped; notification stream was not opened",
+            ),
+        };
+        drop(admission);
+        return response;
     }
     let delivery_headers = (principal == Principal::Node)
         .then(|| state.delivery.as_ref().map(|_| headers.clone()))
@@ -920,29 +1003,46 @@ struct Worker<'a> {
     max_sessions: usize,
     idle_timeout: Duration,
     delivery: Option<super::delivery::Delivery>,
+    tool_list_changes: Option<super::notifications::ToolListChanges>,
 }
 
 impl<'a> Worker<'a> {
     fn expire(&mut self) {
         let now = Instant::now();
         let delivery = self.delivery.clone();
+        let changes = self.tool_list_changes.clone();
         let scoped = self.scoped;
         self.sessions.retain(|id, session| {
             // Hosted zooids receive news outside SSE (`zooid feed`) and
             // routinely sit quiet longer than `idle_timeout`; keep their
             // session alive while their run grant stays valid. Freshly
             // revoked in-flight sessions stay until `verify_session` returns
-            // HTTP 401 (or `idle_timeout` elapses).
+            // HTTP 401 (or `idle_timeout` elapses), though their notification
+            // stream is closed immediately below when their grant fails check.
             let live_scoped = match session.principal {
-                Principal::Scoped(grant) => scoped.is_some_and(|s| s.check(grant).is_ok()),
+                Principal::Scoped(grant) => {
+                    let ok = scoped.is_some_and(|s| s.check(grant).is_ok());
+                    if !ok {
+                        if let Some(changes) = &changes {
+                            changes.revoke_scoped(grant);
+                        }
+                    }
+                    ok
+                }
                 Principal::Node => false,
             };
+            let node_streaming = session.principal == Principal::Node
+                && (delivery.as_ref().is_some_and(|d| d.streaming(id))
+                    || changes.as_ref().is_some_and(|c| c.is_streaming(id)));
             let keep = now.duration_since(session.touched) < self.idle_timeout
-                || delivery.as_ref().is_some_and(|d| d.streaming(id))
+                || node_streaming
                 || live_scoped;
             if !keep {
                 if let Some(delivery) = &delivery {
                     delivery.end_session(id);
+                }
+                if let Some(changes) = &changes {
+                    changes.end_session(id);
                 }
             }
             keep
@@ -950,8 +1050,68 @@ impl<'a> Worker<'a> {
     }
 
     fn evict_scoped(&mut self, grant: Id) {
+        if let Some(changes) = &self.tool_list_changes {
+            changes.revoke_scoped(grant);
+        }
         self.sessions
             .retain(|_, session| session.principal != Principal::Scoped(grant));
+    }
+
+    pub(super) fn open_notifications(
+        &mut self,
+        session_id: &str,
+        principal: Principal,
+    ) -> Response {
+        let Some(changes) = &self.tool_list_changes else {
+            return method_not_allowed();
+        };
+        if let Principal::Scoped(grant) = principal {
+            let valid = self
+                .scoped
+                .is_some_and(|scoped| scoped.check(grant).is_ok());
+            if !valid {
+                self.evict_scoped(grant);
+                return error(
+                    StatusCode::UNAUTHORIZED,
+                    "Hosted MCP grant is withdrawn or its workspace binding changed",
+                );
+            }
+        }
+        match self.sessions.get_mut(session_id) {
+            None => {
+                return error(
+                    StatusCode::NOT_FOUND,
+                    "MCP session is unknown or expired; initialize a new session",
+                );
+            }
+            Some(session) if session.principal != principal => {
+                return error(
+                    StatusCode::FORBIDDEN,
+                    "MCP session belongs to a different principal",
+                );
+            }
+            Some(session) => {
+                session.touched = Instant::now();
+            }
+        }
+        if principal == Principal::Node
+            && self
+                .delivery
+                .as_ref()
+                .is_some_and(|delivery| delivery.negotiated(session_id))
+        {
+            return method_not_allowed();
+        }
+        let target = match principal {
+            Principal::Node => super::notifications::NotificationTarget::Node,
+            Principal::Scoped(grant) => super::notifications::NotificationTarget::Scoped {
+                grant,
+                scope: self
+                    .scoped
+                    .and_then(|scoped| scoped.notification_scope(grant)),
+            },
+        };
+        changes.open_stream(session_id.to_owned(), target)
     }
 
     pub(super) fn verify_session(&mut self, session_id: &str, principal: Principal) -> bool {
@@ -1022,6 +1182,9 @@ impl<'a> Worker<'a> {
                             delivery.end_session(&id);
                         }
                     }
+                    if let Some(changes) = &self.tool_list_changes {
+                        changes.end_session(&id);
+                    }
                     StatusCode::NO_CONTENT.into_response()
                 }
                 None => error(StatusCode::BAD_REQUEST, "Mcp-Session-Id is required"),
@@ -1062,6 +1225,9 @@ impl<'a> Worker<'a> {
                         }
                         Err(_) => {
                             self.sessions.remove(&id);
+                            if let Some(changes) = &self.tool_list_changes {
+                                changes.end_session(&id);
+                            }
                             error(
                                 StatusCode::BAD_REQUEST,
                                 "MCP request exceeded protocol limits; initialize a new session",
@@ -1123,9 +1289,11 @@ impl<'a> Worker<'a> {
                 "MCP session limit reached; close or expire an existing session",
             );
         }
+        let enable_list_changed = self.tool_list_changes.is_some()
+            && !(principal == Principal::Node && self.delivery.is_some() && negotiated.is_some());
         let mut rpc = match principal {
             Principal::Node => match Server::with_limits(&self.faculties, self.limits) {
-                Ok(rpc) => rpc,
+                Ok(rpc) => rpc.with_tools_list_changed(enable_list_changed),
                 Err(_) => {
                     return error(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -1138,7 +1306,7 @@ impl<'a> Worker<'a> {
                     return error(StatusCode::UNAUTHORIZED, "Hosted MCP grant is unavailable");
                 };
                 match Server::with_limits(&[scoped.catalog()], self.limits) {
-                    Ok(rpc) => rpc,
+                    Ok(rpc) => rpc.with_tools_list_changed(enable_list_changed),
                     Err(_) => {
                         return error(
                             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2733,6 +2901,7 @@ mod tests {
             max_sessions: 16,
             idle_timeout: Duration::from_secs(30 * 60),
             delivery: None,
+            tool_list_changes: None,
         };
 
         // Past idle_timeout: Node session expires, live Scoped session stays.
@@ -2895,5 +3064,335 @@ mod tests {
             }
             _ => panic!("expected Unknown tool reply after withdrawal"),
         }
+    }
+
+    #[test]
+    fn tool_list_changes_sse_scoping_coalescing_and_revocation() {
+        use std::collections::HashMap as StdHashMap;
+        use std::sync::atomic::AtomicBool;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use triblespace::core::id::genid;
+
+        struct EmptyCatalog;
+        impl Faculty for EmptyCatalog {
+            fn tools(&self) -> &[super::super::Tool] {
+                &[]
+            }
+            fn call(
+                &self,
+                _name: &str,
+                _arguments: super::super::Bytes,
+                _out: &mut crate::out::Out<'_>,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct TwoGrantAuth {
+            tokens: StdHashMap<String, Id>,
+        }
+        impl ScopedAuth for TwoGrantAuth {
+            fn authenticate(&self, bearer: &str) -> Option<Id> {
+                self.tokens.get(bearer).copied()
+            }
+        }
+
+        struct TwoScopeFaculty {
+            catalog: EmptyCatalog,
+            scopes: StdHashMap<Id, Id>,
+            grant_a: Id,
+            grant_a_live: Arc<AtomicBool>,
+        }
+        impl ScopedFaculty for TwoScopeFaculty {
+            fn catalog(&self) -> &dyn Faculty {
+                &self.catalog
+            }
+            fn check(&self, grant: Id) -> Result<()> {
+                if grant == self.grant_a && !self.grant_a_live.load(Ordering::SeqCst) {
+                    anyhow::bail!("grant A revoked");
+                }
+                if self.scopes.contains_key(&grant) {
+                    Ok(())
+                } else {
+                    anyhow::bail!("unknown grant")
+                }
+            }
+            fn notification_scope(&self, grant: Id) -> Option<Id> {
+                self.scopes.get(&grant).copied()
+            }
+            fn call(
+                &self,
+                _grant: Id,
+                _name: &str,
+                _arguments: super::super::Bytes,
+                _out: &mut crate::out::Out<'_>,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let grant_a = genid().id;
+        let grant_b = genid().id;
+        let scope_a = genid().id;
+        let scope_b = genid().id;
+        let tok_node = "node-bearer-token-for-tool-list-changes-sse-test-0001";
+        let tok_a = "scoped-bearer-token-a-for-tool-list-changes-test-0001";
+        let tok_b = "scoped-bearer-token-b-for-tool-list-changes-test-0001";
+        let auth = Arc::new(TwoGrantAuth {
+            tokens: StdHashMap::from([(tok_a.to_owned(), grant_a), (tok_b.to_owned(), grant_b)]),
+        });
+        let grant_a_live = Arc::new(AtomicBool::new(true));
+        let changes = super::super::notifications::ToolListChanges::new();
+        let config = Config::new(
+            "127.0.0.1:0".parse().unwrap(),
+            BearerToken::new(tok_node).unwrap(),
+        )
+        .with_scoped_auth(auth)
+        .with_tool_list_changes(changes.clone());
+        let endpoint = Endpoint::bind(config).unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let live_flag = grant_a_live.clone();
+        let server = std::thread::spawn(move || {
+            let scoped = TwoScopeFaculty {
+                catalog: EmptyCatalog,
+                scopes: StdHashMap::from([(grant_a, scope_a), (grant_b, scope_b)]),
+                grant_a,
+                grant_a_live: live_flag,
+            };
+            endpoint.serve_until_scoped(&[&EmptyCatalog], &scoped, async move {
+                let _ = stop_rx.await;
+            })
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let client = reqwest::Client::new();
+            let url = format!("http://{addr}/");
+            let init_session = |tok: &str| {
+                let client = client.clone();
+                let url = url.clone();
+                let tok = tok.to_owned();
+                async move {
+                    let resp = client
+                        .post(&url)
+                        .bearer_auth(&tok)
+                        .header("Content-Type", "application/json")
+                        .header("Accept", "application/json, text/event-stream")
+                        .body(INIT)
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status().as_u16(), 200);
+                    let sid = resp.headers()[SESSION_HEADER].to_str().unwrap().to_owned();
+                    let body = resp.text().await.unwrap();
+                    assert!(
+                        body.contains(r#""tools":{"listChanged":true}"#),
+                        "expected tools.listChanged=true: {body}"
+                    );
+                    let ack = client
+                        .post(&url)
+                        .bearer_auth(&tok)
+                        .header("Content-Type", "application/json")
+                        .header("Accept", "application/json, text/event-stream")
+                        .header(SESSION_HEADER, &sid)
+                        .header(VERSION_HEADER, PROTOCOL_VERSION)
+                        .body(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(ack.status().as_u16(), 202);
+                    sid
+                }
+            };
+
+            let sid_node = init_session(tok_node).await;
+            let sid_a = init_session(tok_a).await;
+            let sid_b = init_session(tok_b).await;
+
+            // Validation failures on GET:
+            // - missing Accept: text/event-stream -> 406
+            let r = client
+                .get(&url)
+                .bearer_auth(tok_node)
+                .header(SESSION_HEADER, &sid_node)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 406);
+            // - missing Mcp-Session-Id -> 400
+            let r = client
+                .get(&url)
+                .bearer_auth(tok_node)
+                .header("Accept", "text/event-stream")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 400);
+            // - foreign principal session -> 403
+            let r = client
+                .get(&url)
+                .bearer_auth(tok_b)
+                .header("Accept", "text/event-stream")
+                .header(SESSION_HEADER, &sid_a)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 403);
+            // - unknown session -> 404
+            let r = client
+                .get(&url)
+                .bearer_auth(tok_node)
+                .header("Accept", "text/event-stream")
+                .header(SESSION_HEADER, "deadbeef")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 404);
+
+            // Open raw HTTP/1.1 SSE streams for Node, Grant A, and Grant B.
+            async fn open_sse(
+                addr: SocketAddr,
+                tok: &str,
+                sid: &str,
+            ) -> BufReader<tokio::net::TcpStream> {
+                let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let req = format!(
+                    "GET / HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {tok}\r\nAccept: text/event-stream\r\nMcp-Session-Id: {sid}\r\nMCP-Protocol-Version: {PROTOCOL_VERSION}\r\n\r\n"
+                );
+                stream.write_all(req.as_bytes()).await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut status_line = String::new();
+                reader.read_line(&mut status_line).await.unwrap();
+                assert!(status_line.starts_with("HTTP/1.1 200"), "{status_line}");
+                let mut saw_sse = false;
+                loop {
+                    let mut header_line = String::new();
+                    reader.read_line(&mut header_line).await.unwrap();
+                    if header_line == "\r\n" || header_line.is_empty() {
+                        break;
+                    }
+                    if header_line
+                        .to_ascii_lowercase()
+                        .starts_with("content-type: text/event-stream")
+                    {
+                        saw_sse = true;
+                    }
+                }
+                assert!(saw_sse, "expected text/event-stream header");
+                reader
+            }
+
+            async fn read_sse_event_within(
+                reader: &mut BufReader<tokio::net::TcpStream>,
+                wait: Duration,
+            ) -> Option<String> {
+                let mut buf = String::new();
+                let deadline = tokio::time::Instant::now() + wait;
+                loop {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        return None;
+                    }
+                    let mut line = String::new();
+                    let Ok(res) = tokio::time::timeout(remaining, reader.read_line(&mut line)).await
+                    else {
+                        return None;
+                    };
+                    let n = res.unwrap();
+                    if n == 0 {
+                        return None;
+                    }
+                    if let Some(data) = line.strip_prefix("data: ") {
+                        buf.push_str(data.trim_end());
+                    }
+                    if (line == "\n" || line == "\r\n") && !buf.is_empty() {
+                        return Some(buf);
+                    }
+                }
+            }
+
+            let mut sse_node = open_sse(addr, tok_node, &sid_node).await;
+            let mut sse_a = open_sse(addr, tok_a, &sid_a).await;
+            let mut sse_b = open_sse(addr, tok_b, &sid_b).await;
+            assert_eq!(changes.active_streams(), 3);
+
+            // Burst of 5 notify_scope(scope_a) coalesces into 1 event on Node + Grant A; Grant B silent!
+            for _ in 0..5 {
+                changes.notify_scope(scope_a);
+            }
+            let ev_node = read_sse_event_within(&mut sse_node, Duration::from_secs(3))
+                .await
+                .expect("Node SSE must receive notifications/tools/list_changed");
+            let ev_a = read_sse_event_within(&mut sse_a, Duration::from_secs(3))
+                .await
+                .expect("Grant A SSE must receive notifications/tools/list_changed");
+            assert_eq!(
+                ev_node,
+                r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#
+            );
+            assert_eq!(ev_a, ev_node);
+
+            assert!(
+                read_sse_event_within(&mut sse_b, Duration::from_millis(120))
+                    .await
+                    .is_none(),
+                "Grant B must stay silent on scope_a notification"
+            );
+            // Burst coalesced: no second queued event left on Grant A!
+            assert!(
+                read_sse_event_within(&mut sse_a, Duration::from_millis(120))
+                    .await
+                    .is_none(),
+                "burst must coalesce to one event on Grant A"
+            );
+
+            // notify_node wakes ONLY Node, neither Grant A nor Grant B!
+            changes.notify_node();
+            let ev_node2 = read_sse_event_within(&mut sse_node, Duration::from_secs(3))
+                .await
+                .expect("Node SSE must receive notify_node");
+            assert_eq!(ev_node2, ev_node);
+            assert!(
+                read_sse_event_within(&mut sse_a, Duration::from_millis(120))
+                    .await
+                    .is_none(),
+                "notify_node must not wake Grant A"
+            );
+
+            // Revoking Grant A closes Grant A's SSE stream immediately (EOF) and drops active_streams to 2.
+            grant_a_live.store(false, Ordering::SeqCst);
+            changes.revoke_scoped(grant_a);
+            assert_eq!(changes.active_streams(), 2);
+            loop {
+                let mut line = String::new();
+                let n = tokio::time::timeout(Duration::from_secs(2), sse_a.read_line(&mut line))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if n == 0 || line == "0\r\n" {
+                    break;
+                }
+                assert_eq!(line, "\r\n", "unexpected data after revoke: {line:?}");
+            }
+
+            // Re-opening GET on revoked Grant A fails closed with 401.
+            let r = client
+                .get(&url)
+                .bearer_auth(tok_a)
+                .header("Accept", "text/event-stream")
+                .header(SESSION_HEADER, &sid_a)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 401);
+        });
+
+        let _ = stop_tx.send(());
+        server.join().unwrap().unwrap();
+        assert_eq!(changes.active_streams(), 0);
     }
 }
