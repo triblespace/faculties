@@ -265,7 +265,7 @@ pub enum Evidence {
     /// very next step was a completed CHECKPOINT: its provider summarised the
     /// conversation and the context ended before any model call read the
     /// text ([`interrupted_step`]). The summary paraphrases what came before
-    /// it and holds neither the text nor its delivery line, so this is not a
+    /// it. This case requires a unique delivery line, so this is not a
     /// presentation; nor does it say the summary kept nothing of the text.
     Interrupted,
     /// Nothing either way, or nothing that can be trusted.
@@ -960,9 +960,55 @@ impl Handoff {
     }
 }
 
+/// Agy can copy the latest user request verbatim into a checkpoint and
+/// present that checkpoint to the next call. Only accept that exact chain
+/// on stdin. A quote in the generated summary or the delivery ID alone
+/// proves nothing. The turn still names the original user input.
+fn carried_stdin_step(transcript: &str, text: &str, nonce: &str) -> Option<u64> {
+    if transcript.matches(nonce).count() != 2 {
+        return None;
+    }
+    let mut steps = std::collections::BTreeMap::new();
+    for line in transcript.lines().filter(|l| !l.trim().is_empty()) {
+        let step: serde_json::Value = serde_json::from_str(line).ok()?;
+        if steps.insert(step_index(&step)?, step).is_some() {
+            return None;
+        }
+    }
+    let (&index, _) = steps.iter().find(|(_, s)| {
+        s["source"] == "USER_EXPLICIT" && s["status"] == "DONE" && ingress_of(s, text)
+    })?;
+    let checkpoint = steps.get(&index.checked_add(1)?)?;
+    let model = steps.get(&index.checked_add(2)?)?;
+    if checkpoint["source"] != "SYSTEM"
+        || checkpoint["type"] != "CHECKPOINT"
+        || checkpoint["status"] != "DONE"
+        || checkpoint
+            .get("truncated_fields")
+            .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
+        || model["source"] != "MODEL"
+        || model["type"] != "PLANNER_RESPONSE"
+        || model["status"] != "DONE"
+        || model["input_tokens"].as_u64()? == 0
+    {
+        return None;
+    }
+    let content = checkpoint["content"]
+        .as_str()?
+        .strip_prefix("# Resuming from a compaction\n")?;
+    let (before_summary, _) = content.split_once("\n<summary>")?;
+    let (_, requests) = before_summary.split_once("\n# User Requests\n")?;
+    let prefix = requests
+        .trim_end_matches('\n')
+        .strip_suffix(text.trim_end_matches('\n'))?;
+    let number = prefix.lines().last()?.strip_suffix(". ")?;
+    (!number.is_empty() && number.bytes().all(|c| c.is_ascii_digit())).then_some(index)
+}
+
 /// agy's evidence, from the run's own part of the conversation's `whole`
 /// transcript (from the offer's `from`): the step at which the offer's exact
-/// text was presented ([`presented_step`]), as `<conversation>:<step>`; else
+/// text was presented directly or carried verbatim into a model call by a
+/// checkpoint, as `<conversation>:<step>`; else
 /// whether its hook ingress was cut off by a checkpoint
 /// ([`interrupted_step`]); else nothing.
 pub fn agy_evidence(offer: &Offer, whole: &str) -> Evidence {
@@ -971,7 +1017,14 @@ pub fn agy_evidence(offer: &Offer, whole: &str) -> Evidence {
         .and_then(|from| whole.get(from..))
         .unwrap_or("");
     let text = presented_text(offer.delivery, &offer.report);
-    if let Some(step) = presented_step(part, &text) {
+    let presented = presented_step(part, &text).or_else(|| {
+        if offer.state == OfferState::Handing(Path::Stdin) {
+            carried_stdin_step(part, &text, &delivery_line(offer.delivery))
+        } else {
+            None
+        }
+    });
+    if let Some(step) = presented {
         return Evidence::Presented(format!("{}:{step}", offer.conversation));
     }
     match interrupted_step(part, &text, &delivery_line(offer.delivery)) {
@@ -1997,6 +2050,68 @@ mod tests {
         c.handoff
             .lookup(c.offer.binding, c.offer.delivery, true, move |_| Ok(whole))
             .unwrap()
+    }
+
+    // Between turns, the provider can repeat the entire latest request in
+    // the checkpoint's user-request list, before the generated summary.
+    #[test]
+    fn only_a_verbatim_stdin_carry_into_a_model_call_counts() {
+        let c = case(0);
+        let text = handed_then_replaced(&c, Path::Stdin);
+        let input = input_step(1, &text);
+        let carry = |body: &str| {
+            let content = format!(
+                "# Resuming from a compaction\n\n# User Requests\nEarlier requests\n\n\
+                 80. {body}\n\n<summary>\nShortened context."
+            );
+            step(2, "SYSTEM", "CHECKPOINT", &content)
+        };
+        let checkpoint = carry(&text);
+        let mut clipped: serde_json::Value = serde_json::from_str(&checkpoint).unwrap();
+        clipped["truncated_fields"] = serde_json::json!(["content"]);
+        for trace in [
+            vec![input.clone(), step(2, "SYSTEM", "CHECKPOINT", &format!("# Resuming from a compaction\n\n# User Requests\n1. Earlier\n\n<summary>\n80. {text}")), model(3)],
+            vec![input.clone(), checkpoint.clone(), model(3).replace("18923", "0")],
+            vec![input.clone(), checkpoint.clone()],
+            vec![input.clone(), checkpoint.clone(), model(4)],
+            vec![input.clone(), clipped.to_string(), model(3)],
+            vec![
+                input.clone(),
+                carry(&delivery_line(c.offer.delivery)),
+                model(3),
+            ],
+            vec![input.clone(), carry(&format!("other {text}")), model(3)],
+            vec![
+                input.clone(),
+                checkpoint.clone(),
+                model(3),
+                quoting_step(4, &text),
+            ],
+            vec![
+                input.clone(),
+                checkpoint.clone(),
+                model(3),
+                checkpoint.clone(),
+            ],
+            vec![input.clone(), checkpoint.clone(), model(3), model(3)],
+        ] {
+            assert_eq!(replaced_lookup(&c, lines(&trace)), Answer::Held);
+        }
+        let other = case(0);
+        let hook = handed_then_replaced(&other, Path::Hook);
+        assert_eq!(
+            replaced_lookup(
+                &other,
+                lines(&[input_step(1, &hook), carry(&hook), model(3)])
+            ),
+            Answer::Held
+        );
+        assert_eq!(
+            replaced_lookup(&c, lines(&[input, checkpoint, model(3)])),
+            Answer::Accepted {
+                turn: "4a9cc36d:1".to_owned()
+            }
+        );
     }
 
     /// The hook injected the offer, and agy's very next step was a completed
