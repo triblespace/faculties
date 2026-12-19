@@ -967,3 +967,308 @@ fn provider_error_rollover_uses_existing_second_unnamed_codex_login_when_first_i
         unnamed_second
     );
 }
+
+#[test]
+fn independent_short_runs_do_not_trip_crash_loop_guard_or_leak_failed_providers() {
+    use crate::schemas::quota::{PROVIDER_CLAUDE, PROVIDER_CODEX};
+
+    let f = fixture();
+    let host = f.spawn.local_host().unwrap();
+    record_fresh_quota(&f, PROVIDER_CLAUDE, 20.0);
+    record_fresh_quota(&f, PROVIDER_CODEX, 20.0);
+
+    // 1. Independent short Claude run ends on rate_limit.
+    let mut request = f.request("A daily digest zooid across independent runs.");
+    request.provider = Provider::Claude;
+    let first = f.spawn.run(&request).unwrap();
+    let s1 = claude_session_in_script(&f, &first).unwrap();
+    claude_transcript(&f, &s1, TEXT);
+    claude_result(&first, &s1, "rate_limit", true);
+    set_unit(&f, "inactive");
+    settle_as(&f, &first, provider_failure()).unwrap();
+
+    // 2. Independent short Codex run succeeds cleanly (like Dec 16's 2m 51s digest).
+    request.provider = Provider::Codex;
+    let second = f.spawn.run(&request).unwrap();
+    codex_transcript(&f, &second, Some(codex_end(Value::Null)));
+    set_unit(&f, "inactive");
+    settle_as(&f, &second, clean()).unwrap();
+
+    // 3. Independent short Claude run fails with rate_limit (like Dec 17).
+    request.provider = Provider::Claude;
+    let third = f.spawn.run(&request).unwrap();
+    let s3 = claude_session_in_script(&f, &third).unwrap();
+    claude_transcript(&f, &s3, TEXT);
+    claude_result(&third, &s3, "rate_limit", true);
+    set_unit(&f, "inactive");
+    settle_as(&f, &third, provider_failure()).unwrap();
+
+    // 4. Independent short Codex run fails with usage_limit_exceeded (like Dec 18).
+    // Even with four quick runs on this zooid name, this independent start has
+    // chain length 1: neither the 3-context loop guard nor run 3's Claude
+    // failure may carry across independent starts.
+    request.provider = Provider::Codex;
+    let fourth = f.spawn.run(&request).unwrap();
+    codex_transcript(
+        &f,
+        &fourth,
+        Some(codex_end(
+            json!({"codex_error_info": "usage_limit_exceeded"}),
+        )),
+    );
+    set_unit(&f, "inactive");
+    settle_as(&f, &fourth, provider_failure()).unwrap();
+
+    let view = f.spawn.show(&fourth.name).unwrap();
+    assert_eq!(view.runs.len(), 4);
+    let (_, cause) = next_context_due_with_cause(&view, fourth.run, host).unwrap();
+    let NextContextCause::ProviderError {
+        failed_provider,
+        excluded,
+        ..
+    } = cause
+    else {
+        panic!("expected ProviderError cause, got {cause:?}");
+    };
+    assert_eq!(failed_provider, Provider::Codex);
+    assert_eq!(
+        excluded,
+        vec![Offer {
+            provider: Provider::Codex,
+            account: None,
+        }],
+        "independent earlier Claude failure must not be excluded on a fresh start"
+    );
+
+    let NextContext::Started(fifth) = next(&f, &fourth.name, fourth.run).unwrap() else {
+        panic!("fourth run did not roll over to Claude");
+    };
+    assert_eq!(fifth.provider, Provider::Claude);
+    assert_eq!(newest_run(&f.spawn, &fifth).previous_context, [fourth.run]);
+
+    // 5. Linked successor fails on Claude -> now both linked offers are excluded
+    // (chain length 2 < QUICK_CONTEXTS), so rollover moves to Agy.
+    let s5 = claude_session_in_script(&f, &fifth).unwrap();
+    claude_transcript(&f, &s5, TEXT);
+    claude_result(&fifth, &s5, "rate_limit", true);
+    set_unit(&f, "inactive");
+    settle_as(&f, &fifth, provider_failure()).unwrap();
+
+    let view = f.spawn.show(&fifth.name).unwrap();
+    let (_, cause) = next_context_due_with_cause(&view, fifth.run, host).unwrap();
+    let NextContextCause::ProviderError { excluded, .. } = cause else {
+        panic!("expected ProviderError cause on linked successor, got {cause:?}");
+    };
+    assert_eq!(
+        excluded,
+        vec![
+            Offer {
+                provider: Provider::Claude,
+                account: None,
+            },
+            Offer {
+                provider: Provider::Codex,
+                account: None,
+            },
+        ]
+    );
+    let NextContext::Started(sixth) = next(&f, &fifth.name, fifth.run).unwrap() else {
+        panic!("linked successor did not roll over to Agy");
+    };
+    assert_eq!(sixth.provider, Provider::Agy);
+    assert_eq!(newest_run(&f.spawn, &sixth).previous_context, [fifth.run]);
+}
+
+#[test]
+fn linked_quick_context_limit_loop_still_stops_at_guard() {
+    let f = fixture();
+    let host = f.spawn.local_host().unwrap();
+    let mut request = f.request("A zooid that rapidly hits its context limit cleanly.");
+    request.provider = Provider::Claude;
+    let mut current = f.spawn.run(&request).unwrap();
+
+    for round in 1..=QUICK_CONTEXTS {
+        let session = claude_session_in_script(&f, &current).unwrap();
+        claude_transcript(&f, &session, TEXT);
+        claude_result(&current, &session, "prompt_too_long", true);
+        set_unit(&f, "inactive");
+        settle_as(&f, &current, clean()).unwrap();
+        let view = f.spawn.show(&current.name).unwrap();
+        let due = next_context_due_with_cause(&view, current.run, host);
+        if round < QUICK_CONTEXTS {
+            assert!(
+                matches!(due, Ok((_, NextContextCause::LimitReached))),
+                "round {round}: {due:?}"
+            );
+            let NextContext::Started(successor) = next(&f, &current.name, current.run).unwrap()
+            else {
+                panic!("round {round} did not start a successor");
+            };
+            assert_eq!(
+                newest_run(&f.spawn, &successor).previous_context,
+                [current.run]
+            );
+            current = successor;
+        } else {
+            let why = due.unwrap_err();
+            assert!(
+                why.contains("within"),
+                "round {round} rapid exit-0 limit loop must stop at guard: {why}"
+            );
+        }
+    }
+}
+
+#[test]
+fn linked_predecessor_chain_skips_sibling_relaunch_and_handles_skew_and_cycles() {
+    let f = fixture();
+    let host = f.spawn.local_host().unwrap();
+    let mut request = f.request("A zooid with a shared predecessor relaunch.");
+    request.provider = Provider::Claude;
+    let first = f.spawn.run(&request).unwrap();
+    let session = claude_session_in_script(&f, &first).unwrap();
+    claude_transcript(&f, &session, TEXT);
+    claude_result(&first, &session, "prompt_too_long", true);
+    set_unit(&f, "inactive");
+    settle_as(&f, &first, clean()).unwrap();
+
+    let mut view = f.spawn.show(&first.name).unwrap();
+    let base = view.runs[0].clone();
+
+    // Sibling B and relaunch C both point to predecessor A (as local relaunches
+    // can when no new history exists). Chain from C must be [C, A] (len 2), not
+    // [C, B, A] (len 3), so the 3-context loop guard does not fire prematurely.
+    let mut run_b = base.clone();
+    run_b.id = *genid();
+    run_b.previous_context = vec![base.id];
+    let mut run_c = base.clone();
+    run_c.id = *genid();
+    run_c.previous_context = vec![base.id];
+    view.runs = vec![base.clone(), run_b.clone(), run_c.clone()];
+
+    let chain: Vec<Id> = linked_predecessor_chain(&view, 2)
+        .into_iter()
+        .map(|run| run.id)
+        .collect();
+    assert_eq!(chain, vec![run_c.id, base.id]);
+    assert!(matches!(
+        next_context_due_with_cause(&view, run_c.id, host),
+        Ok((_, NextContextCause::LimitReached))
+    ));
+
+    // Clock-skew ordering (predecessor appears after successor in runs) still links.
+    view.runs = vec![run_c.clone(), base.clone()];
+    let skewed: Vec<Id> = linked_predecessor_chain(&view, 0)
+        .into_iter()
+        .map(|run| run.id)
+        .collect();
+    assert_eq!(skewed, vec![run_c.id, base.id]);
+
+    // Open-world cycle terminates cleanly.
+    let mut cyc_a = base.clone();
+    cyc_a.id = *genid();
+    let mut cyc_b = base.clone();
+    cyc_b.id = *genid();
+    cyc_a.previous_context = vec![cyc_b.id];
+    cyc_b.previous_context = vec![cyc_a.id];
+    view.runs = vec![cyc_a.clone(), cyc_b.clone()];
+    let cyc: Vec<Id> = linked_predecessor_chain(&view, 1)
+        .into_iter()
+        .map(|run| run.id)
+        .collect();
+    assert_eq!(cyc, vec![cyc_b.id, cyc_a.id]);
+}
+
+#[test]
+fn demand_offer_excludes_contiguous_failures_on_same_declaration_head_only() {
+    use crate::schemas::quota::{PROVIDER_CLAUDE, PROVIDER_CODEX};
+
+    let f = fixture();
+    // Give Claude the most headroom so selecting Codex / Agy proves exclusion.
+    record_fresh_quota(&f, PROVIDER_CLAUDE, 10.0);
+    record_fresh_quota(&f, PROVIDER_CODEX, 50.0);
+
+    let mut request = f.request("An addressed demand listener.");
+    request.provider = Provider::Claude;
+    let template_launch = f.spawn.run(&request).unwrap();
+    let session = claude_session_in_script(&f, &template_launch).unwrap();
+    claude_transcript(&f, &session, TEXT);
+    claude_result(&template_launch, &session, "rate_limit", true);
+    set_unit(&f, "inactive");
+    settle_as(&f, &template_launch, provider_failure()).unwrap();
+
+    let mut view = f.spawn.show(&template_launch.name).unwrap();
+    let failed_template = view.runs[0].clone();
+    let head_old = *genid();
+    let head_new = *genid();
+
+    let failed_on = |head: Id, provider: &str| {
+        let mut run = failed_template.clone();
+        run.id = *genid();
+        run.previous_context.clear();
+        run.realises = vec![head];
+        run.provider = vec![provider.to_owned()];
+        run.provider_error_ended = true;
+        run
+    };
+
+    // Failure on an older declaration does not leak into head_new.
+    let r_old = failed_on(head_old, "claude");
+    view.runs = vec![r_old.clone()];
+    assert!(demand_excluded_offers(&view, head_new).is_empty());
+    assert_eq!(
+        f.spawn.demand_offer(&view, head_new).unwrap().provider,
+        Provider::Claude
+    );
+
+    // First failure on head_new excludes only Claude (not an unrelated earlier head_old failure).
+    let r_old_agy = failed_on(head_old, "agy");
+    let r1 = failed_on(head_new, "claude");
+    view.runs = vec![r_old_agy.clone(), r1.clone()];
+    assert_eq!(
+        demand_excluded_offers(&view, head_new),
+        vec![Offer {
+            provider: Provider::Claude,
+            account: None,
+        }]
+    );
+    assert_eq!(
+        f.spawn.demand_offer(&view, head_new).unwrap().provider,
+        Provider::Codex
+    );
+
+    // Second contiguous failure on head_new (no previous_context link) excludes both Codex & Claude.
+    let r2 = failed_on(head_new, "codex");
+    view.runs = vec![r_old_agy, r1.clone(), r2.clone()];
+    assert_eq!(
+        demand_excluded_offers(&view, head_new),
+        vec![
+            Offer {
+                provider: Provider::Codex,
+                account: None,
+            },
+            Offer {
+                provider: Provider::Claude,
+                account: None,
+            },
+        ]
+    );
+    // Demand offer filters out providers without known positive quota headroom, so
+    // record fresh quota or inspect demand_excluded_offers directly; verify
+    // demand_offer refuses when only Claude and Codex have known positive headroom.
+    assert!(f.spawn.demand_offer(&view, head_new).is_err());
+
+    // A clean run on head_new resets the exclusion list.
+    let mut r3 = failed_template;
+    r3.id = *genid();
+    r3.previous_context.clear();
+    r3.realises = vec![head_new];
+    r3.provider = vec!["codex".to_owned()];
+    r3.provider_error_ended = false;
+    view.runs = vec![r1, r2, r3];
+    assert!(demand_excluded_offers(&view, head_new).is_empty());
+    assert_eq!(
+        f.spawn.demand_offer(&view, head_new).unwrap().provider,
+        Provider::Claude
+    );
+}

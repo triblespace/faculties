@@ -60,10 +60,10 @@ rewrite an existing generation path. That is a write-once installer policy,
 not filesystem immutability: generation files remain owner-writable, and the
 installer does not `chmod` them read-only.
 
-Atomic activation affects only processes launched afterward. Restart all
-long-lived Faculties writers after installing a cohort, especially armed
-`orient wait` watchers; use `lsof -a -d txt -p <pid>` to verify the executable
-generation actually mapped by a surviving process.
+Atomic activation changes which binaries future launches pick up. Running
+processes keep their mapped executables. Identify which processes need the
+new code and coordinate any necessary refresh with their owners. Use
+`lsof -a -d txt -p <pid>` to verify the executable a process actually uses.
 
 The `migrations` binary lives in the `faculties-migrations` member crate, so
 whole-suite builds need `--workspace` (`cargo build --release --workspace

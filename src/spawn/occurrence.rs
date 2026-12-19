@@ -167,7 +167,7 @@ impl Occurrence {
     /// One line for `zooid show`.
     pub fn line(&self) -> String {
         let state = match &self.disposition {
-            Disposition::Pending => "pending: the next context started here realises it".to_owned(),
+            Disposition::Pending => "pending".to_owned(),
             Disposition::Superseded { by } => format!("superseded by {by:x}; it will not start"),
             Disposition::Started { runs, finished } => format!(
                 "started by run {}{}",

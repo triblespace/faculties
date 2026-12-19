@@ -24,7 +24,11 @@
 
 #[cfg(feature = "discord-voice")]
 use super::voice;
-use super::{gateway, intake, operations::{Discord, Rest}, presence};
+use super::{
+    gateway, intake,
+    operations::{Discord, Rest},
+    presence,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -32,6 +36,8 @@ use std::ffi::OsString;
 use std::future::Future;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -51,7 +57,8 @@ pub const NO_HEARING: &str = "hearing is not built into this discord binary; bui
 /// What `discord live` answers when given nothing to run: only what this
 /// build can run.
 #[cfg(feature = "discord-voice")]
-pub const NOTHING_TO_RUN: &str = "nothing to run: give --guild and --voice-channel to join a voice \
+pub const NOTHING_TO_RUN: &str =
+    "nothing to run: give --guild and --voice-channel to join a voice \
      channel, or --intake-channel or --intake-dms for intake";
 #[cfg(not(feature = "discord-voice"))]
 pub const NOTHING_TO_RUN: &str = "nothing to run: give --intake-channel or --intake-dms for intake";
@@ -255,6 +262,7 @@ pub fn prepare(
                 .iter()
                 .map(|user| user.get())
                 .collect(),
+            activity: None,
         })
     } else {
         None
@@ -288,6 +296,7 @@ pub fn prepare(
                     speaker_started,
                 ),
                 sources,
+                activity: None,
             })
         }
         None => None,
@@ -297,6 +306,7 @@ pub fn prepare(
         intake,
         #[cfg(feature = "discord-voice")]
         voice,
+        voice_activity: None,
         gateway_url,
     })
 }
@@ -354,6 +364,99 @@ fn default_root(xdg_data_home: Option<OsString>, home: Option<OsString>) -> Resu
     Ok(data.join("faculties/discord"))
 }
 
+/// Shared lock-free activity signal emitted by an in-process [`Live`] session
+/// so co-resident background GPU workers (such as in-node WeMM upkeep) can
+/// cooperatively yield while Discord voice is active or recently active.
+#[derive(Debug, Default)]
+pub struct VoiceActivity {
+    present: AtomicBool,
+    gpu_active: AtomicUsize,
+    last_activity_ms: AtomicU64,
+}
+
+/// RAII guard marking an active Discord voice GPU operation (speech synthesis
+/// or utterance/voice-message transcription). Updates `last_activity_ms` on
+/// both entry and exit so the quiet window begins after the operation finishes.
+pub struct VoiceActivityGuard<'a> {
+    activity: &'a VoiceActivity,
+}
+
+impl Drop for VoiceActivityGuard<'_> {
+    fn drop(&mut self) {
+        self.activity.note_activity_now();
+        self.activity.gpu_active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl VoiceActivity {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record whether any non-bot member is currently in the tracked voice channel.
+    pub fn set_present(&self, present: bool, now_ms: u64) {
+        let was_present = self.present.swap(present, Ordering::AcqRel);
+        if present || was_present {
+            self.note_activity_at(now_ms);
+        }
+    }
+
+    /// Record voice activity at `now_ms` (Unix epoch milliseconds).
+    pub fn note_activity_at(&self, now_ms: u64) {
+        self.last_activity_ms.fetch_max(now_ms, Ordering::AcqRel);
+    }
+
+    /// Record voice activity at the current wall-clock time.
+    pub fn note_activity_now(&self) {
+        self.note_activity_at(unix_ms(std::time::SystemTime::now()));
+    }
+
+    /// Mark the start of an active GPU voice operation (synthesis or transcription).
+    pub fn begin_gpu_work(&self) -> VoiceActivityGuard<'_> {
+        self.gpu_active.fetch_add(1, Ordering::AcqRel);
+        self.note_activity_now();
+        VoiceActivityGuard { activity: self }
+    }
+
+    /// Whether any non-bot user is currently in the tracked voice channel.
+    pub fn is_present(&self) -> bool {
+        self.present.load(Ordering::Acquire)
+    }
+
+    /// Whether speech synthesis or voice transcription is currently running on the GPU.
+    pub fn is_gpu_active(&self) -> bool {
+        self.gpu_active.load(Ordering::Acquire) > 0
+    }
+
+    /// If background GPU upkeep should defer for Discord voice, returns the
+    /// remaining duration to wait before checking again (`None` when quiet).
+    pub fn next_quiet_after(&self, quiet: Duration) -> Option<Duration> {
+        self.next_quiet_after_at(unix_ms(std::time::SystemTime::now()), quiet)
+    }
+
+    /// Deterministic version of [`Self::next_quiet_after`] at `now_ms`.
+    pub fn next_quiet_after_at(&self, now_ms: u64, quiet: Duration) -> Option<Duration> {
+        if self.is_present() || self.is_gpu_active() {
+            return Some(Duration::from_secs(3));
+        }
+        let quiet_ms = u64::try_from(quiet.as_millis()).unwrap_or(u64::MAX);
+        if quiet_ms == 0 {
+            return None;
+        }
+        let last = self.last_activity_ms.load(Ordering::Acquire);
+        if last == 0 {
+            return None;
+        }
+        let elapsed = now_ms.saturating_sub(last);
+        (elapsed < quiet_ms).then(|| Duration::from_millis(quiet_ms - elapsed))
+    }
+
+    /// Whether Discord voice is currently active or within `quiet` of its last activity.
+    pub fn is_busy(&self, quiet: Duration) -> bool {
+        self.next_quiet_after(quiet).is_some()
+    }
+}
+
 /// What the resident process holds on the gateway session.
 pub struct Live {
     pub token: String,
@@ -362,12 +465,21 @@ pub struct Live {
     /// The voice connection, when a voice channel is configured.
     #[cfg(feature = "discord-voice")]
     pub voice: Option<voice::Config>,
+    /// Optional shared voice activity signal for co-resident background GPU workers.
+    pub voice_activity: Option<Arc<VoiceActivity>>,
     /// Override for Discord's gateway WebSocket URL (`None` uses Discord's production gateway).
     #[doc(hidden)]
     pub gateway_url: Option<String>,
 }
 
 impl Live {
+    /// Attach a shared [`VoiceActivity`] signal to observe presence, hearing,
+    /// and speech playback inside the same process.
+    pub fn with_voice_activity(mut self, activity: Arc<VoiceActivity>) -> Self {
+        self.voice_activity = Some(activity);
+        self
+    }
+
     /// An empty session with neither intake nor voice (causes [`run_until`] to
     /// return an immediate error; useful for testing fatal-exit handling across
     /// feature configurations).
@@ -378,6 +490,7 @@ impl Live {
             intake: None,
             #[cfg(feature = "discord-voice")]
             voice: None,
+            voice_activity: None,
             gateway_url: None,
         }
     }
@@ -465,6 +578,7 @@ pub async fn run_until(live: Live, stop: impl Future<Output = ()>) -> Result<()>
         backoff: gateway::BACKOFF,
     });
     // Who is in the voice channel, to tell joins and leaves apart.
+    let voice_activity = live.voice_activity.clone();
     #[cfg(feature = "discord-voice")]
     let mut members = live
         .voice
@@ -473,7 +587,14 @@ pub async fn run_until(live: Live, stop: impl Future<Output = ()>) -> Result<()>
     #[cfg(not(feature = "discord-voice"))]
     let mut members: Option<presence::Members> = None;
     #[cfg(feature = "discord-voice")]
-    let mut voice_task = live.voice.map(|config| {
+    let mut voice_task = live.voice.map(|mut config| {
+        if let Some(activity) = &voice_activity {
+            config.activity = Some(Arc::clone(activity));
+            #[cfg(feature = "discord-hearing")]
+            if let Some(hearing) = config.hearing.as_mut() {
+                hearing.activity = Some(Arc::clone(activity));
+            }
+        }
         // What is heard is stored through intake.
         #[cfg(feature = "discord-hearing")]
         let hears = config.hearing.is_some();
@@ -507,9 +628,16 @@ pub async fn run_until(live: Live, stop: impl Future<Output = ()>) -> Result<()>
                 };
             }
             Some(event) = discord.events.recv() => {
+                let now_ms = unix_ms(std::time::SystemTime::now());
                 if let Some(worker) = &mut intake {
-                    let now_ms = unix_ms(std::time::SystemTime::now());
                     to_intake(worker, members.as_mut(), &event, now_ms);
+                } else if let (gateway::Event::Dispatch(dispatch), Some(members)) =
+                    (&event, members.as_mut())
+                {
+                    let _ = members.observe(dispatch, now_ms);
+                }
+                if let (Some(activity), Some(members)) = (&voice_activity, &members) {
+                    activity.set_present(members.any_present(), now_ms);
                 }
                 if let (gateway::Event::Dispatch(dispatch), Some(beside)) = (event, &voice_task) {
                     let _ = beside.dispatches.send(dispatch);
@@ -859,5 +987,82 @@ mod tests {
             rustls::crypto::CryptoProvider::get_default().is_some(),
             "rustls process-default CryptoProvider must be installed"
         );
+    }
+
+    #[test]
+    fn voice_activity_tracks_presence_gpu_work_and_quiet_window() {
+        let activity = VoiceActivity::new();
+        let quiet = Duration::from_secs(600);
+        // Fresh state with no activity is quiet immediately.
+        assert_eq!(activity.next_quiet_after_at(1_000_000, quiet), None);
+        assert!(!activity.is_present());
+        assert!(!activity.is_gpu_active());
+
+        // User joins voice channel -> busy while present.
+        activity.set_present(true, 1_000_000);
+        assert!(activity.is_present());
+        assert_eq!(
+            activity.next_quiet_after_at(1_100_000, quiet),
+            Some(Duration::from_secs(3))
+        );
+
+        // User leaves at 1_200_000 -> quiet cooldown counts from departure.
+        activity.set_present(false, 1_200_000);
+        assert!(!activity.is_present());
+        assert_eq!(
+            activity.next_quiet_after_at(1_500_000, quiet),
+            Some(Duration::from_secs(300))
+        );
+        // Once quiet window expires, upkeep may resume.
+        assert_eq!(activity.next_quiet_after_at(1_800_000, quiet), None);
+
+        // Zero quiet window yields only while someone is present or GPU work is in flight.
+        activity.note_activity_at(1_900_000);
+        assert_eq!(
+            activity.next_quiet_after_at(1_900_100, Duration::ZERO),
+            None
+        );
+        {
+            let _guard = activity.begin_gpu_work();
+            assert!(activity.is_gpu_active());
+            assert_eq!(
+                activity.next_quiet_after_at(1_900_100, Duration::ZERO),
+                Some(Duration::from_secs(3))
+            );
+        }
+        assert!(!activity.is_gpu_active());
+        assert_eq!(
+            activity.next_quiet_after_at(1_900_100, Duration::ZERO),
+            None
+        );
+    }
+
+    #[test]
+    fn presence_any_present_survives_ready_until_guild_create() {
+        let guild = NonZeroU64::new(100).unwrap();
+        let channel = NonZeroU64::new(200).unwrap();
+        let mut members = presence::Members::new(guild, channel);
+        assert!(!members.any_present());
+        members.observe(&json!({"t": "READY", "d": {"user": {"id": "1"}}}), 1000);
+        members.observe(
+            &json!({
+                "t": "GUILD_CREATE",
+                "d": {
+                    "id": "100",
+                    "voice_states": [{"user_id": "42", "channel_id": "200", "session_id": "s1"}]
+                }
+            }),
+            2000,
+        );
+        assert!(members.any_present());
+        // Session reconnect READY moves present -> remembered: still reports present.
+        members.observe(&json!({"t": "READY", "d": {"user": {"id": "1"}}}), 3000);
+        assert!(members.any_present());
+        // GUILD_CREATE with empty voice_states clears presence.
+        members.observe(
+            &json!({"t": "GUILD_CREATE", "d": {"id": "100", "voice_states": []}}),
+            4000,
+        );
+        assert!(!members.any_present());
     }
 }

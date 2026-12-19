@@ -102,7 +102,12 @@ impl<F: std::future::Future + ?Sized> std::future::Future for WithBound<F> {
 impl Binder for TestBinder {
     type Model = WemmIdentity;
 
-    fn bind(&mut self, identity: WemmIdentity) -> Result<WemmIdentity> {
+    fn bind(
+        &mut self,
+        identity: WemmIdentity,
+        _snapshot: &impl StoreRead,
+        _node: &crate::storage::NodeId,
+    ) -> Result<WemmIdentity> {
         self.log.lock().unwrap().binds.push(identity);
         std::thread::sleep(self.bind_takes);
         anyhow::ensure!(
@@ -1904,15 +1909,11 @@ fn keyed_wemm_derive_replicates_to_cold_second_holder_and_rejects_unadmitted_pro
     use triblespace::core::capability::capability_action;
     use triblespace::core::collection::descriptor::named_with_policies;
     use triblespace::core::collection::successor::quorum_binding;
-    use triblespace::core::collection::{
-        KeyedDerive, KeyedFoundation, ACTION_READ, ACTION_WRITE,
-    };
+    use triblespace::core::collection::{KeyedDerive, KeyedFoundation, ACTION_READ, ACTION_WRITE};
     use triblespace::core::inline::encodings::hash::Handle;
     use triblespace::core::inline::Inline;
     use triblespace::core::repo::{BlobStoreGet, BlobStorePut, KeyedCommitRead};
-    use triblespace::core::signing::{
-        SigningPublicKey, SigningSignature, SCHEME_ML_DSA_44,
-    };
+    use triblespace::core::signing::{SigningPublicKey, SigningSignature, SCHEME_ML_DSA_44};
     use triblespace::core::signing_key_file;
     use triblespace::core::trible::TribleSet;
     use triblespace::prelude::{find, pattern};
@@ -1974,7 +1975,12 @@ fn keyed_wemm_derive_replicates_to_cold_second_holder_and_rejects_unadmitted_pro
     impl Binder for RowBinder {
         type Model = WemmIdentity;
 
-        fn bind(&mut self, identity: WemmIdentity) -> Result<WemmIdentity> {
+        fn bind(
+            &mut self,
+            identity: WemmIdentity,
+            _snapshot: &impl StoreRead,
+            _node: &crate::storage::NodeId,
+        ) -> Result<WemmIdentity> {
             self.log.lock().unwrap().binds.push(identity);
             Ok(identity)
         }
@@ -2082,35 +2088,36 @@ fn keyed_wemm_derive_replicates_to_cold_second_holder_and_rejects_unadmitted_pro
 
     // Step 1: Register the index and write both facts before deriving either.
     let storage_a = Storage::shared_local(pile_a.clone(), Some(key_a_path.clone()));
-    let (source, target, alpha_handle, beta_handle, alpha_locator) = storage_a.with_authored(|writer, _| {
-        let source = writer
-            .store()
-            .register_collection::<SimpleArchive>(source_desc.clone())?;
-        let mut frag_a = entity! { _ @ metadata::name: alpha_text };
-        let alpha_h = frag_a.put::<UTF8String, _>(alpha_text.to_owned());
-        let commit_a = writer.commit(source, frag_a)?;
-        let crate::storage::Commit::Keyed(kc_a) = commit_a else {
-            panic!("expected keyed commit on successor source");
-        };
-        let mut frag_b = entity! { _ @ metadata::name: beta_text };
-        let beta_h = frag_b.put::<UTF8String, _>(beta_text.to_owned());
-        writer.commit(source, frag_b)?;
-        let before = writer.store().snapshot()?;
-        let (_, target) = super::super::register_index(
-            writer.store(),
-            source,
-            &[metadata::name.id()],
-            model,
-            &before,
-        )?;
-        Ok((
-            source,
-            target,
-            alpha_h.raw,
-            beta_h.raw,
-            SourceLocator::of(kc_a.data().raw),
-        ))
-    })?;
+    let (source, target, alpha_handle, beta_handle, alpha_locator) =
+        storage_a.with_authored(|writer, _| {
+            let source = writer
+                .store()
+                .register_collection::<SimpleArchive>(source_desc.clone())?;
+            let mut frag_a = entity! { _ @ metadata::name: alpha_text };
+            let alpha_h = frag_a.put::<UTF8String, _>(alpha_text.to_owned());
+            let commit_a = writer.commit(source, frag_a)?;
+            let crate::storage::Commit::Keyed(kc_a) = commit_a else {
+                panic!("expected keyed commit on successor source");
+            };
+            let mut frag_b = entity! { _ @ metadata::name: beta_text };
+            let beta_h = frag_b.put::<UTF8String, _>(beta_text.to_owned());
+            writer.commit(source, frag_b)?;
+            let before = writer.store().snapshot()?;
+            let (_, target) = super::super::register_index(
+                writer.store(),
+                source,
+                &[metadata::name.id()],
+                model,
+                &before,
+            )?;
+            Ok((
+                source,
+                target,
+                alpha_h.raw,
+                beta_h.raw,
+                SourceLocator::of(kc_a.data().raw),
+            ))
+        })?;
     storage_a.close()?;
 
     // Step 2: Copy the pre-derivation pile to Host C.
@@ -2197,8 +2204,8 @@ fn keyed_wemm_derive_replicates_to_cold_second_holder_and_rejects_unadmitted_pro
         let upkeep_b = Upkeep::alone(reg_b, sink_b);
         // Prime Host B's local query embedding cache for `alpha_text`.
         let _ = Asked::text_as(&storage_b, model, alpha_text, Duration::ZERO);
-        let answered = storage_b
-            .with_authored(|writer, rt| upkeep_b.other().serve_queries(writer, rt))?;
+        let answered =
+            storage_b.with_authored(|writer, rt| upkeep_b.other().serve_queries(writer, rt))?;
         assert_eq!(answered, 1);
         let asked = Asked::text_as(&storage_b, model, alpha_text, Duration::ZERO)?;
         let scores = storage_b.with_authored(|writer, rt| {
@@ -2228,11 +2235,7 @@ fn keyed_wemm_derive_replicates_to_cold_second_holder_and_rejects_unadmitted_pro
             };
             let (after_seed, _) = rt.block_on(WithBound {
                 model,
-                inner: node.backfill::<RowStandIn>(
-                    writer.store(),
-                    target,
-                    Budget::SourceBytes(1),
-                ),
+                inner: node.backfill::<RowStandIn>(writer.store(), target, Budget::SourceBytes(1)),
             })?;
             assert_eq!(underived(&after_seed, source, target)?, 1);
             Ok(())
@@ -2319,4 +2322,76 @@ fn keyed_wemm_derive_replicates_to_cold_second_holder_and_rejects_unadmitted_pro
         storage_b.close()?;
     }
     Ok(())
+}
+
+/// Exercise the production binder inside the same Storage lease as the owner.
+/// A real, admitted collection without the requested root gets us through
+/// model resolution without touching CUDA or the device-copy lock.
+fn shared_bind(query_only: bool) {
+    let fixture = Fixture::new(1);
+    let mut model = identity(1, GB10_NATIVE_BF16_PROFILE);
+    model.model_collection = fixture
+        .storage
+        .with_store(|store, _, _| {
+            let name =
+                crate::collection_names::require_name(crate::schemas::models::COLLECTION_SCOPE_ID);
+            let collection: Collection<SimpleArchive> =
+                store.collection(name, fixture.policy.clone())?;
+            Ok(collection.handle())
+        })
+        .unwrap();
+    if query_only {
+        let asked = crate::wemm::resident::with_wait(Duration::ZERO, || {
+            crate::wemm::resident::text_embedding(
+                &fixture.storage,
+                model,
+                "pending",
+                Duration::ZERO,
+            )
+        });
+        assert!(asked.is_err());
+    } else {
+        fixture.name_by_a_record(fixture.declare(model));
+    }
+    let lines = Arc::default();
+    let binder = SessionBinder::from_storage(fixture.storage.clone(), None, None).unwrap();
+    let mut upkeep = Upkeep::alone(
+        Registration::checked(config(1, &[model]), binder, collector(&lines)).unwrap(),
+        collector(&lines),
+    );
+    let storage = fixture.storage.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        if query_only {
+            storage
+                .with_authored(|writer, rt| {
+                    assert_eq!(upkeep.other().serve_queries(writer, rt)?, 0);
+                    Ok(())
+                })
+                .unwrap();
+        } else {
+            upkeep.pass(&storage).unwrap();
+        }
+        tx.send(()).unwrap();
+    });
+    rx.recv_timeout(Duration::from_secs(10))
+        .expect("shared WeMM bind did not return");
+    worker.join().unwrap();
+    let log = lines.lock().unwrap();
+    assert!(
+        log.iter()
+            .any(|line| line.contains("is not stated by the model collection")),
+        "{log:?}"
+    );
+    fixture.storage.with_store(|_, _, _| Ok(())).unwrap();
+}
+
+#[test]
+fn shared_bind_from_pending_index_returns_without_reentry() {
+    shared_bind(false);
+}
+
+#[test]
+fn shared_bind_from_query_alone_returns_without_reentry() {
+    shared_bind(true);
 }

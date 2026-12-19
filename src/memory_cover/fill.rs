@@ -193,7 +193,7 @@ pub fn select_recollection_cut(
     eligible: &[bool],
     budget: usize,
 ) -> RecollectionCut {
-    select_recollection_cut_with_preference(spans, costs, eligible, budget, None)
+    select_recollection_cut_with_preference(spans, costs, eligible, budget, None, None)
 }
 
 pub(super) fn select_recollection_cut_with_preference(
@@ -202,6 +202,7 @@ pub(super) fn select_recollection_cut_with_preference(
     eligible: &[bool],
     budget: usize,
     preferred: Option<&[bool]>,
+    neutral_min_level: Option<u32>,
 ) -> RecollectionCut {
     assert_eq!(spans.len(), costs.len());
     assert_eq!(spans.len(), eligible.len());
@@ -230,6 +231,8 @@ pub(super) fn select_recollection_cut_with_preference(
     for bucket in (0..buckets).rev() {
         let width = LOW.pow(bucket);
         let size = share / most_listed(bucket);
+        let bucket_preferred =
+            preferred.filter(|_| neutral_min_level.is_none_or(|min| bucket < min));
         let mut spare = 0usize;
         let mut start = bucket_end(now, bucket + 1);
         while start < bucket_end(now, bucket) {
@@ -244,7 +247,7 @@ pub(super) fn select_recollection_cut_with_preference(
                 piece,
                 space,
                 &mut cut.cover,
-                preferred,
+                bucket_preferred,
             );
             finished_entries.extend(cut.cover[before..].iter().map(|&idx| (idx, bucket)));
             spare = space - spent;
@@ -675,6 +678,7 @@ mod tests {
             &eligible,
             100,
             Some(&[false, true, false, false]),
+            None,
         );
         assert_eq!(tinted.cover, [1, 2, 3]);
         assert_eq!(tinted.finished_levels, plain.finished_levels);
@@ -809,5 +813,93 @@ mod tests {
         assert_eq!(none_elig.finished, 0);
         assert!(none_elig.finished_levels.is_empty());
         assert!(none_elig.sealed_boundaries().is_empty());
+    }
+
+    /// `neutral_min_level = Some(1)` prevents cheaper-authored-overlap
+    /// substitution inside `level >= 1` while still allowing it inside `level == 0`.
+    #[test]
+    fn neutral_min_level_prevents_older_bucket_overlap_substitution_while_keeping_level_0_personal()
+    {
+        // Anchor now = 200:
+        // bucket_end(200, 1) = (200/4 - 1)*4 = 196 -> bucket 0 is [196..200) (4 pieces, size = share/7)
+        // bucket_end(200, 2) = (200/16 - 1)*16 = 176 -> bucket 1 is [176..196) (5 pieces, size = share/6)
+        // bucket 2 starts below 176 -> anchor at piece 160 so buckets == 3.
+        // Putting candidates in the FIRST piece of bucket 1 ([176..180)) and bucket 0 ([196..197))
+        // ensures spare == 0 so space == size exactly, and only one of the two overlapping
+        // candidates fits per piece.
+        let p = |piece: i128, off: i128| piece * PIECE_NS + off;
+        let budget = 2_400; // share = 0.75 * 2400 / 3 = 600 -> bucket 1 size = 100, bucket 0 size = 85
+        let b1_w = 4 * PIECE_NS;
+        let b0_w = PIECE_NS;
+        let spans = vec![
+            // Anchor in bucket 2 so buckets == 3.
+            (p(160, 0), p(160, 100), id(1)),
+            // Bucket 1 first piece [176..180), space = 100:
+            // idx 1 = exact-fit neutral (cost 90, width = 0.90 * b1_w)
+            // idx 2 = slightly shifted preferred (cost 80, within 1/8 slop of idx 1)
+            (p(176, 0), p(176, b1_w * 9 / 10), id(2)),
+            (p(176, 1), p(176, b1_w * 9 / 10 - 1), id(3)),
+            // Bucket 0 first piece [196..197), space = 85:
+            // idx 3 = exact-fit neutral (cost 80, width = 80/85 * b0_w)
+            // idx 4 = slightly shifted preferred (cost 75, within 1/8 slop of idx 3)
+            (p(196, 0), p(196, b0_w * 80 / 85), id(4)),
+            (p(196, 1), p(196, b0_w * 80 / 85 - 1), id(5)),
+            // Open piece [200..201): sets now = 200.
+            (p(200, 0), p(200, 100), id(6)),
+        ];
+        let costs = vec![50, 90, 80, 80, 75, 50];
+        let eligible = vec![true; spans.len()];
+        let pref = vec![false, false, true, false, true, false];
+
+        let plain =
+            select_recollection_cut_with_preference(&spans, &costs, &eligible, budget, None, None);
+        let all_pref = select_recollection_cut_with_preference(
+            &spans,
+            &costs,
+            &eligible,
+            budget,
+            Some(&pref),
+            None,
+        );
+        let ge1_neutral = select_recollection_cut_with_preference(
+            &spans,
+            &costs,
+            &eligible,
+            budget,
+            Some(&pref),
+            Some(1),
+        );
+        let ge0_neutral = select_recollection_cut_with_preference(
+            &spans,
+            &costs,
+            &eligible,
+            budget,
+            Some(&pref),
+            Some(0),
+        );
+
+        // Plain picks neutral idx 1 in bucket 1 and idx 3 in bucket 0.
+        assert!(plain.cover.contains(&1) && !plain.cover.contains(&2));
+        assert!(plain.cover.contains(&3) && !plain.cover.contains(&4));
+
+        // All-preferred substitutes BOTH bucket 1 (1 -> 2) and bucket 0 (3 -> 4).
+        assert!(all_pref.cover.contains(&2) && !all_pref.cover.contains(&1));
+        assert!(all_pref.cover.contains(&4) && !all_pref.cover.contains(&3));
+
+        // neutral_min_level = Some(1): bucket 1 stays neutral (idx 1!), bucket 0 substitutes (idx 4!).
+        assert!(
+            ge1_neutral.cover.contains(&1) && !ge1_neutral.cover.contains(&2),
+            "bucket 1 must stay neutral under Some(1): {:?}",
+            ge1_neutral.cover
+        );
+        assert!(
+            ge1_neutral.cover.contains(&4) && !ge1_neutral.cover.contains(&3),
+            "bucket 0 must stay personal under Some(1): {:?}",
+            ge1_neutral.cover
+        );
+
+        // neutral_min_level = Some(0): both bucket 1 and bucket 0 match plain exactly.
+        assert_eq!(ge0_neutral.cover, plain.cover);
+        assert_eq!(ge0_neutral.finished_levels, plain.finished_levels);
     }
 }

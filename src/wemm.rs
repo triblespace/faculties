@@ -391,13 +391,15 @@ pub struct Session {
     tokenizer: Option<Id>,
     model: PathBuf,
     backing: BackingIdentity,
-    _source: mary::model_collection::ModelPileSnapshot,
+    /// Keeps the mapped model pile snapshot alive while weights alias its pages
+    /// (`WeightResidence::PileAliased`); dropped once copied under `DeviceCopy`.
+    _source: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 /// Everything a binding needs that is decided on the CPU: the frozen model
 /// collection, the selected root, and the assets read from that root.
-pub struct Resolved {
-    pub snapshot: mary::model_collection::ModelPileSnapshot,
+pub struct Resolved<S = triblespace::core::repo::pile::PileSnapshot> {
+    pub snapshot: mary::model_collection::ModelSnapshot<S>,
     pub collection: Collection<SimpleArchive>,
     pub root: Id,
     pub assets: Assets,
@@ -429,12 +431,12 @@ fn resolve_workspace(
     resolve_snapshot(pile, handle, root, snapshot)
 }
 
-fn resolve_snapshot(
+fn resolve_snapshot<S: BlobStoreGet>(
     pile: &Path,
     handle: CollectionHandle,
     root: Id,
-    snapshot: mary::model_collection::ModelPileSnapshot,
-) -> Result<Resolved> {
+    snapshot: mary::model_collection::ModelSnapshot<S>,
+) -> Result<Resolved<S>> {
     let collection = Collection::<SimpleArchive>::open(snapshot.store(), handle)
         .map_err(|error| anyhow::anyhow!("open the model collection: {error}"))?;
     anyhow::ensure!(
@@ -520,6 +522,30 @@ fn identity_in(model_collection: CollectionHandle) -> Result<WemmIdentity> {
     })
 }
 
+fn identity_for_storage(storage: &crate::storage::Storage) -> Result<WemmIdentity> {
+    use crate::schemas::models::COLLECTION_SCOPE_ID;
+    match storage.collection_routes() {
+        Some(routes) => {
+            let models = *routes
+                .get(&COLLECTION_SCOPE_ID)
+                .context("the selected workspace has no models role")?;
+            let identity = identity_in(models)?;
+            storage.with_authored(|writer, runtime| {
+                let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
+                storage.read_selected_in(
+                    &reader,
+                    &writer.key().id(),
+                    COLLECTION_SCOPE_ID,
+                    models,
+                )?;
+                Ok(())
+            })?;
+            Ok(identity)
+        }
+        None => identity_from_env(),
+    }
+}
+
 /// A text or content query embedded by the resident maintainer
 /// ([`resident::text_embedding`], [`resident::content_embedding`]), ready to
 /// score any index of its model on the CPU. Holds no model and no device.
@@ -538,10 +564,11 @@ enum AskedFor {
 }
 
 impl Asked {
-    /// `text`, embedded by the model the environment names
-    /// ([`identity_from_env`]), waiting at most `wait` for the maintainer.
+    /// `text`, embedded by the model the selected workspace's `models` role
+    /// (with READ admission) or the standalone environment names, waiting at
+    /// most `wait` for the maintainer.
     pub fn text(storage: &crate::storage::Storage, text: &str, wait: Duration) -> Result<Self> {
-        Self::text_as(storage, identity_from_env()?, text, wait)
+        Self::text_as(storage, identity_for_storage(storage)?, text, wait)
     }
 
     /// `text`, embedded by the model `identity` names.
@@ -562,14 +589,24 @@ impl Asked {
     }
 
     /// The stored `content`, read the way the index reads it and embedded
-    /// by the model the environment names, waiting at most `wait` for the
-    /// maintainer.
+    /// by the model the selected workspace's `models` role (with READ
+    /// admission) or the standalone environment names, waiting at most `wait`
+    /// for the maintainer.
     pub fn content(
         storage: &crate::storage::Storage,
         content: resident::ContentHandle,
         wait: Duration,
     ) -> Result<Self> {
-        let identity = identity_from_env()?;
+        Self::content_as(storage, identity_for_storage(storage)?, content, wait)
+    }
+
+    /// The stored `content`, embedded by the model `identity` names.
+    pub fn content_as(
+        storage: &crate::storage::Storage,
+        identity: WemmIdentity,
+        content: resident::ContentHandle,
+        wait: Duration,
+    ) -> Result<Self> {
         let profile = known_profile(identity)?;
         let embedding = resident::content_embedding(storage, identity, content, wait)?;
         Ok(Self {
@@ -843,32 +880,70 @@ impl Session {
         residence: WeightResidence,
         copy_min_free: u64,
     ) -> Result<Self> {
+        let request = Self::identity_request(identity, residence, copy_min_free)?;
+        Self::bind(pile, request, &CopyHost::this_host())
+    }
+
+    /// Bind from the observation that selected the work. The caller already
+    /// holds the storage session for this pass or query.
+    fn bind_identity_from_snapshot(
+        storage: &crate::storage::Storage,
+        snapshot: &impl StoreRead,
+        node: &crate::storage::NodeId,
+        identity: WemmIdentity,
+        residence: WeightResidence,
+        copy_min_free: u64,
+    ) -> Result<Self> {
+        let request = Self::identity_request(identity, residence, copy_min_free)?;
+        let pile = storage.path().to_path_buf();
+        Self::bind_resolving(
+            &pile,
+            request,
+            &CopyHost::this_host(),
+            |path, handle, root| {
+                resolve_snapshot(
+                    path,
+                    handle,
+                    root,
+                    crate::model_storage::models_in_snapshot(storage, snapshot, node, handle)?,
+                )
+            },
+        )
+    }
+
+    fn identity_request(
+        identity: WemmIdentity,
+        residence: WeightResidence,
+        copy_min_free: u64,
+    ) -> Result<BindRequest> {
         let profile = WemmProfile::of(identity.kernel_profile).with_context(|| {
             format!(
                 "kernel profile {:X} is not one this build runs (bf16, w4a4, w4a4-vw4a16)",
                 identity.kernel_profile
             )
         })?;
-        let request = BindRequest {
+        Ok(BindRequest {
             collection: identity.model_collection,
             root: identity.model_root,
             profile,
             residence,
             copy_min_free,
-        };
-        Self::bind(pile, request, &CopyHost::this_host())
+        })
     }
 
     fn bind(pile: &Path, request: BindRequest, host: &CopyHost) -> Result<Self> {
         Self::bind_resolving(pile, request, host, resolve)
     }
 
-    fn bind_resolving(
+    fn bind_resolving<S>(
         pile: &Path,
         request: BindRequest,
         host: &CopyHost,
-        resolve: impl FnOnce(&Path, CollectionHandle, Id) -> Result<Resolved>,
-    ) -> Result<Self> {
+        resolve: impl FnOnce(&Path, CollectionHandle, Id) -> Result<Resolved<S>>,
+    ) -> Result<Self>
+    where
+        S: BlobStoreGet + Send + Sync + 'static,
+    {
         #[cfg(test)]
         if FORBID_IN_PROCESS_LOAD.with(Cell::get) {
             panic!("in-process WeMM model load is forbidden on query call sites");
@@ -993,6 +1068,10 @@ impl Session {
         // staging, completed inside from_frozen_with, so the next bind's
         // MemAvailable reading already sees them: only now may it read.
         drop(admission);
+        let source: Option<Box<dyn std::any::Any + Send + Sync>> = match residence {
+            WeightResidence::PileAliased => Some(Box::new(snapshot)),
+            WeightResidence::DeviceCopy => None,
+        };
         Ok(Self {
             runtime: Arc::new(Mutex::new(runtime)),
             identity,
@@ -1001,7 +1080,7 @@ impl Session {
             tokenizer,
             model,
             backing,
-            _source: snapshot,
+            _source: source,
         })
     }
 
@@ -3492,7 +3571,7 @@ mod tests {
                     writer,
                     runtime,
                     |_| true,
-                    |_, input| Ok(Some(stand_in_embedding(input))),
+                    |_, input, _| Ok(Some(stand_in_embedding(input))),
                 )
             })
             .unwrap()
@@ -4319,6 +4398,209 @@ mod tests {
 
         std::fs::write(dir.join("stop"), b"").unwrap();
         assert!(child.wait().unwrap().success());
+        fixture.storage.close().unwrap();
+    }
+
+    /// Workspace-routed `memory similar` must refuse when the workspace lacks a
+    /// `models` role or READ admission on it (without writing any query), and
+    /// succeed via the workspace's explicit `models` route once admitted.
+    #[test]
+    fn workspace_memory_similar_routes_models_role_checks_read_and_ranks() {
+        if !isolated("workspace_memory_similar_routes_models_role_checks_read_and_ranks") {
+            return;
+        }
+        use crate::memory::Memory;
+        use crate::schemas::{memory, models};
+        use std::collections::BTreeMap;
+
+        let fixture = fixture();
+        let _env = fixture.env();
+        // Remove ambient TRIBLESPACE_COLLECTION_MODELS to prove workspace routing
+        // resolves the explicit models role rather than falling back to env.
+        unsafe {
+            std::env::remove_var("TRIBLESPACE_COLLECTION_MODELS");
+        }
+
+        let mem_handle = fixture
+            .storage
+            .with_store(|store, signer, _| {
+                let col = crate::collection_names::open_configured(
+                    store,
+                    memory::DEFAULT_SCOPE_ID,
+                    signer.verifying_key(),
+                )?;
+                Ok(col.handle())
+            })
+            .unwrap();
+
+        // 1) Workspace without a models role fails closed before asking.
+        let mut no_models = BTreeMap::new();
+        no_models.insert(memory::DEFAULT_SCOPE_ID, mem_handle);
+        let ws_no_models = fixture.storage.clone().with_collections(no_models);
+        let err = Memory::with_storage(ws_no_models)
+            .similar("baking bread", &mut crate::out::Out::new(&mut |_| Ok(())))
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("no models role"),
+            "missing models role should fail closed: {err:#}"
+        );
+        assert_eq!(fixture.queries(), 0, "refused call must write no query");
+
+        // 2) Workspace whose models role denies READ to this signer fails closed.
+        let denied_models = fixture
+            .storage
+            .with_store(|store, _, _| {
+                let foreign = SigningKey::from_bytes(&[0x99; 32]);
+                let policy = crate::collection_names::private_policy(foreign.verifying_key());
+                let col = store.collection("models-foreign", policy)?;
+                Ok(col.handle())
+            })
+            .unwrap();
+        let mut denied_routes = BTreeMap::new();
+        denied_routes.insert(memory::DEFAULT_SCOPE_ID, mem_handle);
+        denied_routes.insert(models::COLLECTION_SCOPE_ID, denied_models);
+        let ws_denied = fixture.storage.clone().with_collections(denied_routes);
+        let err = Memory::with_storage(ws_denied)
+            .similar("baking bread", &mut crate::out::Out::new(&mut |_| Ok(())))
+            .unwrap_err();
+        assert!(
+            !format!("{err:#}").contains("did not answer"),
+            "unauthorized models role must fail on READ admission, not wait: {err:#}"
+        );
+        assert_eq!(
+            fixture.queries(),
+            0,
+            "unauthorized call must write no query"
+        );
+
+        // 3) Admitted workspace models + Memory routes succeed without loading a model.
+        let mut admitted_routes = BTreeMap::new();
+        admitted_routes.insert(memory::DEFAULT_SCOPE_ID, mem_handle);
+        admitted_routes.insert(
+            models::COLLECTION_SCOPE_ID,
+            fixture.identity.model_collection,
+        );
+        let ws_admitted = fixture.storage.clone().with_collections(admitted_routes);
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let maintainer = {
+            let (storage, stop) = (fixture.storage.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    serve_once(&storage);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+        };
+
+        let output = forbid_in_process_load(|| {
+            resident::with_wait(Duration::from_secs(20), || {
+                text_of(|out| Memory::with_storage(ws_admitted).similar("baking bread", out))
+            })
+        })
+        .unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        maintainer.join().unwrap();
+        let first_hit = output
+            .lines()
+            .find(|line| line.contains(SOURDOUGH) || line.contains(BICYCLE))
+            .expect("workspace memory similar must return ranked hits");
+        assert!(
+            first_hit.contains(SOURDOUGH),
+            "SOURDOUGH must rank first for 'baking bread', got:\n{output}"
+        );
+        assert_eq!(fixture.queries(), 1);
+        fixture.storage.close().unwrap();
+    }
+
+    /// Combining two distinct semantic queries in one `memory context` call
+    /// (e.g., `--remove` and `--about` over same-span alternatives) must cache
+    /// per query string rather than reusing the first `Asked` answer for the
+    /// second query.
+    #[test]
+    fn memory_context_caches_distinct_semantic_queries_independently() {
+        if !isolated("memory_context_caches_distinct_semantic_queries_independently") {
+            return;
+        }
+        use crate::memory::Memory;
+        use crate::memory_cover::CoverOpts;
+        use crate::schemas::{memory, models};
+        use std::collections::BTreeMap;
+
+        let fixture = fixture();
+        let _env = fixture.env();
+        unsafe {
+            std::env::remove_var("TRIBLESPACE_COLLECTION_MODELS");
+        }
+
+        let mem_handle = fixture
+            .storage
+            .with_store(|store, signer, _| {
+                let col = crate::collection_names::open_configured(
+                    store,
+                    memory::DEFAULT_SCOPE_ID,
+                    signer.verifying_key(),
+                )?;
+                Ok(col.handle())
+            })
+            .unwrap();
+        let mut routes = BTreeMap::new();
+        routes.insert(memory::DEFAULT_SCOPE_ID, mem_handle);
+        routes.insert(
+            models::COLLECTION_SCOPE_ID,
+            fixture.identity.model_collection,
+        );
+        let ws_storage = fixture.storage.clone().with_collections(routes);
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let maintainer = {
+            let (storage, stop) = (fixture.storage.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    serve_once(&storage);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+        };
+
+        let opts = CoverOpts {
+            remove: Some("ownership".to_owned()),
+            about: Some("baking bread".to_owned()),
+            sim_threshold: 0.5,
+            ..CoverOpts::plain(20_000)
+        };
+        let report = forbid_in_process_load(|| {
+            resident::with_wait(Duration::from_secs(20), || {
+                Memory::with_storage(ws_storage).context(&opts)
+            })
+        })
+        .unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        maintainer.join().unwrap();
+
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .all(|d| !d.contains("WeMM unavailable") && !d.contains("scores only the query")),
+            "distinct queries in one cover render must not collide: {:?}",
+            report.diagnostics
+        );
+        assert!(
+            report.text.contains(SOURDOUGH),
+            "--about 'baking bread' must select SOURDOUGH over same-span BICYCLE:\n{}",
+            report.text
+        );
+        assert!(
+            !report.text.contains(BICYCLE),
+            "same-span alternative BICYCLE must not be selected alongside SOURDOUGH:\n{}",
+            report.text
+        );
+        assert_eq!(
+            fixture.queries(),
+            2,
+            "both distinct queries (--remove and --about) should be asked once each"
+        );
         fixture.storage.close().unwrap();
     }
 }

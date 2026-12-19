@@ -44,6 +44,21 @@ const TOOLS: &[Tool] = &[
         input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
     },
     Tool {
+        name: "rules_schedule_install",
+        description: "Install or update a host-scoped clock-driven scheduled-occurrence Avalanche rule (cadence: \"daily HH:MM <IANA-TZ>\" or \"every <duration>\"). Places the zooid on this host with provider (default \"auto\") and submits one deterministic slot occurrence each time the schedule comes due.",
+        input_schema: r#"{"type":"object","properties":{"schedule_key":{"type":"string","minLength":1},"cadence":{"type":"string","minLength":1},"host":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"},"spawner":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"brief":{"type":"string","minLength":1},"provider":{"type":"string","enum":["claude","codex","mistral","agy","auto","local"],"default":"auto"},"effort":{"type":"string","enum":["low","medium","high","xhigh","max"]},"relative_workdir":{"type":"string","minLength":1},"scheduled":{"type":"boolean","default":false},"why":{"type":"string","minLength":1}},"required":["schedule_key","cadence","host","spawner"],"additionalProperties":false}"#,
+    },
+    Tool {
+        name: "rules_schedule_disable",
+        description: "Disable (disarm) a scheduled-occurrence rule by key on this host without disturbing other schedules or rules.",
+        input_schema: r#"{"type":"object","properties":{"schedule_key":{"type":"string","minLength":1},"host":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"}},"required":["schedule_key","host"],"additionalProperties":false}"#,
+    },
+    Tool {
+        name: "rules_schedule_list",
+        description: "List every active scheduled-occurrence rule on this host with its cadence, target zooid, provider, and next due slot.",
+        input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+    },
+    Tool {
         name: "rules_view_seed",
         description: "Publish a built-in seed malleable Avalanche view (`quota-summary` default, or `habit-due`) into the workspace's `rules` collection and return its pinned `view_revision` ID.",
         input_schema: r#"{"type":"object","properties":{"view":{"type":"string","enum":["quota-summary","habit-due"],"default":"quota-summary"}},"additionalProperties":false}"#,
@@ -124,6 +139,35 @@ struct PeerSilenceInstall {
     host: String,
     seconds: u64,
     peers: Vec<String>,
+}
+
+fn default_schedule_provider() -> String {
+    "auto".to_owned()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScheduleInstall {
+    schedule_key: String,
+    cadence: String,
+    host: String,
+    spawner: String,
+    name: Option<String>,
+    brief: Option<String>,
+    #[serde(default = "default_schedule_provider")]
+    provider: String,
+    effort: Option<String>,
+    relative_workdir: Option<String>,
+    #[serde(default)]
+    scheduled: bool,
+    why: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScheduleDisable {
+    schedule_key: String,
+    host: String,
 }
 
 #[derive(Deserialize)]
@@ -280,6 +324,104 @@ impl Faculty for Rules {
                 }
                 for peer in status.never_reported {
                     output.line(format!("never_reported {peer}"))?;
+                }
+                Ok(())
+            }
+            "rules_schedule_install" => {
+                let args: ScheduleInstall = decode_arguments(arguments)?;
+                let host = crate::spawn::declaration::parse_host(&args.host)?;
+                let cadence: super::schedule::Cadence = args.cadence.parse()?;
+                let provider = crate::spawn::Provider::parse(&args.provider)?;
+                let anchor = super::schedule::install(
+                    &self.storage,
+                    &super::schedule::ScheduleSpec {
+                        key: args.schedule_key.clone(),
+                        cadence: cadence.clone(),
+                        host,
+                        spawner: args.spawner,
+                        name: args.name,
+                        brief: args.brief,
+                        provider,
+                        effort: args.effort,
+                        relative_workdir: args.relative_workdir,
+                        scheduled: args.scheduled,
+                        reason: args.why,
+                    },
+                )?;
+                output.line(format!(
+                    "Schedule {:?} active on {} (anchor={anchor:x}, cadence={cadence}, provider={})",
+                    args.schedule_key.trim(),
+                    &args.host[..12],
+                    provider.name()
+                ))
+            }
+            "rules_schedule_disable" => {
+                let args: ScheduleDisable = decode_arguments(arguments)?;
+                let host = crate::spawn::declaration::parse_host(&args.host)?;
+                let disabled = super::schedule::disable(&self.storage, host, &args.schedule_key)?;
+                if disabled {
+                    output.line(format!(
+                        "Schedule {:?} disabled on {}",
+                        args.schedule_key.trim(),
+                        &args.host[..12]
+                    ))
+                } else {
+                    output.line(format!(
+                        "Schedule {:?} was not active on {}",
+                        args.schedule_key.trim(),
+                        &args.host[..12]
+                    ))
+                }
+            }
+            "rules_schedule_list" => {
+                let _: EmptyArguments = decode_arguments(arguments)?;
+                let schedules = super::schedule::list(&self.storage, crate::clock::now()?)?;
+                if schedules.is_empty() {
+                    return output.line("No active schedules on this host.");
+                }
+                for item in schedules {
+                    let target = item
+                        .name
+                        .as_deref()
+                        .map(|n| format!("{n} ({:x})", item.zooid))
+                        .unwrap_or_else(|| format!("{:x}", item.zooid));
+                    let effort = item
+                        .effort
+                        .as_deref()
+                        .map(|e| format!(" effort={e}"))
+                        .unwrap_or_default();
+                    let workdir = item
+                        .relative_workdir
+                        .as_deref()
+                        .map(|w| format!(" workdir={w}"))
+                        .unwrap_or_default();
+                    let mode = if item.scheduled {
+                        " scheduled=true"
+                    } else {
+                        ""
+                    };
+                    let due = item
+                        .latest_due_slot
+                        .as_deref()
+                        .map(|slot| {
+                            format!(
+                                " latest_due={slot}({})",
+                                if item.latest_due_submitted {
+                                    "submitted"
+                                } else {
+                                    "pending"
+                                }
+                            )
+                        })
+                        .unwrap_or_default();
+                    output.line(format!(
+                        "{}  cadence=\"{}\"  zooid={target}  provider={}{effort}{workdir}{mode}{due}  next={} @ {}",
+                        item.key,
+                        item.cadence,
+                        item.provider.name(),
+                        item.next_slot,
+                        item.next_due_at
+                    ))?;
                 }
                 Ok(())
             }
@@ -771,5 +913,75 @@ rule @r {{
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("PotentialAvalanche"), "{err:#}");
+    }
+
+    #[test]
+    fn mcp_schedule_install_list_and_disable_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let pile_path = dir.path().join("sched.pile");
+        let key_path = dir.path().join("sched.key");
+        {
+            std::fs::File::create(&pile_path).unwrap();
+            Pile::open(&pile_path).unwrap().close().unwrap();
+        }
+        let signer = triblespace::core::signing_key_file::init(&key_path).unwrap();
+        let host_hex = hex::encode(signer.verifying_key().to_bytes());
+        let storage = Storage::new(pile_path, Some(key_path));
+        crate::relations::Relations::with_storage(storage.clone())
+            .add(
+                crate::relations::ProfileInput {
+                    label: "agent-owner".into(),
+                    affinities: vec!["zooid".into()],
+                    ..Default::default()
+                },
+                None,
+                &[],
+            )
+            .unwrap();
+        let rules = Rules::with_storage(storage);
+
+        let empty = invoke(&rules, "rules_schedule_list", serde_json::json!({})).unwrap();
+        assert!(empty.contains("No active schedules"), "{empty}");
+
+        let installed = invoke(
+            &rules,
+            "rules_schedule_install",
+            serde_json::json!({
+                "schedule_key": "daily-read",
+                "cadence": "daily 07:30 Europe/Berlin",
+                "host": host_hex,
+                "spawner": "agent-owner",
+                "brief": "Read today's feed and despawn.",
+                "effort": "medium",
+                "relative_workdir": "scratch/daily-read",
+                "why": "morning digest"
+            }),
+        )
+        .unwrap();
+        assert!(installed.contains("provider=auto"), "{installed}");
+        assert!(
+            installed.contains("daily 07:30 Europe/Berlin"),
+            "{installed}"
+        );
+
+        let listed = invoke(&rules, "rules_schedule_list", serde_json::json!({})).unwrap();
+        assert!(listed.contains("daily-read"), "{listed}");
+        assert!(listed.contains("provider=auto"), "{listed}");
+        assert!(listed.contains("effort=medium"), "{listed}");
+        assert!(listed.contains("workdir=scratch/daily-read"), "{listed}");
+
+        let disabled = invoke(
+            &rules,
+            "rules_schedule_disable",
+            serde_json::json!({
+                "schedule_key": "daily-read",
+                "host": host_hex
+            }),
+        )
+        .unwrap();
+        assert!(disabled.contains("disabled"), "{disabled}");
+
+        let after = invoke(&rules, "rules_schedule_list", serde_json::json!({})).unwrap();
+        assert!(after.contains("No active schedules"), "{after}");
     }
 }

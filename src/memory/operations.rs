@@ -236,7 +236,6 @@ impl Memory {
         if query.is_empty() {
             bail!("memory similar requires a query");
         }
-        self.storage.require_ambient_models("memory similar")?;
         let asked =
             crate::wemm::Asked::text(&self.storage, query, crate::wemm::resident::SIMILAR_WAIT)?;
         self.with_operation(|storage| {
@@ -555,7 +554,7 @@ impl Memory {
             #[allow(unused_mut)]
             let mut unavailable: Option<String> = None;
             #[cfg(feature = "wemm")]
-            let mut asked = None;
+            let mut asked = std::collections::HashMap::new();
             #[cfg(feature = "wemm")]
             let mut semantic = |query: &str| {
                 semantic_scores(storage, &loaded, &mut asked, &mut unavailable, query)
@@ -588,7 +587,7 @@ impl Memory {
             // not be loaded is simply unscored, and the cover it tints says
             // what it omits.
             let (loaded, _unread) = storage.load_read()?;
-            let (mut asked, mut unavailable) = (None, None);
+            let (mut asked, mut unavailable) = (std::collections::HashMap::new(), None);
             crate::memory_cover::about_scores_if_choice(&loaded.memory.facts, query, &mut |query| {
                 semantic_scores(storage, &loaded, &mut asked, &mut unavailable, query)
             })
@@ -657,6 +656,7 @@ fn build_context_cover(
         raw_memory: false,
         about: about.map(str::to_owned),
         preferred_author: None,
+        neutral_sealed_min_level: None,
         filter: filter_q.map(str::to_owned),
         remove: remove_q.map(str::to_owned),
         sim_threshold,
@@ -1276,25 +1276,28 @@ pub(crate) fn chunk_cosines<P: TriblePattern>(
 fn semantic_scores(
     storage: MemoryStorage<'_>,
     loaded: &LoadedMemory,
-    asked: &mut Option<Option<crate::wemm::Asked>>,
+    asked: &mut std::collections::HashMap<String, Option<crate::wemm::Asked>>,
     unavailable: &mut Option<String>,
     query: &str,
 ) -> Result<Option<std::collections::HashMap<Id, f32>>> {
     if std::env::var_os("WEMM_ROOT").is_none() {
         return Ok(None);
     }
-    if asked.is_none() {
+    if !asked.contains_key(query) {
         let answer =
             crate::wemm::Asked::text(storage.storage, query, crate::wemm::resident::WAKE_WAIT);
-        *asked = Some(match answer {
+        let entry = match answer {
             Ok(answer) => Some(answer),
             Err(error) => {
-                *unavailable = Some(format!("WeMM unavailable, --about used BM25: {error:#}"));
+                unavailable.get_or_insert_with(|| {
+                    format!("WeMM unavailable, --about used BM25: {error:#}")
+                });
                 None
             }
-        });
+        };
+        asked.insert(query.to_owned(), entry);
     }
-    let Some(Some(asked)) = asked.as_ref() else {
+    let Some(Some(asked)) = asked.get(query) else {
         return Ok(None);
     };
     let cosines = storage

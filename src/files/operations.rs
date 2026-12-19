@@ -2139,7 +2139,6 @@ impl Files {
     #[cfg(feature = "wemm")]
     pub fn similar(&self, options: &SimilarityOptions<'_>, out: &mut Out<'_>) -> Result<()> {
         options.validate()?;
-        self.storage.require_ambient_models("files similar")?;
         let wait = crate::wemm::resident::SIMILAR_WAIT;
         let asked = match (options.text, options.id) {
             (Some(text), None) => crate::wemm::Asked::text(&self.storage, text, wait)?,

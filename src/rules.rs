@@ -26,6 +26,7 @@ pub mod cli;
 pub mod idle;
 pub mod mcp;
 pub mod peer_silence;
+pub mod schedule;
 pub mod view;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,7 +53,8 @@ use crate::quota::operations::QuotaView;
 use crate::quota::{self, Pace};
 use crate::schemas::quota::PROVIDER_CLAUDE;
 use crate::schemas::rules::{
-    rules, ASK_JP_REVISION, ENVIRONMENT_ANCHOR, IGNITE_REVISION, KIND_TICK,
+    rules, ASK_JP_REVISION, ENVIRONMENT_ANCHOR, IDLE_REVISION, IGNITE_REVISION, KIND_TICK,
+    PEER_SILENCE_REVISION, SCHEDULE_REVISION,
 };
 
 use crate::schemas::rules::DEFAULT_SCOPE_ID as RULES_SCOPE_ID;
@@ -284,6 +286,15 @@ pub fn builtin_labels() -> BTreeMap<Id, String> {
         (rules::nudge_in.id(), "nudge_in".to_owned()),
         (IGNITE_REVISION, "ignite".to_owned()),
         (ASK_JP_REVISION, "ask_jp".to_owned()),
+        (IDLE_REVISION, "idle".to_owned()),
+        (PEER_SILENCE_REVISION, "peer_silence".to_owned()),
+        (SCHEDULE_REVISION, "schedule".to_owned()),
+        (rules::scheduled_anchor.id(), "scheduled_anchor".to_owned()),
+        (rules::scheduled_slot.id(), "scheduled_slot".to_owned()),
+        (rules::schedule_due_at.id(), "schedule_due_at".to_owned()),
+        (rules::due_schedule.id(), "due_schedule".to_owned()),
+        (rules::due_slot.id(), "due_slot".to_owned()),
+        (rules::due_in.id(), "due_in".to_owned()),
     ])
 }
 

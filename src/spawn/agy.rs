@@ -234,6 +234,22 @@ pub(crate) fn stream_start(line: &[u8]) -> StreamStart {
     }
 }
 
+/// The conversation id of an agy report that contains only a single
+/// stream-json `init` event and no other output. Anything else (a second
+/// event, a `step_update`, a `result`, plain text, malformed JSON, or an
+/// unusable conversation id) returns `None`.
+pub fn init_only_conversation(report: &str) -> Option<String> {
+    let mut lines = report.lines().filter(|line| !line.trim().is_empty());
+    let line = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    match stream_start(line.as_bytes()) {
+        StreamStart::Init(conversation) => Some(conversation),
+        _ => None,
+    }
+}
+
 /// A conversation id spawn may use as a path component and an argument.
 pub fn plain_id(id: &str) -> bool {
     !id.is_empty()
@@ -853,6 +869,152 @@ pub fn transcript(home: &Path, conversation: &str) -> Result<std::path::PathBuf>
         .join(".gemini/antigravity-cli/brain")
         .join(conversation)
         .join(".system_generated/logs/transcript_full.jsonl"))
+}
+
+/// A conversation's SQLite database inside an agy home.
+pub fn conversation_db(home: &Path, conversation: &str) -> Result<std::path::PathBuf> {
+    if !plain_id(conversation) {
+        bail!("conversation id {conversation:?} is not a plain name");
+    }
+    Ok(home
+        .join(".gemini/antigravity-cli/conversations")
+        .join(format!("{conversation}.db")))
+}
+
+/// Positive database check for an agy conversation that emitted only an `init`
+/// event and left no transcript file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EmptyConversation {
+    /// Positive evidence: the database belongs uniquely to this conversation,
+    /// has zero steps, zero `gen_metadata`, zero `executor_metadata`, zero
+    /// `parent_references`, and zero `battle_mode_infos`, and the brain
+    /// directory has no `.system_generated` artifacts.
+    Confirmed,
+    /// Positive or missing-evidence refusal: why the conversation cannot be
+    /// treated as empty.
+    NotEmpty(String),
+}
+
+/// Verify on a read-only private copy of `<home>/.gemini/antigravity-cli/conversations/<id>.db`
+/// (including any SQLite WAL/SHM/journal sidecars, without mutating `home`)
+/// that `conversation` recorded zero steps and zero generation metadata.
+/// Fails closed (`Err` or `NotEmpty`) on any missing file, schema mismatch,
+/// unexpected artifact, or sqlite3 failure.
+pub fn verify_empty_conversation(home: &Path, conversation: &str) -> Result<EmptyConversation> {
+    if !plain_id(conversation) {
+        bail!("conversation id {conversation:?} is not a plain name");
+    }
+    let system_generated = home
+        .join(".gemini/antigravity-cli/brain")
+        .join(conversation)
+        .join(".system_generated");
+    if system_generated
+        .try_exists()
+        .with_context(|| format!("inspect {}", system_generated.display()))?
+    {
+        return Ok(EmptyConversation::NotEmpty(
+            "its brain directory contains .system_generated artifacts".to_owned(),
+        ));
+    }
+    let db = conversation_db(home, conversation)?;
+    let meta = match std::fs::symlink_metadata(&db) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(EmptyConversation::NotEmpty(format!(
+                "its conversation database {} is missing",
+                db.display()
+            )));
+        }
+        Err(error) => return Err(error).with_context(|| format!("inspect {}", db.display())),
+    };
+    if !meta.file_type().is_file() {
+        return Ok(EmptyConversation::NotEmpty(format!(
+            "its conversation database {} is not a regular file",
+            db.display()
+        )));
+    }
+    let staging = tempfile::TempDir::new().context("stage agy conversation database")?;
+    let staged_db = staging.path().join("conversation.db");
+    std::fs::copy(&db, &staged_db)
+        .with_context(|| format!("copy {} to temporary staging", db.display()))?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut src_os = db.as_os_str().to_os_string();
+        src_os.push(suffix);
+        let src = PathBuf::from(src_os);
+        match std::fs::symlink_metadata(&src) {
+            Ok(sidecar) if sidecar.file_type().is_file() => {
+                let dst = staging.path().join(format!("conversation.db{suffix}"));
+                std::fs::copy(&src, &dst)
+                    .with_context(|| format!("copy {} to temporary staging", src.display()))?;
+            }
+            Ok(_) => {
+                return Ok(EmptyConversation::NotEmpty(format!(
+                    "its database sidecar {} is not a regular file",
+                    src.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect {}", src.display()));
+            }
+        }
+    }
+    // `plain_id(conversation)` restricts characters to ASCII alphanumeric, `-`, `_`.
+    let sql = format!(
+        "SELECT \
+         (SELECT COUNT(*) FROM trajectory_meta WHERE cascade_id = '{conversation}'), \
+         (SELECT COUNT(*) FROM trajectory_meta), \
+         (SELECT COUNT(*) FROM steps), \
+         (SELECT COUNT(*) FROM gen_metadata), \
+         (SELECT COUNT(*) FROM executor_metadata), \
+         (SELECT COUNT(*) FROM parent_references), \
+         (SELECT COUNT(*) FROM battle_mode_infos);"
+    );
+    let output = std::process::Command::new("sqlite3")
+        .args(["-readonly", "-noheader", "-batch", "-bail"])
+        .arg(&staged_db)
+        .arg(&sql)
+        .output()
+        .context("run sqlite3 to inspect agy conversation database")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("sqlite3 exited with {}: {}", output.status, stderr.trim());
+    }
+    let stdout = String::from_utf8(output.stdout).context("decode sqlite3 output")?;
+    let parts: Vec<u64> = stdout
+        .trim()
+        .split('|')
+        .map(|part| part.parse::<u64>())
+        .collect::<std::result::Result<_, _>>()
+        .with_context(|| format!("unexpected sqlite3 output {:?}", stdout.trim()))?;
+    let [matching_meta, total_meta, steps, gen_metadata, executor_metadata, parent_references, battle_mode_infos] =
+        parts.as_slice()
+    else {
+        bail!(
+            "expected 7 counts from sqlite3, got {} ({:?})",
+            parts.len(),
+            stdout.trim()
+        );
+    };
+    if *matching_meta != 1 || *total_meta != 1 {
+        return Ok(EmptyConversation::NotEmpty(format!(
+            "its database trajectory_meta does not uniquely match {conversation} \
+             ({matching_meta} matching of {total_meta} row(s))"
+        )));
+    }
+    if *steps != 0
+        || *gen_metadata != 0
+        || *executor_metadata != 0
+        || *parent_references != 0
+        || *battle_mode_infos != 0
+    {
+        return Ok(EmptyConversation::NotEmpty(format!(
+            "its database is not empty (steps={steps}, gen_metadata={gen_metadata}, \
+             executor_metadata={executor_metadata}, parent_references={parent_references}, \
+             battle_mode_infos={battle_mode_infos})"
+        )));
+    }
+    Ok(EmptyConversation::Confirmed)
 }
 
 /// The conversation whose transcript changed last in an agy home: the
@@ -2147,5 +2309,143 @@ mod tests {
         assert!(!own.over(), "{own:?}");
         assert_eq!(read_context_fill(home, Some("c-2"), 0).unwrap(), None);
         assert!(transcript(home, "../c").is_err());
+    }
+
+    fn write_agy_db(home: &Path, conversation: &str, extra_sql: &str) -> PathBuf {
+        let db = conversation_db(home, conversation).unwrap();
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let schema = format!(
+            "PRAGMA journal_mode=WAL;\
+             CREATE TABLE trajectory_meta (trajectory_id text, cascade_id text, trajectory_type integer, source integer, PRIMARY KEY (trajectory_id));\
+             CREATE TABLE steps (idx integer PRIMARY KEY);\
+             CREATE TABLE gen_metadata (idx integer PRIMARY KEY);\
+             CREATE TABLE executor_metadata (idx integer PRIMARY KEY);\
+             CREATE TABLE parent_references (idx integer PRIMARY KEY);\
+             CREATE TABLE trajectory_metadata_blob (id text DEFAULT 'main' PRIMARY KEY, data blob);\
+             CREATE TABLE battle_mode_infos (idx integer PRIMARY KEY);\
+             INSERT INTO trajectory_meta VALUES ('traj-1', '{conversation}', 4, 17);\
+             INSERT INTO trajectory_metadata_blob VALUES ('main', zeroblob(16));\
+             {extra_sql}"
+        );
+        let status = std::process::Command::new("sqlite3")
+            .args(["-batch", "-bail"])
+            .arg(&db)
+            .arg(&schema)
+            .status()
+            .expect("sqlite3 must be installed for agy DB tests");
+        assert!(status.success(), "sqlite3 fixture setup failed");
+        db
+    }
+
+    #[test]
+    fn init_only_conversation_accepts_only_one_init_event() {
+        let init = r#"{"event":"init","conversation_id":"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee","init":{"cwd":"/work/project"}}"#;
+        assert_eq!(
+            init_only_conversation(&format!("{init}\n")),
+            Some("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".to_owned())
+        );
+        // Any second event, step update, result, plain text, or bad id is rejected.
+        let step = r#"{"event":"step_update","step_update":{"conversation_id":"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee","step_index":0}}"#;
+        assert_eq!(init_only_conversation(&format!("{init}\n{step}\n")), None);
+        assert_eq!(init_only_conversation(&format!("{init}\n{init}\n")), None);
+        assert_eq!(init_only_conversation(""), None);
+        assert_eq!(init_only_conversation("hello"), None);
+        assert_eq!(
+            init_only_conversation(r#"{"event":"init","conversation_id":"../escape"}"#),
+            None
+        );
+        assert_eq!(init_only_conversation(r#"{"event":"init"}"#), None);
+    }
+
+    #[test]
+    fn verify_empty_conversation_checks_positive_db_evidence_and_fails_closed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+
+        // Missing DB fails closed.
+        assert!(matches!(
+            verify_empty_conversation(home, id).unwrap(),
+            EmptyConversation::NotEmpty(why) if why.contains("missing")
+        ));
+
+        // Empty DB with matching cascade_id and no .system_generated confirms empty
+        // and does not create WAL/SHM sidecars in `home`.
+        let db = write_agy_db(home, id, "PRAGMA wal_checkpoint(TRUNCATE);");
+        let _ = std::fs::remove_file(format!("{}-wal", db.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db.display()));
+        assert_eq!(
+            verify_empty_conversation(home, id).unwrap(),
+            EmptyConversation::Confirmed
+        );
+        assert!(
+            !PathBuf::from(format!("{}-wal", db.display())).exists(),
+            "must not mutate agy home with -wal"
+        );
+        assert!(
+            !PathBuf::from(format!("{}-shm", db.display())).exists(),
+            "must not mutate agy home with -shm"
+        );
+
+        // Any .system_generated directory in brain refuses.
+        let sys_gen = home
+            .join(".gemini/antigravity-cli/brain")
+            .join(id)
+            .join(".system_generated");
+        std::fs::create_dir_all(&sys_gen).unwrap();
+        assert!(matches!(
+            verify_empty_conversation(home, id).unwrap(),
+            EmptyConversation::NotEmpty(why) if why.contains(".system_generated")
+        ));
+        std::fs::remove_dir_all(&sys_gen).unwrap();
+
+        // Non-zero steps refuses.
+        let with_step = "11111111-2222-3333-4444-555555555555";
+        write_agy_db(home, with_step, "INSERT INTO steps VALUES (0);");
+        assert!(matches!(
+            verify_empty_conversation(home, with_step).unwrap(),
+            EmptyConversation::NotEmpty(why) if why.contains("steps=1")
+        ));
+
+        // Non-zero gen_metadata refuses even with zero steps.
+        let with_gen = "22222222-2222-3333-4444-555555555555";
+        write_agy_db(home, with_gen, "INSERT INTO gen_metadata VALUES (0);");
+        assert!(matches!(
+            verify_empty_conversation(home, with_gen).unwrap(),
+            EmptyConversation::NotEmpty(why) if why.contains("gen_metadata=1")
+        ));
+
+        // Uncheckpointed step residing only in -wal refuses.
+        let with_wal = "33333333-2222-3333-4444-555555555555";
+        let wal_db = write_agy_db(home, with_wal, "PRAGMA wal_checkpoint(TRUNCATE);");
+        let status = std::process::Command::new("sqlite3")
+            .args(["-batch", "-bail"])
+            .arg(&wal_db)
+            .arg("PRAGMA wal_autocheckpoint=0; INSERT INTO steps VALUES (0);")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(matches!(
+            verify_empty_conversation(home, with_wal).unwrap(),
+            EmptyConversation::NotEmpty(why) if why.contains("steps=1")
+        ));
+
+        // Mismatched cascade_id refuses.
+        let wrong_meta = "44444444-2222-3333-4444-555555555555";
+        write_agy_db(
+            home,
+            wrong_meta,
+            "UPDATE trajectory_meta SET cascade_id = 'other-id';",
+        );
+        assert!(matches!(
+            verify_empty_conversation(home, wrong_meta).unwrap(),
+            EmptyConversation::NotEmpty(why) if why.contains("trajectory_meta")
+        ));
+
+        // Corrupt DB fails closed with Err.
+        let corrupt = "55555555-2222-3333-4444-555555555555";
+        let corrupt_db = conversation_db(home, corrupt).unwrap();
+        std::fs::write(&corrupt_db, b"not a sqlite database").unwrap();
+        assert!(verify_empty_conversation(home, corrupt).is_err());
     }
 }

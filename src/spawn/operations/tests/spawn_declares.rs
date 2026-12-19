@@ -1,7 +1,5 @@
-//! Spawning is declaring (JP, 29 and 30 Nov): `zooid spawn` records where
-//! the zooid lives and starts nothing, here included; `zooid realise` starts
-//! a context for a zooid placed on this host; `zooid despawn` puts it at
-//! rest, whoever says it.
+//! Spawning declares placement. The host calls `Spawn::realise` to start
+//! a context. `zooid despawn` puts the zooid at rest.
 use super::*;
 use crate::spawn::{
     DeclareWish, Place, PlaceWish, RealiseRequest, Realised, Refusal, SpawnRequest, Spawned,
@@ -480,7 +478,7 @@ fn a_spawn_needs_a_brief_unless_it_names_an_existing_zooid() {
     let mut bare = realising(&f, "decl-nowhere");
     bare.workdir = None;
     let error = f.spawn.realise(&bare).unwrap_err().to_string();
-    assert!(error.contains("--workdir"), "{error}");
+    assert!(error.contains("--relative-workdir"), "{error}");
     assert_eq!(units(&f), 0);
 }
 
@@ -709,7 +707,7 @@ fn declaration_cover_and_window_drive_first_realise_and_deduplicate_cleanly() {
     assert_eq!(run_view.window, [1_000_000]);
     assert_eq!(run_view.window_source, ["--window"]);
 
-    // An explicit realise --cover overrides the declaration's cover.
+    // An explicit host request overrides the declaration's cover.
     set_unit(&f, "inactive");
     settle_as(&f, &launched, clean()).unwrap();
     let mut overridden = realising(&f, "decl-cover-first");

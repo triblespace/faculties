@@ -824,10 +824,10 @@ impl Storage {
     pub fn collection_handle(&self, scope: Id) -> Result<Option<CollectionHandle>> {
         match &self.collections {
             Some(routes) => routes.get(&scope).copied().map(Some).ok_or_else(|| {
-                anyhow!(
-                    "workspace collection role {:?} is unconfigured",
-                    crate::collection_names::require_name(scope)
-                )
+                let label = crate::collection_names::name_for(scope)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("{scope:X}"));
+                anyhow!("workspace collection role {label:?} is unconfigured")
             }),
             None => crate::collection_names::configured_handle(scope),
         }

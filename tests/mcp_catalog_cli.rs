@@ -213,7 +213,12 @@ fn catalog_discovery_preserves_all_adapters_without_opening_configuration() {
     assert!(!response.contains("discovery-must-not-"));
     let response: Value = serde_json::from_str(&response).unwrap();
     let tools = response["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 321);
+    assert_catalog(tools);
+    assert_eq!(directory.path().read_dir().unwrap().count(), 0);
+}
+
+fn assert_catalog(tools: &[Value]) {
+    assert_eq!(tools.len(), 324);
     for name in [
         "code_candidates",
         "code_share",
@@ -229,6 +234,9 @@ fn catalog_discovery_preserves_all_adapters_without_opening_configuration() {
         "rules_idle_list",
         "rules_peer_silence_install",
         "rules_peer_silence_list",
+        "rules_schedule_install",
+        "rules_schedule_disable",
+        "rules_schedule_list",
         "rules_view_list",
         "rules_view_publish",
         "rules_view_run",
@@ -244,7 +252,6 @@ fn catalog_discovery_preserves_all_adapters_without_opening_configuration() {
     ] {
         assert!(tools.iter().any(|tool| tool["name"] == name), "{name}");
     }
-    assert_eq!(directory.path().read_dir().unwrap().count(), 0);
 }
 
 #[cfg(target_os = "linux")]
@@ -464,37 +471,7 @@ mod http_process {
             .json()
             .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 321);
-        for name in [
-            "code_candidates",
-            "code_share",
-            "code_structure",
-            "discord_say",
-            "files_similar",
-            "imagine_auth_set",
-            "imagine_auth_status",
-            "posture_git",
-            "quota_record",
-            "quota_show",
-            "rules_idle_install",
-            "rules_idle_list",
-            "rules_peer_silence_install",
-            "rules_peer_silence_list",
-            "rules_view_list",
-            "rules_view_publish",
-            "rules_view_run",
-            "rules_view_seed",
-            "rules_view_show",
-            "search",
-            "secrets_find",
-            "secrets_items",
-            "secrets_item_open",
-            "secrets_item_inspect",
-            "secrets_item_export",
-            "secrets_item_totp",
-        ] {
-            assert!(tools.iter().any(|tool| tool["name"] == name), "{name}");
-        }
+        assert_catalog(tools);
         assert!(!directory.path().join("not-opened.pile").exists());
         assert!(!key.exists());
         assert_eq!(

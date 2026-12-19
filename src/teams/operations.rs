@@ -556,9 +556,6 @@ impl Teams {
     #[cfg(feature = "wemm")]
     pub fn similar(&self, text: &str, limit: usize) -> Result<Noted<Vec<super::index::SearchHit>>> {
         anyhow::ensure!(!text.trim().is_empty(), "teams similar requires a query");
-        self.config
-            .storage
-            .require_ambient_models("teams similar")?;
         let asked = crate::wemm::Asked::text(
             &self.config.storage,
             text,

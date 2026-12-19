@@ -142,6 +142,8 @@ pub struct Config {
     /// What the channel is heard with; nobody is heard without it.
     #[cfg(feature = "discord-hearing")]
     pub hearing: Option<super::hearing::Config>,
+    /// Optional shared voice activity signal for co-resident background GPU workers.
+    pub activity: Option<Arc<super::live::VoiceActivity>>,
 }
 
 /// Start the voice connection's task beside the gateway session, which
@@ -182,6 +184,7 @@ async fn run(
         sources,
         #[cfg(feature = "discord-hearing")]
         hearing,
+        activity,
     } = config;
     #[cfg(feature = "discord-hearing")]
     let driver = voice_driver(channel, hearing, intake);
@@ -212,6 +215,7 @@ async fn run(
             interruptions,
         },
         greet,
+        activity,
     ));
 
     let mut voice = VoiceJoin::new(guild, channel);
@@ -856,6 +860,7 @@ async fn speak_queue(
     mut requests: SayQueue,
     mut voice: Voice,
     greet: Option<(String, NonZeroU64, String)>,
+    activity: Option<Arc<super::live::VoiceActivity>>,
 ) -> Result<()> {
     speech.ready().await?;
     eprintln!("[discord] speech ready");
@@ -900,7 +905,12 @@ async fn speak_queue(
             text: say.text,
             options: say.options,
         };
-        let spoken = speak_line(&mut voice, &speech, &line).await;
+        let spoken = {
+            let _busy = activity
+                .as_deref()
+                .map(super::live::VoiceActivity::begin_gpu_work);
+            speak_line(&mut voice, &speech, &line).await
+        };
         match started.await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => eprintln!(

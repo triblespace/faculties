@@ -1203,12 +1203,11 @@ pub enum Provider {
     /// by [`LaunchConfig::mistral_max_price`].
     Mistral,
     /// The Antigravity CLI (`agy`), headless, on the host's Google login.
-    /// Opt-in only: `auto` never chooses it. Its zooids run with a home of
-    /// their own ([`super::agy`]) and their contexts end before agy would
-    /// compact the conversation.
+    /// Its zooids run with a home of their own ([`super::agy`]) and their
+    /// contexts end before agy would compact the conversation.
     Agy,
-    /// Whichever of claude and codex the latest fresh quota readings show
-    /// with the most headroom. Never mistral or agy.
+    /// Whichever of claude, codex and agy the latest fresh quota readings show
+    /// with the most headroom. Never mistral.
     Auto,
     /// A local model, through the host's configured executor
     /// ([`LaunchConfig::local`]). Refused on a host without one; never falls
@@ -1369,19 +1368,21 @@ fn chosen(offer: &Offer, how: &str, readings: &str) -> Choice {
 /// What `auto` picks among a host's offers: the account with the most
 /// headroom left in its tightest fresh window. Candidates are accounts, not
 /// providers: one spent codex account leaves another codex account free.
-/// Only claude and codex offers are candidates: they draw on plan quotas,
-/// and mistral, which bills money, and agy are only ever run when named.
-/// Unknown is never spare.
+/// Candidates are `claude`, `codex`, and `agy` offers (they draw on plan
+/// quotas); `mistral`, which bills money per token, is only ever run when
+/// named. Unknown is never spare.
 pub fn choose_provider(
     view: &crate::quota::operations::QuotaView,
     offers: &[Offer],
 ) -> Result<Choice> {
     let mut known = Vec::new();
     let mut said = Vec::new();
-    for offer in offers
-        .iter()
-        .filter(|offer| matches!(offer.provider, Provider::Claude | Provider::Codex))
-    {
+    for offer in offers.iter().filter(|offer| {
+        matches!(
+            offer.provider,
+            Provider::Claude | Provider::Codex | Provider::Agy
+        )
+    }) {
         let (headroom, text) = offer_headroom(view, offer);
         said.push(text);
         if let Some(headroom) = headroom {
@@ -1397,7 +1398,7 @@ pub fn choose_provider(
         Some((_, offer)) => Ok(chosen(offer, "auto", &readings)),
         None => bail!(
             "--provider auto found no provider with known headroom ({readings}); name one with \
-             --provider claude or --provider codex"
+             --provider claude, --provider codex, or --provider agy"
         ),
     }
 }
@@ -1617,7 +1618,13 @@ const NO_CONVERSATION: &str = "It left no conversation in its home to archive.";
 /// What says an ended run's conversation was not empty, whatever a search
 /// for its transcript finds now: bytes of its own part a settlement bound
 /// or imported, a capacity end, or a reply.
-fn lived(view: &RunView) -> Option<String> {
+///
+/// When `agy_home` is supplied (during settlement archiving), an agy run with
+/// no bound locator whose sole report is a single stream-json `init` event is
+/// treated as empty only when its conversation SQLite database in `agy_home`
+/// positively confirms zero steps and zero generation metadata (failing closed
+/// on any uncertainty).
+fn lived(view: &RunView, agy_home: Option<&Path>) -> Option<String> {
     // Only its own part: a run that continued a conversation began at the
     // bytes the transcript already held ([`attrs::archive_start`]).
     let start = view.archive_start.iter().copied().max().unwrap_or(0);
@@ -1640,6 +1647,38 @@ fn lived(view: &RunView) -> Option<String> {
                 .is_some_and(super::claude_feed::said_nothing) =>
         {
             None
+        }
+        // An agy run stopped after its single `init` event keeps that report
+        // and has no locator or transcript file; accept it as empty only with
+        // positive zero-step/zero-generation DB evidence for that conversation.
+        None if view.provider.as_slice() == [Provider::Agy.name()]
+            && view.source_locator.is_empty()
+            && start == 0
+            && view.report.len() == 1 =>
+        {
+            let Some(conversation) = view
+                .report_text
+                .as_deref()
+                .and_then(super::agy::init_only_conversation)
+            else {
+                return Some("it replied".to_owned());
+            };
+            let Some(home) = agy_home else {
+                return Some(format!(
+                    "its init-only report named conversation {conversation}, without an agy home \
+                     to verify its database"
+                ));
+            };
+            match super::agy::verify_empty_conversation(home, &conversation) {
+                Ok(super::agy::EmptyConversation::Confirmed) => None,
+                Ok(super::agy::EmptyConversation::NotEmpty(why)) => Some(format!(
+                    "its init-only report named conversation {conversation}, and {why}"
+                )),
+                Err(error) => Some(format!(
+                    "its init-only report named conversation {conversation}, and verifying its \
+                     database failed ({error:#})"
+                )),
+            }
         }
         None => (!view.report.is_empty()).then(|| "it replied".to_owned()),
     }
@@ -2712,8 +2751,7 @@ impl Spawn {
     }
 
     /// Launch the zooid a brief names. Refuses while its persona is live.
-    /// The library's launch: `zooid realise` and the next context call it;
-    /// `zooid spawn` only declares.
+    /// This is a library operation. `zooid spawn` only declares placement.
     pub fn run(&self, request: &RunRequest) -> Result<Launched> {
         self.run_for_goal(request, None)
     }
@@ -2774,9 +2812,9 @@ impl Spawn {
         ))
         .with_context(|| format!("{name} is declared, but its goal link was not recorded"))?;
         let note = format!(
-            "spawned {name} from goal revision {}: declared ({}), and started when a host it is \
-             placed on realises it (`zooid realise {name}`). `zooid show {name}` reads it; the \
-             goal's status is {name}'s to move.",
+            "spawned {name} from goal revision {}: {}. Erlkönig can start eligible runs automatically. \
+             Check placement and runs with `zooid show {name}` or `zooid_show` (name: {name}). \
+             The goal's status is {name}'s to move.",
             rendered
                 .revision
                 .iter()
@@ -2826,7 +2864,11 @@ impl Spawn {
     /// The concrete provider, the quota account it runs on when one was
     /// chosen (`None`: the host's default login), and why, before anything
     /// is touched.
-    fn resolve_provider(&self, provider: Provider) -> Result<(Provider, Option<String>, String)> {
+    fn resolve_provider(
+        &self,
+        provider: Provider,
+        scheduled: bool,
+    ) -> Result<(Provider, Option<String>, String)> {
         match provider {
             Provider::Claude | Provider::Codex | Provider::Mistral | Provider::Agy => {
                 Ok((provider, None, format!("{} was asked for", provider.name())))
@@ -2844,7 +2886,13 @@ impl Spawn {
                 let view = crate::quota::operations::Quota::with_storage(self.storage.clone())
                     .show()
                     .context("--provider auto reads the quota faculty")?;
-                let choice = choose_provider(&view, &self.launch.runnable_offers())?;
+                let mut offers = self.launch.runnable_offers();
+                if scheduled {
+                    offers.retain(|offer| {
+                        matches!(offer.provider, Provider::Claude | Provider::Codex)
+                    });
+                }
+                let choice = choose_provider(&view, &offers)?;
                 Ok((choice.provider, choice.account, choice.reason))
             }
         }
@@ -3889,7 +3937,8 @@ impl Spawn {
                 ),
             ),
             None => {
-                let (provider, account, reason) = self.resolve_provider(provider)?;
+                let scheduled = zooid.declare.as_ref().is_some_and(|d| d.launch.scheduled);
+                let (provider, account, reason) = self.resolve_provider(provider, scheduled)?;
                 (provider, account.or_else(|| zooid.account.clone()), reason)
             }
         };
@@ -5611,13 +5660,7 @@ impl Spawn {
     /// durable Message. Never turn an unknown quota into a speculative run.
     pub(super) fn demand_offer(&self, view: &SpawnView, head: Id) -> Result<Choice> {
         let quota = crate::quota::operations::Quota::with_storage(self.storage.clone()).show()?;
-        let excluded = view
-            .runs
-            .last()
-            .filter(|run| run.realises.contains(&head))
-            .and_then(|_| provider_error_rollover(view, view.runs.len() - 1))
-            .map(|(_, _, excluded)| excluded)
-            .unwrap_or_default();
+        let excluded = demand_excluded_offers(view, head);
         let available: Vec<_> = self
             .launch
             .runnable_offers()
@@ -5634,6 +5677,21 @@ impl Spawn {
             }
         }
         choose_fallback_provider(&quota, &available, &excluded)
+    }
+
+    /// Resolve `Provider::Auto` for a `scheduled: true` declaration, which
+    /// requires `claude` or `codex` (one-shot non-fed turns).
+    pub(super) fn scheduled_auto_offer(&self) -> Result<Choice> {
+        let quota = crate::quota::operations::Quota::with_storage(self.storage.clone())
+            .show()
+            .context("--provider auto reads the quota faculty")?;
+        let offers: Vec<Offer> = self
+            .launch
+            .runnable_offers()
+            .into_iter()
+            .filter(|offer| matches!(offer.provider, Provider::Claude | Provider::Codex))
+            .collect();
+        choose_provider(&quota, &offers)
     }
 
     /// `zooid next-context`, the waiter's work: once `name`'s unit is gone
@@ -5984,22 +6042,25 @@ impl Spawn {
             Located::Outside => return (String::new(), None),
             // A search that found no transcript says what is there now; a
             // reply, or bytes a settlement bound, say the context was not empty.
-            Located::Nothing(why) => match lived(view) {
-                Some(evidence) => Err(format!(
-                    "{why} But {evidence}, so its transcript is missing, not empty: nothing \
-                     was recorded as archived, and settling again retries it."
-                )),
-                // Affirmatively nothing: the context is whole in the archive, at 0.
-                None => match self.publish(
-                    entity! { ExclusiveId::force_ref(&view.id) @ attrs::archive_imported: 0u64 }
-                        .into(),
-                ) {
-                    Ok(()) => Ok(why),
-                    Err(error) => Err(format!(
-                        "{why} Recording that failed ({error:#}); settling again records it."
+            Located::Nothing(why) => {
+                let agy_home = (agent == Provider::Agy.name()).then(|| self.launch.agy_home(name));
+                match lived(view, agy_home.as_deref()) {
+                    Some(evidence) => Err(format!(
+                        "{why} But {evidence}, so its transcript is missing, not empty: nothing \
+                         was recorded as archived, and settling again retries it."
                     )),
-                },
-            },
+                    // Affirmatively nothing: the context is whole in the archive, at 0.
+                    None => match self.publish(
+                        entity! { ExclusiveId::force_ref(&view.id) @ attrs::archive_imported: 0u64 }
+                            .into(),
+                    ) {
+                        Ok(()) => Ok(why),
+                        Err(error) => Err(format!(
+                            "{why} Recording that failed ({error:#}); settling again records it."
+                        )),
+                    },
+                }
+            }
             Located::Refused(why) => Err(why),
             Located::Found(found) => self.archive_part(view, newer, &found),
             Located::Vibe => self
@@ -9000,8 +9061,50 @@ pub enum NextContextCause {
     Lost,
 }
 
-fn provider_error_rollover(view: &SpawnView, at: usize) -> Option<(Provider, String, Vec<Offer>)> {
-    let context = &view.runs[at];
+/// The chain of automatic successors ending at `view.runs[at]`, following
+/// explicit `previous_context` links only. An independent start (fresh spawn,
+/// scheduled slot, or demand realisation) has no `previous_context` and ends
+/// the chain there. Tracking visited indices prevents cycles regardless of
+/// start-time ordering and skips unrelated sibling runs (such as a local
+/// relaunch pointing to the same predecessor).
+fn linked_predecessor_chain(view: &SpawnView, at: usize) -> Vec<&RunView> {
+    let mut chain = Vec::new();
+    let mut visited = Vec::new();
+    let mut cur = at;
+    loop {
+        visited.push(cur);
+        let run = &view.runs[cur];
+        chain.push(run);
+        let Some(prev) = view
+            .runs
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(idx, earlier)| {
+                !visited.contains(idx) && run.previous_context.contains(&earlier.id)
+            })
+            .map(|(idx, _)| idx)
+        else {
+            break;
+        };
+        cur = prev;
+    }
+    chain
+}
+
+/// The offer a run failed on: its provider, and its account when it recorded
+/// exactly one (a codex login that names its account).
+fn failed_offer(run: &RunView, provider: Provider) -> Offer {
+    Offer {
+        provider,
+        account: match run.account.as_slice() {
+            [account] => Some(account.clone()),
+            _ => None,
+        },
+    }
+}
+
+fn provider_error_of(context: &RunView) -> Option<(Provider, String)> {
     // A hosted process its feeder stopped after its error result ended by that
     // error: the signal is the stop's ([`hosted::its_result_stands`]).
     let stop_only = context.stopped_unexited && has_hosted_capacity_adapter(context);
@@ -9029,30 +9132,57 @@ fn provider_error_rollover(view: &SpawnView, at: usize) -> Option<(Provider, Str
         .first()
         .cloned()
         .unwrap_or_else(|| format!("{} provider error", failed_provider.name()));
-    // The offer a run failed on: its provider, and its account when it
-    // recorded exactly one (a codex login that names its account).
-    let failed_offer = |run: &RunView, provider| Offer {
-        provider,
-        account: match run.account.as_slice() {
-            [account] => Some(account.clone()),
-            _ => None,
-        },
-    };
-    let mut excluded = vec![failed_offer(context, failed_provider)];
-    for earlier in view.runs[..at].iter().rev() {
-        if !earlier.provider_error_ended {
+    Some((failed_provider, reason))
+}
+
+fn collect_failed_offers<'a>(
+    first: Offer,
+    earlier: impl IntoIterator<Item = &'a RunView>,
+) -> Vec<Offer> {
+    let mut excluded = vec![first];
+    for run in earlier {
+        let Some((provider, _)) = provider_error_of(run) else {
             break;
-        }
-        if let [name] = earlier.provider.as_slice() {
-            if let Ok(p) = Provider::parse(name) {
-                let offer = failed_offer(earlier, p);
-                if !excluded.contains(&offer) {
-                    excluded.push(offer);
-                }
-            }
+        };
+        let offer = failed_offer(run, provider);
+        if !excluded.contains(&offer) {
+            excluded.push(offer);
         }
     }
+    excluded
+}
+
+/// Provider offers failed in the current automatic successor chain ending at `at`.
+fn provider_error_rollover(view: &SpawnView, at: usize) -> Option<(Provider, String, Vec<Offer>)> {
+    let context = &view.runs[at];
+    let (failed_provider, reason) = provider_error_of(context)?;
+    let chain = linked_predecessor_chain(view, at);
+    let excluded = collect_failed_offers(
+        failed_offer(context, failed_provider),
+        chain.into_iter().skip(1),
+    );
     Some((failed_provider, reason, excluded))
+}
+
+/// Provider offers failed in the current contiguous retry chain of an addressed
+/// demand listener realising declaration `head`. Demand retries launch through
+/// `realise` (no `previous_context` link) while their durable message remains
+/// unread, so contiguous failures sharing `head` stay excluded without leaking
+/// across an earlier declaration or a clean run.
+fn demand_excluded_offers(view: &SpawnView, head: Id) -> Vec<Offer> {
+    let Some(last) = view.runs.last().filter(|run| run.realises.contains(&head)) else {
+        return Vec::new();
+    };
+    let Some((failed_provider, _)) = provider_error_of(last) else {
+        return Vec::new();
+    };
+    collect_failed_offers(
+        failed_offer(last, failed_provider),
+        view.runs[..view.runs.len() - 1]
+            .iter()
+            .rev()
+            .take_while(|run| run.realises.contains(&head)),
+    )
 }
 
 pub fn next_context_due(
@@ -9180,9 +9310,8 @@ pub fn next_context_due_with_cause(
             .ok()?;
         Some((to - from).to_seconds())
     };
-    let quick = view.runs[..=at]
-        .iter()
-        .rev()
+    let quick = linked_predecessor_chain(view, at)
+        .into_iter()
         .take_while(|context| {
             span(context).is_some_and(|seconds| quick_context(seconds, context.stopped_unexited))
         })
@@ -9227,7 +9356,7 @@ fn lost_on_its_node(view: &SpawnView, at: usize, host: HostKey) -> std::result::
             .iter()
             .any(|run| run.id == **previous && lost(run))
     });
-    if let (Some(previous), None) = (after_lost, lived(context)) {
+    if let (Some(previous), None) = (after_lost, lived(context, None)) {
         return Err(format!(
             "it was started after run {previous:x} was lost, and was itself lost before its \
              first turn"
@@ -15414,6 +15543,60 @@ mod tests {
     }
 
     #[test]
+    fn auto_picks_agy_when_gemini_has_fresh_headroom_and_others_are_spent() {
+        use crate::schemas::quota::{PROVIDER_CLAUDE, PROVIDER_CODEX, PROVIDER_GEMINI};
+        let hour = 3_600 * 1_000_000_000_i128;
+        let now = 100 * hour;
+        let view = |groups| crate::quota::operations::QuotaView {
+            now,
+            examined: 0,
+            groups,
+            status_examined: 0,
+            statuses: vec![],
+            status_error: None,
+        };
+        let offers = ambient_offers();
+        // Claude and Codex at 0% left, Gemini at 29.3% left -> auto chooses agy.
+        let choice = choose_provider(
+            &view(vec![
+                group(PROVIDER_CLAUDE, 100.0, now - hour, now + hour),
+                group(PROVIDER_CODEX, 100.0, now - hour, now + hour),
+                group(PROVIDER_GEMINI, 70.7, now - hour, now + hour),
+            ]),
+            &offers,
+        )
+        .unwrap();
+        assert_eq!(choice.provider, Provider::Agy, "{}", choice.reason);
+        assert!(
+            choice.reason.contains("agy 29.3% left"),
+            "{}",
+            choice.reason
+        );
+
+        // When Claude has more fresh headroom than Gemini, auto chooses Claude.
+        let choice = choose_provider(
+            &view(vec![
+                group(PROVIDER_CLAUDE, 20.0, now - hour, now + hour),
+                group(PROVIDER_GEMINI, 70.7, now - hour, now + hour),
+            ]),
+            &offers,
+        )
+        .unwrap();
+        assert_eq!(choice.provider, Provider::Claude, "{}", choice.reason);
+
+        // Stale Gemini reading is unknown, never spare.
+        let err = choose_provider(
+            &view(vec![
+                group(PROVIDER_CLAUDE, 100.0, now - hour, now + hour),
+                group(PROVIDER_GEMINI, 10.0, now - 7 * hour, now + hour),
+            ]),
+            &offers,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("agy unknown"), "{err:#}");
+    }
+
+    #[test]
     fn spawn_goal_renders_the_brief_records_the_revision_declares_and_notes_the_launch() {
         let f = fixture();
         let goals = Goals::with_storage(f.storage.clone());
@@ -15469,6 +15652,12 @@ mod tests {
             "{}",
             declared_note.text
         );
+
+        assert!(declared_note
+            .text
+            .contains(&format!("zooid show {}", spawned.name)));
+        assert!(declared_note.text.contains("zooid_show"));
+        assert!(!declared_note.text.contains("realise"));
 
         // Realised here, the run notes its launch on the goal, as itself.
         let super::super::Realised::Started(launched) = f
@@ -18102,6 +18291,174 @@ mod tests {
         let run = &f.spawn.show("empty-test").unwrap().runs[0];
         assert_eq!(run.archive_imported, [0]);
         f.spawn.run(&request).unwrap();
+    }
+
+    fn write_agy_conversation_db(home: &Path, conversation: &str, extra_sql: &str) {
+        let db = super::super::agy::conversation_db(home, conversation).unwrap();
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let sql = format!(
+            "PRAGMA journal_mode=WAL;\
+             CREATE TABLE trajectory_meta (trajectory_id text, cascade_id text, trajectory_type integer, source integer, PRIMARY KEY (trajectory_id));\
+             CREATE TABLE steps (idx integer PRIMARY KEY);\
+             CREATE TABLE gen_metadata (idx integer PRIMARY KEY);\
+             CREATE TABLE executor_metadata (idx integer PRIMARY KEY);\
+             CREATE TABLE parent_references (idx integer PRIMARY KEY);\
+             CREATE TABLE trajectory_metadata_blob (id text DEFAULT 'main' PRIMARY KEY, data blob);\
+             CREATE TABLE battle_mode_infos (idx integer PRIMARY KEY);\
+             INSERT INTO trajectory_meta VALUES ('traj-1', '{conversation}', 4, 17);\
+             INSERT INTO trajectory_metadata_blob VALUES ('main', zeroblob(16));\
+             {extra_sql}"
+        );
+        let status = std::process::Command::new("sqlite3")
+            .args(["-batch", "-bail"])
+            .arg(&db)
+            .arg(&sql)
+            .status()
+            .expect("sqlite3 must be installed for agy settlement tests");
+        assert!(status.success(), "sqlite3 fixture setup failed");
+    }
+
+    #[test]
+    fn agy_init_only_empty_run_settles_with_positive_db_evidence_and_keeps_report() {
+        let conv = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let init_report = format!(
+            "{{\"event\":\"init\",\"conversation_id\":\"{conv}\",\"init\":{{\"cwd\":\"/work/project\",\"tools\":[]}}}}\n"
+        );
+        let lost = Exit::from_systemd("", "", super::parent::LOST_RESULT);
+
+        // Fresh settlement with positive empty DB evidence accepts and keeps report.
+        let f = fixture();
+        let mut request = named(&f, "Resident agy, init-only lost.", "init-empty-test", true);
+        request.provider = Provider::Agy;
+        let first = f.spawn.run(&request).unwrap();
+        let home = agy_home_of(&f, "init-empty-test");
+        std::fs::write(&first.report, &init_report).unwrap();
+        write_agy_conversation_db(&home, conv, "");
+        set_unit(&f, "inactive");
+        let settled = settle_as(&f, &first, lost.clone()).unwrap();
+        assert!(settled.report.is_some());
+        let run = &f.spawn.show("init-empty-test").unwrap().runs[0];
+        assert_eq!(run.archive_imported, [0]);
+        assert!(run.source_locator.is_empty());
+        assert_eq!(run.report.len(), 1);
+        assert_eq!(run.report_text.as_deref(), Some(init_report.as_str()));
+        assert!(!super::super::agy::transcript(&home, conv).unwrap().exists());
+        f.spawn.run(&request).unwrap();
+
+        // Retry path for a previously failed lost run: first settlement ran
+        // without verifiable DB evidence (or on an older binary), recorded the
+        // init report and a failed archive outcome, and blocked the next
+        // context; re-settling once the empty DB is verified records
+        // archive_imported=0, preserves the report, does not duplicate the
+        // spawner message, and unblocks the next context.
+        let f = fixture();
+        let mut request = named(
+            &f,
+            "Resident agy, retry init-only.",
+            "init-retry-test",
+            true,
+        );
+        request.provider = Provider::Agy;
+        let first = f.spawn.run(&request).unwrap();
+        let home = agy_home_of(&f, "init-retry-test");
+        std::fs::write(&first.report, &init_report).unwrap();
+        set_unit(&f, "inactive");
+        let first_settle = settle_as(&f, &first, lost.clone()).unwrap();
+        assert!(!first_settle.already_ended);
+        assert!(!first_settle.already_messaged);
+        let run = &f.spawn.show("init-retry-test").unwrap().runs[0];
+        assert!(run.archive_imported.is_empty());
+        assert_eq!(run.report_text.as_deref(), Some(init_report.as_str()));
+        let blocked = f.spawn.run(&request).unwrap_err();
+        assert!(
+            format!("{blocked:#}").contains("not in the archive yet"),
+            "{blocked:#}"
+        );
+
+        write_agy_conversation_db(&home, conv, "");
+        let retry = settle_as(&f, &first, lost).unwrap();
+        assert!(retry.already_ended);
+        assert!(retry.already_messaged);
+        assert_eq!(retry.message, first_settle.message);
+        let run = &f.spawn.show("init-retry-test").unwrap().runs[0];
+        assert_eq!(run.archive_imported, [0]);
+        assert!(run.source_locator.is_empty());
+        assert_eq!(run.report_text.as_deref(), Some(init_report.as_str()));
+        f.spawn.run(&request).unwrap();
+    }
+
+    #[test]
+    fn agy_init_only_refuses_any_missing_real_transcript_or_missing_db_evidence() {
+        let conv = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let init_report = format!(
+            "{{\"event\":\"init\",\"conversation_id\":\"{conv}\",\"init\":{{\"cwd\":\"/work/project\"}}}}\n"
+        );
+        let lost = Exit::from_systemd("", "", super::parent::LOST_RESULT);
+
+        // 1. DB records a step (missing real transcript).
+        let f = fixture();
+        let mut request = named(&f, "Resident agy, step in db.", "init-step-test", true);
+        request.provider = Provider::Agy;
+        let first = f.spawn.run(&request).unwrap();
+        let home = agy_home_of(&f, "init-step-test");
+        std::fs::write(&first.report, &init_report).unwrap();
+        write_agy_conversation_db(&home, conv, "INSERT INTO steps VALUES (0);");
+        set_unit(&f, "inactive");
+        settle_as(&f, &first, lost.clone()).unwrap();
+        let run = &f.spawn.show("init-step-test").unwrap().runs[0];
+        assert!(run.archive_imported.is_empty(), "{:?}", run.archive_outcome);
+        assert!(f.spawn.run(&request).is_err());
+
+        // 2. DB records gen_metadata even with 0 steps.
+        let f = fixture();
+        let mut request = named(&f, "Resident agy, gen in db.", "init-gen-test", true);
+        request.provider = Provider::Agy;
+        let first = f.spawn.run(&request).unwrap();
+        let home = agy_home_of(&f, "init-gen-test");
+        std::fs::write(&first.report, &init_report).unwrap();
+        write_agy_conversation_db(&home, conv, "INSERT INTO gen_metadata VALUES (0);");
+        set_unit(&f, "inactive");
+        settle_as(&f, &first, lost.clone()).unwrap();
+        let run = &f.spawn.show("init-gen-test").unwrap().runs[0];
+        assert!(run.archive_imported.is_empty(), "{:?}", run.archive_outcome);
+        assert!(f.spawn.run(&request).is_err());
+
+        // 3. Report has a second event (step_update) even when DB is empty.
+        let f = fixture();
+        let mut request = named(&f, "Resident agy, step event.", "init-extra-test", true);
+        request.provider = Provider::Agy;
+        let first = f.spawn.run(&request).unwrap();
+        let home = agy_home_of(&f, "init-extra-test");
+        let two_lines = format!(
+            "{init_report}{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"{conv}\",\"step_index\":0}}}}\n"
+        );
+        std::fs::write(&first.report, &two_lines).unwrap();
+        write_agy_conversation_db(&home, conv, "");
+        set_unit(&f, "inactive");
+        settle_as(&f, &first, lost.clone()).unwrap();
+        let run = &f.spawn.show("init-extra-test").unwrap().runs[0];
+        assert!(run.archive_imported.is_empty(), "{:?}", run.archive_outcome);
+        assert!(f.spawn.run(&request).is_err());
+
+        // 4. Brain directory has .system_generated artifacts even when DB is empty.
+        let f = fixture();
+        let mut request = named(&f, "Resident agy, sysgen dir.", "init-sysgen-test", true);
+        request.provider = Provider::Agy;
+        let first = f.spawn.run(&request).unwrap();
+        let home = agy_home_of(&f, "init-sysgen-test");
+        std::fs::write(&first.report, &init_report).unwrap();
+        write_agy_conversation_db(&home, conv, "");
+        std::fs::create_dir_all(
+            home.join(".gemini/antigravity-cli/brain")
+                .join(conv)
+                .join(".system_generated/logs"),
+        )
+        .unwrap();
+        set_unit(&f, "inactive");
+        settle_as(&f, &first, lost).unwrap();
+        let run = &f.spawn.show("init-sysgen-test").unwrap().runs[0];
+        assert!(run.archive_imported.is_empty(), "{:?}", run.archive_outcome);
+        assert!(f.spawn.run(&request).is_err());
     }
 
     /// A writer that takes `whole` writes, then `partial` bytes of the

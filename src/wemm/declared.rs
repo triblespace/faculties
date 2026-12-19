@@ -315,7 +315,12 @@ pub trait Binder: Send {
     /// A bound model, shared by the registration and the maintenance it runs.
     type Model: Clone + Send + Sync + 'static;
     /// Bind exactly the model `identity` names, or say why not.
-    fn bind(&mut self, identity: WemmIdentity) -> Result<Self::Model>;
+    fn bind(
+        &mut self,
+        identity: WemmIdentity,
+        snapshot: &impl StoreRead,
+        node: &crate::storage::NodeId,
+    ) -> Result<Self::Model>;
     /// Whether whatever a bind registers stays until the process exits, so
     /// that this process must never bind a second model: true for weights
     /// aliased from the pile, whose external registrations the CUDA runtime
@@ -363,6 +368,7 @@ pub struct SessionBinder {
     pub pile: std::path::PathBuf,
     pub residence: mary::nn::cuda_bf16_alias::WeightResidence,
     pub copy_min_free: u64,
+    storage: Option<crate::storage::Storage>,
 }
 
 impl SessionBinder {
@@ -381,7 +387,20 @@ impl SessionBinder {
             pile: pile.to_path_buf(),
             residence,
             copy_min_free,
+            storage: None,
         })
+    }
+
+    /// Construct a binder that resolves model collections directly from an
+    /// already-open [`crate::storage::Storage`] without opening a second pile FD.
+    pub fn from_storage(
+        storage: crate::storage::Storage,
+        copy_weights: Option<&std::ffi::OsStr>,
+        copy_min_free: Option<&std::ffi::OsStr>,
+    ) -> Result<Self> {
+        let mut binder = Self::from_values(storage.path(), copy_weights, copy_min_free)?;
+        binder.storage = Some(storage);
+        Ok(binder)
     }
 
     pub fn from_env(pile: &std::path::Path) -> Result<Self> {
@@ -396,9 +415,25 @@ impl SessionBinder {
 impl Binder for SessionBinder {
     type Model = Arc<Session>;
 
-    fn bind(&mut self, identity: WemmIdentity) -> Result<Arc<Session>> {
-        let session =
-            Session::bind_identity(&self.pile, identity, self.residence, self.copy_min_free)?;
+    fn bind(
+        &mut self,
+        identity: WemmIdentity,
+        snapshot: &impl StoreRead,
+        node: &crate::storage::NodeId,
+    ) -> Result<Arc<Session>> {
+        let session = match &self.storage {
+            Some(storage) => Session::bind_identity_from_snapshot(
+                storage,
+                snapshot,
+                node,
+                identity,
+                self.residence,
+                self.copy_min_free,
+            )?,
+            None => {
+                Session::bind_identity(&self.pile, identity, self.residence, self.copy_min_free)?
+            }
+        };
         session.start_probe_from_env()?;
         Ok(Arc::new(session))
     }
@@ -593,7 +628,13 @@ impl<B: Binder> Registration<B> {
     /// Bind `identity` for `index` if it is not bound, or say why not.
     /// `None` when it cannot be bound now, with a line saying why the first
     /// time.
-    fn ensure_bound(&self, state: &mut State<B>, identity: WemmIdentity) -> Option<usize> {
+    fn ensure_bound(
+        &self,
+        state: &mut State<B>,
+        identity: WemmIdentity,
+        snapshot: &impl StoreRead,
+        node: &crate::storage::NodeId,
+    ) -> Option<usize> {
         if let Some(slot) = state.bound.iter().position(|b| b.identity == identity) {
             return Some(slot);
         }
@@ -682,7 +723,7 @@ impl<B: Binder> Registration<B> {
             // reach this release for another model.
             drop(released);
         }
-        match state.binder.bind(identity) {
+        match state.binder.bind(identity, snapshot, node) {
             Ok(model) => {
                 state.first_bound.get_or_insert(identity);
                 state.binds += 1;
@@ -724,14 +765,16 @@ impl<B: Binder> Registration<B> {
         writer: &mut Authored<'_>,
         runtime: &Arc<tokio::runtime::Runtime>,
     ) -> Result<usize> {
+        let node = writer.key().id();
         super::resident::serve(
             writer,
             runtime,
             |identity| self.config.lists(identity),
-            |identity, input| {
+            |identity, input, snapshot| {
                 let model = {
                     let mut state = self.state();
-                    let Some(slot) = self.ensure_bound(&mut state, identity) else {
+                    let Some(slot) = self.ensure_bound(&mut state, identity, snapshot, &node)
+                    else {
                         return Ok(None);
                     };
                     state.bound[slot].model.clone()
@@ -786,7 +829,7 @@ impl<B: Binder> crate::maintenance::NodeMappings for Registration<B> {
         if let Err(error) = admitted {
             return Box::pin(async move { Err(error) });
         }
-        self.maintain_as(store, snapshot, index, node)
+        self.maintain_as(store, snapshot, index, node, &node.id())
     }
 }
 
@@ -806,6 +849,7 @@ impl<B: Binder> Registration<B> {
         snapshot: &S::Snapshot,
         handle: CollectionHandle,
         signer: &'a impl Backfill<S>,
+        node: &crate::storage::NodeId,
     ) -> Maintenance<'a, S>
     where
         S: Store + AsyncBlobStoreAcquire + Send,
@@ -820,8 +864,9 @@ impl<B: Binder> Registration<B> {
         let work = {
             let mut state = self.state();
             match Self::found(&state, handle) {
-                Some((identity, (_, source, Some(backlog)))) if backlog > 0 => {
-                    self.ensure_bound(&mut state, identity).map(|slot| {
+                Some((identity, (_, source, Some(backlog)))) if backlog > 0 => self
+                    .ensure_bound(&mut state, identity, snapshot, node)
+                    .map(|slot| {
                         state.bound[slot].served = state.passes;
                         (
                             identity,
@@ -829,8 +874,7 @@ impl<B: Binder> Registration<B> {
                             backlog,
                             state.bound[slot].model.clone(),
                         )
-                    })
-                }
+                    }),
                 _ => None,
             }
         };
@@ -1000,7 +1044,13 @@ impl<B: Binder> Mappings for Registration<B> {
     where
         S: Store + AsyncBlobStoreAcquire + Send,
     {
-        self.maintain_as(pile, snapshot, handle, signer)
+        self.maintain_as(
+            pile,
+            snapshot,
+            handle,
+            signer,
+            &crate::storage::NodeId::Legacy(signer.verifying_key()),
+        )
     }
 
     /// The next attempt of every failed model that still has work, also one

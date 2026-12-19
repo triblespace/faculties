@@ -755,7 +755,6 @@ impl Discord {
         limit: usize,
     ) -> Result<crate::storage::Noted<Vec<super::index::SearchHit>>> {
         anyhow::ensure!(!text.trim().is_empty(), "discord similar requires a query");
-        self.storage.require_ambient_models("discord similar")?;
         let asked =
             crate::wemm::Asked::text(&self.storage, text, crate::wemm::resident::SIMILAR_WAIT)?;
         self.storage.scope(|storage| {

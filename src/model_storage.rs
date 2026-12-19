@@ -65,6 +65,29 @@ pub(crate) fn models_in(
         .with_context(|| format!("freeze the model collection in {}", path.display()))
 }
 
+/// Resolve on the caller's frozen local snapshot. This may run inside a
+/// Storage session, so only use its workspace metadata, never re-enter it.
+#[cfg(any(
+    feature = "voice-breeze",
+    feature = "discord-hearing",
+    feature = "wemm"
+))]
+pub(crate) fn models_in_snapshot<S: triblespace::core::repo::StoreRead>(
+    storage: &crate::storage::Storage,
+    snapshot: &S,
+    node: &crate::storage::NodeId,
+    handle: triblespace::core::collection::CollectionHandle,
+) -> Result<mary::model_collection::ModelSnapshot<S>> {
+    use crate::schemas::models::COLLECTION_SCOPE_ID;
+    let collection = storage.read_selected_in(snapshot, node, COLLECTION_SCOPE_ID, handle)?;
+    mary::model_collection::snapshot_model_collection_for(snapshot, collection).with_context(|| {
+        format!(
+            "freeze the model collection in {}",
+            storage.path().display()
+        )
+    })
+}
+
 /// Freeze the model collection directly from an already-open [`crate::storage::Storage`]
 /// (sharing its underlying `SharedPile` without opening a second file descriptor).
 ///
@@ -80,7 +103,6 @@ pub(crate) fn models_from_storage(
     storage: &crate::storage::Storage,
 ) -> Result<mary::model_collection::ModelSnapshot<crate::storage::FacultySnapshot>> {
     use crate::schemas::models::COLLECTION_SCOPE_ID;
-    use triblespace::core::repo::SnapshotSource;
     let handle = match storage.collection_routes() {
         Some(routes) => *routes
             .get(&COLLECTION_SCOPE_ID)
@@ -89,16 +111,7 @@ pub(crate) fn models_from_storage(
     };
     storage.with_authored(|writer, _| {
         let snapshot = writer.store().snapshot()?;
-        let collection =
-            storage.read_selected_in(&snapshot, &writer.key().id(), COLLECTION_SCOPE_ID, handle)?;
-        mary::model_collection::snapshot_model_collection_for(&snapshot, collection).with_context(
-            || {
-                format!(
-                    "freeze the model collection in {}",
-                    storage.path().display()
-                )
-            },
-        )
+        models_in_snapshot(storage, &snapshot, &writer.key().id(), handle)
     })
 }
 

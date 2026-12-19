@@ -362,7 +362,6 @@ impl Mail {
     #[cfg(feature = "wemm")]
     pub fn similar(&self, text: &str, limit: usize) -> Result<Noted<Vec<mail::index::SearchHit>>> {
         anyhow::ensure!(!text.trim().is_empty(), "mail similar requires a query");
-        self.storage.require_ambient_models("mail similar")?;
         let asked =
             crate::wemm::Asked::text(&self.storage, text, crate::wemm::resident::SIMILAR_WAIT)?;
         self.storage.scope(|storage| {
