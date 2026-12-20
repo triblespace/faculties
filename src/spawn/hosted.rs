@@ -16,6 +16,11 @@ use super::Exit;
 /// The bound terminal result is the evidence, not the exit code: an unfed
 /// Claude exits 1 after it, and a fed one exits when its feeder closes its
 /// input after the error result, with whatever code the CLI then chooses.
+///
+/// The limit has two names. `prompt_too_long` is the API's refusal. With
+/// `blocking_limit` the CLI stops before it asks (2.1.353, seen 20 Dec 2026).
+/// That name alone doesn't say which limit, so it counts only with the text
+/// the CLI gives a full context.
 pub(super) fn claude_context_limit(
     result: &[u8],
     launch_session: &str,
@@ -34,7 +39,11 @@ pub(super) fn claude_context_limit(
     };
     value["type"] == "result"
         && value["is_error"] == true
-        && value["terminal_reason"] == "prompt_too_long"
+        && match value["terminal_reason"].as_str() {
+            Some("prompt_too_long") => true,
+            Some("blocking_limit") => value["result"] == "Prompt is too long",
+            _ => false,
+        }
         && value["session_id"].as_str() == Some(launch_session)
 }
 
@@ -425,6 +434,28 @@ mod tests {
             &exit,
             false
         ));
+    }
+
+    /// The end of run bad8d5f6 on 20 Dec 2026: the CLI refused the next call
+    /// itself, a background task outlived the closed input and reported after
+    /// the result, and the feeder had the process stopped.
+    #[test]
+    fn a_claude_that_blocks_at_its_own_limit_ended_its_context() {
+        let stopped = Exit::from_systemd("exited", "143", "exit-code");
+        let ended = |reason: &str, text: &str| {
+            let result = json!({"type": "result", "subtype": "success", "is_error": true,
+                "terminal_reason": reason, "stop_reason": "stop_sequence",
+                "result": text, "session_id": SESSION});
+            let log = format!(
+                "{result}\n{}\n{}\n",
+                json!({"type": "keep_alive"}),
+                json!({"type": "system", "subtype": "task_notification", "session_id": SESSION}),
+            );
+            claude_context_limit(log.as_bytes(), SESSION, &stopped, true)
+        };
+        assert!(ended("blocking_limit", "Prompt is too long"));
+        assert!(!ended("blocking_limit", "Something else is blocked"));
+        assert!(!ended("completed", "Prompt is too long"));
     }
 
     /// luzuv's open item: a Claude whose feeder closed its input after an
