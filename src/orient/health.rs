@@ -23,6 +23,16 @@ use triblespace::core::collection::lww_register::register_coordinates;
 use triblespace::macros::id_hex;
 use triblespace_net::telemetry;
 
+/// Cached quiet outcome for the current `poll_view`, valid while the view
+/// stays current, no new blobs arrive since `watermark`, `input` matches, and
+/// `now` stays inside `[evaluated_at, next_change)`.
+struct QuietHealthPoll {
+    watermark: FacultySnapshot,
+    input: String,
+    evaluated_at: Epoch,
+    next_change: Option<Epoch>,
+}
+
 pub(super) struct HealthSources {
     pub(super) addressed_only: bool,
     health: OrientSource,
@@ -38,10 +48,13 @@ pub(super) struct HealthSources {
     // One process-local observation, not another persisted health model. The
     // cached views and watermark belong to exactly the same sampled prefix.
     poll_view: Option<(FacultySnapshot, HealthObservation)>,
+    quiet_poll: Option<QuietHealthPoll>,
     // Present only for a continuous observer, which is a window's news path.
     news_path: Option<NewsPathBeat>,
     #[cfg(test)]
     poll_observations: usize,
+    #[cfg(test)]
+    attention_renders: usize,
 }
 
 impl HealthSources {
@@ -82,9 +95,12 @@ impl HealthSources {
             presentations,
             max_age,
             poll_view: None,
+            quiet_poll: None,
             news_path: None,
             #[cfg(test)]
             poll_observations: 0,
+            #[cfg(test)]
+            attention_renders: 0,
         })
     }
 
@@ -314,30 +330,69 @@ impl HealthSources {
         output: &mut Out<'_>,
     ) -> Result<(News, Option<Epoch>)> {
         let now = clock::now()?;
+        self.prepare_at(pile, signer, input, now, output)
+    }
+
+    fn prepare_at(
+        &mut self,
+        pile: &mut impl FacultyAccess,
+        signer: &SigningKey,
+        input: &str,
+        now: Epoch,
+        output: &mut Out<'_>,
+    ) -> Result<(News, Option<Epoch>)> {
         let sampled = pile.snapshot()?;
-        self.refresh_poll_view(sampled, now)?;
+        self.refresh_poll_view(sampled.clone(), now)?;
         self.beat_if_due(pile, signer, input, now, output)?;
         if self.addressed_only {
+            self.quiet_poll = None;
             return Ok((News::Quiet, None));
+        }
+        if let Some(quiet) = &self.quiet_poll {
+            let blobs_changed = sampled
+                .changes_since(&quiet.watermark)
+                .contains(StoreChanges::BLOBS);
+            let in_window = now >= quiet.evaluated_at
+                && quiet.next_change.is_none_or(|deadline| now < deadline);
+            if !blobs_changed && in_window && quiet.input == input {
+                return Ok((News::Quiet, quiet.next_change));
+            }
+        }
+        // Clear any prior quiet proof before evaluating so an error or
+        // non-quiet report can never leave an older quiet entry active.
+        self.quiet_poll = None;
+        #[cfg(test)]
+        {
+            self.attention_renders += 1;
         }
         let (_, observation) = self
             .poll_view
             .as_ref()
             .expect("poll selected a health view");
         let report = observation.attention();
+        let next_change = report.next_change;
         // A fresh observer is news only to a reader last told it was stale,
         // which needs the reader: only a report with neither is quiet here.
-        if report.attention.is_empty() && report.fresh.is_empty() {
-            return Ok((News::Quiet, report.next_change));
-        }
-        let persona = match observation.persona(input) {
-            Ok(persona) => persona,
-            Err(error) if is_payload_pending(&error) || is_persona_not_found(&error) => {
-                return Ok((News::Quiet, report.next_change));
+        let news = if report.attention.is_empty() && report.fresh.is_empty() {
+            News::Quiet
+        } else {
+            match observation.persona(input) {
+                Ok(persona) => observation.news(persona, &report),
+                Err(error) if is_payload_pending(&error) || is_persona_not_found(&error) => {
+                    News::Quiet
+                }
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
         };
-        Ok((observation.news(persona, &report), report.next_change))
+        if matches!(news, News::Quiet) {
+            self.quiet_poll = Some(QuietHealthPoll {
+                watermark: sampled,
+                input: input.to_owned(),
+                evaluated_at: now,
+                next_change,
+            });
+        }
+        Ok((news, next_change))
     }
 
     fn refresh_poll_view(&mut self, sampled: FacultySnapshot, now: Epoch) -> Result<()> {
@@ -352,6 +407,7 @@ impl HealthSources {
             .as_ref()
             .map_or(true, |(_, observation)| !observation.is_current(&sampled));
         if changed {
+            self.quiet_poll = None;
             let observation = self.at(sampled.clone(), now);
             if let Some(probe) = &probe {
                 if let Ok(current) = &observation {
@@ -828,6 +884,7 @@ impl HealthSources {
             metadata::created_at: clock::point(now)?,
             metadata::supersedes?: prior,
         };
+        self.quiet_poll = None;
         match publish(pile, signer, self.health.source, beat) {
             Ok(()) => {
                 path.published = true;
@@ -6042,5 +6099,117 @@ mod tests {
         );
         assert!(resident.gets.borrow().is_empty());
         assert_eq!(acquiring.gets.borrow().len(), 4);
+    }
+
+    #[test]
+    fn quiet_health_poll_reuses_until_deadline_rollback_persona_blob_or_record_change() {
+        let mut f = Fixture::new();
+        let mut recorder = Recorder::new(f.signer.verifying_key());
+        // Record a fresh healthy report at t=0 (max_age=60s -> stale at 60s,
+        // stale_news_at = 120s).
+        f.publish(recorder.record(at(0.0), []).unwrap());
+        let mut out_buf = Vec::<String>::new();
+        let mut sink = |part| match part {
+            crate::out::Part::Text { text } => {
+                out_buf.push(text);
+                Ok(())
+            }
+            _ => Ok(()),
+        };
+        let mut output = Out::new(&mut sink);
+        let persona_a = format!("{:x}", id_hex!("11111111111111111111111111111111"));
+        let persona_b = format!("{:x}", id_hex!("22222222222222222222222222222222"));
+
+        // 1. First poll at t=10s renders once, returns Quiet with next_change=60s.
+        let (news, next) = f
+            .sources
+            .prepare_at(&mut f.store, &f.signer, &persona_a, at(10.0), &mut output)
+            .unwrap();
+        assert!(matches!(news, News::Quiet));
+        assert_eq!(next, Some(at(60.0)));
+        assert_eq!(f.sources.attention_renders, 1);
+
+        // 2. Repeat quiet polls before next_change reuse the cached result (no re-render).
+        let (news, next) = f
+            .sources
+            .prepare_at(&mut f.store, &f.signer, &persona_a, at(30.0), &mut output)
+            .unwrap();
+        assert!(matches!(news, News::Quiet));
+        assert_eq!(next, Some(at(60.0)));
+        assert_eq!(f.sources.attention_renders, 1);
+
+        // 3. Different persona input invalidates quiet cache and re-evaluates.
+        let (news, _) = f
+            .sources
+            .prepare_at(&mut f.store, &f.signer, &persona_b, at(35.0), &mut output)
+            .unwrap();
+        assert!(matches!(news, News::Quiet));
+        assert_eq!(f.sources.attention_renders, 2);
+
+        // 4. Clock rollback (now < evaluated_at) invalidates quiet cache.
+        let (news, _) = f
+            .sources
+            .prepare_at(&mut f.store, &f.signer, &persona_b, at(20.0), &mut output)
+            .unwrap();
+        assert!(matches!(news, News::Quiet));
+        assert_eq!(f.sources.attention_renders, 3);
+
+        // 5. Unrelated blob arrival invalidates once, then re-anchors watermark
+        // so the following tick hits the quiet cache again.
+        let _ = f
+            .store
+            .put::<blobencodings::UTF8String, _>("unrelated-blob")
+            .unwrap();
+        let (news, _) = f
+            .sources
+            .prepare_at(&mut f.store, &f.signer, &persona_b, at(25.0), &mut output)
+            .unwrap();
+        assert!(matches!(news, News::Quiet));
+        assert_eq!(f.sources.attention_renders, 4);
+        let (news, _) = f
+            .sources
+            .prepare_at(&mut f.store, &f.signer, &persona_b, at(26.0), &mut output)
+            .unwrap();
+        assert!(matches!(news, News::Quiet));
+        assert_eq!(f.sources.attention_renders, 4);
+
+        // 6. Crossing stale_at (60s) re-evaluates to next_change=120s (still Quiet).
+        let (news, next) = f
+            .sources
+            .prepare_at(&mut f.store, &f.signer, &persona_b, at(60.0), &mut output)
+            .unwrap();
+        assert!(matches!(news, News::Quiet));
+        assert_eq!(next, Some(at(120.0)));
+        assert_eq!(f.sources.attention_renders, 5);
+
+        // 7. Crossing stale_news_at (120s) emits News::Report and never caches it.
+        let (news, _) = f
+            .sources
+            .prepare_at(&mut f.store, &f.signer, &persona_b, at(120.0), &mut output)
+            .unwrap();
+        assert!(matches!(news, News::Report { .. }));
+        assert_eq!(f.sources.attention_renders, 6);
+        let (news, _) = f
+            .sources
+            .prepare_at(&mut f.store, &f.signer, &persona_b, at(121.0), &mut output)
+            .unwrap();
+        assert!(matches!(news, News::Report { .. }));
+        assert_eq!(f.sources.attention_renders, 7);
+
+        // 8. A fresh health record invalidates poll_view and returns to Quiet.
+        f.publish(recorder.record(at(125.0), []).unwrap());
+        let (news, next) = f
+            .sources
+            .prepare_at(&mut f.store, &f.signer, &persona_b, at(126.0), &mut output)
+            .unwrap();
+        assert!(matches!(news, News::Quiet));
+        assert_eq!(next, Some(at(185.0)));
+        assert_eq!(f.sources.attention_renders, 8);
+        let (news, _) = f
+            .sources
+            .prepare_at(&mut f.store, &f.signer, &persona_b, at(140.0), &mut output)
+            .unwrap();
+        assert!(matches!(news, News::Quiet));
+        assert_eq!(f.sources.attention_renders, 8);
     }
 }
