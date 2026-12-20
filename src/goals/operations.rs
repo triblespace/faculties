@@ -4,6 +4,12 @@
 //! belong to their explicit frontends, never to these operations.
 
 #[cfg(test)]
+use super::read::render_board;
+use super::read::{
+    all_goal_ids, board_statuses, normalize_status, read_board, read_text, task_created_at,
+    task_parents, task_tags, task_title, task_titles, validate_label, word, Board,
+};
+#[cfg(test)]
 use crate::collection_names::{open_configured, open_exact_in};
 use crate::schemas::compass::{
     board, interval_key, latest_status_event, IntervalValue, DEFAULT_SCOPE_ID as GOALS_SCOPE_ID,
@@ -16,7 +22,7 @@ use crate::storage::{self, AcquiringReader, FactArchive, FacultySnapshot, NodeKe
 use crate::{clock, goals, relations};
 use anyhow::{bail, Context, Result};
 use hifitime::Epoch;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use triblespace::core::collection::lww_register::{LwwIndex, LwwQuery};
@@ -158,18 +164,6 @@ pub struct GoalNote {
     pub at: String,
     pub by: Vec<Id>,
     pub text: String,
-}
-
-/// A rendered board and the advisory notes about it.
-///
-/// `notes` is empty for every board a well-behaved, sequential writer
-/// produces over a complete read. It speaks of priority data such writers do
-/// not make (a cycle, a snapshot that ranks over itself), and of foundations
-/// the read could not load; the board is read regardless.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Board {
-    pub text: String,
-    pub notes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -561,17 +555,6 @@ fn fmt_ids(ids: &[Id]) -> String {
         .join(", ")
 }
 
-fn validate_label(label: &str, value: &str) -> Result<()> {
-    if value.as_bytes().iter().any(|b| *b == 0) {
-        bail!("{label} contains NUL bytes: {value}");
-    }
-    Ok(())
-}
-
-fn normalize_status(status: String) -> String {
-    status.trim().to_lowercase()
-}
-
 fn fmt_id(id: Id) -> String {
     format!("{id:x}")
 }
@@ -890,82 +873,6 @@ fn with_notes(error: anyhow::Error, notes: &[String]) -> anyhow::Error {
         .fold(error, |error, note| error.context(note.clone()))
 }
 
-/// Every distinct title of a goal, sorted by text.
-///
-/// The schema cannot express cardinality, so a goal may hold several titles
-/// (two writers, a merge). Each is read; none is chosen over another. A goal
-/// whose title has not arrived has none.
-fn task_titles<P: TriblePattern>(
-    reader: &impl BlobStoreGet,
-    space: &P,
-    task_id: Id,
-) -> Result<Vec<String>> {
-    let mut titles: Vec<String> =
-        find!(h: TextHandle, pattern!(space, [{ task_id @ board::title: ?h }]))
-            .map(|handle| read_text(reader, handle))
-            .collect::<Result<_>>()?;
-    titles.sort();
-    titles.dedup();
-    Ok(titles)
-}
-
-/// A goal's titles as one line: each distinct title, sorted, joined by
-/// " / ". One title reads as itself, and no title as the empty string.
-fn task_title<P: TriblePattern>(
-    reader: &impl BlobStoreGet,
-    space: &P,
-    task_id: Id,
-) -> Result<String> {
-    Ok(task_titles(reader, space, task_id)?.join(" / "))
-}
-
-/// The text of a status or tag word. A word whose handle is that of one of
-/// `known` (the default statuses, and whatever a filter named) takes that text
-/// without fetching its blob; any other is read.
-fn word(reader: &impl BlobStoreGet, handle: TextHandle, known: &[&str]) -> Result<String> {
-    match known
-        .iter()
-        .find(|word| crate::schemas::compass::text_handle(word) == handle)
-    {
-        Some(word) => Ok((*word).to_owned()),
-        None => read_text(reader, handle),
-    }
-}
-
-fn task_tags<P: TriblePattern>(
-    reader: &impl BlobStoreGet,
-    space: &P,
-    task_id: Id,
-    known: &[&str],
-) -> Result<Vec<String>> {
-    let mut tags: Vec<String> = find!(
-        tag: TextHandle,
-        pattern!(space, [{ task_id @ metadata::tag: &KIND_GOAL_ID, board::tag: ?tag }])
-    )
-    .map(|tag| word(reader, tag, known))
-    .collect::<Result<_>>()?;
-    tags.sort();
-    tags.dedup();
-    Ok(tags)
-}
-
-/// Every parent a goal names, in id order. A parent need not be present.
-fn task_parents<P: TriblePattern>(space: &P, task_id: Id) -> Vec<Id> {
-    let mut parents: Vec<Id> =
-        find!(p: Id, pattern!(space, [{ task_id @ board::parent: ?p }])).collect();
-    parents.sort();
-    parents.dedup();
-    parents
-}
-
-/// When a goal was created: the earliest of its creation times that decodes.
-fn task_created_at<P: TriblePattern>(space: &P, task_id: Id) -> Option<IntervalValue> {
-    find!(s: IntervalValue, pattern!(space, [{ task_id @ metadata::created_at: ?s }]))
-        .filter_map(|at| Some((interval_key(at)?, at)))
-        .min_by_key(|(key, at)| (*key, at.raw))
-        .map(|(_, at)| at)
-}
-
 /// Latest status for a task.
 fn task_latest_status<P: TriblePattern>(
     reader: &impl BlobStoreGet,
@@ -976,15 +883,6 @@ fn task_latest_status<P: TriblePattern>(
     latest_status_event(space, status_register, task_id)
         .map(|(_, status, at)| Ok((word(reader, status, &DEFAULT_STATUSES)?, at)))
         .transpose()
-}
-
-/// All goal IDs.
-fn all_goal_ids<P: TriblePattern>(space: &P) -> Vec<Id> {
-    find!(id: Id, pattern!(space, [{ ?id @ metadata::tag: &KIND_GOAL_ID }])).collect()
-}
-
-fn read_text(reader: &impl BlobStoreGet, handle: TextHandle) -> Result<String> {
-    goals::read_text(reader, handle)
 }
 
 /// Parse a full 32-char hex ID. Returns a helpful error pointing to `goals resolve` on failure.
@@ -1031,16 +929,6 @@ fn is_ancestor(paths: &PathIndex, from: Id, to: Id) -> bool {
     let from: Inline<inlineencodings::GenId> = from.to_inline();
     let to: Inline<inlineencodings::GenId> = to.to_inline();
     paths.contains(&from.raw, &to.raw)
-}
-
-/// Count the distinct notes on a task; a note with two bodies is one note.
-fn note_count<P: TriblePattern>(space: &P, task_id: Id) -> usize {
-    find!(
-        note: Id,
-        pattern!(space, [{ ?note @ metadata::tag: &KIND_NOTE_ID, board::task: &task_id, board::note: _?body }])
-    )
-    .collect::<BTreeSet<_>>()
-    .len()
 }
 
 /// Every persona an event names as its author, in id order.
@@ -1195,128 +1083,6 @@ fn render_priorities<P: TriblePattern>(
     Ok(Board { text, notes })
 }
 
-fn render_board<P: TriblePattern>(
-    reader: &impl BlobStoreGet,
-    space: &P,
-    status_register: &LwwQuery,
-    status_filter: &[String],
-    tag_filter: &[String],
-    show_done: bool,
-) -> Result<String> {
-    let goal_ids = all_goal_ids(space);
-    let priority_ranks =
-        goals::priority_ranks(goal_ids.iter().copied(), &goals::goal_priority_edges(space));
-
-    let mut columns: HashMap<String, Vec<TaskRow>> = HashMap::new();
-    let text_handle = crate::schemas::compass::text_handle;
-    let mut known: Vec<&str> = DEFAULT_STATUSES.to_vec();
-    known.extend(status_filter.iter().map(String::as_str));
-    known.extend(tag_filter.iter().map(String::as_str));
-
-    for &task_id in &goal_ids {
-        // Filter by content handle, so a goal the filters drop costs no fetch.
-        let latest = latest_status_event(space, status_register, task_id);
-        let status_handle = latest
-            .map(|(_, status, _)| status)
-            .unwrap_or_else(|| text_handle("todo"));
-        if status_filter.is_empty() {
-            if !show_done && status_handle == text_handle("done") {
-                continue;
-            }
-        } else if !status_filter
-            .iter()
-            .any(|s| text_handle(s) == status_handle)
-        {
-            continue;
-        }
-        if !tag_filter.is_empty()
-            && !tag_filter.iter().any(|t| {
-                exists!(pattern!(space, [{
-                    task_id @ metadata::tag: &KIND_GOAL_ID, board::tag: t.as_str()
-                }]))
-            })
-        {
-            continue;
-        }
-
-        let status = word(reader, status_handle, &known)?;
-        let status_at = latest.map(|(_, _, at)| at);
-        let tags = task_tags(reader, space, task_id, &known)?;
-
-        let title = task_title(reader, space, task_id)?;
-        let created_at = task_created_at(space, task_id);
-        let notes = note_count(space, task_id);
-        let parents = task_parents(space, task_id);
-
-        let sort_key = status_at
-            .and_then(interval_key)
-            .or_else(|| created_at.and_then(interval_key))
-            .unwrap_or(0);
-        columns.entry(status).or_default().push(TaskRow {
-            id: task_id,
-            id_hex: fmt_id(task_id),
-            title,
-            tags,
-            sort_key,
-            note_count: notes,
-            parents,
-        });
-    }
-
-    let mut ordered_statuses = Vec::new();
-    for status in DEFAULT_STATUSES {
-        if columns.contains_key(status) {
-            ordered_statuses.push(status.to_string());
-        }
-    }
-    let mut extras: Vec<String> = columns
-        .keys()
-        .filter(|s| !DEFAULT_STATUSES.contains(&s.as_str()))
-        .cloned()
-        .collect();
-    extras.sort();
-    ordered_statuses.extend(extras);
-
-    if ordered_statuses.is_empty() {
-        return Ok("No goals yet.\n".to_owned());
-    }
-
-    let mut output = String::new();
-    for status in ordered_statuses {
-        let rows = columns.remove(&status).unwrap_or_default();
-        writeln!(output)?;
-        writeln!(output, "== {} ({}) ==", status.to_uppercase(), rows.len())?;
-        let ordered = order_rows(rows, &priority_ranks);
-        for (row, depth) in ordered {
-            let indent = "  ".repeat(depth);
-            writeln!(
-                output,
-                "{}- [{}] {}{}{}",
-                indent,
-                row.id_hex,
-                row.title,
-                row.tag_suffix(),
-                row.note_suffix()
-            )?;
-        }
-    }
-    writeln!(output)?;
-    Ok(output)
-}
-
-#[derive(Debug, Clone)]
-struct TaskRow {
-    id: Id,
-    id_hex: String,
-    title: String,
-    tags: Vec<String>,
-    sort_key: i128,
-    note_count: usize,
-    /// Every parent the goal names, in id order; it nests under the first
-    /// one the board also shows.
-    parents: Vec<Id>,
-}
-
 #[derive(Debug)]
 struct NoteRow {
     id: Id,
@@ -1327,114 +1093,6 @@ struct NoteRow {
     tags: Vec<String>,
     references: Vec<String>,
     supersedes: Vec<Id>,
-}
-
-impl TaskRow {
-    fn tag_suffix(&self) -> String {
-        if self.tags.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " {}",
-                self.tags
-                    .iter()
-                    .map(|t| format!("#{t}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            )
-        }
-    }
-
-    fn note_suffix(&self) -> String {
-        if self.note_count == 0 {
-            String::new()
-        } else if self.note_count == 1 {
-            " (1 note)".to_string()
-        } else {
-            format!(" ({} notes)", self.note_count)
-        }
-    }
-}
-
-fn order_rows(rows: Vec<TaskRow>, ranks: &BTreeMap<Id, usize>) -> Vec<(TaskRow, usize)> {
-    let mut by_id: HashMap<Id, TaskRow> = HashMap::new();
-    for row in rows {
-        by_id.insert(row.id, row);
-    }
-    let ids: HashSet<Id> = by_id.keys().copied().collect();
-    let mut children: HashMap<Id, Vec<Id>> = HashMap::new();
-    let mut roots = Vec::new();
-
-    for (id, row) in &by_id {
-        if let Some(parent) = row.parents.iter().find(|parent| ids.contains(*parent)) {
-            children.entry(*parent).or_default().push(*id);
-            continue;
-        }
-        roots.push(*id);
-    }
-
-    let sort_ids = |items: &mut Vec<Id>| {
-        items.sort_by(|a, b| {
-            let a_rank = ranks.get(a).copied().unwrap_or(usize::MAX);
-            let b_rank = ranks.get(b).copied().unwrap_or(usize::MAX);
-            match a_rank.cmp(&b_rank) {
-                std::cmp::Ordering::Equal => {
-                    // Fall back to timestamp (most recent first)
-                    let a_key = by_id.get(a).map(|row| row.sort_key).unwrap_or(0);
-                    let b_key = by_id.get(b).map(|row| row.sort_key).unwrap_or(0);
-                    b_key.cmp(&a_key).then_with(|| a.cmp(b))
-                }
-                other => other,
-            }
-        });
-    };
-
-    sort_ids(&mut roots);
-    for kids in children.values_mut() {
-        sort_ids(kids);
-    }
-
-    let mut ordered = Vec::new();
-    let mut visited = HashSet::new();
-
-    fn walk(
-        id: Id,
-        depth: usize,
-        by_id: &HashMap<Id, TaskRow>,
-        children: &HashMap<Id, Vec<Id>>,
-        visited: &mut HashSet<Id>,
-        out: &mut Vec<(TaskRow, usize)>,
-    ) {
-        if !visited.insert(id) {
-            return;
-        }
-        let Some(row) = by_id.get(&id) else {
-            return;
-        };
-        out.push((row.clone(), depth));
-        if let Some(kids) = children.get(&id) {
-            for kid in kids {
-                walk(*kid, depth + 1, by_id, children, visited, out);
-            }
-        }
-    }
-
-    for root in roots {
-        walk(root, 0, &by_id, &children, &mut visited, &mut ordered);
-    }
-
-    // Whatever no root reached sits on a parent cycle, which opaque ids can
-    // form; it is shown from its smallest id, so the order is the same on
-    // every read.
-    let mut rest: Vec<Id> = by_id.keys().copied().collect();
-    rest.sort();
-    for id in rest {
-        if !visited.contains(&id) {
-            walk(id, 0, &by_id, &children, &mut visited, &mut ordered);
-        }
-    }
-
-    ordered
 }
 
 /// Resolve one active Relations person for attribution. The flag remains a
@@ -1536,26 +1194,16 @@ fn board(
     tag_filter: Vec<String>,
     show_done: bool,
 ) -> Result<Board> {
-    let status_filter: Vec<String> = status_filter.into_iter().map(normalize_status).collect();
-    for status in &status_filter {
-        validate_label("status", status)?;
-    }
-
+    let status_filter = board_statuses(status_filter)?;
     let (mut board, unread) = storage.with_view_read(|space, reader, status_register| {
-        let text = render_board(
+        read_board(
             reader,
             space,
             status_register,
             &status_filter,
             &tag_filter,
             show_done,
-        )?;
-        let notes = goals::priority_notes(
-            space,
-            all_goal_ids(space),
-            &goals::goal_priority_edges(space),
-        );
-        Ok(Board { text, notes })
+        )
     })?;
     board.notes.extend(unread);
     Ok(board)

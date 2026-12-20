@@ -449,8 +449,8 @@ impl HealthSources {
 /// Spawn's declarations as one health observation read them.
 struct SpawnRead {
     fact: OrientFact,
-    /// Foundations the read could not include: while any are, what was read
-    /// cannot say a zooid is at rest.
+    /// Foundations the read could not include; see [`rest`] for what it can
+    /// still say without them.
     unread: usize,
 }
 
@@ -1210,7 +1210,12 @@ enum Rest {
 /// declares now. It rests when every zooid that ran as the persona does:
 /// every head is at rest, or a rest was declared at or after the record, so
 /// the record speaks of a context that rest ended and a placement since
-/// has not beaten yet. An incomplete read never says "at rest".
+/// has not beaten yet.
+///
+/// On an incomplete read only a rest declared since the record counts. A
+/// later placement may be what is unread, but then the alert is only late:
+/// the next whole read decides again. Without this, one foundation in flight
+/// alerts about every zooid that ever finished.
 fn rest(
     spawn: std::result::Result<(&FactArchive, usize), &String>,
     persona: Id,
@@ -1220,9 +1225,10 @@ fn rest(
         Ok(read) => read,
         Err(error) => return Rest::Unknown(format!("Spawn could not be read ({error})")),
     };
-    if unread > 0 {
-        return Rest::Unknown(format!("{unread} Spawn foundation(s) not read yet"));
-    }
+    let awake = || match unread {
+        0 => Rest::Placed,
+        _ => Rest::Unknown(format!("{unread} Spawn foundation(s) not read yet")),
+    };
     let only_at_rest = |declaration: Id| {
         let places: Vec<Id> = find!(
             place: Id,
@@ -1249,9 +1255,10 @@ fn rest(
     let mut rests = Vec::new();
     for zooid in zooids {
         let heads = crate::spawn::declaration::heads(facts, zooid);
-        let standing = (!heads.is_empty() && heads.iter().all(|head| only_at_rest(*head)))
-            .then(|| heads.iter().max().copied())
-            .flatten();
+        let standing =
+            (unread == 0 && !heads.is_empty() && heads.iter().all(|head| only_at_rest(*head)))
+                .then(|| heads.iter().max().copied())
+                .flatten();
         let since_record = || {
             find!(
                 (declaration: Id, at: (Epoch, Epoch)),
@@ -1268,10 +1275,10 @@ fn rest(
         };
         match standing.or_else(since_record) {
             Some(declaration) => rests.push(declaration),
-            None => return Rest::Placed,
+            None => return awake(),
         }
     }
-    rests.into_iter().max().map_or(Rest::Placed, Rest::At)
+    rests.into_iter().max().map_or_else(awake, Rest::At)
 }
 
 /// Say one deferred attempt: since when, which attempt, why, and when next.
@@ -3657,6 +3664,21 @@ mod tests {
             self.store.commit(source, &self.signer, facts).unwrap();
         }
 
+        /// Commit Spawn facts whose bytes have not arrived.
+        fn announce_spawn(&mut self, facts: &Fragment) {
+            let blob = <TribleSet as triblespace::core::blob::IntoBlob<SimpleArchive>>::to_blob(
+                facts.facts().clone(),
+            );
+            let source = self.sources.spawn.as_ref().unwrap().source;
+            let commit = CollectionCommit::sign(
+                &self.signer,
+                source.handle(),
+                inlineencodings::Handle::<SimpleArchive>::to_hash(blob.get_handle()),
+                empty_metadata_handle(),
+            );
+            self.store.insert(CollectionRecord::Commit(commit)).unwrap();
+        }
+
         /// A window whose zooid was placed at `placed` and beat at `beat`.
         fn spawned_window(&mut self, placed: Epoch, beat: Epoch) -> (Id, Id, Id) {
             let window = *fucid();
@@ -3773,17 +3795,7 @@ mod tests {
         // The rest is in a commit whose bytes have not arrived: what was read
         // cannot say the zooid is at rest, and must not stay quiet.
         let (rest, _) = spawn_declaration(zooid, true, &[placed], at(60.0));
-        let blob = <TribleSet as triblespace::core::blob::IntoBlob<SimpleArchive>>::to_blob(
-            rest.facts().clone(),
-        );
-        let source = f.sources.spawn.as_ref().unwrap().source;
-        let commit = CollectionCommit::sign(
-            &f.signer,
-            source.handle(),
-            inlineencodings::Handle::<SimpleArchive>::to_hash(blob.get_handle()),
-            empty_metadata_handle(),
-        );
-        f.store.insert(CollectionRecord::Commit(commit)).unwrap();
+        f.announce_spawn(&rest);
 
         let first = f.observe_at(at(21.0 * MIN));
         let (text, event) = only_news(&first, reader);
@@ -3793,6 +3805,28 @@ mod tests {
         let hour = f.observe_at(at(61.0 * MIN));
         let (text, _) = only_news(&hour, reader);
         assert!(text.contains("still silent after 60 min"), "{text}");
+        assert!(text.contains("at rest is unknown"), "{text}");
+    }
+
+    /// As on 20 Dec 2026: one foundation in flight, about someone else, and
+    /// every zooid that had ever finished was reported silent.
+    #[test]
+    fn an_unread_spawn_foundation_leaves_a_read_rest_at_rest() {
+        let mut f = Fixture::new();
+        let reader = *fucid();
+        let (window, zooid, placed) = f.spawned_window(at(-60.0), at(0.0));
+        let (rest, _) = spawn_declaration(zooid, true, &[placed], at(60.0));
+        f.publish_spawn(rest);
+        let (other, _) = spawn_declaration(*fucid(), false, &[], at(70.0));
+        f.announce_spawn(&other);
+        assert!(quiet(&f.observe_at(at(21.0 * MIN)), reader));
+        assert!(quiet(&f.observe_at(at(61.0 * MIN)), reader));
+
+        // A beat after the rest means it was placed again, and that
+        // placement may be what is unread.
+        f.publish(path_beat(window, *fucid(), at(70.0 * MIN)));
+        let stale = f.observe_at(at(91.0 * MIN));
+        let (text, _) = only_news(&stale, reader);
         assert!(text.contains("at rest is unknown"), "{text}");
     }
 

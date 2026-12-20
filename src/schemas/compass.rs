@@ -7,9 +7,9 @@
 //! pile. Status names are intentionally open-ended; the defaults only define
 //! the lanes presented first by clients.
 
-use triblespace::core::collection::lww_register::LwwQuery;
 use triblespace::core::metadata;
 use triblespace::core::query::intersectionconstraint::and;
+use triblespace::core::query::ContainsConstraint;
 use triblespace::macros::{find, id_hex, pattern};
 use triblespace::prelude::*;
 
@@ -133,15 +133,24 @@ pub fn text_handle(value: &str) -> Inline<inlineencodings::Handle<blobencodings:
 /// that decodes (a time that does not decode ranks below every one that
 /// does), and among equal times the greatest word handle: the same on every
 /// read, whatever order the index yields rows in.
-pub fn latest_status_event<P: TriblePattern>(
-    space: &P,
-    register: &LwwQuery,
+///
+/// Only membership is asked of `register`, so a reader that reaches the index
+/// another way than through [`LwwQuery`] reads the same current event.
+///
+/// [`LwwQuery`]: triblespace::core::collection::lww_register::LwwQuery
+pub fn latest_status_event<'a, P, R>(
+    space: &'a P,
+    register: R,
     goal_id: Id,
 ) -> Option<(
     Id,
     Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
     IntervalValue,
-)> {
+)>
+where
+    P: TriblePattern,
+    R: ContainsConstraint<'a, inlineencodings::GenId, Constraint: Send + Sync + 'a>,
+{
     let current = find!(
         (event: Id, status: Inline<inlineencodings::Handle<blobencodings::UTF8String>>, at: IntervalValue),
         and!(

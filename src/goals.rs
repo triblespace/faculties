@@ -21,15 +21,22 @@
 pub mod cli;
 pub mod mcp;
 pub mod operations;
+pub mod read;
 mod render;
 
 pub use operations::{
-    AddOptions, AddedGoal, AddedNote, Board, GoalNote, GoalReading, GoalState, Goals, ListOptions,
+    AddOptions, AddedGoal, AddedNote, GoalNote, GoalReading, GoalState, Goals, ListOptions,
     MovedGoal, NoteOptions, PriorityChange, TaggedGoal,
 };
 
+pub use read::{
+    active_priority_edges, goal_ids, goal_priority_edges, goal_priority_edges_after, note_ids,
+    priority_notes, priority_ranks, priority_reading, priority_reading_after, read_text,
+    would_create_priority_cycle, Board, PriorityReading,
+};
+
 use crate::storage::FactRead;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use triblespace::core::collection::lww_register::register_coordinates;
 use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
 use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
@@ -43,7 +50,6 @@ use triblespace::core::collection::{
     CollectionStoreExt,
 };
 use triblespace::core::metadata;
-use triblespace::core::query::register::{resolve, StatedOrder};
 use triblespace::core::query::TriblePattern;
 use triblespace::core::repo::async_store::AsyncBlobStoreAcquire;
 use triblespace::core::repo::pile::{Pile, PileSnapshot};
@@ -408,26 +414,6 @@ pub mod replay {
     }
 }
 
-pub fn goal_ids<P: TriblePattern>(facts: &P) -> BTreeSet<Id> {
-    find!(
-        goal: Id,
-        pattern!(facts, [{ ?goal @ metadata::tag: &KIND_GOAL_ID }])
-    )
-    .collect()
-}
-
-pub fn note_ids<P: TriblePattern>(facts: &P) -> BTreeSet<Id> {
-    find!(
-        note: Id,
-        pattern!(facts, [{ ?note @
-            metadata::tag: &KIND_NOTE_ID,
-            board::task: _?goal,
-            board::note: _?body,
-        }])
-    )
-    .collect()
-}
-
 /// One intrinsic priority snapshot: goal `goal`'s place in the priority
 /// order, ranking over the priority snapshots `over`.
 ///
@@ -458,224 +444,6 @@ pub fn priority_snapshot_fragment(
     (record, snapshot)
 }
 
-/// What one view's priority snapshots say, read the same way on every read.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct PriorityReading {
-    /// Goal-level `(higher, lower)` edges read from current snapshots.
-    pub edges: BTreeSet<(Id, Id)>,
-    /// Each goal's current snapshots under its register: one, unless the
-    /// data holds a snapshot no intrinsic writer produces.
-    pub current: BTreeMap<Id, BTreeSet<Id>>,
-    /// Advisory notes about such data, sorted; never a refusal.
-    pub notes: Vec<String>,
-}
-
-/// Read the goal-level priority edges from the priority snapshots.
-///
-/// Edges are read from snapshots, never from goal labels: projecting every
-/// `over` link onto its goals would invent orders nobody asserted (B1 over
-/// A0, then A2 over B1, is acyclic, but read as goals it says A > B > A).
-///
-/// For each goal G, each current snapshot P of G, and each snapshot Q that P
-/// ranks over, with H a goal Q is a priority of (H not G):
-/// - if Q is a current snapshot of H, G > H;
-/// - if Q has been replaced, G > H still holds unless a current snapshot of H
-///   reaches P through `over`: H then re-ranked itself above G knowing P, and
-///   the older claim lapses (causal override). No writer cascade is needed.
-///
-/// Only direct links of current snapshots make edges; the order between
-/// goals further down is whatever their own current snapshots say. A link to
-/// a snapshot this view does not hold is ignored until it arrives.
-///
-/// Data no intrinsic writer produces is read, not refused, and noted:
-/// a snapshot that reaches itself (a hand-built cycle) is read link by link
-/// like any other; a goal with several current snapshots reads each; a
-/// snapshot naming several goals is a snapshot of each. A goal-level cycle,
-/// which two concurrent writers can produce honestly, is left for
-/// [`priority_ranks`] to place in its final shared tier.
-pub fn priority_reading<P: TriblePattern>(facts: &P) -> PriorityReading {
-    read_priorities(facts, None)
-}
-
-/// The reading as it would be after `goal` gets a new snapshot ranking over
-/// the current snapshots of `lowers` (a bottom snapshot for a lower goal that
-/// has none), which is what the writer is about to commit. The hypothetical
-/// snapshots carry fresh ids, which a reader never interprets.
-pub fn priority_reading_after<P: TriblePattern>(
-    facts: &P,
-    goal: Id,
-    lowers: impl IntoIterator<Item = Id>,
-) -> PriorityReading {
-    read_priorities(facts, Some((goal, lowers.into_iter().collect())))
-}
-
-fn read_priorities<P: TriblePattern>(
-    facts: &P,
-    write: Option<(Id, BTreeSet<Id>)>,
-) -> PriorityReading {
-    // Complete states only, as the status register's positive membership:
-    // a snapshot with no creation time is in no register.
-    let mut goals_of = BTreeMap::<Id, BTreeSet<Id>>::new();
-    let mut snapshots_of = BTreeMap::<Id, BTreeSet<Id>>::new();
-    for (snapshot, goal) in find!(
-        (snapshot: Id, goal: Id),
-        pattern!(facts, [{ ?snapshot @
-            metadata::tag: &KIND_PRIORITY_ID,
-            board::priority_of: ?goal,
-            metadata::created_at: _?at,
-        }])
-    ) {
-        goals_of.entry(snapshot).or_default().insert(goal);
-        snapshots_of.entry(goal).or_default().insert(snapshot);
-    }
-    let mut over = BTreeMap::<Id, BTreeSet<Id>>::new();
-    for (snapshot, lower) in find!(
-        (snapshot: Id, lower: Id),
-        pattern!(facts, [{ ?snapshot @
-            metadata::tag: &KIND_PRIORITY_ID,
-            board::over: ?lower,
-        }])
-    ) {
-        over.entry(snapshot).or_default().insert(lower);
-    }
-
-    let register = StatedOrder::<_, inlineencodings::NsTAIInterval>::new(
-        facts,
-        board::priority_of.id(),
-        metadata::created_at.id(),
-    )
-    .tiebreak_by_id();
-    let mut current: BTreeMap<Id, BTreeSet<Id>> = snapshots_of
-        .iter()
-        .map(|(&goal, candidates)| (goal, resolve(&register, candidates.iter().copied())))
-        .filter(|(_, winners)| !winners.is_empty())
-        .collect();
-    if let Some((goal, lowers)) = write {
-        let mut ranked = BTreeSet::new();
-        for lower in lowers {
-            if let Some(lower_current) = current.get(&lower) {
-                ranked.extend(lower_current.iter().copied());
-            } else {
-                let bottom = genid().id;
-                goals_of.insert(bottom, BTreeSet::from([lower]));
-                current.insert(lower, BTreeSet::from([bottom]));
-                ranked.insert(bottom);
-            }
-        }
-        let snapshot = genid().id;
-        goals_of.insert(snapshot, BTreeSet::from([goal]));
-        over.insert(snapshot, ranked);
-        current.insert(goal, BTreeSet::from([snapshot]));
-    }
-
-    let reaches = |from: &BTreeSet<Id>, target: Id| -> bool {
-        let mut visited = BTreeSet::new();
-        let mut pending: Vec<Id> = from
-            .iter()
-            .flat_map(|start| over.get(start).into_iter().flatten().copied())
-            .collect();
-        while let Some(node) = pending.pop() {
-            if node == target {
-                return true;
-            }
-            if visited.insert(node) {
-                pending.extend(over.get(&node).into_iter().flatten().copied());
-            }
-        }
-        false
-    };
-
-    let mut edges = BTreeSet::new();
-    for (&goal, snapshots) in &current {
-        for &snapshot in snapshots {
-            for &lower in over.get(&snapshot).into_iter().flatten() {
-                for &lower_goal in goals_of.get(&lower).into_iter().flatten() {
-                    if lower_goal == goal {
-                        continue;
-                    }
-                    let lower_current = current.get(&lower_goal);
-                    let holds = match lower_current {
-                        Some(lower_current) if lower_current.contains(&lower) => true,
-                        Some(lower_current) => !reaches(lower_current, snapshot),
-                        None => true,
-                    };
-                    if holds {
-                        edges.insert((goal, lower_goal));
-                    }
-                }
-            }
-        }
-    }
-
-    let mut notes = Vec::new();
-    for &snapshot in goals_of.keys() {
-        if reaches(&BTreeSet::from([snapshot]), snapshot) {
-            notes.push(format!(
-                "priority snapshot {snapshot:x} ranks over itself through a cycle no intrinsic writer builds; its links are read as written"
-            ));
-        }
-    }
-    for (snapshot, goals) in &goals_of {
-        if goals.len() > 1 {
-            notes.push(format!(
-                "priority snapshot {snapshot:x} is a priority of {} goals ({}); it is read for each",
-                goals.len(),
-                fmt_id_list(goals),
-            ));
-        }
-    }
-    for (goal, snapshots) in &current {
-        if snapshots.len() > 1 {
-            notes.push(format!(
-                "goal {goal:x} has {} current priority snapshots ({}); each is read",
-                snapshots.len(),
-                fmt_id_list(snapshots),
-            ));
-        }
-    }
-    PriorityReading {
-        edges,
-        current,
-        notes,
-    }
-}
-
-fn fmt_id_list(ids: &BTreeSet<Id>) -> String {
-    ids.iter()
-        .map(|id| format!("{id:x}"))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// Active explicit priority edges: those the current priority snapshots
-/// make ([`priority_reading`]).
-///
-/// The pairwise `prioritize`/`deprioritize` events of the earlier form stay
-/// in the pile and are not read; a board that held them is re-prioritised
-/// or migrated, never interpreted beside the snapshots.
-pub fn active_priority_edges<P: TriblePattern>(facts: &P) -> BTreeSet<(Id, Id)> {
-    priority_reading(facts).edges
-}
-
-/// Advisory notes about the priority order of `goals` under `edges`: the
-/// snapshot reading's own notes, then one naming the goals left on a cycle,
-/// which share the final tier. Empty for every order a well-behaved,
-/// sequential writer produces.
-pub fn priority_notes<P: TriblePattern>(
-    facts: &P,
-    goals: impl IntoIterator<Item = Id>,
-    edges: &BTreeSet<(Id, Id)>,
-) -> Vec<String> {
-    let mut notes = priority_reading(facts).notes;
-    let (_, cyclic) = priority_tiers(goals, edges);
-    if !cyclic.is_empty() {
-        notes.push(format!(
-            "goals {} are on or below a priority cycle; they share the last priority tier",
-            fmt_id_list(&cyclic),
-        ));
-    }
-    notes
-}
 /// The note tag that says its author cannot tell what a goal does, and so
 /// cannot judge how important it is: a request for an explanation. It ranks
 /// nothing and moves no status.
@@ -735,141 +503,6 @@ pub fn unclear_goals<P: TriblePattern>(facts: &P) -> BTreeSet<Id> {
 /// moves no status; superseding the recheck note returns it to the game.
 pub fn recheck_goals<P: TriblePattern>(facts: &P) -> BTreeSet<Id> {
     unanswered_tagged_goals(facts, RECHECK_TAG)
-}
-
-/// The complete priority relation used by Goals views.
-///
-/// Explicit priority assertions are joined with the structural rule that a
-/// child precedes its parent. Keeping this interpretation here makes every
-/// presentation of the board read the same partial order.
-pub fn goal_priority_edges<P: TriblePattern>(facts: &P) -> BTreeSet<(Id, Id)> {
-    with_structure(facts, active_priority_edges(facts))
-}
-
-/// [`goal_priority_edges`] as it would be after the write
-/// [`priority_reading_after`] describes.
-pub fn goal_priority_edges_after<P: TriblePattern>(
-    facts: &P,
-    goal: Id,
-    lowers: impl IntoIterator<Item = Id>,
-) -> BTreeSet<(Id, Id)> {
-    with_structure(facts, priority_reading_after(facts, goal, lowers).edges)
-}
-
-fn with_structure<P: TriblePattern>(
-    facts: &P,
-    mut edges: BTreeSet<(Id, Id)>,
-) -> BTreeSet<(Id, Id)> {
-    let goals = goal_ids(facts);
-    for (child, parent) in find!(
-        (child: Id, parent: Id),
-        pattern!(facts, [{
-            ?child @
-                metadata::tag: &KIND_GOAL_ID,
-                board::parent: ?parent,
-        }])
-    ) {
-        if goals.contains(&parent) {
-            edges.insert((child, parent));
-        }
-    }
-    edges
-}
-
-/// Return whether adding `higher > lower` would close a priority cycle.
-pub fn would_create_priority_cycle(edges: &BTreeSet<(Id, Id)>, higher: Id, lower: Id) -> bool {
-    let mut visited = BTreeSet::new();
-    let mut pending = vec![lower];
-    while let Some(node) = pending.pop() {
-        if node == higher {
-            return true;
-        }
-        if !visited.insert(node) {
-            continue;
-        }
-        pending.extend(
-            edges
-                .iter()
-                .filter_map(|(from, to)| (*from == node).then_some(*to)),
-        );
-    }
-    false
-}
-
-/// Assign topological priority tiers (lower is more important).
-///
-/// All currently maximal, mutually unordered goals share a tier, so callers
-/// can use recency or another presentation concern as a genuine tie-breaker.
-/// A malformed cyclic remainder shares one final tier instead of making a
-/// read fail; writers still reject cycles with [`would_create_priority_cycle`].
-pub fn priority_ranks(
-    goal_ids: impl IntoIterator<Item = Id>,
-    edges: &BTreeSet<(Id, Id)>,
-) -> BTreeMap<Id, usize> {
-    priority_tiers(goal_ids, edges).0
-}
-
-/// [`priority_ranks`], and the goals its final shared tier holds because
-/// they are on or below a cycle (empty when the order is acyclic).
-fn priority_tiers(
-    goal_ids: impl IntoIterator<Item = Id>,
-    edges: &BTreeSet<(Id, Id)>,
-) -> (BTreeMap<Id, usize>, BTreeSet<Id>) {
-    let goals: BTreeSet<Id> = goal_ids.into_iter().collect();
-    let mut outgoing = BTreeMap::<Id, BTreeSet<Id>>::new();
-    let mut incoming = goals
-        .iter()
-        .copied()
-        .map(|goal| (goal, 0usize))
-        .collect::<BTreeMap<_, _>>();
-
-    for &(higher, lower) in edges {
-        if goals.contains(&higher)
-            && goals.contains(&lower)
-            && outgoing.entry(higher).or_default().insert(lower)
-        {
-            *incoming.get_mut(&lower).expect("known priority goal") += 1;
-        }
-    }
-
-    let mut frontier: BTreeSet<Id> = incoming
-        .iter()
-        .filter_map(|(&goal, &count)| (count == 0).then_some(goal))
-        .collect();
-    let mut ranks = BTreeMap::new();
-    let mut rank = 0usize;
-    while !frontier.is_empty() {
-        let current = std::mem::take(&mut frontier);
-        for goal in &current {
-            ranks.insert(*goal, rank);
-        }
-        for goal in current {
-            if let Some(lower_goals) = outgoing.get(&goal) {
-                for lower in lower_goals {
-                    let count = incoming.get_mut(lower).expect("known priority goal");
-                    *count -= 1;
-                    if *count == 0 {
-                        frontier.insert(*lower);
-                    }
-                }
-            }
-        }
-        rank += 1;
-    }
-
-    let mut cyclic = BTreeSet::new();
-    for goal in goals {
-        if let std::collections::btree_map::Entry::Vacant(entry) = ranks.entry(goal) {
-            entry.insert(rank);
-            cyclic.insert(goal);
-        }
-    }
-    (ranks, cyclic)
-}
-
-pub fn read_text(reader: &impl BlobStoreGet, handle: TextHandle) -> Result<String> {
-    let value: View<str> = reader.get(handle).context("load Goals text")?;
-    Ok(value.to_string())
 }
 
 /// Read every Goals text that `facts` names through `reader`.
