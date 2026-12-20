@@ -68,9 +68,9 @@ use triblespace::core::collection::{
     realize_attached_as, succinctarchive_union, Attached, AttachedRead, AttachedSnapshot,
     Collection, CollectionAttachment, CollectionCommit, CollectionData, CollectionDerive,
     CollectionEncoding, CollectionHandle, CollectionMerge, CollectionRead,
-    CollectionRealizationError, CollectionRecord, CollectionRecordSelector, CollectionSnapshot,
-    CollectionSnapshotExt, CollectionStoreExt, CoreRealizer, Derived, RealizeDerived, Realized,
-    Support, Upkeep, UpkeepReport,
+    CollectionRealizationError, CollectionRecord, CollectionRecordSelector, CollectionSnapshotExt,
+    CollectionStoreExt, CoreRealizer, Derived, RealizeDerived, Realized, Support, Upkeep,
+    UpkeepReport,
 };
 use triblespace::core::id::Id;
 use triblespace::core::inline::encodings::hash::Handle;
@@ -81,7 +81,7 @@ use triblespace::core::repo::async_store::AsyncBlobStoreAcquire;
 use triblespace::core::repo::pile::{Pile, ReadError};
 use triblespace::core::repo::{
     BlobStoreGet, BlobStoreList, CapabilityProofRead, MissingBlob, SnapshotSource, StorageClose,
-    Store, StoreRead, StoreSnapshot,
+    Store, StoreRead,
 };
 use triblespace::core::repo::{KeyedAttachStore, KeyedProofRead};
 use triblespace::core::signing::{Signer, SigningPublicKey, SCHEME_ED25519, SCHEME_ML_DSA_44};
@@ -108,7 +108,7 @@ mod borrowed;
 mod shared_pile;
 #[cfg(test)]
 pub(crate) use borrowed::registration_test;
-pub(crate) use borrowed::{BorrowedStore, FacultyAccess};
+pub(crate) use borrowed::{BorrowedStore, CheckedWorkspace, FacultyAccess};
 pub use shared_pile::{SharedPile, SharedPileAcquireError, SharedPileCloseError};
 
 /// Explicit application bindings from a faculty role to one exact descriptor.
@@ -262,20 +262,6 @@ impl std::fmt::Debug for Storage {
             .field("local_only", &self.local_only)
             .field("shared", &self.shared.is_some())
             .finish()
-    }
-}
-
-/// Process-local fast path for repeated [`Storage::validate_workspace_at`]
-/// checks inside a long-lived observer loop. Re-reads `Config` only when
-/// `Config`'s tracked dependencies or resident blobs change; never caches a
-/// validation failure.
-pub(crate) struct WorkspaceValidationCache<S: StoreSnapshot> {
-    validated: Option<(S, CollectionSnapshot<S, SimpleArchive>, VerifyingKey)>,
-}
-
-impl<S: StoreSnapshot> Default for WorkspaceValidationCache<S> {
-    fn default() -> Self {
-        Self { validated: None }
     }
 }
 
@@ -501,44 +487,22 @@ impl Storage {
         Ok(())
     }
 
-    /// Process-local fast path for repeated [`Self::validate_workspace_at`]
-    /// checks inside a long-lived observer loop. Re-reads `Config` only when
-    /// `Config`'s tracked dependencies or resident blobs change; never caches
-    /// a validation failure.
-    pub(crate) fn validate_workspace_cached<S>(
+    /// Reuse [`CheckedWorkspace`]'s exact `ObservedStore` dependency tracking
+    /// across repeated observation ticks inside one long-lived observer loop.
+    pub(crate) fn validate_workspace_checked<S>(
         &self,
         store: &mut S,
         signer: VerifyingKey,
-        cache: &mut WorkspaceValidationCache<S::Snapshot>,
+        checked: &mut Option<CheckedWorkspace>,
     ) -> Result<()>
     where
-        S: SnapshotSource,
-        S::Snapshot: StoreRead + StoreSnapshot + Clone,
+        S: SnapshotSource<Snapshot = FacultySnapshot>,
     {
         if self.workspace.is_none() {
+            *checked = None;
             return Ok(());
         }
-        let sampled = store.snapshot()?;
-        if let Some((watermark, config_snap, cached_signer)) = &cache.validated {
-            if *cached_signer == signer
-                && self.expected_signer == Some(signer)
-                && config_snap.is_current(&sampled)
-                && !sampled
-                    .changes_since(watermark)
-                    .contains(triblespace::core::repo::StoreChanges::BLOBS)
-            {
-                return Ok(());
-            }
-        }
-        cache.validated = None;
-        self.validate_workspace_in(&sampled, signer)?;
-        let config_handle = crate::config::handle(signer);
-        if let Ok(config_col) = Collection::<SimpleArchive>::open(&sampled, config_handle) {
-            if let Ok(config_snap) = sampled.collection(config_col) {
-                cache.validated = Some((sampled, config_snap, signer));
-            }
-        }
-        Ok(())
+        CheckedWorkspace::validate(checked, self, store.snapshot()?, signer)
     }
 
     pub fn collection_routes(&self) -> Option<&CollectionRoutes> {

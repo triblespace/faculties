@@ -6851,13 +6851,13 @@ async fn observe_wait(
         // cadence mirror the ready frame's.
         let mut pending_habits_seen: Option<HabitObservation> = None;
         let mut last_pending_sweep = Instant::now();
-        let mut workspace_validation = crate::storage::WorkspaceValidationCache::default();
+        let mut workspace_checked = None;
 
         let mut sources = loop {
-            routing.validate_workspace_cached(
+            routing.validate_workspace_checked(
                 pile,
                 signer.verifying_key(),
-                &mut workspace_validation,
+                &mut workspace_checked,
             )?;
             let (fired, deadline) = health
                 .poll_in_claimed(
@@ -6898,10 +6898,10 @@ async fn observe_wait(
         // Keep the prefix which selected these target views as the polling
         // watermark, including while their lazy payload reads are pending.
         let initial = loop {
-            routing.validate_workspace_cached(
+            routing.validate_workspace_checked(
                 pile,
                 signer.verifying_key(),
-                &mut workspace_validation,
+                &mut workspace_checked,
             )?;
             let (fired, deadline) = health
                 .poll_in_claimed(
@@ -7268,10 +7268,10 @@ async fn observe_wait(
                 sleep.min(timeout.saturating_sub(start.elapsed()))
             });
             tokio::time::sleep(sleep).await;
-            routing.validate_workspace_cached(
+            routing.validate_workspace_checked(
                 pile,
                 signer.verifying_key(),
-                &mut workspace_validation,
+                &mut workspace_checked,
             )?;
             #[cfg(test)]
             if let Some(hook) = quiet_snapshot {

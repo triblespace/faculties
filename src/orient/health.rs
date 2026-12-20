@@ -6211,5 +6211,29 @@ mod tests {
             .unwrap();
         assert!(matches!(news, News::Quiet));
         assert_eq!(f.sources.attention_renders, 8);
+
+        // 9. Warm-Quiet record-only invalidation: publish an alerting condition
+        // well before next_change (185s) with no new blobs and verify the warm
+        // quiet cache invalidates immediately and returns News::Report.
+        f.publish(
+            recorder
+                .record(
+                    at(145.0),
+                    [Condition {
+                        component: Component::Host,
+                        collection: None,
+                        peer: None,
+                        state: State::Stalled,
+                        alert: true,
+                    }],
+                )
+                .unwrap(),
+        );
+        let (news, _) = f
+            .sources
+            .prepare_at(&mut f.store, &f.signer, &persona_b, at(146.0), &mut output)
+            .unwrap();
+        assert!(matches!(news, News::Report { .. }));
+        assert_eq!(f.sources.attention_renders, 9);
     }
 }
