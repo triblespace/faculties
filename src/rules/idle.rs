@@ -376,7 +376,7 @@ impl Observer {
                 _ => None,
             };
             let placement = if brief_text.is_some() {
-                Some(frame_for(crate::schemas::spawn::DEFAULT_SCOPE_ID)?)
+                Some(frame_for(crate::schemas::spawn::DEFAULT_SCOPE_ID)?.1)
             } else {
                 None
             };
