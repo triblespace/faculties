@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Sample Codex and Gemini provider quota observations into `quota record`.
+"""Sample Codex and Gemini provider quota observations via `erlkonig call quota_record`.
 
-Designed for the existing periodic host sampling route (sourcing collection
-routing env vars `PILE`, `TRIBLESPACE_KEY`, `TRIBLESPACE_COLLECTION_QUOTA`).
-Writes strictly through `quota record`. Never prompts a model, never modifies
-host provider settings, never prints or stores raw credentials, account IDs, or
-email addresses, and never synthesizes missing windows or buckets.
+Writes strictly through a running Erlkonig owner (`erlkonig call quota_record`,
+zero separate pile opens). Never prompts a model, never modifies host provider
+settings, never prints or stores raw credentials, account IDs, or email
+addresses, and never synthesizes missing windows or buckets.
 
 Provider-specific acquisition and filtering:
   - Codex (`--codex-home PATH[=ACCOUNT_FILE]`): queries `codex app-server --stdio`
@@ -34,6 +33,7 @@ import hashlib
 import json
 import math
 import os
+import platform
 import pty
 import select
 import shutil
@@ -485,70 +485,39 @@ def probe_gemini_home(
 def build_record_command(
     obs: Observation,
     *,
-    quota_bin: str,
-    pile: str | None = None,
-    key: str | None = None,
     erlkonig_bin: str | None = None,
     erlkonig_url: str | None = None,
     erlkonig_data_dir: str | None = None,
     erlkonig_workspace: str | None = None,
 ) -> list[str]:
-    if erlkonig_url:
-        if not erlkonig_data_dir or not erlkonig_workspace:
-            raise ValueError(
-                "--erlkonig-url requires both --erlkonig-data-dir and --erlkonig-workspace"
-            )
-        payload: dict[str, Any] = {
-            "provider": obs.provider,
-            "account": obs.account,
-            "window_secs": obs.window_secs,
-            "used": obs.used_percent,
-            "resets_at": obs.resets_at,
-            "observed_at": obs.observed_at,
-            "host": obs.host,
-        }
-        if obs.bucket is not None:
-            payload["bucket"] = obs.bucket
-        return [
-            erlkonig_bin or default_erlkonig_bin(),
-            "call",
-            "quota_record",
-            "--data-dir",
-            erlkonig_data_dir,
-            "--url",
-            erlkonig_url,
-            "--workspace",
-            erlkonig_workspace,
-            "--json",
-            json.dumps(payload, separators=(",", ":"), sort_keys=True),
-        ]
-    cmd = [quota_bin]
-    if pile:
-        cmd.extend(["--pile", pile])
-    if key:
-        cmd.extend(["--key", key])
-    cmd.extend(
-        [
-            "record",
-            "--provider",
-            obs.provider,
-            "--account",
-            obs.account,
-            "--window-secs",
-            str(obs.window_secs),
-            "--used",
-            repr(obs.used_percent),
-            "--resets-at",
-            str(obs.resets_at),
-            "--observed-at",
-            str(obs.observed_at),
-            "--host",
-            obs.host,
-        ]
-    )
+    if not erlkonig_url or not erlkonig_data_dir or not erlkonig_workspace:
+        raise ValueError(
+            "recording via Erlkonig owner requires --erlkonig-url, --erlkonig-data-dir, and --erlkonig-workspace"
+        )
+    payload: dict[str, Any] = {
+        "provider": obs.provider,
+        "account": obs.account,
+        "window_secs": obs.window_secs,
+        "used": obs.used_percent,
+        "resets_at": obs.resets_at,
+        "observed_at": obs.observed_at,
+        "host": obs.host,
+    }
     if obs.bucket is not None:
-        cmd.extend(["--bucket", obs.bucket])
-    return cmd
+        payload["bucket"] = obs.bucket
+    return [
+        erlkonig_bin or default_erlkonig_bin(),
+        "call",
+        "quota_record",
+        "--data-dir",
+        erlkonig_data_dir,
+        "--url",
+        erlkonig_url,
+        "--workspace",
+        erlkonig_workspace,
+        "--json",
+        json.dumps(payload, separators=(",", ":"), sort_keys=True),
+    ]
 
 
 def _state_paths(state_dir: str, provider: str, account: str, host: str) -> tuple[str, str]:
@@ -602,9 +571,6 @@ def write_state(
 def record_observations(
     observations: Sequence[Observation],
     *,
-    quota_bin: str,
-    pile: str | None = None,
-    key: str | None = None,
     erlkonig_bin: str | None = None,
     erlkonig_url: str | None = None,
     erlkonig_data_dir: str | None = None,
@@ -613,7 +579,7 @@ def record_observations(
     refresh_secs: int = DEFAULT_REFRESH_SECS,
     dry_run: bool = False,
 ) -> tuple[int, int, int, list[str]]:
-    """Record observations per `(provider, account, host)` group via `quota record`.
+    """Record observations per `(provider, account, host)` group via `erlkonig call quota_record`.
 
     Failures are isolated per observation and per account group: a failing write
     withholds that account group's dedupe stamp so the next sample retries it,
@@ -654,9 +620,6 @@ def record_observations(
                     continue
                 cmd = build_record_command(
                     obs,
-                    quota_bin=quota_bin,
-                    pile=pile,
-                    key=key,
                     erlkonig_bin=erlkonig_bin,
                     erlkonig_url=erlkonig_url,
                     erlkonig_data_dir=erlkonig_data_dir,
@@ -712,12 +675,26 @@ def parse_target_spec(spec: str) -> tuple[str, str | None]:
     return (spec, None)
 
 
-def default_quota_bin() -> str:
-    return shutil.which("quota") or os.path.expanduser("~/.local/bin/quota")
-
-
 def default_erlkonig_bin() -> str:
-    return shutil.which("erlkonig") or os.path.expanduser("~/.local/bin/erlkonig")
+    env = os.environ.get("ERLKONIG_BIN")
+    if env:
+        return env
+    found = shutil.which("erlkonig")
+    if found:
+        return found
+    mac_app = "/Applications/Erlkonig.app/Contents/MacOS/erlkonig"
+    if platform.system() == "Darwin" and os.access(mac_app, os.X_OK):
+        return mac_app
+    return os.path.expanduser("~/.local/bin/erlkonig")
+
+
+def default_erlkonig_data_dir() -> str:
+    env = os.environ.get("ERLKONIG_DATA_DIR")
+    if env:
+        return env
+    if platform.system() == "Darwin":
+        return os.path.expanduser("~/Library/Application Support/Erlkonig")
+    return os.path.expanduser("~/.local/share/erlkonig")
 
 
 def load_json_input(path: str) -> dict[str, Any]:
@@ -733,7 +710,7 @@ def load_json_input(path: str) -> dict[str, Any]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Sample Codex and Gemini provider quota observations via `quota record`."
+        description="Sample Codex and Gemini provider quota observations via `erlkonig call quota_record`."
     )
     parser.add_argument(
         "--codex-home",
@@ -759,28 +736,25 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="Read captured Gemini status-line JSON from FILE (repeatable; optional FILE=ACCOUNT_FILE)",
     )
-    parser.add_argument("--quota-bin", default=default_quota_bin(), help="Path to `quota` binary")
-    parser.add_argument("--pile", default=None, help="Explicit --pile path (default: $PILE)")
-    parser.add_argument("--key", default=None, help="Explicit --key path (default: $TRIBLESPACE_KEY)")
     parser.add_argument(
         "--erlkonig-bin",
         default=default_erlkonig_bin(),
-        help="Path to `erlkonig` binary when recording via a running owner",
+        help="Path to `erlkonig` binary (default: ERLKONIG_BIN, PATH, or platform default)",
     )
     parser.add_argument(
         "--erlkonig-url",
-        default=None,
-        help="Record through a running Erlkonig owner MCP URL (zero separate pile open)",
+        default=os.environ.get("ERLKONIG_URL", "http://127.0.0.1:41773/"),
+        help="Running Erlkonig owner MCP URL (default: ERLKONIG_URL or http://127.0.0.1:41773/)",
     )
     parser.add_argument(
         "--erlkonig-data-dir",
-        default=None,
-        help="Owner --data-dir holding mcp.token when --erlkonig-url is set",
+        default=default_erlkonig_data_dir(),
+        help="Owner --data-dir holding mcp.token (default: ERLKONIG_DATA_DIR or platform default)",
     )
     parser.add_argument(
         "--erlkonig-workspace",
-        default=None,
-        help="Explicit workspace selector when --erlkonig-url is set",
+        default=os.environ.get("ERLKONIG_WORKSPACE", "private"),
+        help="Explicit workspace selector (default: ERLKONIG_WORKSPACE or private)",
     )
     parser.add_argument("--host", default=short_host(), help="Observing short host name")
     parser.add_argument("--observed-at", type=int, default=None, help="Explicit unix timestamp")
@@ -811,8 +785,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not (args.codex_home or args.gemini_home or args.codex_input or args.gemini_input):
         parser.error("provide at least one --codex-home, --gemini-home, --codex-input, or --gemini-input")
-    if args.erlkonig_url and not (args.erlkonig_data_dir and args.erlkonig_workspace):
-        parser.error("--erlkonig-url requires --erlkonig-data-dir and --erlkonig-workspace")
+    if not args.dry_run and not (args.erlkonig_url and args.erlkonig_data_dir and args.erlkonig_workspace):
+        parser.error("recording requires non-empty --erlkonig-url, --erlkonig-data-dir, and --erlkonig-workspace")
 
     now = args.observed_at if args.observed_at is not None else int(time.time())
     observations: list[Observation] = []
@@ -860,9 +834,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     recorded, skipped, failed, write_errors = record_observations(
         observations,
-        quota_bin=args.quota_bin,
-        pile=args.pile,
-        key=args.key,
         erlkonig_bin=args.erlkonig_bin,
         erlkonig_url=args.erlkonig_url,
         erlkonig_data_dir=args.erlkonig_data_dir,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scoped unit and disposable-pile end-to-end tests for scripts/quota-collect.py."""
+"""Scoped unit tests for scripts/quota-collect.py routed through `erlkonig call quota_record`."""
 
 from __future__ import annotations
 
@@ -300,16 +300,23 @@ class DedupeIsolationAndTransportTests(unittest.TestCase):
     def test_full_window_reset_drift_suppressed_until_refresh_or_usage_change(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             log_file = Path(tmp) / "calls.jsonl"
-            fake_quota = Path(tmp) / "fake-quota"
-            fake_quota.write_text(
+            fake_erlkonig = Path(tmp) / "fake-erlkonig"
+            fake_erlkonig.write_text(
                 "#!/usr/bin/env python3\n"
                 "import json, sys\n"
+                "assert sys.argv[1:3] == ['call', 'quota_record'], sys.argv\n"
                 f"with open({str(log_file)!r}, 'a', encoding='utf-8') as f:\n"
                 "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n",
                 encoding="utf-8",
             )
-            fake_quota.chmod(0o700)
+            fake_erlkonig.chmod(0o700)
             state_dir = Path(tmp) / "state"
+            owner_kwargs = dict(
+                erlkonig_bin=str(fake_erlkonig),
+                erlkonig_url="http://127.0.0.1:41773/",
+                erlkonig_data_dir=tmp,
+                erlkonig_workspace="private",
+            )
 
             t0 = 1795854762
             acct = hashlib.sha256(b"fixture-account").hexdigest()
@@ -318,7 +325,7 @@ class DedupeIsolationAndTransportTests(unittest.TestCase):
                 quota_collect.Observation("gemini", acct, 604_800, 2.59264, 1796297527, t0, "sky", "gemini-weekly"),
             ]
             rec, skip, fail, errs = quota_collect.record_observations(
-                obs1, quota_bin=str(fake_quota), state_dir=str(state_dir), refresh_secs=3600
+                obs1, state_dir=str(state_dir), refresh_secs=3600, **owner_kwargs
             )
             self.assertEqual((rec, skip, fail, errs), (2, 0, 0, []))
 
@@ -329,7 +336,7 @@ class DedupeIsolationAndTransportTests(unittest.TestCase):
                 quota_collect.Observation("gemini", acct, 604_800, 2.59264, 1796297527, t1, "sky", "gemini-weekly"),
             ]
             rec, skip, fail, errs = quota_collect.record_observations(
-                obs2, quota_bin=str(fake_quota), state_dir=str(state_dir), refresh_secs=3600
+                obs2, state_dir=str(state_dir), refresh_secs=3600, **owner_kwargs
             )
             self.assertEqual((rec, skip, fail, errs), (0, 2, 0, []))
 
@@ -340,7 +347,7 @@ class DedupeIsolationAndTransportTests(unittest.TestCase):
                 quota_collect.Observation("gemini", acct, 604_800, 2.59264, 1796297527, t2, "sky", "gemini-weekly"),
             ]
             rec, skip, fail, errs = quota_collect.record_observations(
-                obs3, quota_bin=str(fake_quota), state_dir=str(state_dir), refresh_secs=3600
+                obs3, state_dir=str(state_dir), refresh_secs=3600, **owner_kwargs
             )
             self.assertEqual((rec, skip, fail, errs), (2, 0, 0, []))
 
@@ -351,7 +358,7 @@ class DedupeIsolationAndTransportTests(unittest.TestCase):
                 quota_collect.Observation("gemini", acct, 604_800, 2.59264, 1796297527, t3, "sky", "gemini-weekly"),
             ]
             rec, skip, fail, errs = quota_collect.record_observations(
-                obs4, quota_bin=str(fake_quota), state_dir=str(state_dir), refresh_secs=3600
+                obs4, state_dir=str(state_dir), refresh_secs=3600, **owner_kwargs
             )
             self.assertEqual((rec, skip, fail, errs), (2, 0, 0, []))
 
@@ -362,7 +369,7 @@ class DedupeIsolationAndTransportTests(unittest.TestCase):
                 quota_collect.Observation("gemini", acct, 604_800, 2.59264, 1796297527, t4, "sky", "gemini-weekly"),
             ]
             rec, skip, fail, errs = quota_collect.record_observations(
-                obs5, quota_bin=str(fake_quota), state_dir=str(state_dir), refresh_secs=3600
+                obs5, state_dir=str(state_dir), refresh_secs=3600, **owner_kwargs
             )
             self.assertEqual((rec, skip, fail, errs), (2, 0, 0, []))
             self.assertEqual(len(log_file.read_text(encoding="utf-8").splitlines()), 8)
@@ -371,21 +378,29 @@ class DedupeIsolationAndTransportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             log_file = root / "recorded.jsonl"
-            fake_quota = root / "fake-quota"
+            fake_erlkonig = root / "fake-erlkonig"
             # Fail only on bucket "fail-bucket"; succeed on every other bucket/account.
-            fake_quota.write_text(
+            fake_erlkonig.write_text(
                 "#!/usr/bin/env python3\n"
                 "import json, sys\n"
                 "args = sys.argv[1:]\n"
-                "if '--bucket' in args and args[args.index('--bucket') + 1] == 'fail-bucket':\n"
+                "assert args[:2] == ['call', 'quota_record'], args\n"
+                "payload = json.loads(args[args.index('--json') + 1])\n"
+                "if payload.get('bucket') == 'fail-bucket':\n"
                 "    print('simulated write error', file=sys.stderr)\n"
                 "    raise SystemExit(2)\n"
                 f"with open({str(log_file)!r}, 'a', encoding='utf-8') as f:\n"
-                "    f.write(json.dumps(args) + '\\n')\n",
+                "    f.write(json.dumps(payload) + '\\n')\n",
                 encoding="utf-8",
             )
-            fake_quota.chmod(0o700)
+            fake_erlkonig.chmod(0o700)
             state_dir = root / "state"
+            owner_kwargs = dict(
+                erlkonig_bin=str(fake_erlkonig),
+                erlkonig_url="http://127.0.0.1:41773/",
+                erlkonig_data_dir=str(root),
+                erlkonig_workspace="private",
+            )
 
             acct_a = hashlib.sha256(b"acct-a").hexdigest()
             acct_b = hashlib.sha256(b"acct-b").hexdigest()
@@ -396,7 +411,7 @@ class DedupeIsolationAndTransportTests(unittest.TestCase):
                 quota_collect.Observation("codex", acct_b, 604_800, 30.0, t0 + 86400, t0, "sky", "codex"),
             ]
             rec, skip, fail, errs = quota_collect.record_observations(
-                obs, quota_bin=str(fake_quota), state_dir=str(state_dir), refresh_secs=3600
+                obs, state_dir=str(state_dir), refresh_secs=3600, **owner_kwargs
             )
             # Both ok-bucket (acct_a) and codex (acct_b) succeeded; fail-bucket failed.
             self.assertEqual(rec, 2)
@@ -408,7 +423,7 @@ class DedupeIsolationAndTransportTests(unittest.TestCase):
             # Second run within refresh_secs: acct_b IS skipped (its stamp was written),
             # while acct_a IS retried (its stamp was withheld because fail-bucket failed).
             rec2, skip2, fail2, errs2 = quota_collect.record_observations(
-                obs, quota_bin=str(fake_quota), state_dir=str(state_dir), refresh_secs=3600
+                obs, state_dir=str(state_dir), refresh_secs=3600, **owner_kwargs
             )
             self.assertEqual(rec2, 1)  # acct_a ok-bucket retried
             self.assertEqual(skip2, 1)  # acct_b skipped via stamp
@@ -452,8 +467,14 @@ class DedupeIsolationAndTransportTests(unittest.TestCase):
                     str(codex_a),
                     "--codex-input",
                     str(codex_b),
-                    "--quota-bin",
-                    str(fake_quota),
+                    "--erlkonig-bin",
+                    str(fake_erlkonig),
+                    "--erlkonig-url",
+                    "http://127.0.0.1:41773/",
+                    "--erlkonig-data-dir",
+                    str(root),
+                    "--erlkonig-workspace",
+                    "private",
                     "--host",
                     "sky",
                     "--observed-at",
@@ -564,198 +585,6 @@ class DedupeIsolationAndTransportTests(unittest.TestCase):
             self.assertEqual(gemini_buckets, {"gemini-5h", "gemini-weekly"})
 
 
-class DisposablePileEndToEndTests(unittest.TestCase):
-    """Runs against a real compiled `quota` binary when QUOTA_BIN is provided."""
-
-    def test_end_to_end_disposable_pile_show_and_history(self) -> None:
-        quota_bin = os.environ.get("QUOTA_BIN")
-        if not quota_bin:
-            self.skipTest("QUOTA_BIN not set")
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            pile = root / "disposable.pile"
-            key = root / "disposable.key"
-            pile.touch()
-            key.write_text("01" * 32, encoding="utf-8")
-            os.chmod(key, stat.S_IRUSR | stat.S_IWUSR)
-
-            now = int(time.time())
-            claude_acct = hashlib.sha256(b"claude-fixture-acct").hexdigest()
-            subprocess.run(
-                [
-                    quota_bin,
-                    "--pile",
-                    str(pile),
-                    "--key",
-                    str(key),
-                    "record",
-                    "--provider",
-                    "claude",
-                    "--account",
-                    claude_acct,
-                    "--window-secs",
-                    "604800",
-                    "--used",
-                    "10",
-                    "--resets-at",
-                    str(now + 5 * 86400),
-                    "--observed-at",
-                    str(now - 60),
-                    "--host",
-                    "sky",
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-
-            codex_a_json = root / "codex-a.json"
-            codex_a_json.write_text(
-                json.dumps(
-                    {
-                        "accountId": "codex-acct-A",
-                        "rateLimitsByLimitId": {
-                            "codex": {
-                                "limitId": "codex",
-                                "primary": {
-                                    "usedPercent": 6,
-                                    "windowDurationMins": 10080,
-                                    "resetsAt": now + 6 * 86400,
-                                },
-                                "secondary": None,
-                            }
-                        },
-                    }
-                ),
-                encoding="utf-8",
-            )
-            codex_b_json = root / "codex-b.json"
-            codex_b_json.write_text(
-                json.dumps(
-                    {
-                        "accountId": "codex-acct-B",
-                        "rateLimitsByLimitId": {
-                            "codex": {
-                                "limitId": "codex",
-                                "primary": {
-                                    "usedPercent": 42,
-                                    "windowDurationMins": 10080,
-                                    "resetsAt": now + 3 * 86400,
-                                },
-                                "secondary": None,
-                            }
-                        },
-                    }
-                ),
-                encoding="utf-8",
-            )
-            gemini_json = root / "gemini.json"
-            five_h_reset = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + 9000))
-            weekly_reset = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + 4 * 86400))
-            gemini_json.write_text(
-                json.dumps(
-                    {
-                        "email": "gemini-fixture@example.invalid",
-                        "quota": {
-                            "gemini-5h": {
-                                "remaining_fraction": 0.888739,
-                                "reset_time": five_h_reset,
-                            },
-                            "gemini-weekly": {
-                                "remaining_fraction": 0.79191804,
-                                "reset_time": weekly_reset,
-                            },
-                            "3p-5h": {
-                                "remaining_fraction": 1.0,
-                                "reset_time": "1970-01-01T00:00:00Z",
-                            },
-                        },
-                    }
-                ),
-                encoding="utf-8",
-            )
-
-            env = {k: v for k, v in os.environ.items() if not k.startswith("TRIBLESPACE_")}
-            env.pop("PILE", None)
-            env.pop("PERSONA", None)
-
-            for args in [
-                ["--codex-input", str(codex_a_json), "--gemini-input", str(gemini_json), "--host", "sky"],
-                ["--codex-input", str(codex_b_json), "--host", "stars"],
-            ]:
-                subprocess.run(
-                    [
-                        sys.executable,
-                        str(COLLECT_PATH),
-                        *args,
-                        "--quota-bin",
-                        quota_bin,
-                        "--pile",
-                        str(pile),
-                        "--key",
-                        str(key),
-                        "--observed-at",
-                        str(now - 30),
-                    ],
-                    env=env,
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
-
-            hist = subprocess.run(
-                [
-                    quota_bin,
-                    "--pile",
-                    str(pile),
-                    "--key",
-                    str(key),
-                    "history",
-                    "--since",
-                    str(now - 120),
-                    "--until",
-                    str(now + 60),
-                ],
-                env=env,
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            hist_data = json.loads(hist.stdout)
-            self.assertEqual(hist_data["observations"], 5)
-            providers = {row["provider"] for row in hist_data["rows"]}
-            self.assertEqual(providers, {"claude", "codex", "gemini"})
-
-            show_json = subprocess.run(
-                [quota_bin, "--pile", str(pile), "--key", str(key), "show", "--json"],
-                env=env,
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            view = json.loads(show_json.stdout)
-            self.assertEqual(view["examined"], 5)
-            self.assertEqual(len(view["groups"]), 5)
-            for group in view["groups"]:
-                self.assertIsNotNone(group["elapsed_percent"])
-                self.assertIsNotNone(group["used_percent"])
-                self.assertNotIn("codex-acct-", group["account"])
-                self.assertNotIn("gemini-fixture@", group["account"])
-
-            show_text = subprocess.run(
-                [quota_bin, "--pile", str(pile), "--key", str(key), "show"],
-                env=env,
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            self.assertIn("claude 7d", show_text.stdout)
-            self.assertIn("codex 7d bucket codex", show_text.stdout)
-            self.assertIn("gemini 5h bucket gemini-5h", show_text.stdout)
-            self.assertIn("gemini 7d bucket gemini-weekly", show_text.stdout)
-
-
 class ErlkonigOwnerRecordingTests(unittest.TestCase):
     def test_build_record_command_for_erlkonig_owner_matches_mcp_schema(self) -> None:
         obs = quota_collect.Observation(
@@ -770,7 +599,6 @@ class ErlkonigOwnerRecordingTests(unittest.TestCase):
         )
         cmd = quota_collect.build_record_command(
             obs,
-            quota_bin="/unused/quota",
             erlkonig_bin="/usr/local/bin/erlkonig",
             erlkonig_url="http://127.0.0.1:41773/",
             erlkonig_data_dir="/var/lib/erlkonig",
@@ -819,7 +647,6 @@ class ErlkonigOwnerRecordingTests(unittest.TestCase):
         )
         cmd = quota_collect.build_record_command(
             obs,
-            quota_bin="/unused/quota",
             erlkonig_bin="/usr/local/bin/erlkonig",
             erlkonig_url="http://127.0.0.1:41773/",
             erlkonig_data_dir="/var/lib/erlkonig",
@@ -830,9 +657,14 @@ class ErlkonigOwnerRecordingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             quota_collect.build_record_command(
                 obs,
-                quota_bin="/unused/quota",
                 erlkonig_url="http://127.0.0.1:41773/",
                 erlkonig_data_dir="/var/lib/erlkonig",
+            )
+        with self.assertRaises(ValueError):
+            quota_collect.build_record_command(
+                obs,
+                erlkonig_data_dir="/var/lib/erlkonig",
+                erlkonig_workspace="private",
             )
 
 
