@@ -1,10 +1,16 @@
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use faculties::mcp::Faculty;
+use faculties::out::{Out, Part};
+use faculties::teams::mcp::Teams;
+use serde_json::{json, Value};
+
 static NEXT_TEST_PILE: AtomicU64 = AtomicU64::new(0);
+
+const TENANT: &str = "tenant.example";
 
 struct TestPile {
     dir: PathBuf,
@@ -20,7 +26,7 @@ impl TestPile {
             .as_nanos();
         let sequence = NEXT_TEST_PILE.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "faculties-teams-context-cli-{}-{nonce}-{sequence}",
+            "faculties-teams-context-mcp-{}-{nonce}-{sequence}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).unwrap();
@@ -30,6 +36,10 @@ impl TestPile {
         faculties::storage::initialize_signer(&path, Some(&key)).unwrap();
         Self { dir, path, key }
     }
+
+    fn mcp(&self) -> Teams {
+        Teams::new(self.path.clone(), Some(self.key.clone()))
+    }
 }
 
 impl Drop for TestPile {
@@ -38,51 +48,49 @@ impl Drop for TestPile {
     }
 }
 
-fn run(pile: &TestPile, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_teams"))
-        .env_remove("TEAMS_CLIENT_SECRET")
-        .arg("--pile")
-        .arg(&pile.path)
-        .arg("--key")
-        .arg(&pile.key)
-        .arg("--tenant")
-        .arg("tenant.example")
-        .args(args)
-        .output()
-        .unwrap()
-}
-
-fn success(output: Output) -> (String, String) {
-    assert!(
-        output.status.success(),
-        "command failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    (
-        String::from_utf8(output.stdout).unwrap(),
-        String::from_utf8(output.stderr).unwrap(),
-    )
+fn call(pile: &TestPile, tool: &str, args: Value) -> anyhow::Result<(String, String)> {
+    let mut text = String::new();
+    let mut notes = String::new();
+    pile.mcp().call(
+        tool,
+        serde_json::to_vec(&args).unwrap().into(),
+        &mut Out::new(&mut |part| {
+            match part {
+                Part::Text { text: chunk } => text.push_str(&chunk),
+                Part::Note { text: chunk } => {
+                    notes.push_str(&chunk);
+                    notes.push('\n');
+                }
+                other => panic!("unexpected part: {other:?}"),
+            }
+            Ok(())
+        }),
+    )?;
+    Ok((text, notes))
 }
 
 #[test]
 fn context_roundtrips_and_auth_status_stays_credential_safe() {
     let pile = TestPile::new();
     let boundary = "Work-only context; keep private conversation out of workplace communication.";
-    let (set_stdout, _) = success(run(
+    let (set_stdout, _) = call(
         &pile,
-        &["context", "set", "Bulti", "--boundary", boundary],
-    ));
+        "teams_context_set",
+        json!({"tenant": TENANT, "present_as": "Bulti", "boundary": boundary}),
+    )
+    .unwrap();
     assert!(set_stdout.contains("present_as: Bulti"));
     assert!(set_stdout.contains(boundary));
 
-    let (show_stdout, _) = success(run(&pile, &["context", "show"]));
+    let (show_stdout, _) = call(&pile, "teams_context_show", json!({"tenant": TENANT})).unwrap();
     assert!(show_stdout.contains("present_as: Bulti"));
     assert!(show_stdout.contains("context: professional/work-only"));
     assert!(show_stdout.contains(boundary));
 
-    let (status_stdout, status_stderr) = success(run(&pile, &["auth", "status"]));
-    assert!(status_stderr.contains("PRESENT AS Bulti"));
-    assert!(status_stderr.contains(boundary));
+    let (status_stdout, _) =
+        call(&pile, "teams_auth_status", json!({"tenant": TENANT})).unwrap();
+    assert!(status_stdout.contains("PRESENT AS Bulti"), "{status_stdout}");
+    assert!(status_stdout.contains(boundary), "{status_stdout}");
     assert!(status_stdout.contains("tenant: tenant.example"));
     assert!(status_stdout.contains("auth_profile: (unset)"));
 }
@@ -90,96 +98,33 @@ fn context_roundtrips_and_auth_status_stays_credential_safe() {
 #[test]
 fn outward_mutation_identity_gate_runs_before_auth_or_network() {
     let pile = TestPile::new();
-    success(run(
+    call(
         &pile,
-        &[
-            "context",
-            "set",
-            "Bulti",
-            "--boundary",
-            "Work-only boundary",
-        ],
-    ));
+        "teams_context_set",
+        json!({"tenant": TENANT, "present_as": "Bulti", "boundary": "Work-only boundary"}),
+    )
+    .unwrap();
 
-    let missing = run(&pile, &["send", "chat-id", "hello"]);
-    assert!(!missing.status.success());
-    let missing_stderr = String::from_utf8_lossy(&missing.stderr);
-    assert!(missing_stderr.contains("--as Bulti"));
-    assert!(!missing_stderr.contains("token command"));
-    assert!(!missing_stderr.contains("graph.microsoft.com"));
-
-    let mismatch = run(&pile, &["send", "--as", "OtherPersona", "chat-id", "hello"]);
-    assert!(!mismatch.status.success());
-    let mismatch_stderr = String::from_utf8_lossy(&mismatch.stderr);
-    assert!(mismatch_stderr.contains("presentation mismatch"));
-    assert!(!mismatch_stderr.contains("token command"));
-    assert!(!mismatch_stderr.contains("graph.microsoft.com"));
-
-    for args in [
-        vec!["presence", "set", "--as", "OtherPersona", "Available"],
-        vec![
-            "chat",
-            "invite",
-            "--as",
-            "OtherPersona",
-            "chat-id",
-            "user-id",
-        ],
-        vec!["chat", "create", "--as", "OtherPersona", "user-id"],
+    for (tool, args) in [
+        (
+            "teams_send",
+            json!({"tenant": TENANT, "present_as": "OtherPersona", "chat_id": "chat-id", "text": "hello"}),
+        ),
+        (
+            "teams_presence_set",
+            json!({"tenant": TENANT, "present_as": "OtherPersona", "availability": "Available"}),
+        ),
+        (
+            "teams_chat_invite",
+            json!({"tenant": TENANT, "present_as": "OtherPersona", "chat_id": "chat-id", "user_id": "user-id"}),
+        ),
+        (
+            "teams_chat_create",
+            json!({"tenant": TENANT, "present_as": "OtherPersona", "user_ids": ["user-id"]}),
+        ),
     ] {
-        let output = run(&pile, &args);
-        assert!(!output.status.success());
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("presentation mismatch"), "stderr: {stderr}");
-        assert!(!stderr.contains("graph.microsoft.com"));
+        let error = format!("{:#}", call(&pile, tool, args).unwrap_err());
+        assert!(error.contains("presentation mismatch"), "{tool}: {error}");
+        assert!(!error.contains("graph.microsoft.com"), "{tool}: {error}");
     }
-}
-
-#[test]
-fn plaintext_oauth_sidecar_flags_are_not_cli_surface() {
-    let pile = TestPile::new();
-    for removed in [
-        "--token",
-        "--token-command",
-        "--auth-file",
-        "--secrets-identity",
-    ] {
-        let rejected = run(
-            &pile,
-            &[
-                removed,
-                "@/definitely/missing/teams-oauth",
-                "auth",
-                "status",
-            ],
-        );
-        assert!(!rejected.status.success());
-        let stderr = String::from_utf8_lossy(&rejected.stderr);
-        assert!(stderr.contains("unexpected argument"), "stderr: {stderr}");
-        assert!(!stderr.contains("read token from"));
-    }
-}
-
-#[test]
-fn literal_client_secret_is_rejected_without_echoing_it() {
-    let pile = TestPile::new();
-    let rejected = run(
-        &pile,
-        &[
-            "login",
-            "--tenant",
-            "tenant.example",
-            "--client-id",
-            "client-id",
-            "--client-secret",
-            "do-not-echo-this-secret",
-        ],
-    );
-    assert!(!rejected.status.success());
-    let stderr = String::from_utf8_lossy(&rejected.stderr);
-    assert!(
-        stderr.contains("accepts only @path or @-"),
-        "stderr: {stderr}"
-    );
-    assert!(!stderr.contains("do-not-echo-this-secret"));
 }

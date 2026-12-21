@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::{
     fs,
     path::PathBuf,
-    process::{Command, Output},
+    process::Command,
 };
 use triblespace::core::repo::pile::PileSnapshot;
 use triblespace::prelude::*;
@@ -61,18 +61,6 @@ impl Fixture {
         self.publish(relations::person_fragment(person, input).unwrap().0);
         person
     }
-    fn cli(&self, args: &[&str]) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_linkedin"));
-        clean_child(&mut command);
-        command
-            .arg("--pile")
-            .arg(&self.pile)
-            .arg("--key")
-            .arg(&self.key)
-            .args(args)
-            .output()
-            .unwrap()
-    }
 }
 fn clean_child(command: &mut Command) {
     for (name, _) in std::env::vars_os() {
@@ -111,10 +99,6 @@ fn collect(execute: impl FnOnce(&mut Out<'_>) -> Result<()>) -> Result<String> {
 }
 fn call(faculty: &linkedin::mcp::LinkedIn, tool: &str, args: Value) -> Result<String> {
     collect(|out| faculty.call(tool, Bytes::from(serde_json::to_vec(&args).unwrap()), out))
-}
-fn success(output: Output) -> String {
-    assert!(output.status.success(), "{output:?}");
-    String::from_utf8(output.stdout).unwrap()
 }
 
 #[test]
@@ -174,23 +158,19 @@ fn native_import_receipts_preserve_dry_runs_identity_components_and_noops() {
 }
 
 #[test]
-fn cli_export_file_and_mcp_resident_rows_produce_identical_literal_profiles() {
-    let cli = Fixture::new();
+fn native_import_and_mcp_resident_rows_produce_identical_literal_profiles() {
+    let native = Fixture::new();
     let mcp = Fixture::new();
-    let snapshot = cli.directory.path().join("connections.json");
-    fs::write(
-        &snapshot,
-        serde_json::to_vec(&json!([{
-            "First Name":"@-", "Last Name":"Literal", "Company":"@/host/path",
-            "Position":"@@unchanged", "URL":"https://linkedin.com/in/literal/",
-            "Email Address":"literal@example.test", "upstream metadata":7
-        }]))
-        .unwrap(),
-    )
-    .unwrap();
-    let shown_cli = success(cli.cli(&["import", snapshot.to_str().unwrap()]));
-    assert!(shown_cli.contains("Read 1 connection records from"));
-    assert!(shown_cli.contains("Committed to relations."));
+    let row = Connection {
+        first_name: "@-".into(),
+        last_name: "Literal".into(),
+        company: "@/host/path".into(),
+        position: "@@unchanged".into(),
+        profile_url: "https://linkedin.com/in/literal/".into(),
+        email: "literal@example.test".into(),
+    };
+    let receipt = native.operations().import(&[row], false).unwrap();
+    assert!(receipt.committed);
     let shown_mcp = call(
         &mcp.mcp(),
         "linkedin_import",
@@ -201,16 +181,16 @@ fn cli_export_file_and_mcp_resident_rows_produce_identical_literal_profiles() {
         }]}),
     )
     .unwrap();
-    let (cli_facts, cli_reader) = cli.snapshot();
+    let (native_facts, native_reader) = native.snapshot();
     let (mcp_facts, mcp_reader) = mcp.snapshot();
-    let people = relations::person_anchors(&cli_facts);
+    let people = relations::person_anchors(&native_facts);
     assert_eq!(people, relations::person_anchors(&mcp_facts));
     assert_eq!(people.len(), 1);
     let person = *people.iter().next().unwrap();
-    let cli_head = relations::current_profile(&cli_facts, person).unwrap();
+    let native_head = relations::current_profile(&native_facts, person).unwrap();
     let mcp_head = relations::current_profile(&mcp_facts, person).unwrap();
-    assert_eq!(cli_head.id, mcp_head.id);
-    let profile = relations::profile_input(&cli_reader, &cli_head).unwrap();
+    assert_eq!(native_head.id, mcp_head.id);
+    let profile = relations::profile_input(&native_reader, &native_head).unwrap();
     assert_eq!(
         profile,
         relations::profile_input(&mcp_reader, &mcp_head).unwrap()
@@ -266,11 +246,7 @@ fn owned_review_retains_total_and_frontends_offer_their_own_resolution_syntax() 
     let zero = operations.review(0).unwrap();
     assert_eq!(zero.total, 3);
     assert!(zero.pairs.is_empty());
-    let cli = success(fixture.cli(&["review", "--limit", "1"]));
     let mcp = call(&fixture.mcp(), "linkedin_review", json!({"limit":1})).unwrap();
-    assert!(cli.contains("linkedin resolve"));
-    assert!(cli.contains("--same | --distinct"));
-    assert!(cli.contains("(+2 more; raise --limit)"));
     assert!(mcp.contains("linkedin_resolve"));
     assert!(mcp.contains("same=true or false"));
     assert!(!mcp.contains("--same"));
@@ -471,17 +447,6 @@ fn missing_token_is_local_and_ambient_tokens_do_not_leak_into_native_or_mcp_call
         !format!("{:?}", operations.with_token("private-token".into())).contains("private-token")
     );
     assert!(!format!("{:?}", faculty.with_token("private-token".into())).contains("private-token"));
-    let output = Command::new(env!("CARGO_BIN_EXE_linkedin"))
-        .args(["pull", "--help"])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert!(
-        !String::from_utf8_lossy(&output.stdout).contains("test-only-linkedin-environment-token")
-    );
-    assert!(
-        !String::from_utf8_lossy(&output.stderr).contains("test-only-linkedin-environment-token")
-    );
 }
 
 #[test]

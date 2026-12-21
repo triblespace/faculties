@@ -1,13 +1,16 @@
 //! The Archive collection is named `archive` and selected by
-//! `TRIBLESPACE_COLLECTION_ARCHIVE`, end to end through the `archive` binary
-//! on a fixture pile that holds both a fresh `archive` descriptor and the
-//! retired `blockdag` one.
+//! `TRIBLESPACE_COLLECTION_ARCHIVE`, end to end through the Archive MCP
+//! adapter on a fixture pile that holds both a fresh `archive` descriptor and
+//! the retired `blockdag` one.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use ed25519_dalek::SigningKey;
+use faculties::mcp::Faculty;
+use faculties::out::{Out, Part};
+use serde_json::json;
 use tempfile::TempDir;
 use triblespace::core::collection::{
     AdmissionPolicy, CollectionCommit, CollectionPolicy, CollectionRead, CollectionRecord,
@@ -62,9 +65,10 @@ impl Fixture {
         }
     }
 
-    /// `archive import` with a scrubbed environment plus exactly `env`.
+    /// `archive_import` in an isolated child process with a scrubbed
+    /// environment plus exactly `env`, so env vars never race across tests.
     fn import(&self, env: &[(&str, &str)]) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_archive"));
+        let mut command = Command::new(std::env::current_exe().unwrap());
         for (name, _) in std::env::vars_os() {
             if name.to_string_lossy().starts_with("TRIBLESPACE_") {
                 command.env_remove(name);
@@ -76,12 +80,10 @@ impl Fixture {
         }
         command
             .current_dir(self.directory.path())
-            .arg("--pile")
-            .arg(&self.pile)
-            .arg("--key")
-            .arg(&self.key)
-            .args(["import", "--source", "claude-code"])
-            .arg(&self.session)
+            .env("FACULTIES_ARCHIVE_NAME_CHILD_PILE", &self.pile)
+            .env("FACULTIES_ARCHIVE_NAME_CHILD_KEY", &self.key)
+            .env("FACULTIES_ARCHIVE_NAME_CHILD_SESSION", &self.session)
+            .args(["--exact", "archive_import_child_helper", "--nocapture"])
             .output()
             .unwrap()
     }
@@ -132,6 +134,37 @@ fn commits_in(pile: &Path) -> std::collections::BTreeMap<String, usize> {
 
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn archive_import_child_helper() {
+    let Ok(pile) = std::env::var("FACULTIES_ARCHIVE_NAME_CHILD_PILE") else {
+        return;
+    };
+    let key = std::env::var("FACULTIES_ARCHIVE_NAME_CHILD_KEY").unwrap();
+    let session = std::env::var("FACULTIES_ARCHIVE_NAME_CHILD_SESSION").unwrap();
+    let adapter = faculties::archive::mcp::Archive::new(PathBuf::from(pile), Some(PathBuf::from(key)));
+    let mut text = String::new();
+    if let Err(error) = adapter.call(
+        "archive_import",
+        serde_json::to_vec(&json!({
+            "source": "claude-code",
+            "source_name": "renamed.jsonl",
+            "path": session,
+        }))
+        .unwrap()
+        .into(),
+        &mut Out::new(&mut |part| {
+            if let Part::Text { text: chunk } = part {
+                text.push_str(&chunk);
+            }
+            Ok(())
+        }),
+    ) {
+        eprintln!("{error:#}");
+        std::process::exit(1);
+    }
+    print!("{text}");
 }
 
 /// The ARCHIVE variable routes `archive import` into the fresh `archive`

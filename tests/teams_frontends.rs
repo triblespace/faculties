@@ -16,7 +16,7 @@ use std::{
     collections::BTreeSet,
     fs,
     path::PathBuf,
-    process::{Command, Output},
+    process::Command,
 };
 use triblespace::prelude::inlineencodings::NsTAIInterval;
 use triblespace::prelude::*;
@@ -72,20 +72,6 @@ impl Fixture {
         .unwrap();
         pile.close().unwrap();
         id
-    }
-    fn cli(&self, args: &[&str]) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_teams"));
-        clean_child(&mut command);
-        command
-            .arg("--pile")
-            .arg(&self.pile)
-            .arg("--key")
-            .arg(&self.key)
-            .arg("--tenant")
-            .arg(TENANT)
-            .args(args)
-            .output()
-            .unwrap()
     }
 }
 fn clean_child(command: &mut Command) {
@@ -184,10 +170,6 @@ fn text(parts: &[Part]) -> String {
 fn call(faculty: &teams::mcp::Teams, name: &str, args: Value) -> Result<String> {
     Ok(text(&parts(faculty, name, args)?))
 }
-fn success(output: Output) -> String {
-    assert!(output.status.success(), "{output:?}");
-    String::from_utf8(output.stdout).unwrap()
-}
 
 #[test]
 fn resident_reads_need_no_auth_and_keep_owned_observations_stable() {
@@ -230,12 +212,6 @@ fn resident_reads_need_no_auth_and_keep_owned_observations_stable() {
     .unwrap();
     assert!(latest.contains("@- literal body"));
     assert!(!latest.contains("edited"));
-
-    // The CLI retains sync-then-read, and therefore fails on this auth-free archive.
-    let synced = fixture.cli(&["read", "--limit", "1"]);
-    assert!(!synced.status.success());
-    assert!(String::from_utf8_lossy(&synced.stderr).contains("has no auth profile"));
-    assert!(!String::from_utf8_lossy(&synced.stdout).contains("@- literal body"));
 }
 
 #[test]
@@ -435,7 +411,6 @@ fn context_and_auth_frontends_share_receipts_but_keep_literal_mcp_strings() {
     )
     .unwrap();
     let shown = call(&mcp, "teams_context_show", json!({"tenant":TENANT})).unwrap();
-    assert_eq!(shown, success(fixture.cli(&["context", "show"])));
     assert!(shown.contains("present_as: @-"));
     assert!(shown.contains("boundary: @/not-a-host-file"));
 
@@ -447,22 +422,18 @@ fn context_and_auth_frontends_share_receipts_but_keep_literal_mcp_strings() {
     assert!(status.contains("scopes: @-"));
     assert!(status.contains(&format!("client_secret_version: {secret:x}")));
     assert!(!status.contains("test-only-credential"));
-    let scopes = fixture.directory.path().join("scopes");
-    fs::write(&scopes, "User.Read offline_access").unwrap();
-    success(fixture.cli(&[
-        "auth",
-        "set",
-        "--tenant",
-        TENANT,
-        "--client-id",
-        "client",
-        "--user-id",
-        "user",
-        "--scopes",
-        &format!("@{}", scopes.display()),
-        "--client-secret-version",
-        &format!("{secret:x}"),
-    ]));
+    call(
+        &mcp,
+        "teams_auth_set",
+        json!({
+            "tenant": TENANT,
+            "client_id": "client",
+            "user_id": "user",
+            "scopes": "User.Read offline_access",
+            "client_secret_version": format!("{secret:x}"),
+        }),
+    )
+    .unwrap();
     let after = native.auth_status().unwrap().value;
     assert!(after.contains("scopes: User.Read offline_access"));
     let same = native

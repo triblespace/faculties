@@ -925,37 +925,21 @@ fn a_failing_path_stops_the_import_after_the_good_prefix() {
     .unwrap();
     fs::write(project.join("b-second.meta.json"), "{not json").unwrap();
 
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_archive"));
-    for (name, _) in std::env::vars_os() {
-        if name.to_string_lossy().starts_with("TRIBLESPACE_") {
-            command.env_remove(name);
-        }
-    }
-    let output = command
-        .env_remove("PILE")
-        .env_remove("PERSONA")
-        .arg("--pile")
-        .arg(&fixture.pile)
-        .arg("--key")
-        .arg(&fixture.key)
-        .args(["import", "--source", "claude-code"])
-        .arg(&alpha)
-        .arg(&project)
-        .arg(&gamma)
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    let (result, parts) = fixture.try_cli(&[
+        "import",
+        "--source",
+        "claude-code",
+        alpha.to_str().unwrap(),
+        project.to_str().unwrap(),
+        gamma.to_str().unwrap(),
+    ]);
+    let error = format!("{:#}", result.unwrap_err());
+    let stdout = text(&parts);
     assert!(
-        stderr.contains(&format!("import {}", project.display())),
-        "{stderr}"
+        error.contains(&format!("import {}", project.display())),
+        "{error}"
     );
-    assert!(stderr.contains("b-second.meta.json"), "{stderr}");
-    assert!(
-        stderr.contains("[2/3]") && !stderr.contains("[3/3]"),
-        "{stderr}"
-    );
+    assert!(error.contains("b-second.meta.json"), "{error}");
     assert_eq!(
         stdout.matches("Archive collection: ").count(),
         1,

@@ -10,7 +10,6 @@ use faculties::storage::initialize_signer;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 
 struct Fixture {
     _directory: tempfile::TempDir,
@@ -49,32 +48,6 @@ impl Fixture {
             )
             .unwrap();
         format!("{:x}", person.person)
-    }
-    fn cli(&self, arguments: &[&str]) -> std::process::Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_care"));
-        clean_child(&mut command);
-        command
-            .arg("--pile")
-            .arg(&self.pile)
-            .arg("--key")
-            .arg(&self.key)
-            .args(arguments)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap()
-    }
-    fn cli_ok(&self, arguments: &[&str]) -> String {
-        let output = self.cli(arguments);
-        assert!(output.status.success(), "{output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    }
-}
-fn clean_child(command: &mut Command) {
-    for (name, _) in std::env::vars_os() {
-        let text = name.to_string_lossy();
-        if text.starts_with("TRIBLESPACE_") || matches!(text.as_ref(), "PILE" | "PERSONA") {
-            command.env_remove(name);
-        }
     }
 }
 fn collect(execute: impl FnOnce(&mut Out<'_>) -> Result<()>) -> Result<String> {
@@ -153,36 +126,37 @@ fn cli_mcp_and_native_reads_agree_and_corrections_replace_their_line() {
     assert_eq!(intake.note.as_deref(), Some("water, \"about\" a glass"));
     assert_eq!(intake.method, "reported-by-subject");
 
-    let cli_table = fixture.cli_ok(&["table", "Example Patient"]);
+    let mcp_table = call(&faculty, "care_table", json!({"subject": id})).unwrap();
     assert_eq!(
-        cli_table,
-        call(&faculty, "care_table", json!({"subject": id})).unwrap()
+        mcp_table,
+        call(&faculty, "care_table", json!({"subject": "Example Patient"})).unwrap()
     );
-    assert!(cli_table.contains("[corrected]"));
+    assert!(mcp_table.contains("[corrected]"));
     assert!(
-        cli_table.contains("2026-10-30T20:00Z..2026-10-30T21:00Z  fluid intake  200 (150..250) mL")
+        mcp_table.contains("2026-10-30T20:00Z..2026-10-30T21:00Z  fluid intake  200 (150..250) mL")
     );
     assert_eq!(
-        fixture.cli_ok(&["table", &id, "--kind", "pain"]),
+        call(&faculty, "care_table", json!({"subject": id, "kind": "pain"})).unwrap(),
         format!("observations for {id}\n- (none readable)\n")
     );
 
-    let csv = fixture.cli_ok(&["export", &id, "--csv"]);
-    assert_eq!(
-        csv,
-        call(&faculty, "care_export", json!({"subject": id})).unwrap()
-    );
+    let csv = call(&faculty, "care_export", json!({"subject": id})).unwrap();
     let lines: Vec<&str> = csv.lines().collect();
     assert_eq!(lines.len(), 4);
     assert!(lines[0].starts_with("observation,observed_at,reported_at,kind,loinc,value"));
     assert!(csv.contains(",\"water, \"\"about\"\" a glass\"\n"));
     assert!(csv.contains(&format!("{:x}", systolic.observation)));
 
-    let since = fixture.cli_ok(&["export", &id, "--csv", "--since", "2026-10-30T21:10"]);
+    let since = call(
+        &faculty,
+        "care_export",
+        json!({"subject": id, "since": "2026-10-30T21:10"}),
+    )
+    .unwrap();
     assert_eq!(
         since.lines().count(),
         3,
-        "the 20:00..21:00 intake ends before --since"
+        "the 20:00..21:00 intake ends before since"
     );
 }
 
@@ -272,12 +246,5 @@ fn discovery_help_and_bad_arguments_do_not_open_storage() {
             .unwrap_err();
         assert!(error.is::<InvalidArguments>(), "{tool}: {error:#}");
     }
-    let mut command = Command::new(env!("CARGO_BIN_EXE_care"));
-    clean_child(&mut command);
-    let output = command.output().unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert!(String::from_utf8(output.stdout)
-        .unwrap()
-        .contains("Usage: care"));
     assert!(!pile.exists());
 }

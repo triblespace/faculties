@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::{
     fs,
     path::PathBuf,
-    process::{Command, Output},
+    process::Command,
 };
 use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
 use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
@@ -169,21 +169,6 @@ impl Fixture {
         pile.close().unwrap();
         value
     }
-    fn cli(&self, persona: Option<&str>, args: &[&str]) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_mail"));
-        clean_child(&mut command);
-        if let Some(persona) = persona {
-            command.env("PERSONA", persona);
-        }
-        command
-            .arg("--pile")
-            .arg(&self.pile)
-            .arg("--key")
-            .arg(&self.key)
-            .args(args)
-            .output()
-            .unwrap()
-    }
 }
 fn clean_child(command: &mut Command) {
     for (name, _) in std::env::vars_os() {
@@ -210,10 +195,6 @@ fn collect(execute: impl FnOnce(&mut Out<'_>) -> Result<()>) -> Result<String> {
 fn call(faculty: &mail::mcp::Mail, tool: &str, args: Value) -> Result<String> {
     collect(|out| faculty.call(tool, Bytes::from(serde_json::to_vec(&args).unwrap()), out))
 }
-fn success(output: Output) -> String {
-    assert!(output.status.success(), "{output:?}");
-    String::from_utf8(output.stdout).unwrap()
-}
 
 #[test]
 fn explicit_persona_seen_receipts_do_not_change_show_or_other_readers() {
@@ -224,10 +205,8 @@ fn explicit_persona_seen_receipts_do_not_change_show_or_other_readers() {
     let message = format!("{wire:x}");
     let shown = fixture.operations().show(&message).unwrap();
     assert_eq!(shown[0].body, "@- resident message");
-    assert_eq!(
-        success(fixture.cli(None, &["show", &message])),
-        call(&fixture.mcp(), "mail_show", json!({"message":message})).unwrap()
-    );
+    let shown_mcp = call(&fixture.mcp(), "mail_show", json!({"message":message})).unwrap();
+    assert!(shown_mcp.contains("@- resident message"));
     assert!(fixture.operations().list("First", true, false).unwrap()[0].unread);
     let receipt = fixture.operations().read("First", &message).unwrap();
     assert_eq!(receipt.reader, first);
@@ -260,10 +239,7 @@ fn explicit_persona_seen_receipts_do_not_change_show_or_other_readers() {
         json!({"persona":"Second","unread":true}),
     )
     .unwrap();
-    assert_eq!(
-        listed,
-        success(fixture.cli(Some("Second"), &["list", "--unread"]))
-    );
+    assert!(listed.contains("Hello"), "{listed}");
     call(
         &fixture.mcp(),
         "mail_read",
@@ -353,32 +329,8 @@ fn draft_supports_exact_files_and_resident_attachments_without_cli_paths() {
 }
 
 #[test]
-fn cli_expands_body_and_attachment_files_but_native_body_stays_literal() {
+fn native_draft_body_stays_literal() {
     let fixture = Fixture::new();
-    let body = fixture.directory.path().join("body.txt");
-    let file = fixture.directory.path().join("data.bin");
-    fs::write(&body, "body from disk").unwrap();
-    fs::write(&file, [3, 2, 1]).unwrap();
-    let account = format!("{:x}", fixture.account);
-    success(fixture.cli(
-        None,
-        &[
-            "draft",
-            "--account",
-            &account,
-            "--to",
-            "recipient@example.test",
-            "--subject",
-            "CLI",
-            "--attach",
-            &file.display().to_string(),
-            &format!("@{}", body.display()),
-        ],
-    ));
-    let outbox = fixture.operations().outbox().unwrap();
-    let draft = fixture.materialize(outbox[0].draft);
-    assert_eq!(draft.body, "body from disk");
-    assert_eq!(draft.attachments[0].bytes, [3, 2, 1]);
     let direct = fixture
         .operations()
         .draft(fixture.draft("native", "@-"))
@@ -416,7 +368,6 @@ fn account_exact_version_replay_and_disabled_fetch_are_credential_safe() {
     assert!(!replay.changed);
     assert_eq!(replay.credential, fixture.credential);
     let text = call(&fixture.mcp(), "mail_account_list", json!({})).unwrap();
-    assert_eq!(text, success(fixture.cli(None, &["account", "list"])));
     assert!(!text.contains("synthetic-mail-password"));
     call(&fixture.mcp(),"mail_account_set",json!({
         "account":format!("{:x}",fixture.account),"address":"me@example.test","display_name":"Me",
@@ -444,39 +395,15 @@ fn quiet_account_is_a_full_state_choice_shown_by_list() {
     let fixture = Fixture::new();
     let account = format!("{:x}", fixture.account);
     let credential = format!("{:x}", fixture.credential);
-    let set = |extra: &[&str]| {
-        let mut args = vec![
-            "account",
-            "set",
-            "--account",
-            &account,
-            "--address",
-            "me@example.test",
-            "--display-name",
-            "Me",
-            "--imap-endpoint",
-            "imap.example.test:993",
-            "--smtp-endpoint",
-            "smtp.example.test:465",
-            "--credential-version",
-            &credential,
-        ];
-        args.extend_from_slice(extra);
-        success(fixture.cli(None, &args))
-    };
-    let listed = |cli: bool| {
-        if cli {
-            success(fixture.cli(None, &["account", "list"]))
-        } else {
-            call(&fixture.mcp(), "mail_account_list", json!({})).unwrap()
-        }
-    };
-    assert!(!listed(true).contains("quiet"));
+    let listed = || call(&fixture.mcp(), "mail_account_list", json!({})).unwrap();
+    assert!(!listed().contains("quiet"));
 
-    set(&["--quiet"]);
-    let quiet = listed(true);
+    call(&fixture.mcp(),"mail_account_set",json!({
+        "account":account,"address":"me@example.test","display_name":"Me",
+        "imap_endpoint":"imap.example.test:993","smtp_endpoint":"smtp.example.test:465","credential_version":credential,"quiet":true,
+    })).unwrap();
+    let quiet = listed();
     assert!(quiet.contains("enabled  quiet  config="), "{quiet}");
-    assert_eq!(quiet, listed(false));
     let quiet_config = fixture.operations().account_list().unwrap();
     // Replaying the same quiet snapshot is not a new configuration.
     let mut options = fixture.account_options(false);
@@ -488,7 +415,7 @@ fn quiet_account_is_a_full_state_choice_shown_by_list() {
         "account":account,"address":"me@example.test","display_name":"Me",
         "imap_endpoint":"imap.example.test:993","smtp_endpoint":"smtp.example.test:465","credential_version":credential,"quiet":false,
     })).unwrap();
-    let loud = listed(true);
+    let loud = listed();
     assert!(!loud.contains("quiet"), "{loud}");
     let configs = |summary: &[mail::AccountSummary]| match &summary[0].state {
         mail::AccountState::Configured { config, .. } => *config,
@@ -731,64 +658,11 @@ fn attachments_list_and_save_exact_bytes_without_writing_the_pile() {
         }
     }
 
-    let listed = success(fixture.cli(None, &["attachments", &wire]));
-    assert_eq!(
-        listed,
-        call(&fixture.mcp(), "mail_attachments", json!({"message": wire})).unwrap()
-    );
+    let listed = call(&fixture.mcp(), "mail_attachments", json!({"message": wire})).unwrap();
     assert!(listed.contains(&format!("blake3:{}", blake3::hash(b"third").to_hex())));
     assert!(listed.contains("10 bytes"), "{listed}");
 
-    let directory = fixture.directory.path().join("saved");
-    let directory_arg = directory.display().to_string();
-    let saved = success(fixture.cli(None, &["attachments", &wire, "--save", &directory_arg]));
-    assert_eq!(
-        fs::read(directory.join("invoice.pdf")).unwrap(),
-        b"%PDF first"
-    );
-    assert_eq!(
-        fs::read(directory.join("invoice-1.pdf")).unwrap(),
-        b"%PDF second"
-    );
-    assert_eq!(fs::read(directory.join("tab_name.txt")).unwrap(), b"third");
-    assert_eq!(saved.matches("  saved ").count(), 3, "{saved}");
-
-    // A second save finds exactly these bytes and writes nothing new.
-    let again = success(fixture.cli(None, &["attachments", &wire, "--save", &directory_arg]));
-    assert_eq!(again.matches("already saved").count(), 3, "{again}");
-    assert_eq!(fs::read_dir(&directory).unwrap().count(), 3);
-
-    // Other bytes under both candidate names are never overwritten.
-    let occupied = fixture.directory.path().join("occupied");
-    fs::create_dir(&occupied).unwrap();
-    fs::write(occupied.join("invoice.pdf"), b"someone else's").unwrap();
-    fs::write(occupied.join("invoice-0.pdf"), b"and another").unwrap();
-    let output = fixture.cli(
-        None,
-        &[
-            "attachments",
-            &wire,
-            "--save",
-            &occupied.display().to_string(),
-        ],
-    );
-    assert!(!output.status.success());
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.contains("NOT SAVED"), "{stdout}");
-    assert_eq!(
-        fs::read(occupied.join("invoice.pdf")).unwrap(),
-        b"someone else's"
-    );
-    assert_eq!(
-        fs::read(occupied.join("invoice-0.pdf")).unwrap(),
-        b"and another"
-    );
-    assert_eq!(
-        fs::read(occupied.join("invoice-1.pdf")).unwrap(),
-        b"%PDF second"
-    );
-
-    // Listing and saving recorded nothing: the message is still unread.
+    // Listing recorded nothing: the message is still unread.
     assert!(fixture.operations().list("Agent", true, false).unwrap()[0].unread);
 }
 
@@ -818,16 +692,6 @@ fn an_attachment_whose_files_record_is_absent_is_listed_not_resident() {
     assert!(listings
         .iter()
         .all(|listing| matches!(listing.state, mail::AttachmentState::NotResident(_))));
-    let directory = fixture.directory.path().join("absent");
-    let listed = success(fixture.cli(
-        None,
-        &[
-            "attachments",
-            &wire,
-            "--save",
-            &directory.display().to_string(),
-        ],
-    ));
+    let listed = call(&fixture.mcp(), "mail_attachments", json!({"message": wire})).unwrap();
     assert_eq!(listed.matches("not resident").count(), 3, "{listed}");
-    assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
 }

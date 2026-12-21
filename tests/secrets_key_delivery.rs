@@ -1,24 +1,68 @@
-//! Exercise the actual Secrets local CLI boundary, independently of transport READ.
+//! Exercise the actual Secrets MCP adapter boundary, independently of transport READ.
 
-use std::process::{Command, Output};
+use std::path::Path;
 
+use faculties::mcp::Faculty;
+use faculties::out::{Out, Part};
 use faculties::secrets::{self, storage::SecretsCollection};
+use faculties::storage::{CollectionRoutes, Storage};
 use hifitime::Epoch;
+use serde_json::{json, Value};
 use triblespace::core::collection::{
     AdmissionPolicy, CollectionPolicy, CollectionRead, CollectionStoreExt,
 };
+use triblespace::core::inline::Inline;
 use triblespace::core::repo::pile::Pile;
 use triblespace::core::repo::SnapshotSource;
 use triblespace::core::signing_key_file;
 use triblespace::prelude::*;
 
-fn successful(output: Output) -> String {
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap()
+fn adapter(path: &Path, key: &Path, collection: Option<[u8; 32]>) -> secrets::mcp::Secrets {
+    let mut storage = Storage::new(path.to_path_buf(), Some(key.to_path_buf()));
+    if let Some(raw) = collection {
+        storage = storage.with_collections(CollectionRoutes::from([(
+            secrets::DEFAULT_SCOPE_ID,
+            Inline::new(raw),
+        )]));
+    }
+    secrets::mcp::Secrets::with_storage(storage)
+}
+
+fn call_parts(
+    faculty: &secrets::mcp::Secrets,
+    tool: &str,
+    args: Value,
+) -> anyhow::Result<Vec<Part>> {
+    let mut parts = Vec::new();
+    faculty.call(
+        tool,
+        serde_json::to_vec(&args).unwrap().into(),
+        &mut Out::new(&mut |part| {
+            parts.push(part);
+            Ok(())
+        }),
+    )?;
+    Ok(parts)
+}
+
+fn call_text(faculty: &secrets::mcp::Secrets, tool: &str, args: Value) -> String {
+    call_parts(faculty, tool, args)
+        .unwrap()
+        .into_iter()
+        .map(|part| match part {
+            Part::Text { text } => text,
+            other => panic!("expected text part, got {other:?}"),
+        })
+        .collect()
+}
+
+fn call_blob(faculty: &secrets::mcp::Secrets, tool: &str, args: Value) -> Vec<u8> {
+    let parts = call_parts(faculty, tool, args).unwrap();
+    assert_eq!(parts.len(), 1);
+    match &parts[0] {
+        Part::Blob { bytes, .. } => bytes.as_ref().to_vec(),
+        other => panic!("expected blob part, got {other:?}"),
+    }
 }
 
 #[test]
@@ -28,34 +72,18 @@ fn default_local_owner_can_add_and_open() {
     let key = dir.path().join("owner.key");
     std::fs::File::create(&path).unwrap();
     signing_key_file::init(&key).unwrap();
-    let command = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_secrets"));
-        command.args([
-            "--pile",
-            path.to_str().unwrap(),
-            "--key",
-            key.to_str().unwrap(),
-        ]);
-        command.env_remove("TRIBLESPACE_COLLECTION_SECRETS");
-        command
-    };
-    let added = successful(
-        command()
-            .args(["add", "--name", "token", "--value", "local value"])
-            .output()
-            .unwrap(),
+    let faculty = adapter(&path, &key, None);
+    let added = call_text(
+        &faculty,
+        "secrets_add",
+        json!({"name": "token", "value": "local value"}),
     );
     let secret = added.split_whitespace().nth(1).unwrap();
     assert_eq!(
-        successful(
-            command()
-                .args(["get", "--secret", secret])
-                .output()
-                .unwrap()
-        ),
-        "local value"
+        call_blob(&faculty, "secrets_get", json!({"secret": secret})),
+        b"local value"
     );
-    assert!(successful(command().arg("list").output().unwrap()).contains("token"));
+    assert!(call_text(&faculty, "secrets_list", json!({})).contains("token"));
 }
 
 #[test]
@@ -151,28 +179,17 @@ fn legacy_local_get_and_list_need_no_replication_or_delivery_authority() {
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     pile.close().unwrap();
-    let handle = hex::encode(collection.handle().raw);
-    let command = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_secrets"));
-        command.args([
-            "--pile",
-            path.to_str().unwrap(),
-            "--key",
-            recipient_path.to_str().unwrap(),
-        ]);
-        command.env("TRIBLESPACE_COLLECTION_SECRETS", &handle);
-        command
-    };
+
+    let recipient_faculty = adapter(&path, &recipient_path, Some(collection.handle().raw));
     assert_eq!(
-        successful(
-            command()
-                .args(["get", "--secret", &format!("{secret:x}")])
-                .output()
-                .unwrap()
+        call_blob(
+            &recipient_faculty,
+            "secrets_get",
+            json!({"secret": format!("{secret:x}")}),
         ),
-        "still decryptable"
+        b"still decryptable"
     );
-    assert!(successful(command().arg("list").output().unwrap()).contains("already delivered"));
+    assert!(call_text(&recipient_faculty, "secrets_list", json!({})).contains("already delivered"));
 
     let mut pile = Pile::open(&path).unwrap();
     let after = pile
@@ -197,7 +214,7 @@ fn legacy_local_get_and_list_need_no_replication_or_delivery_authority() {
 }
 
 #[test]
-fn cli_grant_and_selected_maintenance_do_not_grant_collection_access() {
+fn grant_and_selected_maintenance_do_not_grant_collection_access() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("selected.pile");
     let owner_path = dir.path().join("owner.key");
@@ -216,24 +233,14 @@ fn cli_grant_and_selected_maintenance_do_not_grant_collection_access() {
     )
     .unwrap();
     pile.close().unwrap();
-    let handle = hex::encode(collection.handle().raw);
-    let command = |key: &std::path::Path| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_secrets"));
-        command.args([
-            "--pile",
-            path.to_str().unwrap(),
-            "--key",
-            key.to_str().unwrap(),
-        ]);
-        command.env("TRIBLESPACE_COLLECTION_SECRETS", &handle);
-        command
-    };
+
+    let owner_faculty = adapter(&path, &owner_path, Some(collection.handle().raw));
+    let recipient_faculty = adapter(&path, &recipient_path, Some(collection.handle().raw));
     let add = |value: &str| {
-        successful(
-            command(&owner_path)
-                .args(["add", "--name", "token", "--value", value])
-                .output()
-                .unwrap(),
+        call_text(
+            &owner_faculty,
+            "secrets_add",
+            json!({"name": "token", "value": value}),
         )
         .split_whitespace()
         .nth(1)
@@ -242,53 +249,37 @@ fn cli_grant_and_selected_maintenance_do_not_grant_collection_access() {
     };
     let first = add("first");
     let second = add("second");
-    let grant = successful(
-        command(&owner_path)
-            .args([
-                "grant",
-                "--secret",
-                &first,
-                "--recipient",
-                &hex::encode(recipient.verifying_key().to_bytes()),
-                "--expires-at",
-                "2099-01-01T00:00:00Z",
-            ])
-            .output()
-            .unwrap(),
+    let grant = call_text(
+        &owner_faculty,
+        "secrets_grant",
+        json!({
+            "secret": first,
+            "recipient": hex::encode(recipient.verifying_key().to_bytes()),
+            "expires_at": "2099-01-01T00:00:00Z",
+        }),
     );
     assert!(grant.starts_with("AUTH blake3:"));
     assert_eq!(
-        successful(
-            command(&owner_path)
-                .args(["maintain", "--secret", &first])
-                .output()
-                .unwrap()
+        call_text(
+            &owner_faculty,
+            "secrets_maintain",
+            json!({"secrets": [first]}),
         )
         .trim(),
         "added 1 recipient envelope(s)"
     );
     // Let the owner realize the newly appended envelope before the read-only key attaches.
-    successful(
-        command(&owner_path)
-            .args(["maintain", "--secret", &first])
-            .output()
-            .unwrap(),
+    call_text(
+        &owner_faculty,
+        "secrets_maintain",
+        json!({"secrets": [first]}),
     );
     assert_eq!(
-        successful(
-            command(&recipient_path)
-                .args(["get", "--secret", &first])
-                .output()
-                .unwrap()
-        ),
-        "first"
+        call_blob(&recipient_faculty, "secrets_get", json!({"secret": first})),
+        b"first"
     );
-    assert!(!command(&recipient_path)
-        .args(["get", "--secret", &second])
-        .output()
-        .unwrap()
-        .status
-        .success());
+    assert!(call_parts(&recipient_faculty, "secrets_get", json!({"secret": second})).is_err());
+
     let mut pile = Pile::open(&path).unwrap();
     let snapshot = pile.snapshot().unwrap();
     assert!(!collection

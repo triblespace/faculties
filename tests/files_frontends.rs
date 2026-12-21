@@ -82,19 +82,6 @@ impl Fixture {
     fn files(&self) -> Files {
         Files::new(self.pile.clone(), Some(self.key.clone()))
     }
-
-    fn cli(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_files"));
-        command
-            .args(["--pile"])
-            .arg(&self.pile)
-            .args(["--key"])
-            .arg(&self.key);
-        command.env_remove("DRIVE_ENDPOINT");
-        command.env_remove("TRIBLESPACE_COLLECTION_FILES");
-        command.env_remove("TRIBLESPACE_PEERS");
-        command
-    }
 }
 
 fn request(server: &mut Server<'_>, input: &str) -> Option<String> {
@@ -218,122 +205,8 @@ fn files_mcp_returns_real_image_audio_and_binary_export_bytes() {
 }
 
 #[test]
-fn executable_cli_keeps_export_exact_and_view_display_oriented() {
+fn mcp_resolve_selectors_are_literal() {
     let fixture = Fixture::new();
-    let exported = fixture
-        .cli()
-        .args(["get", &fixture.ids[3], "@-"])
-        .output()
-        .unwrap();
-    assert!(
-        exported.status.success(),
-        "{}",
-        String::from_utf8_lossy(&exported.stderr)
-    );
-    assert_eq!(exported.stdout, BINARY);
-    let text = fixture
-        .cli()
-        .args(["view", &fixture.ids[0]])
-        .output()
-        .unwrap();
-    assert!(
-        text.status.success(),
-        "{}",
-        String::from_utf8_lossy(&text.stderr)
-    );
-    assert_eq!(text.stdout, TEXT);
-    let image = fixture
-        .cli()
-        .args(["view", &fixture.ids[1]])
-        .output()
-        .unwrap();
-    assert!(
-        image.status.success(),
-        "{}",
-        String::from_utf8_lossy(&image.stderr)
-    );
-    assert_eq!(
-        String::from_utf8(image.stdout).unwrap(),
-        format!("[image: image/png, {} bytes]\n", PNG.len())
-    );
-}
-
-#[test]
-fn executable_exports_ignore_the_perception_endpoint_even_for_media_files() {
-    let fixture = Fixture::new();
-    for (index, bytes) in [TEXT, PNG, fixture.audio.as_slice(), BINARY]
-        .into_iter()
-        .enumerate()
-    {
-        let output = fixture
-            .cli()
-            .env("DRIVE_ENDPOINT", "deliberately-not-an-endpoint")
-            .env("DRIVE_KEY", fixture._directory.path().join("absent.key"))
-            .args(["get", &fixture.ids[index], "@-"])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "raw export must not connect to a sensory endpoint: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(output.stdout, bytes, "export {index} changed its bytes");
-
-        let path = fixture._directory.path().join(format!("export-{index}"));
-        let disk = fixture
-            .cli()
-            .env("DRIVE_ENDPOINT", "deliberately-not-an-endpoint")
-            .env("DRIVE_KEY", fixture._directory.path().join("absent.key"))
-            .args(["get", &fixture.ids[index]])
-            .arg(&path)
-            .output()
-            .unwrap();
-        assert!(
-            disk.status.success(),
-            "{}",
-            String::from_utf8_lossy(&disk.stderr)
-        );
-        assert!(disk.stdout.is_empty());
-        assert_eq!(fs::read(path).unwrap(), bytes);
-    }
-}
-
-#[test]
-fn executable_perception_endpoint_failure_does_not_fall_back_to_stdout() {
-    let fixture = Fixture::new();
-    let output = fixture
-        .cli()
-        .env("DRIVE_ENDPOINT", "deliberately-not-an-endpoint")
-        .args(["view", &fixture.ids[0]])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty(), "failed perception was rerouted");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("configured Drive output"));
-}
-
-#[test]
-fn cli_batch_stdin_remains_usable_but_mcp_selectors_are_literal() {
-    let fixture = Fixture::new();
-    let mut child = fixture
-        .cli()
-        .args(["resolve", "@-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    writeln!(child.stdin.take().unwrap(), "{}", fixture.ids[0]).unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap(),
-        format!("{}\tfiles:{}\n", fixture.ids[0], fixture.ids[0])
-    );
     let mut parts = Vec::new();
     fixture
         .mcp()
@@ -358,36 +231,10 @@ fn cli_batch_stdin_remains_usable_but_mcp_selectors_are_literal() {
 }
 
 #[test]
-fn an_unresolved_selector_is_a_note_beside_the_resolved_list_on_every_frontend() {
+fn an_unresolved_selector_is_a_note_beside_the_resolved_list() {
     let fixture = Fixture::new();
     // A full id resolves literally; a prefix must name something present.
     let missing = "0123456789ab";
-    let mut child = fixture
-        .cli()
-        .args(["resolve", "@-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    writeln!(child.stdin.take().unwrap(), "{}\n{missing}", fixture.ids[0]).unwrap();
-    let output = child.wait_with_output().unwrap();
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(output.status.success(), "{stderr}");
-    // Stdout stays exactly the resolved list; the omission is a note.
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap(),
-        format!("{}\tfiles:{}\n", fixture.ids[0], fixture.ids[0])
-    );
-    assert!(
-        stderr.contains(&format!("note: UNRESOLVED: {missing} — ")),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("note: 1 resolved, 1 unresolved\n"),
-        "{stderr}"
-    );
-
     let mut parts = Vec::new();
     fixture
         .mcp()
@@ -465,13 +312,6 @@ fn executable_mcp_preserves_native_paths_and_isolates_standard_stream_aliases() 
     fs::rename(&fixture.key, &key).unwrap();
     fixture.pile = pile;
     fixture.key = key;
-    let cli = fixture
-        .cli()
-        .args(["view", &fixture.ids[0]])
-        .output()
-        .unwrap();
-    assert!(cli.status.success());
-    assert_eq!(cli.stdout, TEXT);
     let alias = fixture._directory.path().join("stdout-alias");
     std::os::unix::fs::symlink("/dev/stdout", &alias).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_faculties"))
@@ -1034,25 +874,6 @@ fn download_budget_rejects_oversized_content_without_publication() {
     assert_eq!(fixture.files().imports().unwrap(), "(no imports)\n");
 }
 
-#[test]
-fn drive_default_accepts_self_describing_wav_for_the_audio_adapter() {
-    let fixture = Fixture::new();
-    let output = fixture
-        .cli()
-        .env("DRIVE_ENDPOINT", "not-an-endpoint")
-        .args(["view", &fixture.ids[2]])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert!(error.contains("parse Drive endpoint id"), "{error}");
-    assert!(
-        !error.contains("audio conversion is not supported"),
-        "{error}"
-    );
-}
-
 /// A JPEG that no file entity names: real encoded bytes, distinct from every
 /// fixture file, so only a resident-blob fallback can find them.
 fn jpeg() -> Vec<u8> {
@@ -1086,37 +907,13 @@ fn a_resident_blob_without_a_file_entity_is_got_and_viewed_by_its_hash() {
     let hex = put_bare_blob(&fixture.pile, bytes.clone());
     let prefixed = format!("files:{hex}");
 
-    // The library and both frontends export the exact bytes, with or without
+    // The library and MCP frontend export the exact bytes, with or without
     // the `files:` prefix that orient renders for an attachment.
     for selector in [&hex, &prefixed] {
         let export = fixture.files().get(selector).unwrap();
         assert_eq!(export.bytes.as_ref(), bytes.as_slice());
         assert_eq!(export.uri(), prefixed);
     }
-    let exported = fixture
-        .cli()
-        .args(["get", &prefixed, "@-"])
-        .output()
-        .unwrap();
-    assert!(
-        exported.status.success(),
-        "{}",
-        String::from_utf8_lossy(&exported.stderr)
-    );
-    assert_eq!(exported.stdout, bytes);
-    let path = fixture._directory.path().join("attachment.jpg");
-    let disk = fixture
-        .cli()
-        .args(["get", &prefixed])
-        .arg(&path)
-        .output()
-        .unwrap();
-    assert!(
-        disk.status.success(),
-        "{}",
-        String::from_utf8_lossy(&disk.stderr)
-    );
-    assert_eq!(fs::read(&path).unwrap(), bytes);
     let mut gotten = Vec::new();
     fixture
         .mcp()
@@ -1156,16 +953,6 @@ fn a_resident_blob_without_a_file_entity_is_got_and_viewed_by_its_hash() {
         )
         .unwrap();
     assert_eq!(viewed, [expected]);
-    let image = fixture.cli().args(["view", &prefixed]).output().unwrap();
-    assert!(
-        image.status.success(),
-        "{}",
-        String::from_utf8_lossy(&image.stderr)
-    );
-    assert_eq!(
-        String::from_utf8(image.stdout).unwrap(),
-        format!("[image: image/jpeg, {} bytes]\n", bytes.len())
-    );
 }
 
 #[test]

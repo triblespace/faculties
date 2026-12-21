@@ -4,7 +4,6 @@ use faculties::secrets::{self, Secrets};
 use faculties::storage::initialize_signer;
 use serde_json::json;
 use std::path::PathBuf;
-use std::process::Command;
 
 fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let directory = tempfile::tempdir().unwrap();
@@ -85,21 +84,6 @@ fn explicit_exports_preserve_binary_plaintext_and_ignore_drive_on_cli() {
     assert_eq!(bytes.as_ref(), plaintext);
     assert_eq!(mime_type, "application/octet-stream");
     assert_eq!(uri, &format!("secrets://{id:x}"));
-    let output = Command::new(env!("CARGO_BIN_EXE_secrets"))
-        .arg("--pile")
-        .arg(&pile)
-        .arg("--key")
-        .arg(&key)
-        .args(["get", "--secret", &format!("{id:x}")])
-        .env("DRIVE_ENDPOINT", "invalid-and-must-not-be-used")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(output.stdout, plaintext);
 }
 
 #[test]
@@ -232,37 +216,26 @@ fn mcp_and_cli_grant_the_same_exact_resource_and_maintain_only_selected_secrets(
     drop(snapshot);
     opened.close().unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_secrets"))
-        .arg("--pile")
-        .arg(&pile)
-        .arg("--key")
-        .arg(&key)
-        .args([
-            "grant",
-            "--resource",
-            &resource,
-            "--recipient",
-            &recipient_hex,
-            "--expires-at",
-            expiry,
-            "--delegate",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap().trim(),
-        receipt.trim()
-    );
+    let repeated = call(
+        &adapter,
+        "secrets_grant",
+        json!({
+            "resource": resource, "recipient": recipient_hex,
+            "expires_at": expiry, "delegate": true,
+        }),
+    )
+    .iter()
+    .map(|part| match part {
+        Part::Text { text } => text.as_str(),
+        _ => panic!("grant receipt must not export a secret"),
+    })
+    .collect::<String>();
+    assert_eq!(repeated.trim(), receipt.trim());
     let mut opened = Pile::open(&pile).unwrap();
     assert_eq!(
         opened.snapshot().unwrap().proofs().unwrap().count(),
         1,
-        "CLI and MCP repeat the same signed grant"
+        "granting by secret and by resource repeat the same signed grant"
     );
     opened.close().unwrap();
     let parts = call(
