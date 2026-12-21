@@ -11212,6 +11212,21 @@ mod tests {
                 }
             }
 
+            // Availability reads the Rank9 root before opening its raw child.
+            let error = Rank9AcceleratedSuccinctArchiveBlob::missing_representation_dependencies(
+                triblespace::core::collection::CollectionData::new([7; 32]),
+                &reader,
+            )
+            .unwrap_err();
+            let error = anyhow::Error::from(error);
+            assert_eq!(next::is_cancelled(&error), expected_cancelled, "{error:#}");
+            let outcome = finish_wait_selection::<()>(
+                Err(AcquiringReadInterrupted::DeadlineExceeded.into()),
+                Err(error),
+            )
+            .unwrap_err();
+            assert_eq!(next::is_deadline(&outcome), expected_cancelled, "{outcome:#}");
+
             let err_acquiring = crate::storage::acquire_attached_facts_read(&attached_rank9)
                 .err()
                 .expect("interrupted Rank9 acquiring read must fail");
