@@ -862,7 +862,7 @@ pub fn placed_observed(
     let mut archive = None;
     if zooids
         .iter()
-        .any(|zooid| matches!(zooid.standing, Standing::Here(_)))
+        .any(|zooid| matches!(zooid.standing, Standing::Here(_)) && !settled.contains(&zooid.zooid))
     {
         let (archive_handle, _sampled_archive, _archive_host, archive_deps) =
             super::operations::observe_scope_watched(
@@ -871,6 +871,9 @@ pub fn placed_observed(
                 "Archive",
                 |facts, _, archive| {
                     for zooid in &mut zooids {
+                        if settled.contains(&zooid.zooid) {
+                            continue;
+                        }
                         let Standing::Here(placement) = &mut zooid.standing else {
                             continue;
                         };

@@ -1301,7 +1301,11 @@ impl OrientSource {
             crate::storage::attached_facts(&collection)
         })
         .with_context(|| format!("read resident {} Rank9 projection", self.label))?;
-        Ok(OrientFact { collection, view })
+        Ok(OrientFact {
+            collection,
+            view,
+            has_unread: false,
+        })
     }
 }
 
@@ -1399,6 +1403,7 @@ impl ReceiptSource {
     }
 }
 
+#[derive(Clone)]
 struct ReceiptObservation {
     collection: AttachedSnapshot<FacultySnapshot, Rank9AcceleratedSuccinctArchiveBlob>,
     view: FactArchive,
@@ -1450,6 +1455,8 @@ struct OrientSources {
     goals_status: Collection<LwwRegisterBlob>,
     #[cfg(test)]
     observations: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    refreshed_targets: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     selection_hold: Option<std::sync::Arc<SelectionHold>>,
 }
@@ -1517,14 +1524,18 @@ impl OrientSources {
             #[cfg(test)]
             observations: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
+            refreshed_targets: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
             selection_hold: None,
         })
     }
 }
 
+#[derive(Clone)]
 struct OrientFact {
     collection: AttachedSnapshot<FacultySnapshot, Rank9AcceleratedSuccinctArchiveBlob>,
     view: FactArchive,
+    has_unread: bool,
 }
 
 impl OrientFact {
@@ -1537,11 +1548,16 @@ impl OrientFact {
         self.collection.is_current(snapshot)
     }
 
+    fn is_reusable(&self, snapshot: &FacultySnapshot) -> bool {
+        !self.has_unread && self.is_current(snapshot)
+    }
+
     fn view(&self) -> &FactArchive {
         &self.view
     }
 }
 
+#[derive(Clone)]
 struct OrientFacts {
     messages: OrientFact,
     mail: OrientFact,
@@ -1551,6 +1567,25 @@ struct OrientFacts {
     relations: OrientFact,
     habits: Option<OrientFact>,
     presentations: ReceiptObservation,
+}
+
+/// Reusable already-attached target views from the preceding observation.
+/// Cloning each field only bumps `Arc`/PATCH refcounts, letting a refresh
+/// re-attach and decode only the collections whose inputs actually changed.
+struct PreviousObservation {
+    facts: OrientFacts,
+    goals_status: LwwQuery,
+    goals_status_collection: AttachedSnapshot<FacultySnapshot, LwwRegisterBlob>,
+}
+
+impl PreviousObservation {
+    fn from_observation(observation: &OrientObservation) -> Self {
+        Self {
+            facts: observation.facts.clone(),
+            goals_status: observation.goals_status.clone(),
+            goals_status_collection: observation.goals_status_collection.clone(),
+        }
+    }
 }
 
 /// One coherent semantic observation. Each source stays in its own resident
@@ -1757,7 +1792,7 @@ async fn observe_snapshot_acquiring(
     sources: &OrientSources,
     receipts: bool,
 ) -> Result<OrientObservation> {
-    start_observation(snapshot, sources, receipts, None)
+    start_observation(snapshot, sources, receipts, None, None)
         .await
         .context("join frozen Orient input selection")?
 }
@@ -1766,12 +1801,15 @@ fn start_observation(
     snapshot: FacultySnapshot,
     sources: &OrientSources,
     receipts: bool,
+    previous: Option<PreviousObservation>,
     control: Option<triblespace::core::repo::async_store::AcquiringReadControl>,
 ) -> tokio::task::JoinHandle<Result<OrientObservation>> {
     #[cfg(test)]
     sources
         .observations
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    let refreshed_targets = std::sync::Arc::clone(&sources.refreshed_targets);
     let addressed_only = sources.addressed_only;
     let fact_sources = [
         sources.messages,
@@ -1806,10 +1844,15 @@ fn start_observation(
         )>::new());
         // The stage lines are the refresh probe's evidence of which targets a
         // refresh attached again; the acquiring reader must keep emitting them.
-        let observe = |source: OrientSource| -> Result<OrientFact> {
+        let observe = |source: OrientSource, previous: Option<OrientFact>| -> Result<OrientFact> {
             if let Some(control) = &control {
                 control.check()?;
             }
+            if let Some(prev) = previous.filter(|prev| prev.is_reusable(&snapshot)) {
+                return Ok(prev);
+            }
+            #[cfg(test)]
+            refreshed_targets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let collection = trace_refresh_call(source.label, "attach", || {
                 reader.attached_acquiring(source.rank9)
             })?;
@@ -1817,62 +1860,114 @@ fn start_observation(
                 crate::storage::acquire_attached_facts_read(&collection)
             })?
             .into_parts();
-            if !missing.is_empty() {
+            let has_unread = !missing.is_empty();
+            if has_unread {
                 unread.borrow_mut().push((source.label, missing));
             }
             Ok(OrientFact {
                 collection: collection.into_frozen(),
                 view,
+                has_unread,
             })
         };
-        let [messages, mail, teams, discord, goals, relations] = fact_sources;
-        let presentations = trace_refresh_call("Orient receipts", "attach", || {
-            reader.attached(receipts_target)
-        })?
-        .into_frozen();
-        let presentation_view = if receipts {
-            // Receipt history is advisory: absence can repeat an event but
-            // cannot suppress readable attention behind a network wait. Read
-            // these already-selected coordinates resident-only, as before.
-            presentations.facts()?
-        } else {
-            // Wake presents an overview, not unseen-news membership. Do not
-            // demand historical receipt payloads it will never consult.
-            FactArchive::new(vec![
-                triblespace::core::blob::encodings::succinctarchive::SuccinctArchive::from(
-                    &TribleSet::new(),
-                ),
-            ])
+        let (
+            prev_messages,
+            prev_mail,
+            prev_teams,
+            prev_discord,
+            prev_goals,
+            prev_relations,
+            prev_habits,
+            prev_presentations,
+            prev_goals_status,
+        ) = match previous {
+            Some(prev) => (
+                Some(prev.facts.messages),
+                Some(prev.facts.mail),
+                Some(prev.facts.teams),
+                Some(prev.facts.discord),
+                Some(prev.facts.goals),
+                Some(prev.facts.relations),
+                prev.facts.habits,
+                Some(prev.facts.presentations),
+                Some((prev.goals_status_collection, prev.goals_status)),
+            ),
+            None => (None, None, None, None, None, None, None, None, None),
         };
-        let status_collection = trace_refresh_call("Goals status", "attach", || {
-            reader.attached_acquiring(status_target)
-        })?;
-        let status_index = trace_refresh_call("Goals status", "view", || {
-            status_collection.view::<LwwIndex>()
-        })?;
-        let unread_status = status_collection.residual().clone();
+        let [messages, mail, teams, discord, goals, relations] = fact_sources;
+        let presentations =
+            match prev_presentations.filter(|prev| receipts && prev.is_current(&snapshot)) {
+                Some(prev) => prev,
+                None => {
+                    #[cfg(test)]
+                    refreshed_targets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let collection = trace_refresh_call("Orient receipts", "attach", || {
+                        reader.attached(receipts_target)
+                    })?
+                    .into_frozen();
+                    let view = if receipts {
+                        // Receipt history is advisory: absence can repeat an event but
+                        // cannot suppress readable attention behind a network wait. Read
+                        // these already-selected coordinates resident-only, as before.
+                        collection.facts()?
+                    } else {
+                        // Wake presents an overview, not unseen-news membership. Do not
+                        // demand historical receipt payloads it will never consult.
+                        FactArchive::new(vec![
+                        triblespace::core::blob::encodings::succinctarchive::SuccinctArchive::from(
+                            &TribleSet::new(),
+                        ),
+                    ])
+                    };
+                    ReceiptObservation { collection, view }
+                }
+            };
+        let (status_collection, goals_status, unread_status) = match prev_goals_status
+            .filter(|(col, _)| col.residual().is_empty() && col.is_current(&snapshot))
+        {
+            Some((col, query)) => (col, query, None),
+            None => {
+                #[cfg(test)]
+                refreshed_targets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let status_collection = trace_refresh_call("Goals status", "attach", || {
+                    reader.attached_acquiring(status_target)
+                })?;
+                let status_index = trace_refresh_call("Goals status", "view", || {
+                    status_collection.view::<LwwIndex>()
+                })?;
+                let unread_status = status_collection.residual().clone();
+                let goals_status =
+                    trace_refresh_call("Goals status", "query", || status_index.query())?;
+                (
+                    status_collection.into_frozen(),
+                    goals_status,
+                    Some(unread_status),
+                )
+            }
+        };
         let facts = OrientFacts {
-            messages: observe(messages)?,
-            mail: observe(mail)?,
-            teams: observe(teams)?,
-            discord: observe(discord)?,
-            goals: observe(goals)?,
-            relations: observe(relations)?,
-            habits: habits.map(observe).transpose()?,
-            presentations: ReceiptObservation {
-                collection: presentations,
-                view: presentation_view,
-            },
+            messages: observe(messages, prev_messages)?,
+            mail: observe(mail, prev_mail)?,
+            teams: observe(teams, prev_teams)?,
+            discord: observe(discord, prev_discord)?,
+            goals: observe(goals, prev_goals)?,
+            relations: observe(relations, prev_relations)?,
+            habits: habits
+                .map(|source| observe(source, prev_habits))
+                .transpose()?,
+            presentations,
         };
         let mut unread = unread.into_inner();
         // The status register stands on the Goals foundations: name it only
         // for one the Goals facts did not miss.
-        if unread_status.members().any(|member| {
-            !unread
-                .iter()
-                .any(|(label, missing)| *label == "Goals" && missing.contains(member))
-        }) {
-            unread.push(("Goals status", unread_status));
+        if let Some(unread_status) = unread_status {
+            if unread_status.members().any(|member| {
+                !unread
+                    .iter()
+                    .any(|(label, missing)| *label == "Goals" && missing.contains(member))
+            }) {
+                unread.push(("Goals status", unread_status));
+            }
         }
         let payloads = DependencyTracker::default();
         let mut notes = Vec::new();
@@ -1890,8 +1985,8 @@ fn start_observation(
             snapshot,
             payloads,
             facts,
-            goals_status: trace_refresh_call("Goals status", "query", || status_index.query())?,
-            goals_status_collection: status_collection.into_frozen(),
+            goals_status,
+            goals_status_collection: status_collection,
             notes,
         })
     })
@@ -6303,6 +6398,7 @@ impl WaitSelection {
     fn start(
         snapshot: FacultySnapshot,
         sources: &OrientSources,
+        previous: Option<&OrientObservation>,
         parent: Option<triblespace::core::repo::async_store::AcquiringReadControl>,
     ) -> Self {
         use triblespace::core::repo::async_store::AcquiringReadControl;
@@ -6314,8 +6410,15 @@ impl WaitSelection {
             Some(control) => control.without_deadline(),
             None => AcquiringReadControl::new(None),
         };
+        let previous = previous.map(PreviousObservation::from_observation);
         Self {
-            task: start_observation(snapshot.clone(), sources, true, Some(control.clone())),
+            task: start_observation(
+                snapshot.clone(),
+                sources,
+                true,
+                previous,
+                Some(control.clone()),
+            ),
             snapshot,
             control,
         }
@@ -6458,14 +6561,16 @@ async fn load_wait_frame(
     snapshot: FacultySnapshot,
     pending: &mut Option<PendingWaitFrame>,
     selection: &mut Option<WaitSelection>,
+    current: Option<&OrientObservation>,
     place: &habits::ConditionPlace,
     persona_input: &str,
     evaluated_at: Epoch,
 ) -> Result<WaitFrameLoad> {
     // The observation and polling baseline are the same immutable prefix.
     // Later selected-payload acquisition cannot swallow a concurrent append.
-    let selected = selection
-        .get_or_insert_with(|| WaitSelection::start(snapshot, sources, pile.read_control()));
+    let selected = selection.get_or_insert_with(|| {
+        WaitSelection::start(snapshot, sources, current, pile.read_control())
+    });
     let result = (&mut selected.task)
         .await
         .context("join frozen Orient wait selection");
@@ -6658,6 +6763,7 @@ async fn load_wait_frame_before_health_deadline(
     mut snapshot: FacultySnapshot,
     pending: &mut Option<PendingWaitFrame>,
     selection: &mut Option<WaitSelection>,
+    current: Option<&OrientObservation>,
     place: &habits::ConditionPlace,
     persona_input: &str,
     next_health_change: Option<Epoch>,
@@ -6724,7 +6830,7 @@ async fn load_wait_frame_before_health_deadline(
             boundary?;
             Ok(None)
         }
-        frame = load_wait_frame(pile, sources, snapshot, pending, selection, place, persona_input, evaluated_at) => frame.map(Some),
+        frame = load_wait_frame(pile, sources, snapshot, pending, selection, current, place, persona_input, evaluated_at) => frame.map(Some),
     }
 }
 
@@ -6755,7 +6861,7 @@ async fn prepare_wait_frame_before_health_deadline(
     tokio::select! {
         _ = wait_timeout_deadline(timeout_at) => Ok(None),
         frame = load_wait_frame_before_health_deadline(
-            pile, sources, snapshot, pending, selection, place, persona_input,
+            pile, sources, snapshot, pending, selection, current, place, persona_input,
             next_health_change, evaluated_at,
         ) => frame,
     }
@@ -8190,10 +8296,15 @@ async fn wake_selection(
     cover.diagnostics.append(&mut topic.skipped);
     let (goals, presented) = match goals_source {
         GoalSources::Attention(sources) => {
-            let observation =
-                start_observation(snapshot.clone(), &sources, false, storage.read_control())
-                    .await
-                    .context("join frozen Orient input selection")??;
+            let observation = start_observation(
+                snapshot.clone(),
+                &sources,
+                false,
+                None,
+                storage.read_control(),
+            )
+            .await
+            .context("join frozen Orient input selection")??;
             cover.diagnostics.extend(observation.notes.iter().cloned());
             let persona_id = read(storage, &snapshot, |reader| {
                 let query = observation.query(reader);
@@ -11422,15 +11533,95 @@ mod tests {
             // The timer is ready, but the owner has not polled it yet. A
             // descriptor fetch finishing first must still settle cleanly.
             let parent = AcquiringReadControl::new(Some(Instant::now()));
-            let selected = WaitSelection::start(snapshot.clone(), &sources, Some(parent.clone()));
+            let selected =
+                WaitSelection::start(snapshot.clone(), &sources, None, Some(parent.clone()));
             let result = selected.task.await.unwrap().map(|_| ());
             finish_wait_selection(Ok(()), result).unwrap();
             assert!(next::is_deadline(&parent.check().unwrap_err().into()));
 
             parent.cancel();
-            let selected = WaitSelection::start(snapshot, &sources, Some(parent));
+            let selected = WaitSelection::start(snapshot, &sources, None, Some(parent));
             let error = selected.task.await.unwrap().err().expect("cancelled read");
             assert!(next::is_cancelled(&error), "{error:#}");
+            pile.close().unwrap();
+        });
+    }
+
+    #[test]
+    fn wait_selection_reuses_unchanged_targets_when_one_collection_changes() {
+        runtime().unwrap().block_on(async {
+            let fixture = TestPile::new();
+            let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), true)
+                .await
+                .unwrap();
+
+            // 1. Initial observation attaches all 9 targets (6 core + habits + receipts + goals_status).
+            let snap1 = pile.snapshot().unwrap();
+            let obs1 = WaitSelection::start(snap1, &sources, None, None)
+                .task
+                .await
+                .unwrap()
+                .unwrap();
+            let initial = sources
+                .refreshed_targets
+                .load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(initial, 9);
+
+            // 2. Committing one Message refreshes ONLY messages (+1), reusing all 8 other targets.
+            let msg_marker = *genid();
+            let msg_fragment = entity! {
+                metadata::tag: &msg_marker,
+            };
+            pile.commit(sources.messages.source, &fixture.signer, msg_fragment)
+                .unwrap();
+            sources
+                .messages
+                .maintain(&mut pile, &fixture.signer)
+                .await
+                .unwrap();
+            let snap2 = pile.snapshot().unwrap();
+            let obs2 = WaitSelection::start(snap2, &sources, Some(&obs1), None)
+                .task
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                sources
+                    .refreshed_targets
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                initial + 1
+            );
+            assert!(exists!(pattern!(obs2.facts.messages.view(), [
+                { metadata::tag: &msg_marker }
+            ])));
+
+            // 3. Committing one Presented receipt refreshes ONLY presentations (+1).
+            let receipt_event = *genid();
+            let receipt = entity! {
+                metadata::tag: &crate::schemas::orient::KIND_PRESENTED,
+                presentation::event: receipt_event,
+            };
+            pile.commit(sources.presentations.source, &fixture.signer, receipt)
+                .unwrap();
+            sources
+                .presentations
+                .maintain(&mut pile, &fixture.signer)
+                .await
+                .unwrap();
+            let snap3 = pile.snapshot().unwrap();
+            let obs3 = WaitSelection::start(snap3, &sources, Some(&obs2), None)
+                .task
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                sources
+                    .refreshed_targets
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                initial + 2
+            );
+            assert!(obs3.facts.presentations.contains(receipt_event));
             pile.close().unwrap();
         });
     }
@@ -11482,6 +11673,7 @@ mod tests {
                 watermark.clone(),
                 &mut pending,
                 &mut None,
+                None,
                 &habits::ConditionPlace::ambient(&fixture.path),
                 &fmt_id(persona),
                 None,
@@ -11552,6 +11744,7 @@ mod tests {
                     sampled,
                     &mut pending,
                     &mut None,
+                    None,
                     &habits::ConditionPlace::ambient(&fixture.path),
                     "waiting-reader",
                     None,
@@ -11596,6 +11789,7 @@ mod tests {
                 sampled,
                 &mut pending,
                 &mut None,
+                None,
                 &habits::ConditionPlace::ambient(&fixture.path),
                 "waiting-reader",
                 None,
@@ -12275,6 +12469,7 @@ mod tests {
                 watermark,
                 &mut None,
                 &mut None,
+                None,
                 &habits::ConditionPlace::ambient(&fixture.path),
                 "gpt",
                 Epoch::from_tai_seconds(100.0),
@@ -13940,6 +14135,7 @@ mod tests {
                 snapshot,
                 &mut None,
                 &mut None,
+                None,
                 &habits::ConditionPlace::ambient(&fixture.path),
                 "ready-first",
                 Epoch::from_tai_seconds(100.0),
@@ -14766,6 +14962,7 @@ mod tests {
             watermark.clone(),
             &mut None,
             &mut None,
+            None,
             &habits::ConditionPlace::ambient(&fixture.path),
             "test-persona",
             Epoch::from_tai_seconds(42.0),
@@ -14814,6 +15011,7 @@ mod tests {
             sampled,
             &mut None,
             &mut None,
+            None,
             &habits::ConditionPlace::ambient(&fixture.path),
             "test-persona",
             Epoch::from_tai_seconds(42.0),
@@ -15131,6 +15329,7 @@ mod tests {
             watermark.clone(),
             &mut None,
             &mut None,
+            None,
             &habits::ConditionPlace::ambient(&fixture.path),
             "not-yet-resident",
             Epoch::from_tai_seconds(42.0),

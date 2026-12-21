@@ -34,6 +34,18 @@ struct QuietHealthPoll {
     next_change: Option<Epoch>,
 }
 
+/// Cached `HealthObservation::attention_with` output, valid while none of the
+/// five non-receipt inputs (`facts`, `latest`, `relations`, `spawn`,
+/// `service_events`) or consulted blobs changed and `now` stays inside
+/// `[evaluated_at, report.next_change)`. Lets `presentations`-only refreshes
+/// skip re-rendering health and news paths while still re-checking receipts.
+struct CachedHealthAttention {
+    watermark: FacultySnapshot,
+    dependencies: triblespace::core::repo::StoreDependencies,
+    evaluated_at: Epoch,
+    report: HealthReport,
+}
+
 pub(super) struct HealthSources {
     pub(super) addressed_only: bool,
     health: OrientSource,
@@ -50,12 +62,17 @@ pub(super) struct HealthSources {
     // cached views and watermark belong to exactly the same sampled prefix.
     poll_view: Option<(FacultySnapshot, HealthObservation)>,
     quiet_poll: Option<QuietHealthPoll>,
+    cached_attention: Option<CachedHealthAttention>,
     // Present only for a continuous observer, which is a window's news path.
     news_path: Option<NewsPathBeat>,
     #[cfg(test)]
     poll_observations: usize,
     #[cfg(test)]
     attention_renders: usize,
+    #[cfg(test)]
+    report_renders: usize,
+    #[cfg(test)]
+    target_refreshes: std::sync::atomic::AtomicUsize,
 }
 
 impl HealthSources {
@@ -97,11 +114,16 @@ impl HealthSources {
             max_age,
             poll_view: None,
             quiet_poll: None,
+            cached_attention: None,
             news_path: None,
             #[cfg(test)]
             poll_observations: 0,
             #[cfg(test)]
             attention_renders: 0,
+            #[cfg(test)]
+            report_renders: 0,
+            #[cfg(test)]
+            target_refreshes: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -201,12 +223,14 @@ impl HealthSources {
                         source.label,
                         &unread,
                     ));
+                let has_unread = !unread.is_empty();
                 if source.rank9 == health.rank9 {
                     *unread_health.borrow_mut() = Some(unread);
                 }
                 Ok(OrientFact {
                     collection: collection.into_frozen(),
                     view,
+                    has_unread,
                 })
             };
             let facts = observe(health)?;
@@ -371,17 +395,84 @@ impl HealthSources {
             .poll_view
             .as_ref()
             .expect("poll selected a health view");
-        let observed =
-            triblespace::core::collection::observed_store::ObservedStore::new(sampled.clone());
-        let report = observation.attention_with(&observed);
-        let next_change = report.next_change;
+        let cached_hit = self.cached_attention.as_mut().and_then(|cached| {
+            let blobs_changed = sampled
+                .changes_for(&cached.watermark, &cached.dependencies)
+                .contains(StoreChanges::BLOBS);
+            let in_window = now >= cached.evaluated_at
+                && cached
+                    .report
+                    .next_change
+                    .is_none_or(|deadline| now < deadline);
+            if !blobs_changed && in_window {
+                cached.watermark = sampled.clone();
+                Some((
+                    cached.report.clone(),
+                    cached.dependencies.clone(),
+                    cached.evaluated_at,
+                ))
+            } else {
+                None
+            }
+        });
+        let (report, mut dependencies, report_evaluated_at) = match cached_hit {
+            Some(hit) => hit,
+            None => {
+                self.cached_attention = None;
+                let observed = triblespace::core::collection::observed_store::ObservedStore::new(
+                    sampled.clone(),
+                );
+                #[cfg(test)]
+                {
+                    self.report_renders += 1;
+                }
+                let report = observation.attention_with(&observed);
+                let report_deps = observed.dependencies();
+                self.cached_attention = Some(CachedHealthAttention {
+                    watermark: sampled.clone(),
+                    dependencies: report_deps.clone(),
+                    evaluated_at: now,
+                    report: report.clone(),
+                });
+                (report, report_deps, now)
+            }
+        };
+        let mut next_change = report.next_change;
         // A fresh observer is news only to a reader last told it was stale,
         // which needs the reader: only a report with neither is quiet here.
+        let persona_observed =
+            triblespace::core::collection::observed_store::ObservedStore::new(sampled.clone());
         let news = if report.attention.is_empty() && report.fresh.is_empty() {
             News::Quiet
         } else {
-            match observation.persona_with(&observed, input) {
-                Ok(persona) => observation.news(persona, &report),
+            match observation.persona_with(&persona_observed, input) {
+                Ok(persona) => {
+                    let initial = observation.news(persona, &report);
+                    if matches!(initial, News::Report { .. }) && report_evaluated_at != now {
+                        // Re-render once with the current `now` so emitted
+                        // relative ages (`({age} ago)`) match this instant.
+                        let fresh_observed =
+                            triblespace::core::collection::observed_store::ObservedStore::new(
+                                sampled.clone(),
+                            );
+                        #[cfg(test)]
+                        {
+                            self.report_renders += 1;
+                        }
+                        let fresh_report = observation.attention_with(&fresh_observed);
+                        let fresh_deps = fresh_observed.dependencies();
+                        next_change = fresh_report.next_change;
+                        self.cached_attention = Some(CachedHealthAttention {
+                            watermark: sampled.clone(),
+                            dependencies: fresh_deps,
+                            evaluated_at: now,
+                            report: fresh_report.clone(),
+                        });
+                        observation.news(persona, &fresh_report)
+                    } else {
+                        initial
+                    }
+                }
                 Err(error) if is_payload_pending(&error) || is_persona_not_found(&error) => {
                     News::Quiet
                 }
@@ -389,9 +480,16 @@ impl HealthSources {
             }
         };
         if matches!(news, News::Quiet) {
+            let persona_deps = persona_observed.dependencies();
+            dependencies.records.union(persona_deps.records);
+            dependencies.blobs.union(persona_deps.blobs);
+            dependencies.locators.union(persona_deps.locators);
+            dependencies.capability_proofs |= persona_deps.capability_proofs;
+            dependencies.all_records |= persona_deps.all_records;
+            dependencies.all_blobs |= persona_deps.all_blobs;
             self.quiet_poll = Some(QuietHealthPoll {
                 watermark: sampled,
-                dependencies: observed.dependencies(),
+                dependencies,
                 input: input.to_owned(),
                 evaluated_at: now,
                 next_change,
@@ -407,16 +505,30 @@ impl HealthSources {
             self.poll_view.as_ref().map(|(watermark, _)| watermark),
             None,
         );
-        let changed = self
+        let non_receipt_current = self
             .poll_view
             .as_ref()
-            .map_or(true, |(_, observation)| !observation.is_current(&sampled));
+            .is_some_and(|(_, observation)| observation.non_receipt_inputs_current(&sampled));
+        let changed = !non_receipt_current
+            || self
+                .poll_view
+                .as_ref()
+                .is_none_or(|(_, observation)| !observation.presentations.is_current(&sampled));
         if changed {
             self.quiet_poll = None;
-            let observation = self.at(sampled.clone(), now);
+            let spawn_has_unread = self.poll_view.as_ref().is_some_and(|(_, observation)| {
+                observation.spawn.as_ref().is_ok_and(|s| s.unread > 0)
+            });
+            if !non_receipt_current || spawn_has_unread {
+                self.cached_attention = None;
+            }
+            let previous = self.poll_view.as_ref().map(|(_, observation)| observation);
+            let observation = self.at_reusing(sampled.clone(), now, previous);
+            if observation.is_err() {
+                self.cached_attention = None;
+            }
             if let Some(probe) = &probe {
                 if let Ok(current) = &observation {
-                    let previous = self.poll_view.as_ref().map(|(_, observation)| observation);
                     trace_refresh_line(format_args!(
                         "event=baseline refresh={} scope=health baseline={}",
                         probe.id,
@@ -474,23 +586,91 @@ impl HealthSources {
     }
 
     fn at(&self, snapshot: FacultySnapshot, now: Epoch) -> Result<HealthObservation> {
-        let facts = self.health.observe(&snapshot)?;
-        let latest_collection = trace_refresh_call("Swarm health latest", "attach", || {
-            snapshot.attached(self.latest)
-        })?;
-        // Read the stored register independently of the fact cover. A winner
-        // absent from those facts cannot contribute a joined report.
-        let latest_index = trace_refresh_call("Swarm health latest", "view", || {
-            latest_collection.view::<LwwIndex>()
-        })?;
-        let latest = trace_refresh_call("Swarm health latest", "query", || latest_index.query())?;
-        let relations = self.relations.observe(&snapshot)?;
-        let spawn = spawn_read(&self.spawn, &snapshot);
-        let presentations = self.presentations.observe(&snapshot)?;
-        let service_events = self
-            .service_events
-            .map(|source| source.observe(&snapshot))
-            .transpose()?;
+        self.at_reusing(snapshot, now, None)
+    }
+
+    fn at_reusing(
+        &self,
+        snapshot: FacultySnapshot,
+        now: Epoch,
+        previous: Option<&HealthObservation>,
+    ) -> Result<HealthObservation> {
+        let facts = match previous.filter(|prev| prev.facts.is_reusable(&snapshot)) {
+            Some(prev) => prev.facts.clone(),
+            None => {
+                #[cfg(test)]
+                self.target_refreshes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.health.observe(&snapshot)?
+            }
+        };
+        let (latest_collection, latest) = match previous
+            .filter(|prev| prev.latest_collection.is_current(&snapshot))
+        {
+            Some(prev) => (prev.latest_collection.clone(), prev.latest.clone()),
+            None => {
+                #[cfg(test)]
+                self.target_refreshes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let latest_collection =
+                    trace_refresh_call("Swarm health latest", "attach", || {
+                        snapshot.attached(self.latest)
+                    })?;
+                // Read the stored register independently of the fact cover. A winner
+                // absent from those facts cannot contribute a joined report.
+                let latest_index = trace_refresh_call("Swarm health latest", "view", || {
+                    latest_collection.view::<LwwIndex>()
+                })?;
+                let latest =
+                    trace_refresh_call("Swarm health latest", "query", || latest_index.query())?;
+                (latest_collection, latest)
+            }
+        };
+        let relations = match previous.filter(|prev| prev.relations.is_reusable(&snapshot)) {
+            Some(prev) => prev.relations.clone(),
+            None => {
+                #[cfg(test)]
+                self.target_refreshes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.relations.observe(&snapshot)?
+            }
+        };
+        let spawn = match previous.and_then(|prev| {
+            prev.spawn
+                .as_ref()
+                .ok()
+                .filter(|spawn| spawn.unread == 0 && spawn.fact.is_reusable(&snapshot))
+        }) {
+            Some(prev) => Ok(prev.clone()),
+            None => {
+                #[cfg(test)]
+                self.target_refreshes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                spawn_read(&self.spawn, &snapshot)
+            }
+        };
+        let presentations = match previous.filter(|prev| prev.presentations.is_current(&snapshot)) {
+            Some(prev) => prev.presentations.clone(),
+            None => {
+                #[cfg(test)]
+                self.target_refreshes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.presentations.observe(&snapshot)?
+            }
+        };
+        let service_events = match (
+            self.service_events,
+            previous.and_then(|prev| prev.service_events.as_ref()),
+        ) {
+            (Some(_), Some(prev)) if prev.is_reusable(&snapshot) => Some(prev.clone()),
+            (Some(source), _) => {
+                #[cfg(test)]
+                self.target_refreshes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some(source.observe(&snapshot)?)
+            }
+            (None, _) => None,
+        };
         Ok(HealthObservation {
             snapshot,
             evaluated_at: now,
@@ -508,6 +688,7 @@ impl HealthSources {
 }
 
 /// Spawn's declarations as one health observation read them.
+#[derive(Clone)]
 struct SpawnRead {
     fact: OrientFact,
     /// Foundations the read could not include; see [`rest`] for what it can
@@ -525,9 +706,14 @@ fn spawn_read(
     let read = || -> Result<SpawnRead> {
         let collection = snapshot.attached(source.rank9)?;
         let (view, unread) = crate::storage::attached_facts_read(&collection)?.into_parts();
+        let unread_count = unread.len();
         Ok(SpawnRead {
-            fact: OrientFact { collection, view },
-            unread: unread.len(),
+            fact: OrientFact {
+                collection,
+                view,
+                has_unread: unread_count > 0,
+            },
+            unread: unread_count,
         })
     };
     read().map_err(|error| format!("{error:#}"))
@@ -1610,6 +1796,7 @@ pub(super) struct HealthObservation {
     pub(super) notes: Vec<String>,
 }
 
+#[derive(Clone)]
 pub(super) struct HealthReport {
     pub(super) text: String,
     pub(super) attention: AttentionView,
@@ -1710,7 +1897,7 @@ impl HealthObservation {
         .await
     }
 
-    fn is_current(&self, snapshot: &FacultySnapshot) -> bool {
+    fn non_receipt_inputs_current(&self, snapshot: &FacultySnapshot) -> bool {
         self.facts.is_current(snapshot)
             && self.latest_collection.is_current(snapshot)
             && self.relations.is_current(snapshot)
@@ -1718,11 +1905,14 @@ impl HealthObservation {
                 .spawn
                 .as_ref()
                 .map_or(true, |spawn| spawn.fact.is_current(snapshot))
-            && self.presentations.is_current(snapshot)
             && self
                 .service_events
                 .as_ref()
                 .is_none_or(|source| source.is_current(snapshot))
+    }
+
+    fn is_current(&self, snapshot: &FacultySnapshot) -> bool {
+        self.non_receipt_inputs_current(snapshot) && self.presentations.is_current(snapshot)
     }
 
     /// The complete dashboard, for `show`.
@@ -6743,5 +6933,102 @@ mod tests {
             .unwrap();
         assert!(matches!(news, News::Report { .. }));
         assert_eq!(f.sources.attention_renders, 2);
+    }
+
+    #[test]
+    fn presentations_only_change_reuses_non_receipt_targets_and_cached_attention() {
+        let mut f = Fixture::new();
+        let node_key = NodeKey::Legacy(f.signer.clone());
+        let mut recorder = Recorder::new(f.signer.verifying_key());
+        // Record an older report that will later count as stale, then a fresh one.
+        let older = recorder.record(at(0.0), []).unwrap();
+        let older_id = older.root().expect("report root");
+        f.publish(older);
+        f.publish(recorder.record(at(100.0), []).unwrap());
+
+        let persona_id = *genid();
+        let persona = format!("{persona_id:x}");
+        let mut out_buf = Vec::<String>::new();
+        let mut sink = |part| match part {
+            crate::out::Part::Text { text } => {
+                out_buf.push(text);
+                Ok(())
+            }
+            _ => Ok(()),
+        };
+        let mut output = Out::new(&mut sink);
+
+        // 1. Initial poll at t=110s observes all 5 targets (facts, latest, relations,
+        // spawn, presentations) and renders attention once -> Quiet.
+        let (news, next) = f
+            .sources
+            .prepare_at(&mut f.store, &node_key, &persona, at(110.0), &mut output)
+            .unwrap();
+        assert!(matches!(news, News::Quiet));
+        assert_eq!(next, Some(at(160.0)));
+        let initial_targets = f
+            .sources
+            .target_refreshes
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(initial_targets, 5);
+        assert_eq!(f.sources.report_renders, 1);
+
+        // 2. An unrelated Presented receipt (e.g. a sibling's message delivery)
+        // refreshes ONLY the presentations target (+1) and skips re-rendering
+        // health/news paths completely (report_renders stays 1).
+        let unrelated_receipt = entity! {
+            metadata::tag: &KIND_PRESENTED,
+            presentation::persona: *genid(),
+            presentation::event: *genid(),
+        };
+        f.store
+            .commit(f.sources.presentations.source, &f.signer, unrelated_receipt)
+            .unwrap();
+        f.maintain();
+
+        let (news, next) = f
+            .sources
+            .prepare_at(&mut f.store, &node_key, &persona, at(115.0), &mut output)
+            .unwrap();
+        assert!(matches!(news, News::Quiet));
+        assert_eq!(next, Some(at(160.0)));
+        assert_eq!(
+            f.sources
+                .target_refreshes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            initial_targets + 1
+        );
+        assert_eq!(f.sources.report_renders, 1);
+
+        // 3. A Presented receipt showing `persona` was previously told the older
+        // report was stale MUST still fire HEALTH_FRESH_AGAIN on the cached fresh
+        // report, re-rendering once at t=120s so the emitted age ("20s ago") is exact.
+        let stale_receipt = entity! {
+            metadata::tag: &KIND_PRESENTED,
+            presentation::persona: persona_id,
+            presentation::event: older_id,
+        };
+        f.store
+            .commit(f.sources.presentations.source, &f.signer, stale_receipt)
+            .unwrap();
+        f.maintain();
+
+        let (news, _) = f
+            .sources
+            .prepare_at(&mut f.store, &node_key, &persona, at(120.0), &mut output)
+            .unwrap();
+        let text = match news {
+            News::Report { text, .. } => text,
+            News::Quiet => panic!("expected fresh-again recovery from new stale receipt"),
+        };
+        assert!(text.contains("report fresh again"), "{text}");
+        assert!(text.contains("20s ago"), "{text}");
+        assert_eq!(
+            f.sources
+                .target_refreshes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            initial_targets + 2
+        );
+        assert_eq!(f.sources.report_renders, 2);
     }
 }
