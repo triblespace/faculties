@@ -2,18 +2,20 @@
 # Habit predicate: exit 0 (due) when a provider's weekly quota is under pace.
 #
 #   quota-pace --due --provider claude [--margin 5] [--cache-secs 900]
+#              [--erlkonig-bin PATH] [--data-dir PATH] [--url URL] [--workspace NAME]
 #
-# Reads `quota show --json` (the latest recorded readings in the pile). Due when
-# some fresh weekly reading for the provider has used% more than --margin points
-# below elapsed%, and no fresh reading for it is nearly exhausted (>= 90% used,
-# e.g. the 5-hour window), since then more work cannot start anyway. A stale,
+# Reads `erlkonig call quota_show --json '{"json":true}' --output json` through
+# the local Erlkonig owner (zero separate pile opens). Due when some fresh
+# weekly reading for the provider has used% more than --margin points below
+# elapsed%, and no fresh reading for it is nearly exhausted (>= 90% used, e.g.
+# the 5-hour window), since then more work cannot start anyway. A stale,
 # missing or unreadable reading is never due: no nudge from unknown utilization.
 # A reading whose window has reset since it was observed says nothing about the
 # new window and is ignored. The answer is cached per provider for --cache-secs,
-# because one read costs seconds and habit conditions are evaluated often, but
-# never past the moment a reading it rests on goes stale or its window resets.
+# because habit conditions are evaluated often, but never past the moment a
+# reading it rests on goes stale or its window resets.
 # Prints one line saying why.
-import json, os, shutil, subprocess, sys, time
+import json, os, platform, shutil, subprocess, sys, time
 
 def arg(name, default):
     if name in sys.argv:
@@ -22,11 +24,35 @@ def arg(name, default):
             return sys.argv[i + 1]
     return default
 
+def default_erlkonig_bin():
+    env = os.environ.get("ERLKONIG_BIN")
+    if env:
+        return env
+    found = shutil.which("erlkonig")
+    if found:
+        return found
+    mac_app = "/Applications/Erlkonig.app/Contents/MacOS/erlkonig"
+    if platform.system() == "Darwin" and os.access(mac_app, os.X_OK):
+        return mac_app
+    return os.path.expanduser("~/.local/bin/erlkonig")
+
+def default_data_dir():
+    env = os.environ.get("ERLKONIG_DATA_DIR")
+    if env:
+        return env
+    if platform.system() == "Darwin":
+        return os.path.expanduser("~/Library/Application Support/Erlkonig")
+    return os.path.expanduser("~/.local/share/erlkonig")
+
 provider = arg("--provider", None)
 if not provider:
     print("quota-pace: --provider is required"); sys.exit(2)
 margin = float(arg("--margin", "5"))
 cache_secs = int(arg("--cache-secs", "900"))
+erlkonig_bin = arg("--erlkonig-bin", default_erlkonig_bin())
+data_dir = arg("--data-dir", default_data_dir())
+owner_url = arg("--url", os.environ.get("ERLKONIG_URL", "http://127.0.0.1:41773/"))
+workspace = arg("--workspace", os.environ.get("ERLKONIG_WORKSPACE", "private"))
 WEEK = 604800
 
 cache_dir = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "quota-pace")
@@ -41,22 +67,45 @@ try:
 except Exception:
     pass
 
+def parse_quota_view(stdout):
+    envelope = json.loads(stdout)
+    if not isinstance(envelope, dict):
+        raise ValueError("MCP envelope is not an object")
+    if envelope.get("isError"):
+        raise ValueError("quota_show returned isError=true")
+    for item in envelope.get("content") or []:
+        if not isinstance(item, dict) or item.get("type") != "text":
+            continue
+        text = (item.get("text") or "").strip()
+        if text.startswith("{"):
+            view = json.loads(text)
+            if isinstance(view, dict):
+                return view
+    raise ValueError("quota_show returned no JSON payload")
+
 def decide():
     """Return (due, why, until): until is when this verdict stops being valid."""
-    quota = shutil.which("quota") or os.path.expanduser("~/.local/bin/quota")
-    if not os.access(quota, os.X_OK):
-        return False, "no quota command on this host", None
+    if not os.access(erlkonig_bin, os.X_OK):
+        return False, "no erlkonig executable on this host", None
+    cmd = [
+        erlkonig_bin, "call", "quota_show",
+        "--data-dir", data_dir,
+        "--url", owner_url,
+        "--workspace", workspace,
+        "--json", '{"json":true}',
+        "--output", "json",
+    ]
     try:
-        out = subprocess.run([quota, "show", "--json"], capture_output=True, text=True,
-                             timeout=180, stdin=subprocess.DEVNULL)
+        out = subprocess.run(cmd, capture_output=True, text=True,
+                             timeout=60, stdin=subprocess.DEVNULL)
     except Exception as e:
-        return False, "quota show failed: %s" % e, None
+        return False, "quota_show failed: %s" % e, None
     if out.returncode != 0:
-        return False, "quota show exited %d" % out.returncode, None
+        return False, "quota_show exited %d" % out.returncode, None
     try:
-        view = json.loads(out.stdout)
-    except ValueError:
-        return False, "quota show printed no JSON", None
+        view = parse_quota_view(out.stdout)
+    except ValueError as e:
+        return False, "quota_show invalid output: %s" % e, None
     stale_after = int(view.get("stale_after_secs", 21600))
     fresh = [g for g in view.get("groups", [])
              if g.get("provider") == provider and not g.get("stale")
