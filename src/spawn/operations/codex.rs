@@ -58,12 +58,13 @@ impl Spawn {
             let mut pending: Option<Pending> = None;
             let mut written_at = 0;
             rpc::write(out, &rpc::initialize())?;
+            let mut despawn_watch = crate::storage::ScopeWatch::default();
             let mut round = 0;
             loop {
                 if stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::SeqCst)) {
                     return Ok(FeedEnd::Stopped);
                 }
-                match self.despawned_since(&request.name, started) {
+                match self.despawned_since_watched(&request.name, started, &mut despawn_watch) {
                     Ok(Some(_)) => return Ok(FeedEnd::Despawned),
                     Ok(None) => {}
                     Err(error) => eprintln!(

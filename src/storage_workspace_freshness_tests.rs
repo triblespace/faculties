@@ -312,13 +312,26 @@ fn scope_watch_reuses_unchanged_and_invalidates_on_record_signer_or_clear() {
             let s0 = store.snapshot()?;
             assert!(!watch.is_unchanged(&s0, key));
 
-            watch.record(s0.clone(), key, [col.handle()]);
+            let observed0 =
+                triblespace::core::collection::observed_store::ObservedStore::new(s0.clone());
+            let _ = observed0.collection(col)?;
+            watch.record_dependencies(s0.clone(), key, observed0.dependencies());
             let s1 = store.snapshot()?;
             assert!(watch.is_unchanged(&s1, key));
             assert_eq!(watch.hits, 1);
             // Wrong signer misses without incrementing hits.
             assert!(!watch.is_unchanged(&s1, other));
             assert_eq!(watch.hits, 1);
+
+            // An unrelated blob written elsewhere in the pile must NOT invalidate.
+            store.put::<triblespace::core::blob::encodings::UnknownBlob, _>(
+                triblespace::core::blob::Blob::new(anybytes::Bytes::from_source(
+                    b"unrelated-scope-watch-blob".to_vec(),
+                )),
+            )?;
+            let s_unrelated = store.snapshot()?;
+            assert!(watch.is_unchanged(&s_unrelated, key));
+            assert_eq!(watch.hits, 2);
 
             // Committing to the watched collection invalidates the watch.
             store.commit(
@@ -330,10 +343,13 @@ fn scope_watch_reuses_unchanged_and_invalidates_on_record_signer_or_clear() {
             assert!(!watch.is_unchanged(&s2, key));
 
             // Re-anchoring restores hits; clear() forces a miss.
-            watch.record(s2, key, [col.handle()]);
+            let observed2 =
+                triblespace::core::collection::observed_store::ObservedStore::new(s2.clone());
+            let _ = observed2.collection(col)?;
+            watch.record_dependencies(s2, key, observed2.dependencies());
             let s3 = store.snapshot()?;
             assert!(watch.is_unchanged(&s3, key));
-            assert_eq!(watch.hits, 2);
+            assert_eq!(watch.hits, 3);
             watch.clear();
             assert!(!watch.is_unchanged(&s3, key));
             Ok(())

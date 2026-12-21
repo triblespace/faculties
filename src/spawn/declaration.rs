@@ -625,6 +625,12 @@ pub struct Placed {
     pub archive: Option<CollectionHandle>,
     /// Every declared zooid, by id.
     pub zooids: Vec<DeclaredZooid>,
+    /// Non-model zooids placed here whose standing declaration is already
+    /// settled by past runs in this Spawn observation (realised since last
+    /// rest, no pending occurrence, every recorded run ended, latest run not
+    /// `lost`, and no next context due). Kept on [`Placed`] rather than inside
+    /// [`Placement`] so a run never alters the declarative placement record.
+    settled: BTreeSet<Id>,
 }
 
 impl Placed {
@@ -636,6 +642,12 @@ impl Placed {
                 Standing::Here(placement) => Some(placement),
                 Standing::Nothing { .. } => None,
             })
+    }
+
+    /// Whether `zooid`'s standing placement here is already settled by past
+    /// runs and needs no hosted `realise` probe on this pass.
+    pub fn is_settled(&self, zooid: Id) -> bool {
+        self.settled.contains(&zooid)
     }
 }
 
@@ -726,89 +738,183 @@ fn placed_here<R: BlobStoreGet + ?Sized>(
     })
 }
 
+fn is_settled_in<R: BlobStoreGet + ?Sized>(
+    facts: &FactArchive,
+    reader: &R,
+    zooid: Id,
+    declaration: Id,
+    host: HostKey,
+) -> bool {
+    let lineage = since_rest(facts, declaration);
+    let realised = find!(
+        (run: Id, realised: Id),
+        pattern!(facts, [{ ?run @
+            metadata::tag: KIND_RUN,
+            attrs::of: zooid,
+            attrs::realises: ?realised,
+        }])
+    )
+    .any(|(_, realised)| lineage.contains(&realised));
+    if !realised {
+        return false;
+    }
+    let briefs: Vec<super::TextHandle> = find!(
+        brief: super::TextHandle,
+        pattern!(facts, [{ zooid @ metadata::tag: KIND_SPAWN, attrs::brief: ?brief }])
+    )
+    .collect();
+    let [brief] = briefs.as_slice() else {
+        return false;
+    };
+    let Ok(view) = super::operations::spawn_view(facts, reader, zooid, *brief) else {
+        return false;
+    };
+    let Some(previous) = view.runs.last() else {
+        return false;
+    };
+    if !view.runs.iter().all(|run| run.ended()) {
+        return false;
+    }
+    if previous.result.iter().any(|res| res == "lost") {
+        return false;
+    }
+    if previous.parent_owned
+        && super::operations::next_context_due(&view, previous.id, host).is_ok()
+    {
+        return false;
+    }
+    true
+}
+
+/// [`placed`], returning the observed snapshot, host identity, and exact
+/// `StoreDependencies` (collections, proofs, locators, and every blob read or
+/// missed across Spawn and Archive) for change-guarded callers.
+pub fn placed_observed(
+    storage: &Storage,
+    host: HostKey,
+) -> Result<(
+    Placed,
+    crate::storage::FacultySnapshot,
+    crate::storage::Host,
+    triblespace::core::repo::StoreDependencies,
+)> {
+    use triblespace::core::collection::observed_store::ObservedStore;
+    let ((spawn, mut zooids, ended, settled), sampled_spawn, host_id, mut deps) =
+        super::operations::observe_scope_watched(
+            storage,
+            DEFAULT_SCOPE_ID,
+            "Spawn",
+            |facts, reader, spawn| {
+                let declared: BTreeSet<Id> = find!(
+                    zooid: Id,
+                    pattern!(facts, [{ _?declaration @
+                        metadata::tag: KIND_DECLARATION,
+                        attrs::zooid: ?zooid,
+                    }])
+                )
+                .collect();
+                let mut settled = BTreeSet::new();
+                let zooids = declared
+                    .into_iter()
+                    .map(|zooid| {
+                        let heads = declared_view(facts, reader, zooid).heads;
+                        let standing = match placed_here(facts, reader, &heads, zooid, host) {
+                            Ok(placement) => {
+                                if placement.pending.is_none()
+                                    && placement.pending_refusal.is_none()
+                                    && placement.model_spec.is_none()
+                                    && is_settled_in(
+                                        facts,
+                                        reader,
+                                        zooid,
+                                        placement.declaration,
+                                        host,
+                                    )
+                                {
+                                    settled.insert(zooid);
+                                }
+                                Standing::Here(placement)
+                            }
+                            Err(why) => Standing::Nothing {
+                                reason: format!("{why:#}"),
+                            },
+                        };
+                        DeclaredZooid {
+                            zooid,
+                            names: stored_names(facts, reader, zooid).0,
+                            heads,
+                            standing,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let ended: std::collections::BTreeMap<Id, Vec<Id>> = zooids
+                    .iter()
+                    .map(|zooid: &DeclaredZooid| {
+                        (
+                            zooid.zooid,
+                            super::operations::predecessor_ends(facts, zooid.zooid),
+                        )
+                    })
+                    .collect();
+                Ok((spawn, zooids, ended, settled))
+            },
+        )?;
+    let mut archive = None;
+    if zooids
+        .iter()
+        .any(|zooid| matches!(zooid.standing, Standing::Here(_)))
+    {
+        let (archive_handle, _sampled_archive, _archive_host, archive_deps) =
+            super::operations::observe_scope_watched(
+                storage,
+                crate::schemas::blockdag::DEFAULT_SCOPE_ID,
+                "Archive",
+                |facts, _, archive| {
+                    for zooid in &mut zooids {
+                        let Standing::Here(placement) = &mut zooid.standing else {
+                            continue;
+                        };
+                        let ended = ended.get(&zooid.zooid).map(Vec::as_slice).unwrap_or(&[]);
+                        match super::continuation::zooid_tail_past(facts, &placement.name, ended) {
+                            Ok(tip) => placement.tip = tip,
+                            Err(why) => {
+                                zooid.standing = Standing::Nothing {
+                                    reason: format!("{why:#}"),
+                                }
+                            }
+                        }
+                    }
+                    Ok(archive)
+                },
+            )?;
+        archive = Some(archive_handle);
+        deps.records.union(archive_deps.records);
+        deps.blobs.union(archive_deps.blobs);
+        deps.locators.union(archive_deps.locators);
+        deps.capability_proofs |= archive_deps.capability_proofs;
+        deps.all_records |= archive_deps.all_records;
+        deps.all_blobs |= archive_deps.all_blobs;
+    }
+    Ok((
+        Placed {
+            spawn,
+            archive,
+            zooids,
+            settled,
+        },
+        sampled_spawn,
+        host_id,
+        deps,
+    ))
+}
+
 /// What `host` should consider, read from the Spawn and Archive collections
 /// `storage` is scoped to: every declared zooid, with a placement where its
 /// one head names this host and its history has one end or none. Writes no
 /// fact. The Archive is read only when some zooid is placed here, and after
 /// the declarations: both are observations, not one snapshot.
 pub fn placed(storage: &Storage, host: HostKey) -> Result<Placed> {
-    let (spawn, mut zooids, ended) = observe_scope(
-        storage,
-        DEFAULT_SCOPE_ID,
-        "Spawn",
-        |facts, reader, spawn| {
-            let declared: BTreeSet<Id> = find!(
-                zooid: Id,
-                pattern!(facts, [{ _?declaration @
-                    metadata::tag: KIND_DECLARATION,
-                    attrs::zooid: ?zooid,
-                }])
-            )
-            .collect();
-            let zooids = declared
-                .into_iter()
-                .map(|zooid| {
-                    let heads = declared_view(facts, reader, zooid).heads;
-                    let standing = match placed_here(facts, reader, &heads, zooid, host) {
-                        Ok(placement) => Standing::Here(placement),
-                        Err(why) => Standing::Nothing {
-                            reason: format!("{why:#}"),
-                        },
-                    };
-                    DeclaredZooid {
-                        zooid,
-                        names: stored_names(facts, reader, zooid).0,
-                        heads,
-                        standing,
-                    }
-                })
-                .collect::<Vec<_>>();
-            // Where each one's next contexts began: behind its own history.
-            let ended: std::collections::BTreeMap<Id, Vec<Id>> = zooids
-                .iter()
-                .map(|zooid: &DeclaredZooid| {
-                    (
-                        zooid.zooid,
-                        super::operations::predecessor_ends(facts, zooid.zooid),
-                    )
-                })
-                .collect();
-            Ok((spawn, zooids, ended))
-        },
-    )?;
-    let mut archive = None;
-    if zooids
-        .iter()
-        .any(|zooid| matches!(zooid.standing, Standing::Here(_)))
-    {
-        archive = Some(observe_scope(
-            storage,
-            crate::schemas::blockdag::DEFAULT_SCOPE_ID,
-            "Archive",
-            |facts, _, archive| {
-                for zooid in &mut zooids {
-                    let Standing::Here(placement) = &mut zooid.standing else {
-                        continue;
-                    };
-                    let ended = ended.get(&zooid.zooid).map(Vec::as_slice).unwrap_or(&[]);
-                    match super::continuation::zooid_tail_past(facts, &placement.name, ended) {
-                        Ok(tip) => placement.tip = tip,
-                        Err(why) => {
-                            zooid.standing = Standing::Nothing {
-                                reason: format!("{why:#}"),
-                            }
-                        }
-                    }
-                }
-                Ok(archive)
-            },
-        )?);
-    }
-    Ok(Placed {
-        spawn,
-        archive,
-        zooids,
-    })
+    placed_observed(storage, host).map(|(placed, _, _, _)| placed)
 }
 
 /// Where [`Spawn::declare`] places the zooid.
@@ -1344,6 +1450,19 @@ impl Spawn {
     /// [`placed`], in this Spawn's own storage.
     pub fn placed(&self, host: HostKey) -> Result<Placed> {
         placed(self.storage(), host)
+    }
+
+    /// [`placed_observed`], in this Spawn's own storage.
+    pub fn placed_observed(
+        &self,
+        host: HostKey,
+    ) -> Result<(
+        Placed,
+        crate::storage::FacultySnapshot,
+        crate::storage::Host,
+        triblespace::core::repo::StoreDependencies,
+    )> {
+        placed_observed(self.storage(), host)
     }
 }
 
@@ -3020,6 +3139,114 @@ mod tests {
             PlaceWish::one_of(false, Some(&key), false, false),
             Ok(PlaceWish::At(Place::Host(host))) if host == f.host
         ));
+    }
+
+    #[test]
+    fn placement_settled_distinguishes_finished_from_unended_parent_stopped_lost_and_pending() {
+        let f = fixture();
+        let (zooid, name) = f.zooid("Historical finished task.");
+        let declared = f.spawn.declare(&request(&name, PlaceWish::Here)).unwrap();
+        let is_settled = || f.spawn.placed(f.host).unwrap().is_settled(zooid);
+        // 1. Fresh declaration with no run is not settled.
+        assert!(!is_settled(), "unrealised declaration must not be settled");
+
+        // 2. Unended run realising it is not settled.
+        let run1 = id_hex!("a1000000000000000000000000000001");
+        let start1: crate::spawn::IntervalValue = (
+            hifitime::Epoch::from_unix_seconds(1_700_000_000.0),
+            hifitime::Epoch::from_unix_seconds(1_700_000_000.0),
+        )
+            .try_to_inline()
+            .unwrap();
+        let end1: crate::spawn::IntervalValue = (
+            hifitime::Epoch::from_unix_seconds(1_700_000_300.0),
+            hifitime::Epoch::from_unix_seconds(1_700_000_300.0),
+        )
+            .try_to_inline()
+            .unwrap();
+        let mut start_frag = Fragment::empty();
+        start_frag += entity! { ExclusiveId::force_ref(&run1) @
+            metadata::tag: KIND_RUN,
+            attrs::of: zooid,
+            attrs::realises: declared.declaration,
+            attrs::host: f.host,
+            metadata::tag: crate::schemas::spawn::TAG_PARENT_OWNED_RUN,
+            metadata::started_at: start1,
+        };
+        f.spawn.publish(start_frag).unwrap();
+        assert!(!is_settled(), "unended run must not be settled");
+
+        // 3. Clean normal exit (not parent_stopped, not lost, not limit) IS settled.
+        let mut end_frag = Fragment::empty();
+        end_frag += entity! { ExclusiveId::force_ref(&run1) @
+            metadata::finished_at: end1,
+            attrs::exit_code: 0u64,
+        };
+        f.spawn.publish(end_frag).unwrap();
+        assert!(is_settled(), "cleanly ended run must be settled");
+
+        // 4. Submitting a pending occurrence makes it NOT settled.
+        f.spawn
+            .submit(
+                zooid,
+                &declared,
+                &crate::spawn::OccurrenceWish {
+                    slot: "slot/1".to_owned(),
+                    workdir: None,
+                    reason: None,
+                },
+                None,
+            )
+            .unwrap();
+        assert!(!is_settled(), "pending occurrence must not be settled");
+
+        // 5. A parent_stopped run (host shutdown) is NOT settled because next_context_due is Ok.
+        let (zooid_ps, name_ps) = f.zooid("Host-stopped standing zooid.");
+        let decl_ps = f
+            .spawn
+            .declare(&request(&name_ps, PlaceWish::Here))
+            .unwrap();
+        let run_ps = id_hex!("a2000000000000000000000000000002");
+        let mut ps_frag = Fragment::empty();
+        ps_frag += entity! { ExclusiveId::force_ref(&run_ps) @
+            metadata::tag: KIND_RUN,
+            attrs::of: zooid_ps,
+            attrs::realises: decl_ps.declaration,
+            attrs::host: f.host,
+            metadata::tag: crate::schemas::spawn::TAG_PARENT_OWNED_RUN,
+            metadata::tag: crate::schemas::spawn::TAG_PARENT_STOPPED_RUN,
+            metadata::started_at: start1,
+            metadata::finished_at: end1,
+            attrs::exit_code: 0u64,
+        };
+        f.spawn.publish(ps_frag).unwrap();
+        let ps_settled = f.spawn.placed(f.host).unwrap().is_settled(zooid_ps);
+        assert!(
+            !ps_settled,
+            "parent_stopped run due for next context must not be settled"
+        );
+
+        // 6. A lost run is NOT settled (must still trigger lost-run recovery/reporting).
+        let (zooid_lost, name_lost) = f.zooid("Lost run zooid.");
+        let decl_lost = f
+            .spawn
+            .declare(&request(&name_lost, PlaceWish::Here))
+            .unwrap();
+        let run_lost = id_hex!("a3000000000000000000000000000003");
+        let mut lost_frag = Fragment::empty();
+        lost_frag += entity! { ExclusiveId::force_ref(&run_lost) @
+            metadata::tag: KIND_RUN,
+            attrs::of: zooid_lost,
+            attrs::realises: decl_lost.declaration,
+            attrs::host: f.host,
+            metadata::tag: crate::schemas::spawn::TAG_PARENT_OWNED_RUN,
+            metadata::started_at: start1,
+            metadata::finished_at: end1,
+            attrs::result: "lost",
+        };
+        f.spawn.publish(lost_frag).unwrap();
+        let lost_settled = f.spawn.placed(f.host).unwrap().is_settled(zooid_lost);
+        assert!(!lost_settled, "lost run must not be settled");
     }
 }
 

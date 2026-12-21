@@ -7087,34 +7087,38 @@ impl Spawn {
         }
     }
 
-    /// Fast path for `feed_held`'s 1-second despawn check: skips `maintain_attached`,
-    /// `acquire_facts`, and `show` when `Spawn` records, proofs, and blobs are
-    /// unchanged since the last `Ok(None)` observation.
-    fn despawned_since_watched(
+    /// Fast path for `feed_held` and `feed_claimed_codex`'s 1-second despawn
+    /// check: skips `maintain_attached`, `acquire_facts`, and `show` when the
+    /// exact `Spawn` records, proofs, and blobs observed by the last `Ok(None)`
+    /// check are unchanged (even while unrelated blobs land in the pile).
+    pub(super) fn despawned_since_watched(
         &self,
         name: &str,
         since: hifitime::Epoch,
         watch: &mut crate::storage::ScopeWatch,
     ) -> Result<Option<Id>> {
-        let fast = self.storage.with_store(|pile, signer, runtime| {
-            let key = signer.verifying_key();
-            let sampled = pile.snapshot()?;
-            if watch.is_unchanged(&sampled, key) {
-                return Ok(None);
-            }
-            watch.clear();
-            let spawn_root = self
-                .storage
-                .open_collection_read(pile, crate::schemas::spawn::DEFAULT_SCOPE_ID, key, runtime)?
-                .handle();
-            Ok(Some((sampled, key, spawn_root)))
+        let unchanged = self.storage.with_authored(|authored, _| {
+            let host = authored.key().id().host();
+            let sampled = authored.store().snapshot()?;
+            Ok(watch.is_unchanged(&sampled, host))
         })?;
-        let Some((sampled_before, key, spawn_root)) = fast else {
+        if unchanged {
             return Ok(None);
-        };
-        let found = self.despawned_since(name, since)?;
+        }
+        watch.clear();
+        let (found, sampled, host, deps) = observe_scope_watched(
+            &self.storage,
+            DEFAULT_SCOPE_ID,
+            "Spawn",
+            |facts, reader, _| {
+                Ok(show_in(facts, reader, name)?
+                    .declared
+                    .despawned_since(since)
+                    .map(|head| head.id))
+            },
+        )?;
         if found.is_none() {
-            watch.record(sampled_before, key, [spawn_root]);
+            watch.record_dependencies(sampled, host, deps);
         }
         Ok(found)
     }
@@ -8148,6 +8152,43 @@ pub(super) fn observe_scope<T>(
     })
 }
 
+pub(super) fn observe_scope_watched<T>(
+    storage: &Storage,
+    scope: Id,
+    label: &str,
+    read: impl FnOnce(
+        &FactArchive,
+        &AcquiringReader<
+            triblespace::core::collection::observed_store::ObservedStore<FacultySnapshot>,
+        >,
+        CollectionHandle,
+    ) -> Result<T>,
+) -> Result<(
+    T,
+    FacultySnapshot,
+    crate::storage::Host,
+    triblespace::core::repo::StoreDependencies,
+)> {
+    use triblespace::core::collection::observed_store::ObservedStore;
+    storage.with_authored(|authored, runtime| {
+        let node = authored.key().id();
+        let host = node.host();
+        let source = storage.open_collection_read_as(authored.store(), scope, &node, runtime)?;
+        let (succinct, rank9) = crate::storage::attach_fact_indexes(authored.store(), source)?;
+        authored
+            .maintain_attached(succinct, runtime)
+            .and_then(|()| authored.maintain_attached(rank9, runtime))
+            .with_context(|| format!("maintain {label} fact collection"))?;
+        let sampled = authored.store().snapshot()?;
+        let observed = ObservedStore::new(sampled.clone());
+        let reader = AcquiringReader::new(observed.clone(), Arc::clone(runtime));
+        let facts = crate::storage::acquire_facts(&reader, rank9)
+            .with_context(|| format!("read {label} Rank9 collection"))?;
+        let value = read(&facts, &reader, source.handle())?;
+        Ok((value, sampled, host, observed.dependencies()))
+    })
+}
+
 pub(super) fn scope_facts(
     writer: &mut crate::storage::Authored<'_>,
     runtime: &Arc<tokio::runtime::Runtime>,
@@ -8234,7 +8275,7 @@ pub(super) fn spawns_in<R: BlobStoreGet + ?Sized>(
     Ok(spawns)
 }
 
-fn spawn_view<R: BlobStoreGet + ?Sized>(
+pub(super) fn spawn_view<R: BlobStoreGet + ?Sized>(
     facts: &FactArchive,
     reader: &R,
     spawn: Id,

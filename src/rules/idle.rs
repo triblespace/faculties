@@ -306,46 +306,43 @@ impl Observer {
             }
             self.watch.clear();
             self.watched_at = None;
+            let observed =
+                triblespace::core::collection::observed_store::ObservedStore::new(sampled.clone());
             let root = storage.open_collection_read_as(writer.store(), RULES, &node, runtime)?;
             // A missing foundation could contain a superseding reading or
             // activity. Never infer absence from the resident subset.
-            let reader = AcquiringReader::new(sampled.clone(), runtime.clone());
+            let reader = AcquiringReader::new(observed.clone(), runtime.clone());
             let selected = reader.collection_acquiring(root)?;
             let frame = selected.cover().clone();
             let same = self.seen.as_ref().filter(|(old, _)| *old == frame);
             if matches!(same, Some((_, None))) {
-                self.watch.record(sampled, key, [root.handle()]);
+                self.watch
+                    .record_dependencies(sampled, key, observed.dependencies());
                 self.watched_at = Some(now_ns);
                 return Ok(None);
             }
-            let mut frame_for =
-                |scope| -> Result<(triblespace::core::collection::CollectionHandle, Frame)> {
-                    let col =
-                        storage.open_collection_read_as(writer.store(), scope, &node, runtime)?;
-                    Ok((
-                        col.handle(),
-                        reader.collection_acquiring(col)?.cover().clone(),
-                    ))
-                };
+            let mut frame_for = |scope| -> Result<Frame> {
+                let col = storage.open_collection_read_as(writer.store(), scope, &node, runtime)?;
+                Ok(reader.collection_acquiring(col)?.cover().clone())
+            };
             let mut goals = None;
             if let Some((_, Some(old))) = same {
-                let (goals_handle, current) = frame_for(GOALS)?;
+                let current = frame_for(GOALS)?;
                 if *old == current && self.recheck_at.is_none_or(|at| now_ns < at) {
                     match &self.spawn_frame {
                         None => {
                             self.watch
-                                .record(sampled, key, [root.handle(), goals_handle]);
+                                .record_dependencies(sampled, key, observed.dependencies());
                             self.watched_at = Some(now_ns);
                             return Ok(None);
                         }
                         Some(previous) => {
-                            let (spawn_handle, cur_spawn) =
-                                frame_for(crate::schemas::spawn::DEFAULT_SCOPE_ID)?;
+                            let cur_spawn = frame_for(crate::schemas::spawn::DEFAULT_SCOPE_ID)?;
                             if &cur_spawn == previous {
-                                self.watch.record(
+                                self.watch.record_dependencies(
                                     sampled,
                                     key,
-                                    [root.handle(), goals_handle, spawn_handle],
+                                    observed.dependencies(),
                                 );
                                 self.watched_at = Some(now_ns);
                                 return Ok(None);
@@ -359,13 +356,14 @@ impl Observer {
             let Some((id, config, at)) = active(&facts)?.filter(|(_, c, _)| c.host == host) else {
                 self.seen = Some((frame, None));
                 self.recheck_at = None;
-                self.watch.record(sampled, key, [root.handle()]);
+                self.watch
+                    .record_dependencies(sampled, key, observed.dependencies());
                 self.watched_at = Some(now_ns);
                 return Ok(None);
             };
             let goals = match goals {
                 Some(frame) => frame,
-                None => frame_for(GOALS)?.1,
+                None => frame_for(GOALS)?,
             };
             let brief_text = match config.recipient {
                 Recipient::Brief { brief, .. } => Some(
@@ -376,7 +374,7 @@ impl Observer {
                 _ => None,
             };
             let placement = if brief_text.is_some() {
-                Some(frame_for(crate::schemas::spawn::DEFAULT_SCOPE_ID)?.1)
+                Some(frame_for(crate::schemas::spawn::DEFAULT_SCOPE_ID)?)
             } else {
                 None
             };

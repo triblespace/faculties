@@ -1011,14 +1011,17 @@ impl Observer {
             }
             self.watch.clear();
             self.watched_at = None;
+            let observed =
+                triblespace::core::collection::observed_store::ObservedStore::new(sampled.clone());
             let rules_root =
                 storage.open_collection_read_as(writer.store(), RULES, &node, runtime)?;
-            let reader = AcquiringReader::new(sampled.clone(), runtime.clone());
+            let reader = AcquiringReader::new(observed.clone(), runtime.clone());
             let selected_rules = reader.collection_acquiring(rules_root)?;
             let rules_frame = selected_rules.cover().clone();
             let same = self.seen.as_ref().filter(|(old, _)| *old == rules_frame);
             if matches!(same, Some((_, None))) {
-                self.watch.record(sampled, key, [rules_root.handle()]);
+                self.watch
+                    .record_dependencies(sampled, key, observed.dependencies());
                 self.watched_at = Some(now_ns);
                 return Ok(None);
             }
@@ -1030,7 +1033,7 @@ impl Observer {
                 let cur_spawn = selected_spawn.cover().clone();
                 if *old_spawn == cur_spawn && self.recheck_at.is_none_or(|at| now_ns < at) {
                     self.watch
-                        .record(sampled, key, [rules_root.handle(), spawn_root.handle()]);
+                        .record_dependencies(sampled, key, observed.dependencies());
                     self.watched_at = Some(now_ns);
                     return Ok(None);
                 }
@@ -1046,7 +1049,8 @@ impl Observer {
             if !env_selected || active.is_empty() {
                 self.seen = Some((rules_frame, None));
                 self.recheck_at = None;
-                self.watch.record(sampled, key, [rules_root.handle()]);
+                self.watch
+                    .record_dependencies(sampled, key, observed.dependencies());
                 self.watched_at = Some(now_ns);
                 return Ok(None);
             }

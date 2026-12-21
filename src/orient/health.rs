@@ -28,6 +28,7 @@ use triblespace_net::telemetry;
 /// `now` stays inside `[evaluated_at, next_change)`.
 struct QuietHealthPoll {
     watermark: FacultySnapshot,
+    dependencies: triblespace::core::repo::StoreDependencies,
     input: String,
     evaluated_at: Epoch,
     next_change: Option<Epoch>,
@@ -348,13 +349,14 @@ impl HealthSources {
             self.quiet_poll = None;
             return Ok((News::Quiet, None));
         }
-        if let Some(quiet) = &self.quiet_poll {
+        if let Some(quiet) = &mut self.quiet_poll {
             let blobs_changed = sampled
-                .changes_since(&quiet.watermark)
+                .changes_for(&quiet.watermark, &quiet.dependencies)
                 .contains(StoreChanges::BLOBS);
             let in_window = now >= quiet.evaluated_at
                 && quiet.next_change.is_none_or(|deadline| now < deadline);
             if !blobs_changed && in_window && quiet.input == input {
+                quiet.watermark = sampled;
                 return Ok((News::Quiet, quiet.next_change));
             }
         }
@@ -369,14 +371,16 @@ impl HealthSources {
             .poll_view
             .as_ref()
             .expect("poll selected a health view");
-        let report = observation.attention();
+        let observed =
+            triblespace::core::collection::observed_store::ObservedStore::new(sampled.clone());
+        let report = observation.attention_with(&observed);
         let next_change = report.next_change;
         // A fresh observer is news only to a reader last told it was stale,
         // which needs the reader: only a report with neither is quiet here.
         let news = if report.attention.is_empty() && report.fresh.is_empty() {
             News::Quiet
         } else {
-            match observation.persona(input) {
+            match observation.persona_with(&observed, input) {
                 Ok(persona) => observation.news(persona, &report),
                 Err(error) if is_payload_pending(&error) || is_persona_not_found(&error) => {
                     News::Quiet
@@ -387,6 +391,7 @@ impl HealthSources {
         if matches!(news, News::Quiet) {
             self.quiet_poll = Some(QuietHealthPoll {
                 watermark: sampled,
+                dependencies: observed.dependencies(),
                 input: input.to_owned(),
                 evaluated_at: now,
                 next_change,
@@ -1728,12 +1733,16 @@ impl HealthObservation {
     /// What can wake someone, for wait, poll and baseline: the attention set
     /// and the next deadline, with empty text.
     pub(super) fn attention(&self) -> HealthReport {
-        let attention = self.render(Detail::Attention);
+        self.attention_with(&self.snapshot)
+    }
+
+    pub(super) fn attention_with<R: BlobStoreGet>(&self, reader: &R) -> HealthReport {
+        let attention = self.render_with(reader, Detail::Attention);
         // Every test that reaches wait, poll or baseline also proves the two
         // renders agree on everything but the text.
         #[cfg(test)]
         {
-            let full = self.render(Detail::Full);
+            let full = self.render_with(&self.snapshot, Detail::Full);
             assert_eq!(attention.attention, full.attention);
             assert_eq!(attention.next_change, full.next_change);
             assert_eq!(attention.fresh, full.fresh);
@@ -1742,6 +1751,10 @@ impl HealthObservation {
     }
 
     fn render(&self, detail: Detail) -> HealthReport {
+        self.render_with(&self.snapshot, detail)
+    }
+
+    fn render_with<R: BlobStoreGet>(&self, reader: &R, detail: Detail) -> HealthReport {
         let stage = match detail {
             Detail::Full => "render dashboard",
             Detail::Attention => "render attention",
@@ -1750,8 +1763,8 @@ impl HealthObservation {
             Ok::<_, std::convert::Infallible>(render_health(
                 self.facts.view(),
                 &self.latest,
-                &self.snapshot,
-                &self.snapshot,
+                reader,
+                reader,
                 self.evaluated_at,
                 self.max_age,
                 detail,
@@ -1762,7 +1775,7 @@ impl HealthObservation {
             service_events::append_report(
                 &mut report,
                 source.view(),
-                &self.snapshot,
+                reader,
                 detail == Detail::Full,
             );
         }
@@ -1773,7 +1786,7 @@ impl HealthObservation {
             &self.latest,
             self.relations.view(),
             spawn.as_ref().map(|(facts, unread)| (facts, *unread)),
-            &self.snapshot,
+            reader,
             self.evaluated_at,
             detail,
         );
@@ -1788,7 +1801,15 @@ impl HealthObservation {
     }
 
     pub(super) fn persona(&self, input: &str) -> Result<Id> {
-        resolve_resident_persona(self.relations.view(), &self.snapshot, input)
+        self.persona_with(&self.snapshot, input)
+    }
+
+    pub(super) fn persona_with<R: BlobStoreList + BlobStoreGet>(
+        &self,
+        reader: &R,
+        input: &str,
+    ) -> Result<Id> {
+        resolve_resident_persona(self.relations.view(), reader, input)
     }
 
     /// What of `report` can wake `persona`, before its receipts are applied:
@@ -6520,8 +6541,8 @@ mod tests {
         assert!(matches!(news, News::Quiet));
         assert_eq!(f.sources.attention_renders, 3);
 
-        // 5. Unrelated blob arrival invalidates once, then re-anchors watermark
-        // so the following tick hits the quiet cache again.
+        // 5. Unrelated blob arrival does NOT invalidate the quiet cache
+        // (exact ObservedStore dependencies ignore unrelated blobs).
         let _ = f
             .store
             .put::<blobencodings::UTF8String, _>("unrelated-blob")
@@ -6531,13 +6552,13 @@ mod tests {
             .prepare_at(&mut f.store, &node_key, &persona_b, at(25.0), &mut output)
             .unwrap();
         assert!(matches!(news, News::Quiet));
-        assert_eq!(f.sources.attention_renders, 4);
+        assert_eq!(f.sources.attention_renders, 3);
         let (news, _) = f
             .sources
             .prepare_at(&mut f.store, &node_key, &persona_b, at(26.0), &mut output)
             .unwrap();
         assert!(matches!(news, News::Quiet));
-        assert_eq!(f.sources.attention_renders, 4);
+        assert_eq!(f.sources.attention_renders, 3);
 
         // 6. Crossing stale_at (60s) re-evaluates to next_change=120s (still Quiet).
         let (news, next) = f
@@ -6546,7 +6567,7 @@ mod tests {
             .unwrap();
         assert!(matches!(news, News::Quiet));
         assert_eq!(next, Some(at(120.0)));
-        assert_eq!(f.sources.attention_renders, 5);
+        assert_eq!(f.sources.attention_renders, 4);
 
         // 7. Crossing stale_news_at (120s) emits News::Report and never caches it.
         let (news, _) = f
@@ -6554,13 +6575,13 @@ mod tests {
             .prepare_at(&mut f.store, &node_key, &persona_b, at(120.0), &mut output)
             .unwrap();
         assert!(matches!(news, News::Report { .. }));
-        assert_eq!(f.sources.attention_renders, 6);
+        assert_eq!(f.sources.attention_renders, 5);
         let (news, _) = f
             .sources
             .prepare_at(&mut f.store, &node_key, &persona_b, at(121.0), &mut output)
             .unwrap();
         assert!(matches!(news, News::Report { .. }));
-        assert_eq!(f.sources.attention_renders, 7);
+        assert_eq!(f.sources.attention_renders, 6);
 
         // 8. A fresh health record invalidates poll_view and returns to Quiet.
         f.publish(recorder.record(at(125.0), []).unwrap());
@@ -6570,13 +6591,13 @@ mod tests {
             .unwrap();
         assert!(matches!(news, News::Quiet));
         assert_eq!(next, Some(at(185.0)));
-        assert_eq!(f.sources.attention_renders, 8);
+        assert_eq!(f.sources.attention_renders, 7);
         let (news, _) = f
             .sources
             .prepare_at(&mut f.store, &node_key, &persona_b, at(140.0), &mut output)
             .unwrap();
         assert!(matches!(news, News::Quiet));
-        assert_eq!(f.sources.attention_renders, 8);
+        assert_eq!(f.sources.attention_renders, 7);
 
         // 9. Warm-Quiet record-only invalidation: publish an alerting condition
         // well before next_change (185s) with no new blobs and verify the warm
@@ -6600,6 +6621,127 @@ mod tests {
             .prepare_at(&mut f.store, &node_key, &persona_b, at(146.0), &mut output)
             .unwrap();
         assert!(matches!(news, News::Report { .. }));
-        assert_eq!(f.sources.attention_renders, 9);
+        assert_eq!(f.sources.attention_renders, 8);
+    }
+
+    #[test]
+    fn quiet_health_poll_invalidates_when_awaited_persona_label_blob_arrives() {
+        let mut f = Fixture::new();
+        let node_key = NodeKey::Legacy(f.signer.clone());
+        let mut recorder = Recorder::new(f.signer.verifying_key());
+        // Record an alerting health condition so resolving the persona produces
+        // News::Report, while an unresolved/pending persona name blob caches Quiet.
+        f.publish(
+            recorder
+                .record(
+                    at(0.0),
+                    [Condition {
+                        component: Component::Host,
+                        collection: None,
+                        peer: None,
+                        state: State::Stalled,
+                        alert: true,
+                    }],
+                )
+                .unwrap(),
+        );
+
+        // Commit a Relations person whose alias blob is NOT yet resident in the store.
+        use triblespace::core::inline::encodings::hash::Handle;
+        let label_blob: Blob<blobencodings::UTF8String> = "late-persona".to_blob();
+        let label_handle = label_blob.get_handle();
+        let person = id_hex!("33333333333333333333333333333333");
+        let prof = id_hex!("44444444444444444444444444444444");
+        let life = id_hex!("55555555555555555555555555555555");
+        let mut rel_facts = Fragment::empty();
+        rel_facts += entity! { ExclusiveId::force_ref(&person) @
+            metadata::tag: crate::schemas::relations::KIND_PERSON_ID,
+        };
+        rel_facts += entity! { ExclusiveId::force_ref(&prof) @
+            metadata::tag: crate::schemas::relations::KIND_PERSON_PROFILE,
+            crate::schemas::relations::profile::of: person,
+            crate::schemas::relations::profile::alias: label_handle,
+        };
+        rel_facts += entity! { ExclusiveId::force_ref(&life) @
+            metadata::tag: crate::schemas::relations::KIND_PERSON_LIFECYCLE,
+            crate::schemas::relations::lifecycle::of: person,
+            crate::schemas::relations::lifecycle::retired: false,
+        };
+        let rel_data: Blob<SimpleArchive> = rel_facts.facts().to_blob();
+        let rel_meta: Blob<SimpleArchive> = TribleSet::new().to_blob();
+        let rel_data_handle = f.store.put(rel_data).unwrap();
+        let rel_meta_handle = f.store.put(rel_meta).unwrap();
+        let rel_commit = CollectionCommit::sign(
+            &f.signer,
+            f.sources.relations.source.handle(),
+            Handle::<SimpleArchive>::to_hash(rel_data_handle),
+            rel_meta_handle,
+        );
+        f.store
+            .insert(triblespace::core::collection::CollectionRecord::Commit(
+                rel_commit,
+            ))
+            .unwrap();
+        f.maintain();
+
+        let mut out_buf = Vec::<String>::new();
+        let mut sink = |part| match part {
+            crate::out::Part::Text { text } => {
+                out_buf.push(text);
+                Ok(())
+            }
+            _ => Ok(()),
+        };
+        let mut output = Out::new(&mut sink);
+
+        // 1. Missing label blob -> pending persona -> caches Quiet, recording the miss.
+        let (news, _) = f
+            .sources
+            .prepare_at(
+                &mut f.store,
+                &node_key,
+                "late-persona",
+                at(5.0),
+                &mut output,
+            )
+            .unwrap();
+        assert!(matches!(news, News::Quiet));
+        assert_eq!(f.sources.attention_renders, 1);
+
+        // 2. Unrelated blob does NOT invalidate.
+        let _ = f
+            .store
+            .put::<blobencodings::UTF8String, _>("still-unrelated")
+            .unwrap();
+        let (news, _) = f
+            .sources
+            .prepare_at(
+                &mut f.store,
+                &node_key,
+                "late-persona",
+                at(6.0),
+                &mut output,
+            )
+            .unwrap();
+        assert!(matches!(news, News::Quiet));
+        assert_eq!(f.sources.attention_renders, 1);
+
+        // 3. Arrival of the exact awaited persona label blob invalidates immediately
+        // and delivers the alerting News::Report.
+        f.store
+            .put::<blobencodings::UTF8String, _>(label_blob)
+            .unwrap();
+        let (news, _) = f
+            .sources
+            .prepare_at(
+                &mut f.store,
+                &node_key,
+                "late-persona",
+                at(7.0),
+                &mut output,
+            )
+            .unwrap();
+        assert!(matches!(news, News::Report { .. }));
+        assert_eq!(f.sources.attention_renders, 2);
     }
 }

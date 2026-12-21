@@ -288,10 +288,12 @@ impl std::fmt::Debug for Storage {
     }
 }
 
-/// Process-local change guard for one or more collection roots on a retained
-/// [`Storage`]. Checks `StoreSnapshot::changes_for` (records + capability
-/// proofs) and `StoreChanges::BLOBS` in microseconds, avoiding repeated cover
-/// selection and Rank9 attachment reads when nothing changed.
+/// Process-local change guard for one or more observed store reads on a
+/// retained [`Storage`]. Checks `StoreSnapshot::changes_for` over the exact
+/// `StoreDependencies` captured by `ObservedStore` (records, exact blob
+/// handles including misses, locators, and capability proofs) in microseconds,
+/// avoiding repeated cover selection and Rank9 attachment reads when nothing
+/// relevant changed -- even while unrelated blobs land elsewhere in the pile.
 #[derive(Default)]
 pub struct ScopeWatch {
     state: Option<(
@@ -304,20 +306,22 @@ pub struct ScopeWatch {
 }
 
 impl ScopeWatch {
-    /// Returns `true` when `snapshot` has zero record, capability-proof, or
-    /// blob changes relative to the last recorded watch state for `host`.
+    /// Returns `true` when `snapshot` has zero changes across the recorded
+    /// `StoreDependencies` relative to the last watched snapshot for `host`.
+    /// Rebases the retained watermark on hit so older snapshots are released.
     pub fn is_unchanged(&mut self, snapshot: &FacultySnapshot, host: impl Into<Host>) -> bool {
-        use triblespace::core::repo::{StoreChanges, StoreSnapshot};
+        use triblespace::core::repo::StoreSnapshot;
         let host = host.into();
-        let Some((prev, deps, prev_host)) = &self.state else {
+        let Some((prev, deps, prev_host)) = &mut self.state else {
             return false;
         };
-        let unchanged = *prev_host == host
-            && snapshot.changes_for(prev, deps).is_empty()
-            && !snapshot.changes_since(prev).contains(StoreChanges::BLOBS);
-        #[cfg(test)]
+        let unchanged = *prev_host == host && snapshot.changes_for(prev, deps).is_empty();
         if unchanged {
-            self.hits += 1;
+            *prev = snapshot.clone();
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
         }
         unchanged
     }
@@ -328,20 +332,17 @@ impl ScopeWatch {
         self.state = None;
     }
 
-    /// Record `snapshot` as clean for `collections` under `host`.
-    pub fn record(
+    /// Record `snapshot` as clean for the exact `dependencies` captured via
+    /// `ObservedStore` under `host`. Always watches capability proofs so a
+    /// late legacy or keyed proof cannot be missed across a cached index read.
+    pub fn record_dependencies(
         &mut self,
         snapshot: FacultySnapshot,
         host: impl Into<Host>,
-        collections: impl IntoIterator<Item = CollectionHandle>,
+        mut dependencies: triblespace::core::repo::StoreDependencies,
     ) {
-        let mut deps = triblespace::core::repo::StoreDependencies::default();
-        deps.capability_proofs = true;
-        for handle in collections {
-            deps.records
-                .insert(CollectionRecordSelector::Collection(handle));
-        }
-        self.state = Some((snapshot, deps, host.into()));
+        dependencies.capability_proofs = true;
+        self.state = Some((snapshot, dependencies, host.into()));
     }
 }
 

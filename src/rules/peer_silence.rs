@@ -767,40 +767,35 @@ impl Observer {
             }
             self.watch.clear();
             self.watched_at = None;
+            let observed =
+                triblespace::core::collection::observed_store::ObservedStore::new(sampled.clone());
             let root = storage.open_collection_read_as(writer.store(), RULES, &node, runtime)?;
-            let reader = AcquiringReader::new(sampled.clone(), runtime.clone());
+            let reader = AcquiringReader::new(observed.clone(), runtime.clone());
             let selected = reader.collection_acquiring(root)?;
             let rules_frame = selected.cover().clone();
             let same = self.seen.as_ref().filter(|(old, _)| *old == rules_frame);
             if matches!(same, Some((_, None))) {
-                self.watch.record(sampled, key, [root.handle()]);
+                self.watch
+                    .record_dependencies(sampled, key, observed.dependencies());
                 self.watched_at = Some(now_ns);
                 return Ok(None);
             }
-            let mut frame_for =
-                |scope| -> Result<(triblespace::core::collection::CollectionHandle, Frame)> {
-                    let col =
-                        storage.open_collection_read_as(writer.store(), scope, &node, runtime)?;
-                    Ok((
-                        col.handle(),
-                        reader.collection_acquiring(col)?.cover().clone(),
-                    ))
-                };
+            let mut frame_for = |scope| -> Result<Frame> {
+                let col = storage.open_collection_read_as(writer.store(), scope, &node, runtime)?;
+                Ok(reader.collection_acquiring(col)?.cover().clone())
+            };
             let mut frames = None;
             if let Some((_, Some((old_health, old_msg, old_spawn)))) = same {
-                let (health_handle, cur_health) = frame_for(SWARM_HEALTH)?;
-                let (msg_handle, cur_msg) = frame_for(MESSAGE)?;
-                let (spawn_handle, cur_spawn) = frame_for(SPAWN)?;
+                let cur_health = frame_for(SWARM_HEALTH)?;
+                let cur_msg = frame_for(MESSAGE)?;
+                let cur_spawn = frame_for(SPAWN)?;
                 if *old_health == cur_health
                     && *old_msg == cur_msg
                     && *old_spawn == cur_spawn
                     && self.recheck_at.is_none_or(|at| now_ns < at)
                 {
-                    self.watch.record(
-                        sampled,
-                        key,
-                        [root.handle(), health_handle, msg_handle, spawn_handle],
-                    );
+                    self.watch
+                        .record_dependencies(sampled, key, observed.dependencies());
                     self.watched_at = Some(now_ns);
                     return Ok(None);
                 }
@@ -815,23 +810,25 @@ impl Observer {
             let Some((watch_id, watch, installed_at)) = active_watch(&facts, host)? else {
                 self.seen = Some((rules_frame, None));
                 self.recheck_at = None;
-                self.watch.record(sampled, key, [root.handle()]);
+                self.watch
+                    .record_dependencies(sampled, key, observed.dependencies());
                 self.watched_at = Some(now_ns);
                 return Ok(None);
             };
             if !env_selected || watch.peers.is_empty() {
                 self.seen = Some((rules_frame, None));
                 self.recheck_at = None;
-                self.watch.record(sampled, key, [root.handle()]);
+                self.watch
+                    .record_dependencies(sampled, key, observed.dependencies());
                 self.watched_at = Some(now_ns);
                 return Ok(None);
             }
             let (health_frame, msg_frame, spawn_frame) = match frames {
                 Some(triple) => triple,
                 None => (
-                    frame_for(SWARM_HEALTH)?.1,
-                    frame_for(MESSAGE)?.1,
-                    frame_for(SPAWN)?.1,
+                    frame_for(SWARM_HEALTH)?,
+                    frame_for(MESSAGE)?,
+                    frame_for(SPAWN)?,
                 ),
             };
             let brief_text = reader
