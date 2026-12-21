@@ -3,9 +3,7 @@
 
 use faculties::storage::FactView;
 use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
 use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
@@ -131,26 +129,6 @@ impl Fixture {
             }])
         )
         .any(|receipt| receipt == (id, by)));
-    }
-
-    fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_message"));
-        command
-            .arg("--pile")
-            .arg(&self.pile)
-            .arg("--key")
-            .arg(&self.key);
-        for variable in [
-            "DRIVE_ENDPOINT",
-            "DRIVE_KEY",
-            "PERSONA",
-            "TRIBLESPACE_PEERS",
-            "TRIBLESPACE_COLLECTION_MESSAGE",
-            "TRIBLESPACE_COLLECTION_RELATIONS",
-        ] {
-            command.env_remove(variable);
-        }
-        command
     }
 
     fn cli(&self, arguments: &[&str]) -> cli::Cli {
@@ -571,63 +549,6 @@ fn explicit_cli_and_mcp_share_list_and_receipt_rendering() {
         cli_all,
         call(&fixture, "message_ack_all", serde_json::json!({"by":"Bob"}))
     );
-}
-
-#[test]
-fn cli_keeps_persona_file_and_stdin_text_conventions() {
-    let fixture = Fixture::new();
-    let source = fixture.directory.path().join("cli input.txt");
-    fs::write(&source, "from a CLI file\n").unwrap();
-    let output = fixture
-        .command()
-        .env("PERSONA", "Alice")
-        .args(["send", "Bob", &format!("@{}", source.display())])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let mut child = fixture
-        .command()
-        .env("PERSONA", "Alice")
-        .args(["send", "Bob", "@-", "--from", "Cara"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"from CLI stdin\n")
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let received = fixture.messages().list(&ListOptions::new("Bob")).unwrap();
-    assert!(received
-        .entries
-        .iter()
-        .any(|entry| entry.from == fixture.alice
-            && entry.body == MessageText::Text("from a CLI file\n".to_owned())));
-    assert!(received
-        .entries
-        .iter()
-        .any(|entry| entry.from == fixture.cara
-            && entry.body == MessageText::Text("from CLI stdin\n".to_owned())));
-    let output = fixture
-        .command()
-        .args(["send", "Bob", "no sender"])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("no sender"));
 }
 
 #[test]

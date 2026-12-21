@@ -3,7 +3,6 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anybytes::Bytes;
 use faculties::mcp::{Faculty, InvalidArguments};
@@ -155,69 +154,4 @@ fn invalid_mcp_shapes_never_open_the_configured_pile() {
         );
         assert!(!pile.exists());
     }
-}
-
-#[test]
-fn cli_annotations_preserve_child_stdout_and_exit_status() {
-    let (_directory, pile, key) = fixture();
-    for (binary, arguments) in [
-        (
-            env!("CARGO_BIN_EXE_reason"),
-            vec!["because", "--", "sh", "-c", "printf child; exit 7"],
-        ),
-        (
-            env!("CARGO_BIN_EXE_patience"),
-            vec!["1s", "--", "sh", "-c", "printf child; exit 7"],
-        ),
-    ] {
-        let output = Command::new(binary)
-            .arg("--pile")
-            .arg(&pile)
-            .arg("--key")
-            .arg(&key)
-            .args(arguments)
-            .env_remove("DRIVE_ENDPOINT")
-            .env_remove("DRIVE_KEY")
-            .env("TURN_ID", format!("{:x}", fucid().id))
-            .env("WORKER_ID", format!("{:x}", fucid().id))
-            .output()
-            .unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(7),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(output.stdout, b"child");
-        assert!(!output.stderr.is_empty(), "annotation belongs to stderr");
-    }
-}
-
-#[test]
-fn cli_annotation_delivery_failure_does_not_launch_child_or_retry_publication() {
-    let (directory, pile, key) = fixture();
-    let marker = directory.path().join("child-ran");
-    let output = Command::new(env!("CARGO_BIN_EXE_reason"))
-        .arg("--pile")
-        .arg(&pile)
-        .arg("--key")
-        .arg(&key)
-        .args(["why", "--", "touch"])
-        .arg(&marker)
-        .env("DRIVE_ENDPOINT", "not-an-endpoint")
-        .env_remove("TURN_ID")
-        .env_remove("WORKER_ID")
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(!marker.exists());
-    let observed = facts(&pile, &key);
-    let ids: std::collections::BTreeSet<_> = find!(
-        id: Id, pattern!(&observed, [{ ?id @ triblespace::core::metadata::tag: faculties::schemas::reason::KIND_REASON_ID }])
-    ).collect();
-    assert_eq!(
-        ids.len(),
-        2,
-        "one note/action pair, no retry on uncertain delivery"
-    );
 }

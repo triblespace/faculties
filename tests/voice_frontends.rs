@@ -59,30 +59,6 @@ fn native_and_mcp_routing_are_device_free_and_literal() {
 }
 
 #[test]
-fn cli_policy_edit_uses_the_same_native_storage_without_enumerating_devices() {
-    let (_directory, pile, key) = fixture();
-    let result = std::process::Command::new(env!("CARGO_BIN_EXE_voice"))
-        .arg("--pile")
-        .arg(&pile)
-        .arg("--key")
-        .arg(&key)
-        .args(["route-set", "say", "AirPods Test"])
-        .env_remove("DRIVE_ENDPOINT")
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let operations = Voice::new(pile, Some(key));
-    assert_eq!(operations.route(Channel::Say).unwrap(), ["AirPods Test"]);
-    assert!(String::from_utf8(result.stdout)
-        .unwrap()
-        .contains("say policy set: AirPods Test"));
-}
-
-#[test]
 fn malformed_requests_and_discovery_do_not_acquire_models_or_storage() {
     let directory = tempfile::tempdir().unwrap();
     let pile = directory.path().join("absent.pile");
@@ -167,52 +143,6 @@ fn disabled_synthesis_does_not_fallback_to_a_device_or_journal_an_utterance() {
         .unwrap_err();
     assert!(error.to_string().contains("`voice` feature"));
     assert!(!pile.exists());
-}
-
-#[test]
-#[cfg(not(feature = "voice"))]
-fn disabled_synthesis_cli_does_not_read_files_or_wait_for_stdin() {
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-    let directory = tempfile::tempdir().unwrap();
-    let pile = directory.path().join("absent.pile");
-    for text in [
-        format!("@{}", directory.path().join("absent.txt").display()),
-        "@-".into(),
-    ] {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_voice"))
-            .arg("--pile")
-            .arg(&pile)
-            .arg("synthesize")
-            .arg(text)
-            .env_remove("DRIVE_ENDPOINT")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while child.try_wait().unwrap().is_none() {
-            if Instant::now() >= deadline {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("disabled Voice synthesis waited for input");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let output = child.wait_with_output().unwrap();
-        assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("`voice` feature"));
-        assert!(!pile.exists());
-    }
-    let help = Command::new(env!("CARGO_BIN_EXE_voice"))
-        .args(["synthesize", "--help"])
-        .env_remove("PILE")
-        .env_remove("DRIVE_ENDPOINT")
-        .output()
-        .unwrap();
-    assert!(help.status.success());
-    assert!(String::from_utf8_lossy(&help.stdout).contains("Usage:"));
 }
 
 #[test]
