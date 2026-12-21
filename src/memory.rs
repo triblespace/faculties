@@ -531,6 +531,143 @@ pub fn visual_impressions_for_chunks<B: BlobStoreGet, P: TriblePattern>(
     (out, diagnostics)
 }
 
+/// One active Memory chunk that carries raw image bytes (`ctx::image`) and
+/// lacks a `KIND_VISUAL_IMPRESSION_NVFP4` observation for a target `model_root`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingVisualImpression {
+    pub chunk_id: Id,
+    pub image: ImageHandle,
+    /// Optional verbal cue (`ctx::summary`) when the chunk is a text+image memory.
+    /// `None` for wordless `memory::image` chunks.
+    pub summary: Option<String>,
+    /// Maximum recorded `ctx::end_at` interval for newest-first ordering.
+    pub end_at: Option<IntervalValue>,
+}
+
+/// Find active (non-withdrawn) Memory chunks carrying `ctx::image` that do not
+/// yet have a `KIND_VISUAL_IMPRESSION_NVFP4` observation for `model_root`.
+///
+/// Honors the correction register (`memory_cover::corrections(space).aside`) so
+/// withdrawn or replaced memories are skipped, never reads raw `ctx::image`
+/// blobs during discovery, and defers any chunk whose `ctx::summary` fact exists
+/// but whose text blob is currently unreadable (so a cued memory is never
+/// silently mis-extracted as wordless while syncing). Ordered newest-first by
+/// `end_at`, with `chunk_id` as the deterministic tie-break.
+pub fn chunks_missing_visual_impression<B: BlobStoreGet, P: TriblePattern>(
+    space: &P,
+    reader: &B,
+    model_root: Id,
+) -> (Vec<PendingVisualImpression>, Vec<String>) {
+    let aside = crate::memory_cover::corrections(space).aside;
+    let already_attached: HashSet<Id> = find!(
+        chunk: Id,
+        pattern!(space, [{
+            _?id @ metadata::tag: &KIND_VISUAL_IMPRESSION_NVFP4,
+            visual_impression::about_chunk: ?chunk,
+            visual_impression::model_root: model_root,
+            visual_impression::nvfp4_payload: _?payload,
+        }])
+    )
+    .collect();
+
+    let mut image_by_chunk: BTreeMap<Id, ImageHandle> = BTreeMap::new();
+    for (chunk, img) in find!(
+        (chunk: Id, img: ImageHandle),
+        pattern!(space, [{
+            ?chunk @ metadata::tag: &KIND_CHUNK_ID,
+            ctx::image: ?img,
+        }])
+    ) {
+        if aside.contains(&chunk) || already_attached.contains(&chunk) {
+            continue;
+        }
+        image_by_chunk
+            .entry(chunk)
+            .and_modify(|cur| {
+                if img < *cur {
+                    *cur = img;
+                }
+            })
+            .or_insert(img);
+    }
+    if image_by_chunk.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut summary_by_chunk: HashMap<Id, TextHandle> = HashMap::new();
+    for (chunk, handle) in find!(
+        (chunk: Id, handle: TextHandle),
+        pattern!(space, [{
+            ?chunk @ metadata::tag: &KIND_CHUNK_ID,
+            ctx::summary: ?handle,
+        }])
+    ) {
+        if !image_by_chunk.contains_key(&chunk) {
+            continue;
+        }
+        summary_by_chunk
+            .entry(chunk)
+            .and_modify(|cur| {
+                if handle < *cur {
+                    *cur = handle;
+                }
+            })
+            .or_insert(handle);
+    }
+
+    let mut end_by_chunk: HashMap<Id, IntervalValue> = HashMap::new();
+    for (chunk, end) in find!(
+        (chunk: Id, end: IntervalValue),
+        pattern!(space, [{
+            ?chunk @ metadata::tag: &KIND_CHUNK_ID,
+            ctx::end_at: ?end,
+        }])
+    ) {
+        if !image_by_chunk.contains_key(&chunk) {
+            continue;
+        }
+        end_by_chunk
+            .entry(chunk)
+            .and_modify(|cur| {
+                if end > *cur {
+                    *cur = end;
+                }
+            })
+            .or_insert(end);
+    }
+
+    let mut pending = Vec::with_capacity(image_by_chunk.len());
+    let mut diagnostics = Vec::new();
+    for (chunk_id, image) in image_by_chunk {
+        let summary = match summary_by_chunk.get(&chunk_id).copied() {
+            Some(handle) => {
+                match reader.get::<anybytes::View<str>, blobencodings::UTF8String>(handle) {
+                    Ok(text) => Some(text.to_string()),
+                    Err(_) => {
+                        diagnostics.push(format!(
+                            "deferring visual impression for chunk {chunk_id:x}: summary blob unreadable"
+                        ));
+                        continue;
+                    }
+                }
+            }
+            None => None,
+        };
+        pending.push(PendingVisualImpression {
+            chunk_id,
+            image,
+            summary,
+            end_at: end_by_chunk.get(&chunk_id).copied(),
+        });
+    }
+    pending.sort_by(|a, b| {
+        b.end_at
+            .cmp(&a.end_at)
+            .then_with(|| a.chunk_id.cmp(&b.chunk_id))
+    });
+    (pending, diagnostics)
+}
+
 pub fn read_image<B: BlobStoreGet>(reader: &B, handle: ImageHandle) -> Result<anybytes::Bytes> {
     reader.get(handle).map_err(Into::into)
 }
@@ -863,5 +1000,97 @@ mod tests {
         assert_eq!(list[1].origin, "backfill");
         assert_eq!(list[2].model_root, model_b);
         assert_eq!(list[2].origin, "backfill");
+    }
+
+    #[test]
+    fn chunks_missing_visual_impression_orders_newest_skips_withdrawn_and_defers_unreadable_summary(
+    ) {
+        let (old_img_frag, old_img_id) = chunk_fragment(ChunkDraft {
+            content: ChunkDraftContent::Image(vec![1, 2, 3]),
+            start_at: point(100.0),
+            end_at: point(110.0),
+            tags: BTreeSet::new(),
+            references: BTreeSet::new(),
+            about_exec_result: None,
+            about_archive_message: None,
+            observed_at: BTreeSet::from([point(110.0)]),
+            aliases: BTreeSet::new(),
+            corrects: None,
+        })
+        .unwrap();
+        let (new_cued_frag, new_cued_id) = chunk_fragment(ChunkDraft {
+            content: ChunkDraftContent::TextWithImage {
+                summary: "lamp on the desk".into(),
+                image: vec![4, 5, 6],
+            },
+            start_at: point(200.0),
+            end_at: point(220.0),
+            tags: BTreeSet::new(),
+            references: BTreeSet::new(),
+            about_exec_result: None,
+            about_archive_message: None,
+            observed_at: BTreeSet::from([point(220.0)]),
+            aliases: BTreeSet::new(),
+            corrects: None,
+        })
+        .unwrap();
+        let (withdrawn_frag, withdrawn_id) = chunk_fragment(ChunkDraft {
+            content: ChunkDraftContent::Image(vec![7, 8, 9]),
+            start_at: point(300.0),
+            end_at: point(310.0),
+            tags: BTreeSet::new(),
+            references: BTreeSet::new(),
+            about_exec_result: None,
+            about_archive_message: None,
+            observed_at: BTreeSet::from([point(310.0)]),
+            aliases: BTreeSet::new(),
+            corrects: None,
+        })
+        .unwrap();
+        let (withdraw_rec, _) = correction_fragment(withdrawn_id, None, &BTreeSet::new());
+
+        let model_a = Id::new([0x11; 16]).unwrap();
+        let model_b = Id::new([0x22; 16]).unwrap();
+        let (imp_a, _) = visual_impression_fragment(VisualImpressionDraft {
+            about_chunk: old_img_id,
+            model_root: model_a,
+            nvfp4_payload: vec![0xAA; 1296],
+            source_image: None,
+            codec_version: "nvfp4-spatial-v1".into(),
+            origin: VisualImpressionOrigin::Backfill,
+            observed_at: BTreeSet::from([point(400.0)]),
+        })
+        .unwrap();
+
+        let combined = old_img_frag + new_cued_frag + withdrawn_frag + withdraw_rec + imp_a;
+        let mut blobs = combined.blobs().clone();
+        let reader = blobs.snapshot().unwrap();
+
+        // For model_a: old_img already attached, withdrawn excluded -> only new_cued pending.
+        let (pending_a, diags_a) =
+            chunks_missing_visual_impression(combined.facts(), &reader, model_a);
+        assert!(diags_a.is_empty(), "unexpected diagnostics: {diags_a:?}");
+        assert_eq!(pending_a.len(), 1);
+        assert_eq!(pending_a[0].chunk_id, new_cued_id);
+        assert_eq!(pending_a[0].summary.as_deref(), Some("lamp on the desk"));
+
+        // For model_b: both new_cued (newest) and old_img (wordless) pending; withdrawn skipped.
+        let (pending_b, diags_b) =
+            chunks_missing_visual_impression(combined.facts(), &reader, model_b);
+        assert!(diags_b.is_empty(), "unexpected diagnostics: {diags_b:?}");
+        assert_eq!(pending_b.len(), 2);
+        assert_eq!(pending_b[0].chunk_id, new_cued_id);
+        assert_eq!(pending_b[1].chunk_id, old_img_id);
+        assert_eq!(pending_b[1].summary, None);
+
+        // Missing summary blob defers the cued chunk rather than mis-extracting it as wordless.
+        let mut empty_blobs = MemoryBlobStore::new();
+        let empty_reader = empty_blobs.snapshot().unwrap();
+        let (pending_empty, diags_empty) =
+            chunks_missing_visual_impression(combined.facts(), &empty_reader, model_b);
+        assert_eq!(pending_empty.len(), 1);
+        assert_eq!(pending_empty[0].chunk_id, old_img_id);
+        assert_eq!(diags_empty.len(), 1);
+        assert!(diags_empty[0].contains("summary blob unreadable"));
     }
 }

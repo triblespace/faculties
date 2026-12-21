@@ -511,6 +511,42 @@ impl Memory {
             Ok(id)
         })
     }
+
+    /// List active (non-withdrawn) Memory chunks carrying `ctx::image` that do
+    /// not yet have a `KIND_VISUAL_IMPRESSION_NVFP4` observation for
+    /// `model_root`. Pure read; never reads raw image blobs.
+    pub fn pending_visual_impressions(
+        &self,
+        model_root: Id,
+    ) -> Result<(Vec<memory_model::PendingVisualImpression>, Vec<String>)> {
+        self.with_operation(|storage| {
+            let (loaded, _unread) = storage.load_read()?;
+            Ok(memory_model::chunks_missing_visual_impression(
+                &loaded.memory.facts,
+                &loaded.memory.reader,
+                model_root,
+            ))
+        })
+    }
+
+    /// Read raw `ctx::image` bytes for one handle from the Memory collection's
+    /// blob store without copying through CLI or MCP text layers.
+    pub fn read_image_bytes(&self, handle: memory_model::ImageHandle) -> Result<Vec<u8>> {
+        self.with_operation(|storage| {
+            let (loaded, _unread) = storage.load_read()?;
+            let bytes: anybytes::Bytes = loaded
+                .memory
+                .reader
+                .get::<anybytes::Bytes, blobencodings::RawBytes>(handle)
+                .with_context(|| {
+                    format!(
+                        "read memory image blob {}",
+                        memory_model::format_raw_handle_hex(handle)
+                    )
+                })?;
+            Ok(bytes.as_ref().to_vec())
+        })
+    }
     /// Store exact resident bytes. Presentation validates/derives a view later;
     /// storage does not decode, convert, or relabel the image.
     pub fn image(&self, bytes: &[u8], range: (Epoch, Epoch)) -> Result<CreatedMemory> {
@@ -5256,5 +5292,87 @@ mod tests {
         // Equal times have no defined order between them.
         found[..2].sort_by_key(|(id, _)| *id);
         assert_eq!(found, [(id(2), early), (id(5), early), (id(1), late)]);
+    }
+
+    #[test]
+    fn pending_visual_impressions_and_read_image_bytes_roundtrip_with_active_mldsa_key() {
+        use triblespace::core::{signing::SCHEME_ML_DSA_44, signing_key_file};
+
+        let dir = tempfile::tempdir().unwrap();
+        let pile = dir.path().join("self.pile");
+        std::fs::File::create(&pile).unwrap();
+        let key = dir.path().join("self.key");
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44).unwrap();
+        let storage = crate::storage::Storage::shared_local(pile, Some(key));
+        let mem = Memory::with_storage(storage.clone());
+
+        let img1_bytes = b"\x89PNG\r\n\x1a\nfake-png-1".to_vec();
+        let img2_bytes = b"\x89PNG\r\n\x1a\nfake-png-2".to_vec();
+        let r1 = (
+            parse_tai_timestamp("2026-06-30T15:31:00").unwrap(),
+            parse_tai_timestamp("2026-06-30T15:31:00").unwrap(),
+        );
+        let r2 = (
+            parse_tai_timestamp("2026-07-01T10:00:00").unwrap(),
+            parse_tai_timestamp("2026-07-01T10:00:03").unwrap(),
+        );
+        let wordless = mem.image(&img1_bytes, r1).unwrap();
+        let cued = mem
+            .create_by_with_image(
+                "orange mug beside the lamp",
+                Some(r2),
+                &[],
+                None,
+                Some(&img2_bytes),
+            )
+            .unwrap();
+        let withdrawn = mem.image(b"\x89PNG\r\n\x1a\nwithdrawn", r2).unwrap();
+        mem.correct(
+            &format!("{:x}", withdrawn.id),
+            CorrectionAction::Withdraw,
+            None,
+        )
+        .unwrap();
+
+        let model_root = Id::new([0x42; 16]).unwrap();
+        let (pending, diags) = mem.pending_visual_impressions(model_root).unwrap();
+        assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].chunk_id, cued.id);
+        assert_eq!(
+            pending[0].summary.as_deref(),
+            Some("orange mug beside the lamp")
+        );
+        assert_eq!(mem.read_image_bytes(pending[0].image).unwrap(), img2_bytes);
+        assert_eq!(pending[1].chunk_id, wordless.id);
+        assert_eq!(pending[1].summary, None);
+        assert_eq!(mem.read_image_bytes(pending[1].image).unwrap(), img1_bytes);
+
+        mem.attach_visual_impression(
+            cued.id,
+            model_root,
+            &vec![0xAB; 1296],
+            Some(pending[0].image),
+            "nvfp4-hybrid-allvis-v1",
+            memory_model::VisualImpressionOrigin::Backfill,
+        )
+        .unwrap();
+        let (pending_after, _) = mem.pending_visual_impressions(model_root).unwrap();
+        assert_eq!(pending_after.len(), 1);
+        assert_eq!(pending_after[0].chunk_id, wordless.id);
+
+        mem.attach_visual_impression(
+            wordless.id,
+            model_root,
+            &vec![0xCD; 1296],
+            Some(pending[1].image),
+            "nvfp4-spatial-v1",
+            memory_model::VisualImpressionOrigin::Backfill,
+        )
+        .unwrap();
+        let (pending_done, _) = mem.pending_visual_impressions(model_root).unwrap();
+        assert!(pending_done.is_empty());
+
+        storage.close().unwrap();
     }
 }
