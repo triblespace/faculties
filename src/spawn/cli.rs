@@ -536,9 +536,9 @@ fn run_agy_hook(
         }
     };
     if let (AgyHook::Invocation, Some(own)) = (hook, own_run) {
-        let custody = handoff.custody();
-        if !matches!(&custody, Ok(live) if *live != Some(own)) {
-            // In custody, or custody unknown: never the old inbox, which
+        let custody = handoff.uses_sidecar(own);
+        if !matches!(&custody, Ok(false)) {
+            // Hosted, fenced or custody unknown: never the old inbox, which
             // would show what the node delivers. Unknown injects nothing.
             if let Err(error) = &custody {
                 eprintln!("zooid inbox: the offer sidecar cannot be read, so nothing is injected: {error:#}");

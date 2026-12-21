@@ -649,18 +649,20 @@ impl Handoff {
             let Read::Found(sidecar) = read else {
                 return Ok((None, false));
             };
+            // A late invocation must not overwrite the next run's idle state.
+            if sidecar.live != Some(run) {
+                return Ok((None, false));
+            }
             let mut changed = false;
             if path == Path::Hook && sidecar.idle != Some((run, false)) {
                 sidecar.idle = Some((run, false));
                 changed = true;
             }
             let idle = sidecar.idle == Some((run, true));
-            let live = sidecar.live;
             let Some(offer) = sidecar.offer.as_mut() else {
                 return Ok((None, changed));
             };
-            if live != Some(run)
-                || offer.run != run
+            if offer.run != run
                 || offer.state != OfferState::Prepared
                 || (path == Path::Stdin && require_idle && !idle)
             {
@@ -768,6 +770,9 @@ impl Handoff {
             let Read::Found(sidecar) = read else {
                 return Ok(((), false));
             };
+            if sidecar.fenced.contains(&run) {
+                return Ok(((), false));
+            }
             let changed = sidecar.idle != Some((run, fully_idle));
             sidecar.idle = Some((run, fully_idle));
             Ok(((), changed))
@@ -889,6 +894,18 @@ impl Handoff {
     pub fn custody(&self) -> Result<Option<Id>> {
         self.locked(|read| match read {
             Read::Found(sidecar) => Ok((sidecar.live, false)),
+            Read::Untrusted => bail!("the offer sidecar cannot be read"),
+        })
+    }
+
+    /// A hosted hook can outlive its owner closing the feed. A fenced
+    /// invocation still belongs to the sidecar, never the standalone inbox.
+    pub(super) fn uses_sidecar(&self, run: Id) -> Result<bool> {
+        self.locked(|read| match read {
+            Read::Found(sidecar) => Ok((
+                sidecar.live == Some(run) || sidecar.fenced.contains(&run),
+                false,
+            )),
             Read::Untrusted => bail!("the offer sidecar cannot be read"),
         })
     }
@@ -1856,6 +1873,28 @@ mod tests {
         early.handoff.open(run, 4096).unwrap();
         assert_eq!(early.handoff.offer().unwrap().unwrap().from, 4096);
         assert!(hand(&early, run, Path::Hook).is_some());
+    }
+
+    #[test]
+    fn fenced_hooks_never_fall_back_to_the_pile_or_disturb_the_successor() {
+        let c = case(0);
+        let old = *ufoid();
+        let next = c.offer.run;
+        assert!(!c.handoff.uses_sidecar(old).unwrap());
+        c.handoff.open(old, 0).unwrap();
+        assert!(c.handoff.uses_sidecar(old).unwrap());
+        c.handoff.close(old).unwrap();
+        assert_eq!(c.handoff.custody().unwrap(), None);
+        assert!(c.handoff.uses_sidecar(old).unwrap());
+        assert_eq!(c.handoff.injection(old).unwrap(), None);
+        c.handoff.open(next, 0).unwrap();
+        c.handoff.stopped(next, true).unwrap();
+        c.handoff.deliver(c.offer.clone()).unwrap();
+        assert!(c.handoff.uses_sidecar(old).unwrap());
+        assert!(!c.handoff.uses_sidecar(*ufoid()).unwrap());
+        assert_eq!(c.handoff.injection(old).unwrap(), None);
+        c.handoff.stopped(old, false).unwrap();
+        assert!(hand(&c, next, Path::Stdin).is_some());
     }
 
     /// The hook decides that the context is over before it hands anything
