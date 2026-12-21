@@ -18,8 +18,8 @@ use triblespace::macros::{find, pattern};
 use triblespace::prelude::*;
 
 use crate::schemas::compass::{
-    board, interval_key, latest_status_event, text_handle, IntervalValue, TextHandle,
-    DEFAULT_STATUSES, KIND_GOAL_ID, KIND_NOTE_ID, KIND_PRIORITY_ID,
+    board, interval_key, text_handle, IntervalValue, TextHandle, DEFAULT_STATUSES, KIND_GOAL_ID,
+    KIND_NOTE_ID, KIND_PRIORITY_ID, KIND_STATUS_ID,
 };
 
 pub fn goal_ids<P: TriblePattern>(facts: &P) -> BTreeSet<Id> {
@@ -501,16 +501,6 @@ pub(crate) fn task_created_at<P: TriblePattern>(space: &P, task_id: Id) -> Optio
         .map(|(_, at)| at)
 }
 
-/// Count the distinct notes on a task; a note with two bodies is one note.
-fn note_count<P: TriblePattern>(space: &P, task_id: Id) -> usize {
-    find!(
-        note: Id,
-        pattern!(space, [{ ?note @ metadata::tag: &KIND_NOTE_ID, board::task: &task_id, board::note: _?body }])
-    )
-    .collect::<BTreeSet<_>>()
-    .len()
-}
-
 pub(crate) fn render_board<'a, P, R>(
     reader: &impl BlobStoreGet,
     space: &'a P,
@@ -523,52 +513,240 @@ where
     P: TriblePattern,
     R: ContainsConstraint<'a, inlineencodings::GenId, Constraint: Send + Sync + 'a> + Copy,
 {
-    let goal_ids = all_goal_ids(space);
-    let priority_ranks = priority_ranks(goal_ids.iter().copied(), &goal_priority_edges(space));
+    Ok(read_board(
+        reader,
+        space,
+        status_register,
+        status_filter,
+        tag_filter,
+        show_done,
+    )?
+    .text)
+}
 
-    let mut columns: HashMap<String, Vec<TaskRow>> = HashMap::new();
-    let mut known: Vec<&str> = DEFAULT_STATUSES.to_vec();
-    known.extend(status_filter.iter().map(String::as_str));
-    known.extend(tag_filter.iter().map(String::as_str));
+fn read_word_cached(
+    reader: &impl BlobStoreGet,
+    cache: &mut HashMap<TextHandle, String>,
+    handle: TextHandle,
+) -> Result<String> {
+    if let Some(cached) = cache.get(&handle) {
+        return Ok(cached.clone());
+    }
+    let decoded = read_text(reader, handle)?;
+    cache.insert(handle, decoded.clone());
+    Ok(decoded)
+}
 
+fn render_board_with_priorities<'a, P, R>(
+    reader: &impl BlobStoreGet,
+    space: &'a P,
+    status_register: R,
+    status_filter: &[String],
+    tag_filter: &[String],
+    show_done: bool,
+) -> Result<Board>
+where
+    P: TriblePattern,
+    R: ContainsConstraint<'a, inlineencodings::GenId, Constraint: Send + Sync + 'a> + Copy,
+{
+    let goal_ids = goal_ids(space);
+    let prio_reading = priority_reading(space);
+    let mut edges = prio_reading.edges;
+    let mut parents_by_goal: HashMap<Id, Vec<Id>> = HashMap::new();
+    for (child, parent) in find!(
+        (child: Id, parent: Id),
+        pattern!(space, [{ ?child @ board::parent: ?parent }])
+    ) {
+        if !goal_ids.contains(&child) {
+            continue;
+        }
+        parents_by_goal.entry(child).or_default().push(parent);
+        if goal_ids.contains(&parent) {
+            edges.insert((child, parent));
+        }
+    }
+    let (priority_ranks, cyclic) = priority_tiers(goal_ids.iter().copied(), &edges);
+    let mut priority_notes = prio_reading.notes;
+    if !cyclic.is_empty() {
+        priority_notes.push(format!(
+            "goals {} are on or below a priority cycle; they share the last priority tier",
+            fmt_id_list(&cyclic),
+        ));
+    }
+
+    let todo_handle = text_handle("todo");
+    let done_handle = text_handle("done");
+    let status_filter_handles: Vec<TextHandle> =
+        status_filter.iter().map(|s| text_handle(s)).collect();
+    let tag_filter_handles: Vec<TextHandle> = tag_filter.iter().map(|t| text_handle(t)).collect();
+
+    // One bulk query for every goal's current status event (exact same
+    // `(decoded_lower, status.raw)` tie-break as `latest_status_event`).
+    let mut latest_by_goal: HashMap<Id, ((Option<i128>, [u8; 32]), TextHandle, IntervalValue)> =
+        HashMap::new();
+    for (goal, _event, status, at) in find!(
+        (goal: Id, _event: Id, status: TextHandle, at: IntervalValue),
+        and!(
+            pattern!(space, [{ ?_event @
+                metadata::tag: &KIND_STATUS_ID,
+                board::status_of: ?goal,
+                board::status: ?status,
+                metadata::created_at: ?at,
+            }]),
+            status_register.has(_event),
+        )
+    ) {
+        let decoded: Option<(i128, i128)> = at.try_from_inline().ok();
+        let key = (decoded.map(|(lower, _)| lower), status.raw);
+        match latest_by_goal.entry(goal) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert((key, status, at));
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                if key >= entry.get().0 {
+                    entry.insert((key, status, at));
+                }
+            }
+        }
+    }
+
+    // One bulk query for all goal tags; filter by content handle before any blob fetch.
+    let mut tag_handles_by_goal: HashMap<Id, BTreeSet<TextHandle>> = HashMap::new();
+    for (goal, tag) in find!(
+        (goal: Id, tag: TextHandle),
+        pattern!(space, [{ ?goal @ board::tag: ?tag }])
+    ) {
+        if goal_ids.contains(&goal) {
+            tag_handles_by_goal.entry(goal).or_default().insert(tag);
+        }
+    }
+
+    let mut active_goals: Vec<(Id, TextHandle, Option<IntervalValue>)> = Vec::new();
+    let mut active_set: HashSet<Id> = HashSet::new();
     for &task_id in &goal_ids {
-        // Filter by content handle, so a goal the filters drop costs no fetch.
-        let latest = latest_status_event(space, status_register, task_id);
-        let status_handle = latest
-            .map(|(_, status, _)| status)
-            .unwrap_or_else(|| text_handle("todo"));
-        if status_filter.is_empty() {
-            if !show_done && status_handle == text_handle("done") {
+        let latest = latest_by_goal.get(&task_id).copied();
+        let status_handle = latest.map(|(_, status, _)| status).unwrap_or(todo_handle);
+        if status_filter_handles.is_empty() {
+            if !show_done && status_handle == done_handle {
                 continue;
             }
-        } else if !status_filter
-            .iter()
-            .any(|s| text_handle(s) == status_handle)
-        {
+        } else if !status_filter_handles.contains(&status_handle) {
             continue;
         }
-        if !tag_filter.is_empty()
-            && !tag_filter.iter().any(|t| {
-                exists!(pattern!(space, [{
-                    task_id @ metadata::tag: &KIND_GOAL_ID, board::tag: t.as_str()
-                }]))
-            })
-        {
+        if !tag_filter_handles.is_empty() {
+            let Some(tags) = tag_handles_by_goal.get(&task_id) else {
+                continue;
+            };
+            if !tag_filter_handles
+                .iter()
+                .any(|wanted| tags.contains(wanted))
+            {
+                continue;
+            }
+        }
+        active_set.insert(task_id);
+        active_goals.push((task_id, status_handle, latest.map(|(_, _, at)| at)));
+    }
+
+    if active_goals.is_empty() {
+        return Ok(Board {
+            text: "No goals yet.\n".to_owned(),
+            notes: priority_notes,
+        });
+    }
+
+    // Bulk queries for titles, creation timestamps, and distinct note counts
+    // (one scan each, filtered to surviving goals so dropped goals cost no blob fetch).
+    let mut title_handles_by_goal: HashMap<Id, BTreeSet<TextHandle>> = HashMap::new();
+    for (goal, handle) in find!(
+        (goal: Id, handle: TextHandle),
+        pattern!(space, [{ ?goal @ board::title: ?handle }])
+    ) {
+        if active_set.contains(&goal) {
+            title_handles_by_goal
+                .entry(goal)
+                .or_default()
+                .insert(handle);
+        }
+    }
+
+    let mut created_at_by_goal: HashMap<Id, (i128, IntervalValue)> = HashMap::new();
+    for (goal, at) in find!(
+        (goal: Id, at: IntervalValue),
+        pattern!(space, [{ ?goal @ metadata::created_at: ?at }])
+    ) {
+        if !active_set.contains(&goal) {
             continue;
         }
+        let Some(key) = interval_key(at) else {
+            continue;
+        };
+        match created_at_by_goal.entry(goal) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert((key, at));
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                if (key, at.raw) < (entry.get().0, entry.get().1.raw) {
+                    entry.insert((key, at));
+                }
+            }
+        }
+    }
 
-        let status = word(reader, status_handle, &known)?;
-        let status_at = latest.map(|(_, _, at)| at);
-        let tags = task_tags(reader, space, task_id, &known)?;
+    let mut notes_by_goal: HashMap<Id, HashSet<Id>> = HashMap::new();
+    for (goal, note) in find!(
+        (goal: Id, note: Id),
+        pattern!(space, [{ ?note @ metadata::tag: &KIND_NOTE_ID, board::task: ?goal, board::note: _?body }])
+    ) {
+        if active_set.contains(&goal) {
+            notes_by_goal.entry(goal).or_default().insert(note);
+        }
+    }
 
-        let title = task_title(reader, space, task_id)?;
-        let created_at = task_created_at(space, task_id);
-        let notes = note_count(space, task_id);
-        let parents = task_parents(space, task_id);
+    let mut word_cache: HashMap<TextHandle, String> = HashMap::new();
+    for w in DEFAULT_STATUSES {
+        word_cache.insert(text_handle(w), w.to_owned());
+    }
+    for w in status_filter {
+        word_cache.insert(text_handle(w), w.clone());
+    }
+    for w in tag_filter {
+        word_cache.insert(text_handle(w), w.clone());
+    }
+
+    let mut columns: HashMap<String, Vec<TaskRow>> = HashMap::new();
+    for (task_id, status_handle, status_at) in active_goals {
+        let status = read_word_cached(reader, &mut word_cache, status_handle)?;
+        let mut tags: Vec<String> = match tag_handles_by_goal.get(&task_id) {
+            Some(handles) => handles
+                .iter()
+                .map(|&handle| read_word_cached(reader, &mut word_cache, handle))
+                .collect::<Result<_>>()?,
+            None => Vec::new(),
+        };
+        tags.sort();
+        tags.dedup();
+
+        let mut titles: Vec<String> = match title_handles_by_goal.get(&task_id) {
+            Some(handles) => handles
+                .iter()
+                .map(|&handle| read_text(reader, handle))
+                .collect::<Result<_>>()?,
+            None => Vec::new(),
+        };
+        titles.sort();
+        titles.dedup();
+        let title = titles.join(" / ");
+
+        let created_key = created_at_by_goal.get(&task_id).map(|(key, _)| *key);
+        let notes = notes_by_goal.get(&task_id).map_or(0, HashSet::len);
+        let mut parents = parents_by_goal.remove(&task_id).unwrap_or_default();
+        parents.sort();
+        parents.dedup();
 
         let sort_key = status_at
             .and_then(interval_key)
-            .or_else(|| created_at.and_then(interval_key))
+            .or(created_key)
             .unwrap_or(0);
         columns.entry(status).or_default().push(TaskRow {
             id: task_id,
@@ -595,10 +773,6 @@ where
     extras.sort();
     ordered_statuses.extend(extras);
 
-    if ordered_statuses.is_empty() {
-        return Ok("No goals yet.\n".to_owned());
-    }
-
     let mut output = String::new();
     for status in ordered_statuses {
         let rows = columns.remove(&status).unwrap_or_default();
@@ -619,7 +793,10 @@ where
         }
     }
     writeln!(output)?;
-    Ok(output)
+    Ok(Board {
+        text: output,
+        notes: priority_notes,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -767,14 +944,12 @@ where
     P: TriblePattern,
     R: ContainsConstraint<'a, inlineencodings::GenId, Constraint: Send + Sync + 'a> + Copy,
 {
-    let text = render_board(
+    render_board_with_priorities(
         reader,
         space,
         status_register,
         status_filter,
         tag_filter,
         show_done,
-    )?;
-    let notes = priority_notes(space, all_goal_ids(space), &goal_priority_edges(space));
-    Ok(Board { text, notes })
+    )
 }

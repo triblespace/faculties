@@ -127,7 +127,7 @@ pub(crate) use authored::decide_keyed_write_for;
 pub use authored::{Author, Authored, Commit, Host, KeyedNode, KeyedWriteRefused, NodeId, NodeKey};
 #[cfg(test)]
 pub(crate) use borrowed::registration_test;
-pub(crate) use borrowed::{BorrowedStore, FacultyAccess};
+pub(crate) use borrowed::{BorrowedStore, CheckedWorkspace, FacultyAccess};
 pub use shared_pile::{SharedPile, SharedPileAcquireError, SharedPileCloseError};
 
 /// Explicit application bindings from a faculty role to one exact descriptor.
@@ -212,6 +212,7 @@ struct Session {
     /// fold's host cannot change under an open store.
     host: Host,
     owns_pile: bool,
+    checked: Option<CheckedWorkspace>,
 }
 
 impl Session {
@@ -284,6 +285,63 @@ impl std::fmt::Debug for Storage {
             .field("local_only", &self.local_only)
             .field("shared", &self.shared.is_some())
             .finish()
+    }
+}
+
+/// Process-local change guard for one or more collection roots on a retained
+/// [`Storage`]. Checks `StoreSnapshot::changes_for` (records + capability
+/// proofs) and `StoreChanges::BLOBS` in microseconds, avoiding repeated cover
+/// selection and Rank9 attachment reads when nothing changed.
+#[derive(Default)]
+pub struct ScopeWatch {
+    state: Option<(
+        FacultySnapshot,
+        triblespace::core::repo::StoreDependencies,
+        Host,
+    )>,
+    #[cfg(test)]
+    pub(crate) hits: usize,
+}
+
+impl ScopeWatch {
+    /// Returns `true` when `snapshot` has zero record, capability-proof, or
+    /// blob changes relative to the last recorded watch state for `host`.
+    pub fn is_unchanged(&mut self, snapshot: &FacultySnapshot, host: impl Into<Host>) -> bool {
+        use triblespace::core::repo::{StoreChanges, StoreSnapshot};
+        let host = host.into();
+        let Some((prev, deps, prev_host)) = &self.state else {
+            return false;
+        };
+        let unchanged = *prev_host == host
+            && snapshot.changes_for(prev, deps).is_empty()
+            && !snapshot.changes_since(prev).contains(StoreChanges::BLOBS);
+        #[cfg(test)]
+        if unchanged {
+            self.hits += 1;
+        }
+        unchanged
+    }
+
+    /// Clear any retained watch state (call before re-evaluating so an error
+    /// or incomplete observation never leaves an older watermark active).
+    pub fn clear(&mut self) {
+        self.state = None;
+    }
+
+    /// Record `snapshot` as clean for `collections` under `host`.
+    pub fn record(
+        &mut self,
+        snapshot: FacultySnapshot,
+        host: impl Into<Host>,
+        collections: impl IntoIterator<Item = CollectionHandle>,
+    ) {
+        let mut deps = triblespace::core::repo::StoreDependencies::default();
+        deps.capability_proofs = true;
+        for handle in collections {
+            deps.records
+                .insert(CollectionRecordSelector::Collection(handle));
+        }
+        self.state = Some((snapshot, deps, host.into()));
     }
 }
 
@@ -501,6 +559,24 @@ impl Storage {
             self.validate_workspace_in(&store.snapshot()?)?;
         }
         Ok(())
+    }
+
+    /// Reuse [`CheckedWorkspace`]'s exact `ObservedStore` dependency tracking
+    /// across repeated observation ticks inside one long-lived observer loop.
+    pub(crate) fn validate_workspace_checked<S>(
+        &self,
+        store: &mut S,
+        host: impl Into<Host>,
+        checked: &mut Option<CheckedWorkspace>,
+    ) -> Result<()>
+    where
+        S: SnapshotSource<Snapshot = FacultySnapshot>,
+    {
+        if self.workspace.is_none() {
+            *checked = None;
+            return Ok(());
+        }
+        CheckedWorkspace::validate(checked, self, store.snapshot()?, host.into())
     }
 
     pub fn collection_routes(&self) -> Option<&CollectionRoutes> {
@@ -1085,6 +1161,7 @@ impl Storage {
                 runtime,
                 host,
                 owns_pile,
+                checked: None,
             });
         }
         let opened_as = state.session.as_ref().expect("initialized above").host;
@@ -1151,12 +1228,9 @@ impl Storage {
     ) -> Result<T> {
         if self.shared.is_some() {
             return self.with_session(host, |session| {
-                self.validate_workspace_at(session.store.as_mut().expect("open store"))?;
-                operation(
-                    session.store.as_mut().expect("open store"),
-                    &signer,
-                    &session.runtime,
-                )
+                let store = session.store.as_mut().expect("open store");
+                self.validate_workspace_checked(store, host, &mut session.checked)?;
+                operation(store, &signer, &session.runtime)
             });
         }
         let runtime = Arc::new(runtime()?);
@@ -1180,7 +1254,7 @@ impl Storage {
         if self.shared.is_some() {
             return self.with_session(host, |session| {
                 let store = session.store.as_mut().expect("open store");
-                self.validate_workspace_at(store)?;
+                self.validate_workspace_checked(store, host, &mut session.checked)?;
                 let runtime = session.runtime.clone();
                 operation(&mut Authored::new(store, &key), &runtime)
             });
@@ -1235,7 +1309,7 @@ impl Storage {
         self.with_session_guard(session, host, |session| {
             if self.workspace.is_some() {
                 let snapshot = session.store.as_mut().expect("open store").snapshot()?;
-                borrowed::CheckedWorkspace::validate(checked, self, snapshot)?;
+                borrowed::CheckedWorkspace::validate(checked, self, snapshot, host)?;
             }
             operation(
                 session.store.as_mut().expect("open store"),

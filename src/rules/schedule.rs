@@ -966,6 +966,8 @@ type Frame = Cover<blobencodings::SimpleArchive>;
 pub struct Observer {
     seen: Option<(Frame, Option<Frame>)>,
     recheck_at: Option<i128>,
+    watch: crate::storage::ScopeWatch,
+    watched_at: Option<i128>,
     retry: Option<std::time::Instant>,
 }
 
@@ -999,13 +1001,25 @@ impl Observer {
             if local != host {
                 return Ok(None);
             }
+            let key = node.host();
+            let sampled = writer.store().snapshot()?;
+            if self.watched_at.is_some_and(|at| now_ns >= at)
+                && self.recheck_at.is_none_or(|at| now_ns < at)
+                && self.watch.is_unchanged(&sampled, key)
+            {
+                return Ok(None);
+            }
+            self.watch.clear();
+            self.watched_at = None;
             let rules_root =
                 storage.open_collection_read_as(writer.store(), RULES, &node, runtime)?;
-            let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
+            let reader = AcquiringReader::new(sampled.clone(), runtime.clone());
             let selected_rules = reader.collection_acquiring(rules_root)?;
             let rules_frame = selected_rules.cover().clone();
             let same = self.seen.as_ref().filter(|(old, _)| *old == rules_frame);
             if matches!(same, Some((_, None))) {
+                self.watch.record(sampled, key, [rules_root.handle()]);
+                self.watched_at = Some(now_ns);
                 return Ok(None);
             }
             let mut spawn_snapshot = None;
@@ -1015,6 +1029,9 @@ impl Observer {
                 let selected_spawn = reader.collection_acquiring(spawn_root)?;
                 let cur_spawn = selected_spawn.cover().clone();
                 if *old_spawn == cur_spawn && self.recheck_at.is_none_or(|at| now_ns < at) {
+                    self.watch
+                        .record(sampled, key, [rules_root.handle(), spawn_root.handle()]);
+                    self.watched_at = Some(now_ns);
                     return Ok(None);
                 }
                 spawn_snapshot = Some((cur_spawn, selected_spawn.view::<TribleSet>()?));
@@ -1028,6 +1045,9 @@ impl Observer {
             let active = active_schedules(&rules_facts, &reader, host)?;
             if !env_selected || active.is_empty() {
                 self.seen = Some((rules_frame, None));
+                self.recheck_at = None;
+                self.watch.record(sampled, key, [rules_root.handle()]);
+                self.watched_at = Some(now_ns);
                 return Ok(None);
             }
             let (spawn_frame, spawn_facts) = match spawn_snapshot {

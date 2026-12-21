@@ -269,6 +269,8 @@ pub struct Observer {
     spawn_frame: Option<Frame>,
     // Revisit a durable request which predates a wall-clock rollback.
     recheck_at: Option<i128>,
+    watch: crate::storage::ScopeWatch,
+    watched_at: Option<i128>,
     retry: Option<std::time::Instant>,
 }
 
@@ -288,34 +290,64 @@ impl Observer {
 
     fn step(&mut self, spawn: &Spawn, host: HostKey, now: Epoch) -> Result<()> {
         let storage = spawn.storage();
+        let now_ns = nanos(now);
         let changed = storage.with_authored(|writer, runtime| {
             let node = writer.key().id();
             if node.place().map(|key| key.to_inline()) != Some(host) {
                 return Ok(None);
             }
+            let key = node.host();
+            let sampled = writer.store().snapshot()?;
+            if self.watched_at.is_some_and(|at| now_ns >= at)
+                && self.recheck_at.is_none_or(|at| now_ns < at)
+                && self.watch.is_unchanged(&sampled, key)
+            {
+                return Ok(None);
+            }
+            self.watch.clear();
+            self.watched_at = None;
             let root = storage.open_collection_read_as(writer.store(), RULES, &node, runtime)?;
             // A missing foundation could contain a superseding reading or
             // activity. Never infer absence from the resident subset.
-            let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
+            let reader = AcquiringReader::new(sampled.clone(), runtime.clone());
             let selected = reader.collection_acquiring(root)?;
             let frame = selected.cover().clone();
             let same = self.seen.as_ref().filter(|(old, _)| *old == frame);
             if matches!(same, Some((_, None))) {
+                self.watch.record(sampled, key, [root.handle()]);
+                self.watched_at = Some(now_ns);
                 return Ok(None);
             }
-            let mut frame_for = |scope| -> Result<Frame> {
-                let goals =
-                    storage.open_collection_read_as(writer.store(), scope, &node, runtime)?;
-                Ok(reader.collection_acquiring(goals)?.cover().clone())
-            };
+            let mut frame_for =
+                |scope| -> Result<(triblespace::core::collection::CollectionHandle, Frame)> {
+                    let col =
+                        storage.open_collection_read_as(writer.store(), scope, &node, runtime)?;
+                    Ok((
+                        col.handle(),
+                        reader.collection_acquiring(col)?.cover().clone(),
+                    ))
+                };
             let mut goals = None;
             if let Some((_, Some(old))) = same {
-                let current = frame_for(GOALS)?;
-                if *old == current && self.recheck_at.is_none_or(|at| nanos(now) < at) {
+                let (goals_handle, current) = frame_for(GOALS)?;
+                if *old == current && self.recheck_at.is_none_or(|at| now_ns < at) {
                     match &self.spawn_frame {
-                        None => return Ok(None),
+                        None => {
+                            self.watch
+                                .record(sampled, key, [root.handle(), goals_handle]);
+                            self.watched_at = Some(now_ns);
+                            return Ok(None);
+                        }
                         Some(previous) => {
-                            if &frame_for(crate::schemas::spawn::DEFAULT_SCOPE_ID)? == previous {
+                            let (spawn_handle, cur_spawn) =
+                                frame_for(crate::schemas::spawn::DEFAULT_SCOPE_ID)?;
+                            if &cur_spawn == previous {
+                                self.watch.record(
+                                    sampled,
+                                    key,
+                                    [root.handle(), goals_handle, spawn_handle],
+                                );
+                                self.watched_at = Some(now_ns);
                                 return Ok(None);
                             }
                         }
@@ -326,11 +358,14 @@ impl Observer {
             let facts: TribleSet = selected.view()?;
             let Some((id, config, at)) = active(&facts)?.filter(|(_, c, _)| c.host == host) else {
                 self.seen = Some((frame, None));
+                self.recheck_at = None;
+                self.watch.record(sampled, key, [root.handle()]);
+                self.watched_at = Some(now_ns);
                 return Ok(None);
             };
             let goals = match goals {
                 Some(frame) => frame,
-                None => frame_for(GOALS)?,
+                None => frame_for(GOALS)?.1,
             };
             let brief_text = match config.recipient {
                 Recipient::Brief { brief, .. } => Some(

@@ -241,3 +241,103 @@ fn borrowed_reads_recheck_a_pin_when_its_observed_config_changes() {
     }
     pin.close().unwrap();
 }
+
+#[test]
+fn checked_workspace_reuses_and_rejects_different_pin_or_withdrawal() {
+    let fixture = Fixture::new();
+    let rev_a = genid();
+    let anchor_a = genid().id;
+    let rev_b = genid();
+    let anchor_b = genid().id;
+    fixture.publish(binding(&rev_a, anchor_a));
+    fixture.publish(binding(&rev_b, anchor_b));
+    let pin_a = fixture.pin(rev_a.id).retained();
+    let pin_b = fixture.pin(rev_b.id).retained();
+
+    pin_a
+        .with_store(|store, signer, _| {
+            let mut checked = None;
+            pin_a.validate_workspace_checked(store, signer.verifying_key(), &mut checked)?;
+            assert_eq!(checked.as_ref().unwrap().validations, 1);
+
+            // Repeated check on unchanged store reuses CheckedWorkspace.
+            pin_a.validate_workspace_checked(store, signer.verifying_key(), &mut checked)?;
+            assert_eq!(checked.as_ref().unwrap().validations, 1);
+
+            // Different pinned workspace on the same signer misses and re-validates.
+            pin_b.validate_workspace_checked(store, signer.verifying_key(), &mut checked)?;
+            assert_eq!(checked.as_ref().unwrap().validations, 2);
+
+            // Re-pin A, then withdraw A in Config without touching any other collection.
+            pin_a.validate_workspace_checked(store, signer.verifying_key(), &mut checked)?;
+            assert_eq!(checked.as_ref().unwrap().validations, 3);
+            let config_collection = crate::collection_names::open(
+                store,
+                crate::schemas::config::DEFAULT_SCOPE_ID,
+                signer.verifying_key(),
+            )?;
+            store.commit(
+                config_collection,
+                signer,
+                entity! {
+                    metadata::tag: attrs::WORKSPACE, config::anchor: anchor_a,
+                    attrs::enrolled: false, metadata::supersedes: rev_a.id,
+                },
+            )?;
+            assert!(pin_a
+                .validate_workspace_checked(store, signer.verifying_key(), &mut checked)
+                .is_err());
+            assert!(checked.is_none());
+            Ok(())
+        })
+        .unwrap();
+    pin_a.close().unwrap();
+    pin_b.close().unwrap();
+}
+
+#[test]
+fn scope_watch_reuses_unchanged_and_invalidates_on_record_signer_or_clear() {
+    let fixture = Fixture::new();
+    let retained = fixture.storage.clone().retained();
+    retained
+        .with_store(|store, signer, _| {
+            let key = signer.verifying_key();
+            let other = SigningKey::from_bytes(&[99; 32]).verifying_key();
+            let col = crate::collection_names::open(
+                store,
+                crate::schemas::config::DEFAULT_SCOPE_ID,
+                key,
+            )?;
+            let mut watch = ScopeWatch::default();
+            let s0 = store.snapshot()?;
+            assert!(!watch.is_unchanged(&s0, key));
+
+            watch.record(s0.clone(), key, [col.handle()]);
+            let s1 = store.snapshot()?;
+            assert!(watch.is_unchanged(&s1, key));
+            assert_eq!(watch.hits, 1);
+            // Wrong signer misses without incrementing hits.
+            assert!(!watch.is_unchanged(&s1, other));
+            assert_eq!(watch.hits, 1);
+
+            // Committing to the watched collection invalidates the watch.
+            store.commit(
+                col,
+                signer,
+                entity! { metadata::description: "watch-invalidator" },
+            )?;
+            let s2 = store.snapshot()?;
+            assert!(!watch.is_unchanged(&s2, key));
+
+            // Re-anchoring restores hits; clear() forces a miss.
+            watch.record(s2, key, [col.handle()]);
+            let s3 = store.snapshot()?;
+            assert!(watch.is_unchanged(&s3, key));
+            assert_eq!(watch.hits, 2);
+            watch.clear();
+            assert!(!watch.is_unchanged(&s3, key));
+            Ok(())
+        })
+        .unwrap();
+    retained.close().unwrap();
+}

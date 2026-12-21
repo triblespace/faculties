@@ -55,22 +55,31 @@ impl FacultyAccess for FacultyStore {
 /// A validation belongs to one exact revision and frozen read set; the
 /// node key is checked on every entry. A new borrow takes a fresh snapshot. Reuse
 /// only when every store lookup behind the original validation is unchanged.
-pub(super) struct CheckedWorkspace {
+pub(crate) struct CheckedWorkspace {
     workspace: Arc<crate::workspace::Workspace>,
+    host: Host,
     snapshot: FacultySnapshot,
     dependencies: triblespace::core::repo::StoreDependencies,
+    #[cfg(test)]
+    pub(crate) validations: usize,
 }
 
 impl CheckedWorkspace {
-    pub(super) fn validate(
+    pub(crate) fn validate(
         previous: &mut Option<Self>,
         storage: &Storage,
         snapshot: FacultySnapshot,
+        host: Host,
     ) -> Result<()> {
         use triblespace::core::{collection::observed_store::ObservedStore, repo::StoreSnapshot};
-        let workspace = storage.workspace.as_ref().expect("selected workspace");
+        let Some(workspace) = storage.workspace.as_ref() else {
+            *previous = None;
+            return Ok(());
+        };
         if let Some(old) = previous.as_mut() {
             if Arc::ptr_eq(&old.workspace, workspace)
+                && old.host == host
+                && storage.expected_node.as_ref().map(NodeId::host) == Some(host)
                 && snapshot
                     .changes_for(&old.snapshot, &old.dependencies)
                     .is_empty()
@@ -79,12 +88,18 @@ impl CheckedWorkspace {
                 return Ok(());
             }
         }
+        #[cfg(test)]
+        let prev_validations = previous.as_ref().map_or(0, |old| old.validations);
+        *previous = None;
         let observed = ObservedStore::new(snapshot);
         storage.validate_workspace_in(&observed)?;
         *previous = Some(Self {
             workspace: workspace.clone(),
+            host,
             dependencies: observed.dependencies(),
             snapshot: observed.into_inner(),
+            #[cfg(test)]
+            validations: prev_validations + 1,
         });
         Ok(())
     }
