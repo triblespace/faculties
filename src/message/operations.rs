@@ -344,9 +344,33 @@ where
     M: TriblePattern,
     R: TriblePattern,
 {
+    inbox_matching(message_facts, relation_facts, mine, None)
+}
+
+// A full id narrows all three joins, including the sender exclusion. With a
+// prefix we still resolve ambiguity over precisely the reader's inbox.
+fn select_id(
+    id: Variable<inlineencodings::GenId>,
+    exact: Option<Id>,
+) -> impl for<'a> triblespace::core::query::Constraint<'a> {
+    IntersectionConstraint::new(
+        exact
+            .into_iter()
+            .map(|value| id.is(value.to_inline()))
+            .collect(),
+    )
+}
+
+fn inbox_matching<M: TriblePattern, R: TriblePattern>(
+    message_facts: &M,
+    relation_facts: &R,
+    mine: &[Id],
+    exact: Option<Id>,
+) -> Vec<Envelope> {
     let direct = find!(
         (id: Id, from: Id, to: Id, body: message::TextHandle, created_at: IntervalValue),
         and!(
+            select_id(id, exact),
             SortedSlice::new_unchecked(mine).has(to),
             pattern!(message_facts, [{ ?id @
                 metadata::tag: &KIND_MESSAGE_ID,
@@ -370,6 +394,7 @@ where
         temp!(
             (member),
             and!(
+                select_id(id, exact),
                 SortedSlice::new_unchecked(mine).has(member),
                 pattern!(message_facts, [{ ?id @
                     metadata::tag: &KIND_MESSAGE_ID,
@@ -389,7 +414,7 @@ where
     // Sending is a property of the envelope, not of one witness of it: if any
     // witness names this identity as the sender the envelope is outgoing, so
     // inbox and outbox stay disjoint by id however many senders are asserted.
-    let sent: BTreeSet<Id> = outbox(message_facts, mine)
+    let sent: BTreeSet<Id> = outbox_matching(message_facts, mine, exact)
         .iter()
         .map(envelope_id)
         .collect();
@@ -404,9 +429,18 @@ pub(crate) fn outbox<M>(message_facts: &M, mine: &[Id]) -> Vec<Envelope>
 where
     M: TriblePattern,
 {
+    outbox_matching(message_facts, mine, None)
+}
+
+fn outbox_matching<M: TriblePattern>(
+    message_facts: &M,
+    mine: &[Id],
+    exact: Option<Id>,
+) -> Vec<Envelope> {
     find!(
         (id: Id, from: Id, to: Id, body: message::TextHandle, created_at: IntervalValue),
         and!(
+            select_id(id, exact),
             SortedSlice::new_unchecked(mine).has(from),
             pattern!(message_facts, [{ ?id @
                 metadata::tag: &KIND_MESSAGE_ID,
@@ -599,7 +633,12 @@ async fn ack(storage: &mut MessageStorage<'_, '_>, id: &str, by: &str) -> Result
             let mine = settled_identity(&identities, reader_id);
             // The prefix resolves against exactly what this reader may
             // acknowledge, so an id outside that inbox never names a message.
-            let delivered = inbox(message_facts, relation_facts, &mine);
+            let delivered = inbox_matching(
+                message_facts,
+                relation_facts,
+                &mine,
+                Id::from_hex(id.trim()),
+            );
             let message_id = crate::resolve_id_prefix(id, delivered.iter().map(envelope_id))
                 .map_err(|error| with_notes(error, &notes))?;
             if !delivered
@@ -2949,6 +2988,43 @@ mod tests {
             .iter()
             .map(envelope_id)
             .collect()
+    }
+
+    #[test]
+    fn exact_ack_selects_only_the_requested_inbox_witnesses() {
+        let me = test_id(0x71);
+        let other = test_id(0x72);
+        let group = test_id(0x73);
+        let snapshot = relations::group_snapshot_fragment(group, "group", &[me], &[]).unwrap();
+        let audience = snapshot.root().unwrap();
+        let people = snapshot.into_facts();
+        let direct = message::envelope_fragment(other, me, test_body(), at(1.0), None, None);
+        let broadcast = message::envelope_fragment(
+            other,
+            group,
+            test_body(),
+            at(2.0),
+            Some(audience),
+            Some(crate::schemas::message::GROUP_SNAPSHOT_BASIS_WITNESSED),
+        );
+        let own = message::envelope_fragment(me, me, test_body(), at(3.0), None, None);
+        let ids = [
+            direct.root().unwrap(),
+            broadcast.root().unwrap(),
+            own.root().unwrap(),
+            test_id(0x74),
+        ];
+        let mut messages = direct.into_facts() + broadcast.into_facts() + own.into_facts();
+        messages += entity! { ExclusiveId::force_ref(&ids[2]) @ local::from: other }.into_facts();
+        let all = inbox(&messages, &people, &[me]);
+        assert_eq!(all.len(), 2);
+        for id in ids {
+            let expected: Vec<_> = all.iter().filter(|row| row.0 == id).cloned().collect();
+            assert_eq!(
+                inbox_matching(&messages, &people, &[me], Some(id)),
+                expected
+            );
+        }
     }
 
     /// Delivery is decided by the audience frozen into the envelope at send
