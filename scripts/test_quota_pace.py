@@ -117,6 +117,87 @@ class QuotaPaceTest(unittest.TestCase):
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
         self.assertIn("isError", res.stdout)
 
+    def test_no_cross_workspace_cache_leak(self):
+        script = Path(__file__).resolve().with_name("quota-pace")
+        now = int(time.time())
+        view = {
+            "stale_after_secs": 21600,
+            "groups": [
+                {
+                    "provider": "codex",
+                    "window_secs": 604800,
+                    "observed_at": now - 60,
+                    "resets_at": now + 86400,
+                    "stale": False,
+                    "used_percent": 10.0,
+                    "elapsed_percent": 40.0,
+                }
+            ],
+        }
+        good_payload = {"content": [{"type": "text", "text": json.dumps(view)}]}
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            fake = tmp / "erlkonig"
+            cache_home = tmp / "cache"
+            data_dir = tmp / "data"
+            data_dir.mkdir()
+            fake.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "ws = sys.argv[sys.argv.index('--workspace') + 1]\n"
+                "if ws != 'private':\n"
+                "    sys.stderr.write(f'unknown workspace {ws}\\n')\n"
+                "    sys.exit(1)\n"
+                f"print(json.dumps({good_payload!r}))\n",
+                encoding="utf-8",
+            )
+            fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+            env = {
+                "PATH": "/usr/bin:/bin",
+                "HOME": str(tmp),
+                "XDG_CACHE_HOME": str(cache_home),
+            }
+            first = subprocess.run(
+                [
+                    "python3",
+                    str(script),
+                    "--due",
+                    "--provider",
+                    "codex",
+                    "--workspace",
+                    "private",
+                    "--erlkonig-bin",
+                    str(fake),
+                    "--data-dir",
+                    str(data_dir),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            second = subprocess.run(
+                [
+                    "python3",
+                    str(script),
+                    "--due",
+                    "--provider",
+                    "codex",
+                    "--workspace",
+                    "workspace-absent-for-test",
+                    "--erlkonig-bin",
+                    str(fake),
+                    "--data-dir",
+                    str(data_dir),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(second.returncode, 1, second.stdout + second.stderr)
+            self.assertIn("quota_show exited 1", second.stdout)
+            self.assertFalse(cache_home.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
