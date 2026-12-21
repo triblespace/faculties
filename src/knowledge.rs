@@ -600,6 +600,36 @@ pub fn revision_record(draft: RevisionDraft) -> Result<(Fragment, Id)> {
     Ok((output, revision))
 }
 
+pub fn intrinsic_tag_id(handle: TextHandle) -> Id {
+    entity! { metadata::name: handle }
+        .root()
+        .expect("intrinsic tag root")
+}
+
+/// Whether `id` (observed with `metadata::name: handle`) is a Knowledge tag
+/// rather than a named entity written by another faculty sharing the same
+/// collection (such as a Goals kind anchor, Relations group/profile snapshot,
+/// Files media type, or Code item).
+///
+/// Recognizes built-in [`TAG_SPECS`] entries, intrinsic tag entities
+/// (`entity! { metadata::name: handle }`), and legacy non-intrinsic tag IDs
+/// already attached to a Knowledge revision.
+pub fn is_tag_entity<P: TriblePattern>(facts: &P, id: Id, handle: TextHandle) -> bool {
+    if TAG_SPECS.iter().any(|(spec_id, _)| *spec_id == id) || id == intrinsic_tag_id(handle) {
+        return true;
+    }
+    if id == KIND_REVISION || id == KIND_VERSION_ID {
+        return false;
+    }
+    exists!(
+        (),
+        pattern!(facts, [{ _?rev @ metadata::tag: &KIND_REVISION, metadata::tag: id }])
+    ) || exists!(
+        (),
+        pattern!(facts, [{ _?rev @ metadata::tag: &KIND_VERSION_ID, metadata::tag: id }])
+    )
+}
+
 pub fn tag_record(name: &str) -> Result<(Fragment, Id, String)> {
     let normalized = name.trim().to_lowercase();
     if normalized.is_empty() {
@@ -947,11 +977,13 @@ impl FrontierModel {
         for (id, _) in TAG_SPECS {
             kinds.insert(id, OtherKind::Tag);
         }
-        for id in find!(
-            id: Id,
-            pattern!(facts, [{ ?id @ metadata::name: _?name }])
+        for (id, handle) in find!(
+            (id: Id, handle: TextHandle),
+            pattern!(facts, [{ ?id @ metadata::name: ?handle }])
         ) {
-            kinds.insert(id, OtherKind::Tag);
+            if is_tag_entity(facts, id, handle) {
+                kinds.insert(id, OtherKind::Tag);
+            }
         }
         for id in find!(
             id: Id,

@@ -343,7 +343,9 @@ pub(crate) fn semantic_bodies(cosines: &[(TextHandle, f32)]) -> Vec<(TextHandle,
 
 fn named_tags<P: TriblePattern>(facts: &P, name: &str) -> BTreeSet<Id> {
     let name: TextHandle = name.to_owned().to_blob().get_handle();
-    find!(tag: Id, pattern!(facts, [{ ?tag @ metadata::name: name }])).collect()
+    find!(tag: Id, pattern!(facts, [{ ?tag @ metadata::name: name }]))
+        .filter(|&tag| is_tag_entity(facts, tag, name))
+        .collect()
 }
 
 /// A tag name can have multiple IDs (or case spellings) after a merge.

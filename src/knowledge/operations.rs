@@ -837,6 +837,9 @@ fn tag_ids_named<P: TriblePattern>(
         (id: Id, handle: schema::TextHandle),
         pattern!(facts, [{ ?id @ metadata::name: ?handle }])
     ) {
+        if !knowledge_model::is_tag_entity(facts, id, handle) {
+            continue;
+        }
         if read_string(reader, handle)?.eq_ignore_ascii_case(wanted) {
             ids.insert(id);
         }
@@ -874,6 +877,9 @@ fn resolve_tags<P: TriblePattern>(
         (id: Id, handle: schema::TextHandle),
         pattern!(facts, [{ ?id @ metadata::name: ?handle }])
     ) {
+        if !knowledge_model::is_tag_entity(facts, id, handle) {
+            continue;
+        }
         by_name
             .entry(read_string(reader, handle)?.to_ascii_lowercase())
             .or_default()
@@ -2131,6 +2137,9 @@ fn cmd_tag_list(storage: KnowledgeStorage<'_>, out: &mut Out<'_>) -> Result<()> 
             (id: Id, handle: schema::TextHandle),
             pattern!(&view.facts, [{ ?id @ metadata::name: ?handle }])
         ) {
+            if !knowledge_model::is_tag_entity(&view.facts, id, handle) {
+                continue;
+            }
             rows.push((
                 read_string(&view.reader, handle)?,
                 id,
