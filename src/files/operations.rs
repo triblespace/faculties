@@ -3517,6 +3517,35 @@ mod tests {
         (fragment, root, import_id)
     }
 
+    #[test]
+    fn offline_search_reads_file_metadata_without_the_original() {
+        let path = "/server/archive/report.txt";
+        let (mut staged, id, _) = imported(path);
+        staged += entity! { ExclusiveId::force_ref(&id) @ file::tag: "annual" };
+        let content = contents_of(staged.facts(), id)[0];
+
+        // Keep all the import facts, but only the referenced text blobs.
+        let mut local = Fragment::from(staged.facts().clone());
+        for text in ["report.txt", "text/plain", "annual", path] {
+            local.put::<blobencodings::UTF8String, _>(text.to_owned());
+        }
+        let (_pile, files) = committed(local);
+        for query in ["REPORT", "text/plain", "annual"] {
+            let hits = files.search_hits(query).unwrap().hits;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].holder, fmt_id(id));
+            assert_eq!(hits[0].content, handle_hex(content));
+            assert_eq!(hits[0].name, "report.txt");
+        }
+        assert!(files.imports().unwrap().contains(path));
+        let error = files.get(&fmt_id(id)).err().expect("original is absent");
+        let missing = error
+            .chain()
+            .find_map(|e| e.downcast_ref::<MissingBlob>())
+            .unwrap();
+        assert_eq!(missing.handle.raw, content.raw);
+    }
+
     fn directory(name: &str, children: Fragment) -> Fragment {
         let mut fragment = Fragment::empty();
         let name: TextHandle = fragment.put(name.to_owned());
