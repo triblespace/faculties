@@ -190,6 +190,7 @@ struct Session {
     /// fold's host cannot change under an open store.
     host: VerifyingKey,
     owns_pile: bool,
+    checked: Option<CheckedWorkspace>,
 }
 
 impl Session {
@@ -262,6 +263,62 @@ impl std::fmt::Debug for Storage {
             .field("local_only", &self.local_only)
             .field("shared", &self.shared.is_some())
             .finish()
+    }
+}
+
+/// Process-local change guard for one or more collection roots on a retained
+/// [`Storage`]. Checks `StoreSnapshot::changes_for` (records + capability
+/// proofs) and `StoreChanges::BLOBS` in microseconds, avoiding repeated cover
+/// selection and Rank9 attachment reads when nothing changed.
+#[derive(Default)]
+pub struct ScopeWatch {
+    state: Option<(
+        FacultySnapshot,
+        triblespace::core::repo::StoreDependencies,
+        VerifyingKey,
+    )>,
+    #[cfg(test)]
+    pub(crate) hits: usize,
+}
+
+impl ScopeWatch {
+    /// Returns `true` when `snapshot` has zero record, capability-proof, or
+    /// blob changes relative to the last recorded watch state for `signer`.
+    pub fn is_unchanged(&mut self, snapshot: &FacultySnapshot, signer: VerifyingKey) -> bool {
+        use triblespace::core::repo::{StoreChanges, StoreSnapshot};
+        let Some((prev, deps, prev_signer)) = &self.state else {
+            return false;
+        };
+        let unchanged = *prev_signer == signer
+            && snapshot.changes_for(prev, deps).is_empty()
+            && !snapshot.changes_since(prev).contains(StoreChanges::BLOBS);
+        #[cfg(test)]
+        if unchanged {
+            self.hits += 1;
+        }
+        unchanged
+    }
+
+    /// Clear any retained watch state (call before re-evaluating so an error
+    /// or incomplete observation never leaves an older watermark active).
+    pub fn clear(&mut self) {
+        self.state = None;
+    }
+
+    /// Record `snapshot` as clean for `collections` under `signer`.
+    pub fn record(
+        &mut self,
+        snapshot: FacultySnapshot,
+        signer: VerifyingKey,
+        collections: impl IntoIterator<Item = CollectionHandle>,
+    ) {
+        let mut deps = triblespace::core::repo::StoreDependencies::default();
+        deps.capability_proofs = true;
+        for handle in collections {
+            deps.records
+                .insert(CollectionRecordSelector::Collection(handle));
+        }
+        self.state = Some((snapshot, deps, signer));
     }
 }
 
@@ -848,6 +905,7 @@ impl Storage {
                 runtime,
                 host,
                 owns_pile,
+                checked: None,
             });
         }
         let opened_as = state.session.as_ref().expect("initialized above").host;
@@ -899,15 +957,13 @@ impl Storage {
     ) -> Result<T> {
         if self.shared.is_some() {
             return self.with_session(signer.verifying_key(), |session| {
-                self.validate_workspace_at(
-                    session.store.as_mut().expect("open store"),
+                let store = session.store.as_mut().expect("open store");
+                self.validate_workspace_checked(
+                    store,
                     signer.verifying_key(),
+                    &mut session.checked,
                 )?;
-                operation(
-                    session.store.as_mut().expect("open store"),
-                    &signer,
-                    &session.runtime,
-                )
+                operation(store, &signer, &session.runtime)
             });
         }
         let runtime = Arc::new(runtime()?);

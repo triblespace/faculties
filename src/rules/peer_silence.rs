@@ -677,6 +677,8 @@ type Frame = Cover<blobencodings::SimpleArchive>;
 pub struct Observer {
     seen: Option<(Frame, Option<(Frame, Frame, Frame)>)>,
     recheck_at: Option<i128>,
+    watch: crate::storage::ScopeWatch,
+    watched_at: Option<i128>,
     retry: Option<std::time::Instant>,
 }
 
@@ -700,34 +702,56 @@ impl Observer {
         if !routes_ready_for_observer(storage) {
             return Ok(());
         }
+        let now_ns = nanos(now);
         let changed = storage.with_store(|store, signer, runtime| {
             let key = signer.verifying_key();
             let local: HostKey = key.to_inline();
             if local != host {
                 return Ok(None);
             }
+            let sampled = store.snapshot()?;
+            if self.watched_at.is_some_and(|at| now_ns >= at)
+                && self.recheck_at.is_none_or(|at| now_ns < at)
+                && self.watch.is_unchanged(&sampled, key)
+            {
+                return Ok(None);
+            }
+            self.watch.clear();
+            self.watched_at = None;
             let root = storage.open_collection_read(store, RULES, key, runtime)?;
-            let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
+            let reader = AcquiringReader::new(sampled.clone(), runtime.clone());
             let selected = reader.collection_acquiring(root)?;
             let rules_frame = selected.cover().clone();
             let same = self.seen.as_ref().filter(|(old, _)| *old == rules_frame);
             if matches!(same, Some((_, None))) {
+                self.watch.record(sampled, key, [root.handle()]);
+                self.watched_at = Some(now_ns);
                 return Ok(None);
             }
-            let mut frame_for = |scope| -> Result<Frame> {
-                let col = storage.open_collection_read(store, scope, key, runtime)?;
-                Ok(reader.collection_acquiring(col)?.cover().clone())
-            };
+            let mut frame_for =
+                |scope| -> Result<(triblespace::core::collection::CollectionHandle, Frame)> {
+                    let col = storage.open_collection_read(store, scope, key, runtime)?;
+                    Ok((
+                        col.handle(),
+                        reader.collection_acquiring(col)?.cover().clone(),
+                    ))
+                };
             let mut frames = None;
             if let Some((_, Some((old_health, old_msg, old_spawn)))) = same {
-                let cur_health = frame_for(SWARM_HEALTH)?;
-                let cur_msg = frame_for(MESSAGE)?;
-                let cur_spawn = frame_for(SPAWN)?;
+                let (health_handle, cur_health) = frame_for(SWARM_HEALTH)?;
+                let (msg_handle, cur_msg) = frame_for(MESSAGE)?;
+                let (spawn_handle, cur_spawn) = frame_for(SPAWN)?;
                 if *old_health == cur_health
                     && *old_msg == cur_msg
                     && *old_spawn == cur_spawn
-                    && self.recheck_at.is_none_or(|at| nanos(now) < at)
+                    && self.recheck_at.is_none_or(|at| now_ns < at)
                 {
+                    self.watch.record(
+                        sampled,
+                        key,
+                        [root.handle(), health_handle, msg_handle, spawn_handle],
+                    );
+                    self.watched_at = Some(now_ns);
                     return Ok(None);
                 }
                 frames = Some((cur_health, cur_msg, cur_spawn));
@@ -740,18 +764,24 @@ impl Observer {
             });
             let Some((watch_id, watch, installed_at)) = active_watch(&facts, host)? else {
                 self.seen = Some((rules_frame, None));
+                self.recheck_at = None;
+                self.watch.record(sampled, key, [root.handle()]);
+                self.watched_at = Some(now_ns);
                 return Ok(None);
             };
             if !env_selected || watch.peers.is_empty() {
                 self.seen = Some((rules_frame, None));
+                self.recheck_at = None;
+                self.watch.record(sampled, key, [root.handle()]);
+                self.watched_at = Some(now_ns);
                 return Ok(None);
             }
             let (health_frame, msg_frame, spawn_frame) = match frames {
                 Some(triple) => triple,
                 None => (
-                    frame_for(SWARM_HEALTH)?,
-                    frame_for(MESSAGE)?,
-                    frame_for(SPAWN)?,
+                    frame_for(SWARM_HEALTH)?.1,
+                    frame_for(MESSAGE)?.1,
+                    frame_for(SPAWN)?.1,
                 ),
             };
             let brief_text = reader

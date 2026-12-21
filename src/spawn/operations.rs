@@ -6932,6 +6932,7 @@ impl Spawn {
         let mut init = (handoff.is_some() && observe.is_some())
             .then(|| InitReader::new(self.launch.file(&request.name, "report"), request.provider));
         let mut started = None;
+        let mut despawn_watch = crate::storage::ScopeWatch::default();
         let mut round = 0u64;
         loop {
             if stopping() {
@@ -7004,7 +7005,7 @@ impl Spawn {
                 // A zooid that despawned during this context, by its own word or
                 // its spawner's, is fed nothing more: its input closes, its
                 // turn ends, and no next context starts.
-                match self.despawned_since(&request.name, started) {
+                match self.despawned_since_watched(&request.name, started, &mut despawn_watch) {
                     Ok(Some(_)) => {
                         end_custody();
                         return Ok(FeedEnd::Despawned);
@@ -7089,6 +7090,38 @@ impl Spawn {
                 std::thread::sleep((deadline - now).min(Duration::from_millis(100)));
             }
         }
+    }
+
+    /// Fast path for `feed_held`'s 1-second despawn check: skips `maintain_attached`,
+    /// `acquire_facts`, and `show` when `Spawn` records, proofs, and blobs are
+    /// unchanged since the last `Ok(None)` observation.
+    fn despawned_since_watched(
+        &self,
+        name: &str,
+        since: hifitime::Epoch,
+        watch: &mut crate::storage::ScopeWatch,
+    ) -> Result<Option<Id>> {
+        let fast = self.storage.with_store(|pile, signer, runtime| {
+            let key = signer.verifying_key();
+            let sampled = pile.snapshot()?;
+            if watch.is_unchanged(&sampled, key) {
+                return Ok(None);
+            }
+            watch.clear();
+            let spawn_root = self
+                .storage
+                .open_collection_read(pile, crate::schemas::spawn::DEFAULT_SCOPE_ID, key, runtime)?
+                .handle();
+            Ok(Some((sampled, key, spawn_root)))
+        })?;
+        let Some((sampled_before, key, spawn_root)) = fast else {
+            return Ok(None);
+        };
+        let found = self.despawned_since(name, since)?;
+        if found.is_none() {
+            watch.record(sampled_before, key, [spawn_root]);
+        }
+        Ok(found)
     }
 
     /// Record the quota readings a fed Claude's report holds that are due

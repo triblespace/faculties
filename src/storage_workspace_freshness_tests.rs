@@ -295,3 +295,50 @@ fn checked_workspace_reuses_and_rejects_different_pin_or_withdrawal() {
     pin_a.close().unwrap();
     pin_b.close().unwrap();
 }
+
+#[test]
+fn scope_watch_reuses_unchanged_and_invalidates_on_record_signer_or_clear() {
+    let fixture = Fixture::new();
+    let retained = fixture.storage.clone().retained();
+    retained
+        .with_store(|store, signer, _| {
+            let key = signer.verifying_key();
+            let other = SigningKey::from_bytes(&[99; 32]).verifying_key();
+            let col = crate::collection_names::open(
+                store,
+                crate::schemas::config::DEFAULT_SCOPE_ID,
+                key,
+            )?;
+            let mut watch = ScopeWatch::default();
+            let s0 = store.snapshot()?;
+            assert!(!watch.is_unchanged(&s0, key));
+
+            watch.record(s0.clone(), key, [col.handle()]);
+            let s1 = store.snapshot()?;
+            assert!(watch.is_unchanged(&s1, key));
+            assert_eq!(watch.hits, 1);
+            // Wrong signer misses without incrementing hits.
+            assert!(!watch.is_unchanged(&s1, other));
+            assert_eq!(watch.hits, 1);
+
+            // Committing to the watched collection invalidates the watch.
+            store.commit(
+                col,
+                signer,
+                entity! { metadata::description: "watch-invalidator" },
+            )?;
+            let s2 = store.snapshot()?;
+            assert!(!watch.is_unchanged(&s2, key));
+
+            // Re-anchoring restores hits; clear() forces a miss.
+            watch.record(s2, key, [col.handle()]);
+            let s3 = store.snapshot()?;
+            assert!(watch.is_unchanged(&s3, key));
+            assert_eq!(watch.hits, 2);
+            watch.clear();
+            assert!(!watch.is_unchanged(&s3, key));
+            Ok(())
+        })
+        .unwrap();
+    retained.close().unwrap();
+}
