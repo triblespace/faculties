@@ -62,22 +62,13 @@ pub fn zooid_tail_past<P: TriblePattern>(
     let mut empty = Vec::new();
     let mut forked = Vec::new();
     for &ctx in &contexts {
-        let mut held: Vec<Id> = find!(
-            node: Id,
-            pattern!(facts, [
-                { _?occurrence @ occurrence::of: _?witness, context::in_context: ctx },
-                { _?witness @ witness::projects_to: ?node }
-            ])
-        )
-        .collect();
+        let held = context_nodes(facts, ctx);
         if held.is_empty() {
             empty.push(ctx);
             continue;
         }
         // A successor outside this context must not hide its tail. Bind the
         // held nodes once per relation, rather than opening two queries per node.
-        held.sort_unstable();
-        held.dedup();
         let members = SortedSlice::new_unchecked(&held);
         continued.extend(find!(
             tail: Id,
@@ -173,6 +164,38 @@ pub fn zooid_tail_past<P: TriblePattern>(
             )
         }
     }
+}
+
+/// Only membership matters at each hop. Project each set once so a
+/// multi-segment archive need not keep probing all three relations for
+/// every binding. Links may be in different segments, or many-to-many.
+fn context_nodes<P: TriblePattern>(facts: &P, ctx: Id) -> Vec<Id> {
+    fn ids(values: impl Iterator<Item = Id>) -> Vec<Id> {
+        let mut ids: Vec<_> = values.collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    let occurrences = ids(find!(
+        id: Id, pattern!(facts, [{ ?id @ context::in_context: ctx }])
+    ));
+    let occurrences = SortedSlice::new_unchecked(&occurrences);
+    let witnesses = ids(find!(
+        id: Id,
+        temp!((o), and!(
+            occurrences.has(o),
+            pattern!(facts, [{ ?o @ occurrence::of: ?id }])
+        ))
+    ));
+    let witnesses = SortedSlice::new_unchecked(&witnesses);
+    ids(find!(
+        id: Id,
+        temp!((w), and!(
+            witnesses.has(w),
+            pattern!(facts, [{ ?w @ witness::projects_to: ?id }])
+        ))
+    ))
 }
 
 /// A tip is behind iff a different tip can be reached by following
@@ -420,6 +443,40 @@ pub(crate) mod tests {
         let err = archive.tail("a").unwrap_err().to_string();
         assert!(err.contains("diverges"), "{err}");
         assert!(err.contains(&format!("{first:x}")) && err.contains(&format!("{second:x}")));
+    }
+
+    #[test]
+    fn continuation_follows_all_paths_across_overlapping_segments() {
+        use triblespace::core::blob::encodings::succinctarchive::SuccinctArchive;
+        let mut archive = Archive::default();
+        let context = ctx();
+        archive.named(context, "a");
+        let (o, w1, w2, left, right) = (ctx(), ctx(), ctx(), ctx(), ctx());
+        let segment = |f: Fragment| SuccinctArchive::from(&TribleSet::from(f));
+        let membership =
+            segment(entity! { ExclusiveId::force_ref(&o) @ context::in_context: context });
+        let links = segment(
+            entity! { ExclusiveId::force_ref(&o) @ occurrence::of: w1, occurrence::of: w2 },
+        );
+        let first = segment(entity! { ExclusiveId::force_ref(&w1) @ witness::projects_to: left });
+        let same = segment(entity! { ExclusiveId::force_ref(&w2) @ witness::projects_to: left });
+        let facts = crate::storage::FactArchive::new(vec![
+            segment(archive.facts),
+            membership,
+            links,
+            first.clone(),
+            first,
+            same,
+        ]);
+        assert_eq!(zooid_tail(&facts, "a").unwrap(), Some(left));
+        let fork = segment(entity! { ExclusiveId::force_ref(&w2) @ witness::projects_to: right });
+        let error = zooid_tail(&facts.with_segments([fork]), "a")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("{left:x}")) && error.contains(&format!("{right:x}")),
+            "{error}"
+        );
     }
 
     #[test]
