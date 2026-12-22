@@ -233,3 +233,183 @@ impl Catalog {
             .collect()
     }
 }
+
+/// How a hosted MCP session binds an explicit caller-supplied actor field on a
+/// write tool to the authenticated zooid's identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallerPersonaBinding {
+    /// The field names a Relations person (label, alias, or 32-hex ID).
+    /// Hosted MCP verifies it against the grant's typed persona `Id` and pins
+    /// the argument to the canonical lowercase 32-hex `Id` before passing it
+    /// onward so no later lookup can change the actor.
+    RelationsId(&'static str),
+    /// The field carries a literal persona name string (not a Relations hex
+    /// ID, e.g. `discord_say.persona` or session cursor keys). Hosted MCP
+    /// verifies it against the grant's identity and preserves the grant's
+    /// persona name.
+    LiteralName(&'static str),
+}
+
+impl CallerPersonaBinding {
+    pub fn field(self) -> &'static str {
+        match self {
+            Self::RelationsId(field) | Self::LiteralName(field) => field,
+        }
+    }
+}
+
+/// Return the actor-attribution argument field that a hosted zooid session must
+/// bind to the authenticated run's persona for `tool`, given its parsed JSON
+/// argument object.
+///
+/// Returns `None` for tools without caller-attribution writes, pure read-only
+/// inspection tools (`message_list.reader`, `mail_list.persona`, `orient_poll`
+/// with `peek != false`), and non-actor `from` fields (timestamps, revision
+/// numbers, search filters, `message_ack_all.from` sender filter).
+pub fn caller_persona_binding(
+    tool: &str,
+    arguments: &serde_json::Map<String, serde_json::Value>,
+) -> Option<CallerPersonaBinding> {
+    match tool {
+        "message_send" | "alarm_raise" | "alarm_ack" | "alarm_resolve" | "alarm_note" => {
+            Some(CallerPersonaBinding::RelationsId("from"))
+        }
+        "message_ack" | "message_ack_all" | "secrets_request_decline" => {
+            Some(CallerPersonaBinding::RelationsId("by"))
+        }
+        "secrets_request_declare" => Some(CallerPersonaBinding::RelationsId("requester")),
+        "discord_exclusive_request"
+        | "discord_exclusive_end"
+        | "goals_add"
+        | "goals_move"
+        | "goals_note"
+        | "goals_prioritize"
+        | "goals_deprioritize"
+        | "knowledge_create"
+        | "knowledge_edit"
+        | "mail_read"
+        | "memory_create"
+        | "memory_correct"
+        | "orient_baseline"
+        | "orient_next"
+        | "orient_show"
+        | "orient_wake"
+        | "relations_tie_add"
+        | "relations_tie_end"
+        | "zooid_brief"
+        | "zooid_despawn" => Some(CallerPersonaBinding::RelationsId("persona")),
+        "orient_poll" => {
+            if arguments.get("peek").and_then(|v| v.as_bool()) == Some(false) {
+                Some(CallerPersonaBinding::RelationsId("persona"))
+            } else {
+                None
+            }
+        }
+        "discord_say"
+        | "archive_replay_start"
+        | "archive_replay_stop"
+        | "archive_replay"
+        | "memory_consolidate_start"
+        | "memory_consolidate_stop"
+        | "memory_consolidate"
+        | "memory_replay_start"
+        | "memory_replay_stop"
+        | "memory_replay" => Some(CallerPersonaBinding::LiteralName("persona")),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn caller_persona_binding_classifies_every_catalog_tool() {
+        let catalog = Catalog::new(Config::new("/nonexistent/catalog-schema-check.pile"));
+        let actor_like_fields: BTreeSet<&str> = [
+            "from",
+            "by",
+            "persona",
+            "reader",
+            "requester",
+            "author",
+            "actor",
+        ]
+        .into_iter()
+        .collect();
+        let non_actor_or_readonly: BTreeSet<(&str, &str)> = [
+            // Read-only peer inspection (kept open across hosted zooids).
+            ("mail_list", "persona"),
+            ("message_list", "reader"),
+            // Non-actor `from` fields (timestamps, revision indexes, filters).
+            ("archive_replay_start", "from"),
+            ("events_add", "from"),
+            ("events_list", "from"),
+            ("feed_coverage", "from"),
+            ("knowledge_diff", "from"),
+            ("mail_fetch", "from"),
+            ("memory_replay_start", "from"),
+            ("message_ack_all", "from"),
+        ]
+        .into_iter()
+        .collect();
+
+        let empty_args = serde_json::Map::new();
+        let mut consuming_orient_args = serde_json::Map::new();
+        consuming_orient_args.insert("peek".to_owned(), serde_json::Value::Bool(false));
+
+        let mut seen_tools = BTreeSet::new();
+        for (tool, schema_json) in catalog.tools() {
+            seen_tools.insert(tool.name);
+            let schema: serde_json::Value = serde_json::from_str(schema_json)
+                .unwrap_or_else(|err| panic!("invalid JSON schema for {}: {err}", tool.name));
+            let props = schema
+                .get("properties")
+                .and_then(|v| v.as_object())
+                .unwrap_or_else(|| panic!("missing properties object for {}", tool.name));
+
+            let binding = if tool.name == "orient_poll" {
+                assert_eq!(caller_persona_binding(tool.name, &empty_args), None);
+                let mut peek_true = serde_json::Map::new();
+                peek_true.insert("peek".to_owned(), serde_json::Value::Bool(true));
+                assert_eq!(caller_persona_binding(tool.name, &peek_true), None);
+                caller_persona_binding(tool.name, &consuming_orient_args)
+            } else {
+                caller_persona_binding(tool.name, &empty_args)
+            };
+
+            if let Some(bound) = binding {
+                assert!(
+                    props.contains_key(bound.field()),
+                    "caller_persona_binding({:?}) named {:?}, which is absent from its schema",
+                    tool.name,
+                    bound.field()
+                );
+            }
+
+            for prop in props.keys() {
+                if !actor_like_fields.contains(prop.as_str()) {
+                    continue;
+                }
+                let is_bound = binding.is_some_and(|b| b.field() == prop.as_str());
+                let is_explicitly_exempt =
+                    non_actor_or_readonly.contains(&(tool.name, prop.as_str()));
+                assert!(
+                    is_bound ^ is_explicitly_exempt,
+                    "tool {:?} property {:?} must be classified as either bound or explicitly non-actor/read-only (bound={is_bound}, exempt={is_explicitly_exempt})",
+                    tool.name,
+                    prop
+                );
+            }
+        }
+
+        // Every explicitly exempt entry must still correspond to a real tool.
+        for (tool_name, _) in &non_actor_or_readonly {
+            assert!(
+                seen_tools.contains(tool_name),
+                "exempt tool {tool_name:?} is no longer in Catalog"
+            );
+        }
+    }
+}
