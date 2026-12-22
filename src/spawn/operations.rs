@@ -409,10 +409,47 @@ impl Renderer for LibraryRenderer {
     }
 }
 
+/// Validate an additional hosted MCP server name so it is safe across all
+/// harness configs (Claude `mcp__<server>__`, Codex TOML bare keys, Vibe TOML,
+/// Agy per-server directories, shell `case` labels, and credential filenames).
+pub fn validate_mcp_server_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 48 {
+        bail!(
+            "hosted MCP server name {:?} must be 1..=48 ASCII characters",
+            name
+        );
+    }
+    let bytes = name.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        bail!(
+            "hosted MCP server name {:?} must start with an ASCII letter or digit",
+            name
+        );
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        bail!(
+            "hosted MCP server name {:?} may contain only ASCII letters, digits, '-' and '_'",
+            name
+        );
+    }
+    if name.eq_ignore_ascii_case("faculties") {
+        bail!(
+            "hosted MCP server name {:?} is reserved for the primary workspace",
+            name
+        );
+    }
+    Ok(())
+}
+
 /// Hosted MCP bridge configuration supplied by the Erlkönig node that parents
 /// a run. When present, the unit script's `mcp` branch execs this bridge with
 /// a per-run credential path (`<credential_dir>/<name>-<run:x>.mcp-token`)
-/// instead of starting a standalone `faculties mcp` process.
+/// instead of starting a standalone `faculties mcp` process. Additional named
+/// workspace connections in `extra_servers` mount alongside `"faculties"` and
+/// read `<credential_dir>/<name>-<run:x>-<server>.mcp-token`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostedMcp {
     /// Absolute path to the `erlkonig` executable.
@@ -421,13 +458,21 @@ pub struct HostedMcp {
     pub url: String,
     /// Private directory where the hosting owner writes `<name>-<run:x>.mcp-token`.
     pub credential_dir: PathBuf,
+    /// Additional workspace-scoped MCP server names mounted beside `"faculties"`.
+    pub extra_servers: Vec<String>,
 }
 
 impl HostedMcp {
-    /// Exact credential file path bound to one committed run.
+    /// Exact credential file path bound to one committed run's primary server.
     pub fn credential_path(&self, name: &str, run: Id) -> PathBuf {
         self.credential_dir
             .join(format!("{name}-{run:x}.mcp-token"))
+    }
+
+    /// Exact credential file path bound to one additional named MCP server.
+    pub fn server_credential_path(&self, name: &str, run: Id, server: &str) -> PathBuf {
+        self.credential_dir
+            .join(format!("{name}-{run:x}-{server}.mcp-token"))
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
@@ -474,6 +519,14 @@ impl HostedMcp {
             "hosted MCP credential dir",
             &self.credential_dir.display().to_string(),
         )?;
+        let mut seen = std::collections::BTreeSet::new();
+        for server in &self.extra_servers {
+            validate_mcp_server_name(server)?;
+            let lower = server.to_ascii_lowercase();
+            if !seen.insert(lower) {
+                bail!("duplicate hosted MCP server name {:?}", server);
+            }
+        }
         Ok(())
     }
 }
@@ -1065,28 +1118,46 @@ impl LaunchConfig {
     }
 }
 
+/// The MCP server(s) every zooid gets, as a claude `--mcp-config` file: its
+/// unit script run as `mcp` (for primary `"faculties"`) and `mcp <server>`
+/// for each additional mounted workspace.
+pub fn claude_mcp_config_with_servers(script: &Path, extra_servers: &[&str]) -> String {
+    let mut servers = serde_json::Map::new();
+    servers.insert(
+        "faculties".to_owned(),
+        serde_json::json!({
+            "type": "stdio",
+            "command": "/bin/bash",
+            "args": [script.display().to_string(), "mcp"],
+        }),
+    );
+    for server in extra_servers {
+        servers.insert(
+            (*server).to_owned(),
+            serde_json::json!({
+                "type": "stdio",
+                "command": "/bin/bash",
+                "args": [script.display().to_string(), "mcp", *server],
+            }),
+        );
+    }
+    let config = serde_json::json!({ "mcpServers": servers });
+    format!("{config}\n")
+}
+
 /// The MCP server every zooid gets, as a claude `--mcp-config` file: its
 /// unit script run as `mcp`, which execs `faculties mcp` in the
 /// environment the script exports for the CLI.
 pub fn claude_mcp_config(script: &Path) -> String {
-    let config = serde_json::json!({
-        "mcpServers": {
-            "faculties": {
-                "type": "stdio",
-                "command": "/bin/bash",
-                "args": [script.display().to_string(), "mcp"],
-            }
-        }
-    });
-    format!("{config}\n")
+    claude_mcp_config_with_servers(script, &[])
 }
 
-/// The same server as codex `config.toml`, the whole of it: no model, hook
+/// The same server(s) as codex `config.toml`, the whole of it: no model, hook
 /// trust or other server. `script` is unit-safe (no quotes or backslashes),
 /// so a basic TOML string holds it verbatim. codex's defaults would cut a
 /// tool call at 60 s and a cold first call can take longer.
-pub fn codex_mcp_config(script: &Path) -> String {
-    format!(
+pub fn codex_mcp_config_with_servers(script: &Path, extra_servers: &[&str]) -> String {
+    let mut out = format!(
         "# Written by `zooid` for this run. Nothing else is configured here.\n\
          [mcp_servers.faculties]\n\
          command = \"/bin/bash\"\n\
@@ -1094,7 +1165,23 @@ pub fn codex_mcp_config(script: &Path) -> String {
          startup_timeout_sec = 120\n\
          tool_timeout_sec = 3600\n",
         script.display()
-    )
+    );
+    for server in extra_servers {
+        out.push_str(&format!(
+            "\n\
+             [mcp_servers.{server}]\n\
+             command = \"/bin/bash\"\n\
+             args = [\"{}\", \"mcp\", \"{server}\"]\n\
+             startup_timeout_sec = 120\n\
+             tool_timeout_sec = 3600\n",
+            script.display()
+        ));
+    }
+    out
+}
+
+pub fn codex_mcp_config(script: &Path) -> String {
+    codex_mcp_config_with_servers(script, &[])
 }
 
 /// Mistral Large 4's list price, US dollars per million input tokens.
@@ -1119,8 +1206,13 @@ pub fn vibe_thinking(effort: &str) -> &'static str {
 /// Mistral publishes none for Large 4, and vibe then bills cached tokens at
 /// the input price, so its cost estimate and the `--max-price` cap err high.
 /// `script` and `model` are unit-safe, so basic TOML strings hold them.
-pub fn vibe_config(script: &Path, model: &str, thinking: &str) -> String {
-    format!(
+pub fn vibe_config_with_servers(
+    script: &Path,
+    model: &str,
+    thinking: &str,
+    extra_servers: &[&str],
+) -> String {
+    let mut out = format!(
         "# Written by `zooid` for this run. Nothing else is configured here.\n\
          active_model = \"{model}\"\n\
          enable_telemetry = false\n\
@@ -1155,7 +1247,25 @@ pub fn vibe_config(script: &Path, model: &str, thinking: &str) -> String {
          startup_timeout_sec = 120\n\
          tool_timeout_sec = 3600\n",
         script.display()
-    )
+    );
+    for server in extra_servers {
+        out.push_str(&format!(
+            "\n\
+             [[mcp_servers]]\n\
+             name = \"{server}\"\n\
+             transport = \"stdio\"\n\
+             command = \"/bin/bash\"\n\
+             args = [\"{}\", \"mcp\", \"{server}\"]\n\
+             startup_timeout_sec = 120\n\
+             tool_timeout_sec = 3600\n",
+            script.display()
+        ));
+    }
+    out
+}
+
+pub fn vibe_config(script: &Path, model: &str, thinking: &str) -> String {
+    vibe_config_with_servers(script, model, thinking, &[])
 }
 
 /// Reserve an empty Vibe home exclusively for one run.
@@ -4597,15 +4707,33 @@ impl Spawn {
                     ));
                 }
             }
-            let hosted_mcp_parts = match &launch.hosted_mcp {
+            let (hosted_mcp_parts, hosted_mcp_extra_parts) = match &launch.hosted_mcp {
                 Some(hosted) => {
                     let cred = hosted.credential_path(&name, run);
                     let cred_text = text(&cred);
                     super::require_shell_path("hosted MCP credential", &cred_text)?;
-                    Some((text(&hosted.program), cred_text, hosted.url.clone()))
+                    let mut extra = Vec::with_capacity(hosted.extra_servers.len());
+                    for server in &hosted.extra_servers {
+                        let extra_cred = hosted.server_credential_path(&name, run, server);
+                        let extra_cred_text = text(&extra_cred);
+                        super::require_shell_path("hosted MCP credential", &extra_cred_text)?;
+                        extra.push((server.clone(), extra_cred_text));
+                    }
+                    (
+                        Some((text(&hosted.program), cred_text, hosted.url.clone())),
+                        extra,
+                    )
                 }
-                None => None,
+                None => (None, Vec::new()),
             };
+            let hosted_mcp_extra_refs: Vec<(&str, &str)> = hosted_mcp_extra_parts
+                .iter()
+                .map(|(server, cred)| (server.as_str(), cred.as_str()))
+                .collect();
+            let extra_server_names: Vec<&str> = hosted_mcp_extra_parts
+                .iter()
+                .map(|(server, _)| server.as_str())
+                .collect();
             let script = super::unit_script(&ScriptFacts {
                 name: &name,
                 run,
@@ -4637,6 +4765,7 @@ impl Spawn {
                 hosted_mcp: hosted_mcp_parts
                     .as_ref()
                     .map(|(p, c, u)| (p.as_str(), c.as_str(), u.as_str())),
+                hosted_mcp_extra: &hosted_mcp_extra_refs,
             });
             std::fs::create_dir_all(&launch.state_dir)
                 .with_context(|| format!("create {}", launch.state_dir.display()))?;
@@ -4644,15 +4773,23 @@ impl Spawn {
                 Provider::Codex => codex_home_for_run(
                     &codex_home,
                     launch.codex_auth.first().map(PathBuf::as_path),
-                    &codex_mcp_config(&script_path),
+                    &codex_mcp_config_with_servers(&script_path, &extra_server_names),
                 )?,
                 Provider::Mistral => vibe_home_for_run(
                     &vibe_home,
-                    &vibe_config(&script_path, &launch.mistral_model, vibe_thinking(effort)),
+                    &vibe_config_with_servers(
+                        &script_path,
+                        &launch.mistral_model,
+                        vibe_thinking(effort),
+                        &extra_server_names,
+                    ),
                 )?,
                 Provider::Claude => {
-                    std::fs::write(&mcp_config, claude_mcp_config(&script_path))
-                        .with_context(|| format!("write {}", mcp_config.display()))?;
+                    std::fs::write(
+                        &mcp_config,
+                        claude_mcp_config_with_servers(&script_path, &extra_server_names),
+                    )
+                    .with_context(|| format!("write {}", mcp_config.display()))?;
                     // News for fed runs arrives through the feeder. A scheduled
                     // turn also needs no inbox hooks.
                     std::fs::write(&settings, "{}\n")
@@ -4663,7 +4800,7 @@ impl Spawn {
                         &agy_home,
                         &launch.real_home,
                         launch.agy_token.as_deref(),
-                        &super::agy::mcp_config(&script_path),
+                        &super::agy::mcp_config_with_servers(&script_path, &extra_server_names),
                         // The hooks judge only this context's part of a
                         // continued conversation: a summary before it began
                         // must not end it at once.
@@ -19628,6 +19765,7 @@ mod tests {
                 program: bridge.clone(),
                 url: "http://10.0.0.1:41234/".to_owned(),
                 credential_dir: cred_dir.clone(),
+                extra_servers: Vec::new(),
             });
         });
         assert!(bad_url.run(&f.request("Bad URL.")).is_err());
@@ -19638,6 +19776,7 @@ mod tests {
                 program: f.directory.path().join("no-such-erlkonig"),
                 url: url.clone(),
                 credential_dir: cred_dir.clone(),
+                extra_servers: Vec::new(),
             });
         });
         assert!(bad_bin.run(&f.request("Bad bridge.")).is_err());
@@ -19650,6 +19789,7 @@ mod tests {
                 program: bridge.clone(),
                 url: url.clone(),
                 credential_dir: cred_dir.clone(),
+                extra_servers: Vec::new(),
             });
         });
         let launched = hosted.run(&f.request("Hosted MCP task.")).unwrap();
@@ -19676,5 +19816,143 @@ mod tests {
             !script.contains("--data-dir"),
             "hosted bridge must never pass --data-dir:\n{script}"
         );
+    }
+
+    #[test]
+    fn hosted_mcp_multi_workspace_servers_emit_case_dispatch_and_configs() {
+        let f = fixture();
+        let bridge = f.directory.path().join("bin").join("erlkonig-bridge");
+        std::fs::write(&bridge, "#!/bin/sh\nexit 0\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&bridge).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&bridge, perms).unwrap();
+        }
+        let cred_dir = f.directory.path().join("hosted-mcp");
+        let url = "http://127.0.0.1:41234/".to_owned();
+
+        for bad in [
+            vec!["".to_owned()],
+            vec!["faculties".to_owned()],
+            vec!["FACULTIES".to_owned()],
+            vec!["work/management".to_owned()],
+            vec!["-work".to_owned()],
+            vec!["work space".to_owned()],
+            vec!["work".to_owned(), "Work".to_owned()],
+        ] {
+            let hosted = f.relaunch(|launch| {
+                launch.hosted_mcp = Some(HostedMcp {
+                    program: bridge.clone(),
+                    url: url.clone(),
+                    credential_dir: cred_dir.clone(),
+                    extra_servers: bad.clone(),
+                });
+            });
+            assert!(
+                hosted.run(&f.request("Bad extra server.")).is_err(),
+                "expected invalid extra_servers {bad:?} to fail closed"
+            );
+        }
+        assert!(f.launcher.started.lock().unwrap().is_empty());
+
+        let hosted = f.relaunch(|launch| {
+            launch.faculties = PathBuf::from("/nonexistent/must-not-fallback");
+            launch.hosted_mcp = Some(HostedMcp {
+                program: bridge.clone(),
+                url: url.clone(),
+                credential_dir: cred_dir.clone(),
+                extra_servers: vec!["work".to_owned(), "work-management".to_owned()],
+            });
+        });
+        let launched = hosted.run(&f.request("Multi-workspace task.")).unwrap();
+        let script = f.script(0);
+        let unit = &f.launcher.started.lock().unwrap()[0];
+        let primary_cred = cred_dir.join(format!("{}-{:x}.mcp-token", launched.name, launched.run));
+        let work_cred = cred_dir.join(format!(
+            "{}-{:x}-work.mcp-token",
+            launched.name, launched.run
+        ));
+        let mgmt_cred = cred_dir.join(format!(
+            "{}-{:x}-work-management.mcp-token",
+            launched.name, launched.run
+        ));
+        assert!(script.contains("case \"${2:-}\" in\n"), "{script}");
+        assert!(
+            script.contains(&format!(
+                "\"\") exec {} mcp-stdio --credential {} --url {} 2>> {} ;;",
+                bridge.display(),
+                primary_cred.display(),
+                url,
+                unit.log.display()
+            )),
+            "{script}"
+        );
+        assert!(
+            script.contains(&format!(
+                "work) exec {} mcp-stdio --credential {} --url {} 2>> {} ;;",
+                bridge.display(),
+                work_cred.display(),
+                url,
+                unit.log.display()
+            )),
+            "{script}"
+        );
+        assert!(
+            script.contains(&format!(
+                "work-management) exec {} mcp-stdio --credential {} --url {} 2>> {} ;;",
+                bridge.display(),
+                mgmt_cred.display(),
+                url,
+                unit.log.display()
+            )),
+            "{script}"
+        );
+        assert!(script.contains("exit 2 ;;"), "{script}");
+
+        let mcp_json_path = unit
+            .script
+            .parent()
+            .unwrap()
+            .join(format!("{}.mcp.json", launched.name));
+        let mcp_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&mcp_json_path).unwrap()).unwrap();
+        assert_eq!(
+            mcp_json["mcpServers"]["faculties"]["args"],
+            serde_json::json!([unit.script.display().to_string(), "mcp"])
+        );
+        assert_eq!(
+            mcp_json["mcpServers"]["work"]["args"],
+            serde_json::json!([unit.script.display().to_string(), "mcp", "work"])
+        );
+        assert_eq!(
+            mcp_json["mcpServers"]["work-management"]["args"],
+            serde_json::json!([unit.script.display().to_string(), "mcp", "work-management"])
+        );
+
+        let codex = codex_mcp_config_with_servers(&unit.script, &["work", "work-management"]);
+        assert!(codex.contains("[mcp_servers.faculties]"), "{codex}");
+        assert!(codex.contains("[mcp_servers.work]"), "{codex}");
+        assert!(codex.contains("[mcp_servers.work-management]"), "{codex}");
+        assert!(
+            codex.contains(&format!(
+                "args = [\"{}\", \"mcp\", \"work\"]",
+                unit.script.display()
+            )),
+            "{codex}"
+        );
+
+        let agy: serde_json::Value = serde_json::from_str(
+            &crate::spawn::agy::mcp_config_with_servers(&unit.script, &["work"]),
+        )
+        .unwrap();
+        assert_eq!(
+            agy["mcpServers"]["work"]["args"],
+            serde_json::json!([unit.script.display().to_string(), "mcp", "work"])
+        );
+
+        let vibe = vibe_config_with_servers(&unit.script, "m", "high", &["work"]);
+        assert_eq!(vibe.matches("[[mcp_servers]]").count(), 2, "{vibe}");
+        assert!(vibe.contains("name = \"work\""), "{vibe}");
     }
 }

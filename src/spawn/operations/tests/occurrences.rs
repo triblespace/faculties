@@ -1645,6 +1645,7 @@ esac
             program: f.directory.path().join("bin/faculties"),
             credential_dir: f.directory.path().join("hosted-mcp"),
             url: "http://127.0.0.1:41234/".to_owned(),
+            extra_servers: Vec::new(),
         });
         let owner = Spawn::new(storage, launch)
             .with_launcher(f.launcher.clone())
