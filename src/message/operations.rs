@@ -1,7 +1,7 @@
 //! Typed finite Message operations over one frozen Message/Relations observation.
 //! Text is literal; sender selection and output routing belong to the caller.
 
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
 use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
@@ -361,12 +361,35 @@ fn select_id(
     )
 }
 
+fn sent_ids_matching<M: TriblePattern>(
+    message_facts: &M,
+    mine: &[Id],
+    exact: Option<Id>,
+) -> HashSet<Id> {
+    find!(
+        id: Id,
+        temp!((from), and!(
+            select_id(id, exact),
+            SortedSlice::new_unchecked(mine).has(from),
+            pattern!(message_facts, [{ ?id @
+                metadata::tag: &KIND_MESSAGE_ID,
+                local::from: ?from,
+            }])
+        ))
+    )
+    .collect()
+}
+
 fn inbox_matching<M: TriblePattern, R: TriblePattern>(
     message_facts: &M,
     relation_facts: &R,
     mine: &[Id],
     exact: Option<Id>,
 ) -> Vec<Envelope> {
+    // Sending is a property of the envelope, not of one witness of it: if any
+    // witness names this identity as the sender the envelope is outgoing, so
+    // inbox and outbox stay disjoint by id however many senders are asserted.
+    let sent = sent_ids_matching(message_facts, mine, exact);
     let direct = find!(
         (id: Id, from: Id, to: Id, body: message::TextHandle, created_at: IntervalValue),
         and!(
@@ -381,21 +404,34 @@ fn inbox_matching<M: TriblePattern, R: TriblePattern>(
             }])
         )
     )
+    .filter(|(id, ..)| !sent.contains(id))
     .map(|(id, from, to, body, created_at)| (id, from, to, body, created_at, None));
-    let delivered = find!(
-        (
-            id: Id,
-            from: Id,
-            to: Id,
-            body: message::TextHandle,
-            created_at: IntervalValue,
-            snapshot: Id
-        ),
-        temp!(
-            (member),
+
+    let mut my_snapshots: Vec<Id> = find!(
+        snapshot: Id,
+        temp!((member), and!(
+            SortedSlice::new_unchecked(mine).has(member),
+            pattern!(relation_facts, [{ ?snapshot @ relation_group::member: ?member }])
+        ))
+    )
+    .collect();
+    my_snapshots.sort_unstable();
+    my_snapshots.dedup();
+    let delivered: Vec<Envelope> = if my_snapshots.is_empty() {
+        Vec::new()
+    } else {
+        find!(
+            (
+                id: Id,
+                from: Id,
+                to: Id,
+                body: message::TextHandle,
+                created_at: IntervalValue,
+                snapshot: Id
+            ),
             and!(
                 select_id(id, exact),
-                SortedSlice::new_unchecked(mine).has(member),
+                SortedSlice::new_unchecked(&my_snapshots).has(snapshot),
                 pattern!(message_facts, [{ ?id @
                     metadata::tag: &KIND_MESSAGE_ID,
                     local::from: ?from,
@@ -403,25 +439,16 @@ fn inbox_matching<M: TriblePattern, R: TriblePattern>(
                     local::body: ?body,
                     metadata::created_at: ?created_at,
                     local::group_snapshot: ?snapshot,
-                }]),
-                pattern!(relation_facts, [{ ?snapshot @ relation_group::member: ?member }])
+                }])
             )
         )
-    )
-    .map(|(id, from, to, body, created_at, snapshot)| {
-        (id, from, to, body, created_at, Some(snapshot))
-    });
-    // Sending is a property of the envelope, not of one witness of it: if any
-    // witness names this identity as the sender the envelope is outgoing, so
-    // inbox and outbox stay disjoint by id however many senders are asserted.
-    let sent: BTreeSet<Id> = outbox_matching(message_facts, mine, exact)
-        .iter()
-        .map(envelope_id)
-        .collect();
-    direct
-        .chain(delivered)
-        .filter(|envelope| !sent.contains(&envelope_id(envelope)))
+        .filter(|(id, ..)| !sent.contains(id))
+        .map(|(id, from, to, body, created_at, snapshot)| {
+            (id, from, to, body, created_at, Some(snapshot))
+        })
         .collect()
+    };
+    direct.chain(delivered).collect()
 }
 
 /// Envelopes one settled identity sent.
@@ -429,13 +456,14 @@ pub(crate) fn outbox<M>(message_facts: &M, mine: &[Id]) -> Vec<Envelope>
 where
     M: TriblePattern,
 {
-    outbox_matching(message_facts, mine, None)
+    outbox_matching(message_facts, mine, None, true)
 }
 
 fn outbox_matching<M: TriblePattern>(
     message_facts: &M,
     mine: &[Id],
     exact: Option<Id>,
+    include_snapshot: bool,
 ) -> Vec<Envelope> {
     find!(
         (id: Id, from: Id, to: Id, body: message::TextHandle, created_at: IntervalValue),
@@ -454,7 +482,11 @@ fn outbox_matching<M: TriblePattern>(
     .map(|(id, from, to, body, created_at)| {
         // A sender's own envelope was not delivered *to* them, so its audience
         // is whatever snapshot it names.
-        let snapshot = delivery_snapshot(message_facts, id);
+        let snapshot = if include_snapshot {
+            delivery_snapshot(message_facts, id)
+        } else {
+            None
+        };
         (id, from, to, body, created_at, snapshot)
     })
     .collect()
@@ -485,6 +517,26 @@ pub(crate) fn envelopes_from(envelopes: Vec<Envelope>, senders: Option<&[Id]>) -
         .map(|envelope| envelope_id(&envelope))
         .unique()
         .collect()
+}
+
+/// Every envelope id acknowledged by one of these settled anchors, in one
+/// indexed join anchored on `readers`.
+pub(crate) fn read_ids_by<M>(message_facts: &M, readers: &[Id]) -> HashSet<Id>
+where
+    M: TriblePattern,
+{
+    find!(
+        message: Id,
+        temp!((reader), and!(
+            SortedSlice::new_unchecked(readers).has(reader),
+            pattern!(message_facts, [{ _?marker @
+                metadata::tag: &KIND_READ_ID,
+                local::about_message: ?message,
+                local::reader: ?reader,
+            }])
+        ))
+    )
+    .collect()
 }
 
 /// Whether any canonical read marker about this envelope belongs to one of
@@ -701,13 +753,14 @@ async fn ack_all(
                 let mine = settled_identity(&identities, reader_id);
                 let senders = from.map(|sender| settled_identity(&identities, sender));
                 let observed_at = clock::point_now()?;
+                let already_read = read_ids_by(message_facts, &mine);
                 let mut fragment = Fragment::empty();
                 let mut message_ids = Vec::new();
                 for id in envelopes_from(
                     inbox(message_facts, relation_facts, &mine),
                     senders.as_deref(),
                 ) {
-                    if read_by(message_facts, id, &mine) {
+                    if already_read.contains(&id) {
                         continue;
                     }
                     fragment += message::read_fragment(id, reader_id, Some(observed_at)).0;
@@ -745,14 +798,20 @@ async fn list(
     // repeated field or a person settled across two anchors is one more witness
     // of the same envelope rather than another message. Inbox and outbox are
     // disjoint, because an envelope this reader sent is never delivered to it.
-    let candidates: Vec<(bool, Envelope)> = inbox(message_facts, relation_facts, &mine)
+    let already_read = read_ids_by(message_facts, &mine);
+    let incoming_iter = inbox(message_facts, relation_facts, &mine)
         .into_iter()
-        .map(|envelope| (true, envelope))
-        .chain(
-            outbox(message_facts, &mine)
-                .into_iter()
-                .map(|envelope| (false, envelope)),
-        )
+        .filter(|envelope| !options.unread || !already_read.contains(&envelope_id(envelope)))
+        .map(|envelope| (true, envelope));
+    let outgoing_iter = if options.unread {
+        Vec::new()
+    } else {
+        outbox_matching(message_facts, &mine, None, false)
+    }
+    .into_iter()
+    .map(|envelope| (false, envelope));
+    let candidates: Vec<(bool, Envelope)> = incoming_iter
+        .chain(outgoing_iter)
         .sorted_by(|(_, left), (_, right)| {
             interval_key(right.4)
                 .cmp(&interval_key(left.4))
@@ -767,10 +826,15 @@ async fn list(
         if entries.len() >= options.limit {
             break;
         }
-        let read = read_by(message_facts, id, &mine);
+        let read = already_read.contains(&id);
         if options.unread && !(incoming && !read) {
             continue;
         }
+        let delivered_through = if incoming {
+            delivered_through
+        } else {
+            delivery_snapshot(message_facts, id)
+        };
         let from_label = person_label(storage.writer.store(), relation_facts, from).await?;
         let to_label = recipient_label(
             storage.writer.store(),

@@ -808,9 +808,11 @@ use triblespace::core::collection::{
     CollectionRegistrationError, CollectionSnapshotExt, CollectionStoreExt, Cover,
 };
 use triblespace::core::metadata;
+use triblespace::core::query::sortedsliceconstraint::SortedSlice;
 use triblespace::core::query::TriblePattern;
 use triblespace::core::repo::{
-    BlobStoreGet, BlobStoreList, CapabilityProofRead, MissingBlob, StoreChanges, StoreSnapshot,
+    BlobStoreGet, BlobStoreList, CapabilityProofRead, MissingBlob, StoreChanges, StoreDependencies,
+    StoreSnapshot,
 };
 use triblespace::macros::{find, pattern};
 use triblespace::prelude::*;
@@ -1104,6 +1106,76 @@ fn entity_tags(query: &OrientQuery<'_>, entity_id: Id) -> Result<Vec<String>> {
     Ok(tags)
 }
 
+fn matching_goal_tag_handles(
+    query: &OrientQuery<'_>,
+    own_identities: &HashSet<Id>,
+    assignment_keys: &HashSet<String>,
+    addressees: &HashSet<Id>,
+) -> Result<Vec<goals::TextHandle>> {
+    let space = query.goals;
+    let mut distinct: BTreeSet<goals::TextHandle> = find!(
+        tag: goals::TextHandle,
+        pattern!(space, [{ _?e @ metadata::tag: &KIND_GOAL_ID, board::tag: ?tag }])
+    )
+    .collect();
+    distinct.extend(find!(
+        tag: goals::TextHandle,
+        pattern!(space, [{ _?e @ metadata::tag: &KIND_NOTE_ID, board::tag: ?tag }])
+    ));
+    let mut matching = Vec::new();
+    for handle in distinct {
+        match read_utf8(&query.payloads, handle, "Goals tag") {
+            Ok(text) => {
+                if assignment_keys.contains(&text.to_ascii_lowercase()) {
+                    matching.push(handle);
+                }
+            }
+            Err(err) => {
+                let on_goal = exists!(pattern!(space, [{ _?g @
+                    metadata::tag: &KIND_GOAL_ID,
+                    board::tag: &handle,
+                }]));
+                if on_goal {
+                    return Err(err);
+                }
+                let on_unmentioned_foreign_note = find!(
+                    note_id: Id,
+                    pattern!(space, [
+                        {
+                            ?note_id @
+                            metadata::tag: &KIND_NOTE_ID,
+                            board::tag: &handle,
+                            board::task: _?goal_id,
+                            board::note: _?body,
+                        },
+                        { _?goal_id @ metadata::tag: &KIND_GOAL_ID },
+                    ])
+                )
+                .any(|note_id| {
+                    let own_note = exists!((by: Id), and!(
+                        own_identities.has(by),
+                        pattern!(space, [{ note_id @ board::by: ?by }])
+                    ));
+                    if own_note {
+                        return false;
+                    }
+                    let mentioned = exists!((target: Id), and!(
+                        addressees.has(target),
+                        pattern!(space, [{ note_id @ board::mention: ?target }])
+                    ));
+                    !mentioned
+                });
+                if on_unmentioned_foreign_note {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    matching.sort_unstable();
+    matching.dedup();
+    Ok(matching)
+}
+
 /// Foreign or unattributed notes this persona should hear about, each with
 /// its goal and whether the note mentions the persona.
 ///
@@ -1114,41 +1186,90 @@ fn entity_tags(query: &OrientQuery<'_>, entity_id: Id) -> Result<Vec<String>> {
 fn visible_notes(
     query: &OrientQuery<'_>,
     own_identities: &HashSet<Id>,
-    assignment_keys: &HashSet<String>,
+    matching_tag_handles: &[goals::TextHandle],
     addressees: &HashSet<Id>,
     assigned_goals: &HashSet<Id>,
 ) -> Result<BTreeMap<Id, (Id, bool)>> {
     let space = query.goals;
+    let own_notes: HashSet<Id> = if own_identities.is_empty() {
+        HashSet::new()
+    } else {
+        find!(
+            note_id: Id,
+            temp!((by), and!(
+                own_identities.has(by),
+                pattern!(space, [{ ?note_id @
+                    metadata::tag: &KIND_NOTE_ID,
+                    board::by: ?by,
+                }])
+            ))
+        )
+        .collect()
+    };
     let mut notes = BTreeMap::new();
-    for (note_id, goal_id) in find!(
-        (note_id: Id, goal_id: Id),
-        pattern!(space, [
-            {
-                ?note_id @
-                metadata::tag: &KIND_NOTE_ID,
-                board::task: ?goal_id,
-                board::note: _?body,
-            },
-            { ?goal_id @ metadata::tag: &KIND_GOAL_ID },
-        ])
-    ) {
-        let own_note = exists!((by: Id), and!(
-            own_identities.has(by),
-            pattern!(space, [{ note_id @ board::by: ?by }])
-        ));
-        if own_note {
-            continue;
+    if !addressees.is_empty() {
+        for (note_id, goal_id) in find!(
+            (note_id: Id, goal_id: Id),
+            temp!((target), and!(
+                addressees.has(target),
+                pattern!(space, [
+                    {
+                        ?note_id @
+                        metadata::tag: &KIND_NOTE_ID,
+                        board::mention: ?target,
+                        board::task: ?goal_id,
+                        board::note: _?body,
+                    },
+                    { ?goal_id @ metadata::tag: &KIND_GOAL_ID },
+                ])
+            ))
+        ) {
+            if !own_notes.contains(&note_id) {
+                insert_note_goal(&mut notes, note_id, goal_id, true);
+            }
         }
-        let mentioned = exists!((target: Id), and!(
-            addressees.has(target),
-            pattern!(space, [{ note_id @ board::mention: ?target }])
-        ));
-        let directly_addressed = mentioned
-            || entity_tags(query, note_id)?
-                .iter()
-                .any(|tag| assignment_keys.contains(&tag.to_ascii_lowercase()));
-        if directly_addressed || assigned_goals.contains(&goal_id) {
-            insert_note_goal(&mut notes, note_id, goal_id, mentioned);
+    }
+    if !matching_tag_handles.is_empty() {
+        for (note_id, goal_id) in find!(
+            (note_id: Id, goal_id: Id),
+            temp!((tag), and!(
+                SortedSlice::new_unchecked(matching_tag_handles).has(tag),
+                pattern!(space, [
+                    {
+                        ?note_id @
+                        metadata::tag: &KIND_NOTE_ID,
+                        board::tag: ?tag,
+                        board::task: ?goal_id,
+                        board::note: _?body,
+                    },
+                    { ?goal_id @ metadata::tag: &KIND_GOAL_ID },
+                ])
+            ))
+        ) {
+            if !own_notes.contains(&note_id) {
+                insert_note_goal(&mut notes, note_id, goal_id, false);
+            }
+        }
+    }
+    if !assigned_goals.is_empty() {
+        for (note_id, goal_id) in find!(
+            (note_id: Id, goal_id: Id),
+            and!(
+                assigned_goals.has(goal_id),
+                pattern!(space, [
+                    {
+                        ?note_id @
+                        metadata::tag: &KIND_NOTE_ID,
+                        board::task: ?goal_id,
+                        board::note: _?body,
+                    },
+                    { ?goal_id @ metadata::tag: &KIND_GOAL_ID },
+                ])
+            )
+        ) {
+            if !own_notes.contains(&note_id) {
+                insert_note_goal(&mut notes, note_id, goal_id, false);
+            }
         }
     }
     Ok(notes)
@@ -1569,6 +1690,42 @@ struct OrientFacts {
     presentations: ReceiptObservation,
 }
 
+/// Ephemeral per-source projection of immutable Rank9 fact views carried across
+/// refreshes when a source's `OrientFact` is reused unchanged. Not a shadow
+/// model: every slice is invalidated the instant any input collection it read
+/// changes, and its payload blob dependencies are merged back into the new
+/// observation's `DependencyTracker`.
+#[derive(Clone)]
+struct CachedAttentionSlice {
+    events: std::sync::Arc<Vec<AttentionEvent>>,
+    payloads: std::sync::Arc<StoreDependencies>,
+}
+
+#[derive(Clone)]
+struct CachedAttention {
+    persona: Id,
+    addressed_only: bool,
+    messages: Option<CachedAttentionSlice>,
+    mail: Option<CachedAttentionSlice>,
+    teams: Option<CachedAttentionSlice>,
+    discord: Option<CachedAttentionSlice>,
+    goals: Option<CachedAttentionSlice>,
+}
+
+impl CachedAttention {
+    fn new(persona: Id, addressed_only: bool) -> Self {
+        Self {
+            persona,
+            addressed_only,
+            messages: None,
+            mail: None,
+            teams: None,
+            discord: None,
+            goals: None,
+        }
+    }
+}
+
 /// Reusable already-attached target views from the preceding observation.
 /// Cloning each field only bumps `Arc`/PATCH refcounts, letting a refresh
 /// re-attach and decode only the collections whose inputs actually changed.
@@ -1576,6 +1733,7 @@ struct PreviousObservation {
     facts: OrientFacts,
     goals_status: LwwQuery,
     goals_status_collection: AttachedSnapshot<FacultySnapshot, LwwRegisterBlob>,
+    attention: Option<CachedAttention>,
 }
 
 impl PreviousObservation {
@@ -1584,6 +1742,7 @@ impl PreviousObservation {
             facts: observation.facts.clone(),
             goals_status: observation.goals_status.clone(),
             goals_status_collection: observation.goals_status_collection.clone(),
+            attention: observation.attention.clone(),
         }
     }
 }
@@ -1607,6 +1766,7 @@ struct OrientObservation {
     facts: OrientFacts,
     goals_status: LwwQuery,
     goals_status_collection: AttachedSnapshot<FacultySnapshot, LwwRegisterBlob>,
+    attention: Option<CachedAttention>,
     /// What this observation could not load
     /// ([`crate::storage::unread_foundations_note`]): every answer it gives
     /// is over what is here, and these say what that omits.
@@ -1754,6 +1914,7 @@ fn observe_sources(
         },
         goals_status,
         goals_status_collection: status_collection,
+        attention: None,
         notes: Vec::new(),
     })
 }
@@ -1844,32 +2005,36 @@ fn start_observation(
         )>::new());
         // The stage lines are the refresh probe's evidence of which targets a
         // refresh attached again; the acquiring reader must keep emitting them.
-        let observe = |source: OrientSource, previous: Option<OrientFact>| -> Result<OrientFact> {
-            if let Some(control) = &control {
-                control.check()?;
-            }
-            if let Some(prev) = previous.filter(|prev| prev.is_reusable(&snapshot)) {
-                return Ok(prev);
-            }
-            #[cfg(test)]
-            refreshed_targets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let collection = trace_refresh_call(source.label, "attach", || {
-                reader.attached_acquiring(source.rank9)
-            })?;
-            let (view, missing) = trace_refresh_call(source.label, "view", || {
-                crate::storage::acquire_attached_facts_read(&collection)
-            })?
-            .into_parts();
-            let has_unread = !missing.is_empty();
-            if has_unread {
-                unread.borrow_mut().push((source.label, missing));
-            }
-            Ok(OrientFact {
-                collection: collection.into_frozen(),
-                view,
-                has_unread,
-            })
-        };
+        let observe =
+            |source: OrientSource, previous: Option<OrientFact>| -> Result<(OrientFact, bool)> {
+                if let Some(control) = &control {
+                    control.check()?;
+                }
+                if let Some(prev) = previous.filter(|prev| prev.is_reusable(&snapshot)) {
+                    return Ok((prev, true));
+                }
+                #[cfg(test)]
+                refreshed_targets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let collection = trace_refresh_call(source.label, "attach", || {
+                    reader.attached_acquiring(source.rank9)
+                })?;
+                let (view, missing) = trace_refresh_call(source.label, "view", || {
+                    crate::storage::acquire_attached_facts_read(&collection)
+                })?
+                .into_parts();
+                let has_unread = !missing.is_empty();
+                if has_unread {
+                    unread.borrow_mut().push((source.label, missing));
+                }
+                Ok((
+                    OrientFact {
+                        collection: collection.into_frozen(),
+                        view,
+                        has_unread,
+                    },
+                    false,
+                ))
+            };
         let (
             prev_messages,
             prev_mail,
@@ -1880,6 +2045,7 @@ fn start_observation(
             prev_habits,
             prev_presentations,
             prev_goals_status,
+            prev_attention,
         ) = match previous {
             Some(prev) => (
                 Some(prev.facts.messages),
@@ -1891,8 +2057,9 @@ fn start_observation(
                 prev.facts.habits,
                 Some(prev.facts.presentations),
                 Some((prev.goals_status_collection, prev.goals_status)),
+                prev.attention,
             ),
-            None => (None, None, None, None, None, None, None, None, None),
+            None => (None, None, None, None, None, None, None, None, None, None),
         };
         let [messages, mail, teams, discord, goals, relations] = fact_sources;
         let presentations =
@@ -1922,41 +2089,67 @@ fn start_observation(
                     ReceiptObservation { collection, view }
                 }
             };
-        let (status_collection, goals_status, unread_status) = match prev_goals_status
-            .filter(|(col, _)| col.residual().is_empty() && col.is_current(&snapshot))
-        {
-            Some((col, query)) => (col, query, None),
-            None => {
-                #[cfg(test)]
-                refreshed_targets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let status_collection = trace_refresh_call("Goals status", "attach", || {
-                    reader.attached_acquiring(status_target)
-                })?;
-                let status_index = trace_refresh_call("Goals status", "view", || {
-                    status_collection.view::<LwwIndex>()
-                })?;
-                let unread_status = status_collection.residual().clone();
-                let goals_status =
-                    trace_refresh_call("Goals status", "query", || status_index.query())?;
-                (
-                    status_collection.into_frozen(),
-                    goals_status,
-                    Some(unread_status),
-                )
-            }
-        };
+        let (status_collection, goals_status, unread_status, reused_goals_status) =
+            match prev_goals_status
+                .filter(|(col, _)| col.residual().is_empty() && col.is_current(&snapshot))
+            {
+                Some((col, query)) => (col, query, None, true),
+                None => {
+                    #[cfg(test)]
+                    refreshed_targets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let status_collection = trace_refresh_call("Goals status", "attach", || {
+                        reader.attached_acquiring(status_target)
+                    })?;
+                    let status_index = trace_refresh_call("Goals status", "view", || {
+                        status_collection.view::<LwwIndex>()
+                    })?;
+                    let unread_status = status_collection.residual().clone();
+                    let goals_status =
+                        trace_refresh_call("Goals status", "query", || status_index.query())?;
+                    (
+                        status_collection.into_frozen(),
+                        goals_status,
+                        Some(unread_status),
+                        false,
+                    )
+                }
+            };
+        let (messages_fact, reused_messages) = observe(messages, prev_messages)?;
+        let (mail_fact, reused_mail) = observe(mail, prev_mail)?;
+        let (teams_fact, reused_teams) = observe(teams, prev_teams)?;
+        let (discord_fact, reused_discord) = observe(discord, prev_discord)?;
+        let (goals_fact, reused_goals) = observe(goals, prev_goals)?;
+        let (relations_fact, reused_relations) = observe(relations, prev_relations)?;
+        let habits_fact = habits
+            .map(|source| observe(source, prev_habits).map(|(fact, _)| fact))
+            .transpose()?;
         let facts = OrientFacts {
-            messages: observe(messages, prev_messages)?,
-            mail: observe(mail, prev_mail)?,
-            teams: observe(teams, prev_teams)?,
-            discord: observe(discord, prev_discord)?,
-            goals: observe(goals, prev_goals)?,
-            relations: observe(relations, prev_relations)?,
-            habits: habits
-                .map(|source| observe(source, prev_habits))
-                .transpose()?,
+            messages: messages_fact,
+            mail: mail_fact,
+            teams: teams_fact,
+            discord: discord_fact,
+            goals: goals_fact,
+            relations: relations_fact,
+            habits: habits_fact,
             presentations,
         };
+        let attention = prev_attention.map(|prev| CachedAttention {
+            persona: prev.persona,
+            addressed_only: prev.addressed_only,
+            messages: (reused_messages && reused_relations)
+                .then_some(prev.messages)
+                .flatten(),
+            mail: (reused_mail && reused_relations)
+                .then_some(prev.mail)
+                .flatten(),
+            teams: reused_teams.then_some(prev.teams).flatten(),
+            discord: (reused_discord && reused_relations)
+                .then_some(prev.discord)
+                .flatten(),
+            goals: (reused_goals && reused_goals_status && reused_relations)
+                .then_some(prev.goals)
+                .flatten(),
+        });
         let mut unread = unread.into_inner();
         // The status register stands on the Goals foundations: name it only
         // for one the Goals facts did not miss.
@@ -1987,6 +2180,7 @@ fn start_observation(
             facts,
             goals_status,
             goals_status_collection: status_collection,
+            attention,
             notes,
         })
     })
@@ -2398,6 +2592,10 @@ impl IdentityIndex {
         index
     }
 
+    fn is_settled(&self) -> bool {
+        self.unsettled.is_empty() && self.contradictory.is_empty()
+    }
+
     fn equivalent(&self, left: Id, right: Id) -> Result<bool> {
         if left == right {
             return Ok(true);
@@ -2570,13 +2768,121 @@ fn unread_messages(query: &OrientQuery<'_>, persona: Id) -> Result<Vec<NativeMes
         return Ok(Vec::new());
     }
     let identities = IdentityIndex::from_relations(query.relations);
-    let own_identities = identities.component(persona)?.into_iter().collect();
-    let mut rows = Vec::new();
-    for row in native_message_rows(query) {
-        if message_is_inbox(query, &identities, &own_identities, &row, persona)?
-            && !message_is_read(query, &identities, row.id, persona)?
+    let own_identities: HashSet<Id> = identities.component(persona)?.into_iter().collect();
+    if !identities.is_settled() {
+        let mut rows = Vec::new();
+        for row in native_message_rows(query) {
+            if message_is_inbox(query, &identities, &own_identities, &row, persona)?
+                && !message_is_read(query, &identities, row.id, persona)?
+            {
+                rows.push(row);
+            }
+        }
+        rows.sort_by_key(|row| (std::cmp::Reverse(row.created_at), row.id));
+        rows.dedup_by_key(|row| row.id);
+        return Ok(rows);
+    }
+
+    // When all identity verdicts are settled, equivalence with `persona` is
+    // exact membership in `own_identities`. Anchor every lookup on the
+    // persona's own ids and group snapshots rather than scanning every
+    // historical message in the colony.
+    let sent_by_me: HashSet<Id> = find!(
+        id: Id,
+        temp!((sender), and!(
+            own_identities.has(sender),
+            pattern!(query.messages, [{ ?id @ local_message::from: ?sender }])
+        ))
+    )
+    .collect();
+    let read_by_me: HashSet<Id> = find!(
+        msg: Id,
+        temp!((reader), and!(
+            own_identities.has(reader),
+            pattern!(query.messages, [{ _?read @
+                metadata::tag: &KIND_READ_ID,
+                local_message::reader: ?reader,
+                local_message::about_message: ?msg,
+            }])
+        ))
+    )
+    .collect();
+    let my_group_snapshots: HashSet<Id> = find!(
+        snapshot: Id,
+        temp!((member), and!(
+            own_identities.has(member),
+            pattern!(query.relations, [{ ?snapshot @ relation_group::member: ?member }])
+        ))
+    )
+    .collect();
+
+    let mut group_unread = BTreeSet::new();
+    if !my_group_snapshots.is_empty() {
+        for id in find!(
+            id: Id,
+            temp!((snapshot), and!(
+                my_group_snapshots.has(snapshot),
+                pattern!(query.messages, [{ ?id @
+                    metadata::tag: &KIND_MESSAGE_ID,
+                    local_message::group_snapshot: ?snapshot,
+                }])
+            ))
+        ) {
+            if !sent_by_me.contains(&id) && !read_by_me.contains(&id) {
+                group_unread.insert(id);
+            }
+        }
+    }
+
+    let mut direct_unread = BTreeSet::new();
+    for id in find!(
+        id: Id,
+        temp!((to), and!(
+            own_identities.has(to),
+            pattern!(query.messages, [{ ?id @
+                metadata::tag: &KIND_MESSAGE_ID,
+                local_message::to: ?to,
+            }])
+        ))
+    ) {
+        if !sent_by_me.contains(&id)
+            && !read_by_me.contains(&id)
+            && !group_unread.contains(&id)
+            && !exists!(pattern!(query.messages, [{ id @ local_message::group_snapshot: _?s }]))
         {
-            rows.push(row);
+            direct_unread.insert(id);
+        }
+    }
+
+    let mut rows = Vec::new();
+    for id in group_unread
+        .iter()
+        .copied()
+        .chain(direct_unread.iter().copied())
+    {
+        let direct_only = !group_unread.contains(&id);
+        for (from, to, body, created_at) in find!(
+            (from: Id, to: Id, body: message::TextHandle, created_at: IntervalValue),
+            pattern!(query.messages, [{ id @
+                metadata::tag: &KIND_MESSAGE_ID,
+                local_message::from: ?from,
+                local_message::to: ?to,
+                local_message::body: ?body,
+                metadata::created_at: ?created_at,
+            }])
+        ) {
+            if direct_only && !own_identities.contains(&to) {
+                continue;
+            }
+            if let Some(created_at) = interval_key(created_at) {
+                rows.push(NativeMessage {
+                    id,
+                    from,
+                    to,
+                    body,
+                    created_at,
+                });
+            }
         }
     }
     rows.sort_by_key(|row| (std::cmp::Reverse(row.created_at), row.id));
@@ -2735,16 +3041,22 @@ fn native_unread_mail(query: &OrientQuery<'_>, persona: Id) -> Result<BTreeMap<I
         }])
     ));
 
+    let quiet_sources: HashSet<Id> = if quiet_accounts.is_empty() {
+        HashSet::new()
+    } else {
+        find!(
+            source: Id,
+            temp!((account), and!(
+                quiet_accounts.has(account),
+                pattern!(query.mail, [{ ?source @ mail_observation::account: ?account }])
+            ))
+        )
+        .collect()
+    };
+
     let mut by_wire = BTreeMap::new();
     for (source, wire) in sources {
-        if read_wires.contains(&wire) {
-            continue;
-        }
-        let quiet = exists!((account: Id), and!(
-            quiet_accounts.has(account),
-            pattern!(query.mail, [{ source @ mail_observation::account: ?account }])
-        ));
-        if quiet {
+        if read_wires.contains(&wire) || quiet_sources.contains(&source) {
             continue;
         }
         let projections: BTreeSet<Id> = find!(
@@ -3004,17 +3316,24 @@ fn teams_message_detail(query: &OrientQuery<'_>, message: Id) -> Result<(String,
 /// the sentence with the rest, and is news itself.
 fn native_discord_messages(query: &OrientQuery<'_>, addressees: &HashSet<Id>) -> BTreeSet<Id> {
     let addressing = discord_model::channel_addressing(query.discord);
+    let mut channel_ids: HashMap<Id, Vec<discord_model::TextHandle>> = HashMap::new();
+    for (channel, handle) in find!(
+        (channel: Id, handle: discord_model::TextHandle),
+        pattern!(query.discord, [{ ?channel @ discord::channel_id: ?handle }])
+    ) {
+        channel_ids.entry(channel).or_default().push(handle);
+    }
     // A channel is the reader's when nobody in particular is its addressee
     // or the reader is one. Joined on the channel's Discord id, the way the
     // addressing names it.
     let for_reader = |channel: Id| {
-        let mut named = find!(
-            handle: discord_model::TextHandle,
-            pattern!(query.discord, [{ channel @ discord::channel_id: ?handle }])
-        )
-        .filter_map(|handle| addressing.get(&handle))
-        .flat_map(|addressing| addressing.addressees.iter())
-        .peekable();
+        let mut named = channel_ids
+            .get(&channel)
+            .into_iter()
+            .flatten()
+            .filter_map(|handle| addressing.get(handle))
+            .flat_map(|addressing| addressing.addressees.iter())
+            .peekable();
         named.peek().is_none() || named.any(|addressee| addressees.contains(addressee))
     };
     let own: BTreeSet<Id> = find!(
@@ -3032,6 +3351,11 @@ fn native_discord_messages(query: &OrientQuery<'_>, addressees: &HashSet<Id>) ->
             pattern!(query.discord, [{ ?anchor @ metadata::tag: discord::kind_voice_joined }]),
             pattern!(query.discord, [{ ?anchor @ metadata::tag: discord::kind_voice_left }]),
         )
+    )
+    .collect();
+    let utterances: HashSet<Id> = find!(
+        anchor: Id,
+        pattern!(query.discord, [{ ?anchor @ metadata::tag: discord::kind_utterance }])
     )
     .collect();
     let notices: BTreeSet<Id> = find!(
@@ -3070,15 +3394,16 @@ fn native_discord_messages(query: &OrientQuery<'_>, addressees: &HashSet<Id>) ->
     // crossing the period's edges (a stale, second or pre-upgrade writer
     // did): it is nobody's, never widened.
     let in_period = |channel: Id, from: i128, to: i128| {
-        find!(
-            handle: discord_model::TextHandle,
-            pattern!(query.discord, [{ channel @ discord::channel_id: ?handle }])
-        )
-        .any(|handle| {
-            periods
-                .values()
-                .any(|period| period.channel_id == handle && period.touches(from, to))
-        })
+        !periods.is_empty()
+            && channel_ids
+                .get(&channel)
+                .into_iter()
+                .flatten()
+                .any(|handle| {
+                    periods
+                        .values()
+                        .any(|period| period.channel_id == *handle && period.touches(from, to))
+                })
     };
     // When an utterance began, as its anchor says: the start of the span of
     // each of its sentences.
@@ -3090,12 +3415,7 @@ fn native_discord_messages(query: &OrientQuery<'_>, addressees: &HashSet<Id>) ->
         .filter_map(interval_key)
         .min()
     };
-    let voice_anchor = |anchor: Id| {
-        presence.contains(&anchor)
-            || exists!(pattern!(query.discord, [{
-                anchor @ metadata::tag: discord::kind_utterance,
-            }]))
-    };
+    let voice_anchor = |anchor: Id| presence.contains(&anchor) || utterances.contains(&anchor);
     let mut exclusive: BTreeMap<Id, bool> = BTreeMap::new();
     for tag in [
         discord::kind_exclusive_message,
@@ -3116,43 +3436,59 @@ fn native_discord_messages(query: &OrientQuery<'_>, addressees: &HashSet<Id>) ->
     }
     let exclusive_sentence =
         |sentence: Id| exclusive_for_reader(query, sentence, addressees, &periods);
-    // A shared sentence gives way to its utterance's final, and to any
-    // exclusive observation of the utterance (which never widens).
-    let stored = |utterance: Id| {
-        exists!(pattern!(query.discord, [{
+    let stored_ordinary: HashSet<Id> = find!(
+        utterance: Id,
+        pattern!(query.discord, [{
             _?observation @
             metadata::tag: archive::kind_message,
-            discord::message: utterance,
-        }])) || exclusive.contains_key(&utterance)
-    };
-    // An exclusive sentence gives way to its utterance's final, either kind.
-    let stored_final = |utterance: Id| {
-        [archive::kind_message, discord::kind_exclusive_message]
-            .into_iter()
-            .any(|tag| {
-                exists!(pattern!(query.discord, [{
-                    _?observation @
-                    metadata::tag: &tag,
-                    discord::message: utterance,
-                }]))
-            })
-    };
-    let heard_line = |channel: Id, created: IntervalValue| {
+            discord::message: ?utterance,
+        }])
+    )
+    .collect();
+    let stored_exclusive: HashSet<Id> = if exclusive.is_empty() {
+        HashSet::new()
+    } else {
         find!(
-            heard: IntervalValue,
+            utterance: Id,
             pattern!(query.discord, [{
-                _?intake @
-                metadata::tag: discord::kind_intake,
-                discord::channel: channel,
-                discord::heard_from: ?heard,
+                _?observation @
+                metadata::tag: discord::kind_exclusive_message,
+                discord::message: ?utterance,
             }])
         )
-        .any(|heard| {
-            matches!(
-                (interval_key(created), interval_key(heard)),
-                (Some(created), Some(heard)) if created >= heard
-            )
-        })
+        .collect()
+    };
+    // A shared sentence gives way to its utterance's final, and to any
+    // exclusive observation of the utterance (which never widens).
+    let stored =
+        |utterance: Id| stored_ordinary.contains(&utterance) || exclusive.contains_key(&utterance);
+    // An exclusive sentence gives way to its utterance's final, either kind.
+    let stored_final = |utterance: Id| {
+        stored_ordinary.contains(&utterance) || stored_exclusive.contains(&utterance)
+    };
+    let mut intake_heard_from: HashMap<Id, Vec<i128>> = HashMap::new();
+    for (channel, heard) in find!(
+        (channel: Id, heard: IntervalValue),
+        pattern!(query.discord, [{
+            _?intake @
+            metadata::tag: discord::kind_intake,
+            discord::channel: ?channel,
+            discord::heard_from: ?heard,
+        }])
+    ) {
+        if let Some(heard) = interval_key(heard) {
+            intake_heard_from.entry(channel).or_default().push(heard);
+        }
+    }
+    let heard_line = |channel: Id, created: IntervalValue| {
+        let Some(created) = interval_key(created) else {
+            return false;
+        };
+        intake_heard_from
+            .get(&channel)
+            .into_iter()
+            .flatten()
+            .any(|&heard| created >= heard)
     };
     let exclusive_messages: Vec<Id> = find!(
         (anchor: Id, channel: Id, author: Id, created: IntervalValue),
@@ -5032,11 +5368,35 @@ impl AttentionView {
     /// fine for a message, which is a record with an identity, and the reason
     /// a habit's due occurrence had to be given a derived one it did not want.
     fn pending(&self, presented: &FactArchive, recipient: Id) -> Self {
+        if self.events.len() <= 16 {
+            return Self {
+                events: self
+                    .events
+                    .iter()
+                    .filter(|(event, _)| !event_presented(presented, recipient, **event))
+                    .map(|(event, detail)| (*event, detail.clone()))
+                    .collect(),
+            };
+        }
+        // Almost every receipt names its recipient; bulk-resolve those in one
+        // indexed join and only check legacy persona-less receipts for events
+        // not yet covered.
+        let presented_for_recipient: HashSet<Id> = find!(
+            event: Id,
+            pattern!(presented, [{ _?receipt @
+                presentation::persona: &recipient,
+                presentation::event: ?event,
+            }])
+        )
+        .collect();
         Self {
             events: self
                 .events
                 .iter()
-                .filter(|(event, _)| !event_presented(presented, recipient, **event))
+                .filter(|(event, _)| {
+                    !presented_for_recipient.contains(*event)
+                        && !event_presented(presented, recipient, **event)
+                })
                 .map(|(event, detail)| (*event, detail.clone()))
                 .collect(),
         }
@@ -5047,75 +5407,83 @@ impl AttentionView {
     }
 }
 
-/// Derive the exact attention-event set visible to one persona from the
-/// current source collections. This is deliberately an ephemeral query view;
-/// durable state consists only of receipt facts in the zooid's collection.
-fn load_attention_view(query: &OrientQuery<'_>, persona_id: Id) -> Result<AttentionView> {
-    let mut view = AttentionView::default();
-    // Attribution is relational: settled same-person anchors are also self.
-    // An absent actor remains unknown, never inferred from a shared signing key.
-    let own_identities: HashSet<Id> = IdentityIndex::from_relations(query.relations)
-        .component(persona_id)?
-        .into_iter()
-        .collect();
-    for row in unread_messages(query, persona_id)? {
-        if !query.addressed_only || own_identities.contains(&row.to) {
-            view.insert(AttentionEvent::Message(row.id));
-        }
-    }
-    if query.addressed_only {
-        return Ok(view);
-    }
-    for wire in native_unread_mail(query, persona_id)?.into_keys() {
-        view.insert(AttentionEvent::Mail(wire));
-    }
-    for message in native_teams_messages(query)? {
-        view.insert(AttentionEvent::Teams(message));
-    }
-    // Who may address the reader: its own identities and its groups.
-    let mut addressees = own_identities.clone();
-    addressees.extend(persona_groups(query.relations, persona_id)?);
-    for message in native_discord_messages(query, &addressees) {
-        view.insert(AttentionEvent::Discord(message));
-    }
-    for notice in discord_exclusive_notices(query, &addressees, now_key()?)? {
-        view.insert(notice);
-    }
+fn merge_payload_deps(into: &ObservedStore<FacultySnapshot>, deps: &StoreDependencies) {
+    let tracker = into.tracker();
+    let mut read_set = tracker.lock().expect("payload read-set is not poisoned");
+    read_set.blobs.union(deps.blobs.clone());
+    read_set.records.union(deps.records.clone());
+    read_set.locators.union(deps.locators.clone());
+    read_set.capability_proofs |= deps.capability_proofs;
+    read_set.all_records |= deps.all_records;
+    read_set.all_blobs |= deps.all_blobs;
+}
 
+fn scoped_query<'a>(query: &'a OrientQuery<'a>) -> OrientQuery<'a> {
+    OrientQuery {
+        addressed_only: query.addressed_only,
+        messages: query.messages,
+        mail: query.mail,
+        teams: query.teams,
+        discord: query.discord,
+        goals: query.goals,
+        relations: query.relations,
+        habits: query.habits,
+        presentations: query.presentations,
+        goals_status: query.goals_status,
+        payloads: ObservedStore::new(query.payloads.clone().into_inner()),
+    }
+}
+
+fn load_goals_attention(
+    query: &OrientQuery<'_>,
+    persona_id: Id,
+    own_identities: &HashSet<Id>,
+    addressees: &HashSet<Id>,
+) -> Result<Vec<AttentionEvent>> {
+    let mut events = Vec::new();
     // A goal is assigned to a persona by carrying one of its own labels as a
     // tag; a group name used as a tag is only a topic. Groups, and people
     // without an assignment, are addressed by `@mention` alone, and writing
     // on a goal subscribes nobody to it.
     let assignment_keys = persona_keys(query, persona_id)?;
+    let matching_tag_handles =
+        matching_goal_tag_handles(query, own_identities, &assignment_keys, addressees)?;
 
     let mut assigned_goals = HashSet::new();
-    for id in find!(id: Id, pattern!(query.goals, [{ ?id @ metadata::tag: &KIND_GOAL_ID }])) {
-        let assigned = entity_tags(query, id)?
-            .iter()
-            .any(|tag| assignment_keys.contains(&tag.to_ascii_lowercase()));
-        if !assigned {
-            continue;
-        }
-        assigned_goals.insert(id);
-        match latest_goal_status(&query.goals(), id)? {
-            Some((event, status, _)) => {
-                let authored = exists!((by: Id), and!(
-                    own_identities.has(by),
-                    pattern!(query.goals, [{ event @ board::by: ?by }])
-                ));
-                if !authored {
-                    view.insert(AttentionEvent::Goal {
-                        event,
-                        goal: id,
-                        status,
-                    });
-                }
+    if !matching_tag_handles.is_empty() {
+        for id in find!(
+            id: Id,
+            temp!((tag), and!(
+                SortedSlice::new_unchecked(&matching_tag_handles).has(tag),
+                pattern!(query.goals, [{ ?id @
+                    metadata::tag: &KIND_GOAL_ID,
+                    board::tag: ?tag,
+                }])
+            ))
+        ) {
+            if !assigned_goals.insert(id) {
+                continue;
             }
-            None => view.insert(AttentionEvent::Goal {
-                event: id,
-                goal: id,
-                status: "todo".to_owned(),
-            }),
+            match latest_goal_status(&query.goals(), id)? {
+                Some((event, status, _)) => {
+                    let authored = exists!((by: Id), and!(
+                        own_identities.has(by),
+                        pattern!(query.goals, [{ event @ board::by: ?by }])
+                    ));
+                    if !authored {
+                        events.push(AttentionEvent::Goal {
+                            event,
+                            goal: id,
+                            status,
+                        });
+                    }
+                }
+                None => events.push(AttentionEvent::Goal {
+                    event: id,
+                    goal: id,
+                    status: "todo".to_owned(),
+                }),
+            }
         }
     }
 
@@ -5145,21 +5513,175 @@ fn load_attention_view(query: &OrientQuery<'_>, persona_id: Id) -> Result<Attent
             ])
         ));
         if !own_goal {
-            view.insert(AttentionEvent::GoalMention { goal });
+            events.push(AttentionEvent::GoalMention { goal });
         }
     }
 
     for (note, (goal, mention)) in visible_notes(
         query,
-        &own_identities,
-        &assignment_keys,
-        &addressees,
+        own_identities,
+        &matching_tag_handles,
+        addressees,
         &assigned_goals,
     )? {
-        view.insert(AttentionEvent::Note {
+        events.push(AttentionEvent::Note {
             note,
             goal,
             mention,
+        });
+    }
+    Ok(events)
+}
+
+/// Derive the exact attention-event set visible to one persona from the
+/// current source collections. This is deliberately an ephemeral query view;
+/// durable state consists only of receipt facts in the zooid's collection.
+fn load_attention_view(query: &OrientQuery<'_>, persona_id: Id) -> Result<AttentionView> {
+    let mut cache = None;
+    load_attention_view_cached(query, persona_id, &mut cache)
+}
+
+fn load_attention_view_cached(
+    query: &OrientQuery<'_>,
+    persona_id: Id,
+    cache: &mut Option<CachedAttention>,
+) -> Result<AttentionView> {
+    let slot = match cache {
+        Some(existing)
+            if existing.persona == persona_id
+                && existing.addressed_only == query.addressed_only =>
+        {
+            existing
+        }
+        other => other.insert(CachedAttention::new(persona_id, query.addressed_only)),
+    };
+
+    let mut view = AttentionView::default();
+    // Attribution is relational: settled same-person anchors are also self.
+    // An absent actor remains unknown, never inferred from a shared signing key.
+    let own_identities: HashSet<Id> = IdentityIndex::from_relations(query.relations)
+        .component(persona_id)?
+        .into_iter()
+        .collect();
+
+    if let Some(slice) = &slot.messages {
+        merge_payload_deps(&query.payloads, &slice.payloads);
+        for event in slice.events.iter() {
+            view.insert(event.clone());
+        }
+    } else {
+        let scoped = scoped_query(query);
+        let events: Vec<AttentionEvent> = unread_messages(&scoped, persona_id)?
+            .into_iter()
+            .filter(|row| !query.addressed_only || own_identities.contains(&row.to))
+            .map(|row| AttentionEvent::Message(row.id))
+            .collect();
+        let deps = scoped.payloads.dependencies();
+        merge_payload_deps(&query.payloads, &deps);
+        for event in &events {
+            view.insert(event.clone());
+        }
+        slot.messages = Some(CachedAttentionSlice {
+            events: std::sync::Arc::new(events),
+            payloads: std::sync::Arc::new(deps),
+        });
+    }
+    if query.addressed_only {
+        return Ok(view);
+    }
+
+    if let Some(slice) = &slot.mail {
+        merge_payload_deps(&query.payloads, &slice.payloads);
+        for event in slice.events.iter() {
+            view.insert(event.clone());
+        }
+    } else {
+        let scoped = scoped_query(query);
+        let events: Vec<AttentionEvent> = native_unread_mail(&scoped, persona_id)?
+            .into_keys()
+            .map(AttentionEvent::Mail)
+            .collect();
+        let deps = scoped.payloads.dependencies();
+        merge_payload_deps(&query.payloads, &deps);
+        for event in &events {
+            view.insert(event.clone());
+        }
+        slot.mail = Some(CachedAttentionSlice {
+            events: std::sync::Arc::new(events),
+            payloads: std::sync::Arc::new(deps),
+        });
+    }
+
+    if let Some(slice) = &slot.teams {
+        merge_payload_deps(&query.payloads, &slice.payloads);
+        for event in slice.events.iter() {
+            view.insert(event.clone());
+        }
+    } else {
+        let scoped = scoped_query(query);
+        let events: Vec<AttentionEvent> = native_teams_messages(&scoped)?
+            .into_iter()
+            .map(AttentionEvent::Teams)
+            .collect();
+        let deps = scoped.payloads.dependencies();
+        merge_payload_deps(&query.payloads, &deps);
+        for event in &events {
+            view.insert(event.clone());
+        }
+        slot.teams = Some(CachedAttentionSlice {
+            events: std::sync::Arc::new(events),
+            payloads: std::sync::Arc::new(deps),
+        });
+    }
+
+    // Who may address the reader: its own identities and its groups.
+    let mut addressees = own_identities.clone();
+    addressees.extend(persona_groups(query.relations, persona_id)?);
+
+    if let Some(slice) = &slot.discord {
+        merge_payload_deps(&query.payloads, &slice.payloads);
+        for event in slice.events.iter() {
+            view.insert(event.clone());
+        }
+    } else {
+        let scoped = scoped_query(query);
+        let events: Vec<AttentionEvent> = native_discord_messages(&scoped, &addressees)
+            .into_iter()
+            .map(AttentionEvent::Discord)
+            .collect();
+        let deps = scoped.payloads.dependencies();
+        merge_payload_deps(&query.payloads, &deps);
+        for event in &events {
+            view.insert(event.clone());
+        }
+        slot.discord = Some(CachedAttentionSlice {
+            events: std::sync::Arc::new(events),
+            payloads: std::sync::Arc::new(deps),
+        });
+    }
+
+    // Exclusive voice notices depend on `now_key()` (period end transitions),
+    // so they are always evaluated live against the current clock.
+    for notice in discord_exclusive_notices(query, &addressees, now_key()?)? {
+        view.insert(notice);
+    }
+
+    if let Some(slice) = &slot.goals {
+        merge_payload_deps(&query.payloads, &slice.payloads);
+        for event in slice.events.iter() {
+            view.insert(event.clone());
+        }
+    } else {
+        let scoped = scoped_query(query);
+        let events = load_goals_attention(&scoped, persona_id, &own_identities, &addressees)?;
+        let deps = scoped.payloads.dependencies();
+        merge_payload_deps(&query.payloads, &deps);
+        for event in &events {
+            view.insert(event.clone());
+        }
+        slot.goals = Some(CachedAttentionSlice {
+            events: std::sync::Arc::new(events),
+            payloads: std::sync::Arc::new(deps),
         });
     }
 
@@ -5949,7 +6471,16 @@ async fn write_complete_report(
 }
 
 fn prepare_news_once(query: &OrientQuery<'_>, persona_id: Id) -> Result<News> {
-    let candidates = load_attention_view(query, persona_id)?;
+    let mut cache = None;
+    prepare_news_once_cached(query, persona_id, &mut cache)
+}
+
+fn prepare_news_once_cached(
+    query: &OrientQuery<'_>,
+    persona_id: Id,
+    cache: &mut Option<CachedAttention>,
+) -> Result<News> {
+    let candidates = load_attention_view_cached(query, persona_id, cache)?;
     let pending = candidates.pending(query.presentations, persona_id);
     if pending.is_empty() {
         return Ok(News::Quiet);
@@ -6674,21 +7205,28 @@ where
     }
     // News readiness depends on the directed-news bodies. A missing body
     // keeps the frame pending without discarding the habit observation.
+    let attention_cache = observation.attention.take();
     let prepared = read(pile, &observation.snapshot, |reader| {
         let query = observation.query(reader);
-        let news = prepare_news_once(&query, persona)?;
-        Ok((reader.clone(), news))
+        let mut cache = attention_cache.clone();
+        let news = prepare_news_once_cached(&query, persona, &mut cache)?;
+        Ok((reader.clone(), news, cache))
     })
     .await;
-    let (reader, news) = match prepared {
+    let (reader, news, cache) = match prepared {
         Ok(prepared) => prepared,
         Err(error) if is_payload_pending(&error) => {
+            observation.attention = attention_cache;
             pending.reason = PendingWaitReason::Payload;
             pending.missing = pending_blob(&error);
             return Ok(None);
         }
-        Err(error) => return Err(error),
+        Err(error) => {
+            observation.attention = attention_cache;
+            return Err(error);
+        }
     };
+    observation.attention = cache;
     observation.snapshot = reader;
     let habits = pending
         .habits
@@ -11225,7 +11763,11 @@ mod tests {
                 Err(error),
             )
             .unwrap_err();
-            assert_eq!(next::is_deadline(&outcome), expected_cancelled, "{outcome:#}");
+            assert_eq!(
+                next::is_deadline(&outcome),
+                expected_cancelled,
+                "{outcome:#}"
+            );
 
             let err_acquiring = crate::storage::acquire_attached_facts_read(&attached_rank9)
                 .err()
@@ -18284,5 +18826,316 @@ mod tests {
             "{oz}"
         );
         assert!(!oz.contains("still shared"), "{oz}");
+    }
+
+    #[test]
+    fn cached_attention_reuses_unchanged_sources_across_message_and_receipt_refreshes() {
+        runtime().unwrap().block_on(async {
+            let fixture = TestPile::new();
+            let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), true)
+                .await
+                .unwrap();
+
+            let ada = *genid();
+            let bea = *genid();
+            for (person, label) in [(ada, "ada"), (bea, "bea")] {
+                let (fragment, _, _) = relations::person_fragment(
+                    person,
+                    crate::relations::ProfileInput {
+                        label: label.to_owned(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                pile.commit(sources.relations.source, &fixture.signer, fragment)
+                    .unwrap();
+            }
+            sources
+                .relations
+                .maintain(&mut pile, &fixture.signer)
+                .await
+                .unwrap();
+
+            let now = clock::point_now().unwrap();
+            let (goal_frag, goal_id) =
+                goals::goal_fragment("ship slice 8", vec!["ada".to_owned()], None, now).unwrap();
+            let (note1_frag, note1_id) = goals::note_fragment(
+                goal_id,
+                "first note",
+                vec![],
+                vec![],
+                vec![],
+                Some(bea),
+                now,
+            )
+            .unwrap();
+            pile.commit(
+                sources.goals.source,
+                &fixture.signer,
+                goal_frag + note1_frag,
+            )
+            .unwrap();
+            sources
+                .goals
+                .maintain(&mut pile, &fixture.signer)
+                .await
+                .unwrap();
+            pile.maintain_attached(sources.goals_status, &fixture.signer)
+                .await
+                .unwrap();
+
+            let (msg1_frag, msg1_id) =
+                message::message_fragment(bea, &message::Recipient::Person(ada), "hello one", now);
+            pile.commit(sources.messages.source, &fixture.signer, msg1_frag)
+                .unwrap();
+            sources
+                .messages
+                .maintain(&mut pile, &fixture.signer)
+                .await
+                .unwrap();
+
+            // 1. Initial observation populates all 5 cached slices.
+            let snap1 = pile.snapshot().unwrap();
+            let mut obs1 = WaitSelection::start(snap1, &sources, None, None)
+                .task
+                .await
+                .unwrap()
+                .unwrap();
+            let mut cache1 = obs1.attention.take();
+            let news1 = {
+                let query = obs1.query(&obs1.snapshot);
+                prepare_news_once_cached(&query, ada, &mut cache1).unwrap()
+            };
+            obs1.attention = cache1;
+            let News::Report {
+                events: events1, ..
+            } = news1
+            else {
+                panic!("expected initial news report");
+            };
+            assert!(events1.contains(&msg1_id));
+            assert!(events1.contains(&note1_id));
+            let c1 = obs1.attention.as_ref().unwrap();
+            let mail_ptr1 = std::sync::Arc::clone(&c1.mail.as_ref().unwrap().events);
+            let teams_ptr1 = std::sync::Arc::clone(&c1.teams.as_ref().unwrap().events);
+            let discord_ptr1 = std::sync::Arc::clone(&c1.discord.as_ref().unwrap().events);
+            let goals_ptr1 = std::sync::Arc::clone(&c1.goals.as_ref().unwrap().events);
+
+            // 2. One new Message invalidates ONLY the messages slice; all 4 others stay reused by Arc::ptr_eq.
+            let (msg2_frag, msg2_id) = message::message_fragment(
+                bea,
+                &message::Recipient::Person(ada),
+                "hello two",
+                clock::point_now().unwrap(),
+            );
+            pile.commit(sources.messages.source, &fixture.signer, msg2_frag)
+                .unwrap();
+            sources
+                .messages
+                .maintain(&mut pile, &fixture.signer)
+                .await
+                .unwrap();
+            let snap2 = pile.snapshot().unwrap();
+            let mut obs2 = WaitSelection::start(snap2, &sources, Some(&obs1), None)
+                .task
+                .await
+                .unwrap()
+                .unwrap();
+            {
+                let c2 = obs2.attention.as_ref().unwrap();
+                assert!(c2.messages.is_none());
+                assert!(std::sync::Arc::ptr_eq(
+                    &c2.mail.as_ref().unwrap().events,
+                    &mail_ptr1
+                ));
+                assert!(std::sync::Arc::ptr_eq(
+                    &c2.teams.as_ref().unwrap().events,
+                    &teams_ptr1
+                ));
+                assert!(std::sync::Arc::ptr_eq(
+                    &c2.discord.as_ref().unwrap().events,
+                    &discord_ptr1
+                ));
+                assert!(std::sync::Arc::ptr_eq(
+                    &c2.goals.as_ref().unwrap().events,
+                    &goals_ptr1
+                ));
+            }
+            let mut cache2 = obs2.attention.take();
+            let news2 = {
+                let query = obs2.query(&obs2.snapshot);
+                prepare_news_once_cached(&query, ada, &mut cache2).unwrap()
+            };
+            obs2.attention = cache2;
+            let News::Report {
+                events: events2, ..
+            } = news2
+            else {
+                panic!("expected second news report");
+            };
+            assert!(events2.contains(&msg2_id));
+            assert!(events2.contains(&note1_id));
+            let msg_ptr2 = std::sync::Arc::clone(
+                &obs2
+                    .attention
+                    .as_ref()
+                    .unwrap()
+                    .messages
+                    .as_ref()
+                    .unwrap()
+                    .events,
+            );
+
+            // 3. Committing Orient receipts keeps ALL 5 source slices reused and clears pending news.
+            let receipts = orient_model::receipt_fragment(
+                ada,
+                events2.iter().copied(),
+                clock::point_now().unwrap(),
+            );
+            pile.commit(sources.presentations.source, &fixture.signer, receipts)
+                .unwrap();
+            sources
+                .presentations
+                .maintain(&mut pile, &fixture.signer)
+                .await
+                .unwrap();
+            let snap3 = pile.snapshot().unwrap();
+            let mut obs3 = WaitSelection::start(snap3, &sources, Some(&obs2), None)
+                .task
+                .await
+                .unwrap()
+                .unwrap();
+            {
+                let c3 = obs3.attention.as_ref().unwrap();
+                assert!(std::sync::Arc::ptr_eq(
+                    &c3.messages.as_ref().unwrap().events,
+                    &msg_ptr2
+                ));
+                assert!(std::sync::Arc::ptr_eq(
+                    &c3.mail.as_ref().unwrap().events,
+                    &mail_ptr1
+                ));
+                assert!(std::sync::Arc::ptr_eq(
+                    &c3.teams.as_ref().unwrap().events,
+                    &teams_ptr1
+                ));
+                assert!(std::sync::Arc::ptr_eq(
+                    &c3.discord.as_ref().unwrap().events,
+                    &discord_ptr1
+                ));
+                assert!(std::sync::Arc::ptr_eq(
+                    &c3.goals.as_ref().unwrap().events,
+                    &goals_ptr1
+                ));
+            }
+            let mut cache3 = obs3.attention.take();
+            let news3 = {
+                let query = obs3.query(&obs3.snapshot);
+                prepare_news_once_cached(&query, ada, &mut cache3).unwrap()
+            };
+            obs3.attention = cache3;
+            assert!(matches!(news3, News::Quiet));
+
+            // 4. One new Goal note invalidates ONLY goals; messages/mail/teams/discord stay reused.
+            let (note2_frag, note2_id) = goals::note_fragment(
+                goal_id,
+                "second note",
+                vec![],
+                vec![],
+                vec![],
+                Some(bea),
+                clock::point_now().unwrap(),
+            )
+            .unwrap();
+            pile.commit(sources.goals.source, &fixture.signer, note2_frag)
+                .unwrap();
+            sources
+                .goals
+                .maintain(&mut pile, &fixture.signer)
+                .await
+                .unwrap();
+            let snap4 = pile.snapshot().unwrap();
+            let mut obs4 = WaitSelection::start(snap4, &sources, Some(&obs3), None)
+                .task
+                .await
+                .unwrap()
+                .unwrap();
+            {
+                let c4 = obs4.attention.as_ref().unwrap();
+                assert!(c4.goals.is_none());
+                assert!(std::sync::Arc::ptr_eq(
+                    &c4.messages.as_ref().unwrap().events,
+                    &msg_ptr2
+                ));
+            }
+            let mut cache4 = obs4.attention.take();
+            let news4 = {
+                let query = obs4.query(&obs4.snapshot);
+                prepare_news_once_cached(&query, ada, &mut cache4).unwrap()
+            };
+            obs4.attention = cache4;
+            let News::Report {
+                events: events4, ..
+            } = news4
+            else {
+                panic!("expected goal note news report");
+            };
+            assert_eq!(events4, vec![note2_id]);
+            pile.close().unwrap();
+        });
+    }
+
+    #[test]
+    fn pending_bulk_path_respects_attributed_and_legacy_receipts() {
+        let ada = *genid();
+        let bea = *genid();
+        let mut view = AttentionView::default();
+        let mut receipts = TribleSet::new();
+        let mut expected_pending = BTreeSet::new();
+
+        // 10 explicitly presented to ada
+        for _ in 0..10 {
+            let ev = *genid();
+            view.insert(AttentionEvent::Teams(ev));
+            receipts += entity! {
+                metadata::tag: &crate::schemas::orient::KIND_PRESENTED,
+                presentation::persona: ada,
+                presentation::event: ev,
+            };
+        }
+        // 5 legacy persona-less receipts (count for every persona)
+        for _ in 0..5 {
+            let ev = *genid();
+            view.insert(AttentionEvent::Teams(ev));
+            receipts += entity! {
+                metadata::tag: &crate::schemas::orient::KIND_PRESENTED,
+                presentation::event: ev,
+            };
+        }
+        // 5 presented ONLY to bea (must stay pending for ada)
+        for _ in 0..5 {
+            let ev = *genid();
+            view.insert(AttentionEvent::Teams(ev));
+            expected_pending.insert(ev);
+            receipts += entity! {
+                metadata::tag: &crate::schemas::orient::KIND_PRESENTED,
+                presentation::persona: bea,
+                presentation::event: ev,
+            };
+        }
+        // 2 unpresented
+        for _ in 0..2 {
+            let ev = *genid();
+            view.insert(AttentionEvent::Teams(ev));
+            expected_pending.insert(ev);
+        }
+        assert!(view.events.len() > 16);
+
+        let archive = FactArchive::new(vec![
+            triblespace::core::blob::encodings::succinctarchive::SuccinctArchive::from(&receipts),
+        ]);
+        let got: BTreeSet<Id> = view.pending(&archive, ada).ids().collect();
+        assert_eq!(got, expected_pending);
     }
 }
