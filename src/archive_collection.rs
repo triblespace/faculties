@@ -921,6 +921,37 @@ pub struct Bm25IndexReport {
     pub target_collection: Inline<Handle<SimpleArchive>>,
 }
 
+/// Foreground indexing and search publish attachments too. Respect the
+/// same local decision as background upkeep, before registering anything
+/// for search. Direct node and thread reads need only the fact indexes.
+fn search_source(
+    storage: &crate::storage::Storage,
+    writer: &mut Authored<'_>,
+    runtime: &Arc<tokio::runtime::Runtime>,
+) -> Result<Collection<SimpleArchive>> {
+    use triblespace::core::collection::{descriptor, selection};
+    let node = writer.key().id();
+    let source = storage.open_collection_read_as(
+        writer.store(),
+        schema::DEFAULT_SCOPE_ID,
+        &node,
+        runtime,
+    )?;
+    let target = descriptor::attachment_handle_to_read(
+        source.handle(),
+        &archive_bm25::ArchiveTextBm25Mapping,
+    );
+    let config = crate::workspace::config_at(&writer.store().snapshot()?, node.config_handle()?)?;
+    if selection::declines_maintenance(&config, target) {
+        bail!(
+            "Archive search and indexing are unavailable on this node because local maintenance \
+             is disabled for index blake3:{}. Use archive_show or archive_thread with an ID.",
+            hex::encode(target.raw)
+        );
+    }
+    Ok(source)
+}
+
 /// Attach the BM25 index to the Archive source.
 fn bm25_target(
     pile: &mut Pile,
@@ -944,13 +975,7 @@ pub fn ensure_bm25_index_with_storage(
     storage: &crate::storage::Storage,
 ) -> Result<Bm25IndexReport> {
     storage.with_authored(|writer, runtime| {
-        let node = writer.key().id();
-        let source = storage.open_collection_read_as(
-            writer.store(),
-            schema::DEFAULT_SCOPE_ID,
-            &node,
-            runtime,
-        )?;
+        let source = search_source(storage, writer, runtime)?;
         let (succinct, rank9) = crate::storage::attach_fact_indexes(writer.store(), source)?;
         writer.maintain_attached(succinct, runtime)?;
         writer.maintain_attached(rank9, runtime)?;
@@ -1032,14 +1057,9 @@ pub fn ensure_search_local_with_storage(
     ArchiveSearchLag,
 )> {
     storage.with_authored(|writer, runtime| {
+        let source = search_source(storage, writer, runtime)?;
         let signer = writer.key();
         let store = writer.store();
-        let source = storage.open_collection_read_as(
-            store,
-            schema::DEFAULT_SCOPE_ID,
-            &signer.id(),
-            runtime,
-        )?;
         let shared = store.store().clone();
         shared.with_pile(|pile| {
             pollster::block_on(async {
@@ -1145,14 +1165,9 @@ pub(crate) fn search_views_within(
     ArchiveSearchLag,
 )> {
     storage.with_authored(|writer, runtime| {
+        let source = search_source(storage, writer, runtime)?;
         let signer = writer.key();
         let store = writer.store();
-        let source = storage.open_collection_read_as(
-            store,
-            schema::DEFAULT_SCOPE_ID,
-            &signer.id(),
-            runtime,
-        )?;
         let target = store.attach(source, archive_bm25::ArchiveTextBm25Mapping)?;
         let (succinct, rank9) = crate::storage::attach_fact_indexes(store, source)?;
         // BM25 hits join back to Archive facts. Publish both prerequisite

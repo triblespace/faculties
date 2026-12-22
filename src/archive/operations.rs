@@ -3286,6 +3286,93 @@ mod tests {
         assert_eq!(archive_root_payloads(&fixture), 5);
     }
 
+    #[test]
+    fn declined_archive_index_stays_partial_across_reopen_and_direct_reads_work() -> Result<()> {
+        use crate::mcp::Faculty as _;
+        use crate::storage::{NodeKey, Storage};
+        use triblespace::core::{
+            collection::{descriptor, selection},
+            signing::SCHEME_ML_DSA_44,
+            signing_key_file,
+        };
+        let f = fixture();
+        fs::rename(
+            &f.key,
+            f.key.with_file_name(signing_key_file::switch::RETIRED_NAME),
+        )?;
+        signing_key_file::init_typed(&f.key, SCHEME_ML_DSA_44)?;
+        Archive::with_storage(f.storage.clone()).import(
+            ImportSource::ClaudeCode,
+            "one.jsonl",
+            Bytes::from(r#"{"type":"user","sessionId":"one","uuid":"one","timestamp":"2026-03-01T15:34:01Z","message":{"role":"user","content":"quasar needle"}}"#.to_owned()),
+            &BTreeMap::new(),
+        )?;
+        let id = holder(&f, "quasar needle");
+        let (_, _, lag) = archive_collection::search_views_within(&f.storage, 0)?;
+        assert_eq!(lag.index, 2, "one of three foundations indexed");
+
+        let select = |enabled| {
+            f.storage.with_authored(|writer, runtime| {
+                let NodeKey::Keyed(key) = writer.key() else {
+                    unreachable!()
+                };
+                let node = writer.key().id();
+                let source = f.storage.open_collection_read_as(
+                    writer.store(),
+                    archive_schema::DEFAULT_SCOPE_ID,
+                    &node,
+                    runtime,
+                )?;
+                let config = Storage::register_keyed_private_named(
+                    writer.store(),
+                    crate::config::COLLECTION_NAME,
+                    key.public_key(),
+                )?;
+                let target = descriptor::attachment_handle_to_read(
+                    source.handle(),
+                    &crate::archive_bm25::ArchiveTextBm25Mapping,
+                );
+                selection::write_keyed_maintenance_selection(
+                    writer.store(),
+                    config,
+                    key.signer(),
+                    target,
+                    enabled,
+                )?;
+                Ok(())
+            })
+        };
+        select(false)?;
+        let size = fs::metadata(&f.pile)?.len();
+        let faculty = super::super::mcp::Archive::with_storage(Storage::new(
+            f.pile.clone(),
+            Some(f.key.clone()),
+        ));
+        let call = |tool: &str, args: serde_json::Value| {
+            printed(|out| faculty.call(tool, Bytes::from(args.to_string()), out))
+        };
+        for (tool, args) in [
+            ("archive_search", serde_json::json!({"text":"quasar"})),
+            ("archive_index", serde_json::json!({})),
+        ] {
+            let err = call(tool, args).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("unavailable on this node"),
+                "{err:#}"
+            );
+        }
+        assert!(archive_collection::ensure_search_local_with_storage(&f.storage).is_err());
+        for tool in ["archive_show", "archive_thread"] {
+            let view = call(tool, serde_json::json!({"id":id}))?;
+            assert!(view.contains("quasar needle"), "{view}");
+        }
+        assert_eq!(fs::metadata(&f.pile)?.len(), size, "no index writes");
+        select(true)?;
+        let hits = call("archive_search", serde_json::json!({"text":"quasar"}))?;
+        assert!(hits.contains("quasar needle"), "{hits}");
+        Ok(())
+    }
+
     /// The first search on a store whose BM25 index reaches nothing builds
     /// the index's images and keeps them: the store's records then name the
     /// index (a host-signed ATTACH), and the next search reads it with no
