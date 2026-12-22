@@ -12425,6 +12425,7 @@ dependencies = [
  "tracing",
  "triblespace-core",
  "url",
+ "xor-routing",
  "zbus",
  "zerocopy",
 ]
