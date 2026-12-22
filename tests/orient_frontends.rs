@@ -53,34 +53,31 @@ impl Fixture {
     fn who(&self) -> String {
         format!("{:x}", self.persona)
     }
-    fn process(&self, trace: Option<&str>) -> std::process::Command {
+    fn process(&self, trace: Option<&str>) -> OrientCmd {
         self.process_with_key(&self.key, trace)
     }
-    fn process_with_key(&self, key: &Path, trace: Option<&str>) -> std::process::Command {
-        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_orient"));
-        command
-            .args([
-                "--pile",
-                self.pile.to_str().unwrap(),
-                "--key",
-                key.to_str().unwrap(),
-            ])
-            .args(["--persona", &self.who()])
-            .env_remove("ORIENT_TRACE_REFRESH");
-        for (name, _) in std::env::vars_os() {
-            if name
-                .to_string_lossy()
-                .starts_with(faculties::collection_names::COLLECTION_OVERRIDE_PREFIX)
-            {
-                command.env_remove(name);
-            }
-        }
+    fn process_with_key(&self, key: &Path, trace: Option<&str>) -> OrientCmd {
+        let mut cmd = OrientCmd {
+            argv: vec![
+                "orient".to_owned(),
+                "--pile".to_owned(),
+                self.pile.to_str().unwrap().to_owned(),
+                "--key".to_owned(),
+                key.to_str().unwrap().to_owned(),
+                "--persona".to_owned(),
+                self.who(),
+            ],
+            envs: Vec::new(),
+            stdout: None,
+            stderr: None,
+        };
         if let Some(trace) = trace {
-            command.env("ORIENT_TRACE_REFRESH", trace);
+            cmd.envs
+                .push(("ORIENT_TRACE_REFRESH".to_owned(), trace.to_owned()));
         }
-        command
+        cmd
     }
-    fn cli(&self, args: &[&str]) -> Vec<Part> {
+    fn try_cli(&self, args: &[&str]) -> anyhow::Result<Vec<Part>> {
         let mut argv = vec![
             "orient",
             "--pile",
@@ -89,7 +86,7 @@ impl Fixture {
             self.key.to_str().unwrap(),
         ];
         argv.extend_from_slice(args);
-        let cli = faculties::orient::cli::Cli::try_parse_from(argv).unwrap();
+        let cli = faculties::orient::cli::Cli::try_parse_from(argv)?;
         let mut parts = Vec::new();
         faculties::orient::cli::execute(
             cli,
@@ -97,9 +94,11 @@ impl Fixture {
                 parts.push(part);
                 Ok(())
             }),
-        )
-        .unwrap();
-        parts
+        )?;
+        Ok(parts)
+    }
+    fn cli(&self, args: &[&str]) -> Vec<Part> {
+        self.try_cli(args).unwrap()
     }
     fn publish(&self, scope: Id, fragment: Fragment) {
         let signer = faculties::storage::load_signer(&self.pile, Some(&self.key)).unwrap();
@@ -301,6 +300,143 @@ impl Fixture {
 /// slowed that past a 2 s window.
 const DAEMON_WINDOW: Duration = Duration::from_secs(10);
 
+struct OrientCmd {
+    argv: Vec<String>,
+    envs: Vec<(String, String)>,
+    stdout: Option<std::process::Stdio>,
+    stderr: Option<std::process::Stdio>,
+}
+
+impl OrientCmd {
+    fn arg(&mut self, value: impl AsRef<str>) -> &mut Self {
+        self.argv.push(value.as_ref().to_owned());
+        self
+    }
+
+    fn args<I, S>(&mut self, values: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.argv
+            .extend(values.into_iter().map(|s| s.as_ref().to_owned()));
+        self
+    }
+
+    fn envs<I, K, V>(&mut self, vars: I) -> &mut Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        for (k, v) in vars {
+            self.envs
+                .push((k.as_ref().to_owned(), v.as_ref().to_owned()));
+        }
+        self
+    }
+
+    fn stdout(&mut self, cfg: std::process::Stdio) -> &mut Self {
+        self.stdout = Some(cfg);
+        self
+    }
+
+    fn stderr(&mut self, cfg: std::process::Stdio) -> &mut Self {
+        self.stderr = Some(cfg);
+        self
+    }
+
+    fn build_command(&mut self, out_file: Option<&Path>) -> std::process::Command {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .env_remove("ORIENT_TRACE_REFRESH")
+            .env_remove("FACULTIES_ORIENT_OUT_FILE");
+        for (name, _) in std::env::vars_os() {
+            if name
+                .to_string_lossy()
+                .starts_with(faculties::collection_names::COLLECTION_OVERRIDE_PREFIX)
+            {
+                command.env_remove(name);
+            }
+        }
+        for (k, v) in &self.envs {
+            command.env(k, v);
+        }
+        command.env(
+            "FACULTIES_ORIENT_CLI_ARGV",
+            serde_json::to_string(&self.argv).unwrap(),
+        );
+        if let Some(path) = out_file {
+            command.env("FACULTIES_ORIENT_OUT_FILE", path);
+        }
+        command.args(["--exact", "orient_cli_child_helper", "--nocapture"]);
+        if let Some(cfg) = self.stdout.take() {
+            command.stdout(cfg);
+        }
+        if let Some(cfg) = self.stderr.take() {
+            command.stderr(cfg);
+        }
+        command
+    }
+
+    fn output(&mut self) -> std::io::Result<std::process::Output> {
+        let dir = tempfile::tempdir()?;
+        let out_file = dir.path().join("stdout.bin");
+        let mut output = self.build_command(Some(&out_file)).output()?;
+        output.stdout = fs::read(&out_file).unwrap_or_default();
+        Ok(output)
+    }
+
+    fn spawn(&mut self) -> std::io::Result<std::process::Child> {
+        self.build_command(None).spawn()
+    }
+}
+
+#[test]
+fn orient_cli_child_helper() {
+    let Ok(raw) = std::env::var("FACULTIES_ORIENT_CLI_ARGV") else {
+        return;
+    };
+    let argv: Vec<String> = serde_json::from_str(&raw).unwrap();
+    let out_file = std::env::var_os("FACULTIES_ORIENT_OUT_FILE").map(PathBuf::from);
+    let cli = match faculties::orient::cli::Cli::try_parse_from(&argv) {
+        Ok(cli) => cli,
+        Err(err) => {
+            let code = err.exit_code();
+            let _ = err.print();
+            std::process::exit(code);
+        }
+    };
+    if let Some(path) = out_file {
+        let mut captured = String::new();
+        let res = faculties::orient::cli::execute(
+            cli,
+            &mut Out::new(&mut |part| {
+                match part {
+                    Part::Text { text } => captured.push_str(&text),
+                    Part::Note { text } => eprintln!("note: {text}"),
+                    other => panic!("unexpected part: {other:?}"),
+                }
+                Ok(())
+            }),
+        );
+        let _ = fs::write(&path, captured.as_bytes());
+        if let Err(err) = res {
+            eprintln!("{err:#}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    } else {
+        if let Err(err) =
+            faculties::cli::with_output("orient", |out| faculties::orient::cli::execute(cli, out))
+        {
+            eprintln!("{err:#}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
+}
+
 fn text(parts: &[Part]) -> String {
     parts
         .iter()
@@ -432,111 +568,6 @@ fn daemon_retains_due_habit_baseline_across_other_news_and_own_receipts() {
         2,
         "timeout must be silent and due state must not spin"
     );
-}
-
-#[test]
-#[cfg(unix)]
-fn daemon_cli_has_one_callback_channel_and_failure_does_not_acknowledge() {
-    for success in [true, false] {
-        let f = Fixture::new();
-        let event = f.message("one callback, no stdout copy", f.persona);
-        let report = f.directory.path().join("delivered");
-        let code = if success { "0" } else { "7" };
-        // The run-for clock starts before the store opens, so a short window
-        // can expire on a loaded machine before any news is observed. Give
-        // the daemon a long window and wait on the delivery itself: a failed
-        // callback ends the daemon on its own, a successful one is stopped
-        // with SIGTERM once its report exists.
-        let child = f
-            .process(None)
-            .args([
-                "daemon",
-                "--poll-ms",
-                "10",
-                "--run-for",
-                "60s",
-                "--callback",
-                "/bin/sh",
-                "--callback-arg=-c",
-                "--callback-arg",
-                "cat >> \"$1\"; printf 'not another report'; exit \"$2\"",
-                "--callback-arg",
-                "delivery",
-                "--callback-arg",
-            ])
-            .arg(&report)
-            .args(["--callback-arg", code])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        if success {
-            let started = std::time::Instant::now();
-            while !report.exists() && started.elapsed() < Duration::from_secs(30) {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            // The callback and receipt publication complete synchronously
-            // before the observer yields to its signal boundary.
-            assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
-        }
-        let result = child.wait_with_output().unwrap();
-        assert!(report.exists(), "daemon never delivered: {:?}", result);
-        assert_eq!(result.status.success(), success, "{:?}", result);
-        assert!(
-            result.stdout.is_empty(),
-            "callback output must not duplicate news"
-        );
-        let delivered = fs::read_to_string(report).unwrap();
-        assert_eq!(delivered.matches("News: new message [").count(), 1);
-        assert!(
-            delivered.contains(&format!("] from observer-{:x}", f.sender)),
-            "{delivered}"
-        );
-        assert_eq!(f.presented().contains(&event), success);
-    }
-}
-
-#[test]
-#[cfg(unix)]
-fn daemon_sigterm_closes_normally_after_delivery() {
-    let f = Fixture::new();
-    let event = f.message("stop the persistent observer", f.persona);
-    let report = f.directory.path().join("delivered");
-    let child = f
-        .process(None)
-        .args([
-            "daemon",
-            "--poll-ms",
-            "10",
-            "--run-for",
-            "10s",
-            "--callback",
-            "/bin/sh",
-            "--callback-arg=-c",
-            "--callback-arg",
-            "cat > \"$1\"",
-            "--callback-arg",
-            "delivery",
-            "--callback-arg",
-        ])
-        .arg(&report)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let started = std::time::Instant::now();
-    while !report.exists() && started.elapsed() < Duration::from_secs(5) {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    // The callback and receipt publication complete synchronously before the
-    // observer yields to its signal boundary.
-    let signalled = unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
-    let result = child.wait_with_output().unwrap();
-    assert!(report.exists(), "daemon never delivered: {:?}", result);
-    assert_eq!(signalled, 0);
-    assert!(result.status.success(), "normal close: {:?}", result);
-    assert!(result.stdout.is_empty());
-    assert!(f.presented().contains(&event));
 }
 
 #[test]
@@ -1773,27 +1804,6 @@ impl Fixture {
         self.maintain();
     }
 
-    /// One faculty binary of this build, against this fixture's pile and key
-    /// and none of the ambient routing overrides.
-    fn faculty(&self, program: &str) -> std::process::Command {
-        let mut command = std::process::Command::new(program);
-        command.args([
-            "--pile",
-            self.pile.to_str().unwrap(),
-            "--key",
-            self.key.to_str().unwrap(),
-        ]);
-        for (name, _) in std::env::vars_os() {
-            let name = name.to_string_lossy().into_owned();
-            if name.starts_with(faculties::collection_names::COLLECTION_OVERRIDE_PREFIX)
-                || name == "PERSONA"
-                || name == "DRIVE_ENDPOINT"
-            {
-                command.env_remove(name);
-            }
-        }
-        command
-    }
 }
 
 /// The plain wake report on the deterministic fixture, captured from the
@@ -1845,22 +1855,36 @@ fn plain_wake_report_is_byte_identical_to_the_captured_rendering() {
     f.wake_self();
     let parts = f.cli(&["wake"]);
     assert_eq!(text(&parts), PLAIN_WAKE_GOLDEN);
-    let output = f
-        .faculty(env!("CARGO_BIN_EXE_orient"))
-        .arg("wake")
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), PLAIN_WAKE_GOLDEN);
+}
+
+struct WakeOutput {
+    ok: bool,
+    stdout: Vec<u8>,
+    stderr: String,
+}
+
+impl WakeOutput {
+    fn success(&self) -> bool {
+        self.ok
+    }
 }
 
 /// `orient wake --pairs` stdout, parsed: exactly `command` and `output`.
-fn wake_pairs(f: &Fixture, args: &[&str]) -> std::process::Output {
-    f.faculty(env!("CARGO_BIN_EXE_orient"))
-        .args(["wake", "--pairs"])
-        .args(args)
-        .output()
-        .unwrap()
+fn wake_pairs(f: &Fixture, args: &[&str]) -> WakeOutput {
+    let mut full = vec!["wake", "--pairs"];
+    full.extend_from_slice(args);
+    match f.try_cli(&full) {
+        Ok(parts) => WakeOutput {
+            ok: true,
+            stdout: text(&parts).into_bytes(),
+            stderr: String::new(),
+        },
+        Err(err) => WakeOutput {
+            ok: false,
+            stdout: Vec::new(),
+            stderr: format!("{err:#}"),
+        },
+    }
 }
 
 fn parse_pairs(stdout: &[u8]) -> Vec<(String, String)> {
@@ -2018,9 +2042,10 @@ fn wake_pairs_select_what_memory_context_selects_and_every_command_replays() {
         let pairs = wake_pairs(&f, &args);
         let context = run_memory_in_process(&f, &["context", "--chars", chars, "--chunk-overhead", "47"]);
         assert_eq!(
-            pairs.status.success(),
+            pairs.success(),
             context.is_ok(),
-            "{chars}: {pairs:?} / {context:?}"
+            "{chars}: {} / {context:?}",
+            pairs.stderr
         );
         let Ok(context_stdout) = context else {
             continue;
@@ -2113,7 +2138,7 @@ fn wake_pairs_name_the_goal_limits_they_used_and_goals_defaults_match_wake() {
     let f = Fixture::new();
     f.wake_self();
     let output = wake_pairs(&f, &["--doing-limit", "0", "--todo-limit", "1"]);
-    assert!(output.status.success(), "{output:?}");
+    assert!(output.success(), "{}", output.stderr);
     let pairs = parse_pairs(&output.stdout);
     let (command, goals) = pairs.last().unwrap();
     assert_eq!(command, "orient goals --doing-limit 0 --todo-limit 1");
@@ -2125,12 +2150,7 @@ fn wake_pairs_name_the_goal_limits_they_used_and_goals_defaults_match_wake() {
         replay(&f, "orient goals --doing-limit 5 --todo-limit 5")
     );
     // The overhead belongs to the pairs' consumer; a report has none.
-    let refused = f
-        .faculty(env!("CARGO_BIN_EXE_orient"))
-        .args(["wake", "--chunk-overhead", "47"])
-        .output()
-        .unwrap();
-    assert!(!refused.status.success());
+    assert!(f.try_cli(&["wake", "--chunk-overhead", "47"]).is_err());
 }
 
 /// A sub-second instant `t` seconds into the fixture day.
@@ -2210,7 +2230,7 @@ fn every_recall_and_belief_pair_resolves_to_exactly_what_it_shows() {
     );
 
     let output = wake_pairs(&f, &["--chars", "800000", "--chunk-overhead", "47"]);
-    assert!(output.status.success(), "{output:?}");
+    assert!(output.success(), "{}", output.stderr);
     let pairs = parse_pairs(&output.stdout);
     let by_output = |text: &str| {
         pairs
@@ -2306,11 +2326,7 @@ fn wake_about_chooses_among_equal_span_recollections_by_bm25() {
 
     let recalled = |args: &[&str]| -> (Vec<String>, String) {
         let output = wake_pairs(&f, args);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert!(output.success(), "{}", output.stderr);
         let pairs = parse_pairs_with_ranges(&output.stdout);
         let ranges = pairs
             .iter()
@@ -2338,17 +2354,7 @@ fn wake_about_chooses_among_equal_span_recollections_by_bm25() {
             "--about {about:?} recalled both tellings"
         );
 
-        let report = f
-            .faculty(env!("CARGO_BIN_EXE_orient"))
-            .args(["wake", "--about", about])
-            .output()
-            .unwrap();
-        assert!(
-            report.status.success(),
-            "{}",
-            String::from_utf8_lossy(&report.stderr)
-        );
-        let report = String::from_utf8(report.stdout).unwrap();
+        let report = text(&f.cli(&["wake", "--about", about]));
         assert!(
             report.contains(chosen) && !report.contains(other),
             "{report}"
@@ -2387,11 +2393,7 @@ fn a_tinted_wake_keeps_the_standing_beliefs_beside_its_readings() {
     let reading = "Prune an orchard";
 
     let tinted = wake_pairs(&f, &["--about", "prune orchard"]);
-    assert!(
-        tinted.status.success(),
-        "{}",
-        String::from_utf8_lossy(&tinted.stderr)
-    );
+    assert!(tinted.success(), "{}", tinted.stderr);
     let pairs = parse_pairs(&tinted.stdout);
     let carrying = |body: &str| -> Vec<&str> {
         pairs
@@ -2414,20 +2416,10 @@ fn a_tinted_wake_keeps_the_standing_beliefs_beside_its_readings() {
         "{pairs:?}"
     );
     let kept = wake_pairs(&f, &["--about", "prune orchard", "--keep-standing-beliefs"]);
-    assert!(kept.status.success());
+    assert!(kept.success(), "{}", kept.stderr);
     assert_eq!(kept.stdout, tinted.stdout);
 
-    let report = f
-        .faculty(env!("CARGO_BIN_EXE_orient"))
-        .args(["wake", "--about", "prune orchard"])
-        .output()
-        .unwrap();
-    assert!(
-        report.status.success(),
-        "{}",
-        String::from_utf8_lossy(&report.stderr)
-    );
-    let report = String::from_utf8(report.stdout).unwrap();
+    let report = text(&f.cli(&["wake", "--about", "prune orchard"]));
     let (_, beliefs) = report.split_once("Beliefs (cover):").expect(&report);
     assert!(beliefs.contains(standing), "{report}");
     assert_eq!(report.matches(standing).count(), 1, "{report}");

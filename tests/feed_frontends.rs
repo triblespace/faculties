@@ -160,15 +160,101 @@ fn record_cutoff(pile: &Path, key: &Path, max: u64) {
     feed.commit(fragment, "test cutoff", false).unwrap();
 }
 
-fn feed_cli(pile: &Path, key: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_feed"));
-    command
-        .env_clear()
-        .arg("--pile")
-        .arg(pile)
-        .arg("--key")
-        .arg(key);
-    command
+struct FeedCmd {
+    argv: Vec<String>,
+    stdout: Option<Stdio>,
+    stderr: Option<Stdio>,
+}
+
+impl FeedCmd {
+    fn arg(mut self, value: impl AsRef<str>) -> Self {
+        self.argv.push(value.as_ref().to_owned());
+        self
+    }
+
+    fn args<I, S>(mut self, values: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.argv
+            .extend(values.into_iter().map(|s| s.as_ref().to_owned()));
+        self
+    }
+
+    fn stdout(mut self, cfg: Stdio) -> Self {
+        self.stdout = Some(cfg);
+        self
+    }
+
+    fn stderr(mut self, cfg: Stdio) -> Self {
+        self.stderr = Some(cfg);
+        self
+    }
+
+    fn into_command(self) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .env_clear()
+            .env(
+                "FACULTIES_FEED_CLI_ARGV",
+                serde_json::to_string(&self.argv).unwrap(),
+            )
+            .args(["--exact", "feed_cli_child_helper", "--nocapture"]);
+        if let Some(cfg) = self.stdout {
+            command.stdout(cfg);
+        }
+        if let Some(cfg) = self.stderr {
+            command.stderr(cfg);
+        }
+        command
+    }
+
+    fn output(self) -> std::io::Result<std::process::Output> {
+        self.into_command().output()
+    }
+
+    fn spawn(self) -> std::io::Result<std::process::Child> {
+        self.into_command().spawn()
+    }
+}
+
+#[test]
+fn feed_cli_child_helper() {
+    use clap::Parser;
+    let Ok(raw) = std::env::var("FACULTIES_FEED_CLI_ARGV") else {
+        return;
+    };
+    let argv: Vec<String> = serde_json::from_str(&raw).unwrap();
+    let cli = match faculties::feed::cli::Cli::try_parse_from(&argv) {
+        Ok(cli) => cli,
+        Err(err) => {
+            let code = err.exit_code();
+            let _ = err.print();
+            std::process::exit(code);
+        }
+    };
+    if let Err(err) =
+        faculties::cli::with_output("feed", |out| faculties::feed::cli::execute(cli, out))
+    {
+        eprintln!("{err:#}");
+        std::process::exit(1);
+    }
+    std::process::exit(0);
+}
+
+fn feed_cli(pile: &Path, key: &Path) -> FeedCmd {
+    FeedCmd {
+        argv: vec![
+            "feed".to_owned(),
+            "--pile".to_owned(),
+            pile.to_str().unwrap().to_owned(),
+            "--key".to_owned(),
+            key.to_str().unwrap().to_owned(),
+        ],
+        stdout: None,
+        stderr: None,
+    }
 }
 
 fn fetch_args(api: &Api) -> Vec<String> {
