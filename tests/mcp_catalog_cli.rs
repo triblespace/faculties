@@ -218,8 +218,11 @@ fn catalog_discovery_preserves_all_adapters_without_opening_configuration() {
 }
 
 fn assert_catalog(tools: &[Value]) {
-    assert_eq!(tools.len(), 324);
+    assert_eq!(tools.len(), 325);
+    assert!(!tools.iter().any(|tool| tool["name"] == "zooid_realise"));
     for name in [
+        "body_write_preflight",
+        "body_gaze_record",
         "code_candidates",
         "code_share",
         "code_structure",
