@@ -278,6 +278,7 @@ pub fn caller_persona_binding(
             Some(CallerPersonaBinding::RelationsId("by"))
         }
         "secrets_request_declare" => Some(CallerPersonaBinding::RelationsId("requester")),
+        "zooid_spawn" | "zooid_goal" => Some(CallerPersonaBinding::RelationsId("spawner")),
         "discord_exclusive_request"
         | "discord_exclusive_end"
         | "goals_add"
@@ -333,6 +334,7 @@ mod tests {
             "persona",
             "reader",
             "requester",
+            "spawner",
             "author",
             "actor",
         ]
@@ -342,6 +344,11 @@ mod tests {
             // Read-only peer inspection (kept open across hosted zooids).
             ("mail_list", "persona"),
             ("message_list", "reader"),
+            // Configured rule-template spawner (who the rule names when it later
+            // fires, not necessarily the zooid installing or updating the rule).
+            ("rules_idle_install", "spawner"),
+            ("rules_peer_silence_install", "spawner"),
+            ("rules_schedule_install", "spawner"),
             // Non-actor `from` fields (timestamps, revision indexes, filters).
             ("archive_replay_start", "from"),
             ("events_add", "from"),
