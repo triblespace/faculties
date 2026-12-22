@@ -18,7 +18,6 @@
 //! in the pile (open world) and are not read: only snapshots make priority
 //! edges ([`active_priority_edges`]).
 
-pub mod cli;
 pub mod mcp;
 pub mod operations;
 pub mod read;

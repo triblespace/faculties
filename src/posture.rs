@@ -6,7 +6,6 @@
 //! capability-not-authority boundary; filesystem sweeps and hook mutation
 //! remain explicit Rust/CLI operations.
 
-pub mod cli;
 pub mod mcp;
 mod operations;
 pub mod presentation;

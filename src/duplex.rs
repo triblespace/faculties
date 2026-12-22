@@ -10,7 +10,6 @@
 //! confirmed delivery. Far-end entries describe presence/duration, never words
 //! this one-text-stream model cannot transcribe.
 
-pub mod cli;
 pub mod mcp;
 mod operations;
 pub mod presentation;

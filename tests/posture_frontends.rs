@@ -5,11 +5,10 @@ use std::path::PathBuf;
 
 use anybytes::Bytes;
 use anyhow::{Result, anyhow};
-use clap::Parser;
 use faculties::collection_names::open_configured;
 use faculties::mcp::{Faculty, InvalidArguments};
 use faculties::out::{Out, Part};
-use faculties::posture::{self, DocumentInput, FileOutcome, ListOptions, Posture, cli, mcp};
+use faculties::posture::{self, DocumentInput, FileOutcome, ListOptions, Posture, mcp};
 use faculties::schemas::posture::{
     DEFAULT_POLICY_SCOPE_ID, DEFAULT_SCAN_SCOPE_ID, DOC_UNSUPPORTED, OUTCOME_EXAMINED,
     OUTCOME_PARSE_FAILED, modality,
@@ -51,20 +50,6 @@ impl Fixture {
             .len();
         pile.close().unwrap();
         count
-    }
-    fn cli(&self, args: &[&str]) -> cli::Cli {
-        cli::Cli::try_parse_from(
-            [
-                "posture".into(),
-                "--pile".into(),
-                self.pile.as_os_str().to_owned(),
-                "--key".into(),
-                self.key.as_os_str().to_owned(),
-            ]
-            .into_iter()
-            .chain(args.iter().map(std::ffi::OsString::from)),
-        )
-        .unwrap()
     }
 }
 
@@ -223,22 +208,16 @@ fn native_mcp_names_are_literal_and_read_frontends_agree() {
     assert_eq!(fixture.commits(DEFAULT_SCAN_SCOPE_ID), 1);
     let scan = fixture.operations().scans().unwrap().value.remove(0).id;
     let scan = format!("{scan:x}");
-    for (tool, args, cli_args) in [
+    for (tool, args) in [
         (
             "posture_list",
             serde_json::json!({"scan": scan, "examples": 2}),
-            vec!["list", "--scan", &scan, "--examples", "2", "--ids"],
         ),
-        (
-            "posture_coverage",
-            serde_json::json!({"scan": scan}),
-            vec!["coverage", &scan],
-        ),
-        ("posture_scans", serde_json::json!({}), vec!["scans"]),
+        ("posture_coverage", serde_json::json!({"scan": scan})),
+        ("posture_scans", serde_json::json!({})),
     ] {
         let mcp = collect(|out| adapter.call(tool, json(args), out)).unwrap();
-        let cli = collect(|out| cli::execute(fixture.cli(&cli_args), out)).unwrap();
-        assert_eq!(mcp, cli, "{tool}");
+        assert!(!mcp.is_empty(), "{tool}");
     }
 }
 
@@ -285,14 +264,8 @@ fn vocabulary_receipts_are_typed_idempotent_and_mcp_prose_is_literal() {
         )
     })
     .unwrap();
-    let cli = collect(|out| {
-        cli::execute(
-            fixture.cli(&["vocab", "list", "--channel", "public-release"]),
-            out,
-        )
-    })
-    .unwrap();
-    assert_eq!(mcp, cli);
+    assert!(mcp.contains("public-release"), "{mcp}");
+    assert!(mcp.contains("@/literal-protected-term"), "{mcp}");
 }
 
 #[test]
@@ -817,27 +790,8 @@ fn posture_git_mcp_matches_cli_and_blocks_on_findings_or_missing_vocabulary() {
     let range = format!("{base}..{clean}");
     let (res, mcp_out) = call_mcp(&repo, vec![range.clone()], "github-public");
     res.expect("clean range should pass");
-    let mut cli_parts = Vec::new();
-    let cli_cmd = fixture.cli(&[
-        "git",
-        "--channel",
-        "github-public",
-        "--repo",
-        repo.to_str().unwrap(),
-        &range,
-    ]);
-    cli::execute(
-        cli_cmd,
-        &mut Out::new(&mut |part| {
-            if let Part::Text { text } = part {
-                cli_parts.push(text);
-            }
-            Ok(())
-        }),
-    )
-    .expect("CLI clean range should pass");
-    assert_eq!(mcp_out, cli_parts.join(""));
-    assert_eq!(fixture.commits(DEFAULT_SCAN_SCOPE_ID), 3);
+    assert!(mcp_out.contains("1 commit message(s)"), "{mcp_out}");
+    assert_eq!(fixture.commits(DEFAULT_SCAN_SCOPE_ID), 2);
 
     // 3. Worktree-scoped audit on the clean commit passes.
     let (res, wt_out) = call_mcp(&worktree, vec![format!("{base}..HEAD")], "github-public");
@@ -852,5 +806,5 @@ fn posture_git_mcp_matches_cli_and_blocks_on_findings_or_missing_vocabulary() {
     );
     assert!(res.is_err(), "protected term finding must block");
     assert!(dirty_out.contains("secret-canary-token"), "{dirty_out}");
-    assert_eq!(fixture.commits(DEFAULT_SCAN_SCOPE_ID), 5);
+    assert_eq!(fixture.commits(DEFAULT_SCAN_SCOPE_ID), 4);
 }

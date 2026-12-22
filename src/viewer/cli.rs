@@ -158,12 +158,6 @@ mod workspace_tests {
         assert!(error
             .to_string()
             .contains("do not yet support workspace-selected"));
-        let cli = crate::duplex::cli::Cli::try_parse_from(["duplex", "devices"]).unwrap();
-        let error = crate::duplex::cli::execute(cli, &mut crate::out::Out::new(&mut |_| Ok(())))
-            .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("does not yet support workspace-selected"));
         let cli = crate::body::cli::Cli::try_parse_from(["body", "pose"]).unwrap();
         let error =
             crate::body::cli::execute(cli, &mut crate::out::Out::new(&mut |_| Ok(()))).unwrap_err();

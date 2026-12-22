@@ -3,7 +3,6 @@
 //! Native operations own typed resident data and exact write receipts. CLI
 //! snapshot paths/token inputs and the explicit MCP schemas are separate UX.
 
-pub mod cli;
 pub mod mcp;
 pub mod operations;
 mod render;

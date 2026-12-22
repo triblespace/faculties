@@ -138,7 +138,7 @@ fn selected_cli_help_does_not_resolve_the_destination() {
     let key = directory.path().join("missing.key");
     let revision = format!("{:X}", genid().id);
     let arguments = [
-        "compass",
+        "body",
         "--pile",
         pile.to_str().unwrap(),
         "--key",
@@ -146,9 +146,9 @@ fn selected_cli_help_does_not_resolve_the_destination() {
         "--workspace",
         &revision,
     ];
-    let cli = crate::goals::cli::Cli::try_parse_from(arguments).unwrap();
+    let cli = crate::body::cli::Cli::try_parse_from(arguments).unwrap();
     let mut text = String::new();
-    crate::goals::cli::execute(
+    crate::body::cli::execute(
         cli,
         &mut crate::out::Out::new(&mut |part| {
             if let crate::out::Part::Text { text: next } = part {

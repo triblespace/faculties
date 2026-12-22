@@ -3314,40 +3314,6 @@ mod tests {
                 .has_activity(actor, Epoch::from_unix_seconds(3.0), &["blocked".into()],)
                 .unwrap());
         }
-        // The thin CLI delivers an actual JSON boolean with no prose wrapper.
-        use clap::Parser;
-        let cli = crate::goals::cli::Cli::try_parse_from([
-            "goals".to_owned(),
-            "--pile".into(),
-            directory
-                .path()
-                .join("open-compass.pile")
-                .display()
-                .to_string(),
-            "--key".into(),
-            directory
-                .path()
-                .join("open-compass.key")
-                .display()
-                .to_string(),
-            "has-activity".into(),
-            "--actor".into(),
-            format!("{:x}", authors[1]),
-            "--since".into(),
-            "1970-01-01T00:00:00 TAI".into(),
-            "--status".into(),
-            "blocked".into(),
-        ])
-        .unwrap();
-        let mut text = String::new();
-        let mut emit = |part| {
-            if let crate::out::Part::Text { text: value } = part {
-                text.push_str(&value);
-            }
-            Ok(())
-        };
-        crate::goals::cli::execute(cli, &mut crate::out::Out::new(&mut emit)).unwrap();
-        assert_eq!(text, "true\n");
     }
 
     #[test]

@@ -109,14 +109,28 @@ fn body_intent_publication_uses_only_the_requested_root() {
 
 #[test]
 fn linkedin_local_import_routes_relations_without_an_account_or_network() {
+    use crate::mcp::Faculty;
     let fixture = Fixture::new();
-    let source = fixture.directory.path().join("connections.json");
-    std::fs::write(&source, br#"[{"First Name":"Ada","Last Name":"Example","URL":"https://www.linkedin.com/in/synthetic-fixture"}]"#).unwrap();
-    let cli = crate::linkedin::cli::Cli::try_parse_from(
-        fixture.args("linkedin", &["import", source.to_str().unwrap()]),
+    let selected = super::WorkspaceArgs {
+        workspace: Some(fixture.revision),
+    }
+    .storage(
+        fixture.storage.path().to_owned(),
+        fixture.storage.key_path().map(ToOwned::to_owned),
     )
     .unwrap();
-    crate::linkedin::cli::execute(cli, &mut Out::new(&mut |_| Ok(()))).unwrap();
+    let adapter = crate::linkedin::mcp::LinkedIn::with_storage(selected);
+    let args = serde_json::to_vec(&serde_json::json!({
+        "connections": [{
+            "first_name": "Ada",
+            "last_name": "Example",
+            "profile_url": "https://www.linkedin.com/in/synthetic-fixture"
+        }]
+    }))
+    .unwrap();
+    adapter
+        .call("linkedin_import", args.into(), &mut Out::new(&mut |_| Ok(())))
+        .unwrap();
     let role = crate::schemas::relations::DEFAULT_SCOPE_ID;
     assert!(!fixture.facts(fixture.roots[&role]).is_empty());
     assert!(fixture.facts(fixture.siblings[&role]).is_empty());

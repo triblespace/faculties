@@ -956,42 +956,23 @@ fn set_secret(
 
 #[cfg(test)]
 mod tests {
-    use super::super::cli::{
-        AddArgs, Cli, Command, SecretCommand, SecretRole, SecretSetArgs, SetField,
-    };
     use super::*;
-    use clap::CommandFactory;
-
-    fn run(cli: Cli) -> Result<()> {
-        super::super::cli::execute(cli, &mut Out::new(&mut |_| Ok(())))
-    }
 
     use std::fs::File;
 
     use crate::storage::{initialize_signer, open_pile_strict, FactRead};
     use triblespace::core::repo::StoreSnapshot;
-    fn cli(pile: &Path, key: &Path, command: Command) -> Cli {
-        Cli {
-            workspace: Default::default(),
-            pile: pile.to_owned(),
-            key: Some(key.to_owned()),
-            command: Some(command),
-        }
-    }
 
-    fn add(name: &str) -> Command {
-        Command::Add(AddArgs {
-            name: name.to_owned(),
-            model: None,
-            base_url: None,
-            model_secret_version: None,
-            reasoning_effort: None,
-            stream: None,
-            context_window_tokens: None,
-            max_output_tokens: None,
-            context_safety_margin_tokens: None,
-            chars_per_token: None,
-        })
+    fn add_profile(pile: &Path, key: &Path, name: &str) {
+        Profiles::new(pile.to_owned(), Some(key.to_owned()))
+            .add(
+                &AddProfileOptions {
+                    name: name.to_owned(),
+                    ..Default::default()
+                },
+                &mut Out::new(&mut |_| Ok(())),
+            )
+            .unwrap();
     }
 
     fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
@@ -1159,7 +1140,7 @@ mod tests {
     #[test]
     fn add_use_and_idempotent_profile_set_advance_only_intended_tracks() {
         let (_directory, pile, key) = fixture();
-        run(cli(&pile, &key, add("first"))).unwrap();
+        add_profile(&pile, &key, "first");
         let (storage, first) = views(&pile, &key);
         let first_config =
             profiles::current_config(&first.profiles.reader, &first.profiles.facts).unwrap();
@@ -1169,36 +1150,23 @@ mod tests {
             .active_profile;
         storage.close().unwrap();
 
-        run(cli(&pile, &key, add("second"))).unwrap();
-        run(cli(
-            &pile,
-            &key,
-            Command::Use {
-                profile: format!("{first_anchor:x}"),
-            },
-        ))
-        .unwrap();
-        run(cli(
-            &pile,
-            &key,
-            Command::Set {
-                field: SetField::Model,
-                value: "changed".to_owned(),
-            },
-        ))
+        let ops = Profiles::new(pile.clone(), Some(key.clone()));
+        add_profile(&pile, &key, "second");
+        ops.use_profile(&format!("{first_anchor:x}"), &mut Out::new(&mut |_| Ok(())))
+            .unwrap();
+        ops.set(
+            &ProfileEdit::Model("changed".to_owned()),
+            &mut Out::new(&mut |_| Ok(())),
+        )
         .unwrap();
         let (storage, before) = views(&pile, &key);
         let snapshots = profiles::snapshot_ids(&before.profiles.facts).len();
         storage.close().unwrap();
 
-        run(cli(
-            &pile,
-            &key,
-            Command::Set {
-                field: SetField::Model,
-                value: "changed".to_owned(),
-            },
-        ))
+        ops.set(
+            &ProfileEdit::Model("changed".to_owned()),
+            &mut Out::new(&mut |_| Ok(())),
+        )
         .unwrap();
         let (storage, after) = views(&pile, &key);
         assert_eq!(
@@ -1211,7 +1179,7 @@ mod tests {
     #[test]
     fn interrupted_secrets_first_publication_repairs_by_exact_version_id() {
         let (_directory, pile, key) = fixture();
-        run(cli(&pile, &key, add("default"))).unwrap();
+        add_profile(&pile, &key, "default");
 
         let signer = load_signer(&pile, Some(&key)).unwrap();
         let mut store = open_pile_strict(&pile).unwrap();
@@ -1227,18 +1195,13 @@ mod tests {
         .unwrap();
         store.close().unwrap();
 
+        let ops = Profiles::new(pile.clone(), Some(key.clone()));
         // Deterministic second half after a crash between collection commits.
-        run(cli(
-            &pile,
-            &key,
-            Command::Secret {
-                role: SecretRole::Model,
-                command: SecretCommand::Set(SecretSetArgs {
-                    value: None,
-                    version: Some(format!("{version:x}")),
-                }),
-            },
-        ))
+        ops.secret_set(
+            SecretRole::Model,
+            Credential::Version(format!("{version:x}")),
+            &mut Out::new(&mut |_| Ok(())),
+        )
         .unwrap();
         let (storage, repaired) = views(&pile, &key);
         assert_eq!(repaired.secrets.collection(), collection.handle());
@@ -1256,17 +1219,11 @@ mod tests {
         assert_eq!(profile.model_secret_version, Some(version));
         storage.close().unwrap();
 
-        run(cli(
-            &pile,
-            &key,
-            Command::Secret {
-                role: SecretRole::Model,
-                command: SecretCommand::Set(SecretSetArgs {
-                    value: None,
-                    version: Some(format!("{version:x}")),
-                }),
-            },
-        ))
+        ops.secret_set(
+            SecretRole::Model,
+            Credential::Version(format!("{version:x}")),
+            &mut Out::new(&mut |_| Ok(())),
+        )
         .unwrap();
         let (storage, replay) = views(&pile, &key);
         assert_eq!(replay.secrets.collection(), collection.handle());
@@ -1291,7 +1248,7 @@ mod tests {
     #[test]
     fn a_profiles_credential_is_born_in_the_colony_vault() {
         let (_directory, pile, key) = fixture();
-        run(cli(&pile, &key, add("default"))).unwrap();
+        add_profile(&pile, &key, "default");
         let storage = Storage::open(&pile, Some(&key)).unwrap();
         let id = storage
             .add_secret("hs/model/colony", b"colony key")
@@ -1300,19 +1257,6 @@ mod tests {
         let secrets = crate::secrets::Secrets::new(pile.clone(), Some(key.clone()));
         assert!(secrets.adopt_colony(false).unwrap().adopted.is_empty());
         assert_eq!(&*secrets.get(id).unwrap(), b"colony key");
-    }
-
-    #[test]
-    fn permanent_cli_exposes_no_collection_scope_branch_head_or_cas_knobs() {
-        let command = Cli::command();
-        for forbidden in ["scope", "branch", "branch_id", "head", "cas", "repair"] {
-            assert!(!command
-                .get_arguments()
-                .any(|argument| argument.get_id() == forbidden));
-        }
-        assert!(command
-            .get_arguments()
-            .any(|argument| argument.get_id() == "key"));
     }
 }
 

@@ -2,7 +2,6 @@
 //! model, opens an audio device, or mutates the process environment.
 use anybytes::Bytes;
 use anyhow::{anyhow, Result};
-use clap::Parser;
 use faculties::duplex::{self, ReadOptions, Session};
 use faculties::mcp::{Faculty, InvalidArguments};
 use faculties::out::{Out, Part};
@@ -51,18 +50,6 @@ fn collect(f: impl FnOnce(&mut Out<'_>) -> Result<()>) -> Result<String> {
 }
 fn json(value: serde_json::Value) -> Bytes {
     serde_json::to_vec(&value).unwrap().into()
-}
-fn args(path: &Path, args: &[&str]) -> duplex::cli::Cli {
-    duplex::cli::Cli::try_parse_from(
-        [
-            "duplex".into(),
-            "--session".into(),
-            path.as_os_str().to_owned(),
-        ]
-        .into_iter()
-        .chain(args.iter().map(std::ffi::OsString::from)),
-    )
-    .unwrap()
 }
 
 #[test]
@@ -173,7 +160,7 @@ fn mcp_is_literal_and_keeps_host_session_paths_out_of_its_success_ux() {
 }
 
 #[test]
-fn shared_cli_and_mcp_read_release_outputs_agree_without_argv_in_operations() {
+fn mcp_read_and_release_outputs_render_without_argv_in_operations() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
     append(path, 1, "far", "[spoke — no transcription]");
@@ -186,9 +173,7 @@ fn shared_cli_and_mcp_read_release_outputs_agree_without_argv_in_operations() {
         )
     })
     .unwrap();
-    let cli =
-        collect(|out| duplex::cli::execute(args(path, &["read", "--peek", "--all"]), out)).unwrap();
-    assert_eq!(mcp, cli);
+    assert!(mcp.contains("[spoke — no transcription]"), "{mcp}");
     let mcp = collect(|out| {
         adapter.call(
             "duplex_release",
@@ -197,13 +182,7 @@ fn shared_cli_and_mcp_read_release_outputs_agree_without_argv_in_operations() {
         )
     })
     .unwrap();
-    let cli = collect(|out| duplex::cli::execute(args(path, &["release", "--keep-cursor"]), out))
-        .unwrap();
-    assert_eq!(mcp, cli);
-    let missing = directory.path().join("unused");
-    let help = collect(|out| duplex::cli::execute(args(&missing, &[]), out)).unwrap();
-    assert!(help.contains("Usage:"));
-    assert!(!missing.exists());
+    assert!(mcp.contains("floor released"), "{mcp}");
 }
 
 #[test]

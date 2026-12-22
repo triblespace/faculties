@@ -1,11 +1,9 @@
 use anybytes::Bytes;
-use clap::Parser;
-use faculties::profiles::{
-    cli, mcp, AddProfileOptions, Credential, CredentialUpdateError, Profiles, ProfileEdit,
-    SecretRole,
-};
 use faculties::mcp::{Faculty, InvalidArguments, Server};
 use faculties::out::{Out, Part};
+use faculties::profiles::{
+    mcp, AddProfileOptions, Credential, CredentialUpdateError, ProfileEdit, Profiles, SecretRole,
+};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
@@ -62,27 +60,6 @@ impl Fixture {
             .unwrap();
         parts
     }
-    fn cli(&self, args: &[&str]) -> Vec<Part> {
-        let mut argv = vec![
-            "profiles".to_owned(),
-            "--pile".into(),
-            self.pile.to_str().unwrap().into(),
-            "--key".into(),
-            self.key.to_str().unwrap().into(),
-        ];
-        argv.extend(args.iter().map(|value| (*value).to_owned()));
-        let cli = cli::Cli::try_parse_from(argv).unwrap();
-        let mut parts = Vec::new();
-        cli::execute(
-            cli,
-            &mut Out::new(&mut |part| {
-                parts.push(part);
-                Ok(())
-            }),
-        )
-        .unwrap();
-        parts
-    }
 }
 fn text(parts: &[Part]) -> String {
     parts
@@ -95,19 +72,14 @@ fn text(parts: &[Part]) -> String {
 }
 
 #[test]
-fn direct_operations_cli_and_mcp_share_settled_profile_and_idempotent_updates() {
+fn direct_operations_and_mcp_share_settled_profile_and_idempotent_updates() {
     let fixture = Fixture::new();
     let first = fixture.add("first");
     fixture.add("second");
     fixture.call("profiles_use", json!({"profile":first}));
-    assert_eq!(
-        fixture.cli(&["show"]),
-        fixture.call("profiles_show", json!({}))
-    );
-    assert_eq!(
-        fixture.cli(&["list"]),
-        fixture.call("profiles_list", json!({}))
-    );
+    assert!(text(&fixture.call("profiles_show", json!({}))).contains("first"));
+    let list = text(&fixture.call("profiles_list", json!({})));
+    assert!(list.contains("first") && list.contains("second"), "{list}");
     fixture
         .profiles()
         .set(&ProfileEdit::Stream(true), &mut Out::new(&mut |_| Ok(())))
@@ -115,17 +87,17 @@ fn direct_operations_cli_and_mcp_share_settled_profile_and_idempotent_updates() 
     let current = fixture.call("profiles_show", json!({}));
     assert!(text(&current).contains("stream = true"));
     fixture.call("profiles_set", json!({"field":"stream","value":true}));
-    assert_eq!(current, fixture.cli(&["show"]));
+    assert_eq!(current, fixture.call("profiles_show", json!({})));
     fixture.call(
         "profiles_set",
         json!({"field":"reasoning-effort","value":"high"}),
     );
     fixture.call("profiles_unset", json!({"field":"reasoning-effort"}));
-    assert!(text(&fixture.cli(&["show"])).contains("reasoning_effort = null"));
+    assert!(text(&fixture.call("profiles_show", json!({}))).contains("reasoning_effort = null"));
 }
 
 #[test]
-fn mcp_profile_strings_are_literal_but_cli_alone_expands_file_inputs() {
+fn mcp_profile_strings_are_literal() {
     let fixture = Fixture::new();
     fixture.add("resident");
     let path = fixture.directory.path().join("model.txt");
@@ -133,12 +105,6 @@ fn mcp_profile_strings_are_literal_but_cli_alone_expands_file_inputs() {
     let argument = format!("@{}", path.display());
     fixture.call("profiles_set", json!({"field":"model","value":argument}));
     assert!(text(&fixture.call("profiles_show", json!({}))).contains(&argument));
-    fixture.cli(&["set", "model", &argument]);
-    assert!(text(&fixture.call("profiles_show", json!({}))).contains("model-from-cli-file"));
-    fixture.cli(&["set", "model", "@@literal-model"]);
-    assert!(text(&fixture.cli(&["show"])).contains("@literal-model"));
-    fixture.cli(&["set", "stream", "yes"]);
-    assert!(text(&fixture.call("profiles_show", json!({}))).contains("stream = true"));
 }
 
 #[test]

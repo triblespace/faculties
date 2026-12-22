@@ -17,7 +17,6 @@
 //! it needs at its point of use; nothing loads the collection's history into
 //! a catalog first.
 
-pub mod cli;
 pub mod mcp;
 pub mod operations;
 pub use operations::{
