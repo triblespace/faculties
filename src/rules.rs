@@ -22,7 +22,6 @@
 //! Requests are tick-free: `run_for(goal)` is one enduring request per goal
 //! regardless of how many ticks observe it.
 
-pub mod cli;
 pub mod idle;
 pub mod mcp;
 pub mod peer_silence;

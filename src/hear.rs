@@ -7,7 +7,6 @@
 //! JSONL/raw-file handover. Capture stays open during holds; completed live
 //! utterances are resampled once, never one capture frame at a time.
 
-pub mod cli;
 pub mod mcp;
 mod operations;
 pub mod prosody;

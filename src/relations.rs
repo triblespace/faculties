@@ -8,7 +8,6 @@
 //! pure view over the current profile text and can later be accelerated by a
 //! derived collection without changing truth.
 
-pub mod cli;
 pub mod mcp;
 pub mod operations;
 pub mod render;

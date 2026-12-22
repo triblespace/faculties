@@ -1,10 +1,9 @@
 //! Typed Decisions operations and native frontend behavior over temporary local collections.
 use anybytes::Bytes;
 use anyhow::{anyhow, Result};
-use clap::Parser;
 use faculties::collection_names::open_configured;
 use faculties::decisions::{
-    self, cli, mcp, Decisions, FactorSide, ListOptions, Resolution, RESULT_BENIGN,
+    self, mcp, Decisions, FactorSide, ListOptions, Resolution, RESULT_BENIGN,
 };
 use faculties::mcp::{Faculty, InvalidArguments};
 use faculties::out::{Out, Part};
@@ -46,20 +45,6 @@ impl Fixture {
         let count = source.admitted(&pile.snapshot().unwrap()).unwrap().len();
         pile.close().unwrap();
         count
-    }
-    fn cli(&self, args: &[&str]) -> cli::Cli {
-        cli::Cli::try_parse_from(
-            [
-                "decisions".into(),
-                "--pile".into(),
-                self.pile.as_os_str().to_owned(),
-                "--key".into(),
-                self.key.as_os_str().to_owned(),
-            ]
-            .into_iter()
-            .chain(args.iter().map(std::ffi::OsString::from)),
-        )
-        .unwrap()
     }
 }
 fn collect(operation: impl FnOnce(&mut Out<'_>) -> Result<()>) -> Result<String> {
@@ -228,12 +213,6 @@ fn mcp_literal_prose_and_cli_file_input_share_the_same_operations() {
             .as_deref(),
         Some(marker.as_str())
     );
-    collect(|out| cli::execute(fixture.cli(&["propose", &marker]), out)).unwrap();
-    assert!(decide
-        .list(ListOptions::default())
-        .unwrap()
-        .iter()
-        .any(|row| row.title == "CLI reads these bytes"));
     let id = format!("{first:x}");
     collect(|out| {
         fixture.adapter().call(
@@ -256,31 +235,14 @@ fn mcp_literal_prose_and_cli_file_input_share_the_same_operations() {
     })
     .unwrap();
     assert!(forced.contains("explicitly forced"));
-    for (tool, args, cli_args) in [
-        (
-            "decisions_show",
-            serde_json::json!({"decision":id}),
-            vec!["show", &id],
-        ),
-        (
-            "decisions_list",
-            serde_json::json!({"all":true}),
-            vec!["list", "--all"],
-        ),
-        (
-            "decisions_list",
-            serde_json::json!({"forced":true}),
-            vec!["list", "--forced"],
-        ),
-        (
-            "decisions_resolve_id",
-            serde_json::json!({"prefix":id}),
-            vec!["resolve-id", &id],
-        ),
+    for (tool, args) in [
+        ("decisions_show", serde_json::json!({"decision":id})),
+        ("decisions_list", serde_json::json!({"all":true})),
+        ("decisions_list", serde_json::json!({"forced":true})),
+        ("decisions_resolve_id", serde_json::json!({"prefix":id})),
     ] {
         let mcp = collect(|out| fixture.adapter().call(tool, json(args), out)).unwrap();
-        let cli = collect(|out| cli::execute(fixture.cli(&cli_args), out)).unwrap();
-        assert_eq!(mcp, cli, "{tool}");
+        assert!(!mcp.is_empty(), "{tool}");
     }
     assert_eq!(
         decide.show(&id).unwrap().outcomes[0].outcome,

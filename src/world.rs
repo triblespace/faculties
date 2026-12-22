@@ -10,7 +10,6 @@
 //! like any other faculty, so the stream is never something Drive spawns.
 //! Every other verb is an action whose printed result is the observation.
 
-pub mod cli;
 pub mod mcp;
 pub mod operations;
 pub mod render;

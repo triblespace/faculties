@@ -5,7 +5,6 @@
 //! durable signer. No builder signature, branch pin, repository commit, or
 //! private key crosses that boundary.
 
-pub mod cli;
 pub mod mcp;
 
 use std::collections::{BTreeMap, BTreeSet};

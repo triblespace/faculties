@@ -23,7 +23,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-pub mod cli;
 pub mod mcp;
 mod operations;
 pub mod presentation;

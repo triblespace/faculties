@@ -14,7 +14,6 @@
 //! Readers open every record their key can open, union the archives into one
 //! ordinary `TribleSet`, and query it at the point of use.
 
-pub mod cli;
 pub mod mcp;
 pub mod operations;
 pub mod render;

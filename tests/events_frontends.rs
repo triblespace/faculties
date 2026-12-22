@@ -2,10 +2,9 @@
 //! device, process-global timezone, or environment changes are used.
 use anybytes::Bytes;
 use anyhow::{anyhow, Result};
-use clap::Parser;
 use faculties::collection_names::open_configured;
 use faculties::events::{
-    self, cli, mcp, AddOptions, CalendarInput, Events, IngestOptions, STATUS_CANCELLED,
+    self, mcp, AddOptions, CalendarInput, Events, IngestOptions, STATUS_CANCELLED,
     STATUS_CONFIRMED,
 };
 use faculties::mcp::{Faculty, InvalidArguments};
@@ -47,20 +46,6 @@ impl Fixture {
         let count = source.admitted(&pile.snapshot().unwrap()).unwrap().len();
         pile.close().unwrap();
         count
-    }
-    fn cli(&self, args: &[&str]) -> cli::Cli {
-        cli::Cli::try_parse_from(
-            [
-                "events".into(),
-                "--pile".into(),
-                self.pile.as_os_str().to_owned(),
-                "--key".into(),
-                self.key.as_os_str().to_owned(),
-            ]
-            .into_iter()
-            .chain(args.iter().map(std::ffi::OsString::from)),
-        )
-        .unwrap()
     }
 }
 fn collect(operation: impl FnOnce(&mut Out<'_>) -> Result<()>) -> Result<String> {
@@ -242,26 +227,16 @@ fn mcp_resident_names_and_notes_are_literal_and_reports_match_cli() {
     })
     .unwrap();
     assert_eq!(events.show(&id).unwrap().value.notes[0].text, "@-");
-    for (tool, args, cli_args) in [
-        (
-            "events_show",
-            serde_json::json!({"id":id}),
-            vec!["show", &id],
-        ),
+    for (tool, args) in [
+        ("events_show", serde_json::json!({"id":id})),
         (
             "events_list",
             serde_json::json!({"from":"2026-08-09","to":"2026-08-10"}),
-            vec!["list", "--from", "2026-08-09", "--to", "2026-08-10"],
         ),
-        (
-            "events_resolve",
-            serde_json::json!({"prefix":id}),
-            vec!["resolve", &id],
-        ),
+        ("events_resolve", serde_json::json!({"prefix":id})),
     ] {
         let mcp = collect(|out| fixture.adapter().call(tool, json(args), out)).unwrap();
-        let cli = collect(|out| cli::execute(fixture.cli(&cli_args), out)).unwrap();
-        assert_eq!(mcp, cli, "{tool}");
+        assert!(!mcp.is_empty(), "{tool}");
     }
     let after = events::chrono_to_epoch(events::parse_iso8601("2026-08-09T11:00:00Z").unwrap());
     let next = events.next(Some(after)).unwrap();
@@ -278,29 +253,6 @@ fn mcp_resident_names_and_notes_are_literal_and_reports_match_cli() {
     })
     .unwrap();
     assert_eq!(direct, mcp);
-}
-
-#[test]
-fn cli_file_and_prose_inputs_remain_cli_only() {
-    let fixture = Fixture::new();
-    let path = fixture.directory.path().join("event.ics");
-    fs::write(&path, calendar("cli@example", "CLI input")).unwrap();
-    collect(|out| cli::execute(fixture.cli(&["ingest", path.to_str().unwrap()]), out)).unwrap();
-    let events = fixture.operations();
-    let event = events.list(window(), false).unwrap()[0].event_id;
-    let text = fixture.directory.path().join("note.txt");
-    fs::write(&text, "read by CLI, not interpreted in operations").unwrap();
-    let marker = format!("@{}", text.display());
-    collect(|out| cli::execute(fixture.cli(&["note", &format!("{event:x}"), &marker]), out))
-        .unwrap();
-    assert_eq!(
-        events.show(&format!("{event:x}")).unwrap().value.notes[0].text,
-        "read by CLI, not interpreted in operations"
-    );
-    let before = fixture.commits();
-    let help = collect(|out| cli::execute(fixture.cli(&[]), out)).unwrap();
-    assert!(help.contains("Usage:"));
-    assert_eq!(fixture.commits(), before);
 }
 
 #[test]

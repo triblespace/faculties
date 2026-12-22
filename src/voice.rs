@@ -7,7 +7,6 @@
 //! second catalog, validate intrinsic ids, or impose a closed-world shape on
 //! the collection.
 
-pub mod cli;
 pub mod device;
 pub mod mcp;
 pub mod options;

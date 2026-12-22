@@ -336,9 +336,5 @@ mod tests {
                 "ordinary Nomic runtime regained forbidden legacy seam {forbidden}"
             );
         }
-
-        let memory = include_str!("bin/memory.rs");
-        assert!(!memory.contains(concat!("import-", "tokenizer")));
-        assert!(!memory.contains(concat!("ingest-", "tokenizer")));
     }
 }

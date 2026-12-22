@@ -7,7 +7,6 @@
 //! faculty.
 
 pub mod auth;
-pub mod cli;
 #[cfg(any(feature = "imagine", test))]
 mod configuration;
 pub mod mcp;
