@@ -3,6 +3,9 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use ed25519_dalek::SigningKey;
+use faculties::mcp::Faculty;
+use faculties::out::Out;
+use serde_json::json;
 use tempfile::TempDir;
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
 use triblespace::core::collection::{
@@ -36,17 +39,34 @@ impl TestPile {
 }
 
 fn run_relations(fixture: &TestPile, collection: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_relations"))
-        .arg("--pile")
-        .arg(&fixture.pile)
-        .arg("--key")
-        .arg(&fixture.tenant_key)
-        .arg("add")
-        .arg("Ada")
+    Command::new(std::env::current_exe().expect("current_exe"))
+        .args(["--exact", "relations_add_child_helper", "--nocapture"])
+        .env("FACULTIES_COLLECTION_OVERRIDE_PILE", &fixture.pile)
+        .env("FACULTIES_COLLECTION_OVERRIDE_KEY", &fixture.tenant_key)
         .env("TRIBLESPACE_COLLECTION_RELATIONS", collection)
         .env_remove("TRIBLESPACE_PEERS")
         .output()
-        .expect("run relations")
+        .expect("run relations_add_child_helper")
+}
+
+#[test]
+fn relations_add_child_helper() {
+    let Ok(pile) = std::env::var("FACULTIES_COLLECTION_OVERRIDE_PILE") else {
+        return;
+    };
+    let key = std::env::var("FACULTIES_COLLECTION_OVERRIDE_KEY").unwrap();
+    let adapter =
+        faculties::relations::mcp::Relations::new(PathBuf::from(pile), Some(PathBuf::from(key)));
+    if let Err(error) = adapter.call(
+        "relations_add",
+        serde_json::to_vec(&json!({"label": "Ada"}))
+            .unwrap()
+            .into(),
+        &mut Out::new(&mut |_| Ok(())),
+    ) {
+        eprintln!("{error:#}");
+        std::process::exit(1);
+    }
 }
 
 #[test]
@@ -69,14 +89,6 @@ fn configured_collection_retains_offline_cli_commit_until_write_is_granted() {
     // Local publication retains a signed claim even without present WRITE
     // admission. Admission is a property of the reader's frozen evidence.
     let published = run_relations(&fixture, &handle);
-    eprintln!(
-        "fixture CLI stdout: {}",
-        String::from_utf8_lossy(&published.stdout)
-    );
-    eprintln!(
-        "fixture CLI stderr: {}",
-        String::from_utf8_lossy(&published.stderr)
-    );
     assert!(
         published.status.success(),
         "local publication failed: {}",

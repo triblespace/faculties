@@ -1948,19 +1948,63 @@ fn context_blocks(text: &str) -> Vec<(String, String, String)> {
         .collect()
 }
 
+fn run_memory_in_process(f: &Fixture, args: &[&str]) -> anyhow::Result<String> {
+    let mut argv = vec![
+        "memory".to_owned(),
+        "--pile".into(),
+        f.pile.to_str().unwrap().into(),
+        "--key".into(),
+        f.key.to_str().unwrap().into(),
+    ];
+    argv.extend(args.iter().map(|arg| (*arg).to_owned()));
+    let cli = faculties::memory::cli::Cli::try_parse_from(argv)?;
+    let mut out = String::new();
+    let code = faculties::memory::cli::execute(
+        cli,
+        &mut Out::new(&mut |part| {
+            if let Part::Text { text } = part {
+                out.push_str(&text);
+            }
+            Ok(())
+        }),
+    )?;
+    anyhow::ensure!(code == 0, "memory exited {code}");
+    Ok(out)
+}
+
 /// Run one emitted command exactly as a shell would split it: every word is
 /// shell-inert, so splitting on spaces IS the shell's parse.
 fn replay(f: &Fixture, command: &str) -> String {
     let mut words = command.split(' ');
-    let program = match words.next().unwrap() {
-        "memory" => env!("CARGO_BIN_EXE_memory"),
-        "knowledge" => env!("CARGO_BIN_EXE_knowledge"),
-        "orient" => env!("CARGO_BIN_EXE_orient"),
+    let program = words.next().unwrap();
+    let args: Vec<&str> = words.collect();
+    match program {
+        "memory" => run_memory_in_process(f, &args).unwrap_or_else(|e| panic!("{command}: {e:#}")),
+        "knowledge" => {
+            let mut argv = vec![
+                "knowledge".to_owned(),
+                "--pile".into(),
+                f.pile.to_str().unwrap().into(),
+                "--key".into(),
+                f.key.to_str().unwrap().into(),
+            ];
+            argv.extend(args.iter().map(|arg| (*arg).to_owned()));
+            let mut out = String::new();
+            faculties::knowledge::cli::execute_from(
+                argv,
+                &mut Out::new(&mut |part| {
+                    if let Part::Text { text } = part {
+                        out.push_str(&text);
+                    }
+                    Ok(())
+                }),
+            )
+            .unwrap_or_else(|e| panic!("{command}: {e:#}"));
+            out
+        }
+        "orient" => text(&f.cli(&args)),
         other => panic!("unexpected program {other}"),
-    };
-    let output = f.faculty(program).args(words).output().unwrap();
-    assert!(output.status.success(), "{command}: {output:?}");
-    String::from_utf8(output.stdout).unwrap()
+    }
 }
 
 #[test]
@@ -1972,27 +2016,22 @@ fn wake_pairs_select_what_memory_context_selects_and_every_command_replays() {
     for chars in ["800000", "300", "230"] {
         let args = ["--chars", chars, "--chunk-overhead", "47"];
         let pairs = wake_pairs(&f, &args);
-        let context = f
-            .faculty(env!("CARGO_BIN_EXE_memory"))
-            .arg("context")
-            .args(args)
-            .output()
-            .unwrap();
+        let context = run_memory_in_process(&f, &["context", "--chars", chars, "--chunk-overhead", "47"]);
         assert_eq!(
             pairs.status.success(),
-            context.status.success(),
+            context.is_ok(),
             "{chars}: {pairs:?} / {context:?}"
         );
-        if !context.status.success() {
+        let Ok(context_stdout) = context else {
             continue;
-        }
+        };
         let ranged = parse_pairs_with_ranges(&pairs.stdout);
         let pairs = parse_pairs(&pairs.stdout);
         let memory: Vec<_> = pairs
             .iter()
             .take_while(|(command, _)| command.starts_with("memory "))
             .collect();
-        let blocks = context_blocks(std::str::from_utf8(&context.stdout).unwrap());
+        let blocks = context_blocks(&context_stdout);
         assert!(!blocks.is_empty());
         assert_eq!(
             memory.len(),
@@ -2015,12 +2054,8 @@ fn wake_pairs_select_what_memory_context_selects_and_every_command_replays() {
         }
         // The overhead is charged: without it the same budget selects
         // differently, so the equality above is not the trivial one.
-        let unpriced = f
-            .faculty(env!("CARGO_BIN_EXE_memory"))
-            .args(["context", "--chars", chars])
-            .output()
-            .unwrap();
-        let unpriced = context_blocks(std::str::from_utf8(&unpriced.stdout).unwrap());
+        let unpriced_stdout = run_memory_in_process(&f, &["context", "--chars", chars]).unwrap();
+        let unpriced = context_blocks(&unpriced_stdout);
         if chars != "800000" {
             assert!(
                 blocks.len() < unpriced.len(),

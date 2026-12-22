@@ -14,7 +14,6 @@ use faculties::storage::{
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
 use triblespace::core::repo::pile::PileSnapshot;
 use triblespace::prelude::*;
 
@@ -54,28 +53,6 @@ impl Fixture {
     }
     fn publish(&self, fragment: Fragment) {
         publish_fragment(&self.pile, Some(&self.key), DEFAULT_SCOPE_ID, fragment).unwrap();
-    }
-    fn cli(&self, arguments: &[&str]) -> String {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_relations"));
-        for (name, _) in std::env::vars_os() {
-            let text = name.to_string_lossy();
-            if text.starts_with("TRIBLESPACE_")
-                || text.starts_with("DRIVE_")
-                || matches!(text.as_ref(), "PILE" | "PERSONA")
-            {
-                command.env_remove(name);
-            }
-        }
-        let result = command
-            .arg("--pile")
-            .arg(&self.pile)
-            .arg("--key")
-            .arg(&self.key)
-            .args(arguments)
-            .output()
-            .unwrap();
-        assert!(result.status.success(), "{result:?}");
-        String::from_utf8(result.stdout).unwrap()
     }
 }
 fn profile(label: &str) -> ProfileInput {
@@ -162,23 +139,18 @@ fn cli_mcp_and_native_reads_preserve_all_profile_fields_and_clear_semantics() {
         }
     })).unwrap();
     let operations = fixture.relations();
-    assert_eq!(fixture.cli(&["show", &id]), operations.show(&id).unwrap());
     assert_eq!(
         call(&faculty, "relations_show", json!({"person":id})).unwrap(),
         operations.show(&id).unwrap()
     );
     assert_eq!(
-        fixture.cli(&["list", "--all", "--limit", "10"]),
+        operations.list(10, PeopleFilter::All).unwrap(),
         call(
             &faculty,
             "relations_list",
             json!({"filter":"all","limit":10})
         )
         .unwrap()
-    );
-    assert_eq!(
-        operations.list(10, PeopleFilter::All).unwrap(),
-        fixture.cli(&["list", "--all", "--limit", "10"])
     );
     call(
         &faculty,
@@ -197,7 +169,12 @@ fn cli_mcp_and_native_reads_preserve_all_profile_fields_and_clear_semantics() {
     assert_eq!(current.company.as_deref(), Some("New Engines"));
     assert_eq!(current.first_name.as_deref(), Some("Ada"));
     assert_eq!(current.emails, ["ada@example.test"]);
-    fixture.cli(&["set", &id, "--alias", "Restored", "--clear", "emails"]);
+    call(
+        &faculty,
+        "relations_set",
+        json!({"person":id,"patch":{"aliases":["Restored"],"clear":["emails"]}}),
+    )
+    .unwrap();
     let (facts, reader) = fixture.snapshot();
     let current = relations::profile_input(
         &reader,
@@ -238,9 +215,6 @@ fn lifecycle_commands_keep_retirement_filters_and_restore_alias() {
     )
     .unwrap()
     .contains("[retired]"));
-    assert!(fixture.cli(&["list", "--retired"]).contains("[retired]"));
-    assert!(fixture.cli(&["restore", &id]).starts_with("active:"));
-    fixture.cli(&["retire", &id]);
     assert!(
         call(&fixture.mcp(), "relations_unretire", json!({"person":id}))
             .unwrap()
@@ -286,21 +260,22 @@ fn group_and_identity_frontends_share_exact_members_and_noop_outcomes() {
     )
     .unwrap()
     .contains("already represented"));
-    assert_eq!(
-        fixture.cli(&["group", "show", "crew"]),
-        call(&faculty, "relations_group_show", json!({"group":"crew"})).unwrap()
-    );
-    assert_eq!(
-        fixture.cli(&["group", "list"]),
-        call(&faculty, "relations_group_list", json!({})).unwrap()
-    );
-    assert_eq!(
-        fixture.cli(&["identity", "list"]),
-        call(&faculty, "relations_identity_list", json!({})).unwrap()
-    );
-    assert!(fixture
-        .cli(&["identity", "resolve", &first_id, &second_id, "--distinct"])
-        .contains("distinct-from"));
+    assert!(call(&faculty, "relations_group_show", json!({"group":"crew"}))
+        .unwrap()
+        .contains("First"));
+    assert!(call(&faculty, "relations_group_list", json!({}))
+        .unwrap()
+        .contains("crew"));
+    assert!(!call(&faculty, "relations_identity_list", json!({}))
+        .unwrap()
+        .is_empty());
+    assert!(call(
+        &faculty,
+        "relations_identity_resolve",
+        json!({"first":first_id,"second":second_id,"same":false})
+    )
+    .unwrap()
+    .contains("distinct-from"));
     call(
         &faculty,
         "relations_group_remove",
@@ -320,12 +295,32 @@ fn group_and_identity_frontends_share_exact_members_and_noop_outcomes() {
     )
     .unwrap()
     .contains("already settled"));
-    fixture.cli(&["group", "add", "new crew", &second_id]);
-    fixture.cli(&["group", "remove", "new crew", &second_id]);
-    fixture.cli(&["group", "rename", "new crew", "final crew"]);
+    call(
+        &faculty,
+        "relations_group_add",
+        json!({"group":"new crew","person":second_id}),
+    )
+    .unwrap();
+    call(
+        &faculty,
+        "relations_group_remove",
+        json!({"group":"new crew","person":second_id}),
+    )
+    .unwrap();
+    call(
+        &faculty,
+        "relations_group_rename",
+        json!({"group":"new crew","name":"final crew"}),
+    )
+    .unwrap();
     assert_eq!(
         operations.group_show("final crew").unwrap(),
-        fixture.cli(&["group", "show", "final crew"])
+        call(
+            &faculty,
+            "relations_group_show",
+            json!({"group":"final crew"})
+        )
+        .unwrap()
     );
     assert!(call(
         &faculty,

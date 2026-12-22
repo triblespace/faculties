@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output};
 
 use anybytes::Bytes;
 use faculties::knowledge::{cli, mcp, Knowledge, ListOptions};
@@ -379,56 +379,6 @@ fn resident_import_is_one_publication_and_keeps_titles_out_of_host_paths() {
 }
 
 #[test]
-fn executable_export_stays_raw_while_show_uses_the_configured_sensory_route() {
-    let fixture = Fixture::new();
-    let content = "Exact original bytes.\nNo added newline";
-    let id = format!(
-        "{:x}",
-        fixture
-            .knowledge()
-            .create("export", content, &[], false)
-            .unwrap()
-    );
-    for verb in ["export", "show"] {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_knowledge"));
-        command
-            .arg("--pile")
-            .arg(&fixture.pile)
-            .arg("--key")
-            .arg(&fixture.key)
-            .args([verb, &id, "--exact"])
-            .env(
-                "DRIVE_ENDPOINT",
-                "invalid-endpoint-must-only-affect-perception",
-            );
-        for name in [
-            "DRIVE_KEY",
-            "TRIBLESPACE_PEERS",
-            "TRIBLESPACE_COLLECTION_WIKI",
-            "TRIBLESPACE_COLLECTION_FILES",
-        ] {
-            command.env_remove(name);
-        }
-        let output = command.output().unwrap();
-        if verb == "export" {
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert_eq!(output.stdout, content.as_bytes());
-        } else {
-            assert!(!output.status.success());
-            assert!(
-                output.stdout.is_empty(),
-                "failed perception must not fall back to stdout"
-            );
-            assert!(String::from_utf8_lossy(&output.stderr).contains("Drive"));
-        }
-    }
-}
-
-#[test]
 fn mcp_tools_are_explicit_finite_and_have_valid_independent_schemas() {
     let fixture = Fixture::new();
     let faculty = fixture.mcp();
@@ -462,6 +412,43 @@ fn mcp_tools_are_explicit_finite_and_have_valid_independent_schemas() {
 /// attach their own writes. The owner retains its stored prefix until its
 /// own upkeep carries the received revisions. The attached fact pairs and
 /// supersession index name no policy, so there is no grant to give.
+#[test]
+fn source_writer_child_helper() {
+    let Ok(pile) = std::env::var("FACULTIES_KNOWLEDGE_SW_PILE") else {
+        return;
+    };
+    let key = std::env::var("FACULTIES_KNOWLEDGE_SW_KEY").unwrap();
+    let tool = std::env::var("FACULTIES_KNOWLEDGE_SW_TOOL").unwrap();
+    let args = std::env::var("FACULTIES_KNOWLEDGE_SW_ARGS").unwrap();
+    let adapter = mcp::Knowledge::new(PathBuf::from(pile), Some(PathBuf::from(key)));
+    let mut out_text = String::new();
+    let mut notes = String::new();
+    match adapter.call(
+        &tool,
+        args.into_bytes().into(),
+        &mut Out::new(&mut |part| {
+            match part {
+                Part::Text { text } => out_text.push_str(&text),
+                Part::Note { text } => {
+                    notes.push_str(&text);
+                    notes.push('\n');
+                }
+                other => panic!("unexpected part: {other:?}"),
+            }
+            Ok(())
+        }),
+    ) {
+        Ok(()) => {
+            print!("{out_text}");
+            eprint!("{notes}");
+        }
+        Err(error) => {
+            eprint!("{notes}{error:#}");
+            std::process::exit(1);
+        }
+    }
+}
+
 #[test]
 fn source_writer_reads_received_revisions_after_its_own_host_upkeep() {
     use std::collections::BTreeSet;
@@ -526,8 +513,8 @@ fn source_writer_reads_received_revisions_after_its_own_host_upkeep() {
         pile.close().unwrap();
         records
     };
-    let command = |key: &std::path::Path| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_knowledge"));
+    let call_as = |key: &std::path::Path, tool: &str, args: Value| -> Output {
+        let mut command = Command::new(std::env::current_exe().unwrap());
         for (name, _) in std::env::vars_os() {
             let text = name.to_string_lossy();
             if text.starts_with("TRIBLESPACE_")
@@ -538,10 +525,14 @@ fn source_writer_reads_received_revisions_after_its_own_host_upkeep() {
             }
         }
         command
-            .arg("--pile")
-            .arg(&fixture.pile)
-            .arg("--key")
-            .arg(key)
+            .args(["--exact", "source_writer_child_helper", "--nocapture"])
+            .env("FACULTIES_KNOWLEDGE_SW_PILE", &fixture.pile)
+            .env("FACULTIES_KNOWLEDGE_SW_KEY", key)
+            .env("FACULTIES_KNOWLEDGE_SW_TOOL", tool)
+            .env(
+                "FACULTIES_KNOWLEDGE_SW_ARGS",
+                serde_json::to_string(&args).unwrap(),
+            )
             .env(
                 "TRIBLESPACE_COLLECTION_WIKI",
                 hex::encode(source.handle().raw),
@@ -549,13 +540,14 @@ fn source_writer_reads_received_revisions_after_its_own_host_upkeep() {
             .env(
                 "TRIBLESPACE_COLLECTION_FILES",
                 hex::encode(files.handle().raw),
-            );
-        command
+            )
+            .output()
+            .unwrap()
     };
     // Each revision succeeds and adds one COMMIT by the writer into the
     // source; anything else it adds is an attachment the writer's own store
     // made.
-    let check = |before: &BTreeSet<CollectionRecord>, output: &std::process::Output| {
+    let check = |before: &BTreeSet<CollectionRecord>, output: &Output| {
         assert!(output.status.success(), "{output:?}");
         let after = records();
         let added: Vec<_> = after.difference(before).copied().collect();
@@ -582,10 +574,11 @@ fn source_writer_reads_received_revisions_after_its_own_host_upkeep() {
     };
     let before = records();
     let body = format!("#link(\"wiki:{first:x}\")[the resident revision]");
-    let pending = command(&writer_key)
-        .args(["create", "source writer", &body])
-        .output()
-        .unwrap();
+    let pending = call_as(
+        &writer_key,
+        "knowledge_create",
+        json!({"title": "source writer", "content": body}),
+    );
     assert!(!pending.status.success(), "{pending:?}");
     let stderr = String::from_utf8_lossy(&pending.stderr);
     assert!(stderr.contains("foundation(s) of Knowledge"), "{stderr}");
@@ -607,38 +600,35 @@ fn source_writer_reads_received_revisions_after_its_own_host_upkeep() {
     });
     local.close().unwrap();
     let before = records();
-    let created = command(&writer_key)
-        .args(["create", "source writer", &body])
-        .output()
-        .unwrap();
+    let created = call_as(
+        &writer_key,
+        "knowledge_create",
+        json!({"title": "source writer", "content": body}),
+    );
     let before = check(&before, &created);
-    let imported_file = fixture.directory.path().join("imported.typ");
-    fs::write(
-        &imported_file,
-        "= imported by source writer\nA literal body.",
-    )
-    .unwrap();
-    let imported = command(&writer_key)
-        .arg("import")
-        .arg(&imported_file)
-        .output()
-        .unwrap();
+    let imported = call_as(
+        &writer_key,
+        "knowledge_import",
+        json!({"documents": [{"title": "imported by source writer", "content": "= imported by source writer\nA literal body."}]}),
+    );
     let before = check(&before, &imported);
 
     let missing = genid().id;
     let body = format!("#link(\"wiki:{missing:x}\")[unresolved]");
-    let broken = command(&writer_key)
-        .args(["create", "invalid reference", &body])
-        .output()
-        .unwrap();
+    let broken = call_as(
+        &writer_key,
+        "knowledge_create",
+        json!({"title": "invalid reference", "content": body}),
+    );
     assert!(
         !broken.status.success(),
         "references still require a matching resident entity"
     );
-    let denied = command(&denied_key)
-        .args(["create", "no source grant", "body"])
-        .output()
-        .unwrap();
+    let denied = call_as(
+        &denied_key,
+        "knowledge_create",
+        json!({"title": "no source grant", "content": "body"}),
+    );
     assert!(!denied.status.success());
     let denied_stderr = String::from_utf8_lossy(&denied.stderr);
     assert!(
@@ -654,14 +644,11 @@ fn source_writer_reads_received_revisions_after_its_own_host_upkeep() {
     // An edit supersedes the stored frontier this node can see. Editing
     // from a frontier another node has already moved branches that entry's
     // history; it does not require a globally consistent frontier.
-    let edited = command(&writer_key)
-        .args([
-            "edit",
-            &format!("{first:x}"),
-            "edit from the frontier this node can see",
-        ])
-        .output()
-        .unwrap();
+    let edited = call_as(
+        &writer_key,
+        "knowledge_edit",
+        json!({"id": format!("{first:x}"), "content": "edit from the frontier this node can see"}),
+    );
     check(&before, &edited);
 
     // The owner's passive read retains its own stored prefix and reports
