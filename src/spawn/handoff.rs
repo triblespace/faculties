@@ -23,7 +23,8 @@
 //!   the explicitly replaced predecessor, `not_submitted` from a durable
 //!   `prepared` record, or from a hook offer of a fenced run that agy's record
 //!   shows cut off by a checkpoint before any model call read it
-//!   ([`interrupted_step`]). A reaped Claude's matched quota refusal
+//!   ([`interrupted_step`]) or clipped before its nonce ([`clipped_hook`]).
+//!   A reaped Claude's matched quota refusal
 //!   also leaves a withdrawn offer for the successor. Each decision is
 //!   recorded under the lock. Other ambiguous offers stay held. So
 //!   `not_submitted` means the exact text never reached a model call, not that
@@ -338,6 +339,59 @@ pub fn interrupted_step(transcript: &str, text: &str, nonce: &str) -> Option<u64
         && checkpoint["type"] == "CHECKPOINT"
         && checkpoint["status"] == "DONE")
         .then_some(*index)
+}
+
+// Limit observed in agy PreInvocation records. Reserve 1 KiB for the
+// provider envelope and the delivery line when selecting the hook path.
+const HOOK_LIMIT: usize = 48 * 1024;
+const HOOK_REPORT_LIMIT: usize = HOOK_LIMIT - 1024;
+
+/// Agy records the clipped hook itself, including how many bytes it
+/// omitted. Only the exact provider envelope and byte accounting identify
+/// this failure. A missing nonce alone is never evidence of truncation.
+fn clipped_hook(offer: &Offer, whole: &str) -> bool {
+    let Some(part) = usize::try_from(offer.from)
+        .ok()
+        .and_then(|n| whole.get(n..))
+    else {
+        return false;
+    };
+    if part.contains(&delivery_line(offer.delivery)) {
+        return false;
+    }
+    let text = presented_text(offer.delivery, &offer.report);
+    let wrapped = format!("{HOOK_HEAD}{text}\n{HOOK_TAIL}");
+    let Some(prefix) = wrapped.get(..HOOK_LIMIT) else {
+        return false;
+    };
+    if prefix.len() == wrapped.len() {
+        return false;
+    }
+    let expected = format!(
+        "{prefix}\n<truncated {} bytes>\n\nNOTE: The output was truncated because it was too long. \
+         Use a more targeted query or a smaller range to get the information you need.",
+        wrapped.len() - prefix.len()
+    );
+    let mut found = false;
+    for line in part.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(step) = serde_json::from_str::<serde_json::Value>(line) else {
+            return false;
+        };
+        if step["source"] == "SYSTEM_SDK"
+            && step["type"] == "SYSTEM_MESSAGE"
+            && step["content"].as_str() == Some(expected.as_str())
+        {
+            if found
+                || step["status"] != "DONE"
+                || step_index(&step).is_none()
+                || step.get("truncated_fields").is_some()
+            {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
 }
 
 /// One zooid's sidecar.
@@ -688,6 +742,11 @@ impl Handoff {
             {
                 return Ok((None, changed));
             }
+            // The hook can truncate a whole input at 48 KiB. Leave an
+            // indivisible larger event prepared for the idle stdin feeder.
+            if path == Path::Hook && offer.report.len() > HOOK_REPORT_LIMIT {
+                return Ok((None, changed));
+            }
             offer.state = OfferState::Handing(path);
             if let Some(from) = from {
                 offer.from = from;
@@ -720,6 +779,34 @@ impl Handoff {
                     offer.from = from;
                 }
             }
+            Ok(((), true))
+        })
+    }
+
+    /// Before the successor binds, leave an explicitly clipped hook for
+    /// re-offer. Older adapters understand Withdrawn, but cannot distinguish
+    /// this provider record from an ambiguous handoff. No receipt is made.
+    pub(super) fn recover_clipped_hook(&self, successor: Id, home: &FsPath) -> Result<()> {
+        self.locked(|read| {
+            let Read::Found(sidecar) = read else {
+                return Ok(((), false));
+            };
+            let Some(offer) = sidecar.offer.as_mut() else {
+                return Ok(((), false));
+            };
+            if sidecar.live != Some(successor)
+                || successor == offer.run
+                || offer.report.len() <= HOOK_REPORT_LIMIT
+                || !sidecar.fenced.contains(&offer.run)
+                || offer.state != OfferState::Handing(Path::Hook)
+            {
+                return Ok(((), false));
+            }
+            let path = super::agy::transcript(home, &offer.conversation)?;
+            if !clipped_hook(offer, &std::fs::read_to_string(path)?) {
+                return Ok(((), false));
+            }
+            offer.state = OfferState::Withdrawn;
             Ok(((), true))
         })
     }
@@ -2161,6 +2248,72 @@ mod tests {
         c.handoff
             .lookup(c.offer.binding, c.offer.delivery, true, move |_| Ok(whole))
             .unwrap()
+    }
+
+    #[test]
+    fn large_hook_waits_for_stdin_and_a_proven_old_clip_requeues_only_after_fencing() {
+        let mut c = case(0);
+        c.offer.report = "a".repeat(60_000);
+        let run = c.offer.run;
+        c.handoff.open(run, 0).unwrap();
+        c.handoff.deliver(c.offer.clone()).unwrap();
+        assert_eq!(c.handoff.injection(run).unwrap(), None);
+        assert!(hand(&c, run, Path::Stdin).is_none());
+        c.handoff.stopped(run, true).unwrap();
+        let text = hand(&c, run, Path::Stdin).unwrap();
+        assert_eq!(text, presented_text(c.offer.delivery, &c.offer.report));
+        let path = super::super::agy::transcript(c._dir.path(), &c.offer.conversation).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let full = format!("{HOOK_HEAD}{text}\n{HOOK_TAIL}");
+        let bytes = full.len() - 49152;
+        let clipped = format!("{}\n<truncated {bytes} bytes>\n\nNOTE: The output was truncated because it was too long. Use a more targeted query or a smaller range to get the information you need.", &full[..49152]);
+        let record = step(7, "SYSTEM_SDK", "SYSTEM_MESSAGE", &clipped);
+        let trace = lines(&[record.clone(), model(8)]);
+        assert!(clipped_hook(&c.offer, &trace));
+        assert!(!clipped_hook(
+            &c.offer,
+            &trace.replace("SYSTEM_SDK", "MODEL")
+        ));
+        assert!(!clipped_hook(
+            &c.offer,
+            &trace.replace("truncated ", "truncated 9")
+        ));
+        assert!(!clipped_hook(&c.offer, &format!("{trace}{record}")));
+        assert!(!clipped_hook(
+            &c.offer,
+            &format!("{trace}{}", hook_step(9, &text))
+        ));
+        assert!(!clipped_hook(&c.offer, &format!("{trace}{{")));
+        std::fs::write(&path, trace).unwrap();
+        // Recreate a pre-fix sidecar, written by a hook rather than stdin.
+        let recover = |id| c.handoff.recover_clipped_hook(id, c._dir.path()).unwrap();
+        let next = *ufoid();
+        c.handoff.close(run).unwrap();
+        c.handoff.open(next, 0).unwrap();
+        recover(next);
+        assert_eq!(
+            c.handoff.offer().unwrap().unwrap().state,
+            OfferState::Handing(Path::Stdin)
+        );
+        let mut old = c.offer.clone();
+        old.state = OfferState::Handing(Path::Hook);
+        let seed = |fenced| {
+            let sidecar = Sidecar {
+                live: Some(next),
+                offer: Some(old.clone()),
+                fenced,
+                ..Default::default()
+            };
+            std::fs::write(&c.handoff.file, encode(&sidecar).to_string()).unwrap();
+        };
+        seed(vec![]);
+        recover(next);
+        assert_eq!(replaced_lookup(&c, String::new()), Answer::Held);
+        seed(vec![run]);
+        recover(*ufoid());
+        assert_eq!(replaced_lookup(&c, String::new()), Answer::Held);
+        recover(next);
+        assert_eq!(replaced_lookup(&c, String::new()), Answer::NotSubmitted);
     }
 
     // Between turns, the provider can repeat the entire latest request in

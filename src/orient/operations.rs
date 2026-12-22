@@ -1564,6 +1564,7 @@ impl ReceiptObservation {
 }
 
 struct OrientSources {
+    claimed: bool,
     addressed_only: bool,
     messages: OrientSource,
     mail: OrientSource,
@@ -1632,6 +1633,7 @@ impl OrientSources {
                 }
             })?;
         Ok(Self {
+            claimed: false,
             addressed_only: false,
             messages,
             mail,
@@ -6490,8 +6492,22 @@ fn prepare_news_once_cached(
     persona_id: Id,
     cache: &mut Option<CachedAttention>,
 ) -> Result<News> {
+    prepare_news_batch(query, persona_id, cache, usize::MAX)
+}
+
+// Leave room for report framing and the delivery nonce. Agy has clipped
+// hook input at 48 KiB. Only claimed owners page; ordinary reads keep their
+// existing scope. The next observation subtracts exactly the settled events.
+const CLAIMED_NEWS_BYTES: usize = 40_000;
+
+fn prepare_news_batch(
+    query: &OrientQuery<'_>,
+    persona_id: Id,
+    cache: &mut Option<CachedAttention>,
+    budget: usize,
+) -> Result<News> {
     let candidates = load_attention_view_cached(query, persona_id, cache)?;
-    let pending = candidates.pending(query.presentations, persona_id);
+    let mut pending = candidates.pending(query.presentations, persona_id);
     if pending.is_empty() {
         return Ok(News::Quiet);
     }
@@ -6513,10 +6529,25 @@ fn prepare_news_once_cached(
         .collect();
     let mut text = String::new();
     let mut mail = None;
+    let mut count = 0;
     for event in &ordered {
-        text.push_str(&news_report_entry(query, event, persona_id, &mut mail)?);
+        let entry = news_report_entry(query, event, persona_id, &mut mail)?;
+        // A single large event goes whole, never a partial body with a
+        // receipt for the rest. The provider can defer it to stdin.
+        if count != 0 && text.len().saturating_add(entry.len()) > budget {
+            break;
+        }
+        text.push_str(&entry);
+        count += 1;
+        if text.len() >= budget {
+            break;
+        }
     }
-    let stream = render_news_stream(query, &ordered, persona_id)?;
+    let selected = &ordered[..count];
+    let stream = render_news_stream(query, selected, persona_id)?;
+    for event in &ordered[count..] {
+        pending.events.remove(&event.id());
+    }
     Ok(News::Report {
         recipient: persona_id,
         text,
@@ -7009,6 +7040,7 @@ impl SelectionHold {
 }
 
 struct PendingWaitFrame {
+    claimed: bool,
     watermark: FacultySnapshot,
     reason: PendingWaitReason,
     /// An exact failed read can make progress when a provider appears even
@@ -7039,6 +7071,7 @@ enum PendingWaitReason {
 impl PendingWaitFrame {
     fn awaiting_view(watermark: FacultySnapshot, reason: PendingWaitReason) -> Self {
         Self {
+            claimed: false,
             watermark,
             reason,
             missing: None,
@@ -7130,6 +7163,7 @@ async fn load_wait_frame(
     // so a boundary that cancels the read keeps what the read had already
     // resolved: the persona and the habit observation.
     let mut fresh = PendingWaitFrame::awaiting_view(snapshot, PendingWaitReason::Payload);
+    fresh.claimed = sources.claimed;
     fresh.observation = Some(observation);
     let slot = pending.insert(fresh);
     match resume_wait_payloads(pile, slot, place, persona_input, evaluated_at).await? {
@@ -7219,7 +7253,12 @@ where
     let prepared = read(pile, &observation.snapshot, |reader| {
         let query = observation.query(reader);
         let mut cache = attention_cache.clone();
-        let news = prepare_news_once_cached(&query, persona, &mut cache)?;
+        let budget = if pending.claimed {
+            CLAIMED_NEWS_BYTES
+        } else {
+            usize::MAX
+        };
+        let news = prepare_news_batch(&query, persona, &mut cache, budget)?;
         Ok((reader.clone(), news, cache))
     })
     .await;
@@ -7588,6 +7627,7 @@ async fn observe_wait(
             }
         };
         sources.addressed_only = addressed_only;
+        sources.claimed = host_records;
         #[cfg(test)]
         let sources = OrientSources {
             selection_hold: selection_hold.cloned(),
@@ -16846,6 +16886,19 @@ mod tests {
             })
             .await
             .unwrap();
+            // The Message precedes Discord in the report. With room for
+            // only one event, neither form nor the receipts may name the other.
+            let page = prepare_news_batch(
+                &observation.query(&observation.snapshot), reader_id, &mut None, 1,
+            ).unwrap();
+            let News::Report { text, stream, events, messages_only, .. } = page else { panic!("missing first page") };
+            assert_eq!(events, vec![message_id]);
+            assert!(messages_only);
+            for form in [text, stream] {
+                assert!(form.contains("the gaze lane is yours"));
+                assert!(!form.contains("can you look at the gaze now?"));
+            }
+
             let News::Report { text, stream, .. } = &news else {
                 panic!("an unpresented message from yesterday is still news");
             };

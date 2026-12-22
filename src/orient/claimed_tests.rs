@@ -1832,3 +1832,42 @@ fn a_borrowed_owner_lock_must_match_and_stays_held_after_the_loop_returns() {
         .unwrap_err()
         .is::<OwnerBusy>());
 }
+
+#[test]
+fn claimed_backlog_delivers_whole_events_and_settles_only_its_page() {
+    use crate::message::operations::{Message, SendOptions};
+    let f = Fixture::new();
+    let messages = Message::new(f.pile.clone(), Some(f.key.clone()));
+    let mut remaining = std::collections::BTreeMap::from([(f.event, BODY.to_owned())]);
+    for label in ["first", "second", "third"] {
+        let body = format!("{label} {} end-{label}", "🌱".repeat(6_000));
+        let sent = messages
+            .send(&SendOptions {
+                from: "scratch-sender",
+                to: "scratch-ada",
+                text: &body,
+            })
+            .unwrap();
+        remaining.insert(sent.id, body);
+    }
+    let a = binding(f.ada);
+    let owner = start(&f, &a, false);
+    let mut pages = 0;
+    while !remaining.is_empty() {
+        let (offer, accept) = owner.offers.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(offer.report.len() < 48 * 1024);
+        assert!(!offer.events.is_empty());
+        for (id, body) in &remaining {
+            assert_eq!(offer.report.contains(body), offer.events.contains(id));
+        }
+        for id in &offer.events {
+            assert!(remaining.remove(id).is_some());
+        }
+        assert_eq!(settle(&f, &a, offer.delivery).unwrap(), Settlement::Settled);
+        accept.send(()).unwrap();
+        pages += 1;
+    }
+    assert!(pages >= 3);
+    owner.cancel.cancel();
+    assert_eq!(owner.thread.join().unwrap().unwrap(), OwnerExit::Stopped);
+}

@@ -7088,7 +7088,18 @@ impl Spawn {
                 let started = *started;
                 if let (Some(handoff), false) = (&handoff, in_custody) {
                     match handoff.open(request.run, *from) {
-                        Ok(()) => in_custody = true,
+                        Ok(()) => {
+                            in_custody = true;
+                            if request.provider == Provider::Agy {
+                                if let Err(error) = handoff.recover_clipped_hook(request.run, &home)
+                                {
+                                    eprintln!(
+                                        "zooid feed {}: predecessor hook remains held: {error:#}",
+                                        request.name
+                                    );
+                                }
+                            }
+                        }
                         Err(error) => eprintln!(
                             "zooid feed {}: taking the run's custody of its offers failed: \
                              {error:#}",
