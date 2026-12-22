@@ -18,6 +18,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{bail, Result};
+use triblespace::core::query::intersectionconstraint::and;
+use triblespace::core::query::sortedsliceconstraint::SortedSlice;
+use triblespace::core::query::temp;
 use triblespace::prelude::blobencodings::UTF8String;
 use triblespace::prelude::*;
 
@@ -59,7 +62,7 @@ pub fn zooid_tail_past<P: TriblePattern>(
     let mut empty = Vec::new();
     let mut forked = Vec::new();
     for &ctx in &contexts {
-        let nodes: BTreeSet<Id> = find!(
+        let mut held: Vec<Id> = find!(
             node: Id,
             pattern!(facts, [
                 { _?occurrence @ occurrence::of: _?witness, context::in_context: ctx },
@@ -67,21 +70,34 @@ pub fn zooid_tail_past<P: TriblePattern>(
             ])
         )
         .collect();
-        if nodes.is_empty() {
+        if held.is_empty() {
             empty.push(ctx);
             continue;
         }
-        for &held in &nodes {
-            continued.extend(find!(
-                tail: Id,
-                pattern!(facts, [{ held @ node::continues: ?tail }])
-            ));
-        }
-        let followed: BTreeSet<Id> = nodes
-            .iter()
-            .flat_map(|&later| predecessors(facts, later))
+        // A successor outside this context must not hide its tail. Bind the
+        // held nodes once per relation, rather than opening two queries per node.
+        held.sort_unstable();
+        held.dedup();
+        let members = SortedSlice::new_unchecked(&held);
+        continued.extend(find!(
+            tail: Id,
+            temp!((later), and!(
+                members.has(later),
+                pattern!(facts, [{ ?later @ node::continues: ?tail }])
+            ))
+        ));
+        let followed: BTreeSet<Id> = find!(
+            earlier: Id,
+            temp!((later), and!(
+                members.has(later),
+                pattern!(facts, [{ ?later @ node::previous: ?earlier }])
+            ))
+        )
+        .collect();
+        let ends: Vec<_> = held
+            .into_iter()
+            .filter(|id| !followed.contains(id))
             .collect();
-        let ends: Vec<Id> = nodes.difference(&followed).copied().collect();
         match ends.as_slice() {
             [tail] => {
                 tails.insert(ctx, *tail);
@@ -113,12 +129,7 @@ pub fn zooid_tail_past<P: TriblePattern>(
     let newest: Vec<Id> = distinct
         .iter()
         .copied()
-        .filter(|&tail| {
-            !continued.contains(&tail)
-                && !distinct
-                    .iter()
-                    .any(|&other| other != tail && ancestors(facts, other).contains(&tail))
-        })
+        .filter(|&tail| !continued.contains(&tail) && !has_later_tail(facts, tail, &distinct))
         .collect();
     // A tail a later context began after is behind, unless nothing of that
     // context is archived yet: then the latest such end is where it stands.
@@ -164,22 +175,26 @@ pub fn zooid_tail_past<P: TriblePattern>(
     }
 }
 
-fn predecessors<P: TriblePattern>(facts: &P, later: Id) -> Vec<Id> {
-    find!(earlier: Id, pattern!(facts, [{ later @ node::previous: ?earlier }])).collect()
-}
-
-/// Every node `tail` descends from, through `node::previous`.
-fn ancestors<P: TriblePattern>(facts: &P, tail: Id) -> BTreeSet<Id> {
-    let mut seen = BTreeSet::new();
+/// A tip is behind iff a different tip can be reached by following
+/// `previous` in reverse. A fresh tip usually has no successors at all.
+/// Intermediate nodes need not belong to one of the named contexts.
+fn has_later_tail<P: TriblePattern>(facts: &P, tail: Id, tails: &BTreeSet<Id>) -> bool {
+    if tails.len() < 2 {
+        return false;
+    }
+    let mut seen = BTreeSet::from([tail]);
     let mut frontier = vec![tail];
-    while let Some(next) = frontier.pop() {
-        for earlier in predecessors(facts, next) {
-            if seen.insert(earlier) {
-                frontier.push(earlier);
+    while let Some(earlier) = frontier.pop() {
+        for later in find!(later: Id, pattern!(facts, [{ ?later @ node::previous: earlier }])) {
+            if seen.insert(later) {
+                if tails.contains(&later) {
+                    return true;
+                }
+                frontier.push(later);
             }
         }
     }
-    seen
+    false
 }
 
 fn hexes(ids: &[Id]) -> String {
@@ -372,6 +387,39 @@ pub(crate) mod tests {
         assert!(error.contains("diverges"), "{error}");
         assert!(error.contains(&format!("{third:x}")) && error.contains(&format!("{fork:x}")));
         assert!(!error.contains(&format!("{first:x}")), "{error}");
+    }
+
+    #[test]
+    fn only_a_path_to_another_named_tail_hides_a_tail() {
+        let mut archive = Archive::default();
+        let (one, other, two) = (ctx(), ctx(), ctx());
+        archive.named(one, "a");
+        archive.named(other, "b");
+        let first = archive.chain(None, one, 2);
+        let middle = archive.chain(Some(first), other, 2);
+        // An unrelated successor does not change the answer.
+        assert_eq!(archive.tail("a").unwrap(), Some(first));
+        archive.named(two, "a");
+        let last = archive.node(Some(middle), two);
+        assert_eq!(archive.tail("a").unwrap(), Some(last));
+        assert_eq!(archive.tail("b").unwrap(), Some(middle));
+    }
+
+    #[test]
+    fn unrelated_successors_and_cycles_do_not_hide_a_divergence() {
+        let mut archive = Archive::default();
+        let (one, other, two) = (ctx(), ctx(), ctx());
+        archive.named(one, "a");
+        archive.named(two, "a");
+        let first = archive.node(None, one);
+        let second = archive.node(None, two);
+        let outside = archive.node(Some(first), other);
+        // A cycle outside the two contexts leads back to the same candidate.
+        // Only reaching a different candidate could disqualify it.
+        archive.facts += entity! { ExclusiveId::force_ref(&first) @ node::previous: outside };
+        let err = archive.tail("a").unwrap_err().to_string();
+        assert!(err.contains("diverges"), "{err}");
+        assert!(err.contains(&format!("{first:x}")) && err.contains(&format!("{second:x}")));
     }
 
     #[test]
