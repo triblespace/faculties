@@ -130,11 +130,14 @@ pub struct GazeRunWire {
     pub stopped: Option<String>,
 }
 
-/// Write `bytes` to `path` with owner-only `0600` permissions on Unix.
+/// Atomically create a brand-new file at `path` with owner-only `0600`
+/// permissions on Unix (`O_CREAT | O_EXCL`). Refuses existing files or
+/// symlinks so an existing capture is never overwritten and no pre-existing
+/// open reader can inherit access.
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -142,16 +145,41 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     let mut file = opts
         .open(path)
-        .with_context(|| format!("create private file {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("restrict permissions on {}", path.display()))?;
-    }
+        .with_context(|| format!("create new private file {}", path.display()))?;
     file.write_all(bytes)
         .with_context(|| format!("write private file {}", path.display()))?;
     Ok(())
+}
+
+/// Create a unique private `0600` temporary file in the system temp directory,
+/// write `bytes`, persist it, and return its path.
+pub fn write_unique_private_file(
+    prefix: &str,
+    extension: &str,
+    bytes: &[u8],
+) -> Result<std::path::PathBuf> {
+    use std::io::Write;
+    let mut named = tempfile::Builder::new()
+        .prefix(prefix)
+        .suffix(&format!(".{extension}"))
+        .tempfile()
+        .context("create unique private temporary file")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        named
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .context("restrict permissions on unique temporary file")?;
+    }
+    named
+        .as_file_mut()
+        .write_all(bytes)
+        .context("write unique private temporary file")?;
+    let (_, path) = named
+        .keep()
+        .context("persist unique private temporary file")?;
+    Ok(path)
 }
 
 fn encode_interval(value: IntervalValue) -> String {

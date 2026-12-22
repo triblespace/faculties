@@ -15,7 +15,7 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 
 use super::device::{Action, Device, Gesture, Motion, Slept};
 use super::gaze::{self, GazeSettings, SomaEye};
-use super::gaze_wire::{write_private_file, GazeRunWire};
+use super::gaze_wire::{write_private_file, write_unique_private_file, GazeRunWire};
 use super::presentation;
 use crate::out::Out;
 
@@ -36,24 +36,29 @@ pub enum HostMotion {
 )]
 pub struct HostCli {
     /// Explicit motion controller (`soma` or `daemon`; required for hardware
-    /// commands, never `auto`).
-    #[arg(long, global = true, env = "REACHY_MOTION", value_enum)]
+    /// commands, never `auto`). Also read from `REACHY_MOTION` via [`Self::with_env`].
+    #[arg(long, global = true, value_enum)]
     pub motion: Option<HostMotion>,
     /// Explicit Soma base URL (required for `--motion soma`, and for
     /// frame-taking commands `observe` without `--no-frame`, `look`, `gaze`).
-    #[arg(long, global = true, env = "SOMA_URL")]
+    /// Also read from `SOMA_URL` via [`Self::with_env`].
+    #[arg(long, global = true)]
     pub soma: Option<String>,
     /// Explicit Pollen daemon base URL (required for `--motion daemon`).
-    #[arg(long, global = true, env = "REACHY_DAEMON")]
+    /// Also read from `REACHY_DAEMON` via [`Self::with_env`].
+    #[arg(long, global = true)]
     pub daemon: Option<String>,
     /// Running Erlkonig owner HTTP URL (required only by `look`, `gaze`, and `feel --keep`).
-    #[arg(long, global = true, env = "ERLKONIG_URL")]
+    /// Also read from `ERLKONIG_URL` via [`Self::with_env`].
+    #[arg(long, global = true)]
     pub url: Option<String>,
     /// Running Erlkonig owner data directory holding `mcp.token` (for `look`, `gaze`, `feel --keep`).
-    #[arg(long, global = true, env = "ERLKONIG_DATA_DIR")]
+    /// Also read from `ERLKONIG_DATA_DIR` via [`Self::with_env`].
+    #[arg(long, global = true)]
     pub data_dir: Option<PathBuf>,
     /// Target workspace label or 32-hex revision on the running owner (for `look`, `gaze`, `feel --keep`).
-    #[arg(long, global = true, env = "ERLKONIG_WORKSPACE")]
+    /// Also read from `ERLKONIG_WORKSPACE` via [`Self::with_env`].
+    #[arg(long, global = true)]
     pub workspace: Option<String>,
     #[command(subcommand)]
     pub command: Option<HostCommand>,
@@ -157,13 +162,53 @@ pub trait BodyStore {
 }
 
 impl HostCli {
-    /// Parse `erlkonig body ...` arguments without requiring callers to depend on `clap`.
+    /// Parse `erlkonig body ...` arguments without reading process environment
+    /// variables implicitly. Call [`Self::with_env`] to resolve `REACHY_MOTION`,
+    /// `SOMA_URL`, `REACHY_DAEMON`, and `ERLKONIG_*` from an explicit lookup.
     pub fn parse_args<I, T>(args: I) -> Self
     where
         I: IntoIterator<Item = T>,
         T: Into<std::ffi::OsString> + Clone,
     {
         Self::parse_from(args)
+    }
+
+    /// Fill unset flags from an explicit environment lookup (`|k| std::env::var(k).ok()`
+    /// in production; `|_| None` in isolated tests so ambient shell env can never
+    /// point a test at a real controller).
+    pub fn with_env(mut self, lookup: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let get = |key: &str| {
+            lookup(key)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
+        if self.motion.is_none() {
+            if let Some(raw) = get("REACHY_MOTION") {
+                self.motion = Some(match raw.to_ascii_lowercase().as_str() {
+                    "soma" => HostMotion::Soma,
+                    "daemon" => HostMotion::Daemon,
+                    other => bail!(
+                        "invalid REACHY_MOTION={other:?}: must be \"soma\" or \"daemon\" (never \"auto\")"
+                    ),
+                });
+            }
+        }
+        if self.soma.is_none() {
+            self.soma = get("SOMA_URL");
+        }
+        if self.daemon.is_none() {
+            self.daemon = get("REACHY_DAEMON");
+        }
+        if self.url.is_none() {
+            self.url = get("ERLKONIG_URL");
+        }
+        if self.data_dir.is_none() {
+            self.data_dir = get("ERLKONIG_DATA_DIR").map(PathBuf::from);
+        }
+        if self.workspace.is_none() {
+            self.workspace = get("ERLKONIG_WORKSPACE");
+        }
+        Ok(self)
     }
 
     /// Whether this command needs the running owner's workspace storage.
@@ -287,6 +332,19 @@ pub fn execute_with_store(
     stdin: &mut dyn Read,
     out: &mut Out<'_>,
 ) -> Result<()> {
+    execute_with_store_and_stop(cli, store, stdin, None, out)
+}
+
+/// Execute with an optional caller-supplied cancellation flag for `feel --loop`
+/// (when `None`, `feel --loop` installs a real Ctrl-C handler and propagates
+/// installation errors).
+pub fn execute_with_store_and_stop(
+    cli: HostCli,
+    store: Option<&mut dyn BodyStore>,
+    stdin: &mut dyn Read,
+    stop_flag: Option<Arc<AtomicBool>>,
+    out: &mut Out<'_>,
+) -> Result<()> {
     if cli.command.is_none() {
         return out.text(HostCli::help_text());
     }
@@ -364,10 +422,17 @@ pub fn execute_with_store(
                 } else {
                     "jpg"
                 };
-                let path = frame.unwrap_or_else(|| {
-                    std::env::temp_dir().join(format!("body_observe.{extension}"))
-                });
-                write_private_file(&path, captured.bytes.as_ref())?;
+                let path = match frame {
+                    Some(explicit) => {
+                        write_private_file(&explicit, captured.bytes.as_ref())?;
+                        explicit
+                    }
+                    None => write_unique_private_file(
+                        "erlkonig-body-observe-",
+                        extension,
+                        captured.bytes.as_ref(),
+                    )?,
+                };
                 (
                     Some(path),
                     [captured.width, captured.height],
@@ -376,8 +441,8 @@ pub fn execute_with_store(
             } else {
                 (None, [0, 0], None)
             };
-            // Keep the exact numeric positions and layout names expected by
-            // downstream callers (do not swap antenna numeric slots).
+            // Slots 7 and 8 are right then left antenna in both Soma (ID17/ID18,
+            // soma.rs:78-91) and Pollen (device.rs:551), matching `act`.
             let value = serde_json::json!({
                 "t": presentation::format_time(observation.tai_ns),
                 "frame": frame_path.map(|p| p.display().to_string()),
@@ -392,8 +457,8 @@ pub fn execute_with_store(
                     "head_pitch_rad",
                     "head_yaw_rad",
                     "body_yaw_rad",
-                    "antenna_l_rad",
-                    "antenna_r_rad"
+                    "antenna_r_rad",
+                    "antenna_l_rad"
                 ],
                 "touch": observation.touch.map(|d| serde_json::json!({
                     "doa_angle_rad": d["angle"].as_f64(),
@@ -420,10 +485,19 @@ pub fn execute_with_store(
                 None
             };
             let duration = seconds(secs.unwrap_or(if loop_ { 300.0 } else { 12.0 }))?;
-            let stop = Arc::new(AtomicBool::new(false));
+            let stop = match stop_flag {
+                Some(flag) => flag,
+                None => {
+                    let flag = Arc::new(AtomicBool::new(false));
+                    if loop_ {
+                        let requested = Arc::clone(&flag);
+                        ctrlc::set_handler(move || requested.store(true, Ordering::SeqCst))
+                            .context("install Ctrl-C handler")?;
+                    }
+                    flag
+                }
+            };
             if loop_ {
-                let requested = Arc::clone(&stop);
-                let _ = ctrlc::set_handler(move || requested.store(true, Ordering::SeqCst));
                 out.line(format!(
                     "feeling continuously for {:.0}s — pet the top of my head whenever; Ctrl-C to stop.",
                     duration.as_secs_f64()
@@ -445,10 +519,16 @@ pub fn execute_with_store(
                 } else {
                     duration
                 })?;
+                if loop_ && stop.load(Ordering::SeqCst) {
+                    break;
+                }
                 if felt.touched() {
                     count += 1;
                     presentation::felt(&felt, out)?;
                     if respond {
+                        if loop_ && stop.load(Ordering::SeqCst) {
+                            break;
+                        }
                         device
                             .gesture(Gesture::Wiggle)
                             .context("respond to touch with wiggle")?;

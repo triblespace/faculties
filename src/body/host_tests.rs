@@ -421,7 +421,8 @@ fn unequal_antennas_preserve_exact_numeric_positions_across_observe_and_act_stdi
         _ => (404, vec![], vec![]),
     });
 
-    // Observe with --no-frame preserves state[7] = -0.31, state[8] = +0.47.
+    // Observe with --no-frame preserves state[7] = -0.31 (right), state[8] = +0.47 (left)
+    // and labels them antenna_r_rad, antenna_l_rad matching Soma ID17/ID18 & Pollen.
     let (res, out) = run_host(
         &[
             "erlkonig body",
@@ -437,6 +438,8 @@ fn unequal_antennas_preserve_exact_numeric_positions_across_observe_and_act_stdi
     );
     res.unwrap();
     let obs: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(obs["state_layout"][7], "antenna_r_rad");
+    assert_eq!(obs["state_layout"][8], "antenna_l_rad");
     assert!((obs["state"][7].as_f64().unwrap() - (-0.31)).abs() < 1e-6);
     assert!((obs["state"][8].as_f64().unwrap() - 0.47).abs() < 1e-6);
     assert!(obs["frame"].is_null());
@@ -512,6 +515,130 @@ fn observe_writes_private_0600_frame() {
         let mode = std::fs::metadata(&frame_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }
+
+    // Explicit --frame refuses to overwrite an existing file (create_new).
+    std::fs::write(&frame_path, b"sentinel").unwrap();
+    let (res_dup, _) = run_host(
+        &[
+            "erlkonig body",
+            "--motion",
+            "soma",
+            "--soma",
+            &soma.base,
+            "observe",
+            "--frame",
+            frame_path.to_str().unwrap(),
+        ],
+        None,
+        b"",
+    );
+    assert!(res_dup.is_err(), "existing --frame path must be refused");
+    assert_eq!(std::fs::read(&frame_path).unwrap(), b"sentinel");
+
+    // Default observe frame uses a unique private 0600 temp file (never predictable body_observe.jpg).
+    let (res_a, out_a) = run_host(
+        &["erlkonig body", "--motion", "soma", "--soma", &soma.base, "observe"],
+        None,
+        b"",
+    );
+    res_a.unwrap();
+    let (res_b, out_b) = run_host(
+        &["erlkonig body", "--motion", "soma", "--soma", &soma.base, "observe"],
+        None,
+        b"",
+    );
+    res_b.unwrap();
+    let path_a = PathBuf::from(
+        serde_json::from_str::<serde_json::Value>(&out_a).unwrap()["frame"]
+            .as_str()
+            .unwrap(),
+    );
+    let path_b = PathBuf::from(
+        serde_json::from_str::<serde_json::Value>(&out_b).unwrap()["frame"]
+            .as_str()
+            .unwrap(),
+    );
+    assert_ne!(path_a, path_b);
+    assert!(!path_a.ends_with("body_observe.jpg"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path_a).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let _ = std::fs::remove_file(&path_a);
+    let _ = std::fs::remove_file(&path_b);
+}
+
+#[test]
+fn env_lookup_stays_isolated_and_rejects_reachy_motion_auto() {
+    let bare = HostCli::try_parse_from(["erlkonig body", "pose"]).unwrap();
+    let isolated = bare.with_env(|_| None).unwrap();
+    assert!(isolated.motion.is_none());
+    assert!(isolated.soma.is_none());
+    assert!(isolated.daemon.is_none());
+
+    let auto_env = HostCli::try_parse_from(["erlkonig body", "pose"])
+        .unwrap()
+        .with_env(|k| (k == "REACHY_MOTION").then(|| "auto".to_owned()));
+    assert!(
+        format!("{:#}", auto_env.unwrap_err()).contains("never \"auto\""),
+        "REACHY_MOTION=auto must be rejected"
+    );
+}
+
+#[test]
+fn feel_respond_loop_checks_cancellation_before_wiggle() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let polls_srv = Arc::clone(&polls);
+    let daemon = fake_raw(move |method, path, _| match (method, path) {
+        ("GET", "/api/state/full") => {
+            let n = polls_srv.fetch_add(1, Ordering::SeqCst);
+            let pitch = if n % 2 == 0 { 0.0 } else { 0.15 };
+            if n >= 1 {
+                // Simulate Ctrl-C arriving mid-window before feel returns.
+                stop_srv.store(true, Ordering::SeqCst);
+            }
+            let s = serde_json::json!({
+                "head_pose": {"x": 0.0, "y": 0.0, "z": 0.0, "roll": 0.0, "pitch": pitch, "yaw": 0.0},
+                "body_yaw": 0.0,
+                "antennas_position": [0.0, 0.0],
+                "torque_enabled": true
+            });
+            (200, vec![], s.to_string().into_bytes())
+        }
+        ("GET", "/api/state/doa") => (200, vec![], br#"{"angle":1.2,"speech_detected":false}"#.to_vec()),
+        ("POST", "/api/move/goto") => panic!("cancelled feel --loop must NOT send a wiggle POST"),
+        _ => (404, vec![], vec![]),
+    });
+
+    let cli = HostCli::try_parse_from([
+        "erlkonig body",
+        "--motion",
+        "daemon",
+        "--daemon",
+        &daemon.base,
+        "feel",
+        "--secs",
+        "5.0",
+        "--loop",
+        "--respond",
+    ])
+    .unwrap();
+    let mut cursor = Cursor::new(b"");
+    execute_with_store_and_stop(
+        cli,
+        None,
+        &mut cursor,
+        Some(Arc::clone(&stop)),
+        &mut Out::new(&mut |_| Ok(())),
+    )
+    .unwrap();
+    assert!(daemon.posts().is_empty());
 }
 
 #[test]
@@ -536,21 +663,26 @@ fn feel_respond_propagates_failed_wiggle_and_stops_loop() {
         _ => (404, vec![], vec![]),
     });
 
-    let (res, _) = run_host(
-        &[
-            "erlkonig body",
-            "--motion",
-            "daemon",
-            "--daemon",
-            &daemon.base,
-            "feel",
-            "--secs",
-            "0.2",
-            "--loop",
-            "--respond",
-        ],
+    let cli = HostCli::try_parse_from([
+        "erlkonig body",
+        "--motion",
+        "daemon",
+        "--daemon",
+        &daemon.base,
+        "feel",
+        "--secs",
+        "0.2",
+        "--loop",
+        "--respond",
+    ])
+    .unwrap();
+    let mut cursor = Cursor::new(b"");
+    let res = execute_with_store_and_stop(
+        cli,
         None,
-        b"",
+        &mut cursor,
+        Some(Arc::new(AtomicBool::new(false))),
+        &mut Out::new(&mut |_| Ok(())),
     );
     let err = format!("{:#}", res.unwrap_err());
     assert!(err.contains("respond to touch with wiggle"), "{err}");
