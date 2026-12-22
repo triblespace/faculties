@@ -210,8 +210,8 @@ fn step_index(step: &serde_json::Value) -> Option<u64> {
     }
 }
 
-/// Agy can append a background task's notification to the same input after
-/// the PreInvocation hook. Only a completed system notification can intervene.
+/// Agy can append a completed task notification to the same input after
+/// the PreInvocation hook.
 fn task_message(step: &serde_json::Value) -> bool {
     step["source"] == "SYSTEM"
         && step["type"] == "SYSTEM_MESSAGE"
@@ -222,6 +222,26 @@ fn task_message(step: &serde_json::Value) -> bool {
             .is_some_and(|(_, body)| {
                 body.starts_with("[Message] timestamp=") && body.ends_with(HOOK_TAIL)
             })
+}
+
+/// A capacity retry can leave a completed API error between the input
+/// and the model call that consumes it. It is not presentation evidence
+/// on its own. Require the provider's retry shape, not an arbitrary error.
+fn capacity_retry(step: &serde_json::Value) -> bool {
+    step["source"] == "SYSTEM"
+        && step["type"] == "ERROR_MESSAGE"
+        && step["status"] == "DONE"
+        // Older transcripts give the status only in the transport error.
+        && step.get("error_code").is_none_or(|code| code == 503)
+        && step["error"].as_str().is_some_and(|error| {
+            error
+                .strip_prefix("API error (attempt ")
+                .and_then(|s| s.split_once("): "))
+                .is_some_and(|(attempt, detail)| {
+                    attempt.parse::<u32>().is_ok_and(|n| n > 0)
+                        && detail.starts_with("transport error (Unavailable, HTTP 503):")
+                })
+        })
 }
 
 /// Return the exact ingress step whose contiguous input reached a model
@@ -249,7 +269,7 @@ pub fn presented_step(transcript: &str, text: &str) -> Option<u64> {
         {
             return ingress;
         }
-        if !task_message(next) {
+        if !task_message(next) && !capacity_retry(next) {
             ingress = None;
         }
     }
@@ -1343,6 +1363,58 @@ mod tests {
 
     fn lines(lines: &[String]) -> String {
         lines.iter().map(|line| format!("{line}\n")).collect()
+    }
+
+    #[test]
+    fn a_completed_capacity_retry_keeps_the_input_until_the_recorded_call() {
+        let text = presented_text(*ufoid(), "News: hello");
+        let input = input_step(555, &text);
+        let retry = |i| {
+            serde_json::json!({
+                "step_index": i, "source":"SYSTEM", "type":"ERROR_MESSAGE", "status":"DONE",
+                "error_code":503, "error":"API error (attempt 1): transport error (Unavailable, HTTP 503): No capacity available"
+            })
+        };
+        let check = |tail: &[String]| presented_step(&format!("{input}\n{}", lines(tail)), &text);
+        let error = retry(556).to_string();
+        assert_eq!(check(&[error.clone(), model(557)]), Some(555));
+        assert_eq!(
+            check(&[error.clone(), retry(557).to_string(), model(558)]),
+            Some(555)
+        );
+        let mut legacy = retry(556);
+        legacy.as_object_mut().unwrap().remove("error_code");
+        let hook = hook_step(555, &text);
+        assert_eq!(
+            presented_step(&lines(&[hook, legacy.to_string(), model(557)]), &text),
+            Some(555)
+        );
+        assert_eq!(check(&[error.clone()]), None);
+        assert_eq!(check(&[error.clone(), model(558)]), None);
+        assert_eq!(
+            check(&[error, step(557, "MODEL", "PLANNER_RESPONSE", "")]),
+            None
+        );
+        for (field, value) in [
+            ("status", serde_json::json!("ACTIVE")),
+            ("source", serde_json::json!("MODEL")),
+            ("error_code", serde_json::json!(400)),
+            ("error", serde_json::json!("request cancelled")),
+            (
+                "error",
+                serde_json::json!("API error (attempt 1): INVALID_ARGUMENT: input too long"),
+            ),
+            (
+                "error",
+                serde_json::json!(
+                    "API error (attempt x): transport error (Unavailable, HTTP 503): no capacity"
+                ),
+            ),
+        ] {
+            let mut other = retry(556);
+            other[field] = value;
+            assert_eq!(check(&[other.to_string(), model(557)]), None);
+        }
     }
 
     // c61b6dd9, steps 154–156: a scheduled task woke agy in the same
