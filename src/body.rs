@@ -9,7 +9,6 @@ use triblespace::core::collection::lww_register::register_coordinates;
 use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
 use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
-pub mod cli;
 pub mod device;
 pub mod gaze;
 pub mod gaze_wire;

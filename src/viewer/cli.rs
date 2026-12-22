@@ -158,9 +158,20 @@ mod workspace_tests {
         assert!(error
             .to_string()
             .contains("do not yet support workspace-selected"));
-        let cli = crate::body::cli::Cli::try_parse_from(["body", "pose"]).unwrap();
-        let error =
-            crate::body::cli::execute(cli, &mut crate::out::Out::new(&mut |_| Ok(()))).unwrap_err();
+        let cli = crate::body::host::HostCli::try_parse_from([
+            "body",
+            "--workspace",
+            "private",
+            "pose",
+        ])
+        .unwrap();
+        let error = crate::body::host::execute_with_store(
+            cli,
+            None,
+            &mut std::io::empty(),
+            &mut crate::out::Out::new(&mut |_| Ok(())),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("hardware-only commands"));
     }
 }

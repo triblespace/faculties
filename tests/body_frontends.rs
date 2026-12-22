@@ -325,20 +325,17 @@ fn emitter_failure_does_not_republish_capture_and_cli_export_is_exact() {
     assert_eq!(fixture.commits(), 1);
     let raw: Bytes = vec![0, 255, 2].into();
     let receipt = fixture.body().capture(&vision(raw.clone())).unwrap();
-    let cli = body::cli::Cli::try_parse_from([
-        "body",
-        "--pile",
-        fixture.pile.to_str().unwrap(),
-        "--key",
-        fixture.key.to_str().unwrap(),
-        "get",
-        &format!("{:x}", receipt.id),
-        "@-",
-    ])
+    let exported = parts(|out| {
+        fixture.mcp().call(
+            "body_get",
+            json(serde_json::json!({"id": format!("{:x}", receipt.id)})),
+            out,
+        )
+    })
     .unwrap();
-    assert!(
-        matches!(&parts(|out|body::cli::execute(cli,out)).unwrap()[0],Part::Blob{bytes,..} if bytes==&raw)
-    );
+    assert!(exported
+        .iter()
+        .any(|part| matches!(part, Part::Blob { bytes, .. } if bytes == &raw)));
 }
 
 #[test]

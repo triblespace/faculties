@@ -96,12 +96,23 @@ impl Fixture {
 
 #[test]
 fn body_intent_publication_uses_only_the_requested_root() {
+    use crate::mcp::Faculty;
     let fixture = Fixture::new();
-    let cli = crate::body::cli::Cli::try_parse_from(
-        fixture.args("body", &["intent", "look toward the light"]),
+    let selected = super::WorkspaceArgs {
+        workspace: Some(fixture.revision),
+    }
+    .storage(
+        fixture.storage.path().to_owned(),
+        fixture.storage.key_path().map(ToOwned::to_owned),
     )
     .unwrap();
-    crate::body::cli::execute(cli, &mut Out::new(&mut |_| Ok(()))).unwrap();
+    let args = serde_json::to_vec(&serde_json::json!({
+        "text": "look toward the light",
+    }))
+    .unwrap();
+    crate::body::mcp::Body::with_storage(selected)
+        .call("body_intent_set", args.into(), &mut Out::new(&mut |_| Ok(())))
+        .unwrap();
     let role = crate::schemas::body::DEFAULT_SCOPE_ID;
     assert!(!fixture.facts(fixture.roots[&role]).is_empty());
     assert!(fixture.facts(fixture.siblings[&role]).is_empty());

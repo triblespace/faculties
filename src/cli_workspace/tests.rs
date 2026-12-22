@@ -138,7 +138,7 @@ fn selected_cli_help_does_not_resolve_the_destination() {
     let key = directory.path().join("missing.key");
     let revision = format!("{:X}", genid().id);
     let arguments = [
-        "body",
+        "knowledge",
         "--pile",
         pile.to_str().unwrap(),
         "--key",
@@ -146,10 +146,13 @@ fn selected_cli_help_does_not_resolve_the_destination() {
         "--workspace",
         &revision,
     ];
-    let cli = crate::body::cli::Cli::try_parse_from(arguments).unwrap();
+    let host_cli =
+        crate::body::host::HostCli::try_parse_from(["body", "--workspace", &revision]).unwrap();
     let mut text = String::new();
-    crate::body::cli::execute(
-        cli,
+    crate::body::host::execute_with_store(
+        host_cli,
+        None,
+        &mut std::io::empty(),
         &mut crate::out::Out::new(&mut |part| {
             if let crate::out::Part::Text { text: next } = part {
                 text.push_str(&next);

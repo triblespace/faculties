@@ -1,7 +1,8 @@
 //! The Soma head behind Body's verbs, driven through the CLI against fake
 //! Pollen and Soma servers. Nothing here reaches a robot.
 
-use super::cli::{execute, Cli};
+use super::device::{Device, Motion};
+use super::host::{execute_with_store, HostCli};
 use crate::out::{Out, Part};
 use clap::Parser;
 use serde_json::{json, Value};
@@ -99,9 +100,19 @@ fn fake_raw(
 }
 
 fn run(args: &[&str]) -> (anyhow::Result<()>, String) {
-    let cli = match Cli::try_parse_from(args) {
-        Ok(cli) => cli,
-        Err(error) => return (Err(anyhow::anyhow!("{error}")), String::new()),
+    let mut argv: Vec<&str> = Vec::with_capacity(args.len() + 2);
+    argv.push(args[0]);
+    if !args.contains(&"--motion") {
+        argv.push("--motion");
+        argv.push("soma");
+    }
+    argv.extend_from_slice(&args[1..]);
+    let cli = match HostCli::try_parse_from(&argv).map_err(|error| anyhow::anyhow!("{error}")) {
+        Ok(cli) => match cli.with_env(|_| None) {
+            Ok(cli) => cli,
+            Err(error) => return (Err(error), String::new()),
+        },
+        Err(error) => return (Err(error), String::new()),
     };
     let mut text = String::new();
     let result = {
@@ -111,7 +122,7 @@ fn run(args: &[&str]) -> (anyhow::Result<()>, String) {
             }
             Ok(())
         };
-        execute(cli, &mut Out::new(&mut emit))
+        execute_with_store(cli, None, &mut std::io::empty(), &mut Out::new(&mut emit))
     };
     (result, text)
 }
@@ -181,15 +192,10 @@ fn auto_wakes_through_soma_when_soma_holds_live_motors() {
         (200, r#"{"status":"awake"}"#),
     );
     let daemon = pollen(false);
-    let (result, _) = run(&[
-        "body",
-        "--daemon",
-        &daemon.base,
-        "--soma",
-        &soma.base,
-        "wake",
-    ]);
-    result.unwrap();
+    Device::new(daemon.base.clone())
+        .with_soma(soma.base.clone(), Motion::Auto)
+        .wake()
+        .unwrap();
     let posts = soma.posts();
     assert_eq!(posts.len(), 1, "{posts:?}");
     assert_eq!(posts[0].path, "/motion/wake");
@@ -204,15 +210,10 @@ fn auto_stays_with_pollen_when_soma_has_mock_motors() {
         (200, "{}"),
     );
     let daemon = pollen(true);
-    let (result, _) = run(&[
-        "body",
-        "--daemon",
-        &daemon.base,
-        "--soma",
-        &soma.base,
-        "wake",
-    ]);
-    result.unwrap();
+    Device::new(daemon.base.clone())
+        .with_soma(soma.base.clone(), Motion::Auto)
+        .wake()
+        .unwrap();
     assert!(soma.posts().is_empty(), "{:?}", soma.posts());
     let paths: Vec<String> = daemon.posts().into_iter().map(|s| s.path).collect();
     assert_eq!(paths, ["/api/move/play/wake_up"]);
