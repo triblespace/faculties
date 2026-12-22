@@ -12,9 +12,8 @@ use std::path::PathBuf;
 mod code_git;
 
 use anybytes::Bytes;
-use clap::Parser;
+use faculties::code::mcp;
 use faculties::code::operations::{Code, Filter, IngestOptions};
-use faculties::code::{cli, mcp};
 use faculties::mcp::Faculty;
 use faculties::out::{Out, Part};
 use faculties::storage::initialize_signer;
@@ -80,21 +79,6 @@ impl Fixture {
     fn adapter(&self) -> mcp::Code {
         mcp::Code::new(self.pile.clone(), Some(self.key.clone()))
     }
-
-    fn cli(&self, args: &[&str]) -> cli::Cli {
-        cli::Cli::try_parse_from(
-            [
-                "code".into(),
-                "--pile".into(),
-                self.pile.as_os_str().to_owned(),
-                "--key".into(),
-                self.key.as_os_str().to_owned(),
-            ]
-            .into_iter()
-            .chain(args.iter().map(std::ffi::OsString::from)),
-        )
-        .expect("parse CLI arguments")
-    }
 }
 
 fn render_to_string(render: impl FnOnce(&mut Out<'_>) -> anyhow::Result<()>) -> String {
@@ -113,7 +97,7 @@ fn render_to_string(render: impl FnOnce(&mut Out<'_>) -> anyhow::Result<()>) -> 
 }
 
 #[test]
-fn the_cli_and_the_rust_api_answer_the_same_question() {
+fn the_mcp_and_the_rust_api_answer_the_same_question() {
     let fixture = Fixture::new();
     let native = fixture
         .operations()
@@ -121,8 +105,14 @@ fn the_cli_and_the_rust_api_answer_the_same_question() {
         .unwrap();
     assert_eq!(native.hits.len(), 1);
 
-    let rendered =
-        render_to_string(|out| cli::execute(fixture.cli(&["find", "force_step_kernel"]), out));
+    let adapter = fixture.adapter();
+    let rendered = render_to_string(|out| {
+        adapter.call(
+            "code_find",
+            Bytes::from_source(br#"{"name":"force_step_kernel"}"#.to_vec()),
+            out,
+        )
+    });
     assert!(rendered.contains("force_step_kernel"), "{rendered}");
     assert!(rendered.contains("src/lattice.rs"), "{rendered}");
     // Every read carries the revisions it was true at.
@@ -146,10 +136,8 @@ fn the_mcp_adapter_answers_through_the_same_operations() {
 }
 
 #[test]
-fn an_absence_is_the_same_verdict_on_every_surface() {
+fn an_absence_is_the_same_verdict_on_mcp() {
     let fixture = Fixture::new();
-    let cli_text =
-        render_to_string(|out| cli::execute(fixture.cli(&["find", "LearnerBuilder"]), out));
     let adapter = fixture.adapter();
     let mcp_text = render_to_string(|out| {
         adapter.call(
@@ -158,8 +146,7 @@ fn an_absence_is_the_same_verdict_on_every_surface() {
             out,
         )
     });
-    assert!(cli_text.contains("ABSENT"), "{cli_text}");
-    assert_eq!(cli_text, mcp_text);
+    assert!(mcp_text.contains("ABSENT"), "{mcp_text}");
 }
 
 #[test]
@@ -188,15 +175,9 @@ fn the_adapter_declares_one_tool_per_verb() {
 }
 
 #[test]
-fn named_revision_ingest_uses_native_git_on_both_frontends() {
+fn named_revision_ingest_uses_native_git_on_mcp() {
     let fixture = Fixture::new();
     let dir = fixture.repo.to_str().unwrap();
-    let cli_text = render_to_string(|out| {
-        cli::execute(
-            fixture.cli(&["ingest", dir, "--commit", "HEAD", "--dry-run"]),
-            out,
-        )
-    });
     let arguments = serde_json::to_vec(&serde_json::json!({
         "dirs": [dir], "commit": "HEAD", "dry_run": true,
     }))
@@ -206,17 +187,13 @@ fn named_revision_ingest_uses_native_git_on_both_frontends() {
             .adapter()
             .call("code_ingest", Bytes::from_source(arguments), out)
     });
-    assert_eq!(cli_text, mcp_text);
-    assert!(!cli_text.is_empty());
+    assert!(!mcp_text.is_empty());
 }
 
 #[test]
-fn history_uses_native_git_on_both_frontends() {
+fn history_uses_native_git_on_mcp() {
     let fixture = Fixture::new();
     let dir = fixture.repo.to_str().unwrap();
-    let cli_text = render_to_string(|out| {
-        cli::execute(fixture.cli(&["blame", "force_step_kernel", dir]), out)
-    });
     let arguments = serde_json::to_vec(&serde_json::json!({
         "identifier": "force_step_kernel", "dirs": [dir],
     }))
@@ -226,9 +203,8 @@ fn history_uses_native_git_on_both_frontends() {
             .adapter()
             .call("code_blame", Bytes::from_source(arguments), out)
     });
-    assert_eq!(cli_text, mcp_text);
-    assert!(cli_text.contains("src/lattice.rs"), "{cli_text}");
-    assert!(cli_text.contains("fixture"), "{cli_text}");
+    assert!(mcp_text.contains("src/lattice.rs"), "{mcp_text}");
+    assert!(mcp_text.contains("fixture"), "{mcp_text}");
 }
 
 #[test]
@@ -261,20 +237,6 @@ fn show_recovers_the_selected_source_after_replacement() {
         .contains("    0"));
     assert!(code.show(&id, true).is_err());
     for selector in [name, id.as_str()] {
-        let cli_text = render_to_string(|out| {
-            cli::execute(
-                fixture.cli(&[
-                    "show",
-                    selector,
-                    "--source",
-                    "--repo",
-                    &scan.repo,
-                    "--at",
-                    &scan.commit,
-                ]),
-                out,
-            )
-        });
         let args = serde_json::to_vec(&serde_json::json!({
             "selector": selector, "source": true, "repo": scan.repo, "at": scan.commit,
         }))
@@ -284,9 +246,8 @@ fn show_recovers_the_selected_source_after_replacement() {
                 .adapter()
                 .call("code_show", Bytes::from_source(args), out)
         });
-        assert_eq!(cli_text, mcp_text);
-        assert!(cli_text.contains("    n\n"), "{cli_text}");
-        assert!(cli_text.contains(&id), "{cli_text}");
+        assert!(mcp_text.contains("    n\n"), "{mcp_text}");
+        assert!(mcp_text.contains(&id), "{mcp_text}");
     }
 }
 
@@ -411,22 +372,8 @@ end Goals
     assert!(latest.source.as_deref().unwrap().contains("xs.reverse"));
     assert!(code.show(&old_id, true).is_err());
 
-    // Historical `show --at <old_commit>` recovers exact v1 Lean source on both CLI and MCP.
+    // Historical `show --at <old_commit>` recovers exact v1 Lean source on MCP.
     for selector in ["orderRows", old_id.as_str()] {
-        let cli_text = render_to_string(|out| {
-            cli::execute(
-                fixture.cli(&[
-                    "show",
-                    selector,
-                    "--source",
-                    "--repo",
-                    &scan.repo,
-                    "--at",
-                    &scan.commit,
-                ]),
-                out,
-            )
-        });
         let args = serde_json::to_vec(&serde_json::json!({
             "selector": selector, "source": true, "repo": scan.repo, "at": scan.commit,
         }))
@@ -436,9 +383,8 @@ end Goals
                 .adapter()
                 .call("code_show", Bytes::from_source(args), out)
         });
-        assert_eq!(cli_text, mcp_text);
-        assert!(cli_text.contains("@[export goals_order]"), "{cli_text}");
-        assert!(cli_text.contains(&old_id), "{cli_text}");
-        assert!(!cli_text.contains("xs.reverse"), "{cli_text}");
+        assert!(mcp_text.contains("@[export goals_order]"), "{mcp_text}");
+        assert!(mcp_text.contains(&old_id), "{mcp_text}");
+        assert!(!mcp_text.contains("xs.reverse"), "{mcp_text}");
     }
 }

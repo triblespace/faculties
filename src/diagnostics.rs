@@ -10,7 +10,6 @@
 //! This module is the shared semantic boundary for both the `diagnostics` CLI and
 //! the GORBIE widget. Callers own storage and presentation only.
 
-pub mod cli;
 pub mod mcp;
 pub mod operations;
 pub use operations::{InspectOptions, Diagnostics};

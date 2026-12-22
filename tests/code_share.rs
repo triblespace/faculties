@@ -13,10 +13,9 @@ mod code_git;
 
 use anybytes::Bytes;
 use anyhow::Result;
-use clap::Parser;
+use faculties::code::mcp;
 use faculties::code::operations::{Code, Filter, IngestOptions, Revision};
 use faculties::code::share::{Delivery, LineRange, ShareRequest, MESSAGE_LIMIT};
-use faculties::code::{cli, mcp};
 use faculties::discord::{AllowedMentions, Discord, ReadOptions, SendAttachment, SendTransport};
 use faculties::mcp::Faculty;
 use faculties::out::{Out, Part};
@@ -535,28 +534,8 @@ fn malformed_ids_and_an_unstored_reply_target_send_nothing() {
 }
 
 #[test]
-fn the_cli_and_mcp_dry_runs_name_the_reference_and_never_the_bytes() {
+fn the_mcp_dry_run_names_the_reference_and_never_the_bytes() {
     let fixture = Fixture::new();
-    let cli_text = render_to_string(|out| {
-        cli::execute(
-            cli::Cli::try_parse_from([
-                "code".into(),
-                "--pile".into(),
-                fixture.pile.as_os_str().to_owned(),
-                "--key".into(),
-                fixture.key.as_os_str().to_owned(),
-                "share".into(),
-                "force_step_kernel".into(),
-                "--channel".into(),
-                CHANNEL.into(),
-                "--lines".into(),
-                "6-7".into(),
-                "--dry-run".into(),
-            ])
-            .unwrap(),
-            out,
-        )
-    });
     let adapter = mcp::Code::new(fixture.pile.clone(), Some(fixture.key.clone()));
     let arguments = serde_json::to_vec(&json!({
         "selector": "force_step_kernel", "channel_id": CHANNEL, "lines": "6-7", "dry_run": true,
@@ -564,15 +543,14 @@ fn the_cli_and_mcp_dry_runs_name_the_reference_and_never_the_bytes() {
     .unwrap();
     let mcp_text =
         render_to_string(|out| adapter.call("code_share", Bytes::from_source(arguments), out));
-    assert_eq!(cli_text, mcp_text);
     assert!(
-        cli_text.contains("fixture-repo/src/lattice.rs lines 6-7"),
-        "{cli_text}"
+        mcp_text.contains("fixture-repo/src/lattice.rs lines 6-7"),
+        "{mcp_text}"
     );
-    assert!(cli_text.contains(&fixture.commit), "{cli_text}");
-    assert!(cli_text.contains("nothing was sent"), "{cli_text}");
+    assert!(mcp_text.contains(&fixture.commit), "{mcp_text}");
+    assert!(mcp_text.contains("nothing was sent"), "{mcp_text}");
     assert!(
-        !cli_text.contains("wrapping_mul"),
+        !mcp_text.contains("wrapping_mul"),
         "a dry run must not print the bytes"
     );
 }

@@ -5,7 +5,6 @@
 //! observes its own frozen view; this is not an atomic cross-source snapshot.
 //! No model is discovered, and no semantic index is required or maintained.
 
-pub mod cli;
 pub mod mcp;
 #[cfg(test)]
 mod tests;

@@ -189,21 +189,17 @@ pub fn indexed(documents: [usize; 4], out: &mut Out<'_>) -> Result<()> {
          trigrams: {subject_trigrams} subjects, {body_trigrams} bodies"
     ))
 }
-pub fn attachments(
-    read: &Noted<Vec<AttachmentListing>>,
-    saved: Option<&[super::cli::Saved]>,
-    out: &mut Out<'_>,
-) -> Result<()> {
+pub fn attachments(read: &Noted<Vec<AttachmentListing>>, out: &mut Out<'_>) -> Result<()> {
     out.notes(&read.notes)?;
     let values = &read.value;
     if values.is_empty() {
         return out.line("No attachments.");
     }
-    for (index, value) in values.iter().enumerate() {
+    for value in values {
         let ordinal = value
             .ordinal
             .map_or_else(|| "?".to_owned(), |ordinal| ordinal.to_string());
-        let mut line = match &value.state {
+        let line = match &value.state {
             AttachmentState::Resident {
                 filename,
                 media_type,
@@ -220,18 +216,6 @@ pub fn attachments(
                 value.occurrence
             ),
         };
-        match saved.and_then(|saved| saved.get(index)) {
-            Some(super::cli::Saved::Written(path)) => {
-                line.push_str(&format!("  saved {}", path.display()))
-            }
-            Some(super::cli::Saved::Present(path)) => {
-                line.push_str(&format!("  already saved {}", path.display()))
-            }
-            Some(super::cli::Saved::Refused(reason)) => {
-                line.push_str(&format!("  NOT SAVED: {reason}"))
-            }
-            Some(super::cli::Saved::Skipped) | None => {}
-        }
         out.line(line)?;
     }
     Ok(())

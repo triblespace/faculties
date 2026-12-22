@@ -9,12 +9,10 @@ use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use anybytes::Bytes;
 use anyhow::Result;
-use clap::Parser;
 use faculties::collection_names::open_configured;
 use faculties::mcp::{Faculty, InvalidArguments};
 use faculties::message::{
-    cli, mcp, AckAllOptions, ListOptions, Message, MessageStatus, MessageText, Recipient,
-    SendOptions,
+    mcp, AckAllOptions, ListOptions, Message, MessageStatus, MessageText, Recipient, SendOptions,
 };
 use faculties::out::{Out, Part};
 use faculties::relations::{self, ProfileInput};
@@ -129,25 +127,6 @@ impl Fixture {
             }])
         )
         .any(|receipt| receipt == (id, by)));
-    }
-
-    fn cli(&self, arguments: &[&str]) -> cli::Cli {
-        cli::Cli::try_parse_from(
-            [
-                "message".into(),
-                "--pile".into(),
-                self.pile.as_os_str().to_owned(),
-                "--key".into(),
-                self.key.as_os_str().to_owned(),
-            ]
-            .into_iter()
-            .chain(
-                arguments
-                    .iter()
-                    .map(|argument| std::ffi::OsString::from(*argument)),
-            ),
-        )
-        .unwrap()
     }
 
     fn message_commits(&self) -> usize {
@@ -492,26 +471,8 @@ fn mcp_text_is_literal_and_sender_and_host_configuration_are_never_implicit() {
     }
 }
 
-// Ages are observational, so parity must not depend on crossing a clock tick.
-fn without_ages(rendered: &str) -> String {
-    rendered
-        .lines()
-        .map(|line| {
-            if line.starts_with('[') {
-                let mut fields = line.splitn(3, ' ');
-                let id = fields.next().unwrap();
-                let _age = fields.next().unwrap();
-                format!("{id} {}", fields.next().unwrap())
-            } else {
-                line.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 #[test]
-fn explicit_cli_and_mcp_share_list_and_receipt_rendering() {
+fn explicit_mcp_renders_list_and_receipts() {
     let fixture = Fixture::new();
     let sent = fixture
         .messages()
@@ -521,13 +482,11 @@ fn explicit_cli_and_mcp_share_list_and_receipt_rendering() {
             text: "first\nsecond\r\nGrüße",
         })
         .unwrap();
-    let cli_list = text(|out| cli::execute(fixture.cli(&["list", "Bob"]), out)).unwrap();
     let mcp_list = call(
         &fixture,
         "message_list",
         serde_json::json!({"reader":"Bob"}),
     );
-    assert_eq!(without_ages(&cli_list), without_ages(&mcp_list));
     assert!(mcp_list.contains("(unread) first\\nsecond\\nGrüße"));
     let id = format!("{:x}", sent.id);
     let ack = call(
@@ -536,19 +495,14 @@ fn explicit_cli_and_mcp_share_list_and_receipt_rendering() {
         serde_json::json!({"id":id,"by":"Bob"}),
     );
     assert_eq!(ack, format!("Marked {id} as read by {:x}.\n", fixture.bob));
-    let cli_ack = text(|out| cli::execute(fixture.cli(&["ack", &id, "Bob"]), out)).unwrap();
     let mcp_ack = call(
         &fixture,
         "message_ack",
         serde_json::json!({"id":id,"by":"Bob"}),
     );
-    assert_eq!(cli_ack, mcp_ack);
     assert!(mcp_ack.contains("was already read"));
-    let cli_all = text(|out| cli::execute(fixture.cli(&["ack-all", "Bob"]), out)).unwrap();
-    assert_eq!(
-        cli_all,
-        call(&fixture, "message_ack_all", serde_json::json!({"by":"Bob"}))
-    );
+    let ack_all = call(&fixture, "message_ack_all", serde_json::json!({"by":"Bob"}));
+    assert!(ack_all.contains("No unread messages"), "{ack_all}");
 }
 
 #[test]

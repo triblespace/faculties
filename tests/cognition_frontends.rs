@@ -1,6 +1,5 @@
 use anybytes::Bytes;
-use clap::Parser;
-use faculties::cognition::{self, cli, mcp, Cognition};
+use faculties::cognition::{self, mcp, Cognition};
 use faculties::mcp::{Faculty, InvalidArguments, Server};
 use faculties::out::{Out, Part};
 use std::fs;
@@ -35,7 +34,7 @@ impl Fixture {
 }
 
 #[test]
-fn direct_cli_and_mcp_checks_agree_for_empty_and_authored_collections() {
+fn direct_and_mcp_checks_agree_for_empty_and_authored_collections() {
     let fixture = Fixture::new();
     for populated in [false, true] {
         if populated {
@@ -50,24 +49,6 @@ fn direct_cli_and_mcp_checks_agree_for_empty_and_authored_collections() {
         }
         let report = fixture.cognition().check().unwrap();
         assert_eq!(report.facts == 0, !populated);
-        let cli = cli::Cli::try_parse_from([
-            "cognition",
-            "--pile",
-            fixture.pile.to_str().unwrap(),
-            "--key",
-            fixture.key.to_str().unwrap(),
-            "check",
-        ])
-        .unwrap();
-        let mut cli_parts = Vec::new();
-        cli::execute(
-            cli,
-            &mut Out::new(&mut |part| {
-                cli_parts.push(part);
-                Ok(())
-            }),
-        )
-        .unwrap();
         let mut mcp_parts = Vec::new();
         fixture
             .adapter()
@@ -80,9 +61,8 @@ fn direct_cli_and_mcp_checks_agree_for_empty_and_authored_collections() {
                 }),
             )
             .unwrap();
-        assert_eq!(cli_parts, mcp_parts);
         assert_eq!(
-            cli_parts,
+            mcp_parts,
             vec![Part::Text {
                 text: report.summary() + "\n"
             }]

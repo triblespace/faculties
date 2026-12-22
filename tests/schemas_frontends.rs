@@ -9,9 +9,8 @@ use anybytes::Bytes;
 use anyhow::Result;
 use faculties::mcp::{Faculty, InvalidArguments};
 use faculties::out::{Out, Part};
-use faculties::schema_catalog::{cli, mcp::Schemas, SchemasEntry, Store};
+use faculties::schema_catalog::{mcp::Schemas, SchemasEntry, Store};
 use faculties::schemas::atlas::DEFAULT_SCOPE_ID;
-use faculties::spec::CliRequest;
 use faculties::storage::{initialize_signer, publish_fragment};
 use triblespace::core::metadata;
 use triblespace::prelude::blobencodings::UTF8String;
@@ -103,7 +102,7 @@ fn direct_store_reads_owned_variants_and_refreshes_between_operations() {
 }
 
 #[test]
-fn explicit_cli_and_mcp_render_the_same_lossless_metadata() {
+fn explicit_mcp_renders_lossless_metadata() {
     let (_directory, pile, key, entry) = fixture();
     let schemas = Schemas::new(pile.clone(), Some(key.clone()));
     let id = format!("{:x}", entry.id);
@@ -119,21 +118,6 @@ fn explicit_cli_and_mcp_render_the_same_lossless_metadata() {
         entry.tags[0], entry.members[0],
     );
     for (verb, expected) in [("list", expected_list), ("show", expected_show)] {
-        let mut args = vec![
-            "schemas".into(),
-            "--pile".into(),
-            pile.as_os_str().to_owned(),
-            "--key".into(),
-            key.as_os_str().to_owned(),
-            verb.into(),
-        ];
-        if verb == "show" {
-            args.push(id.clone().into());
-        }
-        let CliRequest::Invoke(invocation) = cli::SPEC.lower_cli_from(args).unwrap() else {
-            panic!("expected an Schemas CLI request");
-        };
-        let cli_text = collect_text(|out| cli::execute(&invocation, out)).unwrap();
         let arguments = if verb == "show" {
             serde_json::json!({ "id": id })
         } else {
@@ -142,7 +126,6 @@ fn explicit_cli_and_mcp_render_the_same_lossless_metadata() {
         let arguments = Bytes::from(serde_json::to_vec(&arguments).unwrap());
         let mcp_text =
             collect_text(|out| schemas.call(&format!("schemas_{verb}"), arguments, out)).unwrap();
-        assert_eq!(cli_text, expected);
         assert_eq!(mcp_text, expected);
     }
 }

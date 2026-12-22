@@ -344,56 +344,6 @@ fn attachment_export_is_raw_and_preserves_reference_ambiguity() {
 }
 
 #[test]
-fn cli_export_owns_filename_and_overwrite_policy_without_network() {
-    let fixture = Fixture::new();
-    let export_dir = fixture.directory.path().join("exports");
-    let data = teams::AttachmentData {
-        id: genid().id,
-        bytes: Bytes::from(b"raw bytes".to_vec()),
-        name: "../image".into(),
-        media_type: Some("image/png".into()),
-        reference: "attachment:a".into(),
-    };
-    let mut printed = Vec::new();
-    teams::cli::export_attachment(
-        AttachmentLookup::Found(data.clone()),
-        &export_dir,
-        None,
-        false,
-        &mut Out::new(&mut |part| {
-            printed.push(part);
-            Ok(())
-        }),
-    )
-    .unwrap();
-    let path = export_dir.join("_image.png");
-    assert_eq!(fs::read(&path).unwrap(), b"raw bytes");
-    assert!(text(&printed).contains("_image.png"));
-    let mut discard = |_| Ok(());
-    let mut output = Out::new(&mut discard);
-    assert!(teams::cli::export_attachment(
-        AttachmentLookup::Found(data.clone()),
-        &export_dir,
-        None,
-        false,
-        &mut output
-    )
-    .is_err());
-    teams::cli::export_attachment(
-        AttachmentLookup::Found(data),
-        &export_dir,
-        Some("renamed.bin"),
-        true,
-        &mut output,
-    )
-    .unwrap();
-    assert_eq!(
-        fs::read(export_dir.join("renamed.bin")).unwrap(),
-        b"raw bytes"
-    );
-}
-
-#[test]
 fn context_and_auth_frontends_share_receipts_but_keep_literal_mcp_strings() {
     let fixture = Fixture::new();
     let native = fixture.operations();

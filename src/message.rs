@@ -8,7 +8,6 @@
 //! in [`crate::schemas::message`]. Typed finite workflows live in [`operations`],
 //! with explicit [`cli`] and [`mcp`] frontends.
 
-pub mod cli;
 pub mod mcp;
 pub mod operations;
 mod render;

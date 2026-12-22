@@ -13,7 +13,6 @@
 //! no cardinality, and a union of piles can always supply a second value. No
 //! reader refuses a view, and none first loads the collection into a catalog.
 
-pub mod cli;
 pub mod mcp;
 pub mod operations;
 mod render;

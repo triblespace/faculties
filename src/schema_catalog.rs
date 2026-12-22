@@ -5,7 +5,6 @@
 //! let query iteration order manufacture one winning label. Ordinary readers
 //! ask for the projection they need directly.
 
-pub mod cli;
 pub mod mcp;
 mod render;
 mod store;

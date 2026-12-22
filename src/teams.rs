@@ -8,7 +8,6 @@
 //! migrated history and the first genuine Graph page must agree on one causal
 //! interpretation.
 
-pub mod cli;
 pub mod index;
 pub mod mcp;
 pub mod operations;

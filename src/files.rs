@@ -19,7 +19,6 @@
 //! value that cannot be decoded is skipped, and only a selector that names
 //! several things is answered with the candidates instead of a winner.
 
-pub mod cli;
 pub mod mcp;
 pub mod operations;
 pub mod presentation;

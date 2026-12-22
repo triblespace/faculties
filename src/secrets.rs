@@ -2,7 +2,6 @@
 //! Existing core paths remain re-exported; the small crate stays independent
 //! of the CLI, MCP, Mary, and widget dependency graph.
 pub use faculties_secrets::*;
-pub mod cli;
 pub mod mcp;
 pub mod onepassword;
 mod operations;

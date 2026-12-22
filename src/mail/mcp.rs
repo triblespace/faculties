@@ -368,7 +368,7 @@ impl Faculty for Mail {
             "mail_attachments" => {
                 let args: Show = decode_arguments(arguments)?;
                 nonempty(&args.message, "message")?;
-                render::attachments(&self.operations.attachments(&args.message)?, None, out)
+                render::attachments(&self.operations.attachments(&args.message)?, out)
             }
             "mail_search" => {
                 let args: Search = decode_arguments(arguments)?;
