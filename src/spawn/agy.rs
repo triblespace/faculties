@@ -511,19 +511,37 @@ pub fn result_provider_error(result: &AgyResult) -> Option<String> {
     super::hosted::classify_provider_error_text("agy", error)
 }
 
+/// The zooid's own MCP server(s), as agy's `mcp_config.json`: its unit script
+/// run as `mcp` (for primary `"faculties"`) and `mcp <server>` for each
+/// additional workspace. A cold first call can take long; agy's timeout is per call.
+pub fn mcp_config_with_servers(script: &Path, extra_servers: &[&str]) -> String {
+    let mut servers = serde_json::Map::new();
+    servers.insert(
+        "faculties".to_owned(),
+        serde_json::json!({
+            "command": "/bin/bash",
+            "args": [script.display().to_string(), "mcp"],
+            "timeoutSeconds": 3600,
+        }),
+    );
+    for server in extra_servers {
+        servers.insert(
+            (*server).to_owned(),
+            serde_json::json!({
+                "command": "/bin/bash",
+                "args": [script.display().to_string(), "mcp", *server],
+                "timeoutSeconds": 3600,
+            }),
+        );
+    }
+    let config = serde_json::json!({ "mcpServers": servers });
+    format!("{config:#}\n")
+}
+
 /// The zooid's own MCP server, as agy's `mcp_config.json`: its unit script
 /// run as `mcp`. A cold first call can take long; agy's timeout is per call.
 pub fn mcp_config(script: &Path) -> String {
-    let config = serde_json::json!({
-        "mcpServers": {
-            "faculties": {
-                "command": "/bin/bash",
-                "args": [script.display().to_string(), "mcp"],
-                "timeoutSeconds": 3600,
-            }
-        }
-    });
-    format!("{config:#}\n")
+    mcp_config_with_servers(script, &[])
 }
 
 /// The session-only settings (`--settings`): the workdir is trusted, so

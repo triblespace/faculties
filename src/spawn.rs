@@ -47,11 +47,11 @@ pub use operations::parent::{
 };
 pub use operations::{
     choose_fallback_provider, choose_provider, context_span, inbox_failure, login_account,
-    next_context_due, AgentEnd, AgentWatch, Choice, CoverWish, FeedEnd, FeedRequest, GoalRequest,
-    HostedMcp, InboxAnswer, InboxHook, InboxRequest, LaunchConfig, Launched, Launcher,
-    LibraryRenderer, NewsItem, NewsSource, NextContext, Offer, OrientNews, Provider, Renderer,
-    RequestView, RunRequest, RunView, SettleRequest, Settled, Spawn, SpawnView, SystemdLauncher,
-    UnitSpec, WaiterSpec, ZooidWish,
+    next_context_due, validate_mcp_server_name, AgentEnd, AgentWatch, Choice, CoverWish, FeedEnd,
+    FeedRequest, GoalRequest, HostedMcp, InboxAnswer, InboxHook, InboxRequest, LaunchConfig,
+    Launched, Launcher, LibraryRenderer, NewsItem, NewsSource, NextContext, Offer, OrientNews,
+    Provider, Renderer, RequestView, RunRequest, RunView, SettleRequest, Settled, Spawn, SpawnView,
+    SystemdLauncher, UnitSpec, WaiterSpec, ZooidWish,
 };
 pub use rebrief::{BriefRequest, BriefRevision, Briefed, Briefing};
 
@@ -1217,6 +1217,9 @@ pub struct ScriptFacts<'a> {
     /// Hosted MCP bridge (`(erlkonig_program, per_run_credential_path, loopback_url)`).
     /// When `Some`, `mcp` execs the bridge instead of standalone `faculties mcp`.
     pub hosted_mcp: Option<(&'a str, &'a str, &'a str)>,
+    /// Additional named hosted MCP connections (`(server_name, credential_path)`)
+    /// dispatched by `script mcp <server_name>` via a static `case` table.
+    pub hosted_mcp_extra: &'a [(&'a str, &'a str)],
 }
 
 /// The unit's script. Run without arguments it is the zooid: the agent on
@@ -1310,13 +1313,40 @@ pub fn unit_script(facts: &ScriptFacts<'_>) -> String {
         q(facts.log)
     ));
     match facts.hosted_mcp {
-        Some((program, credential, url)) => script.push_str(&format!(
-            "if [ \"${{1:-}}\" = mcp ]; then exec {} mcp-stdio --credential {} --url {} 2>> {}; fi\n",
-            q(program),
-            q(credential),
-            q(url),
-            q(facts.log)
-        )),
+        Some((program, credential, url)) if facts.hosted_mcp_extra.is_empty() => {
+            script.push_str(&format!(
+                "if [ \"${{1:-}}\" = mcp ]; then exec {} mcp-stdio --credential {} --url {} 2>> {}; fi\n",
+                q(program),
+                q(credential),
+                q(url),
+                q(facts.log)
+            ))
+        }
+        Some((program, credential, url)) => {
+            script.push_str("if [ \"${1:-}\" = mcp ]; then\n  case \"${2:-}\" in\n");
+            script.push_str(&format!(
+                "    \"\") exec {} mcp-stdio --credential {} --url {} 2>> {} ;;\n",
+                q(program),
+                q(credential),
+                q(url),
+                q(facts.log)
+            ));
+            for (server, extra_cred) in facts.hosted_mcp_extra {
+                script.push_str(&format!(
+                    "    {}) exec {} mcp-stdio --credential {} --url {} 2>> {} ;;\n",
+                    q(server),
+                    q(program),
+                    q(extra_cred),
+                    q(url),
+                    q(facts.log)
+                ));
+            }
+            script.push_str(
+                "    *) echo \"zooid: unknown hosted mcp server ${2:-}\" >&2; exit 2 ;;\n\
+                 \x20 esac\n\
+                 fi\n",
+            );
+        }
         None => script.push_str(&format!(
             "if [ \"${{1:-}}\" = mcp ]; then exec {} mcp 2>> {}; fi\n",
             q(facts.faculties),
@@ -1997,6 +2027,7 @@ mod tests {
             parent_input: false,
             prompt_arg: None,
             hosted_mcp: None,
+            hosted_mcp_extra: &[],
         });
         assert!(script.contains("set -a; . /c/colony.env || exit 78; set +a\n"));
         assert!(script.contains("PERSONA=lusab-babad"));
@@ -2088,6 +2119,7 @@ mod tests {
             parent_input: false,
             prompt_arg: None,
             hosted_mcp: None,
+            hosted_mcp_extra: &[],
         });
         let script = dir.path().join("n.sh");
         std::fs::write(&script, script_text).unwrap();
@@ -2147,6 +2179,7 @@ mod tests {
             parent_input: false,
             prompt_arg: None,
             hosted_mcp: None,
+            hosted_mcp_extra: &[],
         });
         assert!(script.contains("exec codex exec - < /s/n.prompt\n"));
         assert!(!script.contains(". /"));
@@ -2192,6 +2225,7 @@ mod tests {
                 "/tmp/cred",
                 "http://127.0.0.1:41773/",
             )),
+            hosted_mcp_extra: &[],
         });
         assert!(
             script.contains(
