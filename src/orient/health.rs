@@ -2642,6 +2642,7 @@ fn render_health(
             continue;
         }
         let mut conditions = BTreeSet::new();
+        let mut resolved_conditions = std::collections::HashSet::new();
         let mut collection_summaries: BTreeMap<(Option<String>, String), CollectionSyncSummary> =
             BTreeMap::new();
         for (condition, component, state) in find!(
@@ -2653,6 +2654,9 @@ fn render_health(
                   attrs::state: ?state },
             ])
         ) {
+            if detail == Detail::Full {
+                resolved_conditions.insert(condition);
+            }
             let Some(component_name) = component_name(component) else {
                 continue;
             };
@@ -2758,10 +2762,25 @@ fn render_health(
             }
         }
         if detail == Detail::Full {
+            let mut linked = std::collections::HashSet::new();
+            let mut unresolved_conditions = 0usize;
+            for condition in find!(
+                condition: Id,
+                pattern!(facts, [{ report @ attrs::condition: ?condition }])
+            ) {
+                if linked.insert(condition) && !resolved_conditions.contains(&condition) {
+                    unresolved_conditions += 1;
+                }
+            }
             for ((workspace, peer_scope), summary) in collection_summaries {
                 if let Some(line) = summary.format_line(workspace.as_deref(), &peer_scope) {
                     conditions.insert(line);
                 }
+            }
+            if unresolved_conditions > 0 {
+                conditions.insert(format!(
+                    "{unresolved_conditions} referenced condition(s) missing from local view (partial history)"
+                ));
             }
         }
         if conditions.is_empty() {
@@ -6072,6 +6091,60 @@ mod tests {
         assert_eq!(selected.attention.ids().collect::<Vec<_>>(), vec![*issue]);
         assert!(selected.text.contains("DHT publication: stalled"));
         assert!(selected.text.contains("do not prove blob availability"));
+    }
+
+    #[test]
+    fn later_only_delta_heartbeat_keeps_observer_visible_and_flags_partial_conditions() {
+        let mut f = Fixture::new();
+        let mut recorder = Recorder::new(f.signer.verifying_key());
+        let first = recorder
+            .record(at(0.0), [store_condition(State::Stalled, true)])
+            .unwrap();
+        recorder.confirm_published();
+        let second = recorder
+            .record(at(60.0), [store_condition(State::Stalled, true)])
+            .unwrap();
+
+        // Deliver ONLY the later delta heartbeat before the earlier episode
+        // facts arrive (out-of-order partial sync).
+        f.publish(second);
+        let partial_full = f.observe_at(at(65.0)).report();
+        let partial_attention = f.observe_at(at(65.0)).attention();
+        assert!(
+            partial_full.text.contains("fresh"),
+            "observer must remain visible and fresh on a later-only delta report: {}",
+            partial_full.text
+        );
+        assert!(
+            partial_full
+                .text
+                .contains("1 referenced condition(s) missing from local view (partial history)"),
+            "missing condition body must be flagged honestly instead of silent scope omission: {}",
+            partial_full.text
+        );
+        assert!(
+            !partial_full
+                .text
+                .contains("scope not observed in this report"),
+            "partial report with linked conditions must not say scope not observed: {}",
+            partial_full.text
+        );
+        assert!(
+            partial_attention.attention.ids().next().is_none(),
+            "missing condition bodies must not fabricate a recovery alert"
+        );
+
+        // Once the earlier commit carrying the episode body arrives, the union
+        // resolves the condition and surfaces the alert normally.
+        f.publish(first);
+        let complete = f.observe_at(at(65.0)).report();
+        assert!(
+            complete.text.contains("serving snapshot: stalled"),
+            "expected resolved stalled condition after union: {}",
+            complete.text
+        );
+        assert!(!complete.text.contains("missing from local view"));
+        assert_eq!(complete.attention.ids().count(), 1);
     }
 
     #[test]
