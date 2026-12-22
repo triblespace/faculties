@@ -34,6 +34,7 @@ use triblespace::prelude::*;
 
 use crate::relations::Relations;
 use crate::schemas::archive::archive as author;
+use crate::schemas::message::DEFAULT_SCOPE_ID as MESSAGE;
 use crate::schemas::rules::{
     rules, DEFAULT_SCOPE_ID as RULES, ENVIRONMENT_ANCHOR, KIND_SCHEDULE, KIND_SCHEDULE_ANCHOR,
     SCHEDULE_REVISION, TAG_SCHEDULE_DISABLED,
@@ -41,8 +42,9 @@ use crate::schemas::rules::{
 use crate::schemas::spawn::{
     spawn as placement, DEFAULT_SCOPE_ID as SPAWN, KIND_OCCURRENCE, KIND_SPAWN, TAG_SCHEDULED,
 };
-use crate::spawn::declaration::{declared_view, DeclareWish, PlaceWish, SpawnRequest};
-use crate::spawn::{HostKey, LaunchWish, OccurrenceWish, Place, Provider, Spawn, TextHandle};
+use crate::spawn::declaration::declared_view;
+use crate::spawn::demand::DemandOptions;
+use crate::spawn::{HostKey, LaunchWish, Place, Provider, Spawn, TextHandle};
 use crate::storage::{AcquiringReader, Storage};
 
 const NS_PER_SEC: i128 = 1_000_000_000;
@@ -822,9 +824,11 @@ fn routes_ready_for_list(storage: &Storage) -> bool {
 }
 
 fn routes_ready_for_observer(storage: &Storage) -> bool {
-    storage
-        .collection_routes()
-        .is_none_or(|routes| routes.contains_key(&RULES) && routes.contains_key(&SPAWN))
+    storage.collection_routes().is_none_or(|routes| {
+        routes.contains_key(&RULES)
+            && routes.contains_key(&SPAWN)
+            && routes.contains_key(&MESSAGE)
+    })
 }
 
 fn slot_submitted_in(spawn_facts: &TribleSet, zooid: Id, slot: &str) -> bool {
@@ -836,6 +840,36 @@ fn slot_submitted_in(spawn_facts: &TribleSet, zooid: Id, slot: &str) -> bool {
     }]))
 }
 
+/// True once `slot` has been satisfied either by a legacy direct occurrence or
+/// by an applied Message-first `spawn::demand` conclusion (`?due` keyed on
+/// `(due_schedule, due_slot)`). Checking the applied `demand_event` on `SPAWN`
+/// means an interrupted handoff after committing the Message (before committing
+/// `SPAWN`) still retries and completes placement without sending a duplicate
+/// Message, while an already-applied date never re-fires even if the schedule's
+/// deadline is edited on the same date.
+fn due_satisfied_in(
+    rules_facts: &TribleSet,
+    spawn_facts: &TribleSet,
+    anchor: Id,
+    zooid: Id,
+    slot: &str,
+) -> bool {
+    if slot_submitted_in(spawn_facts, zooid, slot) {
+        return true;
+    }
+    let slot_h = crate::spawn::text_handle(slot);
+    find!(due: Id, pattern!(rules_facts, [{ ?due @
+        rules::due_schedule: anchor,
+        rules::due_slot: slot_h,
+    }]))
+    .any(|due_id| {
+        exists!(pattern!(spawn_facts, [{ _?decl @
+            placement::zooid: zooid,
+            placement::demand_event: due_id,
+        }]))
+    })
+}
+
 /// List every active schedule on this host with its next due slot. Pure read-only.
 pub fn list(storage: &Storage, now: Epoch) -> Result<Vec<ScheduleStatus>> {
     if !routes_ready_for_list(storage) {
@@ -844,10 +878,10 @@ pub fn list(storage: &Storage, now: Epoch) -> Result<Vec<ScheduleStatus>> {
     let has_spawn = storage
         .collection_routes()
         .is_none_or(|routes| routes.contains_key(&SPAWN));
-    let (schedules, spawn_facts) = storage.with_authored(|writer, runtime| {
+    let (schedules, rules_facts, spawn_facts) = storage.with_authored(|writer, runtime| {
         let node = writer.key().id();
         let Some(place) = node.place() else {
-            return Ok((vec![], TribleSet::new()));
+            return Ok((vec![], TribleSet::new(), TribleSet::new()));
         };
         let host: HostKey = place.to_inline();
         let rules_root = storage.open_collection_read_as(writer.store(), RULES, &node, runtime)?;
@@ -863,7 +897,7 @@ pub fn list(storage: &Storage, now: Epoch) -> Result<Vec<ScheduleStatus>> {
             Some(root) => reader.collection_acquiring(root)?.view::<TribleSet>()?,
             None => TribleSet::new(),
         };
-        Ok((active, spawn_facts))
+        Ok((active, facts, spawn_facts))
     })?;
     let mut out = Vec::with_capacity(schedules.len());
     for (_, cfg, installed_at) in schedules {
@@ -872,7 +906,8 @@ pub fn list(storage: &Storage, now: Epoch) -> Result<Vec<ScheduleStatus>> {
             .latest_due_at_or_before(&cfg.key, installed_at, now)?;
         let (latest_due_slot, latest_due_submitted) = match latest_due {
             Some(due) => {
-                let submitted = slot_submitted_in(&spawn_facts, cfg.zooid, &due.slot);
+                let submitted =
+                    due_satisfied_in(&rules_facts, &spawn_facts, cfg.anchor, cfg.zooid, &due.slot);
                 (Some(due.slot), submitted)
             }
             None => (None, false),
@@ -932,13 +967,14 @@ fn find_observation(
     .next()
 }
 
-fn has_conclusion(facts: &TribleSet, anchor: Id, slot: &str, observation: Id) -> bool {
+fn find_conclusion(facts: &TribleSet, anchor: Id, slot: &str, observation: Id) -> Option<Id> {
     let slot_h = crate::spawn::text_handle(slot);
-    exists!(pattern!(facts, [{ _?due @
+    find!(due: Id, pattern!(facts, [{ ?due @
         rules::due_schedule: anchor,
         rules::due_slot: slot_h,
         rules::due_in: observation,
     }]))
+    .next()
 }
 
 fn can_place_on_host(
@@ -1090,21 +1126,24 @@ impl Observer {
         };
 
         let mut sensed = Fragment::empty();
-        let mut to_submit: Vec<(Id, StoredConfig, Epoch, ScheduleSlot)> = Vec::new();
+        let mut to_submit: Vec<(Id, StoredConfig, Epoch, ScheduleSlot, Id)> = Vec::new();
         let mut recheck_at: Option<i128> = None;
 
         for (config_id, cfg, installed_at) in active {
             let latest_due = cfg
                 .cadence
                 .latest_due_at_or_before(&cfg.key, installed_at, now)?;
-            let unsubmitted_due =
-                latest_due.filter(|due| !slot_submitted_in(&spawn_facts, cfg.zooid, &due.slot));
+            let unsubmitted_due = latest_due.filter(|due| {
+                !due_satisfied_in(&rules_facts, &spawn_facts, cfg.anchor, cfg.zooid, &due.slot)
+            });
             if let Some(due) = unsubmitted_due {
                 if let Some(obs_id) = find_observation(&rules_facts, config_id, cfg.anchor, &due) {
-                    if has_conclusion(&rules_facts, cfg.anchor, &due.slot, obs_id)
-                        && now_ns >= due.due_at_ns
+                    if let Some(due_id) =
+                        find_conclusion(&rules_facts, cfg.anchor, &due.slot, obs_id)
                     {
-                        to_submit.push((config_id, cfg, installed_at, due));
+                        if now_ns >= due.due_at_ns {
+                            to_submit.push((config_id, cfg, installed_at, due, due_id));
+                        }
                     }
                 } else {
                     sensed += observation_fragment(config_id, cfg.anchor, &due);
@@ -1132,7 +1171,7 @@ impl Observer {
         }
 
         let mut next_sensed = Fragment::empty();
-        for (config_id, cfg, installed_at, due) in to_submit {
+        for (config_id, cfg, installed_at, due, due_id) in to_submit {
             // Revalidate current RULES head and SPAWN placement before acting.
             let still_eligible = storage.with_authored(|writer, runtime| {
                 let node = writer.key().id();
@@ -1151,7 +1190,7 @@ impl Observer {
                     return Ok(false);
                 }
                 let cur_spawn: TribleSet = reader.collection_acquiring(spawn_root)?.view()?;
-                if slot_submitted_in(&cur_spawn, cfg.zooid, &due.slot) {
+                if due_satisfied_in(&cur_rules, &cur_spawn, cfg.anchor, cfg.zooid, &due.slot) {
                     return Ok(false);
                 }
                 can_place_on_host(&cur_spawn, &reader, cfg.zooid, host)
@@ -1164,29 +1203,32 @@ impl Observer {
                 .reason
                 .clone()
                 .or_else(|| Some(format!("Scheduled occurrence {}", due.slot)));
-            let request = SpawnRequest {
-                brief,
-                name: cfg.name.clone(),
-                place: PlaceWish::Here,
-                declare: DeclareWish {
-                    launch: LaunchWish {
-                        provider: Some(cfg.provider),
-                        effort: cfg.effort.clone(),
-                        relative_workdir: cfg.relative_workdir.clone(),
-                        scheduled: cfg.scheduled,
-                        addressed_only: false,
-                    },
-                    reason: reason.clone(),
-                    ..Default::default()
-                },
-                spawner: format!("{:x}", cfg.spawner),
-                occurrence: Some(OccurrenceWish {
-                    slot: due.slot.clone(),
-                    workdir: None,
-                    reason,
-                }),
+            let body = match cfg.reason.as_deref() {
+                Some(why) => format!(
+                    "Scheduled run {} ({}): {why} [event {:x}]",
+                    cfg.key, due.slot, due_id
+                ),
+                None => format!("Scheduled run {} ({}). [event {:x}]", cfg.key, due.slot, due_id),
             };
-            spawn.spawn(&request)?;
+            spawn.demand_with(&DemandOptions {
+                zooid: Some(cfg.zooid),
+                name: cfg.name.as_deref(),
+                brief: brief.as_deref(),
+                author: cfg.spawner,
+                host,
+                event: due_id,
+                body: &body,
+                now: crate::clock::point_now()?,
+                previous_policy: &[],
+                launch: LaunchWish {
+                    provider: Some(cfg.provider),
+                    effort: cfg.effort.clone(),
+                    relative_workdir: cfg.relative_workdir.clone(),
+                    scheduled: cfg.scheduled,
+                    addressed_only: false,
+                },
+                reason: reason.as_deref(),
+            })?;
             wrote = true;
 
             // Immediately arm the next upcoming slot so CollectionDriver sets next_deadline().
@@ -1224,12 +1266,47 @@ mod tests {
     use super::*;
     use crate::relations::ProfileInput;
     use crate::rules::settle;
-    use crate::spawn::declaration::{DespawnRequest, PlaceWish, SpawnRequest};
-    use crate::spawn::{LaunchConfig, LaunchWish};
+    use crate::schemas::message::KIND_MESSAGE_ID;
+    use crate::schemas::spawn::KIND_RUN;
+    use crate::spawn::declaration::{
+        interrupt_next_demand, DeclareWish, DespawnRequest, PlaceWish, SpawnRequest,
+    };
+    use crate::spawn::LaunchConfig;
     use chrono::TimeZone;
     use triblespace::core::reactive::analysis::{analyze as analyze_rules, TerminationVerdict};
     use triblespace::core::reactive::driver::{Bounds, CollectionDriver};
     use triblespace::core::repo::pile::Pile;
+
+    fn publish_spawn_facts(storage: &Storage, fragment: Fragment) {
+        storage
+            .with_authored(|writer, runtime| {
+                let node = writer.key().id();
+                let root =
+                    storage.open_collection_write_as(writer.store(), SPAWN, &node, runtime)?;
+                writer.commit(root, fragment)?;
+                writer.store().flush()?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn demand_messages(storage: &Storage, zooid: Id) -> Vec<Id> {
+        storage
+            .with_authored(|writer, runtime| {
+                let node = writer.key().id();
+                let root =
+                    storage.open_collection_read_as(writer.store(), MESSAGE, &node, runtime)?;
+                let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
+                let facts: TribleSet = reader.collection_acquiring(root)?.view()?;
+                Ok(find!(id: Id, pattern!(&facts, [{ ?id @
+                    metadata::tag: KIND_MESSAGE_ID,
+                    placement::zooid: zooid,
+                    placement::demand_event: _?ev,
+                }]))
+                .collect())
+            })
+            .unwrap()
+    }
 
     fn fixture() -> (tempfile::TempDir, Storage, Spawn, HostKey, String) {
         let dir = tempfile::tempdir().unwrap();
@@ -1397,15 +1474,14 @@ mod tests {
         observer.observe(&spawn, host, before).unwrap();
         assert!(spawn.occurrences(zooid).unwrap().is_empty());
 
-        // At exact due_at: driver concludes @schedule, observer places with provider: auto + submits slot!
+        // At exact due_at: driver concludes @schedule, observer sends ONE dated
+        // Message and places the zooid on host in one atomic SPAWN commit!
         let (firings, commits, _) = run_driver_at(&storage, first_due);
         assert_eq!(firings, 1);
         assert_eq!(commits, 1);
         observer.observe(&spawn, host, first_due).unwrap();
 
-        let occs = spawn.occurrences(zooid).unwrap();
-        assert_eq!(occs.len(), 1);
-        assert_eq!(occs[0].slot, vec![first_slot.clone()]);
+        assert_eq!(demand_messages(&storage, zooid).len(), 1);
         let placed = spawn.placed(host).unwrap();
         let here = placed.here().find(|p| p.zooid == zooid).unwrap();
         assert_eq!(here.launch.provider, Some(Provider::Auto));
@@ -1415,11 +1491,17 @@ mod tests {
             Some("scratch/periodic")
         );
         assert!(!here.launch.scheduled);
-        assert_eq!(here.pending, Some(occs[0].id));
+        // Non-scheduled wake from birth needs no separate occurrence: placement
+        // starts the first context directly from the declaration.
+        assert_eq!(here.pending, None);
+        assert!(spawn.occurrences(zooid).unwrap().is_empty());
+        let listed_after_1 = list(&storage, first_due).unwrap();
+        assert_eq!(listed_after_1[0].latest_due_slot, Some(first_slot.clone()));
+        assert!(listed_after_1[0].latest_due_submitted);
 
-        // Repeated observe at the same instant submits no duplicate occurrence and already armed slot 2.
+        // Repeated observe at the same instant sends no duplicate message and already armed slot 2.
         observer.observe(&spawn, host, first_due).unwrap();
-        assert_eq!(spawn.occurrences(zooid).unwrap().len(), 1);
+        assert_eq!(demand_messages(&storage, zooid).len(), 1);
         let second_due = Epoch::from_tai_duration(HifiDuration::from_total_nanoseconds(
             nanos(first_due) + 60 * NS_PER_SEC,
         ));
@@ -1429,7 +1511,8 @@ mod tests {
         assert_eq!(commits_mid, 0);
         assert_eq!(next_deadline, Some(nanos(second_due)));
 
-        // Even if the zooid despawns cleanly (Place::Rest), slot 2 re-places it on host and submits slot 2!
+        // Even if the zooid despawns cleanly (Place::Rest), slot 2 sends a fresh
+        // dated message and re-places it on host in one atomic SPAWN commit!
         spawn
             .despawn(&DespawnRequest {
                 name: here.name.clone(),
@@ -1443,11 +1526,11 @@ mod tests {
         let (_, commits2, _) = run_driver_at(&storage, second_due);
         assert_eq!(commits2, 1);
         observer.observe(&spawn, host, second_due).unwrap();
-        let occs2 = spawn.occurrences(zooid).unwrap();
-        assert_eq!(occs2.len(), 2);
+        assert_eq!(demand_messages(&storage, zooid).len(), 2);
         let placed2 = spawn.placed(host).unwrap();
         let here2 = placed2.here().find(|p| p.zooid == zooid).unwrap();
-        assert_eq!(here2.pending, Some(occs2[1].id));
+        assert_eq!(here2.pending, None);
+        assert_ne!(here2.declaration, here.declaration);
     }
 
     #[test]
@@ -1484,9 +1567,9 @@ mod tests {
         assert_eq!(firings, 1);
         assert_eq!(commits, 1);
         observer.observe(&spawn, host, five_later).unwrap();
-        // Exactly ONE catch-up occurrence submitted (the 5th slot), never 5 backfilled ones!
-        let occs = spawn.occurrences(zooid).unwrap();
-        assert_eq!(occs.len(), 1);
+        // Exactly ONE catch-up demand message + placement (the 5th slot), never 5 backfilled ones!
+        assert_eq!(demand_messages(&storage, zooid).len(), 1);
+        assert!(spawn.placed(host).unwrap().here().any(|p| p.zooid == zooid));
 
         // Disable stops any further slot firing.
         assert!(disable(&storage, host, "catchup").unwrap());
@@ -1499,7 +1582,269 @@ mod tests {
         observer.observe(&spawn, host, ten_later).unwrap();
         let _ = run_driver_at(&storage, ten_later);
         observer.observe(&spawn, host, ten_later).unwrap();
-        assert_eq!(spawn.occurrences(zooid).unwrap().len(), 1);
+        assert_eq!(demand_messages(&storage, zooid).len(), 1);
+    }
+
+    #[test]
+    fn interrupted_handoff_within_one_date_reuses_message_and_completes_placement() {
+        let (_dir, storage, spawn, host, spawner) = fixture();
+        let brief = "Interrupted schedule handoff test brief.";
+        install(
+            &storage,
+            &ScheduleSpec {
+                key: "nightly-care".into(),
+                cadence: Cadence::Every { seconds: 60 },
+                host,
+                spawner,
+                name: None,
+                brief: Some(brief.into()),
+                provider: Provider::Auto,
+                effort: None,
+                relative_workdir: None,
+                scheduled: false,
+                reason: Some("nightly check".into()),
+            },
+        )
+        .unwrap();
+        let st = list(&storage, crate::clock::now().unwrap()).unwrap();
+        let zooid = st[0].zooid;
+        let first_due = st[0].next_due_at;
+
+        let mut observer = Observer::default();
+        observer.observe(&spawn, host, first_due).unwrap();
+        let (firings, commits, _) = run_driver_at(&storage, first_due);
+        assert_eq!((firings, commits), (1, 1));
+
+        // Inject crash right after committing the Message and BEFORE committing SPAWN.
+        interrupt_next_demand();
+        let err = observer.observe(&spawn, host, first_due).unwrap_err();
+        assert!(format!("{err:#}").contains("interrupted after demand message"));
+        // Message exists, SPAWN has no bare declaration, and slot is not yet satisfied.
+        assert_eq!(demand_messages(&storage, zooid).len(), 1);
+        assert!(spawn.placed(host).unwrap().here().all(|p| p.zooid != zooid));
+        assert!(!list(&storage, first_due).unwrap()[0].latest_due_submitted);
+
+        // Fresh observer retries at the same instant: reuses the exact same Message
+        // (no duplicate!) and completes the atomic SPAWN placement.
+        let mut retry_observer = Observer::default();
+        retry_observer.observe(&spawn, host, first_due).unwrap();
+        assert_eq!(demand_messages(&storage, zooid).len(), 1);
+        assert!(spawn.placed(host).unwrap().here().any(|p| p.zooid == zooid));
+        assert!(list(&storage, first_due).unwrap()[0].latest_due_submitted);
+    }
+
+    #[test]
+    fn same_date_deadline_edit_dedups_message_while_next_date_fires() {
+        let (_dir, storage, spawn, host, spawner) = fixture();
+        let brief = "Same-date deadline edit dedup brief.";
+        // Install a daily schedule and fire its first due date (say 2026-12-23 07:30 UTC).
+        install(
+            &storage,
+            &ScheduleSpec {
+                key: "digest".into(),
+                cadence: "daily 07:30 UTC".parse().unwrap(),
+                host,
+                spawner: spawner.clone(),
+                name: None,
+                brief: Some(brief.into()),
+                provider: Provider::Auto,
+                effort: None,
+                relative_workdir: None,
+                scheduled: false,
+                reason: Some("morning digest".into()),
+            },
+        )
+        .unwrap();
+        let st = list(&storage, crate::clock::now().unwrap()).unwrap();
+        let zooid = st[0].zooid;
+        let day1_due = st[0].next_due_at;
+        let day1_slot = st[0].next_slot.clone();
+
+        let mut observer = Observer::default();
+        observer.observe(&spawn, host, day1_due).unwrap();
+        let (firings, commits, _) = run_driver_at(&storage, day1_due);
+        assert_eq!((firings, commits), (1, 1));
+        observer.observe(&spawn, host, day1_due).unwrap();
+        assert_eq!(demand_messages(&storage, zooid).len(), 1);
+
+        // Edit the same schedule's daily deadline on the SAME date (07:30 -> 07:45 UTC).
+        // The slot name (`digest/YYYY-MM-DD`) and its `?due` conclusion ID stay identical!
+        install(
+            &storage,
+            &ScheduleSpec {
+                key: "digest".into(),
+                cadence: "daily 07:45 UTC".parse().unwrap(),
+                host,
+                spawner,
+                name: None,
+                brief: Some(brief.into()),
+                provider: Provider::Auto,
+                effort: None,
+                relative_workdir: None,
+                scheduled: false,
+                reason: Some("edited morning digest".into()),
+            },
+        )
+        .unwrap();
+        let day1_edited = Epoch::from_tai_duration(HifiDuration::from_total_nanoseconds(
+            nanos(day1_due) + 20 * 60 * NS_PER_SEC,
+        ));
+        observer.observe(&spawn, host, day1_edited).unwrap();
+        let _ = run_driver_at(&storage, day1_edited);
+        observer.observe(&spawn, host, day1_edited).unwrap();
+        // Same date must NOT send a second message!
+        assert_eq!(demand_messages(&storage, zooid).len(), 1);
+        let listed_day1 = list(&storage, day1_edited).unwrap();
+        assert_eq!(listed_day1[0].latest_due_slot, Some(day1_slot.clone()));
+        assert!(listed_day1[0].latest_due_submitted);
+
+        // Tomorrow's date (`+24h`) gets a distinct `?due` ID and DOES send a fresh message!
+        let day2_due = Epoch::from_tai_duration(HifiDuration::from_total_nanoseconds(
+            nanos(day1_due) + 24 * 3600 * NS_PER_SEC + 20 * 60 * NS_PER_SEC,
+        ));
+        observer.observe(&spawn, host, day2_due).unwrap();
+        let (_, commits2, _) = run_driver_at(&storage, day2_due);
+        assert_eq!(commits2, 1);
+        observer.observe(&spawn, host, day2_due).unwrap();
+        assert_eq!(demand_messages(&storage, zooid).len(), 2);
+        let listed_day2 = list(&storage, day2_due).unwrap();
+        assert_ne!(listed_day2[0].latest_due_slot, Some(day1_slot));
+        assert!(listed_day2[0].latest_due_submitted);
+    }
+
+    #[test]
+    fn quick_morning_digest_completing_before_next_date_wakes_again_without_despawn() {
+        let (_dir, storage, spawn, host, spawner) = fixture();
+        let brief = "Quick morning digest test brief.";
+        install(
+            &storage,
+            &ScheduleSpec {
+                key: "quick-digest".into(),
+                cadence: Cadence::Every { seconds: 60 },
+                host,
+                spawner,
+                name: None,
+                brief: Some(brief.into()),
+                provider: Provider::Auto,
+                effort: None,
+                relative_workdir: None,
+                scheduled: false,
+                reason: Some("quick digest".into()),
+            },
+        )
+        .unwrap();
+        let st = list(&storage, crate::clock::now().unwrap()).unwrap();
+        let zooid = st[0].zooid;
+        let first_due = st[0].next_due_at;
+
+        let mut observer = Observer::default();
+        observer.observe(&spawn, host, first_due).unwrap();
+        let _ = run_driver_at(&storage, first_due);
+        observer.observe(&spawn, host, first_due).unwrap();
+        assert_eq!(demand_messages(&storage, zooid).len(), 1);
+        let decl1 = spawn
+            .placed(host)
+            .unwrap()
+            .here()
+            .find(|p| p.zooid == zooid)
+            .unwrap()
+            .declaration;
+
+        // Simulate Day 1 completing quickly (finished run realising `decl1`),
+        // leaving the declaration standing on `host` without despawning to Rest.
+        let run1 = *genid();
+        let t = crate::clock::point_now().unwrap();
+        let run_frag = entity! { ExclusiveId::force_ref(&run1) @
+            metadata::tag: KIND_RUN,
+            placement::of: zooid,
+            placement::realises: decl1,
+            placement::host: host,
+            metadata::started_at: t,
+            metadata::finished_at: t,
+        };
+        publish_spawn_facts(&storage, run_frag);
+
+        // Next due instant arrives: since no active listener is running and `decl1`
+        // was already realised, demand sends a 2nd Message AND submits one atomic
+        // occurrence under `decl1` so placement wakes a fresh run!
+        let second_due = Epoch::from_tai_duration(HifiDuration::from_total_nanoseconds(
+            nanos(first_due) + 60 * NS_PER_SEC,
+        ));
+        let (_, commits2, _) = run_driver_at(&storage, second_due);
+        assert_eq!(commits2, 1);
+        observer.observe(&spawn, host, second_due).unwrap();
+        assert_eq!(demand_messages(&storage, zooid).len(), 2);
+        let occs = spawn.occurrences(zooid).unwrap();
+        assert_eq!(occs.len(), 1);
+        let placed2 = spawn.placed(host).unwrap();
+        let here2 = placed2.here().find(|p| p.zooid == zooid).unwrap();
+        assert_eq!(here2.declaration, decl1);
+        assert_eq!(here2.pending, Some(occs[0].id));
+    }
+
+    #[test]
+    fn active_standing_listener_receives_dated_message_with_no_competing_start() {
+        let (_dir, storage, spawn, host, spawner) = fixture();
+        let brief = "Standing listener schedule brief.";
+        install(
+            &storage,
+            &ScheduleSpec {
+                key: "standing-check".into(),
+                cadence: Cadence::Every { seconds: 60 },
+                host,
+                spawner,
+                name: None,
+                brief: Some(brief.into()),
+                provider: Provider::Auto,
+                effort: None,
+                relative_workdir: None,
+                scheduled: false,
+                reason: Some("standing check".into()),
+            },
+        )
+        .unwrap();
+        let st = list(&storage, crate::clock::now().unwrap()).unwrap();
+        let zooid = st[0].zooid;
+        let first_due = st[0].next_due_at;
+
+        let mut observer = Observer::default();
+        observer.observe(&spawn, host, first_due).unwrap();
+        let _ = run_driver_at(&storage, first_due);
+        observer.observe(&spawn, host, first_due).unwrap();
+        let decl1 = spawn
+            .placed(host)
+            .unwrap()
+            .here()
+            .find(|p| p.zooid == zooid)
+            .unwrap()
+            .declaration;
+
+        // Simulate an ACTIVE (unfinished) standing run realising `decl1`.
+        let active_run = *genid();
+        let t = crate::clock::point_now().unwrap();
+        let run_frag = entity! { ExclusiveId::force_ref(&active_run) @
+            metadata::tag: KIND_RUN,
+            placement::of: zooid,
+            placement::realises: decl1,
+            placement::host: host,
+            metadata::started_at: t,
+        };
+        publish_spawn_facts(&storage, run_frag);
+
+        // Next due instant arrives: delivers the 2nd dated Message and marks the
+        // demand event on `decl1` WITHOUT submitting any competing occurrence!
+        let second_due = Epoch::from_tai_duration(HifiDuration::from_total_nanoseconds(
+            nanos(first_due) + 60 * NS_PER_SEC,
+        ));
+        let (_, commits2, _) = run_driver_at(&storage, second_due);
+        assert_eq!(commits2, 1);
+        observer.observe(&spawn, host, second_due).unwrap();
+        assert_eq!(demand_messages(&storage, zooid).len(), 2);
+        assert!(spawn.occurrences(zooid).unwrap().is_empty());
+        let placed2 = spawn.placed(host).unwrap();
+        let here2 = placed2.here().find(|p| p.zooid == zooid).unwrap();
+        assert_eq!(here2.declaration, decl1);
+        assert_eq!(here2.pending, None);
     }
 
     #[test]

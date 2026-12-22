@@ -2,7 +2,7 @@
 //! durable input. Its observed placement is the precondition for retrying
 //! the second collection publication after an interrupted write.
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use triblespace::core::metadata;
 use triblespace::core::repo::StorageFlush;
 use triblespace::prelude::*;
@@ -18,6 +18,27 @@ use crate::schemas::{
     spawn::{spawn as attrs, DEFAULT_SCOPE_ID as SPAWN, KIND_RUN},
 };
 
+/// Parameters for one idempotent Message-first demand (`Spawn::demand_with`).
+pub(crate) struct DemandOptions<'a> {
+    /// Pre-resolved zooid identity (required when targeting an existing named
+    /// zooid without a brief; otherwise derived from `brief`).
+    pub zooid: Option<Id>,
+    /// Explicit zooid or persona name, if any.
+    pub name: Option<&'a str>,
+    /// Brief text for a brief-named or newly declared zooid.
+    pub brief: Option<&'a str>,
+    pub author: Id,
+    pub host: HostKey,
+    pub event: Id,
+    pub body: &'a str,
+    pub now: IntervalValue,
+    pub previous_policy: &'a [Id],
+    /// Launch wish applied when creating a fresh declaration (birth or waking
+    /// from `Place::Rest`, or replacing a legacy scheduled policy).
+    pub launch: LaunchWish,
+    pub reason: Option<&'a str>,
+}
+
 impl Spawn {
     pub(crate) fn demand(
         &self,
@@ -29,13 +50,68 @@ impl Spawn {
         now: IntervalValue,
         previous_policy: &[Id],
     ) -> Result<()> {
-        let (mut naming_facts, zooid, handle) = super::spawn_core(brief)?;
-        let naming = self.naming(zooid, handle, author, None)?;
-        let _lock = self.zooid_lock(&naming.name)?;
-        let naming = self.naming(zooid, handle, author, None)?;
-        if naming.fresh {
-            naming_facts += super::name_fragment(zooid, &naming.name, naming.origin);
-        }
+        self.demand_with(&DemandOptions {
+            zooid: None,
+            name: None,
+            brief: Some(brief),
+            author,
+            host,
+            event,
+            body,
+            now,
+            previous_policy,
+            launch: LaunchWish {
+                scheduled: false,
+                addressed_only: true,
+                provider: Some(super::Provider::Auto),
+                effort: None,
+                relative_workdir: None,
+            },
+            reason: None,
+        })
+    }
+
+    pub(crate) fn demand_with(&self, opts: &DemandOptions<'_>) -> Result<()> {
+        let author = opts.author;
+        let host = opts.host;
+        let event = opts.event;
+        let body = opts.body;
+        let now = opts.now;
+        let previous_policy = opts.previous_policy;
+
+        let (naming_facts, zooid, target_name, _lock) = match opts.brief {
+            Some(brief) => {
+                let (mut core_facts, brief_zooid, handle) = super::spawn_core(brief)?;
+                let zooid = opts.zooid.unwrap_or(brief_zooid);
+                if zooid == brief_zooid {
+                    let naming = self.naming(zooid, handle, author, opts.name)?;
+                    let lock = self.zooid_lock(&naming.name)?;
+                    let naming = self.naming(zooid, handle, author, opts.name)?;
+                    if naming.fresh {
+                        core_facts += super::name_fragment(zooid, &naming.name, naming.origin);
+                    }
+                    (core_facts, zooid, naming.name, lock)
+                } else {
+                    let target_name = opts
+                        .name
+                        .context("existing zooid demand requires its name")?
+                        .to_owned();
+                    let lock = self.zooid_lock(&target_name)?;
+                    (Fragment::empty(), zooid, target_name, lock)
+                }
+            }
+            None => {
+                let zooid = opts
+                    .zooid
+                    .context("demand requires either brief or existing zooid id")?;
+                let target_name = opts
+                    .name
+                    .context("existing zooid demand requires its name")?
+                    .to_owned();
+                let lock = self.zooid_lock(&target_name)?;
+                (Fragment::empty(), zooid, target_name, lock)
+            }
+        };
         let storage = self.storage();
         // Check both publication routes before creating anyone's inbox.
         storage.with_authored(|writer, runtime| {
@@ -69,13 +145,13 @@ impl Spawn {
         }
         let relations = Relations::with_storage(storage.clone());
         self.active_persona(&format!("{author:x}"))?;
-        let person = match relations.person_state(&naming.name)? {
+        let person = match relations.person_state(&target_name)? {
             Some(existing) => existing.person,
             None => {
                 relations
                     .add(
                         ProfileInput {
-                            label: naming.name.clone(),
+                            label: target_name.clone(),
                             affinities: vec!["zooid".into()],
                             ..Default::default()
                         },
@@ -142,33 +218,72 @@ impl Spawn {
             let root = storage.open_collection_write_as(writer.store(), SPAWN, &node, runtime)?;
             let (reader, state) = scope_facts(writer, runtime, root, "demand placement")?;
             let heads = declared_view(&state, &reader, zooid).heads;
-            if !heads.iter().map(|head| head.id).eq(expected) { return Ok(()); }
+            if !heads.iter().map(|head| head.id).eq(expected) {
+                return Ok(());
+            }
 
-            let presented = crate::orient::Orient::already_presented_in(storage, writer, runtime, person, message)?;
-            let applied = expected.is_some_and(|id| exists!(pattern!(&state,[{id @ attrs::demand_event: event}])));
-            if presented && applied { return Ok(()); }
-            let here = heads.first().filter(|head| head.single_place().ok() == Some(Place::Host(host)));
-            let active = find!(run: Id, pattern!(&state,[{?run @ metadata::tag: KIND_RUN, attrs::of: zooid}]))
-                .any(|run| !exists!(pattern!(&state,[{run @ metadata::finished_at: _?end}])));
-            let replace = here.is_some_and(|head| head.scheduled && previous_policy.contains(&head.id));
-            if replace && (active || occurrences_of(&state, &reader, zooid).iter().any(|o|
-                o.under.iter().any(|d| Some(*d) == expected) && matches!(o.disposition, Disposition::Pending))) {
+            let presented = crate::orient::Orient::already_presented_in(
+                storage, writer, runtime, person, message,
+            )?;
+            let applied = expected
+                .is_some_and(|id| exists!(pattern!(&state, [{ id @ attrs::demand_event: event }])));
+            if presented && applied {
+                return Ok(());
+            }
+            let here = heads
+                .first()
+                .filter(|head| head.single_place().ok() == Some(Place::Host(host)));
+            let active =
+                find!(run: Id, pattern!(&state, [{ ?run @ metadata::tag: KIND_RUN, attrs::of: zooid }]))
+                    .any(|run| !exists!(pattern!(&state, [{ run @ metadata::finished_at: _?end }])));
+            let replace =
+                here.is_some_and(|head| head.scheduled && previous_policy.contains(&head.id));
+            if replace
+                && (active
+                    || occurrences_of(&state, &reader, zooid).iter().any(|o| {
+                        o.under.iter().any(|d| Some(*d) == expected)
+                            && matches!(o.disposition, Disposition::Pending)
+                    }))
+            {
                 // Let the old rule's final submitted turn settle under its own policy.
                 return Ok(());
             }
             let new_head = here.is_none() || replace;
             let mut fragment = naming_facts;
             let target = if new_head {
-                if presented && here.is_none() { return Ok(()); }
-                let mut launch = match here { Some(head) => head.launch()?, None => LaunchWish::default() };
-                launch.addressed_only = true;
-                launch.scheduled = false;
-                launch.provider = Some(super::Provider::Auto);
-                let cover = match here { Some(head) => head.cover()?, None => CoverWish::default() };
+                if presented && here.is_none() {
+                    return Ok(());
+                }
+                let launch = match here {
+                    Some(head) => {
+                        let mut launch = head.launch()?;
+                        launch.addressed_only = opts.launch.addressed_only;
+                        launch.scheduled = opts.launch.scheduled;
+                        if opts.launch.provider.is_some() {
+                            launch.provider = opts.launch.provider;
+                        }
+                        launch
+                    }
+                    None => opts.launch.clone(),
+                };
+                let cover = match here {
+                    Some(head) => head.cover()?,
+                    None => CoverWish::default(),
+                };
                 let (declaration, id) = declaration_fragment(&DeclarationFacts {
-                    zooid, place: Place::Host(host), model_spec: None, follows: expected.into_iter().collect(),
-                    launch, cover, author: Some(author), declared_at: Some(now), host_label: None,
-                    model_label: None, reason: None, despawn: false, report: None,
+                    zooid,
+                    place: Place::Host(host),
+                    model_spec: None,
+                    follows: expected.into_iter().collect(),
+                    launch,
+                    cover,
+                    author: Some(author),
+                    declared_at: Some(now),
+                    host_label: None,
+                    model_label: None,
+                    reason: opts.reason.map(str::to_owned),
+                    despawn: false,
+                    report: None,
                 });
                 fragment += declaration;
                 id
@@ -176,28 +291,41 @@ impl Spawn {
                 expected.expect("a standing declaration")
             };
 
-            // Placement already starts a first context after birth or rest. A
-            // previously realised placement needs a slot only when no open
-            // listener can receive the Message. A scheduled caller stays one-shot.
+            // Placement already starts a first context after birth or rest for a
+            // non-scheduled declaration. A previously realised placement needs a
+            // slot only when no open listener can receive the Message. A
+            // scheduled one-shot declaration carries its initial slot atomically
+            // in the same commit as the declaration so placement sees one start.
             let slot_handle = super::text_handle(&slot);
+            let already_submitted = exists!(pattern!(&state, [{ _?submitted @
+                metadata::tag: crate::schemas::spawn::KIND_OCCURRENCE,
+                attrs::zooid: zooid, attrs::slot: slot_handle,
+            }]));
             let mut submit = false;
             if let Some(head) = here {
-                if !presented && (!active || head.scheduled) &&
-                    !exists!(pattern!(&state,[{_?submitted @
-                        metadata::tag: crate::schemas::spawn::KIND_OCCURRENCE,
-                        attrs::zooid: zooid, attrs::slot: slot_handle,
-                    }])) {
+                if !presented && (!active || head.scheduled) && !already_submitted {
                     let lineage = super::declaration::since_rest(&state, head.id);
-                    submit = find!(d: Id, pattern!(&state,[{_?run @ metadata::tag: KIND_RUN,
-                        attrs::of: zooid, attrs::realises: ?d}])).any(|d| lineage.contains(&d));
+                    submit = find!(d: Id, pattern!(&state, [{ _?run @ metadata::tag: KIND_RUN,
+                        attrs::of: zooid, attrs::realises: ?d }]))
+                    .any(|d| lineage.contains(&d));
                 }
+            } else if opts.launch.scheduled && !presented && !already_submitted {
+                submit = true;
             }
             if submit {
                 fragment += occurrence_fragment(&OccurrenceFacts {
-                    zooid, slot, under: Some(target), local: None, author: Some(author),
-                    submitted_at: Some(now), reason: Some(body.to_owned()),
-                }).0;
-            } else if applied && !new_head { return Ok(()); }
+                    zooid,
+                    slot,
+                    under: Some(target),
+                    local: None,
+                    author: Some(author),
+                    submitted_at: Some(now),
+                    reason: Some(body.to_owned()),
+                })
+                .0;
+            } else if applied && !new_head {
+                return Ok(());
+            }
             fragment += entity! { ExclusiveId::force_ref(&target) @ attrs::demand_event: event };
             writer.commit(root, fragment)?;
             writer.ensure_downstream(root)?;
