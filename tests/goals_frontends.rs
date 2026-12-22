@@ -2,9 +2,8 @@
 
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output};
 
 use anybytes::Bytes;
 use anyhow::{bail, Result};
@@ -89,33 +88,42 @@ impl Fixture {
         pollster::block_on(async { drop(pile.maintain_attached(status, &signer).await.unwrap()) });
         pile.close().unwrap();
     }
+}
 
-    fn cli(&self, arguments: &[&str], stdin: Option<&str>) -> String {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_goals"));
-        clean_child(&mut command);
-        command
-            .arg("--pile")
-            .arg(&self.pile)
-            .arg("--key")
-            .arg(&self.key)
-            .args(arguments)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn().unwrap();
-        if let Some(input) = stdin {
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(input.as_bytes())
-                .unwrap();
-        } else {
-            drop(child.stdin.take());
+#[test]
+fn goals_source_writer_child_helper() {
+    let Ok(pile) = std::env::var("FACULTIES_GOALS_SW_PILE") else {
+        return;
+    };
+    let key = std::env::var("FACULTIES_GOALS_SW_KEY").unwrap();
+    let tool = std::env::var("FACULTIES_GOALS_SW_TOOL").unwrap();
+    let args = std::env::var("FACULTIES_GOALS_SW_ARGS").unwrap();
+    let adapter = goals::mcp::Goals::new(PathBuf::from(pile), Some(PathBuf::from(key)));
+    let mut out_text = String::new();
+    let mut notes = String::new();
+    match adapter.call(
+        &tool,
+        args.into_bytes().into(),
+        &mut Out::new(&mut |part| {
+            match part {
+                Part::Text { text } => out_text.push_str(&text),
+                Part::Note { text } => {
+                    notes.push_str(&text);
+                    notes.push('\n');
+                }
+                other => panic!("unexpected part: {other:?}"),
+            }
+            Ok(())
+        }),
+    ) {
+        Ok(()) => {
+            print!("{out_text}");
+            eprint!("{notes}");
         }
-        let output = child.wait_with_output().unwrap();
-        assert!(output.status.success(), "{output:?}");
-        String::from_utf8(output.stdout).unwrap()
+        Err(error) => {
+            eprint!("{notes}{error:#}");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -245,15 +253,18 @@ fn source_writer_appends_actions_and_reads_them_without_view_grants() {
         pile.close().unwrap();
         records
     };
-    let command = |key: &std::path::Path| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_goals"));
+    let call_as = |key: &std::path::Path, tool: &str, args: serde_json::Value| -> Output {
+        let mut command = Command::new(std::env::current_exe().unwrap());
         clean_child(&mut command);
         command
-            .arg("--pile")
-            .arg(&fixture.pile)
-            .arg("--key")
-            .arg(key)
-            .args(["--persona", "source-writer"])
+            .args(["--exact", "goals_source_writer_child_helper", "--nocapture"])
+            .env("FACULTIES_GOALS_SW_PILE", &fixture.pile)
+            .env("FACULTIES_GOALS_SW_KEY", key)
+            .env("FACULTIES_GOALS_SW_TOOL", tool)
+            .env(
+                "FACULTIES_GOALS_SW_ARGS",
+                serde_json::to_string(&args).unwrap(),
+            )
             .env(
                 "TRIBLESPACE_COLLECTION_COMPASS",
                 hex::encode(source.handle().raw),
@@ -261,12 +272,13 @@ fn source_writer_appends_actions_and_reads_them_without_view_grants() {
             .env(
                 "TRIBLESPACE_COLLECTION_RELATIONS",
                 hex::encode(relations.handle().raw),
-            );
-        command
+            )
+            .output()
+            .unwrap()
     };
     // Each append succeeds and adds one COMMIT by the writer into the source;
     // anything else it adds is an attachment the writer's own store made.
-    let check = |before: &BTreeSet<CollectionRecord>, output: &std::process::Output| {
+    let check = |before: &BTreeSet<CollectionRecord>, output: &Output| {
         assert!(output.status.success(), "{output:?}");
         let after = records();
         let added: Vec<_> = after.difference(before).copied().collect();
@@ -308,17 +320,16 @@ fn source_writer_appends_actions_and_reads_them_without_view_grants() {
     };
     let goals_before = root_goals();
     let before = records();
-    let added = command(&writer_key)
-        .args([
-            "add",
-            "appended child",
-            "--parent",
-            &first_id,
-            "--note",
-            "initial child note",
-        ])
-        .output()
-        .unwrap();
+    let added = call_as(
+        &writer_key,
+        "goals_add",
+        serde_json::json!({
+            "persona": "source-writer",
+            "title": "appended child",
+            "parent": first_id,
+            "note": "initial child note",
+        }),
+    );
     let before = check(&before, &added);
     let child = root_goals()
         .difference(&goals_before)
@@ -328,38 +339,57 @@ fn source_writer_appends_actions_and_reads_them_without_view_grants() {
         panic!("one appended goal, got {child:?}");
     };
     let child = child.as_str();
-    let moved = command(&writer_key)
-        .args(["move", &first_id, "doing"])
-        .output()
-        .unwrap();
+    let moved = call_as(
+        &writer_key,
+        "goals_move",
+        serde_json::json!({
+            "persona": "source-writer",
+            "id": first_id,
+            "status": "doing",
+        }),
+    );
     let before = check(&before, &moved);
-    let noted = command(&writer_key)
-        .args(["note", &first_id, "source-only research note"])
-        .output()
-        .unwrap();
+    let noted = call_as(
+        &writer_key,
+        "goals_note",
+        serde_json::json!({
+            "persona": "source-writer",
+            "id": first_id,
+            "note": "source-only research note",
+        }),
+    );
     let before = check(&before, &noted);
 
     let unknown = format!("{:x}", genid().id);
-    let missing_goal = command(&writer_key)
-        .args(["move", &unknown[..16], "doing"])
-        .output()
-        .unwrap();
+    let missing_goal = call_as(
+        &writer_key,
+        "goals_move",
+        serde_json::json!({
+            "persona": "source-writer",
+            "id": &unknown[..16],
+            "status": "doing",
+        }),
+    );
     assert!(!missing_goal.status.success());
-    let missing_note = command(&writer_key)
-        .args([
-            "note",
-            &first_id,
-            "invalid supersession",
-            "--supersedes",
-            &unknown,
-        ])
-        .output()
-        .unwrap();
+    let missing_note = call_as(
+        &writer_key,
+        "goals_note",
+        serde_json::json!({
+            "persona": "source-writer",
+            "id": first_id,
+            "note": "invalid supersession",
+            "supersedes": [unknown],
+        }),
+    );
     assert!(!missing_note.status.success());
-    let denied = command(&denied_key)
-        .args(["add", "no source grant"])
-        .output()
-        .unwrap();
+    let denied = call_as(
+        &denied_key,
+        "goals_add",
+        serde_json::json!({
+            "persona": "source-writer",
+            "title": "no source grant",
+        }),
+    );
     assert!(!denied.status.success());
     assert!(
         String::from_utf8_lossy(&denied.stderr)
@@ -371,29 +401,39 @@ fn source_writer_appends_actions_and_reads_them_without_view_grants() {
     // A prefix resolves against what the writer's store reads, which holds
     // its own writes already; so does a complete id.
     let child_prefix = &child[..16];
-    let prefixed = command(&writer_key)
-        .args(["note", child_prefix, "found by its prefix"])
-        .output()
-        .unwrap();
+    let prefixed = call_as(
+        &writer_key,
+        "goals_note",
+        serde_json::json!({
+            "persona": "source-writer",
+            "id": child_prefix,
+            "note": "found by its prefix",
+        }),
+    );
     let before = check(&before, &prefixed);
-    let forward_reference = command(&writer_key)
-        .args(["note", child, "explicit full-ID reference"])
-        .output()
-        .unwrap();
+    let forward_reference = call_as(
+        &writer_key,
+        "goals_note",
+        serde_json::json!({
+            "persona": "source-writer",
+            "id": child,
+            "note": "explicit full-ID reference",
+        }),
+    );
     let before = check(&before, &forward_reference);
 
     // A priority change reads the frontier this node can see and publishes
     // over it. No read refuses for being behind: there is no globally
     // consistent state to be behind of.
-    let priority = command(&writer_key)
-        .args([
-            "prioritize",
-            &first_id,
-            "--over",
-            &format!("{:x}", pending.goal),
-        ])
-        .output()
-        .unwrap();
+    let priority = call_as(
+        &writer_key,
+        "goals_prioritize",
+        serde_json::json!({
+            "persona": "source-writer",
+            "higher": first_id,
+            "over": format!("{:x}", pending.goal),
+        }),
+    );
     check(&before, &priority);
 
     // The owner's stored view remains pending until its maintenance carries
@@ -549,32 +589,16 @@ fn cli_mcp_and_direct_reads_agree() {
     let id = format!("{:x}", goal.goal);
     let faculty = fixture.mcp();
     assert_eq!(
-        fixture.cli(&["show", &id], None),
-        operations.show(&id).unwrap().text
-    );
-    assert_eq!(
         call(&faculty, "goals_show", serde_json::json!({"id":id})),
         operations.show(&id).unwrap().text
-    );
-    assert_eq!(
-        fixture.cli(&["list"], None),
-        operations.list(ListOptions::default()).unwrap()
     );
     assert_eq!(
         call(&faculty, "goals_list", serde_json::json!({})),
         operations.list(ListOptions::default()).unwrap()
     );
     assert_eq!(
-        fixture.cli(&["priorities"], None),
-        operations.priorities(ListOptions::default()).unwrap().text
-    );
-    assert_eq!(
         call(&faculty, "goals_priorities", serde_json::json!({})),
         operations.priorities(ListOptions::default()).unwrap().text
-    );
-    assert_eq!(
-        fixture.cli(&["resolve", &id[..12]], None),
-        format!("{id}\n")
     );
     assert_eq!(
         call(
@@ -683,10 +707,6 @@ fn priority_layers_preserve_hidden_paths_and_distinguish_structural_edges() {
         .text
         .contains("different layers can also be incomparable"));
     assert_eq!(
-        fixture.cli(&["priorities", "--tag", "selected"], None),
-        view.text
-    );
-    assert_eq!(
         call(
             &fixture.mcp(),
             "goals_priorities",
@@ -738,14 +758,6 @@ fn mcp_and_cli_priority_actions_share_native_state_and_presentation() {
     let (facts, _) = fixture.snapshot();
     assert!(goals::active_priority_edges(&facts).contains(&(higher.goal, lower.goal)));
     assert_eq!(
-        fixture.cli(&["deprioritize", &higher_id, "--over", &lower_id], None),
-        "Removed: Higher > Lower\n"
-    );
-    assert_eq!(
-        fixture.cli(&["prioritize", &higher_id, "--over", &lower_id], None),
-        "Higher > Lower\n"
-    );
-    assert_eq!(
         call(
             &faculty,
             "goals_deprioritize",
@@ -782,52 +794,6 @@ fn mcp_title_and_notes_are_literal_even_when_a_matching_host_file_exists() {
     assert!(shown.contains("  @-"));
     assert!(!shown.contains("HOST CONTENT"));
     assert_eq!(shown.matches(&literal).count(), 2);
-}
-
-#[test]
-fn cli_keeps_file_stdin_and_literal_escape_input_conventions() {
-    let fixture = Fixture::new();
-    let title_path = fixture.directory.path().join("title.txt");
-    let note_path = fixture.directory.path().join("note.txt");
-    std::fs::write(&title_path, "title from file").unwrap();
-    std::fs::write(&note_path, "note from file").unwrap();
-    fixture.cli(
-        &[
-            "add",
-            &format!("@{}", title_path.display()),
-            "--note",
-            &format!("@{}", note_path.display()),
-        ],
-        None,
-    );
-    let (facts, _) = fixture.snapshot();
-    let goal = *goals::goal_ids(&facts).iter().next().unwrap();
-    let id = format!("{goal:x}");
-    assert!(fixture
-        .operations()
-        .show(&id)
-        .unwrap()
-        .text
-        .contains("note from file"));
-    fixture.cli(&["note", &id, "@@-"], None);
-    assert!(fixture
-        .operations()
-        .show(&id)
-        .unwrap()
-        .text
-        .contains("  @-"));
-    fixture.cli(&["add", "@-"], Some("title from stdin"));
-    fixture.cli(&["add", "@@literal title"], None);
-    let listed = fixture
-        .operations()
-        .list(ListOptions {
-            all: true,
-            ..ListOptions::default()
-        })
-        .unwrap();
-    assert!(listed.contains("title from file"));
-    assert!(listed.contains("title from stdin"));
-    assert!(listed.contains("@literal title"));
 }
 
 #[test]
@@ -938,16 +904,12 @@ fn priority_writes_attribute_cli_and_mcp_snapshots() {
     let lower = operations.add("lower", AddOptions::default()).unwrap();
     let higher_id = format!("{:x}", higher.goal);
     let lower_id = format!("{:x}", lower.goal);
-    fixture.cli(
-        &[
-            "--persona",
-            "ada",
-            "prioritize",
-            &higher_id,
-            "--over",
-            &lower_id,
-        ],
-        None,
+    call(
+        &fixture.mcp(),
+        "goals_prioritize",
+        serde_json::json!({
+            "higher": higher_id, "over": lower_id, "persona": "ada"
+        }),
     );
     let (facts, _) = fixture.snapshot();
     let first = goals::priority_reading(&facts);
@@ -1153,19 +1115,21 @@ fn an_unknown_mention_warns_and_still_writes() {
         .operations()
         .add("A goal", AddOptions::default())
         .unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_goals"));
+    let mut command = Command::new(std::env::current_exe().unwrap());
     clean_child(&mut command);
     let output = command
-        .arg("--pile")
-        .arg(&fixture.pile)
-        .arg("--key")
-        .arg(&fixture.key)
-        .args([
-            "note",
-            &format!("{:x}", added.goal),
-            "hello @nobody and @ada",
-        ])
-        .stdin(Stdio::null())
+        .args(["--exact", "goals_source_writer_child_helper", "--nocapture"])
+        .env("FACULTIES_GOALS_SW_PILE", &fixture.pile)
+        .env("FACULTIES_GOALS_SW_KEY", &fixture.key)
+        .env("FACULTIES_GOALS_SW_TOOL", "goals_note")
+        .env(
+            "FACULTIES_GOALS_SW_ARGS",
+            serde_json::to_string(&serde_json::json!({
+                "id": format!("{:x}", added.goal),
+                "note": "hello @nobody and @ada",
+            }))
+            .unwrap(),
+        )
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
@@ -1209,10 +1173,13 @@ fn tagging_an_existing_goal_adds_the_same_tag_fact_and_never_mints_a_goal() {
     let list = listed(&topic);
     assert!(list.contains("Tagged later #topic"), "{list}");
 
-    // A held tag is reported and not written again; a new one is added
-    // through each frontend.
+    // A held tag is reported and not written again; a new one is added.
     assert_eq!(
-        fixture.cli(&["tag", &id, "topic", "second"], None),
+        call(
+            &faculty,
+            "goals_tag",
+            serde_json::json!({"id": id, "tags": ["topic", "second"]})
+        ),
         format!("Tagged goal {id}: second\nGoal {id} already has: topic\n")
     );
     assert_eq!(

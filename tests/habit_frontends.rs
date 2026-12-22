@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use faculties::habits::{self, DeclaredState, Habits};
 use faculties::mcp::{Faculty, InvalidArguments};
@@ -35,29 +34,8 @@ fn call(faculty: &dyn Faculty, name: &str, args: serde_json::Value) -> String {
     text
 }
 
-fn cli(pile: &Path, key: &Path, args: &[&str]) -> String {
-    let result = Command::new(env!("CARGO_BIN_EXE_habit"))
-        .arg("--pile")
-        .arg(pile)
-        .arg("--key")
-        .arg(key)
-        .args(args)
-        .env("PERSONA", "ambient-not-a-target")
-        .env_remove("PILE")
-        .env_remove("DRIVE_ENDPOINT")
-        .env_remove("DRIVE_KEY")
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    String::from_utf8(result.stdout).unwrap()
-}
-
 #[test]
-fn explicit_persona_targets_are_literal_and_shared_by_cli_and_mcp() {
+fn explicit_persona_targets_are_literal_and_shared() {
     let (_directory, pile, key) = fixture();
     let relations = Relations::new(pile.clone(), Some(key.clone()));
     let cc = relations
@@ -84,23 +62,14 @@ fn explicit_persona_targets_are_literal_and_shared_by_cli_and_mcp() {
         .person;
     let cc_id = format!("{cc:x}");
     let gpt_id = format!("{gpt:x}");
-    let added = cli(
-        &pile,
-        &key,
-        &[
-            "add",
-            "scoped",
-            "--when",
-            "every 1h",
-            "--nudge",
-            "inspect me",
-            "--persona",
-            "@cc",
-            "--persona",
-            &gpt_id,
-            "--persona",
-            "@cc",
-        ],
+    let mcp = habits::mcp::Habits::new(pile.clone(), Some(key.clone()));
+    let added = call(
+        &mcp,
+        "habit_add",
+        json!({
+            "label":"scoped", "when":"every 1h", "nudge":"inspect me",
+            "personas":["@cc", gpt_id, "@cc"],
+        }),
     );
     assert!(added.contains(&cc_id) && added.contains(&gpt_id), "{added}");
     let operations = Habits::new(pile.clone(), Some(key.clone()));
@@ -109,7 +78,6 @@ fn explicit_persona_targets_are_literal_and_shared_by_cli_and_mcp() {
     expected.sort_unstable();
     assert_eq!(observed.definition.personas, expected);
 
-    let mcp = habits::mcp::Habits::new(pile.clone(), Some(key.clone()));
     let repeated = call(
         &mcp,
         "habit_add",
@@ -125,26 +93,12 @@ fn explicit_persona_targets_are_literal_and_shared_by_cli_and_mcp() {
     );
     assert_eq!(operations.list(false).unwrap().entries.len(), 1);
     let shown = call(&mcp, "habit_show", json!({"habit":"scoped"}));
-    assert_eq!(shown, cli(&pile, &key, &["show", "scoped"]));
     assert!(shown.contains("personas:") && shown.contains(&cc_id) && shown.contains(&gpt_id));
 }
 
 #[test]
 fn absent_or_empty_persona_targets_are_global_even_with_ambient_persona() {
     let (_directory, pile, key) = fixture();
-    let added = cli(
-        &pile,
-        &key,
-        &[
-            "add",
-            "cli-global",
-            "--when",
-            "every 1h",
-            "--nudge",
-            "everyone",
-        ],
-    );
-    assert!(added.contains("personas: everyone"), "{added}");
     let mcp = habits::mcp::Habits::new(pile.clone(), Some(key.clone()));
     let omitted = call(
         &mcp,
@@ -159,7 +113,7 @@ fn absent_or_empty_persona_targets_are_global_even_with_ambient_persona() {
     );
     assert!(empty.contains("personas: everyone"), "{empty}");
     let operations = Habits::new(pile.clone(), Some(key.clone()));
-    for label in ["cli-global", "mcp-global", "mcp-empty"] {
+    for label in ["mcp-global", "mcp-empty"] {
         assert!(operations
             .show(label)
             .unwrap()
@@ -208,26 +162,6 @@ fn mcp_listing_is_passive_and_evaluation_is_explicit() {
     assert_eq!(std::fs::read(&marker).unwrap(), b"x");
     call(&mcp, "habit_list", json!({"evaluate_conditions":true}));
     assert_eq!(std::fs::read(&marker).unwrap(), b"xx");
-    let cli = Command::new(env!("CARGO_BIN_EXE_habit"))
-        .arg("--pile")
-        .arg(&pile)
-        .arg("--key")
-        .arg(&key)
-        .arg("list")
-        .env_remove("DRIVE_ENDPOINT")
-        .env_remove("DRIVE_KEY")
-        .output()
-        .unwrap();
-    assert!(
-        cli.status.success(),
-        "{}",
-        String::from_utf8_lossy(&cli.stderr)
-    );
-    assert_eq!(
-        std::fs::read(&marker).unwrap(),
-        b"xxx",
-        "CLI list retains evaluation"
-    );
 }
 
 #[test]
@@ -439,24 +373,6 @@ fn check_reads_a_completion_that_arrives_before_its_definition() {
         habits::completion_fragment(habit, faculties::clock::point_now().unwrap()).unwrap();
     habits::publish(&pile, Some(&key), completion).unwrap();
 
-    let result = Command::new(env!("CARGO_BIN_EXE_habit"))
-        .arg("--pile")
-        .arg(&pile)
-        .arg("--key")
-        .arg(&key)
-        .arg("check")
-        .env_remove("DRIVE_ENDPOINT")
-        .env_remove("DRIVE_KEY")
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(result.status.success(), "{stderr}");
-    let stdout = String::from_utf8(result.stdout).unwrap();
-    assert!(stdout.contains("0 definitions"), "{stdout}");
-    assert!(stdout.contains("1 completions"), "{stdout}");
-    assert!(stderr.contains(&format!("{habit:x}")), "{stderr}");
-    assert!(stderr.contains("no known definition"), "{stderr}");
-
     let mcp = habits::mcp::Habits::new(pile.clone(), Some(key.clone()));
     let mut parts = Vec::new();
     mcp.call(
@@ -468,13 +384,22 @@ fn check_reads_a_completion_that_arrives_before_its_definition() {
         }),
     )
     .unwrap();
+    let stdout: String = parts
+        .iter()
+        .filter_map(|part| match part {
+            Part::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(stdout.contains("0 definitions"), "{stdout}");
+    assert!(stdout.contains("1 completions"), "{stdout}");
     assert!(parts.iter().any(|part| matches!(
         part,
-        Part::Note { text } if text.contains("no known definition")
+        Part::Note { text } if text.contains(&format!("{habit:x}")) && text.contains("no known definition")
     )));
 
     habits::publish(&pile, Some(&key), definition).unwrap();
-    let checked = cli(&pile, &key, &["check"]);
+    let checked = call(&mcp, "habit_check", json!({}));
     assert!(checked.contains("1 definitions (1 live"), "{checked}");
     let listed = Habits::new(pile, Some(key)).list(false).unwrap();
     assert_eq!(listed.entries.len(), 1);
@@ -482,7 +407,7 @@ fn check_reads_a_completion_that_arrives_before_its_definition() {
 }
 
 #[test]
-fn explicit_cli_pile_reaches_predicate_without_ambient_pile() {
+fn explicit_pile_reaches_predicate_without_ambient_pile() {
     let (_directory, pile, key) = fixture();
     let operations = Habits::new(pile.clone(), Some(key.clone()));
     let quoted = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
@@ -500,7 +425,8 @@ fn explicit_cli_pile_reaches_predicate_without_ambient_pile() {
             &[],
         )
         .unwrap();
-    let due = cli(&pile, &key, &["due"]);
+    let mcp = habits::mcp::Habits::new(pile.clone(), Some(key.clone()));
+    let due = call(&mcp, "habit_due", json!({}));
     assert!(due.contains("context reached predicate"), "{due}");
 }
 
@@ -522,19 +448,23 @@ fn failed_predicate_is_diagnostic_and_pause_still_short_circuits_it() {
         operations.list(true).unwrap().entries[0].state.as_ref(),
         Some(habits::State::Failed(error)) if error.contains("status unavailable")
     ));
-    let due = Command::new(env!("CARGO_BIN_EXE_habit"))
-        .arg("--pile")
-        .arg(&pile)
-        .arg("--key")
-        .arg(&key)
-        .arg("due")
-        .env_remove("PILE")
-        .env_remove("DRIVE_ENDPOINT")
-        .output()
-        .unwrap();
-    assert!(!due.status.success());
-    assert!(String::from_utf8_lossy(&due.stderr).contains("status unavailable"));
-    assert!(!String::from_utf8_lossy(&due.stdout).contains("must not be announced as due"));
+    let mcp = habits::mcp::Habits::new(pile.clone(), Some(key.clone()));
+    let mut emitted = String::new();
+    let err = mcp
+        .call(
+            "habit_due",
+            b"{}".to_vec().into(),
+            &mut Out::new(&mut |part| {
+                if let Part::Text { text } = part {
+                    emitted.push_str(&text);
+                }
+                Ok(())
+            }),
+        )
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("could not be evaluated"), "{err:#}");
+    assert!(emitted.contains("status unavailable"), "{emitted}");
+    assert!(!emitted.contains("must not be announced as due"), "{emitted}");
     operations
         .set_state("unreadable", DeclaredState::Paused)
         .unwrap();
@@ -545,7 +475,7 @@ fn failed_predicate_is_diagnostic_and_pause_still_short_circuits_it() {
 }
 
 #[test]
-fn deferred_is_neutral_in_both_frontends_and_does_not_hide_due_or_errors() {
+fn deferred_is_neutral_and_does_not_hide_due_or_errors() {
     let (_directory, pile, key) = fixture();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -568,8 +498,6 @@ fn deferred_is_neutral_in_both_frontends_and_does_not_hide_due_or_errors() {
     for text in [
         call(&mcp, "habit_list", json!({"evaluate_conditions":true})),
         call(&mcp, "habit_due", json!({})),
-        cli(&pile, &key, &["list"]),
-        cli(&pile, &key, &["due"]),
     ] {
         assert!(
             text.contains("deferred") && text.contains("refresh pending"),
@@ -615,19 +543,4 @@ fn deferred_is_neutral_in_both_frontends_and_does_not_hide_due_or_errors() {
     assert!(text.contains("confirmed action"), "{text}");
     assert!(text.contains("genuine-failure"), "{text}");
     assert!(!text.contains("never announce"), "{text}");
-    let result = Command::new(env!("CARGO_BIN_EXE_habit"))
-        .arg("--pile")
-        .arg(&pile)
-        .arg("--key")
-        .arg(&key)
-        .arg("due")
-        .env_remove("PILE")
-        .env_remove("DRIVE_ENDPOINT")
-        .env_remove("DRIVE_KEY")
-        .output()
-        .unwrap();
-    assert!(!result.status.success());
-    let stdout = String::from_utf8_lossy(&result.stdout);
-    assert!(stdout.contains("refresh pending") && stdout.contains("confirmed action"));
-    assert!(String::from_utf8_lossy(&result.stderr).contains("genuine-failure"));
 }
