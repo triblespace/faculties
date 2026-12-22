@@ -516,7 +516,17 @@ pub fn execute(cli: Cli, output: &mut Out<'_>) -> Result<()> {
 }
 
 pub fn run() -> Result<()> {
-    let cli = Cli::parse();
+    run_from(std::env::args_os())
+}
+
+/// Run the alarm CLI from an explicit argument list (starting with the program
+/// name, e.g. `["alarm", "--pile", ..., "follow", "<id>"]`). Used by `erlkonig alarm`.
+pub fn run_from<I, T>(args: I) -> Result<()>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let cli = Cli::parse_from(args);
     if cli.command.is_none() {
         Cli::command().print_help()?;
         println!();

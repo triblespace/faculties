@@ -420,7 +420,23 @@ pub fn follower_env(
     env
 }
 
+/// Whether `program` is an `erlkonig` executable that dispatches the embedded
+/// `alarm` subcommand (`erlkonig alarm ...`) rather than a standalone `alarm` binary.
+pub fn is_erlkonig_executable(program: &Path) -> bool {
+    program
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| {
+            matches!(
+                stem,
+                "erlkonig" | "erlkonig-mac" | "erlkonig-linux" | "erlkonig-cli"
+            )
+        })
+}
+
 /// The command that follows `alarm`, refusing any path that is not absolute.
+/// When `program` is an `erlkonig` binary, prepends the embedded `"alarm"`
+/// subcommand so the escalation ladder runs without a standalone `alarm` binary.
 pub fn follower_command(
     program: &Path,
     pile: &Path,
@@ -436,17 +452,22 @@ pub fn follower_command(
             );
         }
     }
+    let mut args = Vec::with_capacity(7);
+    if is_erlkonig_executable(program) {
+        args.push("alarm".to_owned());
+    }
+    args.extend([
+        "--pile".to_owned(),
+        pile.display().to_string(),
+        "--key".to_owned(),
+        key.display().to_string(),
+        "follow".to_owned(),
+        format!("{alarm:x}"),
+    ]);
     Ok(FollowerCommand {
         unit: format!("alarm-{}", &format!("{alarm:x}")[..8]),
         program: program.to_owned(),
-        args: vec![
-            "--pile".to_owned(),
-            pile.display().to_string(),
-            "--key".to_owned(),
-            key.display().to_string(),
-            "follow".to_owned(),
-            format!("{alarm:x}"),
-        ],
+        args,
         env,
     })
 }
@@ -522,22 +543,31 @@ pub fn command_for(
     Ok(command)
 }
 
-/// The `alarm` binary a follower runs: this process when it is `alarm`,
-/// else the `alarm` beside it (an MCP server's cohort).
+/// Resolve the executable a follower runs from `current`:
+/// - `current` itself when it is `erlkonig` (embedded `erlkonig alarm`) or `alarm`;
+/// - otherwise a sibling `erlkonig` or `alarm` beside `current`.
+pub fn resolve_alarm_program(current: &Path) -> Result<PathBuf> {
+    if is_erlkonig_executable(current)
+        || current.file_stem().is_some_and(|stem| stem == "alarm")
+    {
+        return Ok(current.to_owned());
+    }
+    let dir = current
+        .parent()
+        .ok_or_else(|| anyhow!("{} has no directory", current.display()))?;
+    for name in ["erlkonig", "alarm"] {
+        let sibling = dir.join(name);
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+    }
+    bail!("no erlkonig or alarm program beside {}", current.display())
+}
+
+/// The executable a follower runs for this process.
 pub fn alarm_program() -> Result<PathBuf> {
     let current = std::env::current_exe().context("find this program")?;
-    if current.file_stem().is_some_and(|stem| stem == "alarm") {
-        return Ok(current);
-    }
-    let sibling = current
-        .parent()
-        .ok_or_else(|| anyhow!("{} has no directory", current.display()))?
-        .join("alarm");
-    if sibling.is_file() {
-        Ok(sibling)
-    } else {
-        bail!("no alarm program beside {}", current.display())
-    }
+    resolve_alarm_program(&current)
 }
 
 /// Starts a follower.

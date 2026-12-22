@@ -205,8 +205,8 @@ impl Faculty for Alarm {
                         ) {
                             Ok(unit) => output.line(format!("follower started: {unit}"))?,
                             Err(error) => bail!(
-                                "rung 0 sent; ladder NOT running ({error:#}); run `alarm follow \
-                                 {id:x}`"
+                                "rung 0 sent; ladder NOT running ({error:#}); run `erlkonig alarm \
+                                 follow {id:x}`"
                             ),
                         }
                     }

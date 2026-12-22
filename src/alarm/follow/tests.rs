@@ -974,3 +974,49 @@ fn a_degraded_follower_remembers_each_step_at_its_recorded_start_and_does_not_re
         }
     );
 }
+
+#[test]
+fn embedded_erlkonig_follower_uses_alarm_subcommand_without_standalone_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    let erlkonig = dir.path().join("erlkonig");
+    std::fs::write(&erlkonig, b"").unwrap();
+    let pile = dir.path().join("self.pile");
+    let key = dir.path().join("self.key");
+    std::fs::write(&pile, b"").unwrap();
+    std::fs::write(&key, b"").unwrap();
+    let alarm = genid().id;
+
+    // Resolving from erlkonig itself (or a sibling beside it) selects erlkonig.
+    assert_eq!(resolve_alarm_program(&erlkonig).unwrap(), erlkonig);
+    assert_eq!(
+        resolve_alarm_program(&dir.path().join("faculties")).unwrap(),
+        erlkonig
+    );
+    assert!(is_erlkonig_executable(&erlkonig));
+    assert!(is_erlkonig_executable(Path::new("/Applications/Erlkonig.app/Contents/MacOS/erlkonig")));
+    assert!(!is_erlkonig_executable(Path::new("/usr/local/bin/alarm")));
+
+    // Embedded erlkonig prepends `"alarm"` before `--pile`, `--key`, and `follow <id>`.
+    let command = follower_command(&erlkonig, &pile, &key, alarm, Vec::new()).unwrap();
+    assert_eq!(command.program, erlkonig);
+    assert_eq!(
+        command.args,
+        vec![
+            "alarm".to_owned(),
+            "--pile".to_owned(),
+            pile.display().to_string(),
+            "--key".to_owned(),
+            key.display().to_string(),
+            "follow".to_owned(),
+            format!("{alarm:x}"),
+        ]
+    );
+    let sd = command.systemd_run_args();
+    let sep = sd.iter().position(|arg| arg == "--").unwrap();
+    assert_eq!(sd[sep + 1], erlkonig.display().to_string());
+    assert_eq!(sd[sep + 2], "alarm");
+
+    // Passing `command.args` to `alarm::cli::Cli::try_parse_from` parses cleanly.
+    use clap::Parser as _;
+    assert!(crate::alarm::cli::Cli::try_parse_from(&command.args).is_ok());
+}
