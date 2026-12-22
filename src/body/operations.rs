@@ -166,7 +166,7 @@ impl Body {
     /// Body collection without committing any facts. Called before hardware
     /// motion so a known-at-start storage or authority refusal ends with zero
     /// moves.
-    pub(super) fn verify_write_ready(&self) -> Result<()> {
+    pub fn verify_write_ready(&self) -> Result<()> {
         self.storage().verify_write_ready()
     }
 

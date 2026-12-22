@@ -457,9 +457,9 @@ fn feel(
             count += 1;
             presentation::felt(&felt, out)?;
             if respond {
-                if let Err(error) = device.gesture(Gesture::Wiggle) {
-                    out.line(format!("  (couldn't wiggle back: {error})"))?;
-                }
+                device
+                    .gesture(Gesture::Wiggle)
+                    .context("respond to touch with wiggle")?;
             }
             if let Some(body) = body {
                 let receipt = body.capture(&felt.capture_input(note))?;

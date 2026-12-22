@@ -853,6 +853,7 @@ impl SomaEye {
         Ok(Self {
             client: reqwest::blocking::Client::builder()
                 .timeout(Duration::from_secs(10))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .context("build Soma HTTP client")?,
             base: base.trim_end_matches('/').to_owned(),

@@ -300,13 +300,19 @@ impl Device {
             height: height.into(),
         })
     }
-    pub fn look(&self, body: &Body, note: Option<&str>) -> Result<CaptureReceipt> {
+    /// Acquire one frame from Soma's held camera together with the current raw
+    /// pose string from the chosen head, without touching any pile.
+    pub fn capture_look(&self) -> Result<(Frame, String)> {
         let frame = self.frame()?;
         let pose = match self.soma_head()? {
             Some(soma) => soma.state().map(|state| state.raw.to_string()),
             None => daemon_get(&self.daemon, "/api/state/full").map(|value| value.to_string()),
         }
         .unwrap_or_default();
+        Ok((frame, pose))
+    }
+    pub fn look(&self, body: &Body, note: Option<&str>) -> Result<CaptureReceipt> {
+        let (frame, pose) = self.capture_look()?;
         body.capture(&CaptureInput {
             signal: Signal::Vision {
                 bytes: frame.bytes,
@@ -395,6 +401,7 @@ impl Felt {
 fn http() -> reqwest::blocking::Client {
     reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("build http client")
 }

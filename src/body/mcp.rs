@@ -55,6 +55,16 @@ const TOOLS: &[Tool] = &[
         description: "Append a timestamped literal VLA intent; newest creation time wins with intrinsic event ID breaking ties. This records an instruction, not proof of physical execution. @file and @- are ordinary text.",
         input_schema: r#"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}"#,
     },
+    Tool {
+        name: "body_write_preflight",
+        description: "Verify Body WRITE admission and signing key readiness on the selected workspace without publishing any facts or contacting any hardware.",
+        input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+    },
+    Tool {
+        name: "body_gaze_record",
+        description: "Record an already completed or stopped gaze run (frames referenced by absolute host path, never base64) into the Body collection. No camera or robot is contacted.",
+        input_schema: r#"{"type":"object","properties":{"run":{"type":"object"},"note":{"type":"string"}},"required":["run"],"additionalProperties":false}"#,
+    },
 ];
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -88,6 +98,13 @@ struct Capture {
     pose: String,
     note: Option<String>,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordGaze {
+    run: super::gaze_wire::GazeRunWire,
+    note: Option<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct View {
@@ -219,6 +236,21 @@ impl Faculty for Body {
             "body_intent_set" => {
                 let args: Intent = decode_arguments(arguments)?;
                 presentation::intent_set(&self.operations.set_intent(&args.text)?, out)
+            }
+            "body_write_preflight" => {
+                let _: Empty = decode_arguments(arguments)?;
+                self.operations.verify_write_ready()?;
+                out.line("ready")
+            }
+            "body_gaze_record" => {
+                let args: RecordGaze = decode_arguments(arguments)?;
+                let mut budget = crate::mcp::input::InputBudget::per_call();
+                let run = args
+                    .run
+                    .into_run(&mut budget, &self.files)
+                    .map_err(invalid_arguments)?;
+                let id = self.operations.record_gaze(&run, args.note.as_deref())?;
+                presentation::gazed(&run, id, out)
             }
             _ => bail!("unknown Body tool {name:?}"),
         }

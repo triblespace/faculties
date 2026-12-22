@@ -260,7 +260,7 @@ fn invalid_mcp_arguments_fail_before_storage_or_hardware() {
     let directory = tempfile::tempdir().unwrap();
     let pile = directory.path().join("missing.pile");
     let adapter = body::mcp::Body::new(pile.clone(), None);
-    assert_eq!(adapter.tools().len(), 6);
+    assert_eq!(adapter.tools().len(), 8);
     for (name, args) in [
         (
             "body_capture",
@@ -291,6 +291,14 @@ fn invalid_mcp_arguments_fail_before_storage_or_hardware() {
         (
             "body_intent_set",
             serde_json::json!({"text":"move","daemon":"http://robot"}),
+        ),
+        (
+            "body_write_preflight",
+            serde_json::json!({"unexpected":true}),
+        ),
+        (
+            "body_gaze_record",
+            serde_json::json!({"run":{}}),
         ),
     ] {
         let error = parts(|out| adapter.call(name, json(args), out)).unwrap_err();
