@@ -534,6 +534,9 @@ pub fn execute_with_store_and_stop(
                             .context("respond to touch with wiggle")?;
                     }
                     if let Some(store) = store.as_deref_mut() {
+                        if loop_ && stop.load(Ordering::SeqCst) {
+                            break;
+                        }
                         let input = felt.capture_input(note.as_deref());
                         let receipt = store.capture_touch(&input.pose, input.note.as_deref())?;
                         out.line(format!("  kept it — {}", receipt.trim()))?;
