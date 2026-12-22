@@ -123,6 +123,7 @@ pub(crate) fn models_from_storage(
     storage: &crate::storage::Storage,
 ) -> Result<mary::model_collection::ModelSnapshot<crate::storage::FacultySnapshot>> {
     use crate::schemas::models::COLLECTION_SCOPE_ID;
+    use triblespace::core::repo::SnapshotSource;
     let handle = match storage.collection_routes() {
         Some(routes) => *routes
             .get(&COLLECTION_SCOPE_ID)
