@@ -723,8 +723,6 @@ mod tests {
 
     use super::*;
     use crate::storage::{initialize_signer, open_pile_strict_as};
-    use crate::web::cli::Cli;
-    use clap::CommandFactory;
 
     fn id(byte: u8) -> Id {
         Id::new([byte; 16]).unwrap()
@@ -743,20 +741,6 @@ mod tests {
             playground_config::tavily_secret_version?: tavily,
             playground_config::exa_secret_version?: exa,
         }
-    }
-
-    #[test]
-    fn cli_exposes_one_fixed_collection_without_legacy_coordinates() {
-        let command = Cli::command();
-        command.clone().debug_assert();
-        let arguments = command
-            .get_arguments()
-            .map(|argument| argument.get_id().as_str().to_owned())
-            .collect::<std::collections::BTreeSet<_>>();
-        assert!(arguments.contains("key"));
-        assert!(!arguments.contains("secrets_identity"));
-        assert!(!arguments.contains("branch_id"));
-        assert!(!arguments.contains("scope"));
     }
 
     #[test]

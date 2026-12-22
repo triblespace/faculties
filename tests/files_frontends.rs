@@ -6,11 +6,10 @@ use std::process::{Command, Stdio};
 use anybytes::Bytes;
 use base64::Engine as _;
 use faculties::archive_source::{canonical_json, canonical_json_string as quote};
-use faculties::files::{cli, mcp, stage, Files};
+use faculties::files::{mcp, stage, Files};
 use faculties::mcp::{Faculty, Server};
 use faculties::out::{Out, Part};
 use faculties::schemas::files::DEFAULT_SCOPE_ID;
-use faculties::spec::CliRequest;
 use faculties::storage::{initialize_signer, publish_fragment};
 use triblespace::prelude::Fragment;
 
@@ -104,7 +103,7 @@ fn initialize(server: &mut Server<'_>) {
 }
 
 #[test]
-fn explicit_frontends_present_the_same_selected_content() {
+fn explicit_mcp_presents_the_selected_content() {
     let fixture = Fixture::new();
     for (index, expected) in [
         Part::Text {
@@ -122,29 +121,6 @@ fn explicit_frontends_present_the_same_selected_content() {
     .into_iter()
     .enumerate()
     {
-        let CliRequest::Invoke(cli) = cli::SPEC
-            .lower_cli_from([
-                "files",
-                "--pile",
-                fixture.pile.to_str().unwrap(),
-                "--key",
-                fixture.key.to_str().unwrap(),
-                "view",
-                &fixture.ids[index],
-            ])
-            .unwrap()
-        else {
-            panic!("expected invocation")
-        };
-        let mut cli_parts = Vec::new();
-        cli::execute(
-            &cli,
-            &mut Out::new(&mut |part| {
-                cli_parts.push(part);
-                Ok(())
-            }),
-        )
-        .unwrap();
         let mut mcp_parts = Vec::new();
         fixture
             .mcp()
@@ -159,7 +135,6 @@ fn explicit_frontends_present_the_same_selected_content() {
                 }),
             )
             .unwrap();
-        assert_eq!(cli_parts, [expected.clone()]);
         assert_eq!(mcp_parts, [expected]);
     }
 }

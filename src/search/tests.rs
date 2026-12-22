@@ -4,7 +4,6 @@ use crate::mcp::Faculty;
 use crate::out::{Out, Part};
 use crate::schemas::{config::config, files::file, memory::ctx, wiki, workspace};
 use crate::storage::{CollectionRoutes, Storage};
-use clap::Parser;
 use std::collections::{BTreeMap, BTreeSet};
 use triblespace::core::collection::{AdmissionPolicy, CollectionPolicy, CollectionStoreExt};
 use triblespace::core::metadata;
@@ -543,13 +542,12 @@ fn source_limits_follow_deduplication_and_memory_ties_are_stable() {
 }
 
 #[test]
-fn native_mcp_and_cli_share_the_report_and_catalog_registers_search() {
+fn native_and_mcp_share_the_report_and_catalog_registers_search() {
     let fixture = Fixture::new();
     fixture.knowledge("needle", "body", &[]);
     fixture.memory("needle memory");
     fixture.file(b"body", "needle.txt");
     let storage = fixture.pin();
-    let workspace = format!("{:x}", storage.selected_workspace().unwrap().id);
     let report = Search::with_storage(storage.clone())
         .query(Options {
             query: "needle",
@@ -579,34 +577,6 @@ fn native_mcp_and_cli_share_the_report_and_catalog_registers_search() {
     let native_json: serde_json::Value = serde_json::from_str(&report.json().unwrap()).unwrap();
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&mcp).unwrap(),
-        native_json
-    );
-    fixture.owner.close().unwrap();
-    let cli = super::cli::Cli::try_parse_from([
-        "search".to_owned(),
-        "--pile".to_owned(),
-        fixture
-            .directory
-            .path()
-            .join("search.pile")
-            .display()
-            .to_string(),
-        "--key".to_owned(),
-        fixture
-            .directory
-            .path()
-            .join("search.key")
-            .display()
-            .to_string(),
-        "--workspace".to_owned(),
-        workspace,
-        "query".to_owned(),
-        "needle".to_owned(),
-    ])
-    .unwrap();
-    let cli = capture(|out| super::cli::execute(cli, out));
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&cli).unwrap(),
         native_json
     );
 }

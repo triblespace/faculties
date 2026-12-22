@@ -562,9 +562,7 @@ fn resolve_predecessor(definitions: &[Habit], selector: &str) -> Result<Id> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::habits::cli::Cli;
     use crate::storage::initialize_signer;
-    use clap::CommandFactory;
     use triblespace::core::collection::{CollectionRead, CollectionRecord};
 
     #[test]
@@ -646,17 +644,6 @@ mod tests {
             Ok(())
         })?;
         storage.close()
-    }
-
-    #[test]
-    fn permanent_cli_has_no_branch_scope_head_or_migration_surface() {
-        let command = Cli::command();
-        for forbidden in ["branch", "branch_id", "scope", "head", "migrate"] {
-            assert!(!command
-                .get_arguments()
-                .any(|argument| argument.get_id() == forbidden));
-            assert!(command.find_subcommand(forbidden).is_none());
-        }
     }
 
     #[test]

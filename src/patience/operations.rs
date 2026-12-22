@@ -83,18 +83,11 @@ fn append_timeout_extension(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::patience::cli::Cli;
-    use clap::CommandFactory;
 
     use crate::schemas::cognition::DEFAULT_SCOPE_ID;
     use crate::schemas::patience::{exec_schema, KIND_TIMEOUT_EXTENSION_ID};
     use crate::storage::{initialize_signer, load_signer, open_pile_strict};
     use std::fs::File;
-
-    #[test]
-    fn cli_definition_is_consistent() {
-        Cli::command().debug_assert();
-    }
 
     fn test_id(byte: u8) -> Id {
         Id::new([byte; 16]).unwrap()
@@ -190,15 +183,5 @@ mod tests {
         assert!(format!("{error:#}").contains("load durable signing key"));
         assert!(!key_path.exists());
         assert_eq!(std::fs::metadata(&pile_path).unwrap().len(), before);
-    }
-
-    #[test]
-    fn permanent_cli_has_no_scope_or_branch_selector() {
-        let command = Cli::command();
-        for forbidden in ["scope", "branch", "branch_id"] {
-            assert!(!command
-                .get_arguments()
-                .any(|argument| argument.get_id() == forbidden));
-        }
     }
 }

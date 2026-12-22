@@ -230,12 +230,11 @@ fn repo_and_historical_scope_precede_both_channel_limits() {
 }
 
 #[test]
-fn cli_and_mcp_share_candidate_scope_and_source_output() {
-    use crate::code::{cli, mcp};
+fn mcp_renders_candidate_scope_and_source_output() {
+    use crate::code::mcp;
     use crate::mcp::Faculty;
     use crate::out::{Out, Part};
     use anybytes::Bytes;
-    use clap::Parser;
     let fixture = Fixture::new();
     fixture.repo(
         "consumer",
@@ -248,32 +247,6 @@ fn cli_and_mcp_share_candidate_scope_and_source_output() {
     let item = format!("{:x}", fixture.item("seed"));
     let pile = fixture.directory.path().join("code.pile");
     let key = fixture.directory.path().join("code.key");
-    let cli = cli::Cli::try_parse_from([
-        "code",
-        "--pile",
-        pile.to_str().unwrap(),
-        "--key",
-        key.to_str().unwrap(),
-        "candidates",
-        &item,
-        "--top",
-        "2",
-        "--source",
-        "--kind",
-        "fn",
-    ])
-    .unwrap();
-    let mut cli_text = String::new();
-    cli::execute(
-        cli,
-        &mut Out::new(&mut |part| {
-            if let Part::Text { text } = part {
-                cli_text.push_str(&text);
-            }
-            Ok(())
-        }),
-    )
-    .unwrap();
     let args = serde_json::to_vec(&serde_json::json!({
         "item": item, "top": 2, "source": true, "kind": "fn",
     }))
@@ -291,10 +264,9 @@ fn cli_and_mcp_share_candidate_scope_and_source_output() {
             }),
         )
         .unwrap();
-    assert_eq!(cli_text, mcp_text);
-    assert!(cli_text.contains("source from first placement"));
-    assert!(cli_text.contains("sensor::pulse();"));
-    assert!(cli_text.contains("Candidate evidence only"));
+    assert!(mcp_text.contains("source from first placement"));
+    assert!(mcp_text.contains("sensor::pulse();"));
+    assert!(mcp_text.contains("Candidate evidence only"));
 }
 
 /// A foundation of the Code collection is stranded on another host: the

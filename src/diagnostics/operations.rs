@@ -1148,9 +1148,7 @@ fn context(
 
 #[cfg(test)]
 mod tests {
-    use super::super::cli::Cli;
     use super::*;
-    use clap::Parser;
 
     use std::fs::File;
     use std::path::PathBuf;
@@ -1494,22 +1492,6 @@ mod tests {
         drop(snapshot);
         let reopened = std::fs::metadata(&fixture.pile).unwrap().len();
         assert_eq!(reopened, maintained);
-    }
-
-    #[test]
-    fn retired_branch_commands_and_selector_are_not_cli_surface() {
-        assert!(Cli::try_parse_from([
-            "diagnostics",
-            "--pile",
-            "x",
-            "--branch",
-            "cognition",
-            "scan"
-        ])
-        .is_err());
-        assert!(Cli::try_parse_from(["diagnostics", "--pile", "x", "chain"]).is_err());
-        assert!(Cli::try_parse_from(["diagnostics", "--pile", "x", "repair"]).is_err());
-        assert!(Cli::try_parse_from(["diagnostics", "--pile", "x", "migrate-legacy"]).is_err());
     }
 }
 

@@ -8,6 +8,7 @@ use faculties_secrets::encrypted::Encrypted;
 use faculties_secrets::resource::{DeliveryLimits, SecretTarget};
 use serde::Deserialize;
 use std::path::PathBuf;
+use triblespace::core::collection::CollectionHandle;
 use triblespace::prelude::{blobencodings, inlineencodings, Blob, Id, Inline, IntoBlob};
 use zeroize::Zeroizing;
 
@@ -207,8 +208,25 @@ fn secret_target(raw: &str) -> Result<SecretTarget> {
         .ok_or_else(|| invalid_arguments("secret must be an exact nonzero 32-digit version ID"))
 }
 
+fn parse_resource(raw: &str) -> std::result::Result<CollectionHandle, String> {
+    let raw = raw.trim().strip_prefix("blake3:").unwrap_or(raw.trim());
+    let bytes: [u8; 32] = hex::decode(raw)
+        .map_err(|_| "resource must be a 64-digit blob handle")?
+        .try_into()
+        .map_err(|_| "resource must be a 64-digit blob handle")?;
+    Ok(CollectionHandle::new(bytes))
+}
+
+fn parse_recipient_bytes(raw: &str) -> std::result::Result<[u8; 32], String> {
+    let trimmed = raw.trim().strip_prefix("blake3:").unwrap_or(raw.trim());
+    hex::decode(trimmed)
+        .map_err(|_| "recipient must be a 64-digit public key or key handle".to_owned())?
+        .try_into()
+        .map_err(|_| "recipient must be a 64-digit public key or key handle".to_owned())
+}
+
 fn resource_target(raw: &str) -> Result<SecretTarget> {
-    super::cli::parse_resource(raw)
+    parse_resource(raw)
         .map(SecretTarget::Resource)
         .map_err(invalid_arguments)
 }
@@ -411,8 +429,8 @@ impl Faculty for Secrets {
                         ))
                     }
                 };
-                let recipient = super::cli::parse_recipient_bytes(&args.recipient)
-                    .map_err(invalid_arguments)?;
+                let recipient =
+                    parse_recipient_bytes(&args.recipient).map_err(invalid_arguments)?;
                 let parse_time = |raw: String| {
                     raw.parse()
                         .map_err(|_| invalid_arguments("invalid delivery timestamp"))
@@ -626,42 +644,6 @@ mod tests {
                 .downcast_ref::<crate::mcp::InvalidArguments>()
                 .is_some());
             assert!(!path.exists());
-        }
-    }
-
-    #[test]
-    #[ignore = "manual: requires SECRETS_TEST_BIN pointing to this source's explicitly built secrets binary"]
-    fn totp_cli_mcp_subprocess_parity() {
-        let binary = std::env::var_os("SECRETS_TEST_BIN")
-            .expect("SECRETS_TEST_BIN is required; do not silently skip");
-        let (_directory, pile, key, adapter, args) = totp_fixture();
-        let mcp = current_totp(&adapter, args.clone());
-        let output = std::process::Command::new(binary)
-            .arg("--pile")
-            .arg(pile)
-            .arg("--key")
-            .arg(key)
-            .args([
-                "item-totp",
-                "--secret",
-                args["secret"].as_str().unwrap(),
-                "--body",
-                args["body"].as_str().unwrap(),
-                "--child",
-                args["child"].as_str().unwrap(),
-            ])
-            .env("DRIVE_ENDPOINT", "invalid-and-must-not-be-used")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let cli: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_totp(&cli);
-        if cli["valid_from_unix"] == mcp["valid_from_unix"] {
-            assert_eq!(cli["code"], mcp["code"]);
         }
     }
 

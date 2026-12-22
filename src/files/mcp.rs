@@ -280,7 +280,7 @@ impl Faculty for Files {
             "files_resolve" => {
                 let args: Resolve = decode_arguments(arguments)?;
                 let results = files.resolve(&args.selectors)?;
-                super::cli::emit_resolved(&args.selectors, results, out)
+                emit_resolved(&args.selectors, results, out)
             }
             "files_diff" => {
                 let args: Diff = decode_arguments(arguments)?;
@@ -289,6 +289,30 @@ impl Faculty for Files {
             other => bail!("Files MCP has no tool {other:?}"),
         }
     }
+}
+
+fn emit_resolved(
+    selectors: &[String],
+    results: Vec<Result<super::FileReference>>,
+    out: &mut Out<'_>,
+) -> Result<()> {
+    let mut resolved = 0;
+    for (selector, result) in selectors.iter().zip(results) {
+        match result {
+            Ok(reference) => {
+                out.line(format!("{selector}\tfiles:{}", reference.hex()))?;
+                resolved += 1;
+            }
+            Err(error) => out.note(format!("UNRESOLVED: {selector} — {error}"))?,
+        }
+    }
+    if resolved != selectors.len() {
+        out.note(format!(
+            "{resolved} resolved, {} unresolved",
+            selectors.len() - resolved
+        ))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

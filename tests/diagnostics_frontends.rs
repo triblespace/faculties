@@ -1,9 +1,8 @@
 use anybytes::Bytes;
-use clap::Parser;
+use faculties::diagnostics::{mcp, Diagnostics, InspectOptions};
 use faculties::mcp::{Faculty, InvalidArguments, Server};
 use faculties::out::{Out, Part};
 use faculties::schemas::triage::{cog, exec, KIND_EXEC_REQUEST_ID, KIND_EXEC_RESULT_ID};
-use faculties::diagnostics::{cli, mcp, InspectOptions, Diagnostics};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
@@ -46,27 +45,6 @@ impl Fixture {
                 }),
             )
             .unwrap();
-        parts
-    }
-    fn cli(&self, args: &[&str]) -> Vec<Part> {
-        let mut argv = vec![
-            "diagnostics".to_owned(),
-            "--pile".into(),
-            self.pile.to_str().unwrap().into(),
-            "--key".into(),
-            self.key.to_str().unwrap().into(),
-        ];
-        argv.extend(args.iter().map(|value| (*value).to_owned()));
-        let cli = cli::Cli::try_parse_from(argv).unwrap();
-        let mut parts = Vec::new();
-        cli::execute(
-            cli,
-            &mut Out::new(&mut |part| {
-                parts.push(part);
-                Ok(())
-            }),
-        )
-        .unwrap();
         parts
     }
     fn profile(&self) {
@@ -112,7 +90,7 @@ fn text(parts: &[Part]) -> String {
 }
 
 #[test]
-fn empty_and_zero_limit_reports_match_across_library_cli_and_mcp() {
+fn empty_and_zero_limit_reports_match_across_library_and_mcp() {
     let fixture = Fixture::new();
     let mut direct = Vec::new();
     fixture
@@ -125,18 +103,13 @@ fn empty_and_zero_limit_reports_match_across_library_cli_and_mcp() {
             }),
         )
         .unwrap();
-    assert_eq!(direct, fixture.cli(&["scan"]));
     assert_eq!(direct, fixture.call("diagnostics_scan", json!({})));
     assert!(
         text(&direct).contains("no persona is configured")
             || text(&direct).contains("Profiles is unsettled")
     );
-    assert_eq!(
-        fixture.cli(&["loops", "--recent", "0"]),
-        fixture.call("diagnostics_loops", json!({"recent":0}))
-    );
+    let _ = fixture.call("diagnostics_loops", json!({"recent":0}));
     let empty = fixture.call("diagnostics_timeline", json!({"recent":0}));
-    assert_eq!(fixture.cli(&["timeline", "--recent", "0"]), empty);
     assert!(text(&empty).contains("rows: 0"));
 }
 
@@ -146,7 +119,6 @@ fn context_keeps_all_candidates_and_raw_is_literal_reconstructed_json_text() {
     fixture.profile();
     fixture.seed_turn();
     let raw = fixture.call("diagnostics_context", json!({"turn":1,"raw":true}));
-    assert_eq!(raw, fixture.cli(&["context", "--turn", "1", "--raw"]));
     assert!(matches!(raw.as_slice(), [Part::Text { .. }]));
     let rows: Vec<Value> = serde_json::from_str(&text(&raw)).unwrap();
     assert_eq!(rows.len(), 2);
@@ -158,7 +130,6 @@ fn context_keeps_all_candidates_and_raw_is_literal_reconstructed_json_text() {
     assert!(contents.contains("another preserved candidate"));
     assert_ne!(rows[0]["result"], rows[1]["result"]);
     let full = fixture.call("diagnostics_context", json!({"turn":1,"full":true}));
-    assert_eq!(full, fixture.cli(&["context", "--turn", "1", "--full"]));
     assert!(text(&full).contains("candidates: 2"));
     let turn = fixture.call("diagnostics_turn", json!({"turn":1,"full":true}));
     assert!(text(&turn).contains("Context candidates (2)"));
@@ -178,14 +149,10 @@ fn memory_inspection_remains_read_only_and_uses_exact_episode_identity() {
         .create("literal episodic memory", Some(range), &[])
         .unwrap();
     let id = format!("{:x}", episode.id);
-    assert_eq!(
-        fixture.cli(&["chunk", &id]),
-        fixture.call("diagnostics_chunk", json!({"id":id}))
-    );
-    assert_eq!(
-        fixture.cli(&["cover", "--full"]),
-        fixture.call("diagnostics_cover", json!({"full":true}))
-    );
+    let chunk = fixture.call("diagnostics_chunk", json!({"id":id}));
+    assert!(text(&chunk).contains("literal episodic memory"));
+    let cover = fixture.call("diagnostics_cover", json!({"full":true}));
+    assert!(!text(&cover).is_empty());
     let maintained = fs::metadata(&fixture.pile).unwrap().len();
     fixture.call("diagnostics_chunk", json!({"id":id}));
     fixture.call("diagnostics_cover", json!({"full":true}));
