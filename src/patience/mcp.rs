@@ -44,6 +44,10 @@ impl Faculty for Patience {
         TOOLS
     }
 
+    fn required_roles(&self) -> &'static [triblespace::core::id::Id] {
+        &[crate::schemas::cognition::DEFAULT_SCOPE_ID]
+    }
+
     fn call(&self, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()> {
         if name != "patience_extend" {
             bail!("Patience MCP has no tool {name:?}");

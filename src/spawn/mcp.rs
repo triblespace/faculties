@@ -264,6 +264,10 @@ impl Faculty for Spawn {
         TOOLS
     }
 
+    fn required_roles(&self) -> &'static [triblespace::core::id::Id] {
+        &[crate::schemas::spawn::DEFAULT_SCOPE_ID]
+    }
+
     fn call(&self, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()> {
         match name {
             "zooid_spawn" => {

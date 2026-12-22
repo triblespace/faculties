@@ -331,6 +331,10 @@ impl Faculty for Teams {
     fn tools(&self) -> &[Tool] {
         TOOLS
     }
+
+    fn required_roles(&self) -> &'static [triblespace::core::id::Id] {
+        &[crate::schemas::teams::DEFAULT_SCOPE_ID]
+    }
     fn call(&self, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()> {
         match name {
             "teams_read" => {
@@ -379,7 +383,8 @@ impl Faculty for Teams {
                         crate::files::operations::Files::with_storage(teams.storage().clone());
                     args.decode_attachments(&files)?
                 };
-                let value = teams.send(&args.present_as, &args.chat_id, &args.text, &attachments)?;
+                let value =
+                    teams.send(&args.present_as, &args.chat_id, &args.text, &attachments)?;
                 render::activity(&value, out)?;
                 render::sent(&value.value, out)
             }

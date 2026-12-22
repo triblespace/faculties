@@ -53,6 +53,10 @@ impl Faculty for Reason {
         TOOLS
     }
 
+    fn required_roles(&self) -> &'static [triblespace::core::id::Id] {
+        &[crate::schemas::cognition::DEFAULT_SCOPE_ID]
+    }
+
     fn call(&self, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()> {
         if name != "reason_record" {
             bail!("Reason MCP has no tool {name:?}");

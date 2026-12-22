@@ -55,6 +55,10 @@ impl Faculty for Schemas {
         TOOLS
     }
 
+    fn required_roles(&self) -> &'static [triblespace::core::id::Id] {
+        &[crate::schemas::atlas::DEFAULT_SCOPE_ID]
+    }
+
     fn call(&self, name: &str, arguments: Bytes, output: &mut Out<'_>) -> Result<()> {
         match name {
             "schemas_list" => {

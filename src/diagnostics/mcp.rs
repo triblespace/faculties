@@ -81,6 +81,14 @@ impl Faculty for Diagnostics {
     fn tools(&self) -> &[Tool] {
         TOOLS
     }
+
+    fn required_roles(&self) -> &'static [triblespace::core::id::Id] {
+        &[
+            crate::schemas::cognition::DEFAULT_SCOPE_ID,
+            crate::schemas::headspace::DEFAULT_SCOPE_ID,
+            crate::schemas::memory::DEFAULT_SCOPE_ID,
+        ]
+    }
     fn call(&self, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()> {
         let diagnostics = &self.operations;
         match name {

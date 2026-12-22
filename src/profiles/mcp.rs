@@ -139,6 +139,14 @@ impl Faculty for Profiles {
     fn tools(&self) -> &[Tool] {
         TOOLS
     }
+
+    fn required_roles(&self) -> &'static [triblespace::core::id::Id] {
+        &[
+            crate::schemas::headspace::DEFAULT_SCOPE_ID,
+            crate::schemas::cognition::DEFAULT_SCOPE_ID,
+            crate::secrets::DEFAULT_SCOPE_ID,
+        ]
+    }
     fn call(&self, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()> {
         let profiles = &self.operations;
         match name {

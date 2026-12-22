@@ -84,6 +84,14 @@ pub trait ScopedFaculty {
         Ok(Vec::new())
     }
 
+    /// Optional per-grant static tool filter resolved once per request
+    /// (`tools/list` or `tools/call`). Returning `false` for a tool name omits
+    /// it from `tools/list` and rejects `tools/call` with `-32602`.
+    fn tool_filter(&self, grant: Id) -> Result<Option<Box<dyn Fn(&str) -> bool + '_>>> {
+        let _ = grant;
+        Ok(None)
+    }
+
     /// Optional opaque notification scope (for example, the pinned workspace ID)
     /// used to route `notifications/tools/list_changed` strictly to sessions
     /// bound to that scope without leaking changes across grants.
@@ -1191,14 +1199,32 @@ impl<'a> Worker<'a> {
             },
             Command::Post(bytes) => {
                 if let Some(id) = session_id {
+                    let scoped_filter = match principal {
+                        Principal::Node => None,
+                        Principal::Scoped(grant) => {
+                            let scoped = self.scoped.expect("checked above");
+                            match scoped.tool_filter(grant) {
+                                Ok(filter) => filter,
+                                Err(_) => {
+                                    self.evict_scoped(grant);
+                                    return Dispatch::Reply(error(
+                                        StatusCode::UNAUTHORIZED,
+                                        "Hosted MCP grant is withdrawn or its workspace binding changed",
+                                    ));
+                                }
+                            }
+                        }
+                    };
                     let session = self.sessions.get_mut(&id).expect("validated above");
                     let response = match principal {
                         Principal::Node => session.rpc.route(bytes),
                         Principal::Scoped(grant) => {
                             let scoped = self.scoped.expect("checked above");
-                            session
-                                .rpc
-                                .route_with_dynamic(bytes, Some(&|| scoped.dynamic_tools(grant)))
+                            session.rpc.route_with_scope(
+                                bytes,
+                                Some(&|| scoped.dynamic_tools(grant)),
+                                scoped_filter.as_deref(),
+                            )
                         }
                     };
                     session.touched = Instant::now();
@@ -3400,5 +3426,127 @@ mod tests {
         let _ = stop_tx.send(());
         server.join().unwrap().unwrap();
         assert_eq!(changes.active_streams(), 0);
+    }
+
+    #[test]
+    fn scoped_allows_tool_filters_list_and_refuses_call() {
+        use super::super::Tool;
+        struct TwoTools;
+        const TWO_TOOLS: &[Tool] = &[
+            Tool {
+                name: "shared_tool",
+                description: "allowed on all grants",
+                input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+            },
+            Tool {
+                name: "private_only_tool",
+                description: "allowed only on grant A",
+                input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+            },
+        ];
+        impl Faculty for TwoTools {
+            fn tools(&self) -> &[Tool] {
+                TWO_TOOLS
+            }
+            fn call(
+                &self,
+                name: &str,
+                _arguments: super::super::Bytes,
+                out: &mut crate::out::Out<'_>,
+            ) -> Result<()> {
+                out.text(format!("ok:{name}"))
+            }
+        }
+        struct FilterScoped {
+            grant_a: Id,
+            catalog: TwoTools,
+        }
+        impl ScopedFaculty for FilterScoped {
+            fn catalog(&self) -> &dyn Faculty {
+                &self.catalog
+            }
+            fn check(&self, _grant: Id) -> Result<()> {
+                Ok(())
+            }
+            fn tool_filter(&self, grant: Id) -> Result<Option<Box<dyn Fn(&str) -> bool + '_>>> {
+                let is_a = grant == self.grant_a;
+                Ok(Some(Box::new(move |name: &str| {
+                    is_a || name != "private_only_tool"
+                })))
+            }
+            fn call(
+                &self,
+                _grant: Id,
+                name: &str,
+                arguments: super::super::Bytes,
+                out: &mut crate::out::Out<'_>,
+            ) -> Result<()> {
+                self.catalog.call(name, arguments, out)
+            }
+        }
+
+        let grant_a = *triblespace::core::id::genid();
+        let grant_b = *triblespace::core::id::genid();
+        let scoped = FilterScoped {
+            grant_a,
+            catalog: TwoTools,
+        };
+        let mut rpc_a = Server::new(&[scoped.catalog()]).unwrap();
+        let mut rpc_b = Server::new(&[scoped.catalog()]).unwrap();
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#;
+        let ready = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        for rpc in [&mut rpc_a, &mut rpc_b] {
+            rpc.dispatch(super::super::Bytes::from(init.as_bytes().to_vec()))
+                .unwrap();
+            rpc.dispatch(super::super::Bytes::from(ready.as_bytes().to_vec()))
+                .unwrap();
+        }
+        let list_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
+        let call_priv = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"private_only_tool","arguments":{}}}"#;
+
+        let filter_a = scoped.tool_filter(grant_a).unwrap();
+        let list_a = match rpc_a
+            .route_with_scope(
+                super::super::Bytes::from(list_req.as_bytes().to_vec()),
+                None,
+                filter_a.as_deref(),
+            )
+            .unwrap()
+        {
+            super::super::Routed::Reply(Some(reply)) => reply,
+            _ => panic!("expected reply for list_a"),
+        };
+        assert!(list_a.contains("shared_tool") && list_a.contains("private_only_tool"));
+
+        let filter_b = scoped.tool_filter(grant_b).unwrap();
+        let list_b = match rpc_b
+            .route_with_scope(
+                super::super::Bytes::from(list_req.as_bytes().to_vec()),
+                None,
+                filter_b.as_deref(),
+            )
+            .unwrap()
+        {
+            super::super::Routed::Reply(Some(reply)) => reply,
+            _ => panic!("expected reply for list_b"),
+        };
+        assert!(list_b.contains("shared_tool"));
+        assert!(!list_b.contains("private_only_tool"), "{list_b}");
+
+        let call_b = match rpc_b
+            .route_with_scope(
+                super::super::Bytes::from(call_priv.as_bytes().to_vec()),
+                None,
+                filter_b.as_deref(),
+            )
+            .unwrap()
+        {
+            super::super::Routed::Reply(Some(reply)) => reply,
+            _ => panic!("expected rejection reply for hidden tool on grant_b"),
+        };
+        assert!(
+            call_b.contains("-32602") && call_b.contains("Unknown tool"),
+            "{call_b}"
+        );
     }
 }

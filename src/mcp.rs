@@ -37,6 +37,7 @@ pub use anybytes::Bytes;
 use anyhow::{anyhow, bail, Result};
 use base64::Engine as _;
 use serde::de::DeserializeOwned;
+use triblespace::core::id::Id;
 use triblespace::core::import::scanner as sc;
 
 use crate::archive_source::{canonical_json_string as quote, string};
@@ -72,6 +73,12 @@ pub trait Faculty {
     /// without restarting the MCP session. Default: none.
     fn dynamic_tools(&self) -> Result<Vec<DynamicTool>> {
         Ok(Vec::new())
+    }
+    /// Collection roles that must be configured in an explicit workspace route
+    /// table for this faculty's static tools to be advertised and callable
+    /// there. Empty means the faculty needs no specific workspace role.
+    fn required_roles(&self) -> &'static [Id] {
+        &[]
     }
     /// A launcher may add explicit request context without leaking a dynamic
     /// schema into static storage. Ordinary faculty schemas stay unchanged.
@@ -110,6 +117,9 @@ impl<T: Faculty + ?Sized> Faculty for Arc<T> {
     }
     fn dynamic_tools(&self) -> Result<Vec<DynamicTool>> {
         (**self).dynamic_tools()
+    }
+    fn required_roles(&self) -> &'static [Id] {
+        (**self).required_roles()
     }
     fn input_schema<'a>(&'a self, tool: &'a Tool) -> &'a str {
         (**self).input_schema(tool)
@@ -426,6 +436,15 @@ impl<'a> Server<'a> {
         bytes: Bytes,
         extra_dynamic: Option<&dyn Fn() -> Result<Vec<DynamicTool>>>,
     ) -> Result<Routed> {
+        self.route_with_scope(bytes, extra_dynamic, None)
+    }
+
+    fn route_with_scope(
+        &mut self,
+        bytes: Bytes,
+        extra_dynamic: Option<&dyn Fn() -> Result<Vec<DynamicTool>>>,
+        allowed: Option<&dyn Fn(&str) -> bool>,
+    ) -> Result<Routed> {
         let reply = |response: Result<String>| response.map(Some).map(Routed::Reply);
         if bytes.len() > self.limits.request_bytes {
             bail!("MCP request exceeds {} bytes", self.limits.request_bytes);
@@ -500,8 +519,13 @@ impl<'a> Server<'a> {
             "tools/list" | "tools/call" if self.state != State::Ready => {
                 Err(RpcError::new(-32000, "MCP initialization is not complete"))
             }
-            "tools/list" => self.list(request.params, self.result_budget(&id), extra_dynamic),
-            "tools/call" => match self.prepare(request.params, extra_dynamic) {
+            "tools/list" => self.list(
+                request.params,
+                self.result_budget(&id),
+                extra_dynamic,
+                allowed,
+            ),
+            "tools/call" => match self.prepare(request.params, extra_dynamic, allowed) {
                 Ok((faculty_index, name, arguments)) => {
                     return Ok(Routed::Call(Call {
                         faculty_index,
@@ -559,6 +583,7 @@ impl<'a> Server<'a> {
         params: Option<Bytes>,
         budget: usize,
         extra_dynamic: Option<&dyn Fn() -> Result<Vec<DynamicTool>>>,
+        allowed: Option<&dyn Fn(&str) -> bool>,
     ) -> std::result::Result<String, RpcError> {
         if let Some(params) = params {
             let cursor = fields::<1>(params, ["cursor"])?;
@@ -568,8 +593,7 @@ impl<'a> Server<'a> {
                 ));
             }
         }
-        let mut seen: BTreeSet<String> =
-            self.tools.iter().map(|tool| tool.name.to_owned()).collect();
+        let mut seen = BTreeSet::new();
         let mut result = String::from("{\"tools\":[");
         let mut first = true;
         let mut push_descriptor = |descriptor: &str| -> std::result::Result<(), RpcError> {
@@ -588,6 +612,12 @@ impl<'a> Server<'a> {
             Ok(())
         };
         for tool in &self.tools {
+            if let Some(allow) = allowed {
+                if !allow(tool.name) {
+                    continue;
+                }
+            }
+            seen.insert(tool.name.to_owned());
             push_descriptor(&tool.descriptor)?;
         }
         for faculty in &self.faculties {
@@ -642,10 +672,18 @@ impl<'a> Server<'a> {
         &self,
         params: Option<Bytes>,
         extra_dynamic: Option<&dyn Fn() -> Result<Vec<DynamicTool>>>,
+        allowed: Option<&dyn Fn(&str) -> bool>,
     ) -> std::result::Result<(usize, String, Bytes), RpcError> {
         let params = fields::<2>(required_params(params)?, ["name", "arguments"])?;
         let name = required_string(params[0].clone(), "name")?;
-        let faculty_index = if let Some(tool) = self.tools.iter().find(|tool| name == tool.name) {
+        let static_tool = self.tools.iter().find(|tool| name == tool.name);
+        let static_allowed = match (static_tool, allowed) {
+            (Some(tool), Some(allow)) if allow(tool.name) => Some(tool),
+            (Some(_), Some(_)) => None,
+            (tool, None) => tool,
+            (None, Some(_)) => None,
+        };
+        let faculty_index = if let Some(tool) = static_allowed {
             tool.index
         } else {
             let mut matched = None;
