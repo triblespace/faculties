@@ -4,7 +4,6 @@ use faculties::mcp::{Faculty, InvalidArguments};
 use faculties::out::{Out, Part};
 use faculties::storage::initialize_signer;
 use serde_json::json;
-use std::process::Command;
 
 #[test]
 fn observations_measure_the_knowledge_frontier_and_both_frontends_present_them() {
@@ -51,13 +50,13 @@ fn observations_measure_the_knowledge_frontier_and_both_frontends_present_them()
     assert!(research.hubs(0).unwrap().rows.is_empty());
 
     let adapter = health::mcp::KnowledgeHealth::new(pile.clone(), Some(key.clone()));
-    for (verb, tool) in [
-        (&["health"][..], "knowledge_health"),
-        (&["tag", "counts"], "knowledge_tag_counts"),
-        (&["quality"], "knowledge_quality"),
-        (&["hubs"], "knowledge_hubs"),
-        (&["risk"], "knowledge_risk"),
-        (&["orphans"], "knowledge_orphans"),
+    for tool in [
+        "knowledge_health",
+        "knowledge_tag_counts",
+        "knowledge_quality",
+        "knowledge_hubs",
+        "knowledge_risk",
+        "knowledge_orphans",
     ] {
         let mut text = String::new();
         adapter
@@ -73,23 +72,7 @@ fn observations_measure_the_knowledge_frontier_and_both_frontends_present_them()
                 }),
             )
             .unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_knowledge"))
-            .arg("--pile")
-            .arg(&pile)
-            .arg("--key")
-            .arg(&key)
-            .args(verb)
-            .env_remove("DRIVE_ENDPOINT")
-            .env_remove("DRIVE_KEY")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(String::from_utf8(output.stdout).unwrap(), text, "{tool}");
-        assert!(!text.is_empty());
+        assert!(!text.is_empty(), "{tool}");
     }
 }
 

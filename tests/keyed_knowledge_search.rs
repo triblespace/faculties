@@ -14,10 +14,12 @@
 //! Scratch piles and throwaway keys in temporary directories only.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
 
-use faculties::knowledge::Knowledge;
+use faculties::knowledge::{self, Knowledge};
+use faculties::mcp::Faculty;
+use faculties::out::{Out, Part};
 use faculties::storage::{CollectionRoutes, Storage};
+use serde_json::json;
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
 use triblespace::core::capability::capability_action;
 use triblespace::core::capability::keyed::KeyedCapabilityProof;
@@ -69,32 +71,12 @@ impl Fixture {
         )
     }
 
-    /// `knowledge search` with a scrubbed environment, the successor as the
-    /// configured `wiki` collection, and `key` as the host's key file.
-    fn search(&self, key: &Path) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_knowledge"));
-        for (name, _) in std::env::vars_os() {
-            if name.to_string_lossy().starts_with("TRIBLESPACE_") {
-                command.env_remove(name);
-            }
-        }
-        command
-            .env_remove("PILE")
-            .env_remove("PERSONA")
-            .env(
-                faculties::collection_names::override_env_name(
-                    faculties::schemas::wiki::DEFAULT_SCOPE_ID,
-                ),
-                hex::encode(self.successor.handle().raw),
-            )
-            .current_dir(&self.dir)
-            .arg("--pile")
-            .arg(&self.pile)
-            .arg("--key")
-            .arg(key)
-            .args(["search", NEEDLE])
-            .output()
-            .unwrap()
+    /// `knowledge_search` through the MCP adapter with the successor selected
+    /// explicitly via `CollectionRoutes` and `key` as the host's key file.
+    fn search(&self, key: &Path) -> SearchOutcome {
+        let storage =
+            Storage::new(self.pile.clone(), Some(key.to_path_buf())).with_collections(self.routes());
+        run_mcp_search(knowledge::mcp::Knowledge::with_storage(storage), NEEDLE)
     }
 
     /// The keyed ATTACH records `host` signed for the successor's Rank9
@@ -199,22 +181,65 @@ fn fixture() -> Fixture {
     }
 }
 
-fn text(output: &Output) -> String {
+#[derive(Debug, PartialEq, Eq)]
+struct SearchOutcome {
+    ok: bool,
+    stdout: String,
+    stderr: String,
+}
+
+fn run_mcp_search(adapter: knowledge::mcp::Knowledge, query: &str) -> SearchOutcome {
+    let mut stdout = String::new();
+    let mut notes = String::new();
+    match adapter.call(
+        "knowledge_search",
+        serde_json::to_vec(&json!({"query": query})).unwrap().into(),
+        &mut Out::new(&mut |part| {
+            match part {
+                Part::Text { text } => stdout.push_str(&text),
+                Part::Note { text } => {
+                    notes.push_str("note: ");
+                    notes.push_str(&text);
+                    notes.push('\n');
+                }
+                other => panic!("unexpected part: {other:?}"),
+            }
+            Ok(())
+        }),
+    ) {
+        Ok(()) => SearchOutcome {
+            ok: true,
+            stdout,
+            stderr: notes,
+        },
+        Err(error) => {
+            if !notes.is_empty() {
+                notes.push('\n');
+            }
+            notes.push_str(&format!("{error:#}"));
+            SearchOutcome {
+                ok: false,
+                stdout,
+                stderr: notes,
+            }
+        }
+    }
+}
+
+fn text(output: &SearchOutcome) -> String {
     format!(
-        "status {:?}\nstdout:\n{}\nstderr:\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        "ok={}\nstdout:\n{}\nstderr:\n{}",
+        output.ok, output.stdout, output.stderr
     )
 }
 
 /// The search answered, without the revision, and named the successor's
 /// one foundation as unread.
-fn assert_unread(output: &Output, fixture: &Fixture, who: &str) {
+fn assert_unread(output: &SearchOutcome, fixture: &Fixture, who: &str) {
     let all = text(output);
-    assert!(output.status.success(), "{who}: search must answer: {all}");
+    assert!(output.ok, "{who}: search must answer: {all}");
     assert!(
-        !String::from_utf8_lossy(&output.stdout).contains(&fixture.revision),
+        !output.stdout.contains(&fixture.revision),
         "{who}: found the revision without its own attachment: {all}"
     );
     assert!(
@@ -223,12 +248,12 @@ fn assert_unread(output: &Output, fixture: &Fixture, who: &str) {
     );
 }
 
-fn assert_found(output: &Output, fixture: &Fixture, who: &str) {
+fn assert_found(output: &SearchOutcome, fixture: &Fixture, who: &str) {
     let all = text(output);
-    assert!(output.status.success(), "{who}: search must answer: {all}");
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.ok, "{who}: search must answer: {all}");
     assert!(
-        stdout
+        output
+            .stdout
             .lines()
             .any(|line| line.starts_with(&fixture.revision) && line.contains(TITLE)),
         "{who}: the known revision must be found: {all}"
@@ -325,7 +350,7 @@ fn read_is_decided_for_the_keyed_signer_before_any_attachment() {
     // maintenance, before anything is attached.
     let output = fixture.search(&fixture.key("c"));
     let all = text(&output);
-    assert!(!output.status.success(), "C must be refused: {all}");
+    assert!(!output.ok, "C must be refused: {all}");
     assert!(all.contains("not admitted to READ"), "{all}");
     assert!(!all.contains(&fixture.revision), "{all}");
     let before = fixture.len();
@@ -341,7 +366,7 @@ fn read_is_decided_for_the_keyed_signer_before_any_attachment() {
     // D: key not resident. Undecided: missing evidence, also refused.
     let output = fixture.search(&fixture.key("d"));
     let all = text(&output);
-    assert!(!output.status.success(), "D must be refused: {all}");
+    assert!(!output.ok, "D must be refused: {all}");
     assert!(all.contains("cannot decide READ"), "{all}");
     let d = signing_key_file::load_typed(&fixture.key("d")).unwrap();
     assert!(
@@ -371,7 +396,7 @@ fn legacy_and_hostless_readers_keep_their_behaviour() {
         text(&after),
         "keyed attaches change nothing for a legacy host"
     );
-    assert!(!String::from_utf8_lossy(&after.stdout).contains(&fixture.revision));
+    assert!(!after.stdout.contains(&fixture.revision));
 
     // A hostless reader believes no keyed attachment either.
     let mut pile = Pile::open(&fixture.pile).unwrap();
@@ -389,7 +414,7 @@ fn legacy_and_hostless_readers_keep_their_behaviour() {
     signing_key_file::init_typed(&typed_ed25519, SCHEME_ED25519).unwrap();
     let output = fixture.search(&typed_ed25519);
     let all = text(&output);
-    assert!(!output.status.success(), "{all}");
+    assert!(!output.ok, "{all}");
     assert!(all.contains("typed Ed25519"), "{all}");
 }
 
@@ -409,28 +434,13 @@ fn a_legacy_store_keeps_working() {
             false,
         )
         .unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_knowledge"));
-    for (name, _) in std::env::vars_os() {
-        if name.to_string_lossy().starts_with("TRIBLESPACE_") {
-            command.env_remove(name);
-        }
-    }
-    let output = command
-        .env_remove("PILE")
-        .env_remove("PERSONA")
-        .arg("--pile")
-        .arg(&pile)
-        .arg("--key")
-        .arg(&key)
-        .args(["search", "legacyneedle"])
-        .output()
-        .unwrap();
-    let all = text(&output);
-    assert!(output.status.success(), "{all}");
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains(&format!("{created:x}")),
-        "{all}"
+    let output = run_mcp_search(
+        knowledge::mcp::Knowledge::new(pile, Some(key)),
+        "legacyneedle",
     );
+    let all = text(&output);
+    assert!(output.ok, "{all}");
+    assert!(output.stdout.contains(&format!("{created:x}")), "{all}");
 }
 
 #[test]

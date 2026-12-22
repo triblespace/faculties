@@ -119,6 +119,44 @@ fn receipt_id(parts: &[Part]) -> String {
 const RANGE: &str = "2026-09-01T00:00:00..2026-09-02T00:00:00";
 
 #[test]
+fn distinct_reader_child_helper() {
+    let Ok(pile) = std::env::var("FACULTIES_MEMORY_DR_PILE") else {
+        return;
+    };
+    let key = std::env::var("FACULTIES_MEMORY_DR_KEY").unwrap();
+    let selector = std::env::var("FACULTIES_MEMORY_DR_SELECTOR").unwrap();
+    let adapter = mcp::Memory::new(PathBuf::from(pile), Some(PathBuf::from(key)));
+    let mut stdout = String::new();
+    let mut notes = String::new();
+    match adapter.call(
+        "memory_show",
+        serde_json::to_vec(&json!({"selector": selector}))
+            .unwrap()
+            .into(),
+        &mut Out::new(&mut |part| {
+            match part {
+                Part::Text { text } => stdout.push_str(&text),
+                Part::Note { text } => {
+                    notes.push_str(&text);
+                    notes.push('\n');
+                }
+                other => panic!("unexpected part: {other:?}"),
+            }
+            Ok(())
+        }),
+    ) {
+        Ok(()) => {
+            print!("{stdout}");
+            eprint!("{notes}");
+        }
+        Err(error) => {
+            eprint!("{notes}{error:#}");
+            std::process::exit(1);
+        }
+    }
+}
+
+#[test]
 fn distinct_reader_writes_nothing_fetches_no_cold_root_and_names_what_it_cannot_believe() {
     use std::collections::BTreeSet;
     use std::process::Command;
@@ -200,12 +238,11 @@ fn distinct_reader_writes_nothing_fetches_no_cold_root_and_names_what_it_cannot_
 
     // The override belongs only to this child. Both keys address exactly the
     // same resident descriptors, without a process-global environment change.
-    let output = Command::new(env!("CARGO_BIN_EXE_memory"))
-        .arg("--pile")
-        .arg(&fixture.pile)
-        .arg("--key")
-        .arg(&reader_key)
-        .arg(format!("{warm_id:x}"))
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "distinct_reader_child_helper", "--nocapture"])
+        .env("FACULTIES_MEMORY_DR_PILE", &fixture.pile)
+        .env("FACULTIES_MEMORY_DR_KEY", &reader_key)
+        .env("FACULTIES_MEMORY_DR_SELECTOR", format!("{warm_id:x}"))
         .env(
             override_env_name(DEFAULT_SCOPE_ID),
             hex::encode(source.handle().raw),
@@ -219,7 +256,6 @@ fn distinct_reader_writes_nothing_fetches_no_cold_root_and_names_what_it_cannot_
     // believe and names both foundations as unread, the warm one included.
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
-    assert!(output.stdout.is_empty());
     for unread in [warm, cold] {
         assert!(stderr.contains(&hex::encode(unread.raw)), "{stderr}");
     }

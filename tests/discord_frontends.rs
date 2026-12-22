@@ -87,27 +87,19 @@ fn call(faculty: &discord::mcp::Discord, tool: &str, args: Value) -> Result<Stri
 }
 
 #[test]
-fn cli_and_mcp_bind_the_same_exact_secret_without_returning_plaintext() {
+fn mcp_binds_exact_secret_without_returning_plaintext() {
     let fixture = Fixture::new();
     let plaintext = b"synthetic-frontend-credential";
     let secret = faculties::secrets::Secrets::new(fixture.pile.clone(), Some(fixture.key.clone()))
         .add("bot", plaintext)
         .unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_discord"));
-    clean_child(&mut command);
-    let output = command
-        .arg("--pile")
-        .arg(&fixture.pile)
-        .arg("--key")
-        .arg(&fixture.key)
-        .args(["auth", "set", &format!("{secret:X}")])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let first = call(
+        &fixture.mcp(),
+        "discord_auth_set",
+        json!({"secret_version": format!("{secret:X}")}),
+    )
+    .unwrap();
+    assert!(first.contains(&format!("{secret:X}")));
     let status = call(&fixture.mcp(), "discord_auth_status", json!({})).unwrap();
     assert!(status.contains(&format!("{secret:X}")));
     assert!(status.contains("settled"));
@@ -119,11 +111,9 @@ fn cli_and_mcp_bind_the_same_exact_secret_without_returning_plaintext() {
     .unwrap();
     assert!(response.contains(&format!("{secret:X}")));
     let text = std::str::from_utf8(plaintext).unwrap();
-    for rendered in [&status, &response] {
+    for rendered in [&first, &status, &response] {
         assert!(!rendered.contains(text));
     }
-    assert!(!String::from_utf8_lossy(&output.stdout).contains(text));
-    assert!(!String::from_utf8_lossy(&output.stderr).contains(text));
     assert_eq!(
         fixture
             .operations()
@@ -165,26 +155,6 @@ fn native_and_mcp_resident_reads_need_no_bot_token() {
         call(&fixture.mcp(), "discord_read", json!({})).unwrap()
     );
 
-    // The CLI `read` is resident-only since e9e1addd, like `discord_read`:
-    // no token, and the same rendering as MCP.
-    let run = |args: &[&str]| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_discord"));
-        clean_child(&mut command);
-        command
-            .arg("--pile")
-            .arg(&fixture.pile)
-            .arg("--key")
-            .arg(&fixture.key)
-            .args(args)
-            .output()
-            .unwrap()
-    };
-    let output = run(&["read", CHANNEL]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
     let channel = fixture
         .operations()
         .read(ReadOptions {
@@ -193,15 +163,13 @@ fn native_and_mcp_resident_reads_need_no_bot_token() {
         })
         .unwrap();
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        call(&fixture.mcp(), "discord_read", json!({"channel_id": CHANNEL})).unwrap(),
         collect(|out| discord::render::history(&channel, out)).unwrap()
     );
 
     // Fetching from Discord is `pull`, and that still needs the token.
-    let output = run(&["pull", CHANNEL]);
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr)
-        .contains("Discord authentication is not configured"));
+    let error = call(&fixture.mcp(), "discord_pull", json!({"channel_id": CHANNEL})).unwrap_err();
+    assert!(format!("{error:#}").contains("Discord authentication is not configured"));
 }
 
 #[test]
@@ -466,13 +434,6 @@ fn mcp_does_not_inherit_an_ambient_bot_token_and_cli_help_redacts_it() {
         .unwrap_err()
         .to_string()
         .contains("Discord authentication is not configured"));
-    let output = Command::new(env!("CARGO_BIN_EXE_discord"))
-        .arg("--help")
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    assert!(!String::from_utf8_lossy(&output.stdout).contains("test-only-secret-environment-token"));
-    assert!(!String::from_utf8_lossy(&output.stderr).contains("test-only-secret-environment-token"));
 }
 
 #[test]
@@ -542,22 +503,6 @@ fn read_shows_each_message_id_and_what_a_reply_replies_to() {
         )),
         "{shown}"
     );
-    let mut command = Command::new(env!("CARGO_BIN_EXE_discord"));
-    clean_child(&mut command);
-    let output = command
-        .arg("--pile")
-        .arg(&fixture.pile)
-        .arg("--key")
-        .arg(&fixture.key)
-        .args(["read", CHANNEL, "--limit", "0"])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(String::from_utf8_lossy(&output.stdout), shown);
 }
 
 /// A reply to a message the channel does not hold is refused by CLI and MCP
@@ -586,27 +531,11 @@ fn cli_and_mcp_refuse_a_reply_to_a_message_not_stored_in_the_channel() {
             )),
             "{error:#}"
         );
-        let mut command = Command::new(env!("CARGO_BIN_EXE_discord"));
-        clean_child(&mut command);
-        let output = command
-            .arg("--pile")
-            .arg(&fixture.pile)
-            .arg("--key")
-            .arg(&fixture.key)
-            .args(["send", "100000000000000020", "hi", "--reply-to", target])
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("so nothing was sent"),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
     }
 }
 
 #[test]
-fn cli_and_mcp_index_and_search_live_discord_messages() {
+fn index_and_mcp_search_live_discord_messages() {
     let fixture = Fixture::new();
     fixture.publish(observation(
         "100000000000000031",
@@ -621,26 +550,8 @@ fn cli_and_mcp_index_and_search_live_discord_messages() {
         Some(20.0),
     ));
 
-    let mut idx = Command::new(env!("CARGO_BIN_EXE_discord"));
-    clean_child(&mut idx);
-    let idx_out = idx
-        .arg("--pile")
-        .arg(&fixture.pile)
-        .arg("--key")
-        .arg(&fixture.key)
-        .args(["index"])
-        .output()
-        .unwrap();
-    assert!(
-        idx_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&idx_out.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&idx_out.stdout).contains("Indexed Discord:"),
-        "{}",
-        String::from_utf8_lossy(&idx_out.stdout)
-    );
+    let docs = fixture.operations().index().unwrap();
+    assert!(docs[0] + docs[1] > 0, "{docs:?}");
 
     let mcp_ranked = call(
         &fixture.mcp(),
