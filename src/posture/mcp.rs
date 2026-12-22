@@ -1,11 +1,11 @@
 //! Finite native Posture tools. Pile/key configuration is trusted launcher
 //! state; caller-supplied names and prose never cause host path/stdin access.
 //! Only the two explicit semantic tools may load a local embedding model.
-use super::{DocumentInput, ListOptions, Posture as Operations, TextInput, presentation};
-use crate::mcp::{Faculty, Tool, decode_arguments, invalid_arguments};
+use super::{presentation, DocumentInput, ListOptions, Posture as Operations, TextInput};
+use crate::mcp::{decode_arguments, invalid_arguments, Faculty, Tool};
 use crate::out::Out;
 use anybytes::Bytes;
-use anyhow::{Result, bail};
+use anyhow::{bail, Result};
 use serde::Deserialize;
 use std::path::PathBuf;
 use triblespace::prelude::Id;
@@ -171,6 +171,13 @@ fn scan_id(raw: Option<&str>) -> Result<Option<Id>> {
 impl Faculty for Posture {
     fn tools(&self) -> &[Tool] {
         TOOLS
+    }
+
+    fn required_roles(&self) -> &'static [triblespace::core::id::Id] {
+        &[
+            crate::schemas::posture::DEFAULT_POLICY_SCOPE_ID,
+            crate::schemas::posture::DEFAULT_SCAN_SCOPE_ID,
+        ]
     }
     fn call(&self, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()> {
         match name {

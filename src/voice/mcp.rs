@@ -94,6 +94,10 @@ impl Faculty for Voice {
     fn tools(&self) -> &[Tool] {
         TOOLS
     }
+
+    fn required_roles(&self) -> &'static [triblespace::core::id::Id] {
+        &[crate::schemas::voice::COLLECTION_SCOPE_ID]
+    }
     fn call(&self, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()> {
         match name {
             "voice_synthesize" => {

@@ -156,6 +156,10 @@ impl Faculty for Alarm {
         TOOLS
     }
 
+    fn required_roles(&self) -> &'static [triblespace::core::id::Id] {
+        &[crate::schemas::alarm::DEFAULT_SCOPE_ID]
+    }
+
     fn call(&self, name: &str, arguments: Bytes, output: &mut Out<'_>) -> Result<()> {
         let mut clock = SystemClock;
         match name {

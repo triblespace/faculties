@@ -153,6 +153,10 @@ impl Faculty for Orient {
     fn tools(&self) -> &[Tool] {
         &self.tools
     }
+
+    fn required_roles(&self) -> &'static [triblespace::core::id::Id] {
+        &[crate::schemas::orient::RECEIPTS_SCOPE_ID]
+    }
     fn call(&self, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()> {
         match name {
             "orient_next" => {

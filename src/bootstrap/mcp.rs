@@ -37,6 +37,13 @@ impl Faculty for Bootstrap {
         TOOLS
     }
 
+    fn required_roles(&self) -> &'static [triblespace::core::id::Id] {
+        &[
+            crate::schemas::wiki::DEFAULT_SCOPE_ID,
+            crate::schemas::compass::DEFAULT_SCOPE_ID,
+        ]
+    }
+
     fn call(&self, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()> {
         match name {
             "bootstrap_import" => {

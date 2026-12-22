@@ -176,6 +176,10 @@ impl Faculty for Files {
         TOOLS
     }
 
+    fn required_roles(&self) -> &'static [triblespace::core::id::Id] {
+        &[crate::schemas::files::DEFAULT_SCOPE_ID]
+    }
+
     fn call(&self, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()> {
         let files = &self.operations;
         match name {

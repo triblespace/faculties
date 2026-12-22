@@ -493,6 +493,10 @@ impl Faculty for Relations {
         TOOLS
     }
 
+    fn required_roles(&self) -> &'static [triblespace::core::id::Id] {
+        &[crate::schemas::relations::DEFAULT_SCOPE_ID]
+    }
+
     fn call(&self, name: &str, arguments: Bytes, output: &mut Out<'_>) -> Result<()> {
         match name {
             "relations_add" => {

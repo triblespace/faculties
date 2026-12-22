@@ -41,6 +41,10 @@ impl Faculty for KnowledgeHealth {
     fn tools(&self) -> &[Tool] {
         TOOLS
     }
+
+    fn required_roles(&self) -> &'static [triblespace::core::id::Id] {
+        &[crate::schemas::wiki::DEFAULT_SCOPE_ID]
+    }
     fn call(&self, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()> {
         match name {
             "knowledge_hubs" | "knowledge_orphans" => {

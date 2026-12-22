@@ -36,9 +36,23 @@ struct Add {
     personas: Vec<String>,
 }
 impl Add {
-    fn publish(&self, operations: &Operations, script: Option<&[u8]>, out: &mut Out<'_>) -> Result<()> {
-        render::added(&operations.add(&self.label, &self.when, &self.nudge, script,
-            &self.supersedes, &self.personas)?, out)
+    fn publish(
+        &self,
+        operations: &Operations,
+        script: Option<&[u8]>,
+        out: &mut Out<'_>,
+    ) -> Result<()> {
+        render::added(
+            &operations.add(
+                &self.label,
+                &self.when,
+                &self.nudge,
+                script,
+                &self.supersedes,
+                &self.personas,
+            )?,
+            out,
+        )
     }
 }
 
@@ -49,14 +63,21 @@ pub struct ScriptPath(Add);
 impl ScriptPath {
     pub fn from_arguments(arguments: Bytes) -> Result<Option<Self>> {
         let args: Add = decode_arguments(arguments)?;
-        let Some(path) = args.script_path.as_deref() else { return Ok(None) };
-        crate::mcp::input::exactly_one([("script", args.script.as_deref()),
-            ("script_file_id", args.script_file_id.as_deref()), ("script_path", Some(path))])?;
+        let Some(path) = args.script_path.as_deref() else {
+            return Ok(None);
+        };
+        crate::mcp::input::exactly_one([
+            ("script", args.script.as_deref()),
+            ("script_file_id", args.script_file_id.as_deref()),
+            ("script_path", Some(path)),
+        ])?;
         crate::mcp::input::absolute(path)?;
         Ok(Some(Self(args)))
     }
 
-    pub fn path(&self) -> &str { self.0.script_path.as_deref().expect("decoded path form") }
+    pub fn path(&self) -> &str {
+        self.0.script_path.as_deref().expect("decoded path form")
+    }
 
     pub fn publish(self, operations: &Operations, bytes: Bytes, out: &mut Out<'_>) -> Result<()> {
         self.0.publish(operations, Some(&bytes), out)
@@ -95,6 +116,10 @@ impl Habits {
 impl Faculty for Habits {
     fn tools(&self) -> &[Tool] {
         TOOLS
+    }
+
+    fn required_roles(&self) -> &'static [triblespace::core::id::Id] {
+        &[crate::schemas::habit::DEFAULT_SCOPE_ID]
     }
     fn call(&self, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()> {
         match name {
