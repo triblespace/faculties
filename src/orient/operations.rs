@@ -2592,8 +2592,18 @@ impl IdentityIndex {
         index
     }
 
-    fn is_settled(&self) -> bool {
-        self.unsettled.is_empty() && self.contradictory.is_empty()
+    /// True when no identity verdict involving `persona`'s component is
+    /// unsettled or contradictory, so `equivalent(x, persona)` cannot error
+    /// and is exact membership in `component(persona)`.
+    fn is_settled_for(&self, persona: Id) -> bool {
+        if !self.contradictory.is_empty() {
+            return false;
+        }
+        let target = identity_root(&self.parent, persona);
+        !self.unsettled.iter().any(|(low, high)| {
+            identity_root(&self.parent, *low) == target
+                || identity_root(&self.parent, *high) == target
+        })
     }
 
     fn equivalent(&self, left: Id, right: Id) -> Result<bool> {
@@ -2769,7 +2779,7 @@ fn unread_messages(query: &OrientQuery<'_>, persona: Id) -> Result<Vec<NativeMes
     }
     let identities = IdentityIndex::from_relations(query.relations);
     let own_identities: HashSet<Id> = identities.component(persona)?.into_iter().collect();
-    if !identities.is_settled() {
+    if !identities.is_settled_for(persona) {
         let mut rows = Vec::new();
         for row in native_message_rows(query) {
             if message_is_inbox(query, &identities, &own_identities, &row, persona)?
@@ -19137,5 +19147,136 @@ mod tests {
         ]);
         let got: BTreeSet<Id> = view.pending(&archive, ada).ids().collect();
         assert_eq!(got, expected_pending);
+    }
+
+    #[test]
+    fn unread_messages_uses_settled_fast_path_despite_unrelated_identity_fork() {
+        let ada = *genid();
+        let bea = *genid();
+        let x = *genid();
+        let y = *genid();
+        let mut rel = TribleSet::new();
+        for (person, label) in [(ada, "ada"), (bea, "bea"), (x, "x"), (y, "y")] {
+            let (frag, _, _) = relations::person_fragment(
+                person,
+                crate::relations::ProfileInput {
+                    label: label.to_owned(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            rel += frag.facts().clone();
+        }
+        // Unrelated forked identity verdict between x and y (same-as + distinct-from).
+        let same_frag = relations::identity_verdict_fragment(x, y, true, &[]).unwrap();
+        let diff_frag = relations::identity_verdict_fragment(x, y, false, &[]).unwrap();
+        rel += same_frag.facts().clone();
+        rel += diff_frag.facts().clone();
+
+        let rel_archive = FactArchive::new(vec![
+            triblespace::core::blob::encodings::succinctarchive::SuccinctArchive::from(&rel),
+        ]);
+        let identities = IdentityIndex::from_relations(&rel_archive);
+        assert!(identities.is_settled_for(ada));
+        assert!(identities.is_settled_for(bea));
+        assert!(!identities.is_settled_for(x));
+        assert!(!identities.is_settled_for(y));
+
+        let now = clock::point_now().unwrap();
+        let (msg_frag, msg_id) =
+            message::message_fragment(bea, &message::Recipient::Person(ada), "hi ada", now);
+        let msg_archive = FactArchive::new(vec![
+            triblespace::core::blob::encodings::succinctarchive::SuccinctArchive::from(
+                msg_frag.facts(),
+            ),
+        ]);
+        let empty = FactArchive::new(vec![
+            triblespace::core::blob::encodings::succinctarchive::SuccinctArchive::from(
+                &TribleSet::new(),
+            ),
+        ]);
+        let fixture = TestPile::new();
+        let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
+        let snap = pile.snapshot().unwrap();
+        let lww = triblespace::core::collection::lww_register::LwwIndex::default()
+            .query()
+            .unwrap();
+        let query = OrientQuery {
+            addressed_only: false,
+            messages: &msg_archive,
+            mail: &empty,
+            teams: &empty,
+            discord: &empty,
+            goals: &empty,
+            relations: &rel_archive,
+            habits: None,
+            presentations: &empty,
+            goals_status: &lww,
+            payloads: ObservedStore::new(snap),
+        };
+        let unread = unread_messages(&query, ada).unwrap();
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].id, msg_id);
+
+        // Now settle alias ada2 same-as ada, and add a mixed fork ada2 <-> x
+        // plus a message addressed to x: ada must fall back and surface the fork.
+        let ada2 = *genid();
+        let (ada2_frag, _, _) = relations::person_fragment(
+            ada2,
+            crate::relations::ProfileInput {
+                label: "ada2".to_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        rel += ada2_frag.facts().clone();
+        rel += relations::identity_verdict_fragment(ada, ada2, true, &[])
+            .unwrap()
+            .facts()
+            .clone();
+        rel += relations::identity_verdict_fragment(ada2, x, true, &[])
+            .unwrap()
+            .facts()
+            .clone();
+        rel += relations::identity_verdict_fragment(ada2, x, false, &[])
+            .unwrap()
+            .facts()
+            .clone();
+        let rel_forked = FactArchive::new(vec![
+            triblespace::core::blob::encodings::succinctarchive::SuccinctArchive::from(&rel),
+        ]);
+        let forked_identities = IdentityIndex::from_relations(&rel_forked);
+        assert!(!forked_identities.is_settled_for(ada));
+        assert!(!forked_identities.is_settled_for(ada2));
+        assert!(forked_identities.is_settled_for(bea));
+
+        let (msg_to_x, _) =
+            message::message_fragment(bea, &message::Recipient::Person(x), "hi x", now);
+        let msg_archive_forked = FactArchive::new(vec![
+            triblespace::core::blob::encodings::succinctarchive::SuccinctArchive::from(
+                msg_to_x.facts(),
+            ),
+        ]);
+        let snap2 = pile.snapshot().unwrap();
+        let query_forked = OrientQuery {
+            addressed_only: false,
+            messages: &msg_archive_forked,
+            mail: &empty,
+            teams: &empty,
+            discord: &empty,
+            goals: &empty,
+            relations: &rel_forked,
+            habits: None,
+            presentations: &empty,
+            goals_status: &lww,
+            payloads: ObservedStore::new(snap2),
+        };
+        let err = unread_messages(&query_forked, ada)
+            .expect_err("mixed fork touching settled alias ada2 must surface an error");
+        assert!(
+            format!("{err:#}").contains("unsettled"),
+            "expected unsettled fork error, got: {err:#}"
+        );
+        pile.close().unwrap();
     }
 }

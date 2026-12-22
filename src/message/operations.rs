@@ -798,38 +798,113 @@ async fn list(
     // repeated field or a person settled across two anchors is one more witness
     // of the same envelope rather than another message. Inbox and outbox are
     // disjoint, because an envelope this reader sent is never delivered to it.
+    //
+    // Anchor on `mine` and `my_snapshots` and select only `(id, created_at)`
+    // first so we skip read/sent envelopes and stop at `options.limit` without
+    // joining `from`/`to`/`body` over the entire colony history.
     let already_read = read_ids_by(message_facts, &mine);
-    let incoming_iter = inbox(message_facts, relation_facts, &mine)
-        .into_iter()
-        .filter(|envelope| !options.unread || !already_read.contains(&envelope_id(envelope)))
-        .map(|envelope| (true, envelope));
-    let outgoing_iter = if options.unread {
-        Vec::new()
-    } else {
-        outbox_matching(message_facts, &mine, None, false)
+    let sent = sent_ids_matching(message_facts, &mine, None);
+    let mut my_snapshots: Vec<Id> = find!(
+        snapshot: Id,
+        temp!((member), and!(
+            SortedSlice::new_unchecked(&mine).has(member),
+            pattern!(relation_facts, [{ ?snapshot @ relation_group::member: ?member }])
+        ))
+    )
+    .collect();
+    my_snapshots.sort_unstable();
+    my_snapshots.dedup();
+
+    let mut ranked: Vec<(bool, Id, IntervalValue, Option<Id>)> = Vec::new();
+    for (id, created_at) in find!(
+        (id: Id, created_at: IntervalValue),
+        temp!((to), and!(
+            SortedSlice::new_unchecked(&mine).has(to),
+            pattern!(message_facts, [{ ?id @
+                metadata::tag: &KIND_MESSAGE_ID,
+                local::to: ?to,
+                metadata::created_at: ?created_at,
+            }])
+        ))
+    ) {
+        if !sent.contains(&id) && (!options.unread || !already_read.contains(&id)) {
+            ranked.push((true, id, created_at, None));
+        }
     }
-    .into_iter()
-    .map(|envelope| (false, envelope));
-    let candidates: Vec<(bool, Envelope)> = incoming_iter
-        .chain(outgoing_iter)
-        .sorted_by(|(_, left), (_, right)| {
-            interval_key(right.4)
-                .cmp(&interval_key(left.4))
-                .then_with(|| left.0.cmp(&right.0))
-        })
-        .unique_by(|(_, envelope)| envelope_id(envelope))
-        .collect();
+    if !my_snapshots.is_empty() {
+        for (id, created_at, snapshot) in find!(
+            (id: Id, created_at: IntervalValue, snapshot: Id),
+            and!(
+                SortedSlice::new_unchecked(&my_snapshots).has(snapshot),
+                pattern!(message_facts, [{ ?id @
+                    metadata::tag: &KIND_MESSAGE_ID,
+                    local::group_snapshot: ?snapshot,
+                    metadata::created_at: ?created_at,
+                }])
+            )
+        ) {
+            if !sent.contains(&id) && (!options.unread || !already_read.contains(&id)) {
+                ranked.push((true, id, created_at, Some(snapshot)));
+            }
+        }
+    }
+    if !options.unread {
+        for (id, created_at) in find!(
+            (id: Id, created_at: IntervalValue),
+            temp!((from), and!(
+                SortedSlice::new_unchecked(&mine).has(from),
+                pattern!(message_facts, [{ ?id @
+                    metadata::tag: &KIND_MESSAGE_ID,
+                    local::from: ?from,
+                    metadata::created_at: ?created_at,
+                }])
+            ))
+        ) {
+            ranked.push((false, id, created_at, None));
+        }
+    }
+    ranked.sort_by(|left, right| {
+        interval_key(right.2)
+            .cmp(&interval_key(left.2))
+            .then_with(|| left.1.cmp(&right.1))
+    });
 
     let observed_at = clock::point_now()?;
+    let mut seen_ids = HashSet::new();
     let mut entries = Vec::new();
-    for (incoming, (id, from, to, body, created_at, delivered_through)) in candidates {
+    for (incoming, id, created_at, delivered_through) in ranked {
         if entries.len() >= options.limit {
             break;
+        }
+        if !seen_ids.insert(id) {
+            continue;
         }
         let read = already_read.contains(&id);
         if options.unread && !(incoming && !read) {
             continue;
         }
+        let Some((from, to, body)) = find!(
+            (from: Id, to: Id, body: message::TextHandle),
+            pattern!(message_facts, [{ id @
+                metadata::tag: &KIND_MESSAGE_ID,
+                local::from: ?from,
+                local::to: ?to,
+                local::body: ?body,
+                metadata::created_at: &created_at,
+            }])
+        )
+        .find(|(from, to, _)| {
+            if !incoming {
+                mine.binary_search(from).is_ok()
+            } else if delivered_through.is_none() {
+                mine.binary_search(to).is_ok()
+            } else {
+                true
+            }
+        }) else {
+            seen_ids.remove(&id);
+            continue;
+        };
         let delivered_through = if incoming {
             delivered_through
         } else {
