@@ -263,6 +263,7 @@ pub fn prepare(
                 .map(|user| user.get())
                 .collect(),
             activity: None,
+            media_health: None,
         })
     } else {
         None
@@ -297,6 +298,7 @@ pub fn prepare(
                 ),
                 sources,
                 activity: None,
+                media_health: None,
             })
         }
         None => None,
@@ -307,6 +309,7 @@ pub fn prepare(
         #[cfg(feature = "discord-voice")]
         voice,
         voice_activity: None,
+        media_health: None,
         gateway_url,
     })
 }
@@ -457,6 +460,122 @@ impl VoiceActivity {
     }
 }
 
+/// Lifecycle state of one Discord media worker (speech or hearing).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum MediaWorkerState {
+    #[default]
+    Disabled,
+    Loading,
+    Ready {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    Failed {
+        error: String,
+    },
+}
+
+impl MediaWorkerState {
+    pub fn is_failed(&self) -> bool {
+        matches!(self, Self::Failed { .. })
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        match self {
+            Self::Failed { error } => Some(error.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// Snapshot of the Discord speech and hearing worker health.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MediaHealthSnapshot {
+    pub speech: MediaWorkerState,
+    pub hearing: MediaWorkerState,
+}
+
+impl MediaHealthSnapshot {
+    pub fn any_failed(&self) -> bool {
+        self.speech.is_failed() || self.hearing.is_failed()
+    }
+}
+
+/// Shared real-time health of the Discord speech and hearing workers so
+/// embedding hosts (such as `erlkonig-owner`) can surface real model load and
+/// worker termination outcomes without parsing stderr logs.
+#[derive(Debug)]
+pub struct MediaHealth {
+    tx: tokio::sync::watch::Sender<MediaHealthSnapshot>,
+}
+
+impl Default for MediaHealth {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MediaHealth {
+    pub fn new() -> Self {
+        let (tx, _) = tokio::sync::watch::channel(MediaHealthSnapshot::default());
+        Self { tx }
+    }
+
+    pub fn snapshot(&self) -> MediaHealthSnapshot {
+        self.tx.borrow().clone()
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<MediaHealthSnapshot> {
+        self.tx.subscribe()
+    }
+
+    pub fn set_speech(&self, state: MediaWorkerState) {
+        self.tx.send_modify(|s| s.speech = state);
+    }
+
+    pub fn set_hearing(&self, state: MediaWorkerState) {
+        self.tx.send_modify(|s| s.hearing = state);
+    }
+}
+
+/// Record a voice task termination into `media_health`. Returns `None` when
+/// text `has_intake` is true so the enclosing gateway/intake session stays
+/// online on a voice fault, or `Some(error)` when voice was the only service.
+pub(crate) fn handle_voice_task_exit(
+    ended: std::result::Result<Result<()>, tokio::task::JoinError>,
+    media_health: Option<&MediaHealth>,
+    has_intake: bool,
+) -> Option<anyhow::Error> {
+    let error = match ended {
+        Ok(Ok(())) => anyhow!("the voice connection stopped"),
+        Ok(Err(error)) => error,
+        Err(error) => anyhow!("the voice connection's task stopped: {error}"),
+    };
+    if let Some(health) = media_health {
+        let snap = health.snapshot();
+        if !snap.speech.is_failed() {
+            health.set_speech(MediaWorkerState::Failed {
+                error: format!("{error:#}"),
+            });
+        }
+        if matches!(
+            snap.hearing,
+            MediaWorkerState::Loading | MediaWorkerState::Ready { .. }
+        ) {
+            health.set_hearing(MediaWorkerState::Failed {
+                error: format!("voice worker stopped: {error:#}"),
+            });
+        }
+    }
+    if has_intake {
+        eprintln!("[discord] voice worker stopped ({error:#}); keeping text intake running");
+        None
+    } else {
+        Some(error)
+    }
+}
+
 /// What the resident process holds on the gateway session.
 pub struct Live {
     pub token: String,
@@ -467,6 +586,8 @@ pub struct Live {
     pub voice: Option<voice::Config>,
     /// Optional shared voice activity signal for co-resident background GPU workers.
     pub voice_activity: Option<Arc<VoiceActivity>>,
+    /// Optional shared speech/hearing worker health signal for embedding hosts.
+    pub media_health: Option<Arc<MediaHealth>>,
     /// Override for Discord's gateway WebSocket URL (`None` uses Discord's production gateway).
     #[doc(hidden)]
     pub gateway_url: Option<String>,
@@ -477,6 +598,13 @@ impl Live {
     /// and speech playback inside the same process.
     pub fn with_voice_activity(mut self, activity: Arc<VoiceActivity>) -> Self {
         self.voice_activity = Some(activity);
+        self
+    }
+
+    /// Attach a shared [`MediaHealth`] handle to observe speech and hearing
+    /// worker lifecycle transitions inside the same process.
+    pub fn with_media_health(mut self, health: Arc<MediaHealth>) -> Self {
+        self.media_health = Some(health);
         self
     }
 
@@ -491,6 +619,7 @@ impl Live {
             #[cfg(feature = "discord-voice")]
             voice: None,
             voice_activity: None,
+            media_health: None,
             gateway_url: None,
         }
     }
@@ -579,6 +708,7 @@ pub async fn run_until(live: Live, stop: impl Future<Output = ()>) -> Result<()>
     });
     // Who is in the voice channel, to tell joins and leaves apart.
     let voice_activity = live.voice_activity.clone();
+    let media_health = live.media_health.clone();
     #[cfg(feature = "discord-voice")]
     let mut members = live
         .voice
@@ -593,6 +723,13 @@ pub async fn run_until(live: Live, stop: impl Future<Output = ()>) -> Result<()>
             #[cfg(feature = "discord-hearing")]
             if let Some(hearing) = config.hearing.as_mut() {
                 hearing.activity = Some(Arc::clone(activity));
+            }
+        }
+        if let Some(health) = &media_health {
+            config.media_health = Some(Arc::clone(health));
+            #[cfg(feature = "discord-hearing")]
+            if let Some(hearing) = config.hearing.as_mut() {
+                hearing.media_health = Some(Arc::clone(health));
             }
         }
         // What is heard is stored through intake.
@@ -621,11 +758,11 @@ pub async fn run_until(live: Live, stop: impl Future<Output = ()>) -> Result<()>
             ended = finished(&mut voice_task) => {
                 // Its task is over: nothing is left to wait for at shutdown.
                 voice_task = None;
-                break match ended {
-                    Ok(Ok(())) => Err(anyhow!("the voice connection stopped")),
-                    Ok(Err(error)) => Err(error),
-                    Err(error) => Err(anyhow!("the voice connection's task stopped: {error}")),
-                };
+                if let Some(error) =
+                    handle_voice_task_exit(ended, media_health.as_deref(), intake.is_some())
+                {
+                    break Err(error);
+                }
             }
             Some(event) = discord.events.recv() => {
                 let now_ms = unix_ms(std::time::SystemTime::now());
@@ -1064,5 +1201,41 @@ mod tests {
             4000,
         );
         assert!(!members.any_present());
+    }
+
+    #[test]
+    fn voice_fault_marks_media_failed_and_preserves_text_intake() {
+        let health = MediaHealth::new();
+        health.set_speech(MediaWorkerState::Ready { detail: None });
+        health.set_hearing(MediaWorkerState::Ready {
+            detail: Some("loaded".to_owned()),
+        });
+
+        // With text intake active, voice fault keeps session running and records both states.
+        let fatal = handle_voice_task_exit(
+            Ok(Err(anyhow!("CUDA_ERROR_OUT_OF_MEMORY"))),
+            Some(&health),
+            true,
+        );
+        assert!(fatal.is_none(), "text intake must stay online on voice fault");
+        let snap = health.snapshot();
+        assert!(
+            matches!(&snap.speech, MediaWorkerState::Failed { error } if error.contains("CUDA_ERROR_OUT_OF_MEMORY")),
+            "{snap:?}"
+        );
+        assert!(
+            matches!(&snap.hearing, MediaWorkerState::Failed { error } if error.contains("voice worker stopped")),
+            "{snap:?}"
+        );
+
+        // Without text intake, voice fault ends the session fatally.
+        let health2 = MediaHealth::new();
+        let fatal2 = handle_voice_task_exit(
+            Ok(Err(anyhow!("voice failed"))),
+            Some(&health2),
+            false,
+        );
+        assert!(fatal2.is_some());
+        assert!(health2.snapshot().speech.is_failed());
     }
 }

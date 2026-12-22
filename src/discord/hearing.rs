@@ -102,6 +102,8 @@ pub struct Config {
     pub voice_messages_from: std::collections::BTreeSet<u64>,
     /// Optional shared voice activity signal for co-resident background GPU workers.
     pub activity: Option<Arc<super::live::VoiceActivity>>,
+    /// Optional shared speech/hearing worker health signal for embedding hosts.
+    pub media_health: Option<Arc<super::live::MediaHealth>>,
 }
 
 /// The songbird decoding hearing needs: mono at [`RATE`], as 16-bit samples
@@ -136,12 +138,13 @@ pub fn start(
     ] {
         driver.add_global_event(songbird::Event::Core(event), receiver.clone());
     }
-    let (pile, storage, unstored, voice_messages, activity) = (
+    let (pile, storage, unstored, voice_messages, activity, media_health) = (
         config.pile,
         config.storage,
         config.unstored,
         config.voice_messages,
         config.activity,
+        config.media_health,
     );
     if voice_messages.is_some() {
         eprintln!(
@@ -172,6 +175,7 @@ pub fn start(
                 &intake,
                 &unstored,
                 activity.as_deref(),
+                media_health.as_deref(),
             );
         })
         .context("spawn the hearing thread")?;
@@ -821,7 +825,18 @@ fn hear(
         intake,
         unstored,
         None,
+        None,
     );
+}
+
+fn panic_payload_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "panic".to_owned()
+    }
 }
 
 fn hear_with_activity(
@@ -832,19 +847,66 @@ fn hear_with_activity(
     intake: &Inbox,
     unstored: &Path,
     activity: Option<&super::live::VoiceActivity>,
+    media_health: Option<&super::live::MediaHealth>,
 ) {
+    if let Some(health) = media_health {
+        health.set_hearing(super::live::MediaWorkerState::Loading);
+    }
     let started = Instant::now();
-    let ear = match load() {
-        Ok(ear) => ear,
-        Err(error) => {
-            eprintln!("[discord] hearing is off: the transcriber did not load: {error:#}");
+    let ear = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(load)) {
+        Ok(Ok(ear)) => ear,
+        Ok(Err(error)) => {
+            let message = format!("the transcriber did not load: {error:#}");
+            eprintln!("[discord] hearing is off: {message}");
+            if let Some(health) = media_health {
+                health.set_hearing(super::live::MediaWorkerState::Failed { error: message });
+            }
+            return;
+        }
+        Err(payload) => {
+            let message = format!(
+                "the transcriber panicked during load: {}",
+                panic_payload_text(&*payload)
+            );
+            eprintln!("[discord] hearing is off: {message}");
+            if let Some(health) = media_health {
+                health.set_hearing(super::live::MediaWorkerState::Failed { error: message });
+            }
             return;
         }
     };
-    eprintln!(
-        "[discord] hearing ready (transcriber loaded in {:.1} s)",
-        started.elapsed().as_secs_f64()
-    );
+    let elapsed = started.elapsed().as_secs_f64();
+    let detail = format!("transcriber loaded in {elapsed:.1} s");
+    eprintln!("[discord] hearing ready ({detail})");
+    if let Some(health) = media_health {
+        health.set_hearing(super::live::MediaWorkerState::Ready {
+            detail: Some(detail),
+        });
+    }
+    let run_loop = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        hear_loop(moments, voice_messages, ear, channel, intake, unstored, activity);
+    }));
+    if let Err(payload) = run_loop {
+        let message = format!(
+            "the hearing worker panicked: {}",
+            panic_payload_text(&*payload)
+        );
+        eprintln!("[discord] hearing stopped fatally: {message}");
+        if let Some(health) = media_health {
+            health.set_hearing(super::live::MediaWorkerState::Failed { error: message });
+        }
+    }
+}
+
+fn hear_loop(
+    moments: mpsc::Receiver<Moment>,
+    voice_messages: Option<mpsc::Receiver<VoiceMessage>>,
+    ear: Box<dyn Transcribe>,
+    channel: u64,
+    intake: &Inbox,
+    unstored: &Path,
+    activity: Option<&super::live::VoiceActivity>,
+) {
     // One loaded owner and at most one borrowed recognition session. All GPU
     // work stays on this thread; deferred users keep their exact captured PCM.
     let mut active = None;
@@ -2726,6 +2788,121 @@ mod tests {
             std::fs::read_to_string(unstored.join(format!("{name}.txt"))).unwrap(),
             "kept",
             "intake gone, the utterance is kept"
+        );
+    }
+
+    #[test]
+    fn hearing_reports_load_error_load_panic_ready_and_runtime_panic_to_media_health() {
+        let dir = tempfile::tempdir().unwrap();
+        let unstored = dir.path().join("unstored");
+        let (sender, _queue) = std::sync::mpsc::channel();
+        let worker = intake::Worker::from_sender(sender);
+        let intake = worker.inbox().unwrap();
+
+        // 1. Load error -> Failed
+        let health = super::super::live::MediaHealth::new();
+        let (_tx, rx) = mpsc::channel();
+        hear_with_activity(
+            rx,
+            None,
+            || Err(anyhow::anyhow!("CUDA_ERROR_OUT_OF_MEMORY")),
+            7,
+            &intake,
+            &unstored,
+            None,
+            Some(&health),
+        );
+        assert!(
+            matches!(
+                health.snapshot().hearing,
+                super::super::live::MediaWorkerState::Failed { ref error }
+                    if error.contains("CUDA_ERROR_OUT_OF_MEMORY")
+            ),
+            "{:?}",
+            health.snapshot()
+        );
+
+        // 2. Load panic -> Failed
+        let health = super::super::live::MediaHealth::new();
+        let (_tx, rx) = mpsc::channel();
+        hear_with_activity(
+            rx,
+            None,
+            || -> Result<Box<dyn Transcribe>> { panic!("voxtral load OOM panic") },
+            7,
+            &intake,
+            &unstored,
+            None,
+            Some(&health),
+        );
+        assert!(
+            matches!(
+                health.snapshot().hearing,
+                super::super::live::MediaWorkerState::Failed { ref error }
+                    if error.contains("voxtral load OOM panic")
+            ),
+            "{:?}",
+            health.snapshot()
+        );
+
+        // 3. Clean load + clean shutdown -> Ready preserved
+        let health = super::super::live::MediaHealth::new();
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        hear_with_activity(
+            rx,
+            None,
+            || Ok(Box::new(Fixed(std::cell::RefCell::new(Vec::new())))),
+            7,
+            &intake,
+            &unstored,
+            None,
+            Some(&health),
+        );
+        assert!(
+            matches!(
+                health.snapshot().hearing,
+                super::super::live::MediaWorkerState::Ready { detail: Some(_) }
+            ),
+            "{:?}",
+            health.snapshot()
+        );
+
+        // 4. Runtime panic during transcription -> Failed
+        struct PanickingEar;
+        impl Transcribe for PanickingEar {
+            fn listen(&self) -> Result<Box<dyn Transcription + '_>> {
+                panic!("runtime CUDA OOM panic");
+            }
+        }
+        let health = super::super::live::MediaHealth::new();
+        let (tx, rx) = mpsc::channel();
+        for moment in ticks(
+            JP,
+            1000,
+            &[(false, 600), (true, 800), (false, 1200)],
+        ) {
+            tx.send(moment).unwrap();
+        }
+        drop(tx);
+        hear_with_activity(
+            rx,
+            None,
+            || Ok(Box::new(PanickingEar)),
+            7,
+            &intake,
+            &unstored,
+            None,
+            Some(&health),
+        );
+        assert!(
+            matches!(
+                health.snapshot().hearing,
+                super::super::live::MediaWorkerState::Failed { ref error }
+                    if error.contains("runtime CUDA OOM panic")
+            ),
+            "{:?}",
+            health.snapshot()
         );
     }
 }

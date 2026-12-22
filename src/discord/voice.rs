@@ -144,6 +144,8 @@ pub struct Config {
     pub hearing: Option<super::hearing::Config>,
     /// Optional shared voice activity signal for co-resident background GPU workers.
     pub activity: Option<Arc<super::live::VoiceActivity>>,
+    /// Optional shared speech/hearing worker health signal for embedding hosts.
+    pub media_health: Option<Arc<super::live::MediaHealth>>,
 }
 
 /// Start the voice connection's task beside the gateway session, which
@@ -185,11 +187,15 @@ async fn run(
         #[cfg(feature = "discord-hearing")]
         hearing,
         activity,
+        media_health,
     } = config;
+    if let Some(health) = &media_health {
+        health.set_speech(super::live::MediaWorkerState::Loading);
+    }
     #[cfg(feature = "discord-hearing")]
-    let driver = voice_driver(channel, hearing, intake);
+    let driver = voice_driver(channel, hearing, intake, media_health.as_deref());
     #[cfg(not(feature = "discord-hearing"))]
-    let driver = voice_driver(channel, intake);
+    let driver = voice_driver(channel, intake, media_health.as_deref());
     let driver = Arc::new(Mutex::new(driver));
     let (lost, mut losses) = mpsc::unbounded_channel();
     let interruptions = Arc::new(AtomicU64::new(0));
@@ -216,6 +222,7 @@ async fn run(
         },
         greet,
         activity,
+        media_health,
     ));
 
     let mut voice = VoiceJoin::new(guild, channel);
@@ -329,22 +336,39 @@ fn voice_driver(
     channel: NonZeroU64,
     #[cfg(feature = "discord-hearing")] hearing: Option<super::hearing::Config>,
     intake: Option<Inbox>,
+    media_health: Option<&super::live::MediaHealth>,
 ) -> Driver {
     #[cfg(feature = "discord-hearing")]
     if let Some(hearing) = hearing {
+        if let Some(health) = media_health {
+            health.set_hearing(super::live::MediaWorkerState::Loading);
+        }
         let Some(intake) = intake else {
-            eprintln!("[discord] hearing is off: there is no intake to store what is heard");
+            let reason = "hearing is off: there is no intake to store what is heard";
+            eprintln!("[discord] {reason}");
+            if let Some(health) = media_health {
+                health.set_hearing(super::live::MediaWorkerState::Failed {
+                    error: reason.to_owned(),
+                });
+            }
             return Driver::new(songbird::Config::default());
         };
         let mut driver =
             Driver::new(songbird::Config::default().decode_mode(super::hearing::decode_mode()));
         match super::hearing::start(hearing, channel.get(), intake, &mut driver) {
             Ok(()) => eprintln!("[discord] hearing voice channel {channel}"),
-            Err(error) => eprintln!("[discord] hearing is off: {error:#}"),
+            Err(error) => {
+                eprintln!("[discord] hearing is off: {error:#}");
+                if let Some(health) = media_health {
+                    health.set_hearing(super::live::MediaWorkerState::Failed {
+                        error: format!("{error:#}"),
+                    });
+                }
+            }
         }
         return driver;
     }
-    let _ = (channel, intake);
+    let _ = (channel, intake, media_health);
     Driver::new(songbird::Config::default())
 }
 
@@ -857,12 +881,35 @@ struct Voice {
 /// outcome cannot be written would be played again and again).
 async fn speak_queue(
     speech: SpeechWorker,
+    requests: SayQueue,
+    voice: Voice,
+    greet: Option<(String, NonZeroU64, String)>,
+    activity: Option<Arc<super::live::VoiceActivity>>,
+    media_health: Option<Arc<super::live::MediaHealth>>,
+) -> Result<()> {
+    let result = speak_queue_inner(speech, requests, voice, greet, activity, media_health.as_deref()).await;
+    if let Err(ref error) = result {
+        if let Some(health) = &media_health {
+            health.set_speech(super::live::MediaWorkerState::Failed {
+                error: format!("{error:#}"),
+            });
+        }
+    }
+    result
+}
+
+async fn speak_queue_inner(
+    speech: SpeechWorker,
     mut requests: SayQueue,
     mut voice: Voice,
     greet: Option<(String, NonZeroU64, String)>,
     activity: Option<Arc<super::live::VoiceActivity>>,
+    media_health: Option<&super::live::MediaHealth>,
 ) -> Result<()> {
     speech.ready().await?;
+    if let Some(health) = media_health {
+        health.set_speech(super::live::MediaWorkerState::Ready { detail: None });
+    }
     eprintln!("[discord] speech ready");
     let mut greet = greet;
     let mut failed_in_a_row = 0;
@@ -1470,9 +1517,18 @@ impl SpeechWorker {
         std::thread::Builder::new()
             .name("discord-speech".to_owned())
             .spawn(move || {
-                let voicing = make();
-                let primed = voicing.prime();
-                let primed_error = primed.as_ref().err().map(|error| format!("{error:#}"));
+                let initialized = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let voicing = make();
+                    let primed = voicing.prime();
+                    (voicing, primed)
+                }));
+                let (voicing, primed_error) = match initialized {
+                    Ok((voicing, primed)) => {
+                        let err = primed.as_ref().err().map(|error| format!("{error:#}"));
+                        (Some(voicing), err)
+                    }
+                    Err(_) => (None, Some("initialization panicked".to_owned())),
+                };
                 for request in inbox {
                     match request {
                         Request::Ready(reply) => {
@@ -1482,9 +1538,15 @@ impl SpeechWorker {
                             });
                         }
                         Request::Speak(request, pieces) => {
+                            let Some(ref voicing) = voicing else {
+                                let _ = pieces.send(Piece::End(Err(Unspoken::Synthesizer(
+                                    anyhow!("speech worker failed during initialization"),
+                                ))));
+                                return;
+                            };
                             let spoken =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    synthesize(&voicing, &request, &pieces)
+                                    synthesize(voicing, &request, &pieces)
                                 }));
                             let Ok(spoken) = spoken else {
                                 // A panic can leave the resident synthesizer
@@ -2701,5 +2763,35 @@ mod tests {
             matches!(&gone, Unspoken::Synthesizer(error) if error.to_string().contains("stopped"))
         );
         assert!(matches!(Spoken::from(gone), Spoken::Broken(_)));
+    }
+
+    #[tokio::test]
+    async fn speech_worker_reports_prime_error_and_prime_panic() {
+        struct FailingPrime {
+            panic: bool,
+        }
+        impl Voicing for FailingPrime {
+            type Utterance = FakeUtterance;
+            fn prime(&self) -> Result<()> {
+                if self.panic {
+                    panic!("simulated CUDA OOM during Breeze load");
+                }
+                Err(anyhow!("simulated Breeze load error"))
+            }
+            fn start(&self, _text: &str, _options: &SpeechOptions) -> Result<(f32, FakeUtterance)> {
+                unreachable!()
+            }
+        }
+
+        let err_worker = SpeechWorker::spawn(|| FailingPrime { panic: false });
+        let err = err_worker.ready().await.unwrap_err();
+        assert!(err.to_string().contains("simulated Breeze load error"), "{err:#}");
+
+        let panic_worker = SpeechWorker::spawn(|| FailingPrime { panic: true });
+        let panic_err = panic_worker.ready().await.unwrap_err();
+        assert!(
+            panic_err.to_string().contains("initialization panicked"),
+            "{panic_err:#}"
+        );
     }
 }
