@@ -103,6 +103,45 @@ pub fn revision_ids(facts: &TribleSet) -> Vec<Id> {
     ids
 }
 
+/// The one project collection named by this exact current revision.
+/// No display blob, role catalogue or ambient configuration is consulted.
+/// A stale revision or a legacy role map selects no project. The caller
+/// must still check access and tool authority in the same observation.
+pub fn project_destination(facts: &TribleSet, revision: Id) -> Result<Option<CollectionHandle>> {
+    if revision_identity(facts, revision)?.is_none() {
+        return Ok(None);
+    }
+    if marked_route(facts, revision).is_none() {
+        return Ok(None);
+    }
+    let mut destination = None;
+    for route in find!(route: Id, pattern!(facts, [{ revision @ attrs::workspace_route: ?route }]))
+    {
+        if exists!(pattern!(facts, [{ route @ config::anchor: _?role }]))
+            || !exists!(pattern!(facts, [{ route @ metadata::tag: attrs::PROJECT_DESTINATION }]))
+        {
+            bail!("workspace {revision:X} mixes a project destination with other routes");
+        }
+        let mut selected =
+            find!(root: CollectionHandle, pattern!(facts, [{ route @ config::selects: ?root }]));
+        let (Some(root), None) = (selected.next(), selected.next()) else {
+            bail!("workspace {revision:X} has no unambiguous project destination");
+        };
+        if destination.replace(root).is_some_and(|old| old != root) {
+            bail!("workspace {revision:X} selects conflicting project destinations");
+        }
+    }
+    Ok(destination)
+}
+
+fn marked_route(facts: &TribleSet, revision: Id) -> Option<Id> {
+    find!(route: Id, pattern!(facts, [
+        { revision @ attrs::workspace_route: ?route },
+        { ?route @ metadata::tag: attrs::PROJECT_DESTINATION },
+    ]))
+    .next()
+}
+
 /// Resolve one exact current revision in the supplied configuration view.
 /// Unknown, withdrawn, or superseded IDs resolve to `None`, never to their
 /// replacements. Concurrent revisions and conflicting role bindings are
@@ -120,6 +159,9 @@ pub fn resolve_revision(
     let Some((anchor, label)) = revision_identity(facts, revision)? else {
         return Ok(None);
     };
+    if marked_route(facts, revision).is_some() {
+        bail!("workspace {revision:X} selects a project destination, not a role map");
+    }
     let mut routes = BTreeMap::new();
     for (role, root) in route_pairs(facts, revision) {
         if routes.insert(role, root).is_some_and(|old| old != root) {
@@ -192,7 +234,10 @@ impl Workspace {
         let Some((anchor, label)) = revision_identity(facts, revision)? else {
             return Ok(false);
         };
-        if self.anchor != anchor || crate::schemas::compass::text_handle(&self.label) != label {
+        if marked_route(facts, revision).is_some()
+            || self.anchor != anchor
+            || crate::schemas::compass::text_handle(&self.label) != label
+        {
             return Ok(false);
         }
         Ok(

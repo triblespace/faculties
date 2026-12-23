@@ -25,3 +25,8 @@ attributes! {
     /// Minted with `trible genid` on 2026-10-08.
     "57DCA7F297BF848DA19CFD2730D6293E" as workspace_route: inlineencodings::GenId;
 }
+
+/// Tag on a workspace route whose selection is the project destination.
+/// An untagged route never implies a project, even if all roles share a root.
+/// Minted with `trible genid` on 2026-12-23.
+pub const PROJECT_DESTINATION: Id = id_hex!("DE7DBE68F4AFA6C96BF54092A3500E32");

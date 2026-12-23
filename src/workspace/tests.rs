@@ -291,3 +291,70 @@ fn pin_matches_the_snapshot_without_opening_label_text_or_counting_witnesses() {
     facts += entity! { &revision @ published::workspace_route*: conflict };
     assert!(!pin.matches_revision(&facts).unwrap());
 }
+
+#[test]
+fn direct_destination_uses_the_exact_revision_without_reading_a_label_or_expanding_roles() {
+    let revision = genid();
+    let anchor = genid().id;
+    let label = crate::schemas::compass::text_handle("Research");
+    let root = CollectionHandle::new([41; 32]);
+    let project = entity! { metadata::tag: attrs::PROJECT_DESTINATION, config::selects: root };
+    let mut facts = binding(&revision, anchor, label, &[]).facts().clone();
+    facts += entity! { &revision @ attrs::workspace_route*: project };
+    assert_eq!(
+        project_destination(&facts, revision.id).unwrap(),
+        Some(root)
+    );
+    assert_eq!(crate::config::configured_in(&facts, anchor).unwrap(), None);
+    assert!(resolve_revision(&facts, revision.id, |_| panic!("no label read")).is_err());
+    let mut empty = Workspace::new("Research");
+    empty.id = revision.id;
+    empty.anchor = anchor;
+    assert!(!empty.matches_revision(&facts).unwrap());
+
+    let next = genid();
+    let other = CollectionHandle::new([42; 32]);
+    let change = entity! { metadata::tag: attrs::PROJECT_DESTINATION, config::selects: other };
+    facts += binding(&next, anchor, label, &[]);
+    facts += entity! { &next @ metadata::supersedes: revision.id, attrs::workspace_route*: change };
+    assert_eq!(project_destination(&facts, revision.id).unwrap(), None);
+    assert_eq!(project_destination(&facts, next.id).unwrap(), Some(other));
+}
+
+#[test]
+fn direct_destination_never_generalizes_a_legacy_or_incomplete_route() {
+    let revision = genid();
+    let anchor = genid().id;
+    let label = crate::schemas::compass::text_handle("Research");
+    let root = CollectionHandle::new([41; 32]);
+    let role = genid().id;
+    let mut facts = binding(&revision, anchor, label, &[(role, root)])
+        .facts()
+        .clone();
+    assert_eq!(project_destination(&facts, revision.id).unwrap(), None);
+    let pin = resolve_revision(&facts, revision.id, |_| Ok("Research".into()))
+        .unwrap()
+        .unwrap();
+    assert!(pin.matches_revision(&facts).unwrap());
+    let project = entity! { metadata::tag: attrs::PROJECT_DESTINATION, config::selects: root };
+    facts += entity! { &revision @ attrs::workspace_route*: project };
+    assert!(project_destination(&facts, revision.id).is_err());
+    assert!(!pin.matches_revision(&facts).unwrap());
+
+    let route = genid();
+    let mut incomplete = binding(&revision, anchor, label, &[]).facts().clone();
+    incomplete += entity! { &revision @ attrs::workspace_route: route.id };
+    assert_eq!(project_destination(&incomplete, revision.id).unwrap(), None);
+    incomplete += entity! { &route @ metadata::tag: attrs::PROJECT_DESTINATION };
+    assert!(project_destination(&incomplete, revision.id).is_err());
+    incomplete += entity! { &route @ config::selects: root };
+    assert_eq!(
+        project_destination(&incomplete, revision.id).unwrap(),
+        Some(root)
+    );
+    let mut mixed = incomplete.clone();
+    mixed += entity! { &route @ config::anchor: role };
+    assert!(project_destination(&mixed, revision.id).is_err());
+    incomplete += entity! { &route @ config::selects: CollectionHandle::new([42; 32]) };
+    assert!(project_destination(&incomplete, revision.id).is_err());
+}
