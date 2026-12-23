@@ -54,10 +54,36 @@ impl Config {
     }
 }
 
+/// Workspace tools supplied by the embedding node. Presentation is fixed
+/// for the prepared prompt. Dispatch resolves the current implementation on
+/// the worker, using the authenticated storage passed at call time.
+pub trait NativeTools: Send + Sync {
+    /// Include unavailable names for historical replay. A selected tool
+    /// shadows its built-in even when this run cannot invoke the guest.
+    fn definitions(&self) -> &[(super::DynamicTool, bool)];
+
+    /// Return None only when no override is selected, before emitting any
+    /// output or performing effects. A failed selected call must never retry.
+    fn try_call(
+        &self,
+        storage: &Storage,
+        name: &str,
+        arguments: &super::Bytes,
+        out: &mut crate::out::Out<'_>,
+    ) -> Result<Option<()>>;
+}
+
+/// A borrowed presentation of either a registered or a workspace tool.
+pub struct ToolView<'a> {
+    pub name: &'a str,
+    pub description: &'a str,
+}
+
 /// Owned native adapters in the aggregate's stable registration order.
 /// Protocol/session state belongs to a transport's [`super::Server`], not here.
 pub struct Catalog {
     faculties: Vec<Box<dyn Faculty + Send + Sync>>,
+    native_tools: Option<Arc<dyn NativeTools>>,
     native_filter: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
     storage: Storage,
     orient: Arc<orient::mcp::Orient>,
@@ -155,10 +181,21 @@ impl Catalog {
         ];
         Self {
             faculties,
+            native_tools: None,
             native_filter: None,
             storage,
             orient,
         }
+    }
+
+    pub fn with_native_tools(mut self, tools: Arc<dyn NativeTools>) -> Self {
+        self.native_tools = Some(tools.clone());
+        self.restrict_native_tools(move |name| {
+            tools
+                .definitions()
+                .iter()
+                .all(|(tool, allowed)| tool.name != name || *allowed)
+        })
     }
 
     /// Select native tools before rendering their schemas. A filtered catalog
@@ -201,33 +238,51 @@ impl Catalog {
 
     /// Project the actual registered schemas before preparing a model prompt.
     /// No second registration table or transport initialization is needed.
-    pub fn tools(&self) -> impl Iterator<Item = (&super::Tool, &str)> {
-        self.faculties
-            .iter()
-            .flat_map(|faculty| {
-                faculty
-                    .tools()
-                    .iter()
-                    .map(move |tool| (tool, faculty.input_schema(tool)))
+    pub fn tools(&self) -> impl Iterator<Item = (ToolView<'_>, &str)> {
+        self.all_tools().filter(|(tool, _)| {
+            self.native_filter
+                .as_ref()
+                .is_none_or(|allow| allow(tool.name))
+        })
+    }
+
+    fn all_tools(&self) -> impl Iterator<Item = (ToolView<'_>, &str)> {
+        let selected = self
+            .native_tools
+            .as_ref()
+            .map_or(&[][..], |t| t.definitions());
+        let builtin = self.faculties.iter().flat_map(|faculty| {
+            faculty.tools().iter().map(move |tool| {
+                (
+                    ToolView {
+                        name: tool.name,
+                        description: tool.description,
+                    },
+                    faculty.input_schema(tool),
+                )
             })
-            .filter(|(tool, _)| {
-                self.native_filter
-                    .as_ref()
-                    .is_none_or(|allow| allow(tool.name))
-            })
+        });
+        builtin
+            .filter(move |(tool, _)| !selected.iter().any(|(t, _)| t.name == tool.name))
+            .chain(selected.iter().map(|(t, _)| {
+                (
+                    ToolView {
+                        name: &t.name,
+                        description: &t.description,
+                    },
+                    t.input_schema.as_str(),
+                )
+            }))
     }
 
     /// Previously recorded calls must remain readable after a move to a
     /// narrower scope. Names alone grant neither discovery nor invocation.
     pub fn hidden_native_names(&self) -> impl Iterator<Item = &str> {
-        self.native_filter.iter().flat_map(|allow| {
-            self.faculties.iter().flat_map(move |faculty| {
-                faculty
-                    .tools()
-                    .iter()
-                    .map(|t| t.name)
-                    .filter(move |name| !allow(name))
-            })
+        self.all_tools().filter_map(|(tool, _)| {
+            self.native_filter
+                .as_ref()
+                .is_some_and(|allow| !allow(tool.name))
+                .then_some(tool.name)
         })
     }
 
@@ -245,18 +300,26 @@ impl Catalog {
             bail!("native orient_next requires prepare_next and acknowledgment after publication");
         }
         super::native_argument_budget(&arguments, limits)?;
-        let faculty = self
+        let builtin = self
             .faculties
             .iter()
-            .find(|faculty| faculty.tools().iter().any(|tool| tool.name == name))
-            .ok_or_else(|| anyhow::anyhow!("unknown registered faculty tool {name:?}"))?;
-        super::invoke_native(
-            faculty.as_ref(),
-            name,
-            arguments,
-            limits.response_bytes,
-            cancelled,
-        )
+            .find(|faculty| faculty.tools().iter().any(|tool| tool.name == name));
+        if builtin.is_none() && !self.tools().any(|(tool, _)| tool.name == name) {
+            bail!("unknown registered faculty tool {name:?}");
+        }
+        super::collect_native(limits.response_bytes, cancelled, |out| {
+            if let Some(tools) = &self.native_tools {
+                if tools
+                    .try_call(&self.storage, name, &arguments, out)?
+                    .is_some()
+                {
+                    return Ok(());
+                }
+            }
+            builtin
+                .ok_or_else(|| anyhow::anyhow!("workspace tool {name:?} is no longer selected"))?
+                .call(name, arguments, out)
+        })
     }
 
     /// The registered Orient adapter, with deferred native acceptance. Its
