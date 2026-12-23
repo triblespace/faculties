@@ -1843,9 +1843,8 @@ impl DiscordStorage<'_> {
                 };
                 return Err(error.context("read maintained Discord fact collection"));
             }
-            let key = writer.key();
             operation(&mut DiscordSession {
-                writer: Authored::new(writer.store(), key),
+                writer: writer.reborrow(),
                 runtime,
                 collection,
                 rank9: maintained_rank9,

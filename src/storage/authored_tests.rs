@@ -476,3 +476,105 @@ fn retry_after_an_unobserved_success_reuses_the_signed_batch() -> Result<()> {
     assert_eq!(n.claims(other.collection()).1.len(), 1);
     Ok(())
 }
+
+#[test]
+fn authenticated_runs_share_data_but_sign_distinct_metadata() -> Result<()> {
+    use crate::schemas::spawn::spawn as attrs;
+    for keyed in [false, true] {
+        let n = node();
+        if keyed {
+            n.switch();
+        }
+        let (root, baseline) = write(&n.storage(), row(1))?;
+        let owner = Storage::shared_local(n.pile.clone(), Some(n.key.clone()));
+        let persona = *genid();
+        let other = *genid();
+        let mut previous = None;
+        for run in [*genid(), *genid()] {
+            let scoped = owner
+                .with_run_scope(persona, run, true)
+                .with_collections([(SPAWN, root)].into_iter().collect());
+            assert_eq!(owner.run_scope(), None);
+            assert_eq!(scoped.clone().run_scope(), Some((persona, run, true)));
+            let (_, result) = write(&scoped, row(1))?;
+            assert_eq!(baseline.data(), result.data());
+            scoped.with_authored(|writer, _| {
+                let snap = writer.store().snapshot()?;
+                let handle = match result {
+                    Commit::Keyed(record) => {
+                        record.verify(&snap).unwrap();
+                        record.metadata()
+                    }
+                    Commit::Legacy(record) => {
+                        record.verify_strict().unwrap();
+                        record.metadata()
+                    }
+                };
+                assert_ne!(previous, Some(handle));
+                previous = Some(handle);
+                let facts: TribleSet =
+                    triblespace::core::repo::BlobStoreGet::get(&snap, handle).unwrap();
+                let links: Vec<_> =
+                    find!((r:Id,p:Id),pattern!(&facts,[{ ?r @ attrs::persona: ?p }])).collect();
+                assert_eq!(links, vec![(run, persona)]);
+                Ok(())
+            })?;
+            let mut forged = row(2);
+            forged.describe_with(entity! { ExclusiveId::force_ref(&run) @ attrs::persona: other });
+            assert!(write(&scoped, forged)
+                .unwrap_err()
+                .to_string()
+                .contains("attribution"));
+            let rebound = scoped.with_run_scope(other, run, true);
+            assert_eq!(rebound.run_scope(), Some((persona, run, false)));
+        }
+        owner.close()?;
+        assert_eq!(
+            tags(&n.facts(root)),
+            BTreeSet::from([Id::new([1; 16]).unwrap()])
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn read_only_run_refuses_direct_prepared_and_reborrowed_commits() -> Result<()> {
+    for keyed in [false, true] {
+        let n = node();
+        if keyed {
+            n.switch();
+        }
+        let (root, _) = write(&n.storage(), row(1))?;
+        let run = *genid();
+        let persona = *genid();
+        let storage = routed(&n, root)
+            .with_run_scope(persona, run, false)
+            .with_run_scope(persona, run, true);
+        assert!(write(&storage, row(2))
+            .unwrap_err()
+            .to_string()
+            .contains("read-only"));
+        storage.with_authored(|writer, rt| {
+            let id = writer.key().id();
+            let source = storage.open_collection_read_as(writer.store(), SPAWN, &id, rt)?;
+            assert!(writer.preflight_write(source, rt).is_err());
+            assert!(writer
+                .commit_after(source, row(2), || panic!("no publication callback"))
+                .is_err());
+            assert!(writer.reborrow().commit(source, row(2)).is_err());
+            let mut batch =
+                triblespace::core::collection::PreparedCollectionCommit::from_fragment(row(2));
+            assert!(writer.commit_prepared(source, &mut batch).is_err());
+            if keyed {
+                let key = writer.key().clone();
+                assert!(Authored::new(writer.store(), &key)
+                    .commit(source, row(2))
+                    .is_err());
+            }
+            Ok(())
+        })?;
+        let (legacy, claims) = n.claims(root);
+        assert_eq!(legacy + claims.len(), 1);
+    }
+    Ok(())
+}

@@ -158,6 +158,8 @@ mod workspace_freshness_tests;
 /// drop is a cleanup fallback, not a substitute for checking close errors.
 #[derive(Clone)]
 pub struct Storage {
+    // Belongs to this caller, never to the session shared between callers.
+    run_scope: Option<authored::RunScope>,
     pile: PathBuf,
     key: Option<PathBuf>,
     collections: Option<Arc<CollectionRoutes>>,
@@ -370,6 +372,7 @@ impl Storage {
             local_only: false,
             owner_socket: None,
             shared: None,
+            run_scope: None,
             protected_access: None,
         }
     }
@@ -387,6 +390,7 @@ impl Storage {
             local_only: false,
             owner_socket: None,
             shared: Some(SharedState::owned()),
+            run_scope: None,
             protected_access: None,
         }
     }
@@ -412,6 +416,7 @@ impl Storage {
             local_only: false,
             owner_socket: None,
             shared: Some(SharedState::borrowed(shared_pile, host.into())),
+            run_scope: None,
             protected_access: None,
         }
     }
@@ -495,6 +500,39 @@ impl Storage {
 
     pub fn key_path(&self) -> Option<&Path> {
         self.key.as_deref()
+    }
+
+    /// Bind a tool invocation to the authenticated persona and run. Narrowing
+    /// a clone cannot elevate it or substitute another caller. The node still
+    /// must be admitted by the selected collection on every keyed write.
+    pub fn with_run_scope(&self, persona: Id, run: Id, writable: bool) -> Self {
+        let mut scoped = self.clone();
+        scoped.run_scope = Some(match self.run_scope {
+            Some(prior) => authored::RunScope {
+                writable: prior.writable
+                    && writable
+                    && (persona, run) == (prior.persona, prior.run),
+                ..prior
+            },
+            None => authored::RunScope {
+                persona,
+                run,
+                writable,
+            },
+        });
+        scoped
+    }
+
+    /// The authenticated caller, independent of any persona in tool arguments.
+    pub fn run_scope(&self) -> Option<(Id, Id, bool)> {
+        self.run_scope.map(|s| (s.persona, s.run, s.writable))
+    }
+
+    fn require_run_write(&self) -> Result<()> {
+        if let Some(scope) = self.run_scope {
+            scope.require_write()?;
+        }
+        Ok(())
     }
 
     /// Bind this value to an immutable set of exact collection descriptors.
@@ -605,8 +643,11 @@ impl Storage {
     /// directory on every entry, so a key replaced under a running process
     /// is refused rather than served.
     pub fn node_key(&self) -> Result<NodeKey> {
-        let key = NodeKey::load(&self.pile, self.key.as_deref())?;
+        let mut key = NodeKey::load(&self.pile, self.key.as_deref())?;
         self.check_expected_node(&key.id())?;
+        if let NodeKey::Keyed(node) = &mut key {
+            node.run_scope = self.run_scope;
+        }
         Ok(key)
     }
 
@@ -890,6 +931,7 @@ impl Storage {
         node: &NodeId,
         runtime: &Arc<tokio::runtime::Runtime>,
     ) -> Result<Collection<SimpleArchive>> {
+        self.require_run_write()?;
         match node {
             NodeId::Legacy(key) => self.open_collection_write(store, scope, *key, runtime),
             NodeId::Keyed { public, .. } => self.keyed_destination(store, scope, public),
@@ -1001,6 +1043,7 @@ impl Storage {
         S: CollectionStoreExt + SnapshotSource,
         S::Snapshot: StoreRead + triblespace::core::repo::async_store::AsyncBlobStoreGet,
     {
+        self.require_run_write()?;
         if self.collections.is_none() {
             return crate::collection_names::open_configured_acquiring(
                 store, scope, subject, runtime,
@@ -1025,6 +1068,9 @@ impl Storage {
         S: CollectionStoreExt + SnapshotSource,
         S::Snapshot: StoreRead + triblespace::core::repo::async_store::AsyncBlobStoreGet,
     {
+        if write {
+            self.require_run_write()?;
+        }
         if self.collections.is_none() {
             return open_secrets_collection_acquiring(store, subject, runtime);
         }
@@ -1257,14 +1303,14 @@ impl Storage {
                 let store = session.store.as_mut().expect("open store");
                 self.validate_workspace_checked(store, host, &mut session.checked)?;
                 let runtime = session.runtime.clone();
-                operation(&mut Authored::new(store, &key), &runtime)
+                operation(&mut Authored::for_storage(store, &key, self), &runtime)
             });
         }
         let runtime = Arc::new(runtime()?);
         let mut store = self.open_owned_store(host)?;
         let result = self
             .validate_workspace_at(&mut store)
-            .and_then(|()| operation(&mut Authored::new(&mut store, &key), &runtime));
+            .and_then(|()| operation(&mut Authored::for_storage(&mut store, &key, self), &runtime));
         finish_close(result, store.close().context("close faculty store"))
     }
 
@@ -5190,21 +5236,22 @@ where
         } else if view.representation
             == <triblespace::core::collection::lww_register::LwwRegisterBlob as MetaDescribe>::id()
         {
-            let target = Collection::<
-                triblespace::core::collection::lww_register::LwwRegisterBlob,
-            >::open(&snapshot, view.handle)
-            .map_err(|error| anyhow!("open the attached LWW register: {error:?}"))?;
+            let target =
+                Collection::<triblespace::core::collection::lww_register::LwwRegisterBlob>::open(
+                    &snapshot,
+                    view.handle,
+                )
+                .map_err(|error| anyhow!("open the attached LWW register: {error:?}"))?;
             seed_attached_keyed(pile, target, signer).await?;
             upkeep.maintained.push(view.handle);
         } else if view.representation
             == <triblespace::core::collection::latest::LatestBlob as MetaDescribe>::id()
         {
-            let target =
-                Collection::<triblespace::core::collection::latest::LatestBlob>::open(
-                    &snapshot,
-                    view.handle,
-                )
-                .map_err(|error| anyhow!("open the attached Latest register: {error:?}"))?;
+            let target = Collection::<triblespace::core::collection::latest::LatestBlob>::open(
+                &snapshot,
+                view.handle,
+            )
+            .map_err(|error| anyhow!("open the attached Latest register: {error:?}"))?;
             seed_attached_keyed(pile, target, signer).await?;
             upkeep.maintained.push(view.handle);
         }

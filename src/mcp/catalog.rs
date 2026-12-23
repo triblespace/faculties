@@ -58,6 +58,7 @@ impl Config {
 /// Protocol/session state belongs to a transport's [`super::Server`], not here.
 pub struct Catalog {
     faculties: Vec<Box<dyn Faculty + Send + Sync>>,
+    native_filter: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
     storage: Storage,
     orient: Arc<orient::mcp::Orient>,
 }
@@ -154,9 +155,37 @@ impl Catalog {
         ];
         Self {
             faculties,
+            native_filter: None,
             storage,
             orient,
         }
+    }
+
+    /// Select native tools before rendering their schemas. A filtered catalog
+    /// without an authenticated storage binding is for discovery only.
+    pub fn restrict_native_tools(
+        mut self,
+        allow: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        let prior = self.native_filter.take();
+        self.native_filter = Some(Arc::new(move |name| {
+            prior.as_ref().is_none_or(|f| f(name)) && allow(name)
+        }));
+        self
+    }
+
+    fn check_native(&self, name: &str) -> Result<()> {
+        if let Some(allow) = &self.native_filter {
+            anyhow::ensure!(
+                allow(name),
+                "tool {name:?} is outside the declared run scope"
+            );
+            anyhow::ensure!(
+                self.storage.run_scope().is_some(),
+                "native run is not bound"
+            );
+        }
+        Ok(())
     }
 
     /// Flush and close the application-owned store after transport shutdown.
@@ -173,11 +202,32 @@ impl Catalog {
     /// Project the actual registered schemas before preparing a model prompt.
     /// No second registration table or transport initialization is needed.
     pub fn tools(&self) -> impl Iterator<Item = (&super::Tool, &str)> {
-        self.faculties.iter().flat_map(|faculty| {
-            faculty
-                .tools()
-                .iter()
-                .map(move |tool| (tool, faculty.input_schema(tool)))
+        self.faculties
+            .iter()
+            .flat_map(|faculty| {
+                faculty
+                    .tools()
+                    .iter()
+                    .map(move |tool| (tool, faculty.input_schema(tool)))
+            })
+            .filter(|(tool, _)| {
+                self.native_filter
+                    .as_ref()
+                    .is_none_or(|allow| allow(tool.name))
+            })
+    }
+
+    /// Previously recorded calls must remain readable after a move to a
+    /// narrower scope. Names alone grant neither discovery nor invocation.
+    pub fn hidden_native_names(&self) -> impl Iterator<Item = &str> {
+        self.native_filter.iter().flat_map(|allow| {
+            self.faculties.iter().flat_map(move |faculty| {
+                faculty
+                    .tools()
+                    .iter()
+                    .map(|t| t.name)
+                    .filter(move |name| !allow(name))
+            })
         })
     }
 
@@ -190,6 +240,7 @@ impl Catalog {
         limits: super::Limits,
         cancelled: &AtomicBool,
     ) -> Result<super::NativeResult> {
+        self.check_native(name)?;
         if name == "orient_next" {
             bail!("native orient_next requires prepare_next and acknowledgment after publication");
         }
@@ -212,12 +263,17 @@ impl Catalog {
     /// continuation shares this Catalog's store; close only after workers join
     /// and every published result has either acknowledged or reported failure.
     pub fn prepare_next(&self, arguments: super::Bytes) -> Result<orient::Next> {
+        self.check_native("orient_next")?;
         super::native_argument_budget(&arguments, super::Limits::default())?;
         self.orient.prepare_next(arguments)
     }
 
     /// Borrow the same adapters for an HTTP listener.
     pub fn registrations(&self) -> Vec<&dyn Faculty> {
+        // A raw adapter cannot enforce a per-tool native filter.
+        if self.native_filter.is_some() {
+            return Vec::new();
+        }
         self.faculties
             .iter()
             .map(|faculty| faculty.as_ref() as &dyn Faculty)
@@ -227,6 +283,10 @@ impl Catalog {
     /// Borrow the adapters for the stdio transport, which runs calls
     /// concurrently and so needs them shareable across threads.
     pub fn sync_registrations(&self) -> Vec<&(dyn Faculty + Sync)> {
+        // A raw adapter cannot enforce a per-tool native filter.
+        if self.native_filter.is_some() {
+            return Vec::new();
+        }
         self.faculties
             .iter()
             .map(|faculty| faculty.as_ref() as &(dyn Faculty + Sync))

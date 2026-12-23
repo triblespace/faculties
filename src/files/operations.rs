@@ -2069,7 +2069,7 @@ impl Files {
                 self.storage
                     .open_collection_write_as(store, DEFAULT_SCOPE_ID, &signer.id(), rt)?;
                 cmd_tag(
-                    &mut Authored::new(store, signer),
+                    &mut Authored::for_storage(store, signer, &self.storage),
                     rt,
                     collection,
                     facts,

@@ -43,6 +43,8 @@ pub enum NodeKey {
 /// A node whose `self.key` is a typed ML-DSA-44 key.
 #[derive(Clone)]
 pub struct KeyedNode {
+    // Preserve the caller when a helper borrows the key and reopens its writer.
+    pub(super) run_scope: Option<RunScope>,
     signer: std::sync::Arc<Signer>,
     public: Blob<SigningPublicKey>,
     place: Option<VerifyingKey>,
@@ -65,6 +67,7 @@ impl KeyedNode {
         }
         let public = signer.public_key();
         Ok(Self {
+            run_scope: None,
             signer,
             public,
             place,
@@ -358,15 +361,84 @@ impl std::fmt::Display for KeyedWriteRefused {
 
 impl std::error::Error for KeyedWriteRefused {}
 
+/// A restriction on a single authenticated invocation, not a signing key.
+#[derive(Clone, Copy)]
+pub(super) struct RunScope {
+    pub(super) persona: triblespace::core::id::Id,
+    pub(super) run: triblespace::core::id::Id,
+    pub(super) writable: bool,
+}
+
+impl RunScope {
+    pub(super) fn require_write(self) -> Result<()> {
+        anyhow::ensure!(self.writable, "read-only run cannot write");
+        Ok(())
+    }
+
+    fn attribute(self, fragment: &mut Fragment) -> Result<()> {
+        use crate::schemas::spawn::spawn as attrs;
+        use triblespace::prelude::*;
+        // Only the node may put a run/persona assertion into signed metadata.
+        // Payload facts (including references to other runs) are independent.
+        anyhow::ensure!(
+            !fragment
+                .metafacts()
+                .iter()
+                .any(|t| t.a() == &attrs::persona.id()),
+            "caller-supplied run attribution in commit metadata"
+        );
+        fragment.describe_with(entity! { ExclusiveId::force_ref(&self.run) @
+            attrs::persona: self.persona,
+        });
+        Ok(())
+    }
+}
+
 /// The store of one `with_authored` operation and the node key it writes as.
 pub struct Authored<'a, S = super::FacultyStore> {
     store: &'a mut S,
     key: &'a NodeKey,
+    run_scope: Option<RunScope>,
 }
 
 impl<'a, S> Authored<'a, S> {
     pub(crate) fn new(store: &'a mut S, key: &'a NodeKey) -> Self {
-        Self { store, key }
+        let run_scope = match key {
+            NodeKey::Keyed(node) => node.run_scope,
+            NodeKey::Legacy(_) => None,
+        };
+        Self {
+            store,
+            key,
+            run_scope,
+        }
+    }
+
+    pub(crate) fn for_storage(
+        store: &'a mut S,
+        key: &'a NodeKey,
+        storage: &super::Storage,
+    ) -> Self {
+        Self {
+            store,
+            key,
+            run_scope: storage.run_scope,
+        }
+    }
+
+    pub(crate) fn reborrow(&mut self) -> Authored<'_, S> {
+        Authored {
+            store: self.store,
+            key: self.key,
+            run_scope: self.run_scope,
+        }
+    }
+
+    fn require_run_write(&self) -> Result<()> {
+        if let Some(scope) = self.run_scope {
+            scope.require_write()?;
+        }
+        Ok(())
     }
 
     /// The store, for reads and helpers that take one. It signs nothing.
@@ -393,6 +465,7 @@ impl Authored<'_> {
         collection: Collection<SimpleArchive>,
         runtime: &std::sync::Arc<tokio::runtime::Runtime>,
     ) -> Result<()> {
+        self.require_run_write()?;
         match self.key {
             NodeKey::Keyed(node) => self.check_keyed_write(collection, node),
             NodeKey::Legacy(key) => {
@@ -451,6 +524,7 @@ where
         collection: Collection<SimpleArchive>,
         node: &KeyedNode,
     ) -> Result<()> {
+        self.require_run_write()?;
         // The author's own key blob is evidence the decision reads;
         // a first write has not stored it yet. Storing it again is a
         // no-op.
@@ -471,6 +545,13 @@ where
         collection: Collection<SimpleArchive>,
         batch: &mut triblespace::core::collection::PreparedCollectionCommit,
     ) -> Result<Commit> {
+        self.require_run_write()?;
+        // This opaque batch was frozen before admission and may already
+        // carry a signature. Never relabel it or publish it unattributed.
+        anyhow::ensure!(
+            self.run_scope.is_none(),
+            "run-scoped writes require an attributable fragment"
+        );
         match self.key {
             NodeKey::Legacy(key) => Ok(Commit::Legacy(
                 batch
@@ -508,6 +589,7 @@ where
         fragment: Fragment,
         before_commit: impl FnOnce() -> Result<()>,
     ) -> Result<Commit> {
+        self.require_run_write()?;
         if let NodeKey::Keyed(node) = self.key {
             self.check_keyed_write(collection, node)?;
         }
@@ -518,8 +600,12 @@ where
     fn commit_admitted(
         &mut self,
         collection: Collection<SimpleArchive>,
-        fragment: Fragment,
+        mut fragment: Fragment,
     ) -> Result<Commit> {
+        if let Some(scope) = self.run_scope {
+            scope.require_write()?;
+            scope.attribute(&mut fragment)?;
+        }
         match self.key {
             NodeKey::Legacy(key) => self
                 .store
@@ -610,6 +696,7 @@ impl Authored<'_> {
         reader_hint: &str,
         runtime: &std::sync::Arc<tokio::runtime::Runtime>,
     ) -> Result<()> {
+        self.require_run_write()?;
         match self.key {
             NodeKey::Legacy(signer) => {
                 crate::collection_names::require_command_write_admission_acquiring(
