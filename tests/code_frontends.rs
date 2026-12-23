@@ -460,7 +460,7 @@ fn git_history_after_checkout_removal() {
     let merge = revision(&repo, &[("x.rs", c), ("y.rs", c)], &[left, right]);
     repo.reference("refs/heads/topic", merge, true, "fixture")
         .unwrap();
-    let import = json!({"dir": fixture.repo, "reference": "refs/heads/topic"});
+    let import = json!({"repository": fixture.repo, "reference": "refs/heads/topic"});
     let first = tool(&fixture, "code_git_import", import.clone());
     assert!(first.contains("imported=7 reused=0 parsed=5"), "{first}");
     let retry = tool(&fixture, "code_git_import", import);

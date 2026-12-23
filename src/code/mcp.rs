@@ -42,7 +42,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "code_git_import",
         description: "Import all reachable Code scans and ordered Git parent links from one full local ref. Marks only the tip (refs/heads/main as main). Writes to Code, never changes the checkout. Refuses shallow history.",
-        input_schema: r#"{"type":"object","properties":{"dir":{"type":"string","description":"Local working copy root."},"reference":{"type":"string","description":"Full reference such as refs/heads/main."}},"required":["dir","reference"],"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"repository":{"type":"string","description":"Authorized working copy root on the MCP server's host."},"reference":{"type":"string","description":"Full reference such as refs/heads/main."}},"required":["repository","reference"],"additionalProperties":false}"#,
     },
     Tool {
         name: "code_history",
@@ -124,7 +124,7 @@ const TOOLS: &[Tool] = &[
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GitImport {
-    dir: PathBuf,
+    repository: PathBuf,
     reference: String,
 }
 
@@ -372,7 +372,7 @@ impl Faculty for Code {
                 let request: GitImport = decode_arguments(arguments)?;
                 let r = self
                     .operations
-                    .git_import(&request.dir, &request.reference)?;
+                    .git_import(&request.repository, &request.reference)?;
                 out.line(format!(
                     "{}@{} imported={} reused={} parsed={} publications={}",
                     r.repo, r.tip, r.imported, r.reused, r.parsed, r.publications
