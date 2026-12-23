@@ -3223,6 +3223,24 @@ where
     P: TriblePattern,
     R: BlobStoreGet,
 {
+    resolve_reply_targets(
+        facts,
+        reader,
+        targets,
+        |_| true,
+        |id| authors.get(&id).cloned(),
+    )
+}
+
+/// Resolve only observations visible in the caller's view. A missing parent
+/// still names its anchor and any available message IDs.
+pub(crate) fn resolve_reply_targets<P: TriblePattern, R: BlobStoreGet>(
+    facts: &P,
+    reader: &R,
+    targets: &BTreeSet<Id>,
+    visible: impl Fn(Id) -> bool,
+    author_name: impl Fn(Id) -> Option<String>,
+) -> Vec<ReplyTarget> {
     targets
         .iter()
         .map(|&target| {
@@ -3246,6 +3264,9 @@ where
                     metadata::created_at: ?created_at,
                 }])
             ) {
+                if !visible(observation) {
+                    continue;
+                }
                 let created = discord_model::interval_key(created_at);
                 let version = versions.entry(observation).or_insert(i128::MIN);
                 *version = (*version).max(created);
@@ -3267,10 +3288,7 @@ where
                 .into_iter()
                 .filter(|(observation, _, _)| Some(versions[observation]) == latest)
                 .map(|(_, author, content)| ReplyQuote {
-                    author: authors
-                        .get(&author)
-                        .cloned()
-                        .unwrap_or_else(|| format!("{author}")),
+                    author: author_name(author).unwrap_or_else(|| format!("{author}")),
                     snippet: match discord_model::read_text(reader, content, "replied-to content") {
                         Ok(text) => snippet(&text),
                         Err(_) => "(text unreadable here)".to_owned(),

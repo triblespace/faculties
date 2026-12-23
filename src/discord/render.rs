@@ -79,6 +79,16 @@ fn reply_label(target: &ReplyTarget) -> String {
         .join(" / ");
     format!("reply to {id} by {quotes}")
 }
+
+/// The same parent pointer for history, live news and stream delivery.
+pub(crate) fn reply_context(targets: &[ReplyTarget]) -> String {
+    if targets.is_empty() {
+        return String::new();
+    }
+    let labels = targets.iter().map(reply_label).collect::<Vec<_>>();
+    format!(" ({})", labels.join("; "))
+}
+
 pub fn history(value: &History, out: &mut Out<'_>) -> Result<()> {
     for note in &value.notes {
         out.note(note.clone())?;
@@ -153,19 +163,7 @@ pub fn history(value: &History, out: &mut Out<'_>) -> Result<()> {
         } else {
             format!(" {}", ids_label(&message.message_ids))
         };
-        let replying = if message.replies_to.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " ({})",
-                message
-                    .replies_to
-                    .iter()
-                    .map(reply_label)
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            )
-        };
+        let replying = reply_context(&message.replies_to);
         out.line(format!(
             "[{}]{channel}{edited}{conflict}{id} {}{replying}{said}",
             format_interval(message.created_at),

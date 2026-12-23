@@ -3808,6 +3808,7 @@ struct DiscordMessageDetail {
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct DiscordVersion {
     content: String,
+    replying: String,
     attachments: Vec<DiscordAttachment>,
 }
 
@@ -3831,6 +3832,26 @@ struct DiscordState {
     edited: BTreeSet<IntervalValue>,
     reply_to: BTreeSet<Id>,
     attachments: BTreeSet<Id>,
+}
+
+fn discord_author(query: &OrientQuery<'_>, author: Id) -> Result<Option<String>> {
+    let names = find!(
+        handle: discord_model::TextHandle,
+        pattern!(query.discord, [{
+            _?profile @
+            metadata::tag: discord::kind_user_profile,
+            discord::user: author,
+            archive::author_name: ?handle,
+        }])
+    )
+    .chain(find!(
+        handle: discord_model::TextHandle,
+        pattern!(query.discord, [{ author @ discord::user_id: ?handle }])
+    ))
+    .next();
+    names
+        .map(|handle| read_utf8(&query.payloads, handle, "Discord author name"))
+        .transpose()
 }
 
 fn discord_message_detail(query: &OrientQuery<'_>, anchor: Id) -> Result<DiscordMessageDetail> {
@@ -3897,29 +3918,11 @@ fn discord_message_detail(query: &OrientQuery<'_>, anchor: Id) -> Result<Discord
         pattern!(query.discord, [{ first @ archive::author: ?author }])
     )
     .next();
-    let author = match author {
-        Some(author) => {
-            let names = find!(
-                handle: discord_model::TextHandle,
-                pattern!(query.discord, [{
-                    _?profile @
-                    metadata::tag: discord::kind_user_profile,
-                    discord::user: author,
-                    archive::author_name: ?handle,
-                }])
-            )
-            .chain(find!(
-                handle: discord_model::TextHandle,
-                pattern!(query.discord, [{ author @ discord::user_id: ?handle }])
-            ))
-            .next();
-            names
-                .map(|handle| read_utf8(&query.payloads, handle, "Discord author name"))
-                .transpose()?
-        }
-        None => None,
-    }
-    .unwrap_or_else(|| "(unknown)".to_owned());
+    let author = author
+        .map(|id| discord_author(query, id))
+        .transpose()?
+        .flatten()
+        .unwrap_or_else(|| "(unknown)".to_owned());
     let channel = find!(
         handle: discord_model::TextHandle,
         pattern!(query.discord, [
@@ -4005,10 +4008,29 @@ fn discord_message_detail(query: &OrientQuery<'_>, anchor: Id) -> Result<Discord
             attachments.push(DiscordAttachment { name, stored, size });
         }
         attachments.sort();
+        // A reply belongs to this version. Never fetch a quotation from
+        // another channel or scan the whole user directory for a live line.
+        let replying = discord_model::render::reply_context(
+            &discord_model::operations::resolve_reply_targets(
+                query.discord,
+                &query.payloads,
+                &state.reply_to,
+                |parent| {
+                    state.channel.len() == 1
+                        && state.channel.iter().any(|channel| {
+                            exists!(
+                                pattern!(query.discord, [{ parent @ discord::channel: channel }])
+                            )
+                        })
+                },
+                |id| discord_author(query, id).ok().flatten(),
+            ),
+        );
         versions.insert(
             state,
             DiscordVersion {
                 content,
+                replying,
                 attachments,
             },
         );
@@ -4067,7 +4089,12 @@ fn discord_stream_text(detail: &DiscordMessageDetail, version: &DiscordVersion) 
             discord_at(detail)
         );
     }
-    let mut text = format!("[{place}] {}{}:", detail.author, discord_when(detail));
+    let mut text = format!(
+        "[{place}] {}{}{}:",
+        detail.author,
+        discord_when(detail),
+        version.replying
+    );
     let content = version.content.trim();
     if !content.is_empty() {
         text.push(' ');
@@ -4093,7 +4120,7 @@ fn discord_stream_text(detail: &DiscordMessageDetail, version: &DiscordVersion) 
 }
 
 /// The `News:` line of one version of a Discord message, everything there
-/// is to read of it at once: its author, channel, when it was written and
+/// is to read of it at once: its author, channel, reply context, when it was written and
 /// its Discord message id ([`discord_when`]), its whole text, which of
 /// how many versions at the newest time it is when there are more, and per
 /// attachment (on a line of its own) the `files get` that writes its stored
@@ -4116,10 +4143,11 @@ fn discord_news_text(detail: &DiscordMessageDetail, version: &DiscordVersion) ->
         ""
     };
     let mut text = format!(
-        "Discord message from {} in channel {}{}{of}{speaking}: {}\n",
+        "Discord message from {} in channel {}{}{of}{speaking}{}: {}\n",
         detail.author,
         detail.channel,
         discord_when(detail),
+        version.replying,
         version.content
     );
     // The bytes are in the pile, stored with the message; `files get` with
@@ -17185,6 +17213,88 @@ mod tests {
                 ),
             );
             assert!(!text.contains("still speaking"), "{text}");
+            pile.close().unwrap();
+        });
+    }
+
+    #[test]
+    fn discord_replies_keep_their_parent_in_reports_and_streams() {
+        crate::test_support::clear_ambient_environment();
+        runtime().unwrap().block_on(async {
+            use crate::discord::operations::observed_fragment;
+            use serde_json::json;
+            let fixture = TestPile::new();
+            let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
+                .await
+                .unwrap();
+            let reader_id = id(91);
+            let (profile, _, _) = relations::person_fragment(
+                reader_id,
+                relations::ProfileInput {
+                    label: "reader".to_owned(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            pile.commit(sources.relations.source, &fixture.signer, profile)
+                .unwrap();
+            let channel = "100000000000000200";
+            let bot = "100000000000000900";
+            let parent = "100000000000000500";
+            let missing = "100000000000000499";
+            let elsewhere = "100000000000000498";
+            let message = |id: &str, body: &str, reply: Option<&str>| {
+                let mut value = json!({
+                    "id": id, "channel_id": channel, "type": 0, "content": body,
+                    "author": if id == parent || id == elsewhere {
+                        json!({"id": bot, "username": "bot", "global_name": "Bot"})
+                    } else {
+                        json!({"id": "100000000000000400", "username": "ada", "global_name": "Ada"})
+                    },
+                    "timestamp": "2026-09-26T08:00:00Z", "attachments": [],
+                });
+                if id == elsewhere {
+                    value["channel_id"] = json!("100000000000000201");
+                }
+                if let Some(target) = reply {
+                    value["type"] = json!(19);
+                    value["message_reference"] = json!({"message_id": target, "channel_id": channel});
+                }
+                observed_fragment(value, |_, _| unreachable!("no attachments")).unwrap()
+            };
+            let mut facts = crate::discord::bot_account_fragment(bot).unwrap();
+            facts += crate::discord::intake_fragment(channel, 100000000000000000).unwrap();
+            facts += message(parent, "Thank you\nfor explaining", None);
+            facts += message("100000000000000501", "Sorry for the delay", Some(parent));
+            facts += message("100000000000000502", "Why?", None);
+            facts += message("100000000000000503", "Which one?", Some(missing));
+            facts += message(elsewhere, "Different channel", None);
+            facts += message("100000000000000504", "Over there", Some(elsewhere));
+            pile.commit(sources.discord.source, &fixture.signer, facts)
+                .unwrap();
+            maintain_sources(&mut pile, &fixture.signer, &sources)
+                .await
+                .unwrap();
+            let observation = observe_current_sources(&mut pile, &sources).unwrap();
+            let news = read(&mut pile, &observation.snapshot, |reader| {
+                let query = observation.query(reader);
+                prepare_news_once(&query, reader_id)
+            })
+            .await
+            .unwrap();
+            let News::Report { text, stream, events, .. } = news else {
+                panic!("expected Discord news");
+            };
+            assert_eq!(events.len(), 4);
+            for output in [text, stream] {
+                assert!(output.contains(r#"(id 100000000000000501) (reply to id=100000000000000500 by Bot: "Thank you for explaining"): Sorry for the delay"#), "{output}");
+                assert!(output.contains("(id 100000000000000502): Why?"), "{output}");
+                assert!(output.contains("(reply to id=100000000000000499, not stored here): Which one?"), "{output}");
+                assert!(output.contains("reply to id=100000000000000498"), "{output}");
+                assert!(!output.contains("Different channel"), "{output}");
+                assert_eq!(output.matches("reply to id=").count(), 3);
+            }
             pile.close().unwrap();
         });
     }
