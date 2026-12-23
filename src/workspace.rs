@@ -117,6 +117,38 @@ pub fn resolve_revision(
         Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
     ) -> Result<String>,
 ) -> Result<Option<Workspace>> {
+    let Some((anchor, label)) = revision_identity(facts, revision)? else {
+        return Ok(None);
+    };
+    let mut routes = BTreeMap::new();
+    for (role, root) in route_pairs(facts, revision) {
+        if routes.insert(role, root).is_some_and(|old| old != root) {
+            bail!("workspace {revision:X} has conflicting exact roots for role {role:X}");
+        }
+    }
+    Ok(Some(Workspace {
+        id: revision,
+        anchor,
+        label: read_text(label)?,
+        routes,
+    }))
+}
+
+fn route_pairs(
+    facts: &TribleSet,
+    revision: Id,
+) -> impl Iterator<Item = (Id, CollectionHandle)> + '_ {
+    find!((role: Id, root: CollectionHandle),
+        pattern!(facts, [
+            { revision @ attrs::workspace_route: _?route },
+            { _?route @ config::anchor: ?role, config::selects: ?root },
+        ])
+    )
+}
+
+type LabelHandle = Inline<inlineencodings::Handle<blobencodings::UTF8String>>;
+
+fn revision_identity(facts: &TribleSet, revision: Id) -> Result<Option<(Id, LabelHandle)>> {
     let order = ObservationOrder::new(facts, metadata::supersedes.id());
     let current = find!(state: Id, and!(
         pattern!(facts, [{ ?state @ metadata::tag: attrs::WORKSPACE,
@@ -132,48 +164,47 @@ pub fn resolve_revision(
     if exists!(pattern!(facts, [{ revision @ attrs::managed_pile: _?old }])) {
         bail!("legacy workspace {revision:X} requires explicit single-store migration");
     }
-    let mut routes = BTreeMap::new();
-    for (role, root) in find!((role: Id, root: CollectionHandle),
-        pattern!(facts, [
-            { revision @ attrs::workspace_route: _?route },
-            { _?route @ config::anchor: ?role, config::selects: ?root },
-        ])
-    ) {
-        if routes.insert(role, root).is_some_and(|old| old != root) {
-            bail!("workspace {revision:X} has conflicting exact roots for role {role:X}");
-        }
-    }
-    let mut candidates = Vec::new();
-    for (anchor, label) in find!(
-        (anchor: Id, label: Inline<inlineencodings::Handle<blobencodings::UTF8String>>),
+    let mut candidates = find!((anchor: Id, label: LabelHandle),
         pattern!(facts, [{ revision @ config::anchor: ?anchor, metadata::name: ?label }])
-    ) {
-        let heads: Vec<Id> = find!(state: Id, and!(
-            pattern!(facts, [{ ?state @ metadata::tag: attrs::WORKSPACE,
-                config::anchor: anchor }]), maximal(state, &order),
-        ))
-        .collect();
-        if heads.iter().any(|head| *head != revision)
-            || exists!(pattern!(facts, [{ revision @ attrs::enrolled: false }]))
-        {
-            bail!(
-                "workspace {revision:X} has concurrent revisions; explicitly reconcile before use"
-            );
-        }
-        let value = Workspace {
-            id: revision,
-            anchor,
-            label: read_text(label)?,
-            routes: routes.clone(),
-        };
-        if !candidates.contains(&value) {
-            candidates.push(value);
-        }
-    }
-    if candidates.len() != 1 {
+    );
+    let (Some((anchor, label)), None) = (candidates.next(), candidates.next()) else {
         bail!("workspace {revision:X} has no unambiguous understood binding");
+    };
+    let mut heads = find!(state: Id, and!(
+        pattern!(facts, [{ ?state @ metadata::tag: attrs::WORKSPACE,
+            config::anchor: anchor }]), maximal(state, &order),
+    ));
+    if heads.any(|head| head != revision)
+        || exists!(pattern!(facts, [{ revision @ attrs::enrolled: false }]))
+    {
+        bail!("workspace {revision:X} has concurrent revisions; explicitly reconcile before use");
     }
-    Ok(candidates.pop())
+    Ok(Some((anchor, label)))
+}
+
+impl Workspace {
+    /// Compare a previously resolved pin with this snapshot without reading
+    /// the display text or constructing another workspace. Check both directions:
+    /// several route facts may witness the same pair, and a pin may name a
+    /// binding absent from this snapshot.
+    pub fn matches_revision(&self, facts: &TribleSet) -> Result<bool> {
+        let revision = self.id;
+        let Some((anchor, label)) = revision_identity(facts, revision)? else {
+            return Ok(false);
+        };
+        if self.anchor != anchor || crate::schemas::compass::text_handle(&self.label) != label {
+            return Ok(false);
+        }
+        Ok(
+            route_pairs(facts, revision).all(|(role, root)| self.routes.get(&role) == Some(&root))
+                && self.routes.iter().all(|(&role, &root)| {
+                    exists!(pattern!(facts, [
+                        { revision @ attrs::workspace_route: _?route },
+                        { _?route @ config::anchor: role, config::selects: root },
+                    ]))
+                }),
+        )
+    }
 }
 
 #[cfg(test)]

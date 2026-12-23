@@ -72,7 +72,7 @@ impl CheckedWorkspace {
         host: Host,
     ) -> Result<()> {
         use triblespace::core::{collection::observed_store::ObservedStore, repo::StoreSnapshot};
-        let Some(workspace) = storage.workspace.as_ref() else {
+        let Some(Selection::Pinned(workspace)) = &storage.selection else {
             *previous = None;
             return Ok(());
         };

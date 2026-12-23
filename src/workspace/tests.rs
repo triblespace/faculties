@@ -263,3 +263,31 @@ fn missing_label_is_delivered_to_the_callers_dependency_tracker() {
         "Arrived later"
     );
 }
+
+#[test]
+fn pin_matches_the_snapshot_without_opening_label_text_or_counting_witnesses() {
+    let revision = genid();
+    let role = genid().id;
+    let root = CollectionHandle::new([23; 32]);
+    let mut pin = Workspace::new("Research");
+    pin.id = revision.id;
+    pin.routes.insert(role, root);
+    let name = crate::schemas::compass::text_handle(&pin.label);
+    let mut facts = binding(&revision, pin.anchor, name, &[(role, root)])
+        .facts()
+        .clone();
+    let route = entity! { &genid() @ config::anchor: role, config::selects: root };
+    facts += entity! { &revision @ published::workspace_route*: route };
+    assert!(pin.matches_revision(&facts).unwrap());
+    let missing = genid().id;
+    pin.routes.insert(missing, root);
+    assert!(!pin.matches_revision(&facts).unwrap());
+    pin.routes.remove(&missing);
+    pin.label.push('!');
+    assert!(!pin.matches_revision(&facts).unwrap());
+    pin.label.pop();
+    let conflict =
+        entity! { config::anchor: role, config::selects: CollectionHandle::new([24; 32]) };
+    facts += entity! { &revision @ published::workspace_route*: conflict };
+    assert!(!pin.matches_revision(&facts).unwrap());
+}

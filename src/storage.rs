@@ -143,6 +143,14 @@ mod workspace_tests;
 #[path = "storage_workspace_freshness_tests.rs"]
 mod workspace_freshness_tests;
 
+/// Standalone routes or one revision fixed by the caller. A pin already
+/// contains the routes, so it cannot disagree with a second copy.
+#[derive(Clone)]
+enum Selection {
+    Explicit(Arc<CollectionRoutes>),
+    Pinned(Arc<crate::workspace::Workspace>),
+}
+
 /// Explicit storage ownership for native faculty operations.
 ///
 /// A one-shot caller uses [`Self::new`]: each operation opens and closes its
@@ -162,8 +170,7 @@ pub struct Storage {
     run_scope: Option<authored::RunScope>,
     pile: PathBuf,
     key: Option<PathBuf>,
-    collections: Option<Arc<CollectionRoutes>>,
-    workspace: Option<Arc<crate::workspace::Workspace>>,
+    selection: Option<Selection>,
     /// The node a pinned workspace was resolved for; every operation checks
     /// that the key file still names it.
     expected_node: Option<NodeId>,
@@ -278,10 +285,10 @@ impl std::fmt::Debug for Storage {
         f.debug_struct("Storage")
             .field("pile", &self.pile)
             .field("key", &self.key)
-            .field("collections", &self.collections)
+            .field("collections", &self.collection_routes())
             .field(
                 "workspace",
-                &self.workspace.as_ref().map(|workspace| workspace.id),
+                &self.selected_workspace().map(|workspace| workspace.id),
             )
             .field("expected_node", &self.expected_node)
             .field("local_only", &self.local_only)
@@ -366,8 +373,7 @@ impl Storage {
         Self {
             pile,
             key,
-            collections: None,
-            workspace: None,
+            selection: None,
             expected_node: None,
             local_only: false,
             owner_socket: None,
@@ -384,8 +390,7 @@ impl Storage {
         Self {
             pile,
             key,
-            collections: None,
-            workspace: None,
+            selection: None,
             expected_node: None,
             local_only: false,
             owner_socket: None,
@@ -410,8 +415,7 @@ impl Storage {
         Self {
             pile,
             key,
-            collections: None,
-            workspace: None,
+            selection: None,
             expected_node: None,
             local_only: false,
             owner_socket: None,
@@ -541,8 +545,7 @@ impl Storage {
     /// An empty map deliberately leaves every role unconfigured. Explicit
     /// routing never reads collection environment variables or creates roots.
     pub fn with_collections(mut self, routes: CollectionRoutes) -> Self {
-        self.collections = Some(Arc::new(routes));
-        self.workspace = None;
+        self.selection = Some(Selection::Explicit(Arc::new(routes)));
         self
     }
 
@@ -551,17 +554,19 @@ impl Storage {
     /// The routes and pin survive clones and retained/shared ownership.
     pub fn with_workspace(
         mut self,
-        workspace: crate::workspace::Workspace,
+        workspace: impl Into<Arc<crate::workspace::Workspace>>,
         node: impl Into<NodeId>,
     ) -> Self {
-        self.collections = Some(Arc::new(workspace.routes.clone()));
-        self.workspace = Some(Arc::new(workspace));
+        self.selection = Some(Selection::Pinned(workspace.into()));
         self.expected_node = Some(node.into());
         self
     }
 
     pub fn selected_workspace(&self) -> Option<&crate::workspace::Workspace> {
-        self.workspace.as_deref()
+        match &self.selection {
+            Some(Selection::Pinned(workspace)) => Some(workspace),
+            _ => None,
+        }
     }
 
     /// Check a new observation boundary against the frozen selection. This
@@ -569,18 +574,17 @@ impl Storage {
     /// An admitted operation may finish against its frozen routes; retained
     /// observers call again before admitting their next observation cycle.
     pub fn validate_workspace_in<S: StoreRead>(&self, snapshot: &S) -> Result<()> {
-        let Some(selected) = self.workspace.as_deref() else {
+        let Some(selected) = self.selected_workspace() else {
             return Ok(());
         };
         let node = self
             .expected_node
             .as_ref()
             .ok_or_else(|| anyhow!("a pinned workspace names no node identity"))?;
-        let current =
-            crate::workspace::resolve_in_config(snapshot, node.config_handle()?, selected.id)
-                .with_context(|| format!("validate selected workspace {:X}", selected.id))?;
+        let current = crate::workspace::config_at(snapshot, node.config_handle()?)
+            .with_context(|| format!("validate selected workspace {:X}", selected.id))?;
         anyhow::ensure!(
-            current.as_ref() == Some(selected),
+            selected.matches_revision(&current)?,
             "selected workspace {:X} changed or is unavailable; choose a current exact revision before continuing",
             selected.id,
         );
@@ -594,7 +598,7 @@ impl Storage {
         S: SnapshotSource,
         S::Snapshot: StoreRead,
     {
-        if self.workspace.is_some() {
+        if self.selected_workspace().is_some() {
             self.validate_workspace_in(&store.snapshot()?)?;
         }
         Ok(())
@@ -611,7 +615,7 @@ impl Storage {
     where
         S: SnapshotSource<Snapshot = FacultySnapshot>,
     {
-        if self.workspace.is_none() {
+        if self.selected_workspace().is_none() {
             *checked = None;
             return Ok(());
         }
@@ -619,14 +623,17 @@ impl Storage {
     }
 
     pub fn collection_routes(&self) -> Option<&CollectionRoutes> {
-        self.collections.as_deref()
+        match self.selection.as_ref()? {
+            Selection::Explicit(routes) => Some(routes),
+            Selection::Pinned(workspace) => Some(&workspace.routes),
+        }
     }
 
     /// Model-asset routing is not part of workspace collection bindings yet.
     /// Refuse only operations that would otherwise discover ambient models.
     pub(crate) fn require_ambient_models(&self, operation: &str) -> Result<()> {
         anyhow::ensure!(
-            self.collections.is_none(),
+            self.selection.is_none(),
             "{operation}: workspace model-asset routing is unconfigured"
         );
         Ok(())
@@ -773,7 +780,7 @@ impl Storage {
             "a shared storage owner does not open as a typed ML-DSA-44 key"
         );
         anyhow::ensure!(
-            self.workspace.is_none() && self.expected_node.is_none(),
+            self.selected_workspace().is_none() && self.expected_node.is_none(),
             "a pinned workspace does not open as a typed ML-DSA-44 key"
         );
         let runtime = Arc::new(runtime()?);
@@ -812,7 +819,7 @@ impl Storage {
         let snapshot = store
             .snapshot()
             .context("freeze the store for the keyed READ decision")?;
-        let collection = if self.collections.is_some() {
+        let collection = if self.selection.is_some() {
             crate::collection_names::open_workspace_in(&*snapshot, handle)?
         } else {
             crate::collection_names::open_exact_in(&*snapshot, scope, handle)?
@@ -836,7 +843,7 @@ impl Storage {
             let snapshot = store
                 .snapshot()
                 .context("freeze the store for the keyed destination")?;
-            return if self.collections.is_some() {
+            return if self.selection.is_some() {
                 crate::collection_names::open_workspace_in(&*snapshot, handle)
             } else {
                 crate::collection_names::open_exact_in(&*snapshot, scope, handle)
@@ -941,7 +948,7 @@ impl Storage {
     /// Exact configured handle, or `None` for the standalone CLI default.
     /// Missing explicit roles are errors before any descriptor can be written.
     pub fn collection_handle(&self, scope: Id) -> Result<Option<CollectionHandle>> {
-        match &self.collections {
+        match self.collection_routes() {
             Some(routes) => routes.get(&scope).copied().map(Some).ok_or_else(|| {
                 let label = crate::collection_names::name_for(scope)
                     .map(str::to_owned)
@@ -1000,7 +1007,7 @@ impl Storage {
         S: CollectionStoreExt + SnapshotSource,
         S::Snapshot: StoreRead + triblespace::core::repo::async_store::AsyncBlobStoreGet,
     {
-        if self.collections.is_none() {
+        if self.selection.is_none() {
             return crate::collection_names::open_configured_acquiring(
                 store, scope, subject, runtime,
             );
@@ -1022,7 +1029,7 @@ impl Storage {
         S: CollectionStoreExt + SnapshotSource,
         S::Snapshot: BlobStoreGet + CollectionRead,
     {
-        if self.collections.is_none() {
+        if self.selection.is_none() {
             return crate::collection_names::open_configured(store, scope, subject);
         }
         let handle = self.collection_handle(scope)?.expect("explicit route");
@@ -1044,7 +1051,7 @@ impl Storage {
         S::Snapshot: StoreRead + triblespace::core::repo::async_store::AsyncBlobStoreGet,
     {
         self.require_run_write()?;
-        if self.collections.is_none() {
+        if self.selection.is_none() {
             return crate::collection_names::open_configured_acquiring(
                 store, scope, subject, runtime,
             );
@@ -1071,7 +1078,7 @@ impl Storage {
         if write {
             self.require_run_write()?;
         }
-        if self.collections.is_none() {
+        if self.selection.is_none() {
             return open_secrets_collection_acquiring(store, subject, runtime);
         }
         let scope = crate::secrets::DEFAULT_SCOPE_ID;
@@ -1104,7 +1111,7 @@ impl Storage {
             .collection_handle(scope)?
             .context("a typed-only node needs an explicit Secrets collection")?;
         let reader = AcquiringReader::new(store.snapshot()?, runtime.clone());
-        let source = if self.collections.is_some() {
+        let source = if self.selection.is_some() {
             crate::collection_names::open_workspace_in(&reader, handle)?
         } else {
             crate::collection_names::open_exact_in(&reader, scope, handle)?
@@ -1354,7 +1361,7 @@ impl Storage {
             }
         };
         self.with_session_guard(session, host, |session| {
-            if self.workspace.is_some() {
+            if self.selected_workspace().is_some() {
                 let snapshot = session.store.as_mut().expect("open store").snapshot()?;
                 borrowed::CheckedWorkspace::validate(checked, self, snapshot, host)?;
             }

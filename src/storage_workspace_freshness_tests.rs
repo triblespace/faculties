@@ -357,3 +357,84 @@ fn scope_watch_reuses_unchanged_and_invalidates_on_record_signer_or_clear() {
         .unwrap();
     retained.close().unwrap();
 }
+
+#[test]
+fn edit_between_admission_and_write_never_redirects_the_write() -> Result<()> {
+    let f = Fixture::new();
+    let first = genid();
+    let next = genid();
+    let anchor = genid().id;
+    let role = crate::schemas::compass::DEFAULT_SCOPE_ID;
+    let (a, b) = f.storage.with_pile(|pile, signer| {
+        let key = signer.verifying_key();
+        Ok((
+            crate::collection_names::open(pile, role, key)?,
+            crate::collection_names::open(pile, crate::schemas::wiki::DEFAULT_SCOPE_ID, key)?,
+        ))
+    })?;
+    assert_ne!(a.handle(), b.handle());
+    let routed = |revision: &ExclusiveId, root: CollectionHandle| {
+        let route = entity! { config::anchor: role, config::selects: root };
+        binding(revision, anchor) + entity! { revision @ attrs::workspace_route*: route }
+    };
+    f.publish(routed(&first, a.handle()));
+    let pin = f.pin(first.id).retained();
+    let marker = genid();
+    pin.with_store(|store, signer, _| {
+        let snapshot = store.snapshot()?;
+        let key = signer.verifying_key();
+        let config =
+            crate::collection_names::open(store, crate::schemas::config::DEFAULT_SCOPE_ID, key)?;
+        store.commit(
+            config,
+            signer,
+            routed(&next, b.handle()) + entity! { &next @ metadata::supersedes: first.id },
+        )?;
+        pin.validate_workspace_in(&snapshot)?;
+        let destination = crate::collection_names::open_workspace_write_in(
+            &snapshot,
+            key,
+            pin.collection_handle(role)?.unwrap(),
+        )?;
+        store.commit(
+            destination,
+            signer,
+            entity! { &marker @ metadata::name: "written after edit" },
+        )?;
+        Ok(())
+    })?;
+    let error = pin
+        .with_store(|_, _, _| -> Result<()> { panic!("superseded pin admitted") })
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("changed or is unavailable"),
+        "{error:#}"
+    );
+    pin.close()?;
+    let replacement = f.pin(next.id);
+    assert_eq!(replacement.collection_handle(role)?, Some(b.handle()));
+    replacement.with_pile(|pile, _| {
+        let snapshot = pile.snapshot()?;
+        for (root, expected) in [(a, true), (b, false)] {
+            let facts: TribleSet = snapshot.collection(root)?.view()?;
+            let id = marker.id;
+            assert_eq!(
+                exists!(pattern!(&facts, [{ id @ metadata::name: _?text }])),
+                expected
+            );
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn pinned_storage_borrows_the_workspace_routes() {
+    let f = Fixture::new();
+    let revision = genid();
+    f.publish(binding(&revision, genid().id));
+    let pin = f.pin(revision.id);
+    assert!(std::ptr::eq(
+        pin.collection_routes().unwrap(),
+        &pin.selected_workspace().unwrap().routes
+    ));
+}
