@@ -1203,6 +1203,25 @@ impl Spawn {
         })
     }
 
+    // A trusted node may deliberately replace a ceiling in place, e.g.
+    // after adding a workspace root. Neither a move, an omission nor a
+    // run acting with the same node signer is such an instruction.
+    fn declaration_rights(
+        &self,
+        request: Option<Rights>,
+        heads: &[Declaration],
+        place: Place,
+    ) -> Result<Option<Rights>> {
+        if request.is_some()
+            && self.storage().selected_workspace().is_some()
+            && self.storage().run_scope().is_none()
+            && matches!(heads, [head] if head.single_place().ok() == Some(place))
+        {
+            return Ok(request);
+        }
+        Rights::inherit(request, heads)
+    }
+
     /// Declare that the zooid `zooid` lives `place`, following every head
     /// about it visible here, recorded by `author`. A single head that
     /// already says that place and bound model stands, and nothing is
@@ -1241,7 +1260,7 @@ impl Spawn {
             "Spawn",
             |facts, reader, _| Ok(declared_view(facts, reader, zooid)),
         )?;
-        launch.rights = Rights::inherit(launch.rights, &declared.heads)?;
+        launch.rights = self.declaration_rights(launch.rights, &declared.heads, place)?;
         if launch.rights.is_none()
             && self.storage().selected_workspace().is_some()
             && place != Place::Rest
@@ -1892,7 +1911,7 @@ impl Spawn {
             },
         };
         if let Some(view) = &existing {
-            Rights::inherit(request.declare.launch.rights.clone(), &view.declared.heads)?;
+            self.declaration_rights(request.declare.launch.rights.clone(), &view.declared.heads, place)?;
         }
         let briefing = match (&existing, &request.brief) {
             (Some(view), Some(_)) if super::text_handle(&brief) != view.briefed.current => {
@@ -2112,8 +2131,24 @@ impl Spawn {
                 ))))
             }
         };
-        if launch.rights.is_some() && !self.has_scoped_transport() {
-            bail!("scoped declaration requires a node-owned tool transport");
+        // The standalone local command has no per-run tool dispatcher.
+        // It can only represent the full primary workspace, never a subset
+        // or additional connections. Verify the actual publication here too.
+        if !self.has_scoped_transport()
+            && (launch.rights.is_some() || self.storage().selected_workspace().is_some())
+        {
+            if request.provider.or(launch.provider) != Some(Provider::Local) {
+                bail!("scoped declaration requires a node-owned tool transport");
+            }
+            let placed = self.placed(host)?;
+            let placement = placed.here().find(|p| p.declaration == head.id && p.zooid == view.id)
+                .ok_or_else(|| anyhow!("placement changed before local launch"))?;
+            let primary = Rights::primary(self.storage())?;
+            if launch.rights.as_ref().is_some_and(|r| r != &primary)
+                || Rights::for_placement(self.storage(), placement)? != primary
+            {
+                bail!("standalone local command requires verified full primary rights");
+            }
         }
         let occurrence = match request.occurrence {
             // A due turn waiting for the zooid is what any start of it
