@@ -1221,6 +1221,7 @@ impl Observer {
                 now: crate::clock::point_now()?,
                 previous_policy: &[],
                 launch: LaunchWish {
+                    rights: None,
                     provider: Some(cfg.provider),
                     effort: cfg.effort.clone(),
                     relative_workdir: cfg.relative_workdir.clone(),

@@ -895,6 +895,7 @@ where
                         model_label,
                         reason: why,
                         launch: super::LaunchWish {
+                            rights: None,
                             addressed_only: false,
                             scheduled,
                             provider: provider.as_deref().map(Provider::parse).transpose()?,

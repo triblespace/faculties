@@ -49,6 +49,9 @@ use triblespace::prelude::*;
 /// `1570DEB13AA10F1631E66D937A731C55`.
 pub const DEFAULT_SCOPE_ID: Id = id_hex!("1570DEB13AA10F1631E66D937A731C55");
 
+/// Rights are explicit even when the declaration requests no collections.
+pub const TAG_SCOPED: Id = id_hex!("10CFBA40318ABD11EC8F0E0C0EBEFB15");
+
 /// Kind marker of a spawn (one brief).
 ///
 /// Minted with `trible genid` on 2026-11-16:
@@ -409,6 +412,12 @@ pub mod spawn {
         /// The worker model's effective context window in tokens, as the
         /// launch sized the cover against it.
         "A669BF2422A02CD0A0615775AB1D1637" as window: inlineencodings::U256BE;
+        /// Exact readable workspace roots, minted 2026-12-23.
+        "136611D7CBF2A46881983CDFB4E46EC7" as may_read: inlineencodings::Handle<blobencodings::SimpleArchive>;
+        /// Writable workspace roots. A subset of may_read.
+        "4D6FA6C22230338EF9E62AB7358D88BB" as may_write: inlineencodings::Handle<blobencodings::SimpleArchive>;
+        /// Roots whose rights this run may pass to another declaration.
+        "8D29B941FBC1477EB1C954C57622CE6D" as may_delegate: inlineencodings::Handle<blobencodings::SimpleArchive>;
         /// Where [`window`] came from: the `--window` flag, the provider's
         /// own configuration, or a value recorded from an earlier run (with
         /// its date). When no source gave one, why not.
@@ -563,5 +572,34 @@ pub mod spawn {
         /// The declaration an occurrence was submitted under. An annotation:
         /// the occurrence is realised only while that declaration stands.
         "2D38BD68C971E8755D88FF81FF9750C1" as under: inlineencodings::GenId;
+    }
+}
+
+use std::collections::BTreeSet;
+use triblespace::core::collection::CollectionHandle;
+
+/// Exact role destinations requested by a declaration, shared by host and guest.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Rights {
+    pub read: BTreeSet<CollectionHandle>,
+    pub write: BTreeSet<CollectionHandle>,
+    pub delegate: BTreeSet<CollectionHandle>,
+}
+
+impl Rights {
+    pub fn read_from(facts: &impl triblespace::core::query::TriblePattern, id: Id) -> Option<Self> {
+        use spawn as attrs;
+        use triblespace::core::metadata;
+        let rights = Rights {
+            read: find!(root: CollectionHandle, pattern!(facts,[{id @ attrs::may_read: ?root}]))
+                .collect(),
+            write: find!(root: CollectionHandle, pattern!(facts,[{id @ attrs::may_write: ?root}]))
+                .collect(),
+            delegate:
+                find!(root: CollectionHandle, pattern!(facts,[{id @ attrs::may_delegate: ?root}]))
+                    .collect(),
+        };
+        let scoped = exists!(pattern!(facts,[{id @ metadata::tag: TAG_SCOPED}]));
+        (scoped || rights != Rights::default()).then_some(rights)
     }
 }

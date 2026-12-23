@@ -2850,6 +2850,10 @@ impl Spawn {
         &self.storage
     }
 
+    pub(super) fn has_scoped_transport(&self) -> bool {
+        self.launch.parent_owned && self.launch.hosted_mcp.is_some()
+    }
+
     pub fn with_launcher(mut self, launcher: Arc<dyn Launcher>) -> Self {
         self.launcher = launcher;
         self

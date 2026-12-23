@@ -61,6 +61,7 @@ impl Spawn {
             now,
             previous_policy,
             launch: LaunchWish {
+                rights: None,
                 scheduled: false,
                 addressed_only: true,
                 provider: Some(super::Provider::Auto),
@@ -254,7 +255,7 @@ impl Spawn {
                 if presented && here.is_none() {
                     return Ok(());
                 }
-                let launch = match here {
+                let mut launch = match here {
                     Some(head) => {
                         let mut launch = head.launch()?;
                         launch.addressed_only = opts.launch.addressed_only;
@@ -266,6 +267,10 @@ impl Spawn {
                     }
                     None => opts.launch.clone(),
                 };
+                launch.rights = super::rights::Rights::inherit(launch.rights, &heads)?;
+                if launch.rights.is_none() && storage.selected_workspace().is_some() {
+                    launch.rights = Some(super::rights::Rights::primary(storage)?);
+                }
                 let cover = match here {
                     Some(head) => head.cover()?,
                     None => CoverWish::default(),

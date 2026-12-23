@@ -21,6 +21,7 @@
 //! The readers are open world. A second place or model on one declaration, a
 //! place this build does not know, or any other fact beside it is shown.
 
+pub use super::rights::{allows_tool, Access, Rights};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
@@ -119,7 +120,13 @@ pub fn declaration_fragment(declaration: &DeclarationFacts) -> (Fragment, Id) {
     let launch = &declaration.launch;
     let provider = launch.provider.map(|provider| provider.name().to_owned());
     let handle = |text: &Option<String>| text.as_deref().map(super::text_handle);
+    let empty = Rights::default();
+    let rights = launch.rights.as_ref().unwrap_or(&empty);
     let core = entity! { _ @
+        metadata::tag?: launch.rights.is_some().then_some(crate::schemas::spawn::TAG_SCOPED),
+        attrs::may_read*: rights.read.iter().copied(),
+        attrs::may_write*: rights.write.iter().copied(),
+        attrs::may_delegate*: rights.delegate.iter().copied(),
         metadata::tag: KIND_DECLARATION,
         metadata::tag?: launch.addressed_only.then_some(TAG_ADDRESSED_ONLY),
         metadata::tag?: launch.scheduled.then_some(TAG_SCHEDULED),
@@ -228,6 +235,7 @@ pub(super) fn since_rest<P: TriblePattern>(facts: &P, head: Id) -> BTreeSet<Id> 
 /// merge can hold several values and a partial replica none.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Declaration {
+    pub rights: Option<Rights>,
     pub id: Id,
     pub zooid: Vec<Id>,
     pub host: Vec<HostKey>,
@@ -299,7 +307,8 @@ impl Declaration {
         cover: &super::CoverWish,
     ) -> bool {
         let one = |value: &Option<String>| value.iter().cloned().collect::<Vec<_>>();
-        self.single_place().is_ok_and(|own| own == place)
+        self.rights == launch.rights
+            && self.single_place().is_ok_and(|own| own == place)
             && self.model_spec == model_spec.into_iter().collect::<Vec<_>>()
             && self.provider == one(&launch.provider.map(|p| p.name().to_owned()))
             && self.effort == one(&launch.effort)
@@ -353,6 +362,7 @@ impl Declaration {
             }
         };
         Ok(LaunchWish {
+            rights: self.rights.clone(),
             scheduled: self.scheduled,
             addressed_only: self.addressed_only,
             provider: one("providers", &self.provider)?
@@ -394,6 +404,7 @@ pub(super) fn declaration_view<R: BlobStoreGet + ?Sized>(
             .collect()
     };
     Declaration {
+        rights: Rights::read_from(facts, id),
         addressed_only: exists!(pattern!(facts, [{ id @ metadata::tag: TAG_ADDRESSED_ONLY }])),
         scheduled: exists!(pattern!(facts, [{ id @ metadata::tag: TAG_SCHEDULED }])),
         id,
@@ -499,6 +510,16 @@ impl Declared {
                 write!(out, ", by {}", ids(&head.author)).unwrap();
             }
             writeln!(out, ")").unwrap();
+            if let Some(rights) = &head.rights {
+                writeln!(
+                    out,
+                    "  workspace roots: {} read, {} write, {} delegate",
+                    rights.read.len(),
+                    rights.write.len(),
+                    rights.delegate.len()
+                )
+                .unwrap();
+            }
             if !head.model_spec.is_empty() {
                 writeln!(out, "  binds model: {}", ids(&head.model_spec)).unwrap();
             }
@@ -1097,6 +1118,7 @@ impl DeclareWish {
 /// The host supplies the login, the executable and its own policy.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LaunchWish {
+    pub rights: Option<Rights>,
     /// A hosted context returns after one turn and leaves the declaration standing.
     pub scheduled: bool,
     pub addressed_only: bool,
@@ -1123,6 +1145,7 @@ impl LaunchWish {
             other => other.map(str::to_owned),
         };
         Ok(LaunchWish {
+            rights: self.rights.clone(),
             scheduled: self.scheduled,
             addressed_only: self.addressed_only,
             provider: self.provider,
@@ -1211,13 +1234,23 @@ impl Spawn {
         if wish.cover.window == Some(0) {
             bail!("--window 0 is not a context window");
         }
-        let launch = wish.launch.checked()?;
+        let mut launch = wish.launch.checked()?;
         let declared = observe_scope(
             self.storage(),
             DEFAULT_SCOPE_ID,
             "Spawn",
             |facts, reader, _| Ok(declared_view(facts, reader, zooid)),
         )?;
+        launch.rights = Rights::inherit(launch.rights, &declared.heads)?;
+        if launch.rights.is_none()
+            && self.storage().selected_workspace().is_some()
+            && place != Place::Rest
+        {
+            launch.rights = Some(Rights::primary(self.storage())?);
+        }
+        if let Some(rights) = &launch.rights {
+            rights.check_node(self.storage())?;
+        }
         if let [head] = declared.heads.as_slice() {
             if head.says(place, wish.model_spec, &launch, &wish.cover) {
                 return Ok(Declaring {
@@ -1290,16 +1323,15 @@ impl Spawn {
             .as_ref()
             .filter(|text| !text.trim().is_empty())
             .cloned();
+        let rest = LaunchWish {
+            rights: Rights::inherit(None, &view.declared.heads)?,
+            ..Default::default()
+        };
         if let [head] = view.declared.heads.as_slice() {
             if head.despawn == despawn
                 && report.is_none()
                 && reason.is_none()
-                && head.says(
-                    Place::Rest,
-                    None,
-                    &LaunchWish::default(),
-                    &super::CoverWish::default(),
-                )
+                && head.says(Place::Rest, None, &rest, &super::CoverWish::default())
             {
                 return Ok(Despawning {
                     declaration: head.id,
@@ -1316,7 +1348,7 @@ impl Spawn {
             place: Place::Rest,
             model_spec: None,
             follows: follows.clone(),
-            launch: LaunchWish::default(),
+            launch: rest,
             cover: super::CoverWish::default(),
             author: Some(author),
             declared_at: Some(crate::clock::point_now()?),
@@ -1816,6 +1848,9 @@ impl Spawn {
             seam();
         }
         request.declare.check_scheduled()?;
+        if let Some(rights) = &request.declare.launch.rights {
+            rights.check_node(self.storage())?;
+        }
         let (place, host_label) = self.resolve_place(request.place)?;
         if place == Place::Rest {
             bail!("spawning places a zooid somewhere; `zooid despawn` puts one at rest");
@@ -1856,6 +1891,9 @@ impl Spawn {
                 None => bail!("a new zooid is named by its brief: pass --brief"),
             },
         };
+        if let Some(view) = &existing {
+            Rights::inherit(request.declare.launch.rights.clone(), &view.declared.heads)?;
+        }
         let briefing = match (&existing, &request.brief) {
             (Some(view), Some(_)) if super::text_handle(&brief) != view.briefed.current => {
                 Some(self.rebrief(&super::BriefRequest {
@@ -2074,6 +2112,9 @@ impl Spawn {
                 ))))
             }
         };
+        if launch.rights.is_some() && !self.has_scoped_transport() {
+            bail!("scoped declaration requires a node-owned tool transport");
+        }
         let occurrence = match request.occurrence {
             // A due turn waiting for the zooid is what any start of it
             // realises: a node that asks for a first context, or someone by
@@ -2408,6 +2449,172 @@ mod tests {
             reason: None,
             persona: "agent-cc".to_owned(),
         }
+    }
+
+    #[test]
+    fn rights_follow_the_declaration_through_move_rest_and_resume() -> Result<()> {
+        let f = fixture();
+        let (zooid, name) = f.zooid("scope test");
+        let primary = observe_scope(&f.storage, DEFAULT_SCOPE_ID, "Spawn", |_, _, handle| {
+            Ok(handle)
+        })?;
+        let storage = f
+            .storage
+            .clone()
+            .with_collections([(DEFAULT_SCOPE_ID, primary)].into());
+        let read = Rights::requested(&storage, &["read".into()])?;
+        let mut wish = DeclareWish::default();
+        wish.launch.rights = Some(read.clone());
+        let author = byte_id(4);
+        let declare =
+            |place, wish: &DeclareWish| f.spawn.declare_zooid(zooid, place, None, wish, author);
+        let first = declare(Place::Host(f.host), &wish)?;
+        let placement = f.spawn.placed(f.host)?.here().next().unwrap().clone();
+        assert_eq!(Rights::for_placement(&storage, &placement)?, read);
+        let mut forged = placement.clone();
+        forged.launch.rights = Some(Rights::primary(&storage)?);
+        assert!(Rights::for_placement(&storage, &forged).is_err());
+        assert_eq!(
+            declare(Place::Host(f.host), &DeclareWish::default())?.declaration,
+            first.declaration
+        );
+        wish.launch.rights = Some(Rights::primary(&storage)?);
+        assert!(declare(Place::Host(other_host()), &wish).is_err());
+        declare(Place::Host(other_host()), &DeclareWish::default())?;
+        declare(Place::Rest, &DeclareWish::default())?;
+        declare(Place::Host(f.host), &DeclareWish::default())?;
+        assert_eq!(
+            f.spawn.show(&name)?.declared.heads[0].rights.as_ref(),
+            Some(&read)
+        );
+        wish.launch.rights = Some(Rights::default());
+        let empty = declare(Place::Host(f.host), &wish)?;
+        assert!(!empty.already);
+        let placement = f.spawn.placed(f.host)?.here().next().unwrap().clone();
+        assert_eq!(placement.launch.rights, Some(Rights::default()));
+        assert!(Rights::for_placement(&storage, &placement).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_empty_is_not_legacy_and_writes_need_delegation() -> Result<()> {
+        let f = fixture();
+        let (zooid, _) = f.zooid("legacy test");
+        let (legacy, id) = far(zooid, Place::Host(f.host), None, &[]);
+        f.spawn.publish(legacy)?;
+        let primary = observe_scope(&f.storage, DEFAULT_SCOPE_ID, "Spawn", |_, _, handle| {
+            Ok(handle)
+        })?;
+        let storage = f
+            .storage
+            .clone()
+            .with_collections([(DEFAULT_SCOPE_ID, primary)].into());
+        let placement = f.spawn.placed(f.host)?.here().next().unwrap().clone();
+        assert_eq!(placement.launch.rights, None);
+        let rights = Rights::for_placement(&storage, &placement)?;
+        assert!(rights
+            .access(&[(DEFAULT_SCOPE_ID, Inline::new([42; 32]))].into())
+            .is_none());
+        let reader = storage.with_run_scope(byte_id(1), byte_id(2), false);
+        assert!(rights.check_node(&reader).is_err());
+        assert!(!allows_tool(false, false, "zooid_spawn"));
+        assert!(!allows_tool(true, false, "zooid_goal"));
+        assert!(allows_tool(true, true, "zooid_spawn"));
+        assert!(allows_tool(false, false, "goals_show"));
+        assert!(!allows_tool(false, false, "goals_note"));
+        assert!(allows_tool(true, false, "goals_note"));
+        let mut wish = DeclareWish::default();
+        wish.launch.rights = Some(Rights::default());
+        let empty = f
+            .spawn
+            .declare_zooid(zooid, Place::Host(f.host), None, &wish, byte_id(4))?;
+        assert_ne!(id, empty.declaration);
+        Ok(())
+    }
+
+    #[test]
+    fn actual_declarer_and_destination_each_bound_the_run() -> Result<()> {
+        use triblespace::core::collection::{
+            AdmissionPolicy, CollectionPolicy, CollectionStoreExt,
+        };
+        let f = fixture();
+        let other = ed25519_dalek::SigningKey::from_bytes(&[43; 32]);
+        let (source, private) = f.storage.with_store(|store, node, _| {
+            let source = store.collection(
+                "work",
+                CollectionPolicy::new(
+                    AdmissionPolicy::Open,
+                    AdmissionPolicy::direct(other.verifying_key()),
+                ),
+            )?;
+            let private = store.collection(
+                "private",
+                triblespace::core::collection::private_policy(node.verifying_key()),
+            )?;
+            Ok((source, private))
+        })?;
+        let storage = f
+            .storage
+            .clone()
+            .with_collections([(DEFAULT_SCOPE_ID, source.handle())].into());
+        let zooid = *genid();
+        let mut rights = Rights::primary(&storage)?;
+        rights.read.insert(private.handle());
+        let publish = |rights: Rights, follows: Vec<Id>| -> Result<Placement> {
+            let launch = LaunchWish {
+                rights: Some(rights),
+                ..Default::default()
+            };
+            let (fragment, declaration) = declaration_fragment(&DeclarationFacts {
+                zooid,
+                place: Place::Host(f.host),
+                model_spec: None,
+                follows,
+                launch: launch.clone(),
+                cover: Default::default(),
+                author: Some(f.spawn.active_persona("agent-cc")?),
+                declared_at: None,
+                host_label: None,
+                model_label: None,
+                reason: None,
+                despawn: false,
+                report: None,
+            });
+            f.storage.with_store(|store, _, _| {
+                store.commit(source, &other, fragment)?;
+                Ok(())
+            })?;
+            Ok(Placement {
+                declaration,
+                zooid,
+                name: "worker".into(),
+                model_spec: None,
+                tip: None,
+                launch,
+                pending: None,
+                pending_refusal: None,
+            })
+        };
+        // The executing node owns private. The actual work writer does not,
+        // even though it named the same trusted persona in the annotation.
+        let foreign = publish(rights, vec![])?;
+        let error = Rights::for_placement(&storage, &foreign).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("no single admitted"),
+            "{error:#}"
+        );
+        // A genuine request for work alone is capped by the destination's
+        // READ-only admission, even though the publisher can write there.
+        let work = publish(Rights::primary(&storage)?, vec![foreign.declaration])?;
+        let effective = Rights::for_placement(&storage, &work)?;
+        assert_eq!(
+            effective.access(storage.collection_routes().unwrap()),
+            Some(Access {
+                writable: false,
+                delegate: false
+            })
+        );
+        Ok(())
     }
 
     fn other_host() -> HostKey {
