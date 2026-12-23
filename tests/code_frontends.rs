@@ -171,7 +171,7 @@ fn an_mcp_tool_refuses_an_argument_it_does_not_model() {
 #[test]
 fn the_adapter_declares_one_tool_per_verb() {
     let fixture = Fixture::new();
-    assert_eq!(fixture.adapter().tools().len(), 14);
+    assert_eq!(fixture.adapter().tools().len(), 16);
 }
 
 #[test]
@@ -387,4 +387,231 @@ end Goals
         assert!(mcp_text.contains(&old_id), "{mcp_text}");
         assert!(!mcp_text.contains("xs.reverse"), "{mcp_text}");
     }
+}
+
+fn tool(fixture: &Fixture, name: &str, args: serde_json::Value) -> String {
+    use faculties::mcp::catalog::{Catalog, Config};
+    let mut config = Config::new(fixture.pile.clone());
+    config.key = Some(fixture.key.clone());
+    let catalog = Catalog::new(config);
+    let response = catalog
+        .invoke(
+            name,
+            Bytes::from_source(serde_json::to_vec(&args).unwrap()),
+            Default::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+    catalog.close().unwrap();
+    let mut answer = String::new();
+    for part in response.parts {
+        if let Part::Text { text } = part {
+            answer.push_str(&text);
+        }
+    }
+    assert!(!response.is_error, "{answer}");
+    answer
+}
+
+// Build trees without checking them out. All commits have the same timestamp.
+fn revision(repo: &git2::Repository, files: &[(&str, &str)], parents: &[git2::Oid]) -> git2::Oid {
+    let mut tree = repo.treebuilder(None).unwrap();
+    for (path, body) in files {
+        tree.insert(*path, repo.blob(body.as_bytes()).unwrap(), 0o100644)
+            .unwrap();
+    }
+    let tree = repo.find_tree(tree.write().unwrap()).unwrap();
+    let sig = git2::Signature::new("tester", "t@example.invalid", &git2::Time::new(1, 0)).unwrap();
+    let commits: Vec<_> = parents
+        .iter()
+        .map(|p| repo.find_commit(*p).unwrap())
+        .collect();
+    repo.commit(
+        None,
+        &sig,
+        &sig,
+        "change",
+        &tree,
+        &commits.iter().collect::<Vec<_>>(),
+    )
+    .unwrap()
+}
+
+fn field<'a>(line: &'a str, key: &str) -> &'a str {
+    line.split_whitespace()
+        .find_map(|s| s.strip_prefix(key))
+        .unwrap()
+}
+
+#[test]
+fn git_history_after_checkout_removal() {
+    use serde_json::json;
+    let fixture = Fixture::new();
+    let repo = git2::Repository::open(&fixture.repo).unwrap();
+    let a = "fn value() -> u8 { 1 }";
+    let b = "fn value() -> u8 { 2 }";
+    let c = "fn value() -> u8 { 3 }";
+    let root = revision(&repo, &[("x.rs", a)], &[]);
+    let edit = revision(&repo, &[("x.rs", b)], &[root]);
+    let revert = revision(&repo, &[("x.rs", a)], &[edit]);
+    let copy = revision(&repo, &[("x.rs", a), ("y.rs", a)], &[revert]);
+    let left = revision(&repo, &[("x.rs", b), ("y.rs", c)], &[copy]);
+    let right = revision(&repo, &[("x.rs", c), ("y.rs", c)], &[copy]);
+    let merge = revision(&repo, &[("x.rs", c), ("y.rs", c)], &[left, right]);
+    repo.reference("refs/heads/topic", merge, true, "fixture")
+        .unwrap();
+    let import = json!({"dir": fixture.repo, "reference": "refs/heads/topic"});
+    let first = tool(&fixture, "code_git_import", import.clone());
+    assert!(first.contains("imported=7 reused=0 parsed=5"), "{first}");
+    let retry = tool(&fixture, "code_git_import", import);
+    assert!(
+        retry.contains("imported=0 reused=7 parsed=0 publications=0"),
+        "{retry}"
+    );
+    drop(repo);
+    fs::remove_dir_all(&fixture.repo).unwrap();
+
+    let result = tool(
+        &fixture,
+        "code_history",
+        json!({
+            "name":"value", "at":"fixture-repo@ref:topic"
+        }),
+    );
+    assert!(
+        result.contains(&format!("commit {merge} parents [{left},{right}]")),
+        "{result}"
+    );
+    assert!(result.contains("7 reachable Git commits"));
+    let row = |oid: git2::Oid, file: &str| {
+        result
+            .split(&format!("commit {oid} "))
+            .nth(1)
+            .unwrap()
+            .split("commit ")
+            .next()
+            .unwrap()
+            .lines()
+            .find(|line| line.contains(file))
+            .unwrap()
+    };
+    let v = |oid, path: &str| field(row(oid, path), "version=");
+    assert_eq!(
+        field(row(root, "x.rs"), "body="),
+        field(row(revert, "x.rs"), "body=")
+    );
+    assert_ne!(v(root, "x.rs"), v(revert, "x.rs"));
+    assert_ne!(v(edit, "x.rs"), v(left, "x.rs"));
+    assert_eq!(v(revert, "x.rs"), v(copy, "y.rs"));
+    assert!(row(copy, "y.rs").contains("possible-copy-or-move"));
+    assert_ne!(v(left, "x.rs"), v(left, "y.rs"));
+    assert_eq!(v(left, "y.rs"), v(right, "y.rs"));
+    assert_eq!(v(left, "y.rs"), v(merge, "y.rs"));
+    assert_ne!(v(right, "x.rs"), v(merge, "x.rs"));
+    assert!(row(merge, "x.rs").contains(&format!(
+        "p1=different({}) p2=same({})",
+        v(left, "x.rs"),
+        v(right, "x.rs")
+    )));
+    // Independently express the version core, reversing parent order.
+    use faculties::schemas::code::attrs;
+    use triblespace::prelude::*;
+    let body = Id::from_hex(field(row(merge, "x.rs"), "body=")).unwrap();
+    let parents = [right, left].map(|p| Id::from_hex(v(p, "x.rs")).unwrap());
+    let expected = entity! {
+        attrs::version_body: &body,
+        attrs::predecessor*: parents.iter(),
+    };
+    assert_eq!(Id::from_hex(v(merge, "x.rs")), expected.root());
+    let old = tool(
+        &fixture,
+        "code_show",
+        json!({
+            "selector":"value", "at":edit.to_string(), "source":true
+        }),
+    );
+    assert!(old.contains(b), "{old}");
+    let earlier = tool(
+        &fixture,
+        "code_history",
+        json!({"name":"value","at":edit.to_string()}),
+    );
+    assert!(earlier.contains("2 reachable Git commits"));
+    assert!(!earlier.contains(&merge.to_string()));
+}
+
+#[test]
+fn history_reports_gaps_and_collisions_and_rejects_shallow_roots() {
+    use serde_json::json;
+    let fixture = Fixture::new();
+    let repo = git2::Repository::open(&fixture.repo).unwrap();
+    let collisions = "mod a { fn f() {} } mod b { fn f() {} }";
+    let root = revision(&repo, &[("x.rs", collisions)], &[]);
+    let ambiguous = revision(&repo, &[("x.rs", "fn f() {}")], &[root]);
+    let broken = revision(&repo, &[("x.rs", "fn f(")], &[ambiguous]);
+    let end = revision(&repo, &[("x.rs", "fn f() {}")], &[broken]);
+    repo.reference("refs/heads/topic", end, true, "fixture")
+        .unwrap();
+    let code = fixture.operations();
+    let shallow = repo.path().join("shallow");
+    fs::write(&shallow, format!("{ambiguous}\n")).unwrap();
+    let err = code
+        .git_import(&fixture.repo, "refs/heads/topic")
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("shallow"));
+    fs::remove_file(shallow).unwrap();
+    code.git_import(&fixture.repo, "refs/heads/topic").unwrap();
+    let history = tool(
+        &fixture,
+        "code_history",
+        json!({"name":"f","at":end.to_string()}),
+    );
+    assert!(history.contains("ambiguous current slot"), "{history}");
+    assert!(
+        history.contains("p1=ambiguous-parent version unknown"),
+        "{history}"
+    );
+    assert!(history.contains("parse_errors=1 matches=0"), "{history}");
+    assert!(history.contains("p1=gap"), "{history}");
+}
+
+#[test]
+fn a_single_scan_is_not_a_git_root_and_extending_a_ref_reuses_history() {
+    use serde_json::json;
+    let fixture = Fixture::new();
+    let repo = git2::Repository::open(&fixture.repo).unwrap();
+    let root = repo.head().unwrap().target().unwrap();
+    let code = fixture.operations();
+    let before = code.show("force_step_kernel", true).unwrap();
+    let selected = Filter {
+        revision: faculties::code::operations::Revision::Selector(root.to_string()),
+        ..Default::default()
+    };
+    assert!(code.history("force_step_kernel", &selected).is_err());
+    let first = code.git_import(&fixture.repo, "refs/heads/main").unwrap();
+    assert_eq!((first.imported, first.parsed), (1, 0));
+    let next = revision(&repo, &[("moved.rs", SOURCE)], &[root]);
+    repo.reference("refs/heads/main", next, true, "fixture")
+        .unwrap();
+    let result = code.git_import(&fixture.repo, "refs/heads/main").unwrap();
+    assert_eq!((result.imported, result.reused, result.parsed), (1, 1, 1));
+    let after = tool(
+        &fixture,
+        "code_show",
+        json!({
+            "selector":"force_step_kernel", "at":root.to_string(), "source":true
+        }),
+    );
+    assert!(after.contains(&format!("{:x}", before.hit.item)));
+    assert!(after.contains("src/lattice.rs"));
+    assert!(!after.contains("moved.rs"));
+    let history = tool(
+        &fixture,
+        "code_history",
+        json!({
+            "name":"force_step_kernel", "at":"ref:main"
+        }),
+    );
+    assert!(history.contains("possible-copy-or-move"), "{history}");
 }

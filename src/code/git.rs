@@ -64,6 +64,29 @@ pub fn resolve(dir: &Path, revision: &str) -> Result<String> {
     Ok(id.to_string())
 }
 
+/// Walk a local ref, parents before children, retaining Git parent order.
+/// Do not infer roots from a shallow boundary or follow a moving ref twice.
+pub fn walk_history(
+    dir: &Path,
+    reference: &str,
+    mut visit: impl FnMut(String, Vec<String>, bool) -> Result<()>,
+) -> Result<()> {
+    let repo = repository(dir)?;
+    if repo.is_shallow() {
+        bail!("shallow Git history: fetch the missing parents before importing");
+    }
+    let tip = repo.find_reference(reference)?.peel_to_commit()?.id();
+    let mut walk = repo.revwalk()?;
+    walk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::REVERSE)?;
+    walk.push(tip)?;
+    for id in walk {
+        let commit = repo.find_commit(id?)?;
+        let parents = commit.parent_ids().map(|oid| oid.to_string()).collect();
+        visit(commit.id().to_string(), parents, commit.id() == tip)?;
+    }
+    Ok(())
+}
+
 /// Whether the index or working tree differs from HEAD in a tracked path.
 pub fn is_dirty(dir: &Path) -> Result<bool> {
     let repo = repository(dir)?;

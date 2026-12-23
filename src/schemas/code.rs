@@ -227,6 +227,19 @@ pub mod attrs {
     use super::*;
 
     attributes! {
+        // Git tree observations are separate from ordinary scans. A root
+        // has no parent links. Each link preserves its Git parent position.
+        "E04F66B9425A531F34BD90E161D2A4BC" as git_scan: inlineencodings::GenId;
+        "39B85395F8F0E5E714EEB61824D1E757" as parent_link: inlineencodings::GenId;
+        "2814DB8CD60C394EA815E776AA044438" as git_parent: inlineencodings::GenId;
+        "5850710D20FC2784C50ACF2736B702B5" as parent_position: inlineencodings::U256BE;
+        "791A5A778DE950F8B37E25831D83B3BB" as skipped_files: inlineencodings::U256BE;
+
+        // Derived at read time. Only the normalized item and the set of
+        // predecessor versions participate in a declaration version.
+        "13BEE231A0F26FBEB6521CF2E007950F" as version_body: inlineencodings::GenId;
+        "557B50ABC54211D72913147B0CC7C12A" as predecessor: inlineencodings::GenId;
+
         // ── unit ──────────────────────────────────────────────────────────
         /// Repository directory name, e.g. `faculties`. A value, not an
         /// entity: a repo has no properties this catalogue models, and a

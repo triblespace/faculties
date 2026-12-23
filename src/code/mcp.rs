@@ -40,6 +40,16 @@ impl Code {
 
 const TOOLS: &[Tool] = &[
     Tool {
+        name: "code_git_import",
+        description: "Import all reachable Code scans and ordered Git parent links from one full local ref. Marks only the tip (refs/heads/main as main). Writes to Code, never changes the checkout. Refuses shallow history.",
+        input_schema: r#"{"type":"object","properties":{"dir":{"type":"string","description":"Local working copy root."},"reference":{"type":"string","description":"Full reference such as refs/heads/main."}},"required":["dir","reference"],"additionalProperties":false}"#,
+    },
+    Tool {
+        name: "code_history",
+        description: "Trace one exact Rust declaration name across all ancestors of one imported Git revision from Code alone. Reports placements and ordered parents. Versions inferred by unique file/name/kind or a single equal-body candidate version elsewhere. No proof of origin, renames, scope or binding continuity.",
+        input_schema: r#"{"type":"object","properties":{"name":{"type":"string","minLength":1},"repo":{"type":"string"},"at":{"type":"string","description":"One revision, e.g. repo@ref:main or repo@commit."}},"required":["name","at"],"additionalProperties":false}"#,
+    },
+    Tool {
         name: "code_ingest",
         description: "Catalogue one or more git working copies into the Code collection. Git is the walker, so ignore rules, submodules and target directories come from it. Re-ingesting an unchanged tree parses nothing and writes nothing; an uncommitted tree is catalogued under a content digest of itself. Does not build a search index.",
         input_schema: r#"{"type":"object","properties":{"dirs":{"type":"array","items":{"type":"string"},"description":"Repository root paths."},"commit":{"type":"string","description":"Read this revision from git objects instead of the working tree."},"refs":{"type":"array","items":{"type":"string"},"description":"Mark the scan as catalogued for these refs, e.g. main or lane/x. An annotation: the same commit under two refs is one scan with two marks. The default view is the scan most recently marked main."},"dry_run":{"type":"boolean","description":"Report what would be read without writing anything."}},"required":["dirs"],"additionalProperties":false}"#,
@@ -110,6 +120,21 @@ const TOOLS: &[Tool] = &[
         input_schema: r#"{"type":"object","properties":{"holds":{"type":"array","items":{"type":"string"},"description":"Target type names to trace directly and transitively through struct/enum/union fields and type aliases."},"path_prefix":{"type":"string","description":"Optional repo-relative path prefix restricting displayed hits and UML edges."},"uml":{"type":"boolean","description":"Include a Mermaid classDiagram of derived UML composition and use edges."},"limit":{"type":"integer","minimum":0,"description":"Maximum UML edges per relation (default 200; 0 means unlimited)."},"repo":{"type":"string"},"at":{"type":"string","description":"Single revision to inspect: <repo>@<commit prefix>, worktree, a bare commit prefix, or [<repo>@]ref:<name>."}},"additionalProperties":false}"#,
     },
 ];
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GitImport {
+    dir: PathBuf,
+    reference: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct History {
+    name: String,
+    repo: Option<String>,
+    at: String,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -343,6 +368,21 @@ impl Faculty for Code {
 
     fn call(&self, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()> {
         match name {
+            "code_git_import" => {
+                let request: GitImport = decode_arguments(arguments)?;
+                let r = self
+                    .operations
+                    .git_import(&request.dir, &request.reference)?;
+                out.line(format!(
+                    "{}@{} imported={} reused={} parsed={} publications={}",
+                    r.repo, r.tip, r.imported, r.reused, r.parsed, r.publications
+                ))
+            }
+            "code_history" => {
+                let request: History = decode_arguments(arguments)?;
+                let selected = filter(None, request.repo, Some(request.at));
+                out.text(self.operations.history(&request.name, &selected)?)
+            }
             "code_ingest" => {
                 let request: Ingest = decode_arguments(arguments)?;
                 let report = self.operations.ingest(
@@ -527,7 +567,10 @@ mod tests {
         // One vocabulary, spelled identically wherever it appears, so a caller
         // learns `--at` once and it means the same thing everywhere.
         for tool in TOOLS {
-            if matches!(tool.name, "code_ingest" | "code_index" | "code_blame") {
+            if matches!(
+                tool.name,
+                "code_ingest" | "code_git_import" | "code_index" | "code_blame"
+            ) {
                 continue;
             }
             assert!(

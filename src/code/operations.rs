@@ -41,6 +41,9 @@ const MAX_UNIT_BYTES: usize = 4 * 1024 * 1024;
 /// repository does not hold a million facts resident before its single commit.
 const MAX_STAGED_FACTS: usize = 400_000;
 
+mod history;
+pub use history::HistoryImport;
+
 pub struct Code {
     storage: Storage,
 }
@@ -388,11 +391,7 @@ impl Code {
                 ingest::CodeImportWriter::selected(author, runtime.clone(), &self.storage)?;
             let mut rows = Vec::new();
             for plan in plans {
-                rows.push(ingest_repository(
-                    &mut writer,
-                    plan,
-                    options.fresh_bindings,
-                )?);
+                rows.push(ingest_repository(&mut writer, plan, options.fresh_bindings, None)?.0);
             }
             // Publish whatever the last repository left staged.
             writer.commit_unit()?;
@@ -841,9 +840,9 @@ fn plan_repository(dir: &Path, options: &IngestOptions) -> Result<RepoPlan> {
                 Ok(())
             })?;
             for (object, paths) in by_object {
-                let Some(payload) = payloads.get(&object) else {
-                    continue;
-                };
+                let payload = payloads
+                    .get(&object)
+                    .with_context(|| format!("missing Git blob {object} at {resolved}"))?;
                 for path in paths {
                     if payload.len() > MAX_UNIT_BYTES {
                         skipped += 1;
@@ -924,11 +923,67 @@ pub fn worktree_commit(sources: &[(String, Vec<u8>)]) -> String {
     format!("worktree:{}", hasher.finalize().to_hex())
 }
 
+fn stage_refs(
+    writer: &mut ingest::CodeImportWriter<&mut crate::storage::FacultyStore>,
+    repo_handle: TextHandle,
+    scan: Id,
+    refs: &[String],
+) -> Result<()> {
+    // A ref is stamped onto its mark only when this scan is not already the
+    // newest one marked with it, asked by scan id rather than a rebuilt mark
+    // id, so an unchanged `main` re-ingested every fifteen minutes writes
+    // nothing even when the scan or ref mark lives under an opaque id. When a
+    // fresh seen time is needed, reuse the sole stored mark for `(scan, ref)`
+    // if one exists; otherwise mint one from its core.
+    for name in refs {
+        let ref_handle = code::text_handle(name);
+        if writer.newest_ref_scan(repo_handle, ref_handle) == Some(scan) {
+            continue;
+        }
+        let mut stored_marks: Vec<Id> = find!(
+            mark: Id,
+            pattern!(writer.published(), [{ ?mark @
+                metadata::tag: &KIND_REF_MARK,
+                attrs::scan: scan,
+                attrs::ref_name: ref_handle,
+            }])
+        )
+        .chain(find!(
+            mark: Id,
+            pattern!(writer.staged(), [{ ?mark @
+                metadata::tag: &KIND_REF_MARK,
+                attrs::scan: scan,
+                attrs::ref_name: ref_handle,
+            }])
+        ))
+        .collect();
+        stored_marks.sort();
+        stored_marks.dedup();
+        let mut mark_fragment = Fragment::empty();
+        let mark = if let [existing_mark] = stored_marks[..] {
+            existing_mark
+        } else {
+            let mark_core = code::ref_mark_core(scan, ref_handle);
+            let mark = mark_core
+                .root()
+                .expect("ref mark core has one intrinsic root");
+            let _ = mark_fragment.put::<blobencodings::UTF8String, _>(name.clone());
+            mark_fragment += mark_core;
+            mark
+        };
+        mark_fragment += code::ref_mark_seen(mark, crate::clock::point_now()?);
+        writer.stage_fragment(mark_fragment)?;
+    }
+
+    Ok(())
+}
+
 fn ingest_repository(
     writer: &mut ingest::CodeImportWriter<&mut crate::storage::FacultyStore>,
     plan: RepoPlan,
     fresh_bindings: bool,
-) -> Result<RepoIngest> {
+    git_parents: Option<&[Id]>,
+) -> Result<(RepoIngest, Option<Id>)> {
     let repo_handle = code::text_handle(&plan.repo);
     let commit_handle = code::text_handle(&plan.commit);
 
@@ -990,52 +1045,6 @@ fn ingest_repository(
         pattern!(writer.staged(), [{ scan @ attrs::extractor: &EXTRACTOR_RUST_SYN_V2 }])
     ) {
         writer.stage_fragment(code::scan_extractor_mark(scan))?;
-    }
-
-    // A ref is stamped onto its mark only when this scan is not already the
-    // newest one marked with it, asked by scan id rather than a rebuilt mark
-    // id, so an unchanged `main` re-ingested every fifteen minutes writes
-    // nothing even when the scan or ref mark lives under an opaque id. When a
-    // fresh seen time is needed, reuse the sole stored mark for `(scan, ref)`
-    // if one exists; otherwise mint one from its core.
-    for name in &plan.refs {
-        let ref_handle = code::text_handle(name);
-        if writer.newest_ref_scan(repo_handle, ref_handle) == Some(scan) {
-            continue;
-        }
-        let mut stored_marks: Vec<Id> = find!(
-            mark: Id,
-            pattern!(writer.published(), [{ ?mark @
-                metadata::tag: &KIND_REF_MARK,
-                attrs::scan: scan,
-                attrs::ref_name: ref_handle,
-            }])
-        )
-        .chain(find!(
-            mark: Id,
-            pattern!(writer.staged(), [{ ?mark @
-                metadata::tag: &KIND_REF_MARK,
-                attrs::scan: scan,
-                attrs::ref_name: ref_handle,
-            }])
-        ))
-        .collect();
-        stored_marks.sort();
-        stored_marks.dedup();
-        let mut mark_fragment = Fragment::empty();
-        let mark = if let [existing_mark] = stored_marks[..] {
-            existing_mark
-        } else {
-            let mark_core = code::ref_mark_core(scan, ref_handle);
-            let mark = mark_core
-                .root()
-                .expect("ref mark core has one intrinsic root");
-            let _ = mark_fragment.put::<blobencodings::UTF8String, _>(name.clone());
-            mark_fragment += mark_core;
-            mark
-        };
-        mark_fragment += code::ref_mark_seen(mark, crate::clock::point_now()?);
-        writer.stage_fragment(mark_fragment)?;
     }
 
     let mut row = RepoIngest {
@@ -1154,10 +1163,20 @@ fn ingest_repository(
         row.binding_pass = Some(report);
     }
 
+    stage_refs(writer, repo_handle, scan, &plan.refs)?;
+    // Only the final publication attests that the whole tree was visited.
+    // Pin exactly the units from Git, even if an earlier working-copy scan
+    // of this commit carries additional observations.
+    let mut tree = None;
+    if let Some(parents) = git_parents {
+        let observation = history::tree_fragment(scan, parents, &units, row.files_skipped);
+        tree = observation.root();
+        writer.stage_fragment(observation)?;
+    }
     if writer.commit_unit()?.is_some() {
         row.commits += 1;
     }
-    Ok(row)
+    Ok((row, tree))
 }
 
 // ── read internals ──────────────────────────────────────────────────────
