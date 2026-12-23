@@ -5175,14 +5175,36 @@ where
         .map_err(|error| anyhow!("list the collections attached to the source: {error}"))?;
     let derived = triblespace::core::collection::derived_from(&snapshot, source.handle())
         .map_err(|error| anyhow!("list the collections derived from the source: {error}"))?;
-    // A BM25 cover is optional. Only advance ones already registered by
-    // an indexer, just as FacultiesRealizer does for a legacy write.
+    // Advance already-registered BM25, LWW register, and Latest attachments,
+    // matching FacultiesRealizer on the legacy write path so keyed guest and
+    // host writes never leave existing registers behind the source frontier.
     for view in &attached {
-        if view.representation == <PortableBM25Blob as MetaDescribe>::id()
-            && !upkeep.maintained.contains(&view.handle)
-        {
+        if upkeep.maintained.contains(&view.handle) {
+            continue;
+        }
+        if view.representation == <PortableBM25Blob as MetaDescribe>::id() {
             let target = Collection::<PortableBM25Blob>::open(&snapshot, view.handle)
                 .map_err(|error| anyhow!("open the attached BM25 index: {error:?}"))?;
+            seed_attached_keyed(pile, target, signer).await?;
+            upkeep.maintained.push(view.handle);
+        } else if view.representation
+            == <triblespace::core::collection::lww_register::LwwRegisterBlob as MetaDescribe>::id()
+        {
+            let target = Collection::<
+                triblespace::core::collection::lww_register::LwwRegisterBlob,
+            >::open(&snapshot, view.handle)
+            .map_err(|error| anyhow!("open the attached LWW register: {error:?}"))?;
+            seed_attached_keyed(pile, target, signer).await?;
+            upkeep.maintained.push(view.handle);
+        } else if view.representation
+            == <triblespace::core::collection::latest::LatestBlob as MetaDescribe>::id()
+        {
+            let target =
+                Collection::<triblespace::core::collection::latest::LatestBlob>::open(
+                    &snapshot,
+                    view.handle,
+                )
+                .map_err(|error| anyhow!("open the attached Latest register: {error:?}"))?;
             seed_attached_keyed(pile, target, signer).await?;
             upkeep.maintained.push(view.handle);
         }
