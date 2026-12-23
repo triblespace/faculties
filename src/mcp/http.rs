@@ -62,6 +62,46 @@ pub trait ScopedAuth: Send + Sync {
     fn authenticate(&self, bearer: &str) -> Option<Id>;
 }
 
+/// Classified verification failure for a scoped hosted MCP grant.
+///
+/// Carries only a static sanitized category label so server logs and transport
+/// responses never leak bearer credentials, paths, or raw internal error text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScopedGrantError {
+    /// Definite denial: grant withdrawn, signing identity changed, or pinned
+    /// workspace changed/removed. Fails closed, evicts all sessions bound to
+    /// the grant, and returns HTTP 401.
+    Denied(&'static str),
+    /// Temporary verification unavailability (for example incomplete placement
+    /// or a transient configuration read failure). Keeps access closed and
+    /// returns HTTP 503 without evicting active sessions.
+    Unavailable(&'static str),
+}
+
+impl ScopedGrantError {
+    pub const fn category(self) -> &'static str {
+        match self {
+            Self::Denied(category) | Self::Unavailable(category) => category,
+        }
+    }
+}
+
+impl std::fmt::Display for ScopedGrantError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Denied(category) => write!(f, "hosted MCP grant denied ({category})"),
+            Self::Unavailable(category) => {
+                write!(
+                    f,
+                    "hosted MCP verification temporarily unavailable ({category})"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ScopedGrantError {}
+
 /// Server-side faculty surface for a scoped principal.
 ///
 /// Re-validated on the worker thread after queueing on every operation
@@ -73,9 +113,10 @@ pub trait ScopedFaculty {
     fn catalog(&self) -> &dyn Faculty;
 
     /// Verify the grant is still active and its exact underlying binding and
-    /// signing identity still hold. Returning `Err` fails closed and evicts
-    /// every session bound to that grant.
-    fn check(&self, grant: Id) -> Result<()>;
+    /// signing identity still hold. `Denied` fails closed with HTTP 401 and
+    /// evicts every session bound to the grant; `Unavailable` keeps access
+    /// closed with HTTP 503 without evicting active sessions.
+    fn check(&self, grant: Id) -> std::result::Result<(), ScopedGrantError>;
 
     /// Optional grant-scoped dynamic tools resolved live per `tools/list` and
     /// `tools/call` for this exact grant without leaking across grants.
@@ -87,7 +128,10 @@ pub trait ScopedFaculty {
     /// Optional per-grant static tool filter resolved once per request
     /// (`tools/list` or `tools/call`). Returning `false` for a tool name omits
     /// it from `tools/list` and rejects `tools/call` with `-32602`.
-    fn tool_filter(&self, grant: Id) -> Result<Option<Box<dyn Fn(&str) -> bool + '_>>> {
+    fn tool_filter(
+        &self,
+        grant: Id,
+    ) -> std::result::Result<Option<Box<dyn Fn(&str) -> bool + '_>>, ScopedGrantError> {
         let _ = grant;
         Ok(None)
     }
@@ -1065,24 +1109,51 @@ impl<'a> Worker<'a> {
             .retain(|_, session| session.principal != Principal::Scoped(grant));
     }
 
+    fn check_scoped(
+        &mut self,
+        grant: Id,
+        stage: &'static str,
+    ) -> std::result::Result<(), Response> {
+        let Some(scoped) = self.scoped else {
+            eprintln!("hosted MCP grant denied (stage={stage}, category=scoped_unconfigured)");
+            return Err(error(
+                StatusCode::UNAUTHORIZED,
+                "Hosted MCP grant is unavailable",
+            ));
+        };
+        match scoped.check(grant) {
+            Ok(()) => Ok(()),
+            Err(ScopedGrantError::Denied(category)) => {
+                eprintln!("hosted MCP grant denied (stage={stage}, category={category})");
+                self.evict_scoped(grant);
+                Err(error(
+                    StatusCode::UNAUTHORIZED,
+                    "Hosted MCP grant is withdrawn or its workspace binding changed",
+                ))
+            }
+            Err(ScopedGrantError::Unavailable(category)) => {
+                eprintln!(
+                    "hosted MCP verification unavailable (stage={stage}, category={category})"
+                );
+                Err(error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Hosted MCP verification is temporarily unavailable",
+                ))
+            }
+        }
+    }
+
     pub(super) fn open_notifications(
         &mut self,
         session_id: &str,
         principal: Principal,
     ) -> Response {
-        let Some(changes) = &self.tool_list_changes else {
+        if self.tool_list_changes.is_none() {
             return method_not_allowed();
-        };
+        }
         if let Principal::Scoped(grant) = principal {
-            let valid = self
-                .scoped
-                .is_some_and(|scoped| scoped.check(grant).is_ok());
-            if !valid {
-                self.evict_scoped(grant);
-                return error(
-                    StatusCode::UNAUTHORIZED,
-                    "Hosted MCP grant is withdrawn or its workspace binding changed",
-                );
+            if let Err(response) = self.check_scoped(grant, "open_notifications") {
+                return response;
             }
         }
         match self.sessions.get_mut(session_id) {
@@ -1119,26 +1190,32 @@ impl<'a> Worker<'a> {
                     .and_then(|scoped| scoped.notification_scope(grant)),
             },
         };
+        let changes = self.tool_list_changes.as_ref().expect("checked above");
         changes.open_stream(session_id.to_owned(), target)
     }
 
-    pub(super) fn verify_session(&mut self, session_id: &str, principal: Principal) -> bool {
+    pub(super) fn verify_session(
+        &mut self,
+        session_id: &str,
+        principal: Principal,
+        stage: &'static str,
+    ) -> std::result::Result<(), Response> {
         let Some(session) = self.sessions.get(session_id) else {
-            return false;
+            return Err(error(
+                StatusCode::UNAUTHORIZED,
+                "MCP grant withdrawn before native operation admission",
+            ));
         };
         if session.principal != principal {
-            return false;
+            return Err(error(
+                StatusCode::UNAUTHORIZED,
+                "MCP grant withdrawn before native operation admission",
+            ));
         }
         if let Principal::Scoped(grant) = principal {
-            let valid = self
-                .scoped
-                .is_some_and(|scoped| scoped.check(grant).is_ok());
-            if !valid {
-                self.evict_scoped(grant);
-                return false;
-            }
+            self.check_scoped(grant, stage)?;
         }
-        true
+        Ok(())
     }
 
     fn dispatch(
@@ -1152,15 +1229,8 @@ impl<'a> Worker<'a> {
         // Recheck scoped grant and exact binding after queueing, before any
         // session lookup, tools/list, tools/call, notification, or DELETE.
         if let Principal::Scoped(grant) = principal {
-            let valid = self
-                .scoped
-                .is_some_and(|scoped| scoped.check(grant).is_ok());
-            if !valid {
-                self.evict_scoped(grant);
-                return Dispatch::Reply(error(
-                    StatusCode::UNAUTHORIZED,
-                    "Hosted MCP grant is withdrawn or its workspace binding changed",
-                ));
+            if let Err(response) = self.check_scoped(grant, "dispatch") {
+                return Dispatch::Reply(response);
             }
         }
         if let Some(id) = &session_id {
@@ -1205,11 +1275,23 @@ impl<'a> Worker<'a> {
                             let scoped = self.scoped.expect("checked above");
                             match scoped.tool_filter(grant) {
                                 Ok(filter) => filter,
-                                Err(_) => {
+                                Err(ScopedGrantError::Denied(category)) => {
+                                    eprintln!(
+                                        "hosted MCP grant denied (stage=tool_filter, category={category})"
+                                    );
                                     self.evict_scoped(grant);
                                     return Dispatch::Reply(error(
                                         StatusCode::UNAUTHORIZED,
                                         "Hosted MCP grant is withdrawn or its workspace binding changed",
+                                    ));
+                                }
+                                Err(ScopedGrantError::Unavailable(category)) => {
+                                    eprintln!(
+                                        "hosted MCP verification unavailable (stage=tool_filter, category={category})"
+                                    );
+                                    return Dispatch::Reply(error(
+                                        StatusCode::SERVICE_UNAVAILABLE,
+                                        "Hosted MCP verification is temporarily unavailable",
                                     ));
                                 }
                             }
@@ -2013,11 +2095,11 @@ mod tests {
             fn catalog(&self) -> &dyn Faculty {
                 &self.catalog
             }
-            fn check(&self, grant: Id) -> Result<()> {
+            fn check(&self, grant: Id) -> std::result::Result<(), ScopedGrantError> {
                 if self.auth.active.lock().unwrap().contains(&grant) {
                     Ok(())
                 } else {
-                    bail!("grant withdrawn")
+                    Err(ScopedGrantError::Denied("grant_withdrawn"))
                 }
             }
             fn call(
@@ -2439,11 +2521,11 @@ mod tests {
             fn catalog(&self) -> &dyn Faculty {
                 &self.catalog
             }
-            fn check(&self, grant: Id) -> Result<()> {
+            fn check(&self, grant: Id) -> std::result::Result<(), ScopedGrantError> {
                 if grant == self.auth.grant && *self.auth.active.lock().unwrap() {
                     Ok(())
                 } else {
-                    bail!("grant withdrawn")
+                    Err(ScopedGrantError::Denied("grant_withdrawn"))
                 }
             }
             fn prepare_host_input(
@@ -2653,7 +2735,7 @@ mod tests {
             fn catalog(&self) -> &dyn Faculty {
                 &self.catalog
             }
-            fn check(&self, _grant: Id) -> Result<()> {
+            fn check(&self, _grant: Id) -> std::result::Result<(), ScopedGrantError> {
                 Ok(())
             }
             fn prepare_pending(
@@ -2877,11 +2959,11 @@ mod tests {
             fn catalog(&self) -> &dyn Faculty {
                 &self.catalog
             }
-            fn check(&self, _: Id) -> Result<()> {
+            fn check(&self, _: Id) -> std::result::Result<(), ScopedGrantError> {
                 if self.live.load(Ordering::SeqCst) {
                     Ok(())
                 } else {
-                    bail!("revoked")
+                    Err(ScopedGrantError::Denied("grant_withdrawn"))
                 }
             }
             fn call(
@@ -2972,7 +3054,7 @@ mod tests {
             fn catalog(&self) -> &dyn Faculty {
                 &self.catalog
             }
-            fn check(&self, _grant: Id) -> Result<()> {
+            fn check(&self, _grant: Id) -> std::result::Result<(), ScopedGrantError> {
                 Ok(())
             }
             fn dynamic_tools(&self, grant: Id) -> Result<Vec<super::super::DynamicTool>> {
@@ -3139,14 +3221,14 @@ mod tests {
             fn catalog(&self) -> &dyn Faculty {
                 &self.catalog
             }
-            fn check(&self, grant: Id) -> Result<()> {
+            fn check(&self, grant: Id) -> std::result::Result<(), ScopedGrantError> {
                 if grant == self.grant_a && !self.grant_a_live.load(Ordering::SeqCst) {
-                    anyhow::bail!("grant A revoked");
+                    return Err(ScopedGrantError::Denied("grant_withdrawn"));
                 }
                 if self.scopes.contains_key(&grant) {
                     Ok(())
                 } else {
-                    anyhow::bail!("unknown grant")
+                    Err(ScopedGrantError::Denied("unknown_grant"))
                 }
             }
             fn notification_scope(&self, grant: Id) -> Option<Id> {
@@ -3465,10 +3547,14 @@ mod tests {
             fn catalog(&self) -> &dyn Faculty {
                 &self.catalog
             }
-            fn check(&self, _grant: Id) -> Result<()> {
+            fn check(&self, _grant: Id) -> std::result::Result<(), ScopedGrantError> {
                 Ok(())
             }
-            fn tool_filter(&self, grant: Id) -> Result<Option<Box<dyn Fn(&str) -> bool + '_>>> {
+            fn tool_filter(
+                &self,
+                grant: Id,
+            ) -> std::result::Result<Option<Box<dyn Fn(&str) -> bool + '_>>, ScopedGrantError>
+            {
                 let is_a = grant == self.grant_a;
                 Ok(Some(Box::new(move |name: &str| {
                     is_a || name != "private_only_tool"
@@ -3548,5 +3634,315 @@ mod tests {
             call_b.contains("-32602") && call_b.contains("Unknown tool"),
             "{call_b}"
         );
+    }
+
+    #[test]
+    fn scoped_unavailable_returns_503_without_evicting_session_while_denied_evicts_with_401() {
+        let grant_id = *triblespace::core::id::genid();
+        let node_token = "node-secret-token-0123456789abcdef0123456789abcdef";
+        let hosted_token = "hosted-secret-token-fedcba9876543210fedcba9876543210";
+
+        struct StaticScopedAuth {
+            token: String,
+            grant: Id,
+        }
+        impl ScopedAuth for StaticScopedAuth {
+            fn authenticate(&self, bearer: &str) -> Option<Id> {
+                (bearer == self.token).then_some(self.grant)
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum GateMode {
+            Ok,
+            CheckUnavailable,
+            FilterUnavailable,
+            Denied,
+        }
+
+        struct State {
+            mode: std::sync::Mutex<GateMode>,
+            calls: AtomicUsize,
+            pending_started: std::sync::mpsc::SyncSender<()>,
+            pending_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<Result<()>>>>,
+            arm_pending: std::sync::atomic::AtomicBool,
+        }
+
+        struct Catalog;
+        impl Faculty for Catalog {
+            fn tools(&self) -> &[super::super::Tool] {
+                &[super::super::Tool {
+                    name: "probe_op",
+                    description: "probe tool",
+                    input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+                }]
+            }
+            fn call(
+                &self,
+                _: &str,
+                _: super::super::Bytes,
+                _: &mut crate::out::Out<'_>,
+            ) -> Result<()> {
+                bail!("unused")
+            }
+        }
+
+        struct ModeScoped {
+            catalog: Catalog,
+            state: Arc<State>,
+        }
+        impl ScopedFaculty for ModeScoped {
+            fn catalog(&self) -> &dyn Faculty {
+                &self.catalog
+            }
+            fn check(&self, _grant: Id) -> std::result::Result<(), ScopedGrantError> {
+                match *self.state.mode.lock().unwrap() {
+                    GateMode::Ok | GateMode::FilterUnavailable => Ok(()),
+                    GateMode::CheckUnavailable => {
+                        Err(ScopedGrantError::Unavailable("placement_incomplete"))
+                    }
+                    GateMode::Denied => Err(ScopedGrantError::Denied("grant_withdrawn")),
+                }
+            }
+            fn tool_filter(
+                &self,
+                _grant: Id,
+            ) -> std::result::Result<Option<Box<dyn Fn(&str) -> bool + '_>>, ScopedGrantError>
+            {
+                match *self.state.mode.lock().unwrap() {
+                    GateMode::FilterUnavailable => {
+                        Err(ScopedGrantError::Unavailable("placement_incomplete"))
+                    }
+                    GateMode::Denied => Err(ScopedGrantError::Denied("grant_withdrawn")),
+                    GateMode::Ok | GateMode::CheckUnavailable => Ok(None),
+                }
+            }
+            fn prepare_pending(
+                &self,
+                _grant: Id,
+                name: &str,
+                _arguments: super::super::Bytes,
+            ) -> Result<Option<super::super::PendingWork<'_>>> {
+                if name != "probe_op" || !self.state.arm_pending.swap(false, Ordering::SeqCst) {
+                    return Ok(None);
+                }
+                let started = self.state.pending_started.clone();
+                let rx = self
+                    .state
+                    .pending_rx
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("pending rx");
+                let state = Arc::clone(&self.state);
+                Ok(Some(super::super::PendingWork {
+                    wait: Box::new(move |_| {
+                        let _ = started.send(());
+                        rx.recv().map_err(|_| anyhow::anyhow!("closed"))?
+                    }),
+                    finish: Box::new(move |out| {
+                        state.calls.fetch_add(1, Ordering::SeqCst);
+                        out.text("pending_ok")
+                    }),
+                }))
+            }
+            fn call(
+                &self,
+                _grant: Id,
+                _name: &str,
+                _arguments: super::super::Bytes,
+                out: &mut crate::out::Out<'_>,
+            ) -> Result<()> {
+                self.state.calls.fetch_add(1, Ordering::SeqCst);
+                out.text("direct_ok")
+            }
+        }
+
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let state = Arc::new(State {
+            mode: std::sync::Mutex::new(GateMode::Ok),
+            calls: AtomicUsize::new(0),
+            pending_started: started_tx,
+            pending_rx: std::sync::Mutex::new(Some(release_rx)),
+            arm_pending: std::sync::atomic::AtomicBool::new(false),
+        });
+        let auth = Arc::new(StaticScopedAuth {
+            token: hosted_token.to_owned(),
+            grant: grant_id,
+        });
+        let changes = super::super::notifications::ToolListChanges::new();
+        let config = Config::new(
+            SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
+            BearerToken::new(node_token).unwrap(),
+        )
+        .with_scoped_auth(auth)
+        .with_tool_list_changes(changes);
+        let endpoint = Endpoint::bind(config).unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        let (stop, mut stopping) = tokio::sync::watch::channel(false);
+        let state_w = Arc::clone(&state);
+        let worker = std::thread::spawn(move || {
+            let scoped = ModeScoped {
+                catalog: Catalog,
+                state: state_w,
+            };
+            endpoint
+                .serve_until_scoped(&[], &scoped, async move {
+                    let _ = stopping.changed().await;
+                })
+                .unwrap();
+        });
+
+        let raw_http = |method: &str, extra_headers: &str, body: &[u8]| -> String {
+            use std::io::Write as _;
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut head = format!("{method} / HTTP/1.1\r\nHost: {addr}\r\n{extra_headers}");
+            if !body.is_empty() {
+                head.push_str("Content-Type: application/json\r\n");
+                head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+            }
+            head.push_str("Connection: close\r\n\r\n");
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).unwrap();
+            resp
+        };
+        let extract_header = |resp: &str, name: &str| -> Option<String> {
+            resp.split("\r\n\r\n")
+                .next()?
+                .lines()
+                .skip(1)
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case(name).then(|| v.trim().to_owned())
+                })
+        };
+
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#;
+        let ready = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        let call_req = |id: u64| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"probe_op","arguments":{{}}}}}}"#
+            )
+        };
+        let post_scoped = |session: Option<&str>, body: &str| {
+            let mut extra = format!(
+                "Authorization: Bearer {hosted_token}\r\nAccept: application/json, text/event-stream\r\n"
+            );
+            if let Some(s) = session {
+                extra.push_str(&format!(
+                    "Mcp-Session-Id: {s}\r\nMCP-Protocol-Version: 2025-06-18\r\n"
+                ));
+            }
+            raw_http("POST", &extra, body.as_bytes())
+        };
+
+        let init_resp = post_scoped(None, init);
+        assert!(init_resp.starts_with("HTTP/1.1 200 OK"), "{init_resp}");
+        let session = extract_header(&init_resp, "mcp-session-id").expect("session id");
+        let ready_resp = post_scoped(Some(&session), ready);
+        assert!(
+            ready_resp.starts_with("HTTP/1.1 202 Accepted"),
+            "{ready_resp}"
+        );
+        let ok1 = post_scoped(Some(&session), &call_req(2));
+        assert!(ok1.starts_with("HTTP/1.1 200 OK"), "{ok1}");
+        assert_eq!(state.calls.load(Ordering::SeqCst), 1);
+
+        // 1. Check Unavailable -> 503 on POST and GET SSE, tool not executed, session preserved.
+        *state.mode.lock().unwrap() = GateMode::CheckUnavailable;
+        let u_post = post_scoped(Some(&session), &call_req(3));
+        assert!(
+            u_post.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "{u_post}"
+        );
+        assert_eq!(state.calls.load(Ordering::SeqCst), 1);
+        let u_get = raw_http(
+            "GET",
+            &format!(
+                "Authorization: Bearer {hosted_token}\r\nAccept: text/event-stream\r\nMcp-Session-Id: {session}\r\nMCP-Protocol-Version: 2025-06-18\r\n"
+            ),
+            b"",
+        );
+        assert!(
+            u_get.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "{u_get}"
+        );
+
+        *state.mode.lock().unwrap() = GateMode::Ok;
+        let ok2 = post_scoped(Some(&session), &call_req(4));
+        assert!(ok2.starts_with("HTTP/1.1 200 OK"), "{ok2}");
+        assert_eq!(state.calls.load(Ordering::SeqCst), 2);
+
+        // 2. tool_filter Unavailable -> 503 without evicting session.
+        *state.mode.lock().unwrap() = GateMode::FilterUnavailable;
+        let u_filter = post_scoped(Some(&session), &call_req(5));
+        assert!(
+            u_filter.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "{u_filter}"
+        );
+        assert_eq!(state.calls.load(Ordering::SeqCst), 2);
+        *state.mode.lock().unwrap() = GateMode::Ok;
+        let ok3 = post_scoped(Some(&session), &call_req(6));
+        assert!(ok3.starts_with("HTTP/1.1 200 OK"), "{ok3}");
+        assert_eq!(state.calls.load(Ordering::SeqCst), 3);
+
+        // 3. Deferred PendingReady Unavailable -> 503, finish skipped, admission released, session preserved.
+        state.arm_pending.store(true, Ordering::SeqCst);
+        let session_bg = session.clone();
+        let bg = std::thread::spawn(move || {
+            use std::io::Write as _;
+            let body = call_req(7);
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let req = format!(
+                "POST / HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {hosted_token}\r\nAccept: application/json, text/event-stream\r\nMcp-Session-Id: {session_bg}\r\nMCP-Protocol-Version: 2025-06-18\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).unwrap();
+            resp
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("pending wait started");
+        *state.mode.lock().unwrap() = GateMode::CheckUnavailable;
+        release_tx.send(Ok(())).unwrap();
+        let u_pending = bg.join().unwrap();
+        assert!(
+            u_pending.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "{u_pending}"
+        );
+        assert_eq!(
+            state.calls.load(Ordering::SeqCst),
+            3,
+            "deferred finish must not run when verification is unavailable"
+        );
+        *state.mode.lock().unwrap() = GateMode::Ok;
+        let ok4 = post_scoped(Some(&session), &call_req(8));
+        assert!(ok4.starts_with("HTTP/1.1 200 OK"), "{ok4}");
+        assert_eq!(state.calls.load(Ordering::SeqCst), 4);
+
+        // 4. Denied -> 401 AND evicts the session (subsequent Ok sees 404).
+        *state.mode.lock().unwrap() = GateMode::Denied;
+        let denied = post_scoped(Some(&session), &call_req(9));
+        assert!(denied.starts_with("HTTP/1.1 401 Unauthorized"), "{denied}");
+        *state.mode.lock().unwrap() = GateMode::Ok;
+        let evicted = post_scoped(Some(&session), &call_req(10));
+        assert!(
+            evicted.starts_with("HTTP/1.1 404 Not Found"),
+            "Denied must evict active sessions, got: {evicted}"
+        );
+
+        let _ = stop.send(true);
+        worker.join().unwrap();
     }
 }

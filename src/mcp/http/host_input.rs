@@ -266,11 +266,9 @@ impl<'a> Inputs<'a> {
             Inbox::Ready(serial, bytes, _slot) => {
                 if self.waiting.as_ref().is_some_and(|w| w.serial == serial) {
                     let wait = self.waiting.take().unwrap();
-                    if !worker.verify_session(&wait.session, wait.principal) {
-                        let response = error(
-                            StatusCode::UNAUTHORIZED,
-                            "MCP grant withdrawn before native operation admission",
-                        );
+                    if let Err(response) =
+                        worker.verify_session(&wait.session, wait.principal, "host_input_ready")
+                    {
                         let _ = wait.reply.send((response, wait.admission));
                         return;
                     }
@@ -290,11 +288,9 @@ impl<'a> Inputs<'a> {
                 let Some(entry) = self.pending.remove(&serial) else {
                     return;
                 };
-                if !worker.verify_session(&entry.session, entry.principal) {
-                    let response = error(
-                        StatusCode::UNAUTHORIZED,
-                        "MCP grant withdrawn before native operation admission",
-                    );
+                if let Err(response) =
+                    worker.verify_session(&entry.session, entry.principal, "pending_ready")
+                {
                     let _ = entry.reply.send((response, entry.admission));
                     return;
                 }
