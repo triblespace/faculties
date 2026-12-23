@@ -54,6 +54,31 @@ pub mod intent {
         /// The time coordinate is the canonical `metadata::created_at`.
         "C81A15C5C436CABC9328599858FA1B33" unsafe as pub text: Handle<UTF8String>;
     }
+
+    /// Only tagged intent events compete. Other records in a shared workspace
+    /// can have several tags and must never be treated as register states.
+    /// Pick the event before looking for text so a missing payload cannot
+    /// silently reactivate an older instruction.
+    pub fn latest<P: triblespace::core::query::TriblePattern>(
+        facts: &P,
+    ) -> Option<(
+        Id,
+        Inline<inlineencodings::NsTAIInterval>,
+        Inline<Handle<UTF8String>>,
+    )> {
+        use triblespace::core::metadata;
+        let (id, created) = find!(
+            (id: Id, created: Inline<inlineencodings::NsTAIInterval>),
+            pattern!(facts, [{ ?id @
+                metadata::tag: &KIND_INTENT,
+                metadata::created_at: ?created,
+            }])
+        )
+        .max_by_key(|(id, created)| (created.raw, *id))?;
+        let body = find!(body: Inline<Handle<UTF8String>>, pattern!(facts, [{ id @ text: ?body }]))
+            .min()?;
+        Some((id, created, body))
+    }
 }
 
 pub mod capture {

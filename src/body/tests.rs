@@ -152,10 +152,7 @@ fn indexed_snapshots_are_attached_to_their_exact_cover() {
     ))
     .unwrap();
     assert_eq!(
-        body_model::latest_intent(before.facts(), before.intent_register())
-            .unwrap()
-            .unwrap()
-            .id,
+        body_model::latest_intent(before.facts()).unwrap().id,
         first_id
     );
 
@@ -169,18 +166,12 @@ fn indexed_snapshots_are_attached_to_their_exact_cover() {
     .unwrap();
 
     assert_eq!(
-        body_model::latest_intent(before.facts(), before.intent_register())
-            .unwrap()
-            .unwrap()
-            .id,
+        body_model::latest_intent(before.facts()).unwrap().id,
         first_id,
-        "the older snapshot must not borrow a later cover's register"
+        "the older snapshot must not borrow a later cover's facts"
     );
     assert_eq!(
-        body_model::latest_intent(after.facts(), after.intent_register())
-            .unwrap()
-            .unwrap()
-            .id,
+        body_model::latest_intent(after.facts()).unwrap().id,
         second_id
     );
     pile.close().unwrap();

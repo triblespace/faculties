@@ -47,7 +47,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "body_intent_get",
-        description: "Read the current sparse VLA intent through the maintained intent register and its frozen fact/payload snapshot. This does not execute it or contact a robot.",
+        description: "Read the current sparse VLA intent from a complete frozen fact/payload snapshot. This does not execute it or contact a robot.",
         input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
     },
     Tool {

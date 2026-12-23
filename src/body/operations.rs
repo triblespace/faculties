@@ -18,7 +18,6 @@ use hifitime::Epoch;
 use std::path::PathBuf;
 #[cfg(test)]
 use triblespace::core::collection::succinctarchive_union::{raw_to_rank9, simple_to_succinct};
-use triblespace::core::collection::CollectionSnapshotExt;
 #[cfg(test)]
 use triblespace::core::collection::CollectionStoreExt;
 use triblespace::core::metadata;
@@ -356,7 +355,7 @@ pub(super) fn interval_key(interval: IntervalValue) -> i128 {
 fn latest_intent<R: BlobStoreGet>(
     snapshot: &super::BodySnapshot<R>,
 ) -> Result<Option<IntentObservation>> {
-    let Some(row) = super::latest_intent(snapshot.facts(), snapshot.intent_register())? else {
+    let Some(row) = super::latest_intent(snapshot.facts()) else {
         return Ok(None);
     };
     let text: View<str> = snapshot
@@ -401,11 +400,8 @@ impl BodyStorage<'_> {
             writer
                 .commit_command(collection, fragment, "Body", "body show", runtime)
                 .context("publish native Body collection fragment")?;
-            runtime
-                .block_on(async {
-                    let intents = super::intent_register_for_source(writer.store(), collection)?;
-                    writer.ensure_downstream_with(collection, intents).await
-                })
+            writer
+                .ensure_downstream(collection)
                 .context("Body facts were committed, but ensuring its derived views failed")
         })
     }
@@ -452,23 +448,11 @@ impl BodyStorage<'_> {
                 self.storage
                     .open_collection_read_as(pile, DEFAULT_SCOPE_ID, &node, runtime)?;
             let (_, rank9) = crate::storage::attach_fact_indexes(pile, source)?;
-            let target = super::intent_register_for_source(pile, source)?;
             let store_snapshot = AcquiringReader::new(pile.snapshot()?, runtime.clone());
             let facts = crate::storage::acquire_facts(&store_snapshot, rank9)?;
-            let selected = store_snapshot.attached_acquiring(target)?;
-            let intents =
-                selected.view::<triblespace::core::collection::lww_register::LwwIndex>()?;
-            if !selected.residual().is_empty() {
-                bail!(
-                    "Body intent register has {} unread foundations",
-                    selected.residual().len()
-                );
-            }
-            let intents = intents.query()?;
             f(&super::BodySnapshot {
                 facts,
                 store_snapshot,
-                intents,
             })
         })
     }
@@ -482,7 +466,6 @@ mod tests;
 mod projection_tests {
     use super::*;
     use crate::storage::{initialize_signer, load_signer, open_pile_strict_as};
-    use triblespace::core::collection::lww_register::LwwIndex;
 
     #[test]
     fn typed_body_checks_motion_authority_and_reopens_capture_and_intent() -> Result<()> {
@@ -573,14 +556,9 @@ mod projection_tests {
         let source = open_configured(&mut pile, DEFAULT_SCOPE_ID, signer.verifying_key()).unwrap();
         let succinct = pile.attach(source, simple_to_succinct()).unwrap();
         let rank9 = pile.attach(source, raw_to_rank9(succinct)).unwrap();
-        let intents =
-            crate::body::intent_register_collection(&mut pile, signer.verifying_key()).unwrap();
-        // Maintenance is the reader's job: prepare facts and the intent
-        // register, then observe what publication committed.
         let snapshot = pollster::block_on(async {
             drop(pile.maintain_attached(succinct, &signer).await?);
-            drop(pile.maintain_attached(rank9, &signer).await?);
-            pile.maintain_attached(intents, &signer).await
+            pile.maintain_attached(rank9, &signer).await
         })
         .unwrap();
         let facts = snapshot.read_facts(rank9).unwrap();
@@ -590,14 +568,7 @@ mod projection_tests {
         assert!(exists!(
             pattern!(&facts, [{ capture_id @ metadata::tag: &KIND_CAPTURE }])
         ));
-        let winners = snapshot
-            .attached(intents)
-            .unwrap()
-            .view::<LwwIndex>()
-            .unwrap()
-            .query()
-            .unwrap();
-        assert_eq!(winners.winner(KIND_INTENT), Some(intent.id));
+        assert_eq!(crate::body::latest_intent(&facts).unwrap().id, intent.id);
         pile.close().unwrap();
     }
 }

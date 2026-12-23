@@ -5,7 +5,6 @@
 //! the decodable rows they need from a shard-preserving Succinct view.
 
 use crate::storage::FactRead;
-use triblespace::core::collection::lww_register::register_coordinates;
 use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
 use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
@@ -20,13 +19,12 @@ pub mod soma;
 pub use operations::*;
 
 use anyhow::{anyhow, bail, Context, Result};
-use ed25519_dalek::{SigningKey, VerifyingKey};
-use triblespace::core::collection::lww_register::{LwwIndex, LwwQuery, LwwRegisterBlob};
-use triblespace::core::collection::{CollectionRead, CollectionSnapshotExt, CollectionStoreExt};
+use ed25519_dalek::SigningKey;
+use triblespace::core::collection::CollectionStoreExt;
 use triblespace::core::metadata;
 use triblespace::core::query::TriblePattern;
 use triblespace::core::repo::pile::{Pile, PileSnapshot};
-use triblespace::core::repo::{BlobStoreGet, CapabilityProofRead, SnapshotSource};
+use triblespace::core::repo::SnapshotSource;
 use triblespace::prelude::*;
 
 use crate::collection_names::open_configured;
@@ -60,15 +58,10 @@ pub struct IntentRow {
     pub text: TextHandle,
 }
 
-/// One coherent Body fact view plus its maintained intent register.
-///
-/// Facts, known intent winners, and the attachment reader come from one
-/// immutable post-maintenance store snapshot. Each target contributes its
-/// resident view; their supports need not be identical.
+/// Body facts and the reader for their payloads from one frozen snapshot.
 pub struct BodySnapshot<R = PileSnapshot> {
     facts: FactArchive,
     store_snapshot: R,
-    intents: LwwQuery,
 }
 
 impl<R> BodySnapshot<R> {
@@ -77,55 +70,15 @@ impl<R> BodySnapshot<R> {
         &self.facts
     }
 
-    /// Store snapshot shared by the selected fact and intent views.
+    /// Store snapshot for the selected facts.
     pub fn store_snapshot(&self) -> &R {
         &self.store_snapshot
     }
 
-    /// Maintained order for the Body intent register.
-    pub fn intent_register(&self) -> &LwwQuery {
-        &self.intents
+    /// Consume the snapshot into facts and their reader.
+    pub fn into_parts(self) -> (FactArchive, R) {
+        (self.facts, self.store_snapshot)
     }
-
-    /// Consume the coherent snapshot into facts, store snapshot, and index.
-    pub fn into_parts(self) -> (FactArchive, R, LwwQuery) {
-        (self.facts, self.store_snapshot, self.intents)
-    }
-}
-
-/// Exact maintained tag-order projection used to select the current intent.
-///
-/// `metadata::tag` is the identity coordinate: every intent event states the
-/// single register value [`KIND_INTENT`]. `metadata::created_at` is an
-/// order-preserving point interval, and [`LwwQuery`] breaks equal-time ties by
-/// intrinsic event id, matching the historical JIT reader exactly. Capture
-/// rows form an independent `KIND_CAPTURE` register in the same target bytes;
-/// [`latest_intent`] scopes the read with `winner(KIND_INTENT)`.
-pub fn intent_register_collection<S>(
-    store: &mut S,
-    authority: VerifyingKey,
-) -> Result<Collection<LwwRegisterBlob>>
-where
-    S: CollectionStoreExt + SnapshotSource,
-    <S as SnapshotSource>::Snapshot: BlobStoreGet + CapabilityProofRead + CollectionRead,
-{
-    let source = crate::collection_names::open_configured(store, DEFAULT_SCOPE_ID, authority)?;
-    intent_register_for_source(store, source)
-}
-
-pub(crate) fn intent_register_for_source<S>(
-    store: &mut S,
-    source: Collection<blobencodings::SimpleArchive>,
-) -> Result<Collection<LwwRegisterBlob>>
-where
-    S: CollectionStoreExt + SnapshotSource,
-    <S as SnapshotSource>::Snapshot: BlobStoreGet + CapabilityProofRead,
-{
-    let target = store.attach(
-        source,
-        register_coordinates(metadata::tag.id(), metadata::created_at.id()),
-    )?;
-    Ok(target)
 }
 
 fn fmt_id(id: Id) -> String {
@@ -295,39 +248,16 @@ pub fn decode_intent<P: TriblePattern>(space: &P, id: Id) -> Result<Option<Inten
     Ok(Some(row))
 }
 
-/// Project the latest decodable intent through the exact maintained register.
-///
-/// The index answers which event wins the established total order; the typed
-/// query then asks only for the fields this reader understands. If foreign
-/// facts add several decodable spellings, their byte-smallest tuple is chosen
-/// deterministically rather than turning unrelated history into a global
-/// validation failure.
-pub fn latest_intent<P: TriblePattern>(
-    facts: &P,
-    register: &LwwQuery,
-) -> Result<Option<IntentRow>> {
-    let Some(id) = register.winner(KIND_INTENT) else {
-        return Ok(None);
-    };
-    Ok(find!(
-        (created_at: IntervalValue, text: TextHandle),
-        pattern!(facts, [{ id @
-            metadata::tag: &KIND_INTENT,
-            metadata::created_at: ?created_at,
-            intent::text: ?text,
-        }])
-    )
-    .map(|(created_at, text)| IntentRow {
+/// Read one intent from the same fact cover as the rest of Body.
+pub fn latest_intent<P: TriblePattern>(facts: &P) -> Option<IntentRow> {
+    intent::latest(facts).map(|(id, created_at, text)| IntentRow {
         id,
         created_at,
         text,
     })
-    .min_by_key(|row| (row.created_at, row.text)))
 }
 
-/// Attach Body's resident facts and known intent winners from one immutable
-/// store observation. A read attaches what the maintenance worker has carried
-/// and never maintains.
+/// Attach the resident facts without advancing maintenance.
 pub async fn materialize_indexed_collection(
     pile: &mut Pile,
     signer: &SigningKey,
@@ -335,34 +265,20 @@ pub async fn materialize_indexed_collection(
     let source = open_configured(pile, DEFAULT_SCOPE_ID, signer.verifying_key())?;
     let succinct = pile.attach(source, simple_to_succinct())?;
     let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
-    let target = intent_register_collection(pile, signer.verifying_key())?;
     let store_snapshot = pile.snapshot().context("freeze resident Body targets")?;
     let facts = store_snapshot
         .read_facts(rank9)
         .context("read maintained Body fact collection")?;
-    // Read the stored register independently; unattached intent foundations
-    // remain pending rather than being constructed during this query.
-    let intents = store_snapshot
-        .attached(target)
-        .map_err(|error| anyhow!("observe Body intent register: {error}"))?
-        .view::<LwwIndex>()
-        .map_err(|error| anyhow!("read Body intent register: {error}"))?
-        .query()
-        .map_err(|error| anyhow!("prepare Body intent register query: {error}"))?;
     Ok(BodySnapshot {
         facts,
         store_snapshot,
-        intents,
     })
 }
 
-/// The worker's carry for tests: the fact chain and the intent register.
 #[cfg(test)]
 pub(crate) fn carry_for_tests(pile: &mut Pile, signer: &SigningKey) {
     let source = open_configured(pile, DEFAULT_SCOPE_ID, signer.verifying_key()).unwrap();
     crate::storage::carry_facts(pile, source, signer);
-    let target = intent_register_collection(pile, signer.verifying_key()).unwrap();
-    drop(pollster::block_on(pile.maintain_attached(target, signer)).unwrap());
 }
 
 #[cfg(test)]
@@ -370,7 +286,6 @@ mod soma_tests;
 
 #[cfg(test)]
 mod tests {
-    use crate::storage::FactView;
     use hifitime::Epoch;
     use triblespace::core::id::ExclusiveId;
     use triblespace::core::inline::TryToInline;
@@ -406,122 +321,21 @@ mod tests {
     }
 
     #[test]
-    fn resident_intent_views_allow_lag_without_changing_frozen_snapshots() {
-        use triblespace::core::repo::{BlobStorePut, WantRead};
-
-        pollster::block_on(async {
-            std::env::remove_var(crate::collection_names::override_env_name(DEFAULT_SCOPE_ID));
-            let directory = tempfile::tempdir().unwrap();
-            let path = directory.path().join("body.pile");
-            std::fs::File::create(&path).unwrap();
-            let signer = SigningKey::from_bytes(&[32; 32]);
-            let mut pile =
-                crate::storage::open_pile_strict_as(&path, signer.verifying_key()).unwrap();
-            let source =
-                open_configured(&mut pile, DEFAULT_SCOPE_ID, signer.verifying_key()).unwrap();
-            let succinct = pile.attach(source, simple_to_succinct()).unwrap();
-            let rank9 = pile.attach(source, raw_to_rank9(succinct)).unwrap();
-            let target = intent_register_collection(&mut pile, signer.verifying_key()).unwrap();
-            let first = intent_record(&IntentRow {
-                id: KIND_INTENT,
-                created_at: at(1.0),
-                text: pile
-                    .put::<blobencodings::UTF8String, _>("first".to_owned())
-                    .unwrap(),
-            });
-            let first_id = first.root().unwrap();
-            pile.commit(source, &signer, first).unwrap();
-            carry_for_tests(&mut pile, &signer);
-            let before = materialize_indexed_collection(&mut pile, &signer)
-                .await
-                .unwrap();
-
-            let second = intent_record(&IntentRow {
-                id: KIND_INTENT,
-                created_at: at(2.0),
-                text: pile
-                    .put::<blobencodings::UTF8String, _>("second".to_owned())
-                    .unwrap(),
-            });
-            let second_id = second.root().unwrap();
-            pile.commit(source, &signer, second).unwrap();
-            drop(pile.maintain_attached(succinct, &signer).await.unwrap());
-            let snapshot = pile.maintain_attached(rank9, &signer).await.unwrap();
-            let fact_collection = snapshot.attached(rank9).unwrap();
-            let intent_collection = snapshot.attached(target).unwrap();
-            // The facts have attached the second intent; the register's
-            // attachments lag the source by exactly that commit. Its cover
-            // and ordinary read both answer as stored, naming the pending
-            // newer intent rather than building it in memory.
-            assert!(
-                crate::storage::FactLag::of(&snapshot, source, succinct, rank9)
-                    .unwrap()
-                    .is_current()
-            );
-            assert_eq!(intent_collection.residual().len(), 1);
-            let facts = fact_collection.facts().unwrap();
-            let lagging = intent_collection
-                .view::<LwwIndex>()
-                .unwrap()
-                .query()
-                .unwrap();
-            assert_eq!(
-                latest_intent(&facts, &lagging).unwrap().unwrap().id,
-                first_id
-            );
-            assert_eq!(intent_collection.residual().len(), 1);
-            let whole = intent_collection.view::<LwwIndex>().unwrap();
-            assert_eq!(
-                latest_intent(&facts, &whole.query().unwrap())
-                    .unwrap()
-                    .unwrap()
-                    .id,
-                first_id
-            );
-
-            let snapshot = pile.maintain_attached(target, &signer).await.unwrap();
-            let advanced = snapshot
-                .attached(target)
-                .unwrap()
-                .view::<LwwIndex>()
-                .unwrap()
-                .query()
-                .unwrap();
-            assert_eq!(latest_intent(before.facts(), &advanced).unwrap(), None);
-            assert_eq!(
-                latest_intent(&facts, &advanced).unwrap().unwrap().id,
-                second_id
-            );
-            assert_eq!(
-                latest_intent(&facts, &lagging).unwrap().unwrap().id,
-                first_id
-            );
-
-            let admitted_before = source.admitted(&snapshot).unwrap();
-            let after = materialize_indexed_collection(&mut pile, &signer)
-                .await
-                .unwrap();
-            assert_eq!(
-                latest_intent(after.facts(), after.intent_register())
-                    .unwrap()
-                    .unwrap()
-                    .id,
-                second_id,
-            );
-            assert_eq!(
-                latest_intent(before.facts(), before.intent_register())
-                    .unwrap()
-                    .unwrap()
-                    .id,
-                first_id,
-            );
-            assert_eq!(
-                source.admitted(after.store_snapshot()).unwrap(),
-                admitted_before
-            );
-            assert!(after.store_snapshot().wants().unwrap().next().is_none());
-            pile.close().unwrap();
+    fn unrelated_tags_cannot_select_or_hide_an_intent() {
+        let first = intent_record(&IntentRow {
+            id: KIND_INTENT,
+            created_at: at(1.0),
+            text: text_handle("first"),
         });
+        let unrelated = entity! {
+            metadata::tag*: [KIND_CAPTURE, *genid()],
+            metadata::created_at: at(2.0),
+        };
+        let mut facts = first.facts().clone() + unrelated.facts().clone();
+        assert_eq!(latest_intent(&facts).unwrap().id, first.root().unwrap());
+        let missing = entity! { metadata::tag: &KIND_INTENT, metadata::created_at: at(3.0) };
+        facts += missing.facts().clone();
+        assert_eq!(latest_intent(&facts), None);
     }
 
     #[test]
