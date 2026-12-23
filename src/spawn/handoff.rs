@@ -24,7 +24,7 @@
 //!   `prepared` record, or from a hook offer of a fenced run that agy's record
 //!   shows cut off by a checkpoint before any model call read it
 //!   ([`interrupted_step`]) or clipped before its nonce ([`clipped_hook`]).
-//!   A reaped Claude's matched quota refusal
+//!   A reaped Claude or agy run's matched quota refusal
 //!   also leaves a withdrawn offer for the successor. Each decision is
 //!   recorded under the lock. Other ambiguous offers stay held. So
 //!   `not_submitted` means the exact text never reached a model call, not that
@@ -77,8 +77,8 @@ pub enum OfferState {
     /// The intent to hand it off was recorded; it may have been presented.
     Handing(Path),
     /// The node may offer it again. It was never handed off, agy's
-    /// checkpoint interrupted the hook, or Claude's final transcript
-    /// ties a quota refusal to this input without a successful retry.
+    /// checkpoint interrupted the hook, or a reaped provider's
+    /// final record ties a quota refusal to this input without a retry.
     Withdrawn,
     /// The observer acknowledged every Message directly. No provider
     /// turn or non-submission is implied. The next offer may replace it.
@@ -836,11 +836,13 @@ impl Handoff {
         })
     }
 
-    /// The recipient profile will point at the successor's provider. Save
-    /// the reaped Claude's own verdict while its transcript is still known.
-    /// Missing or ambiguous evidence cannot authorize a retry.
-    pub(super) fn finish_claude(&self, run: Id, projects: &FsPath, session: &str) -> Result<()> {
-        use super::claude_feed::{self, Delivery};
+    /// Save a reaped run's verdict before its successor can change providers.
+    /// A later run's report or a different conversation cannot settle this slot.
+    fn finish_stdin(
+        &self,
+        run: Id,
+        verdict: impl FnOnce(&Offer) -> Option<OfferState>,
+    ) -> Result<()> {
         self.locked(|read| {
             let Read::Found(sidecar) = read else {
                 return Ok(((), false));
@@ -849,24 +851,77 @@ impl Handoff {
                 return Ok(((), false));
             };
             if offer.run != run
-                || offer.conversation != session
                 || !sidecar.fenced.contains(&run)
                 || offer.state != OfferState::Handing(Path::Stdin)
             {
                 return Ok(((), false));
             }
-            let Some(path) = claude_feed::session_file(projects, session) else {
+            let Some(state) = verdict(offer) else {
                 return Ok(((), false));
             };
-            offer.state =
-                match claude_feed::scan(&path, offer.from, &delivery_line(offer.delivery), false) {
-                    Ok(Some(Delivery::Answered(at))) => {
-                        OfferState::Accepted(format!("{session}:{at}"))
-                    }
-                    Ok(Some(Delivery::QuotaRefused)) => OfferState::Withdrawn,
-                    _ => return Ok(((), false)),
-                };
+            offer.state = state;
             Ok(((), true))
+        })
+    }
+
+    pub(super) fn finish_claude(&self, run: Id, projects: &FsPath, session: &str) -> Result<()> {
+        use super::claude_feed::{self, Delivery};
+        self.finish_stdin(run, |offer| {
+            if offer.conversation != session {
+                return None;
+            }
+            let path = claude_feed::session_file(projects, session)?;
+            match claude_feed::scan(&path, offer.from, &delivery_line(offer.delivery), false) {
+                Ok(Some(Delivery::Answered(at))) => {
+                    Some(OfferState::Accepted(format!("{session}:{at}")))
+                }
+                Ok(Some(Delivery::QuotaRefused)) => Some(OfferState::Withdrawn),
+                _ => None,
+            }
+        })
+    }
+
+    /// agy writes the user event even when quota refuses the very next call.
+    /// Require both the terminal refusal and the exact, unique final ingress.
+    /// A later step, including a retry, leaves recovery to ordinary evidence.
+    pub(super) fn finish_agy(&self, run: Id, home: &FsPath, report: &FsPath) -> Result<()> {
+        use super::agy;
+        self.finish_stdin(run, |offer| {
+            let bytes = std::fs::read(report).ok()?;
+            let last = bytes.trim_ascii_end().rsplit(|&b| b == b'\n').next()?;
+            let result = agy::agy_result(last)?;
+            if result.conversation_id.as_deref() != Some(&offer.conversation)
+                || result.status.as_deref() != Some("ERROR")
+                || !result.response.as_deref().unwrap_or_default().is_empty()
+                || !result
+                    .error
+                    .as_deref()?
+                    .starts_with("Individual quota reached.")
+            {
+                return None;
+            }
+            let path = agy::transcript(home, &offer.conversation).ok()?;
+            let whole = std::fs::read_to_string(path).ok()?;
+            let part = agy::own_part(&whole, offer.from);
+            let mut lines = part.lines().rev();
+            let last: serde_json::Value = serde_json::from_str(lines.next()?).ok()?;
+            let index = step_index(&last)?;
+            if last["source"] != "USER_EXPLICIT"
+                || last["status"] != "DONE"
+                || !ingress_of(&last, &presented_text(offer.delivery, &offer.report))
+            {
+                return None;
+            }
+            let nonce = delivery_line(offer.delivery);
+            for line in lines {
+                let step: serde_json::Value = serde_json::from_str(line).ok()?;
+                if step_index(&step)? >= index
+                    || step["content"].as_str().is_some_and(|s| s.contains(&nonce))
+                {
+                    return None;
+                }
+            }
+            Some(OfferState::Withdrawn)
         })
     }
 

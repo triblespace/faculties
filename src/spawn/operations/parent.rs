@@ -289,6 +289,21 @@ impl Spawn {
                 handoff.finish_claude(run, projects, &claude_session_for(run))?;
             }
         }
+        if matches!(
+            exit,
+            ChildExit::Exited {
+                code: Some(3),
+                signal: None
+            }
+        ) && context.provider == [Provider::Agy.name()]
+            && !context.ended()
+        {
+            handoff.finish_agy(
+                run,
+                &self.launch.file(name, "agy"),
+                &self.launch.file(name, "report"),
+            )?;
+        }
         if let ChildExit::NotStarted { error } = &exit {
             use std::io::Write as _;
             let note = format!("zooid: the node could not start run {run:x}: {error}\n");

@@ -1088,3 +1088,86 @@ fn reaped_claude_leaves_the_offer_verdict_for_a_different_provider() {
         }
     }
 }
+
+#[test]
+fn agy_quota_refusal_releases_only_the_unanswered_final_stdin_offer() {
+    use crate::spawn::handoff::Path as Ingress;
+    use serde_json::json;
+    for ending in [
+        "quota",
+        "answered",
+        "duplicate",
+        "other",
+        "foreign",
+        "torn",
+        "lost",
+        "reply",
+    ] {
+        let f = fixture();
+        let name = "quota-handoff";
+        let node = node(&f, Path::new("/unused"));
+        let first = committed(&node, &LaunchRequest::Run(agy_request(&f, name)));
+        let handoff = Handoff::new(&node.launch.state_dir, name);
+        handoff.open(first.run, 0).unwrap();
+        let offer = offer_of(first.run);
+        handoff.deliver(offer.clone()).unwrap();
+        handoff.stopped(first.run, true).unwrap();
+        let mut input = String::new();
+        assert!(handoff
+            .hand_off(first.run, Ingress::Stdin, |text| {
+                input = text.to_owned();
+                Ok(())
+            })
+            .unwrap());
+        let mut steps = vec![json!({
+            "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+            "status": "DONE", "content": format!("<USER_REQUEST>\n{input}</USER_REQUEST>")
+        })
+        .to_string()];
+        if ending == "duplicate" {
+            steps.push(steps[0].clone());
+        }
+        if ending == "answered" {
+            steps.push(
+                json!({
+                    "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "status": "DONE", "input_tokens": 42, "content": "received"
+                })
+                .to_string(),
+            );
+        }
+        agy_transcript(&agy_home_of(&f, name), &offer.conversation, &steps, "");
+        let mut result = json!({"event": "result", "result": {
+            "conversation_id": offer.conversation, "status": "ERROR",
+            "error": "Individual quota reached. Please upgrade your subscription to increase your limits."
+        }});
+        match ending {
+            "foreign" => result["result"]["conversation_id"] = json!("another-session"),
+            "other" => result["result"]["error"] = json!("service unavailable"),
+            "reply" => result["result"]["response"] = json!("received"),
+            _ => {}
+        }
+        let tail = if ending == "torn" { "{" } else { "" };
+        std::fs::write(&first.report, format!("{result}\n{tail}")).unwrap();
+        let exit = if ending == "lost" {
+            ChildExit::Lost
+        } else {
+            ChildExit::Exited {
+                code: Some(3),
+                signal: None,
+            }
+        };
+        node.finish(name, first.run, exit).unwrap();
+        handoff.open(byte_id(42), 0).unwrap();
+        // The successor can use a different provider with no agy transcript.
+        let verdict = handoff
+            .lookup(offer.binding, offer.delivery, true, |_| Ok(String::new()))
+            .unwrap();
+        let expected = if ending == "quota" {
+            Answer::NotSubmitted
+        } else {
+            Answer::Held
+        };
+        assert_eq!(verdict, expected, "{ending}");
+    }
+}
