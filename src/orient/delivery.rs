@@ -205,6 +205,13 @@ pub(crate) async fn complete_report(
             on_delivery(DeliveryNotice::Accepted);
             return Ok(());
         }
+        // A native wait may yield just before its final send. Preserve the
+        // exact interruption for Next's pre-publication cancellation check.
+        // Never peel a context that might describe an independent failure.
+        let cause: &(dyn std::error::Error + 'static) = error.as_ref();
+        if cause.is::<triblespace::core::repo::async_store::AcquiringReadInterrupted>() {
+            return Err(error);
+        }
         let Some(deferred) = error.downcast_ref::<DeferredNotSubmitted>() else {
             return Err(error).with_context(|| format!("deliver complete {description}"));
         };

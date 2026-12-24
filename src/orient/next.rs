@@ -30,13 +30,18 @@ pub enum NextCompletion {
     CancelledBeforeReport,
 }
 
+// Only the final cancellation check and the unbounded channel send share
+// this lock with a yielding caller. Never hold it while waiting for acceptance
+// or joining the worker. The allocation also identifies the owner of a report.
+type ReportOwner = Arc<std::sync::Mutex<bool>>;
+
 /// Exact complete output, not a clipped preview. Holding or dropping this
 /// value does not acknowledge news. The owning PendingNext retains the worker.
 pub struct PreparedReport {
     parts: Vec<Part>,
     kind: NextKind,
     accept: tokio::sync::oneshot::Sender<()>,
-    owner: Arc<()>,
+    owner: ReportOwner,
 }
 
 impl PreparedReport {
@@ -54,7 +59,7 @@ pub struct Next {
     persona: String,
     options: WaitOptions,
     control: AcquiringReadControl,
-    owner: Arc<()>,
+    owner: ReportOwner,
     #[cfg(test)]
     quiet_snapshot: Option<quiet_snapshot_test::Rendezvous>,
     #[cfg(test)]
@@ -65,7 +70,7 @@ pub struct Next {
 /// completion and cancellation. No task is detached when a timeout is observed.
 pub struct PendingNext {
     control: AcquiringReadControl,
-    owner: Arc<()>,
+    owner: ReportOwner,
     ready: Receiver<PreparedReport>,
     worker: Option<std::thread::JoinHandle<Result<NextCompletion>>>,
     settled: Option<std::result::Result<NextCompletion, Arc<anyhow::Error>>>,
@@ -220,7 +225,7 @@ impl Orient {
             persona: persona.to_owned(),
             options: options.clone(),
             control: AcquiringReadControl::new(deadline(options)?),
-            owner: Arc::new(()),
+            owner: ReportOwner::default(),
             #[cfg(test)]
             quiet_snapshot: None,
             #[cfg(test)]
@@ -252,7 +257,6 @@ impl Next {
             #[cfg(test)]
             { store.registration = self.registration; }
             let mut parts = Vec::new();
-            let offered = std::cell::Cell::new(false);
             let result = {
                 let mut emit = |part| {
                     let complete = matches!(part, Part::Text { .. });
@@ -262,7 +266,6 @@ impl Next {
                         // deadline. No fresh observation or timer is created.
                         self.control.check()?;
                         prepared.store(true, Ordering::Release);
-                        offered.set(true);
                         offer(&send, self.owner.clone(), std::mem::take(&mut parts), &self.control.without_deadline())?;
                     }
                     Ok(())
@@ -280,7 +283,8 @@ impl Next {
             };
             // This is still inside scope: a subsequent storage close
             // failure cannot be mistaken for normal cancellation.
-            conclude(result, offered.get(), parts, &send, self.owner.clone())
+            let offered = *self.owner.lock().unwrap();
+            conclude(result, offered, parts, &send, self.owner.clone())
         })
     }
 }
@@ -292,7 +296,7 @@ fn conclude(
     offered: bool,
     mut parts: Vec<Part>,
     send: &Sender<PreparedReport>,
-    owner: Arc<()>,
+    owner: ReportOwner,
 ) -> Result<NextCompletion> {
     match result {
         Ok(outcome) if !outcome.news_printed => {
@@ -324,23 +328,29 @@ pub(super) fn is_deadline(error: &anyhow::Error) -> bool {
 
 fn offer(
     send: &Sender<PreparedReport>,
-    owner: Arc<()>,
+    owner: ReportOwner,
     parts: Vec<Part>,
     control: &AcquiringReadControl,
 ) -> Result<()> {
+    let mut offered = owner.lock().unwrap();
     control.check()?;
     let (accept, accepted) = tokio::sync::oneshot::channel();
     send.send(PreparedReport {
         parts,
         kind: NextKind::Report,
         accept,
-        owner,
+        owner: owner.clone(),
     })
     .map_err(|_| anyhow!("Orient result owner closed before publication"))?;
+    *offered = true;
     Err(super::super::delivery::PreparedAcceptance::new(accepted, control.clone()).into())
 }
 
-fn offer_timeout(send: &Sender<PreparedReport>, owner: Arc<()>, parts: Vec<Part>) -> Result<()> {
+fn offer_timeout(
+    send: &Sender<PreparedReport>,
+    owner: ReportOwner,
+    parts: Vec<Part>,
+) -> Result<()> {
     // No pending Presented commit follows a quiet timeout. Its output remains
     // owned by the caller even though the observation worker can now finish.
     let (accept, _) = tokio::sync::oneshot::channel();
@@ -356,7 +366,7 @@ fn offer_timeout(send: &Sender<PreparedReport>, owner: Arc<()>, parts: Vec<Part>
 impl PendingNext {
     fn spawn(
         control: AcquiringReadControl,
-        owner: Arc<()>,
+        owner: ReportOwner,
         run: impl FnOnce(Sender<PreparedReport>) -> Result<NextCompletion> + Send + 'static,
     ) -> Result<Self> {
         let (send, ready) = mpsc::channel();
@@ -405,6 +415,20 @@ impl PendingNext {
             bail!("Orient receipt worker ended before acceptance");
         }
         self.completed()
+    }
+
+    /// Yield an idle wait to an explicit request. If news is already queued,
+    /// leave the worker alive for the usual poll and acknowledge. Otherwise
+    /// signal cancellation before a report can be sent. The caller must still
+    /// join the cancelled wait and handle any racing quiet timeout or error.
+    /// Shutdown always uses cancel_and_join directly.
+    pub fn cancel_if_waiting(&mut self) -> bool {
+        let offered = self.owner.lock().unwrap();
+        if *offered {
+            return false;
+        }
+        self.control.cancel();
+        true
     }
 
     pub fn cancel_and_join(&mut self) -> Result<NextCompletion> {
@@ -1246,7 +1270,7 @@ mod tests {
             "no offered output"
         );
         assert!(!fixture.presented());
-        next.control.cancel();
+        assert!(next.cancel_if_waiting());
         drop(release);
         for _ in 0..2 {
             assert_eq!(
@@ -1387,7 +1411,7 @@ mod tests {
             let worker_control = control.clone();
             let (entered, ready) = mpsc::channel();
             let (release, go) = mpsc::channel();
-            let mut next = PendingNext::spawn(control, Arc::new(()), move |_| {
+            let mut next = PendingNext::spawn(control, ReportOwner::default(), move |_| {
                 entered.send(()).unwrap();
                 go.recv().unwrap();
                 if fail {
@@ -1416,13 +1440,16 @@ mod tests {
         }
         let (entered, ready) = mpsc::channel();
         let (release, go) = mpsc::channel();
-        let mut next =
-            PendingNext::spawn(AcquiringReadControl::new(None), Arc::new(()), move |_| {
+        let mut next = PendingNext::spawn(
+            AcquiringReadControl::new(None),
+            ReportOwner::default(),
+            move |_| {
                 entered.send(()).unwrap();
                 go.recv().unwrap();
                 panic!("owned worker panic");
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
         next.control.cancel();
         release.send(()).unwrap();
@@ -1436,31 +1463,79 @@ mod tests {
         }
     }
 
+    fn queued_report() -> PendingNext {
+        let control = AcquiringReadControl::new(None);
+        let worker_control = control.clone();
+        let owner = ReportOwner::default();
+        let worker_owner = owner.clone();
+        let (sent, ready) = mpsc::channel();
+        let next = PendingNext::spawn(control, owner, move |send| {
+            let mut emit = |part| {
+                let result = offer(&send, worker_owner.clone(), vec![part], &worker_control);
+                sent.send(()).unwrap(); // The complete report is already queued.
+                result
+            };
+            let result =
+                crate::storage::runtime()?.block_on(crate::orient::delivery::complete_report(
+                    &mut Out::new(&mut emit),
+                    "complete report",
+                    "fixture",
+                    &mut |_| {},
+                ));
+            completion(result, true)
+        })
+        .unwrap();
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        next
+    }
+
+    #[test]
+    fn yielding_before_the_final_send_does_not_publish_or_wait_for_acceptance() {
+        let control = AcquiringReadControl::new(None);
+        let worker_control = control.clone();
+        let owner = ReportOwner::default();
+        let worker_owner = owner.clone();
+        let (release, go) = mpsc::channel();
+        let mut next = PendingNext::spawn(control, owner, move |send| {
+            go.recv_timeout(Duration::from_secs(5))?;
+            let mut emit = |part| offer(&send, worker_owner.clone(), vec![part], &worker_control);
+            let result =
+                crate::storage::runtime()?.block_on(crate::orient::delivery::complete_report(
+                    &mut Out::new(&mut emit),
+                    "late report",
+                    "fixture",
+                    &mut |_| {},
+                ));
+            completion(result, *worker_owner.lock().unwrap())
+        })
+        .unwrap();
+        assert!(next.cancel_if_waiting());
+        release.send(()).unwrap();
+        assert_eq!(
+            next.cancel_and_join().unwrap(),
+            NextCompletion::CancelledBeforeReport
+        );
+        assert!(matches!(
+            next.ready.try_recv(),
+            Err(TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn yielding_an_idle_wait_keeps_queued_news_until_explicit_acceptance() {
+        let mut next = queued_report();
+        assert!(!next.cancel_if_waiting());
+        let report = next.poll().unwrap().unwrap();
+        assert_eq!(report.kind(), NextKind::Report);
+        assert!(!next.is_settled());
+        next.acknowledge(report).unwrap();
+        assert!(next.is_settled());
+    }
+
     #[test]
     fn queued_or_polled_report_is_never_cancelled_before_report() {
         for poll_first in [false, true] {
-            let control = AcquiringReadControl::new(None);
-            let worker_control = control.clone();
-            let owner = Arc::new(());
-            let worker_owner = owner.clone();
-            let (sent, ready) = mpsc::channel();
-            let mut next = PendingNext::spawn(control, owner, move |send| {
-                let mut emit = |part| {
-                    let result = offer(&send, worker_owner.clone(), vec![part], &worker_control);
-                    sent.send(()).unwrap(); // The complete report is already queued.
-                    result
-                };
-                let result =
-                    crate::storage::runtime()?.block_on(crate::orient::delivery::complete_report(
-                        &mut Out::new(&mut emit),
-                        "complete report",
-                        "fixture",
-                        &mut |_| {},
-                    ));
-                completion(result, true)
-            })
-            .unwrap();
-            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            let mut next = queued_report();
             let report = if poll_first {
                 next.poll().unwrap()
             } else {
@@ -1484,7 +1559,7 @@ mod tests {
 
     #[test]
     fn queued_timeout_is_completed_output_not_idle_cancellation() {
-        let owner = Arc::new(());
+        let owner = ReportOwner::default();
         let worker_owner = owner.clone();
         let (sent, ready) = mpsc::channel();
         let mut next = PendingNext::spawn(AcquiringReadControl::new(None), owner, move |send| {
@@ -1825,13 +1900,16 @@ mod tests {
             let (entered, ready) = mpsc::channel();
             let (release, go) = mpsc::channel();
             // Not cancelled: the worker fails on its own.
-            let mut next =
-                PendingNext::spawn(AcquiringReadControl::new(None), Arc::new(()), move |_| {
+            let mut next = PendingNext::spawn(
+                AcquiringReadControl::new(None),
+                ReportOwner::default(),
+                move |_| {
                     entered.send(()).unwrap();
                     go.recv().unwrap();
                     completion(Err(error), false)
-                })
-                .unwrap();
+                },
+            )
+            .unwrap();
             ready.recv_timeout(Duration::from_secs(5)).unwrap();
             release.send(()).unwrap();
             for _ in 0..2 {
@@ -2040,7 +2118,7 @@ mod tests {
     /// worker, and returns what the caller sees: the join outcome and the
     /// kind of any published report.
     fn concluded(result: Result<WaitOutcome>) -> (Result<NextCompletion>, Option<NextKind>) {
-        let owner = Arc::new(());
+        let owner = ReportOwner::default();
         let worker_owner = owner.clone();
         let mut next = PendingNext::spawn(AcquiringReadControl::new(None), owner, move |send| {
             conclude(result, false, Vec::new(), &send, worker_owner)
