@@ -6,7 +6,7 @@
 //! payload blob, keyed by its `Handle<UTF8String>`, exactly as the semantic
 //! HNSW index keys its documents on embedding handles. A member's image is
 //! every distinct value of [`schema::content_fact::payload`] it names, each
-//! tokenized once with [`for_each_hash_token`] and counted with exact frequencies; an
+//! tokenized once with [`hash_tokens`] and counted with exact frequencies; an
 //! empty text is still a document.
 //!
 //! A text blob is whole by definition: its hash fixes its terms. So the same
@@ -27,6 +27,7 @@ use std::collections::BTreeSet;
 
 use anybytes::View;
 use anyhow::{bail, Result};
+use itertools::Itertools;
 
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
 use triblespace::core::blob::encodings::utf8string::UTF8String;
@@ -43,7 +44,7 @@ use triblespace::core::repo::{BlobStoreGet, StoreRead};
 use triblespace::core::trible::{Fragment, A_START, TRIBLE_LEN, V_START};
 use triblespace::macros::entity;
 use triblespace_search::portable_bm25::{PortableBM25Blob, PortableBM25Index, PortableBM25View};
-use triblespace_search::tokens::{for_each_hash_token, WordHash};
+use triblespace_search::tokens::{hash_tokens, WordHash};
 
 use crate::schemas::blockdag as schema;
 
@@ -226,36 +227,29 @@ where
         return Ok(DeriveValidation::Pending(payload));
     }
 
-    let documents: Vec<Inline<Handle<UTF8String>>> =
-        texts.iter().map(|(handle, _)| *handle).collect();
-    let mut counts = Vec::new();
-    let mut term_buf: Vec<RawInline> = Vec::new();
-    for (document, text) in &texts {
-        term_buf.clear();
-        for_each_hash_token(text.as_ref(), |token| term_buf.push(token.raw));
-        term_buf.sort_unstable();
-        let mut i = 0usize;
-        while i < term_buf.len() {
-            let term = term_buf[i];
-            let mut frequency = 1u32;
-            i += 1;
-            while i < term_buf.len() && term_buf[i] == term {
-                let Some(incremented) = frequency.checked_add(1) else {
-                    return Ok(DeriveValidation::Rejected(format!(
-                        "term frequency overflows u32 for Archive text {}",
-                        hex::encode_upper(document.raw)
-                    )));
-                };
-                frequency = incremented;
-                i += 1;
-            }
-            counts.push((*document, Inline::<WordHash>::new(term), frequency));
+    // Keep empty documents in the domain. Feed the encoder directly so its
+    // compact postings never coexist with a second full table of counts.
+    let documents = texts.iter().map(|(document, _)| *document);
+    let counts = texts.iter().flat_map(|(document, text)| {
+        let mut terms = hash_tokens(text.as_ref());
+        terms.sort_unstable();
+        terms.into_iter().dedup_with_count().map(move |(n, term)| {
+            u32::try_from(n)
+                .map(|frequency| (*document, term, frequency))
+                .map_err(|_| *document)
+        })
+    });
+    let index = match itertools::process_results(counts, |rows| {
+        ArchiveBM25Index::from_exact_counts(documents, rows)
+    }) {
+        Ok(Ok(index)) => index,
+        Err(document) => {
+            return Ok(DeriveValidation::Rejected(format!(
+                "term frequency overflows u32 for Archive text {}",
+                hex::encode_upper(document.raw)
+            )))
         }
-    }
-
-    let index = match ArchiveBM25Index::from_exact_counts(documents, counts) {
-        Ok(index) => index,
-        Err(error) => {
+        Ok(Err(error)) => {
             return Ok(DeriveValidation::Rejected(format!(
                 "portable BM25 construction failed: {error}"
             )))
@@ -288,7 +282,6 @@ fn text_payloads(source: &Blob<SimpleArchive>) -> std::result::Result<BTreeSet<R
 mod tests {
     use std::collections::BTreeMap;
     use std::fs::File;
-    use triblespace_search::tokens::hash_tokens;
 
     use anybytes::Bytes;
     use tempfile::TempDir;
