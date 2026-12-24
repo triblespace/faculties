@@ -838,10 +838,30 @@ where
         pollster::block_on(self.ensure_downstream_report(collection)).map(drop)
     }
 
+    /// Keep registers current for tools sharing this root with the native
+    /// Archive. Leave its unbounded keyed text mapping to search and maintenance.
+    /// The caller checks the checkpoint's own Rank9 coverage after this pass.
+    pub async fn ensure_archive_checkpoint(
+        &mut self,
+        collection: Collection<SimpleArchive>,
+    ) -> Result<Vec<String>> {
+        self.ensure_views_report(collection, super::ArchiveSearch::Defer)
+            .await
+    }
+
     /// Keep individual view failures for callers diagnosing an incomplete read.
     pub async fn ensure_downstream_report(
         &mut self,
         collection: Collection<SimpleArchive>,
+    ) -> Result<Vec<String>> {
+        self.ensure_views_report(collection, super::ArchiveSearch::Advance)
+            .await
+    }
+
+    async fn ensure_views_report(
+        &mut self,
+        collection: Collection<SimpleArchive>,
+        archive_search: super::ArchiveSearch,
     ) -> Result<Vec<String>> {
         match self.key {
             NodeKey::Legacy(key) => {
@@ -854,9 +874,14 @@ where
                     .collect())
             }
             NodeKey::Keyed(node) => {
-                let report =
-                    super::ensure_downstream_keyed(self.store, collection, &[], node.signer())
-                        .await?;
+                let report = super::ensure_keyed_views(
+                    self.store,
+                    collection,
+                    &[],
+                    node.signer(),
+                    archive_search,
+                )
+                .await?;
                 Ok(report
                     .not_maintained
                     .into_iter()
