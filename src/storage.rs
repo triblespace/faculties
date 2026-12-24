@@ -2748,6 +2748,72 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn keyed_writes_advance_archive_and_attribute_search_on_one_source() -> Result<()> {
+        use crate::archive_bm25::{ArchiveBM25View, ArchiveTextBm25Mapping};
+        use crate::schemas::blockdag::content_fact;
+        use triblespace::core::collection::{CollectionSnapshotExt, CollectionStoreExt};
+        use triblespace::core::metadata;
+        use triblespace::core::signing::SCHEME_ML_DSA_44;
+        use triblespace::core::signing_key_file;
+        use triblespace_search::text_bm25::{Bm25Tokenizer, TextAttributeToBm25};
+        use triblespace_search::tokens::hash_tokens;
+
+        let dir = tempfile::tempdir()?;
+        let pile = dir.path().join("shared.pile");
+        std::fs::File::create(&pile)?;
+        let key = dir.path().join("self.key");
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let storage = Storage::shared_local(pile, Some(key));
+        storage.with_authored(|writer, runtime| {
+            let NodeKey::Keyed(node) = writer.key() else {
+                unreachable!()
+            };
+            let source =
+                Storage::register_keyed_private_named(writer.store(), "shared", node.public_key())?;
+            writer.commit(source, entity! { metadata::name: "seed" })?;
+            let archive = writer.store().attach(source, ArchiveTextBm25Mapping)?;
+            let text = writer.store().attach(
+                source,
+                TextAttributeToBm25 {
+                    attribute: metadata::description.id(),
+                    tokenizer: Bm25Tokenizer::Word,
+                },
+            )?;
+            runtime.block_on(
+                writer
+                    .store()
+                    .ensure_attached_keyed_with::<ArchiveTextBm25Mapping>(archive, node.signer()),
+            )?;
+            runtime.block_on(writer.store().ensure_attached_keyed(text, node.signer()))?;
+
+            writer.commit(
+                source,
+                entity! {
+                    content_fact::payload: "juniper",
+                    metadata::description: "willow",
+                },
+            )?;
+            writer.commit(source, entity! { metadata::name: "unrelated" })?;
+            for _ in 0..2 {
+                writer.ensure_downstream(source)?;
+                let snap = writer.store().snapshot()?;
+                for (target, hit, miss) in
+                    [(archive, "juniper", "willow"), (text, "willow", "juniper")]
+                {
+                    let attached = snap.attached(target)?;
+                    assert!(attached.residual().is_empty());
+                    let view = attached.view::<ArchiveBM25View>()?;
+                    let query = view.query()?;
+                    assert_eq!(query.query_multi(&hash_tokens(hit))?.len(), 1);
+                    assert!(query.query_multi(&hash_tokens(miss))?.is_empty());
+                }
+            }
+            Ok(())
+        })?;
+        storage.close()
+    }
+
     static NEXT_TEST: AtomicU64 = AtomicU64::new(0);
 
     struct TestFiles {
@@ -5238,7 +5304,17 @@ where
         if view.representation == <PortableBM25Blob as MetaDescribe>::id() {
             let target = Collection::<PortableBM25Blob>::open(&snapshot, view.handle)
                 .map_err(|error| anyhow!("open the attached BM25 index: {error:?}"))?;
-            seed_attached_keyed(pile, target, signer).await?;
+            // Archive and text attributes share the portable carrier. Their
+            // descriptors select different mappings even on the same source.
+            if view.algorithm == Some(crate::archive_bm25::ARCHIVE_TEXT_BM25_MAPPING_V3) {
+                pile.ensure_attached_keyed_with::<crate::archive_bm25::ArchiveTextBm25Mapping>(
+                    target, signer,
+                )
+                .await
+                .context("seed the keyed Archive BM25 index")?;
+            } else {
+                seed_attached_keyed(pile, target, signer).await?;
+            }
             upkeep.maintained.push(view.handle);
         } else if view.representation
             == <triblespace::core::collection::lww_register::LwwRegisterBlob as MetaDescribe>::id()
