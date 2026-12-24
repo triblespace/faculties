@@ -277,6 +277,56 @@ fn direct_operations_keep_frozen_group_delivery_and_idempotent_receipts() {
 }
 
 #[test]
+fn a_direct_reminder_wakes_once_and_stays_unread_until_acknowledged() {
+    let fixture = Fixture::new();
+    let messages = fixture.messages();
+    let orient = faculties::orient::Orient::new(fixture.pile.clone(), Some(fixture.key.clone()));
+    let send = |to, text| {
+        messages
+            .send(&SendOptions {
+                from: "Alice",
+                to,
+                text,
+            })
+            .unwrap()
+            .id
+    };
+    let broadcast = send("Original group", "announcement");
+    let direct = send("Alice", "build finished");
+    let poll = || text(|out| orient.poll("Alice", false, out)).unwrap();
+    let first = poll();
+    assert_eq!(first.matches("build finished").count(), 1, "{first}");
+    assert!(!first.contains("announcement"));
+    assert!(!poll().contains("build finished"));
+
+    let all = messages.list(&ListOptions::new("Alice")).unwrap().entries;
+    assert_eq!(all.len(), 2);
+    let reminder = all.iter().find(|row| row.id == direct).unwrap();
+    assert!(reminder.incoming && reminder.outgoing);
+    assert_eq!(reminder.status, MessageStatus::Unread);
+    let unread = ListOptions {
+        unread: true,
+        ..ListOptions::new("Alice")
+    };
+    assert_eq!(messages.list(&unread).unwrap().entries, [reminder.clone()]);
+    assert!(messages.ack(&format!("{broadcast:x}"), "Alice").is_err());
+    let ack = messages.ack(&format!("{direct:x}"), "Alice").unwrap();
+    assert!(!ack.already_read);
+    assert!(messages.list(&unread).unwrap().entries.is_empty());
+    assert!(!poll().contains("build finished"));
+
+    let second = send("Alice", "another build");
+    let bulk = messages
+        .ack_all(&AckAllOptions {
+            by: "Alice",
+            from: Some("Alice"),
+        })
+        .unwrap();
+    assert_eq!(bulk.message_ids, [second]);
+    assert!(!poll().contains("another build"));
+}
+
+#[test]
 fn bulk_ack_filters_sender_and_outbox_reports_direct_receipts() {
     let fixture = Fixture::new();
     let messages = fixture.messages();

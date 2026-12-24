@@ -338,7 +338,7 @@ pub(crate) fn settled_identity(identities: &IdentityComponents, person: Id) -> V
 /// Envelopes delivered to one settled identity: addressed to it directly, or
 /// carried by the Relations group snapshot frozen at send time that names it as
 /// a member. Each arm is one join — the second across both views, on the
-/// snapshot — and a sender's own envelope is outgoing, never inbox.
+/// snapshot. Direct mail to self belongs to both sides. Own broadcasts stay outgoing.
 pub(crate) fn inbox<M, R>(message_facts: &M, relation_facts: &R, mine: &[Id]) -> Vec<Envelope>
 where
     M: TriblePattern,
@@ -386,9 +386,6 @@ fn inbox_matching<M: TriblePattern, R: TriblePattern>(
     mine: &[Id],
     exact: Option<Id>,
 ) -> Vec<Envelope> {
-    // Sending is a property of the envelope, not of one witness of it: if any
-    // witness names this identity as the sender the envelope is outgoing, so
-    // inbox and outbox stay disjoint by id however many senders are asserted.
     let sent = sent_ids_matching(message_facts, mine, exact);
     let direct = find!(
         (id: Id, from: Id, to: Id, body: message::TextHandle, created_at: IntervalValue),
@@ -404,7 +401,12 @@ fn inbox_matching<M: TriblePattern, R: TriblePattern>(
             }])
         )
     )
-    .filter(|(id, ..)| !sent.contains(id))
+    // A snapshot fixes the audience even with an extra to fact. For a
+    // self-addressed envelope keep only the reader's sender witnesses.
+    .filter(|(id, from, ..)| {
+        (!sent.contains(id) || mine.binary_search(from).is_ok())
+            && delivery_snapshot(message_facts, *id).is_none()
+    })
     .map(|(id, from, to, body, created_at)| (id, from, to, body, created_at, None));
 
     let mut my_snapshots: Vec<Id> = find!(
@@ -480,8 +482,6 @@ fn outbox_matching<M: TriblePattern>(
         )
     )
     .map(|(id, from, to, body, created_at)| {
-        // A sender's own envelope was not delivered *to* them, so its audience
-        // is whatever snapshot it names.
         let snapshot = if include_snapshot {
             delivery_snapshot(message_facts, id)
         } else {
@@ -796,8 +796,8 @@ async fn list(
 
     // Newest first, one entry per envelope: both views answer with a bag, so a
     // repeated field or a person settled across two anchors is one more witness
-    // of the same envelope rather than another message. Inbox and outbox are
-    // disjoint, because an envelope this reader sent is never delivered to it.
+    // of the same envelope. Stable sorting puts inbox before outbox for
+    // self-mail, so its read status wins before deduplication and limit.
     //
     // Anchor on `mine` and `my_snapshots` and select only `(id, created_at)`
     // first so we skip read/sent envelopes and stop at `options.limit` without
@@ -827,7 +827,7 @@ async fn list(
             }])
         ))
     ) {
-        if !sent.contains(&id) && (!options.unread || !already_read.contains(&id)) {
+        if !options.unread || !already_read.contains(&id) {
             ranked.push((true, id, created_at, None));
         }
     }
@@ -876,6 +876,12 @@ async fn list(
         if entries.len() >= options.limit {
             break;
         }
+        // A direct candidate with a snapshot can only qualify through
+        // the group or outbox arm. Check after ranking to bound lookups.
+        if incoming && delivered_through.is_none() && delivery_snapshot(message_facts, id).is_some()
+        {
+            continue;
+        }
         if !seen_ids.insert(id) {
             continue;
         }
@@ -894,13 +900,8 @@ async fn list(
             }])
         )
         .find(|(from, to, _)| {
-            if !incoming {
-                mine.binary_search(from).is_ok()
-            } else if delivered_through.is_none() {
-                mine.binary_search(to).is_ok()
-            } else {
-                true
-            }
+            (!sent.contains(&id) || mine.binary_search(from).is_ok())
+                && (!incoming || delivered_through.is_some() || mine.binary_search(to).is_ok())
         }) else {
             seen_ids.remove(&id);
             continue;
@@ -944,7 +945,7 @@ async fn list(
             from_label,
             to_label,
             incoming,
-            outgoing: !incoming,
+            outgoing: sent.contains(&id),
             status,
         });
     }
@@ -3156,7 +3157,7 @@ mod tests {
         let mut messages = direct.into_facts() + broadcast.into_facts() + own.into_facts();
         messages += entity! { ExclusiveId::force_ref(&ids[2]) @ local::from: other }.into_facts();
         let all = inbox(&messages, &people, &[me]);
-        assert_eq!(all.len(), 2);
+        assert_eq!(all.len(), 3);
         for id in ids {
             let expected: Vec<_> = all.iter().filter(|row| row.0 == id).cloned().collect();
             assert_eq!(
@@ -3321,10 +3322,10 @@ mod tests {
         ));
     }
 
-    /// The sender's own envelope is outgoing, so `ack` has nothing to mark and
+    /// Mail sent to someone else is outgoing only, so `ack` has nothing to mark and
     /// an unrelated person sees neither side of it.
     #[test]
-    fn a_sender_never_finds_their_own_envelope_in_their_inbox() {
+    fn mail_sent_to_someone_else_stays_out_of_the_senders_inbox() {
         let sender = test_id(0x45);
         let recipient = test_id(0x46);
         let unrelated = test_id(0x47);
@@ -3353,11 +3354,8 @@ mod tests {
         assert!(outbox(&message_facts, &stranger).is_empty());
     }
 
-    /// Sending is a property of the envelope, not of one witness: an envelope
-    /// that names this reader as a sender anywhere is outgoing, even when
-    /// another witness names someone else, so inbox and outbox stay disjoint.
     #[test]
-    fn a_second_sender_witness_does_not_put_my_own_envelope_in_my_inbox() {
+    fn direct_self_mail_keeps_its_own_sender_even_with_another_witness() {
         let me = test_id(0x50);
         let other_sender = test_id(0x51);
         let relation_facts = person_anchor(me) + person_anchor(other_sender);
@@ -3370,10 +3368,10 @@ mod tests {
 
         let identities = IdentityComponents::from_facts(&relation_facts).unwrap();
         let mine = settled_identity(&identities, me);
-        assert!(
-            delivered_ids(&message_facts, &relation_facts, &mine).is_empty(),
-            "an envelope I am a sender of is never in my inbox"
-        );
+        let rows = inbox(&message_facts, &relation_facts, &mine);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].0, rows[0].1), (id, me));
+        assert!(envelopes_from(rows, Some(&[other_sender])).is_empty());
         assert_eq!(
             outbox(&message_facts, &mine)
                 .iter()

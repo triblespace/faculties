@@ -2728,12 +2728,11 @@ fn message_is_inbox(
     row: &NativeMessage,
     persona: Id,
 ) -> Result<bool> {
-    // A repeated sender field is another attribution witness, not another
-    // envelope. An external witness cannot make our own envelope into news.
-    if exists!((sender: Id), and!(
+    let sent_by_me = exists!((sender: Id), and!(
         own_identities.has(sender),
         pattern!(query.messages, [{ row.id @ local_message::from: ?sender }])
-    )) {
+    ));
+    if sent_by_me && !own_identities.contains(&row.from) {
         return Ok(false);
     }
     let snapshots: Vec<Id> = find!(
@@ -2743,6 +2742,9 @@ fn message_is_inbox(
     .collect();
     if snapshots.is_empty() {
         return identities.equivalent(row.to, persona);
+    }
+    if sent_by_me {
+        return Ok(false);
     }
     for snapshot in snapshots {
         for member in group_members(query.relations, snapshot) {
@@ -2790,9 +2792,7 @@ fn unread_messages(query: &OrientQuery<'_>, persona: Id) -> Result<Vec<NativeMes
                 rows.push(row);
             }
         }
-        rows.sort_by_key(|row| (std::cmp::Reverse(row.created_at), row.id));
-        rows.dedup_by_key(|row| row.id);
-        return Ok(rows);
+        return Ok(newest_per_message(rows));
     }
 
     // When all identity verdicts are settled, equivalence with `persona` is
@@ -2857,9 +2857,7 @@ fn unread_messages(query: &OrientQuery<'_>, persona: Id) -> Result<Vec<NativeMes
             }])
         ))
     ) {
-        if !sent_by_me.contains(&id)
-            && !read_by_me.contains(&id)
-            && !group_unread.contains(&id)
+        if !read_by_me.contains(&id)
             && !exists!(pattern!(query.messages, [{ id @ local_message::group_snapshot: _?s }]))
         {
             direct_unread.insert(id);
@@ -2883,7 +2881,9 @@ fn unread_messages(query: &OrientQuery<'_>, persona: Id) -> Result<Vec<NativeMes
                 metadata::created_at: ?created_at,
             }])
         ) {
-            if direct_only && !own_identities.contains(&to) {
+            if direct_only && !own_identities.contains(&to)
+                || sent_by_me.contains(&id) && !own_identities.contains(&from)
+            {
                 continue;
             }
             if let Some(created_at) = interval_key(created_at) {
@@ -2897,9 +2897,15 @@ fn unread_messages(query: &OrientQuery<'_>, persona: Id) -> Result<Vec<NativeMes
             }
         }
     }
+    Ok(newest_per_message(rows))
+}
+
+fn newest_per_message(mut rows: Vec<NativeMessage>) -> Vec<NativeMessage> {
     rows.sort_by_key(|row| (std::cmp::Reverse(row.created_at), row.id));
-    rows.dedup_by_key(|row| row.id);
-    Ok(rows)
+    // Other envelopes can fall between two times asserted on the same id.
+    let mut seen = HashSet::new();
+    rows.retain(|row| seen.insert(row.id));
+    rows
 }
 
 fn native_task_title(query: &GoalsQuery<'_>, task: Id) -> Result<String> {
@@ -5286,7 +5292,9 @@ impl CollectionSyncGroup {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum AttentionEvent {
-    Message(Id),
+    // Keep the selected attribution through rendering. A new lookup by id
+    // alone could choose a different sender on a mixed envelope.
+    Message(NativeMessage),
     Mail(Id),
     Teams(Id),
     /// A Discord message, by its stable anchor.
@@ -5335,7 +5343,8 @@ enum AttentionEvent {
 impl AttentionEvent {
     fn id(&self) -> Id {
         match self {
-            Self::Message(id) | Self::Mail(id) | Self::Teams(id) | Self::Discord(id) => *id,
+            Self::Message(row) => row.id,
+            Self::Mail(id) | Self::Teams(id) | Self::Discord(id) => *id,
             Self::Goal { event, .. } => *event,
             Self::Note { note, .. } => *note,
             Self::GoalMention { goal } => *goal,
@@ -5348,7 +5357,7 @@ impl AttentionEvent {
 
     fn reason(&self) -> String {
         match self {
-            Self::Message(id) => format!("new message [{}]", fmt_id(*id)),
+            Self::Message(row) => format!("new message [{}]", fmt_id(row.id)),
             Self::Mail(id) => format!("new mail [{}]", fmt_id(*id)),
             Self::Teams(id) => format!("new Teams message [{}]", fmt_id(*id)),
             Self::Discord(id) => format!("new Discord message [{}]", fmt_id(*id)),
@@ -5613,8 +5622,13 @@ fn load_attention_view_cached(
         let scoped = scoped_query(query);
         let events: Vec<AttentionEvent> = unread_messages(&scoped, persona_id)?
             .into_iter()
-            .filter(|row| !query.addressed_only || own_identities.contains(&row.to))
-            .map(|row| AttentionEvent::Message(row.id))
+            .filter(|row| {
+                !query.addressed_only
+                    || !exists!(pattern!(query.messages, [{
+                        row.id @ local_message::group_snapshot: _?s
+                    }]))
+            })
+            .map(AttentionEvent::Message)
             .collect();
         let deps = scoped.payloads.dependencies();
         merge_payload_deps(&query.payloads, &deps);
@@ -6023,28 +6037,14 @@ fn news_report_entry(
     mail: &mut Option<BTreeMap<Id, MailSummary>>,
 ) -> Result<String> {
     Ok(match event {
-        AttentionEvent::Message(id) => {
-            let id = *id;
-            let row = find!(
-                (from: Id, body: message::TextHandle),
-                pattern!(query.messages, [{ id @
-                    local_message::from: ?from,
-                    local_message::body: ?body,
-                }])
+        AttentionEvent::Message(row) => {
+            let from = read_native_person_label(query, row.from)?;
+            let body = read_utf8(&query.payloads, row.body, "Message body")?;
+            format!(
+                "News: new message [{}] from {from}{}: {body}\n",
+                fmt_short_id(row.id),
+                message_sent(query, row.id)
             )
-            .next();
-            match row {
-                Some((from, body)) => {
-                    let from = read_native_person_label(query, from)?;
-                    let body = read_utf8(&query.payloads, body, "Message body")?;
-                    format!(
-                        "News: new message [{}] from {from}{}: {body}\n",
-                        fmt_short_id(id),
-                        message_sent(query, id)
-                    )
-                }
-                None => format!("News: {}\n", news_line(query, event)),
-            }
         }
         AttentionEvent::Mail(wire) => {
             if mail.is_none() {
@@ -6220,30 +6220,13 @@ fn previous_goal_status(query: &OrientQuery<'_>, goal: Id, current: Id) -> Optio
 /// the candidate set. It therefore adds nothing to the per-goal scan
 /// `load_attention_view` already performs on every call.
 ///
-/// Messages, Mail, Teams and Discord are printed whole by
-/// [`news_report_entry`], which falls back to this line only for a message
-/// whose envelope it cannot find.
+/// Messages, Mail, Teams and Discord are printed whole by [`news_report_entry`].
 fn news_line(query: &OrientQuery<'_>, event: &AttentionEvent) -> String {
     match event {
-        AttentionEvent::Message(id) => {
-            let id = *id;
-            match find!(
-                from: Id,
-                pattern!(query.messages, [{ id @ local_message::from: ?from }])
-            )
-            .next()
-            .and_then(|from| read_native_person_label(query, from).ok())
-            {
-                // The short id stays, unlike the goal lines where a title
-                // carries the identity: a message is the one thing here you act
-                // on BY id (`message ack <id> <persona>`), and without it the
-                // only way back to that id is `message list`, which costs 43 s
-                // on the live pile. A news line you cannot act on sends you to
-                // a slow lookup to recover what it just threw away.
-                Some(from) => format!("new message [{}] from {from}", fmt_short_id(id)),
-                None => event.reason(),
-            }
-        }
+        AttentionEvent::Message(row) => match read_native_person_label(query, row.from) {
+            Ok(from) => format!("new message [{}] from {from}", fmt_short_id(row.id)),
+            Err(_) => event.reason(),
+        },
         AttentionEvent::Goal {
             event: status_event,
             goal,
@@ -6431,31 +6414,17 @@ fn render_news_stream(
     let mut mail: Option<BTreeMap<Id, MailSummary>> = None;
     for event in events {
         match event {
-            AttentionEvent::Message(id) => {
-                let id = *id;
-                let row = find!(
-                    (from: Id, body: message::TextHandle),
-                    pattern!(query.messages, [{ id @
-                        local_message::from: ?from,
-                        local_message::body: ?body,
-                    }])
-                )
-                .next();
-                match row {
-                    Some((from, body)) => {
-                        let from = read_native_person_label(query, from)?;
-                        let body = read_utf8(&query.payloads, body, "Message body")?;
-                        push_stream_line(
-                            &mut out,
-                            &format!(
-                                "{from}{} (message {}): {body}",
-                                message_sent(query, id),
-                                fmt_short_id(id)
-                            ),
-                        );
-                    }
-                    None => push_stream_line(&mut out, &news_line(query, event)),
-                }
+            AttentionEvent::Message(row) => {
+                let from = read_native_person_label(query, row.from)?;
+                let body = read_utf8(&query.payloads, row.body, "Message body")?;
+                push_stream_line(
+                    &mut out,
+                    &format!(
+                        "{from}{} (message {}): {body}",
+                        message_sent(query, row.id),
+                        fmt_short_id(row.id)
+                    ),
+                );
             }
             AttentionEvent::Mail(wire) => {
                 if mail.is_none() {
@@ -9643,6 +9612,16 @@ mod tests {
         receipts_archive(&TribleSet::from(fragment))
     }
 
+    fn test_message_event(id: Id) -> AttentionEvent {
+        AttentionEvent::Message(NativeMessage {
+            id,
+            from: anyone(),
+            to: anyone(),
+            body: Fragment::empty().put("test".to_owned()),
+            created_at: 0,
+        })
+    }
+
     fn presented(events: impl IntoIterator<Item = Id>) -> FactArchive {
         let fragment = unscoped_receipt_fragment(events, clock::point_now().unwrap());
         receipts_archive(&TribleSet::from(fragment))
@@ -10704,7 +10683,7 @@ mod tests {
     }
 
     #[test]
-    fn attention_excludes_every_self_attribution_but_keeps_unknown_and_other_actors() {
+    fn attention_keeps_direct_self_mail_but_excludes_self_authored_goal_changes() {
         test_block_on(async {
             let fixture = TestPile::new();
             let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
@@ -10736,6 +10715,11 @@ mod tests {
                 relation_identity::high: &alias,
                 relation_identity::same: true,
             };
+            let group = id(196);
+            let membership =
+                relations::group_snapshot_fragment(group, "team", &[alias], &[]).unwrap();
+            let snapshot = membership.root().unwrap();
+            people += membership;
             pile.commit(sources.relations.source, &fixture.signer, people)
                 .unwrap();
 
@@ -10802,11 +10786,24 @@ mod tests {
             expected.insert(goal_id);
             pile.commit(sources.goals.source, &fixture.signer, facts)
                 .unwrap();
-            let mut messages = Fragment::empty();
+            let (mut messages, announcement) = message::message_fragment(
+                other,
+                &message::Recipient::Group {
+                    anchor: group,
+                    snapshot,
+                    basis: crate::schemas::message::GROUP_SNAPSHOT_BASIS_WITNESSED,
+                },
+                "team news",
+                now,
+            );
+            messages +=
+                entity! { ExclusiveId::force_ref(&announcement) @ local_message::to: persona };
+            expected.insert(announcement);
+            let mut mixed = None;
             for (label, sender, recipient, extra_self, visible) in [
-                ("self", persona, persona, false, false),
-                ("alias", alias, persona, false, false),
-                ("mixed", other, persona, true, false),
+                ("self", persona, persona, false, true),
+                ("alias", alias, persona, false, true),
+                ("mixed", other, persona, true, true),
                 ("external", other, persona, false, true),
                 // An opaque sender without a Relations profile is not self.
                 ("unknown", id(199), persona, false, true),
@@ -10817,7 +10814,11 @@ mod tests {
                     message::envelope_fragment(sender, recipient, body, now, None, None);
                 let envelope_id = envelope.root().unwrap();
                 if extra_self {
-                    envelope += entity! { ExclusiveId::force_ref(&envelope_id) @ local_message::from: &alias };
+                    mixed = Some(envelope_id);
+                    envelope += entity! { ExclusiveId::force_ref(&envelope_id) @
+                        local_message::from: &alias,
+                        local_message::to: &alias,
+                    };
                 }
                 messages += envelope;
                 if visible {
@@ -10842,6 +10843,23 @@ mod tests {
             let view =
                 load_attention_view(&observation.query(&observation.snapshot), persona).unwrap();
             assert_eq!(view.ids().collect::<BTreeSet<_>>(), expected);
+            let mixed = mixed.unwrap();
+            let mut direct = observation.query(&observation.snapshot);
+            direct.addressed_only = true;
+            let addressed = load_attention_view(&direct, persona).unwrap();
+            assert!(addressed.events.contains_key(&mixed));
+            assert!(!addressed.events.contains_key(&announcement));
+            let event = &view.events[&mixed];
+            let query = observation.query(&observation.snapshot);
+            let report = news_report_entry(&query, event, persona, &mut None).unwrap();
+            assert!(report.contains("from old-observer "), "{report}");
+            assert!(report.ends_with(": mixed\n"));
+            let stream = render_news_stream(&query, std::slice::from_ref(event), persona).unwrap();
+            assert!(stream.contains("old-observer "), "{stream}");
+            assert!(!view
+                .pending(&presented([mixed]), persona)
+                .events
+                .contains_key(&mixed));
             pile.close().unwrap();
         });
     }
@@ -11361,7 +11379,7 @@ mod tests {
             let records: Vec<_> = before.records().unwrap().map(Result::unwrap).collect();
             let observed = observe_current_sources(&mut pile, &restarted).unwrap();
             let mut attention = AttentionView::default();
-            attention.insert(AttentionEvent::Message(event));
+            attention.insert(test_message_event(event));
             assert!(attention
                 .pending(observed.facts.presentations.view(), persona)
                 .is_empty());
@@ -13327,7 +13345,7 @@ mod tests {
             // No upkeep of any kind between the write and this read.
             let observation = observe_current_sources(&mut pile, &sources).unwrap();
             let mut attention = AttentionView::default();
-            attention.insert(AttentionEvent::Message(event));
+            attention.insert(test_message_event(event));
             assert!(
                 attention
                     .pending(observation.facts.presentations.view(), persona)
@@ -15676,8 +15694,8 @@ mod tests {
     fn message_recovery_classifies_the_whole_selected_batch() {
         let mut view = AttentionView::default();
         assert!(!view.messages_only());
-        view.insert(AttentionEvent::Message(id(1)));
-        view.insert(AttentionEvent::Message(id(2)));
+        view.insert(test_message_event(id(1)));
+        view.insert(test_message_event(id(2)));
         assert!(view.messages_only());
         view.insert(AttentionEvent::Discord(id(3)));
         assert!(!view.messages_only());
@@ -15689,7 +15707,7 @@ mod tests {
         let first = id(1);
         let second = id(2);
         let mut view = AttentionView::default();
-        view.insert(AttentionEvent::Message(first));
+        view.insert(test_message_event(first));
         view.insert(AttentionEvent::Mail(second));
 
         let presented = presented([first]);
@@ -16321,7 +16339,7 @@ mod tests {
         let first = id(8);
         let second = id(9);
         let mut view = AttentionView::default();
-        view.insert(AttentionEvent::Message(first));
+        view.insert(test_message_event(first));
         view.insert(AttentionEvent::Mail(second));
         let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
 
@@ -19397,6 +19415,7 @@ mod tests {
             .unwrap()
             .facts()
             .clone();
+        let settled_people = rel.clone();
         rel += relations::identity_verdict_fragment(ada2, x, true, &[])
             .unwrap()
             .facts()
@@ -19412,6 +19431,54 @@ mod tests {
         assert!(!forked_identities.is_settled_for(ada));
         assert!(!forked_identities.is_settled_for(ada2));
         assert!(forked_identities.is_settled_for(bea));
+
+        // The extra recipient on a group send must not turn it into a
+        // direct reminder. Exercise both identity paths on the same facts.
+        let (mut direct, direct_id) =
+            message::message_fragment(ada2, &message::Recipient::Person(ada), "reminder", now);
+        direct += entity! { ExclusiveId::force_ref(&direct_id) @
+            local_message::from: bea,
+            local_message::to: ada2,
+        };
+        let group = *genid();
+        let membership = relations::group_snapshot_fragment(group, "team", &[ada], &[]).unwrap();
+        let audience = membership.root().unwrap();
+        let (mut broadcast, broadcast_id) = message::message_fragment(
+            ada2,
+            &message::Recipient::Group {
+                anchor: group,
+                snapshot: audience,
+                basis: crate::schemas::message::GROUP_SNAPSHOT_BASIS_WITNESSED,
+            },
+            "announcement",
+            now,
+        );
+        broadcast += entity! { ExclusiveId::force_ref(&broadcast_id) @
+            local_message::from: bea,
+            local_message::to: ada,
+        };
+        let messages = direct.into_facts() + broadcast.into_facts();
+        let mail = archive(&messages);
+        let read =
+            archive(&(messages + message::read_fragment(direct_id, ada2, None).0.into_facts()));
+        for (settled, people) in [(true, settled_people), (false, rel)] {
+            let people = archive(&(people + membership.facts().clone()));
+            assert_eq!(
+                IdentityIndex::from_relations(&people).is_settled_for(ada),
+                settled
+            );
+            let mut check = OrientQuery {
+                relations: &people,
+                messages: &mail,
+                payloads: ObservedStore::new(pile.snapshot().unwrap()),
+                ..query
+            };
+            let rows = unread_messages(&check, ada).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!((rows[0].id, rows[0].from), (direct_id, ada2));
+            check.messages = &read;
+            assert!(unread_messages(&check, ada).unwrap().is_empty());
+        }
 
         let (msg_to_x, _) =
             message::message_fragment(bea, &message::Recipient::Person(x), "hi x", now);
