@@ -1339,12 +1339,19 @@ mod tests {
         } else {
             storage
         };
-        let relations = Relations::with_storage(storage.clone());
         let spawner = "agent-owner".to_owned();
+        add_spawner(&storage, &spawner);
+        let launch = LaunchConfig::under_home(dir.path());
+        let spawn = Spawn::new(storage.clone(), launch);
+        (dir, storage, spawn, host, spawner)
+    }
+
+    fn add_spawner(storage: &Storage, label: &str) {
+        let relations = Relations::with_storage(storage.clone());
         relations
             .add(
                 ProfileInput {
-                    label: spawner.clone(),
+                    label: label.into(),
                     affinities: vec!["zooid".into()],
                     ..Default::default()
                 },
@@ -1352,9 +1359,6 @@ mod tests {
                 &[],
             )
             .unwrap();
-        let launch = LaunchConfig::under_home(dir.path());
-        let spawn = Spawn::new(storage.clone(), launch);
-        (dir, storage, spawn, host, spawner)
     }
 
     fn run_driver_at(storage: &Storage, now: Epoch) -> (usize, usize, Option<i128>) {
@@ -1607,6 +1611,98 @@ mod tests {
         let _ = run_driver_at(&storage, ten_later);
         observer.observe(&spawn, host, ten_later).unwrap();
         assert_eq!(demand_messages(&storage, zooid).len(), 1);
+    }
+
+    #[test]
+    fn retired_author_does_not_block_a_later_due_schedule() {
+        let (dir, storage, spawn, host, owner) = fixture();
+        let other = "other-owner";
+        add_spawner(&storage, other);
+        for (key, hour, author) in [("a-relay", "08", &*owner), ("b-planner", "09", other)] {
+            install(
+                &storage,
+                &ScheduleSpec {
+                    key: key.into(),
+                    cadence: format!("daily {hour}:00 UTC").parse().unwrap(),
+                    host,
+                    spawner: author.into(),
+                    name: None,
+                    brief: Some(format!("Check {key}.")),
+                    provider: Provider::Auto,
+                    effort: None,
+                    relative_workdir: None,
+                    scheduled: true,
+                    reason: None,
+                },
+            )
+            .unwrap();
+        }
+        Relations::with_storage(storage.clone())
+            .retire(&owner)
+            .unwrap();
+        let date = Utc::now().date_naive().succ_opt().unwrap();
+        let due = utc_to_epoch(date.and_hms_opt(9, 0, 0).unwrap().and_utc());
+        let mut observer = Observer::default();
+        observer.observe(&spawn, host, due).unwrap();
+        assert_eq!(run_driver_at(&storage, due).0, 2);
+
+        let check = |observer: &mut Observer, spawn: &Spawn| {
+            let err = observer.observe(spawn, host, due).unwrap_err();
+            let report = format!("{err:#}");
+            assert!(report.contains("is retired"), "{report}");
+            let jobs = list(spawn.storage(), due).unwrap();
+            let [bad, good] = jobs.as_slice() else {
+                panic!("{jobs:?}")
+            };
+            assert_eq!(bad.latest_due_slot, Some(format!("a-relay/{date}")));
+            assert_eq!(good.latest_due_slot, Some(format!("b-planner/{date}")));
+            assert!(!bad.latest_due_submitted);
+            assert!(demand_messages(spawn.storage(), bad.zooid).is_empty());
+            assert!(spawn.occurrences(bad.zooid).unwrap().is_empty());
+            assert!(good.latest_due_submitted, "{report}");
+            assert!(report.contains(&format!("a-relay/{date}")), "{report}");
+            let messages = demand_messages(spawn.storage(), good.zooid);
+            assert_eq!(messages.len(), 1);
+            let occurrences = spawn.occurrences(good.zooid).unwrap();
+            assert_eq!(occurrences.len(), 1);
+            let placed = spawn.placed(host).unwrap();
+            let here = placed.here().find(|p| p.zooid == good.zooid).unwrap();
+            assert_eq!(here.pending, Some(occurrences[0].id));
+            assert!(spawn.show(&here.name).unwrap().runs.is_empty());
+            (messages[0], occurrences[0].id)
+        };
+        let submitted = check(&mut observer, &spawn);
+        // The healthy job already armed tomorrow, even while the relay failed.
+        let tomorrow = due + HifiDuration::from_days(1.0);
+        assert_eq!(run_driver_at(&storage, due).2, Some(nanos(tomorrow)));
+
+        // Expire the backoff without sleeping. An unchanged pass must retry too.
+        for _ in 0..2 {
+            assert!(observer.retry.take().is_some());
+            assert_eq!(check(&mut observer, &spawn), submitted);
+        }
+        drop((spawn, storage));
+        let storage = Storage::new(
+            dir.path().join("schedule.pile"),
+            Some(dir.path().join("schedule.key")),
+        );
+        let spawn = Spawn::new(storage.clone(), LaunchConfig::under_home(dir.path()));
+        let mut observer = Observer::default();
+        assert_eq!(check(&mut observer, &spawn), submitted);
+
+        // Only restoring the original author's eligibility releases the pending date.
+        Relations::with_storage(storage.clone())
+            .unretire(&owner)
+            .unwrap();
+        observer.retry = None;
+        observer.observe(&spawn, host, due).unwrap();
+        let recovered = list(&storage, due).unwrap();
+        assert_eq!(recovered.len(), 2);
+        for job in recovered {
+            assert!(job.latest_due_submitted);
+            assert_eq!(demand_messages(&storage, job.zooid).len(), 1);
+            assert_eq!(spawn.occurrences(job.zooid).unwrap().len(), 1);
+        }
     }
 
     #[test]
@@ -2032,18 +2128,7 @@ mod tests {
         let ml_h = ml.public_key().get_handle();
         let host: HostKey = legacy.verifying_key().to_inline();
         let storage = Storage::shared(pile, Some(key_path));
-        let relations = Relations::with_storage(storage.clone());
-        relations
-            .add(
-                ProfileInput {
-                    label: "sched-spawner".into(),
-                    affinities: vec!["zooid".into()],
-                    ..Default::default()
-                },
-                None,
-                &[],
-            )
-            .unwrap();
+        add_spawner(&storage, "sched-spawner");
         let spawn = Spawn::new(storage.clone(), LaunchConfig::under_home(dir.path()));
 
         install(
