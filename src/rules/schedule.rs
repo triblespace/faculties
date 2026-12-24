@@ -1168,6 +1168,7 @@ impl Observer {
         }
 
         let mut next_sensed = Fragment::empty();
+        let mut failures = Vec::new();
         for (config_id, cfg, installed_at, due, due_id) in to_submit {
             // Revalidate current RULES head and SPAWN placement before acting.
             let still_eligible = storage.with_authored(|writer, runtime| {
@@ -1210,7 +1211,7 @@ impl Observer {
                     cfg.key, due.slot, due_id
                 ),
             };
-            spawn.demand_with(&DemandOptions {
+            if let Err(error) = spawn.demand_with(&DemandOptions {
                 zooid: Some(cfg.zooid),
                 name: cfg.name.as_deref(),
                 brief: brief.as_deref(),
@@ -1229,7 +1230,10 @@ impl Observer {
                     addressed_only: false,
                 },
                 reason: reason.as_deref(),
-            })?;
+            }) {
+                failures.push(format!("submitting {}: {error:#}", due.slot));
+                continue;
+            }
             wrote = true;
 
             // Immediately arm the next upcoming slot so CollectionDriver sets next_deadline().
@@ -1252,6 +1256,12 @@ impl Observer {
             wrote = true;
         }
 
+        // Report after arming successful jobs. A failed demand must be retried
+        // after backoff even if neither RULES nor SPAWN changes.
+        if !failures.is_empty() {
+            self.seen = None;
+            bail!("{}", failures.join("; "));
+        }
         if wrote {
             self.seen = None;
         } else {
