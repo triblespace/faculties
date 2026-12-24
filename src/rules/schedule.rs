@@ -825,9 +825,7 @@ fn routes_ready_for_list(storage: &Storage) -> bool {
 
 fn routes_ready_for_observer(storage: &Storage) -> bool {
     storage.collection_routes().is_none_or(|routes| {
-        routes.contains_key(&RULES)
-            && routes.contains_key(&SPAWN)
-            && routes.contains_key(&MESSAGE)
+        routes.contains_key(&RULES) && routes.contains_key(&SPAWN) && routes.contains_key(&MESSAGE)
     })
 }
 
@@ -863,10 +861,9 @@ fn due_satisfied_in(
         rules::due_slot: slot_h,
     }]))
     .any(|due_id| {
-        exists!(pattern!(spawn_facts, [{ _?decl @
-            placement::zooid: zooid,
-            placement::demand_event: due_id,
-        }]))
+        crate::spawn::demand::applied_declarations(spawn_facts, zooid, due_id)
+            .next()
+            .is_some()
     })
 }
 
@@ -1208,7 +1205,10 @@ impl Observer {
                     "Scheduled run {} ({}): {why} [event {:x}]",
                     cfg.key, due.slot, due_id
                 ),
-                None => format!("Scheduled run {} ({}). [event {:x}]", cfg.key, due.slot, due_id),
+                None => format!(
+                    "Scheduled run {} ({}). [event {:x}]",
+                    cfg.key, due.slot, due_id
+                ),
             };
             spawn.demand_with(&DemandOptions {
                 zooid: Some(cfg.zooid),
@@ -1310,6 +1310,10 @@ mod tests {
     }
 
     fn fixture() -> (tempfile::TempDir, Storage, Spawn, HostKey, String) {
+        schedule_fixture(false)
+    }
+
+    fn schedule_fixture(shared: bool) -> (tempfile::TempDir, Storage, Spawn, HostKey, String) {
         let dir = tempfile::tempdir().unwrap();
         let pile = dir.path().join("schedule.pile");
         let key = dir.path().join("schedule.key");
@@ -1318,6 +1322,23 @@ mod tests {
         let signer = triblespace::core::signing_key_file::init(&key).unwrap();
         let host: HostKey = signer.verifying_key().to_inline();
         let storage = Storage::new(pile, Some(key));
+        let storage = if shared {
+            let root = storage
+                .with_store(|store, signer, runtime| {
+                    Ok(storage
+                        .open_collection_write(store, RULES, signer.verifying_key(), runtime)?
+                        .handle())
+                })
+                .unwrap();
+            storage.with_collections(
+                crate::collection_names::table()
+                    .into_iter()
+                    .map(|(role, _)| (role, root))
+                    .collect(),
+            )
+        } else {
+            storage
+        };
         let relations = Relations::with_storage(storage.clone());
         let spawner = "agent-owner".to_owned();
         relations
@@ -1523,6 +1544,8 @@ mod tests {
             })
             .unwrap();
         assert!(spawn.placed(host).unwrap().here().all(|p| p.zooid != zooid));
+        // The historical declaration still witnesses the completed slot.
+        assert!(list(&storage, first_due).unwrap()[0].latest_due_submitted);
 
         let (_, commits2, _) = run_driver_at(&storage, second_due);
         assert_eq!(commits2, 1);
@@ -1715,13 +1738,26 @@ mod tests {
 
     #[test]
     fn quick_morning_digest_completing_before_next_date_wakes_again_without_despawn() {
-        let (_dir, storage, spawn, host, spawner) = fixture();
+        check_quiet_digest(false);
+    }
+
+    #[test]
+    fn shared_daily_digest_recovers_an_interrupted_message_without_a_second_delivery() {
+        check_quiet_digest(true);
+    }
+
+    fn check_quiet_digest(shared: bool) {
+        let (dir, storage, spawn, host, spawner) = schedule_fixture(shared);
         let brief = "Quick morning digest test brief.";
         install(
             &storage,
             &ScheduleSpec {
                 key: "quick-digest".into(),
-                cadence: Cadence::Every { seconds: 60 },
+                cadence: if shared {
+                    "daily 07:30 Europe/Berlin".parse().unwrap()
+                } else {
+                    Cadence::Every { seconds: 60 }
+                },
                 host,
                 spawner,
                 name: None,
@@ -1768,12 +1804,30 @@ mod tests {
         // Next due instant arrives: since no active listener is running and `decl1`
         // was already realised, demand sends a 2nd Message AND submits one atomic
         // occurrence under `decl1` so placement wakes a fresh run!
-        let second_due = Epoch::from_tai_duration(HifiDuration::from_total_nanoseconds(
-            nanos(first_due) + 60 * NS_PER_SEC,
-        ));
+        let reopen = || Spawn::new(storage.clone(), LaunchConfig::under_home(dir.path()));
+        let mut observer = Observer::default();
+        observer.observe(&reopen(), host, first_due).unwrap();
+        assert_eq!(demand_messages(&storage, zooid).len(), 1);
+        assert!(spawn.occurrences(zooid).unwrap().is_empty());
+        let second_due = list(&storage, first_due).unwrap()[0].next_due_at;
+        assert!(second_due > first_due);
         let (_, commits2, _) = run_driver_at(&storage, second_due);
         assert_eq!(commits2, 1);
-        observer.observe(&spawn, host, second_due).unwrap();
+        if shared {
+            interrupt_next_demand();
+            let error = observer.observe(&spawn, host, second_due).unwrap_err();
+            assert!(format!("{error:#}").contains("interrupted after demand message"));
+            assert_eq!(demand_messages(&storage, zooid).len(), 2);
+            assert!(spawn.occurrences(zooid).unwrap().is_empty());
+            assert!(!list(&storage, second_due).unwrap()[0].latest_due_submitted);
+        }
+        Observer::default()
+            .observe(&reopen(), host, second_due)
+            .unwrap();
+        assert!(list(&storage, second_due).unwrap()[0].latest_due_submitted);
+        Observer::default()
+            .observe(&reopen(), host, second_due)
+            .unwrap();
         assert_eq!(demand_messages(&storage, zooid).len(), 2);
         let occs = spawn.occurrences(zooid).unwrap();
         assert_eq!(occs.len(), 1);

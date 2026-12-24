@@ -18,6 +18,20 @@ use crate::schemas::{
     spawn::{spawn as attrs, DEFAULT_SCOPE_ID as SPAWN, KIND_RUN},
 };
 
+/// A Message names the same zooid and event before placement is committed.
+/// Only a declaration witnesses that the second publication happened.
+pub(crate) fn applied_declarations(
+    facts: &impl TriblePattern,
+    zooid: Id,
+    event: Id,
+) -> impl Iterator<Item = Id> + '_ {
+    find!(d: Id, pattern!(facts, [{ ?d @
+        metadata::tag: crate::schemas::spawn::KIND_DECLARATION,
+        attrs::zooid: zooid,
+        attrs::demand_event: event,
+    }]))
+}
+
 /// Parameters for one idempotent Message-first demand (`Spawn::demand_with`).
 pub(crate) struct DemandOptions<'a> {
     /// Pre-resolved zooid identity (required when targeting an existing named
@@ -186,10 +200,7 @@ impl Spawn {
             if let Some(message) = matching.next() {
                 ensure!(matching.next().is_none(), "conflicting demand messages");
                 let bases = find!(base: Id, pattern!(&messages, [{message @ attrs::under: ?base}]));
-                let mut applied = find!(d: Id, pattern!(&state, [{
-                    ?d @ attrs::zooid: zooid, attrs::demand_event: event
-                }]))
-                .peekable();
+                let mut applied = applied_declarations(&state, zooid, event).peekable();
                 let same = if applied.peek().is_some() {
                     applied.eq(expected)
                 } else {

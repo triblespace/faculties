@@ -587,10 +587,9 @@ fn read_warning_ledger(
         }]));
         if !rec_sent {
             let placement_applied = spawn_facts.as_ref().is_none_or(|sf| {
-                exists!(pattern!(sf, [{ _?d @
-                    placement::zooid: zooid,
-                    placement::demand_event: w_ev,
-                }]))
+                crate::spawn::demand::applied_declarations(sf, zooid, w_ev)
+                    .next()
+                    .is_some()
             });
             ledger.open.entry(peer).or_default().push(TrackedWarning {
                 alert,
@@ -601,10 +600,9 @@ fn read_warning_ledger(
                 placement_applied,
             });
         } else if let Some(sf) = &spawn_facts {
-            let rec_applied = exists!(pattern!(sf, [{ _?d @
-                placement::zooid: zooid,
-                placement::demand_event: r_ev,
-            }]));
+            let rec_applied = crate::spawn::demand::applied_declarations(sf, zooid, r_ev)
+                .next()
+                .is_some();
             if !rec_applied {
                 ledger
                     .pending_recovery_placement
@@ -1839,6 +1837,15 @@ mod tests {
 
     #[test]
     fn message_only_survives_brief_swap_recovery_interrupt_and_second_outage() {
+        check_interrupted_recovery(false);
+    }
+
+    #[test]
+    fn shared_message_and_spawn_recover_after_message_only() {
+        check_interrupted_recovery(true);
+    }
+
+    fn check_interrupted_recovery(shared: bool) {
         // Covers Astra fb578eaa + 09a8de10 and Pisib + Tamog 27a098ea:
         // 1. Warning Message committed directly (no RAISED record exists), watch
         //    brief changed A -> B -> same stale report does NOT warn B.
@@ -1851,6 +1858,15 @@ mod tests {
         //    a SECOND warning is raised cleanly (not suppressed by earlier alert).
         let dir = tempfile::tempdir().unwrap();
         let (storage, spawn, _signer, host) = setup_workspace(&dir, 91);
+        let (storage, spawn) = if shared {
+            let mut routes = storage.collection_routes().unwrap().clone();
+            routes.insert(MESSAGE, routes[&SPAWN]);
+            let storage = storage.with_collections(routes);
+            let spawn = Spawn::new(storage.clone(), LaunchConfig::under_home(dir.path()));
+            (storage, spawn)
+        } else {
+            (storage, spawn)
+        };
         let peer_signer = SigningKey::from_bytes(&[92; 32]);
         let peer: HostKey = peer_signer.verifying_key().to_inline();
 
