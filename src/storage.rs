@@ -5279,6 +5279,24 @@ pub async fn ensure_downstream_keyed<S>(
 where
     S: Store + AsyncBlobStoreAcquire + KeyedAttachStore + Send,
 {
+    ensure_keyed_views(pile, source, seeded, signer, ArchiveSearch::Advance).await
+}
+
+enum ArchiveSearch {
+    Advance,
+    Defer,
+}
+
+async fn ensure_keyed_views<S>(
+    pile: &mut S,
+    source: Collection<SimpleArchive>,
+    seeded: &[CollectionHandle],
+    signer: &Signer,
+    archive_search: ArchiveSearch,
+) -> Result<KeyedUpkeep>
+where
+    S: Store + AsyncBlobStoreAcquire + KeyedAttachStore + Send,
+{
     let (succinct, rank9) = attach_fact_indexes(pile, source)?;
     seed_attached_keyed(pile, succinct, signer).await?;
     seed_attached_keyed(pile, rank9, signer).await?;
@@ -5302,11 +5320,15 @@ where
             continue;
         }
         if view.representation == <PortableBM25Blob as MetaDescribe>::id() {
+            let archive = view.algorithm == Some(crate::archive_bm25::ARCHIVE_TEXT_BM25_MAPPING_V3);
+            if archive && matches!(archive_search, ArchiveSearch::Defer) {
+                continue;
+            }
             let target = Collection::<PortableBM25Blob>::open(&snapshot, view.handle)
                 .map_err(|error| anyhow!("open the attached BM25 index: {error:?}"))?;
             // Archive and text attributes share the portable carrier. Their
             // descriptors select different mappings even on the same source.
-            if view.algorithm == Some(crate::archive_bm25::ARCHIVE_TEXT_BM25_MAPPING_V3) {
+            if archive {
                 pile.ensure_attached_keyed_with::<crate::archive_bm25::ArchiveTextBm25Mapping>(
                     target, signer,
                 )
