@@ -111,6 +111,10 @@ pub fn project_destination(facts: &TribleSet, revision: Id) -> Result<Option<Col
     if revision_identity(facts, revision)?.is_none() {
         return Ok(None);
     }
+    selected_destination(facts, revision)
+}
+
+fn selected_destination(facts: &TribleSet, revision: Id) -> Result<Option<CollectionHandle>> {
     if marked_route(facts, revision).is_none() {
         return Ok(None);
     }
@@ -234,11 +238,18 @@ impl Workspace {
         let Some((anchor, label)) = revision_identity(facts, revision)? else {
             return Ok(false);
         };
-        if marked_route(facts, revision).is_some()
-            || self.anchor != anchor
-            || crate::schemas::compass::text_handle(&self.label) != label
-        {
+        if self.anchor != anchor || crate::schemas::compass::text_handle(&self.label) != label {
             return Ok(false);
+        }
+        // A direct revision names one collection. The caller projects its own
+        // tool scopes onto it. Every projected route must still name that
+        // exact root. A mixed or conflicting revision invalidates the pin.
+        match selected_destination(facts, revision) {
+            Ok(Some(root)) => {
+                return Ok(!self.routes.is_empty() && self.routes.values().all(|r| *r == root));
+            }
+            Err(_) => return Ok(false),
+            Ok(None) => {}
         }
         Ok(
             route_pairs(facts, revision).all(|(role, root)| self.routes.get(&role) == Some(&root))

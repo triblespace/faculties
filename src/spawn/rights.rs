@@ -5,7 +5,7 @@ use crate::storage::Storage;
 use anyhow::{bail, ensure, Result};
 use std::collections::BTreeSet;
 use triblespace::core::collection::CollectionHandle;
-use triblespace::core::repo::SnapshotSource;
+use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
 
 pub use crate::schemas::spawn::Rights;
 
@@ -43,13 +43,23 @@ impl Rights {
             storage.with_authored(|writer, _| {
                 let config = writer.key().id().config_handle()?;
                 let snapshot = writer.store().snapshot()?;
+                let facts = crate::workspace::config_at(&snapshot, config)?;
                 for (id, actions) in additional {
                     let revision = triblespace::core::id::Id::from_hex(&id)
                         .ok_or_else(|| anyhow::anyhow!("invalid workspace id"))?;
-                    let ws = crate::workspace::resolve_in_config(&snapshot, config, revision)?
-                        .ok_or_else(|| anyhow::anyhow!("workspace is absent"))?;
-                    let other =
-                        Self::requested(&storage.clone().with_collections(ws.routes), &actions)?;
+                    let other = match crate::workspace::project_destination(&facts, revision)? {
+                        Some(root) => Self::requested_roots([root], &actions)?,
+                        None => {
+                            let ws =
+                                crate::workspace::resolve_revision(&facts, revision, |label| {
+                                    let text: triblespace::prelude::View<str> =
+                                        BlobStoreGet::get(&snapshot, label)?;
+                                    Ok(text.to_string())
+                                })?
+                                .ok_or_else(|| anyhow::anyhow!("workspace is absent"))?;
+                            Self::requested_roots(ws.routes.values().copied(), &actions)?
+                        }
+                    };
                     ensure!(
                         rights.read.is_disjoint(&other.read),
                         "overlapping workspaces cannot have separate rights"
@@ -68,6 +78,13 @@ impl Rights {
         let routes = storage
             .collection_routes()
             .ok_or_else(|| anyhow::anyhow!("rights require an explicit workspace"))?;
+        Self::requested_roots(routes.values().copied(), actions)
+    }
+
+    fn requested_roots(
+        roots: impl IntoIterator<Item = CollectionHandle> + Clone,
+        actions: &[String],
+    ) -> Result<Self> {
         let mut rights = Self::default();
         for action in actions {
             match action.as_str() {
@@ -76,7 +93,7 @@ impl Rights {
                 "delegate" => &mut rights.delegate,
                 _ => bail!("unknown workspace right {action:?}"),
             }
-            .extend(routes.values().copied());
+            .extend(roots.clone());
         }
         rights.validate()?;
         Ok(rights)

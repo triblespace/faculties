@@ -312,13 +312,27 @@ fn direct_destination_uses_the_exact_revision_without_reading_a_label_or_expandi
     empty.anchor = anchor;
     assert!(!empty.matches_revision(&facts).unwrap());
 
+    let mut pin = empty;
+    pin.routes.insert(genid().id, root);
+    assert!(pin.matches_revision(&facts).unwrap());
     let next = genid();
     let other = CollectionHandle::new([42; 32]);
+    let second = genid().id;
+    pin.routes.insert(second, other);
+    assert!(!pin.matches_revision(&facts).unwrap());
+    pin.routes.insert(second, root);
+    assert!(pin.matches_revision(&facts).unwrap());
+    let mut conflict = facts.clone();
+    conflict += entity! { &revision @ attrs::workspace_route*: entity! {
+        metadata::tag: attrs::PROJECT_DESTINATION, config::selects: other,
+    }};
+    assert!(!pin.matches_revision(&conflict).unwrap());
     let change = entity! { metadata::tag: attrs::PROJECT_DESTINATION, config::selects: other };
     facts += binding(&next, anchor, label, &[]);
     facts += entity! { &next @ metadata::supersedes: revision.id, attrs::workspace_route*: change };
     assert_eq!(project_destination(&facts, revision.id).unwrap(), None);
     assert_eq!(project_destination(&facts, next.id).unwrap(), Some(other));
+    assert!(!pin.matches_revision(&facts).unwrap());
 }
 
 #[test]
