@@ -266,31 +266,98 @@ fn imported_at_of<P: TriblePattern>(space: &P, eid: Id) -> Vec<i128> {
     .collect()
 }
 
-/// The entity's tags as text. A tag whose handle is that of one of `known`
-/// takes that text without fetching its blob; any other is read, and one the
-/// reader does not hold is left out, like any value a typed read cannot
-/// decode.
+/// Every entity whose tags apply to `eid`: `eid` itself, every ancestor
+/// directory reachable via `file::children`, and every `KIND_IMPORT` whose
+/// `file::root` is any of those entities. Cycle-safe via ephemeral local sets.
+fn tag_bearers_of<P: TriblePattern>(space: &P, eid: Id) -> Vec<Id> {
+    let mut visited = std::collections::BTreeSet::new();
+    let mut stack = vec![eid];
+    while let Some(node) = stack.pop() {
+        if !visited.insert(node) {
+            continue;
+        }
+        for (parent,) in find!(
+            (parent: Id),
+            pattern!(space, [{ ?parent @ file::children: node }])
+        ) {
+            if !visited.contains(&parent) {
+                stack.push(parent);
+            }
+        }
+    }
+    let mut bearers = visited.clone();
+    for &node in &visited {
+        for (imp,) in find!(
+            (imp: Id),
+            pattern!(space, [{ ?imp @ metadata::tag: &KIND_IMPORT, file::root: node }])
+        ) {
+            bearers.insert(imp);
+        }
+    }
+    bearers.into_iter().collect()
+}
+
+/// Distinct `file::tag` handles carried by any entity in `bearers`.
+fn tag_handles_of<P: TriblePattern>(space: &P, bearers: &[Id]) -> Vec<TextHandle> {
+    let mut handles = std::collections::BTreeSet::new();
+    for &bearer in bearers {
+        for (t,) in find!((t: TextHandle), pattern!(space, [{ bearer @ file::tag: ?t }])) {
+            handles.insert(t);
+        }
+    }
+    handles.into_iter().collect()
+}
+
+#[cfg(feature = "wemm")]
+fn bearers_carry_all_tag_handles<P: TriblePattern>(
+    space: &P,
+    bearers: &[Id],
+    tags: &[TextHandle],
+) -> bool {
+    tags.iter().all(|&tag| {
+        bearers
+            .iter()
+            .any(|&bearer| exists!(pattern!(space, [{ bearer @ file::tag: tag }])))
+    })
+}
+
+/// Effective tags carried by `bearers` as sorted, deduplicated text. A tag
+/// whose handle is that of one of `known` takes that text without fetching its
+/// blob; any other is read, and one the reader does not hold is left out, like
+/// any value a typed read cannot decode.
+fn tags_of_bearers<P: TriblePattern, R: BlobStoreGet>(
+    space: &P,
+    reader: &R,
+    bearers: &[Id],
+    known: &[String],
+) -> Vec<String> {
+    tag_handles_of(space, bearers)
+        .into_iter()
+        .filter_map(|t| {
+            if let Some(word) = known
+                .iter()
+                .find(|word| word.as_str().to_owned().to_blob().get_handle() == t)
+            {
+                return Some(word.clone());
+            }
+            let tag: View<str> = reader.get(t).ok()?;
+            Some(tag.to_string())
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// The entity's effective tags (direct plus any enclosing directory or import)
+/// as sorted, deduplicated text.
 fn tags_of<P: TriblePattern, R: BlobStoreGet>(
     space: &P,
     reader: &R,
     eid: Id,
     known: &[String],
 ) -> Vec<String> {
-    find!(
-        t: TextHandle,
-        pattern!(space, [{ eid @ file::tag: ?t }])
-    )
-    .filter_map(|t| {
-        if let Some(word) = known
-            .iter()
-            .find(|word| word.as_str().to_owned().to_blob().get_handle() == t)
-        {
-            return Some(word.clone());
-        }
-        let tag: View<str> = reader.get(t).ok()?;
-        Some(tag.to_string())
-    })
-    .collect()
+    let bearers = tag_bearers_of(space, eid);
+    tags_of_bearers(space, reader, &bearers, known)
 }
 
 // ── native collection boundary ───────────────────────────────────────────
@@ -936,11 +1003,14 @@ fn cmd_list<P: TriblePattern>(
         (eid: Id, h: FileHandle),
         pattern!(space, [{ ?eid @ metadata::tag: &KIND_FILE, file::content: ?h }])
     ) {
-        // Filter by content handle, so a file the filter drops costs no fetch.
-        if !filter_tags
-            .iter()
-            .all(|ft| exists!(pattern!(space, [{ eid @ file::tag: ft.as_str() }])))
-        {
+        // Filter by content handle across the file, ancestor directories, and
+        // enclosing imports, so a file the filter drops costs no blob fetch.
+        let bearers = tag_bearers_of(space, eid);
+        if !filter_tags.iter().all(|ft| {
+            bearers
+                .iter()
+                .any(|&bearer| exists!(pattern!(space, [{ bearer @ file::tag: ft.as_str() }])))
+        }) {
             continue;
         }
         let mimes: Vec<String> = or_absent(media_types_of(space, reader, eid)?, "?")
@@ -951,7 +1021,7 @@ fn cmd_list<P: TriblePattern>(
             continue;
         }
         let names = or_absent(names_of(space, reader, eid)?, "?");
-        let tags = tags_of(space, reader, eid, filter_tags);
+        let tags = tags_of_bearers(space, reader, &bearers, filter_tags);
 
         let hash = handle_hex(h);
         for mime in &mimes {
@@ -1161,9 +1231,10 @@ fn search_hits<P: TriblePattern>(
     ) {
         let names = or_absent(names_of(space, reader, eid)?, "?");
         let mimes = or_absent(media_types_of(space, reader, eid)?, "?");
+        let bearers = tag_bearers_of(space, eid);
         let tags = texts(
             reader,
-            find!(tag: TextHandle, pattern!(space, [{ eid @ file::tag: ?tag }])),
+            tag_handles_of(space, &bearers),
             "read file search tag",
         )?;
         let tag_match = tags.iter().any(|t| t.to_lowercase().contains(&needle));
@@ -1610,25 +1681,19 @@ fn similar_contents<P: TriblePattern>(
     floor: f64,
     tags: &[Inline<inlineencodings::Handle<blobencodings::UTF8String>>],
 ) -> BTreeMap<FileHandle, std::collections::BTreeSet<Id>> {
-    use triblespace::core::query::Constraint;
-
-    let tag_attribute: Inline<inlineencodings::GenId> = file::tag.id().to_inline();
     let mut holders: BTreeMap<FileHandle, std::collections::BTreeSet<Id>> = BTreeMap::new();
     for (content, holder) in find!(
         (content: FileHandle, holder: Id),
         and!(
             cosines.similar_to::<inlineencodings::Handle<blobencodings::RawBytes>>(content, floor),
             pattern!(space, [{ ?holder @ file::content: ?content }]),
-            IntersectionConstraint::new(
-                tags.iter()
-                    .map(|tag| {
-                        Box::new(space.pattern(holder, tag_attribute, *tag))
-                            as Box<dyn Constraint + Send + Sync>
-                    })
-                    .collect()
-            ),
         )
     ) {
+        if !tags.is_empty()
+            && !bearers_carry_all_tag_handles(space, &tag_bearers_of(space, holder), tags)
+        {
+            continue;
+        }
         holders.entry(content).or_default().insert(holder);
     }
     holders
@@ -3155,6 +3220,24 @@ mod tests {
         }
         let tagged = entity(1);
         facts += TribleSet::from(entity! { ExclusiveId::force_ref(&tagged) @ file::tag: "form" });
+        let holder2 = entity(2);
+        facts += TribleSet::from(entity! {
+            metadata::tag: &KIND_IMPORT,
+            file::root: &holder2,
+            file::tag: "from-import",
+        });
+        let holder3 = entity(3);
+        let dir = entity(9);
+        facts += TribleSet::from(entity! {
+            ExclusiveId::force_ref(&dir) @
+            metadata::tag: &KIND_DIRECTORY,
+            file::children: &holder3,
+        });
+        facts += TribleSet::from(entity! {
+            metadata::tag: &KIND_IMPORT,
+            file::root: &dir,
+            file::tag: "from-tree-import",
+        });
 
         let source = store.collection("files", policy.clone()).unwrap();
         let target = store
@@ -3196,10 +3279,18 @@ mod tests {
         );
         assert_eq!(holders(0.99, &[]), BTreeMap::from([(exact, set(&[1, 2]))]));
         assert_eq!(holders(-1.0, &[]).len(), 3, "no floor ranks every content");
-        // The tag is asked of the holder, inside the same query.
+        // Direct, import, and ancestor-directory tags all apply to their files.
         assert_eq!(
             holders(0.9, &["form"]),
             BTreeMap::from([(exact, set(&[1]))])
+        );
+        assert_eq!(
+            holders(0.9, &["from-import"]),
+            BTreeMap::from([(exact, set(&[2]))])
+        );
+        assert_eq!(
+            holders(0.9, &["from-tree-import"]),
+            BTreeMap::from([(close, set(&[3]))])
         );
         assert!(holders(0.9, &["form", "other"]).is_empty());
         assert!(cosines.cosine(&exact).unwrap() > 0.999);
@@ -3970,6 +4061,151 @@ mod residual_tests {
         let fault = |error: anyhow::Error| assert!(is_fault(&error), "{error:#}");
         fault(files.list(&[], None).unwrap_err());
         fault(files.search("resident").unwrap_err());
+        storage.close().unwrap();
+    }
+
+    #[test]
+    fn import_and_directory_tags_surface_in_list_search_show_and_survive_cycles() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = storage(directory.path());
+        let files = Files::with_storage(storage.clone());
+
+        let collect_out = |run: &mut dyn FnMut(&mut Out<'_>) -> Result<()>| -> String {
+            let mut text = String::new();
+            let mut sink = |part: crate::out::Part| {
+                if let crate::out::Part::Text { text: chunk, .. } = part {
+                    text.push_str(&chunk);
+                }
+                Ok(())
+            };
+            run(&mut Out::new(&mut sink)).unwrap();
+            text
+        };
+
+        // 1. Single-file path import with tags (the ordinary files_add flow).
+        let single_path = directory.path().join("unf01_rules.pdf");
+        fs::write(&single_path, b"%PDF-1.4 unfathomable").unwrap();
+        let add_text = collect_out(&mut |out| {
+            files.add_path(
+                &single_path,
+                Some("application/pdf"),
+                &["unfathomable".to_owned(), "rules".to_owned()],
+                false,
+                out,
+            )
+        });
+        let import_id = add_text
+            .lines()
+            .find_map(|line| line.strip_prefix("Import: "))
+            .unwrap()
+            .trim()
+            .to_owned();
+        let file_id = files.file_entity(&import_id).unwrap();
+
+        let listed = files
+            .list(&["unfathomable".to_owned()], None)
+            .unwrap()
+            .value;
+        assert!(listed.contains("unf01_rules.pdf"), "{listed}");
+        assert!(listed.contains("[rules, unfathomable]"), "{listed}");
+
+        let searched = files.search("unfathomable").unwrap().value;
+        assert!(searched.contains("unf01_rules.pdf"), "{searched}");
+        let hits = files.search_hits("unfathomable").unwrap().hits;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].tags,
+            vec!["rules".to_owned(), "unfathomable".to_owned()]
+        );
+
+        let shown_file = files.show(&format!("{file_id:x}")).unwrap().value;
+        assert!(
+            shown_file.contains("Tags:     rules, unfathomable"),
+            "{shown_file}"
+        );
+
+        // Tagging the import ID later propagates to file reads immediately too.
+        let _ = collect_out(&mut |out| files.tag(&import_id, "boardgames", out));
+        assert!(files
+            .list(&["boardgames".to_owned()], None)
+            .unwrap()
+            .value
+            .contains("unf01_rules.pdf"));
+        assert!(files
+            .search("boardgames")
+            .unwrap()
+            .value
+            .contains("unf01_rules.pdf"));
+
+        // 2. Directory tree import propagates its import tags to nested files.
+        let tree_root = directory.path().join("campaign");
+        let sub = tree_root.join("handouts");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("letter.txt"), b"from grasberg").unwrap();
+        let _ = collect_out(&mut |out| {
+            files.add_path(&tree_root, None, &["vaesen-pack".to_owned()], false, out)
+        });
+        let tree_listed = files.list(&["vaesen-pack".to_owned()], None).unwrap().value;
+        assert!(tree_listed.contains("letter.txt"), "{tree_listed}");
+        assert!(!tree_listed.contains("unf01_rules.pdf"), "{tree_listed}");
+        let tree_searched = files.search("vaesen-pack").unwrap().value;
+        assert!(tree_searched.contains("letter.txt"), "{tree_searched}");
+
+        // 3. Direct add_bytes (files_fetch path) tags surface in list and search.
+        files
+            .add_bytes(
+                anybytes::Bytes::from(b"fetched bytes".to_vec()),
+                "fetched.txt",
+                "text/plain",
+                &["fetched-tag".to_owned()],
+            )
+            .unwrap();
+        assert!(files
+            .list(&["fetched-tag".to_owned()], None)
+            .unwrap()
+            .value
+            .contains("fetched.txt"));
+        assert!(files
+            .search("fetched-tag")
+            .unwrap()
+            .value
+            .contains("fetched.txt"));
+
+        // 4. Cyclic directory graph terminates cleanly and still finds tags.
+        let dir_a = genid();
+        let dir_b = genid();
+        let cyclic_file =
+            file_capability::stage(b"cyclic".to_vec(), "cyclic.txt", "text/plain").unwrap();
+        let cyclic_file_id = cyclic_file.root().unwrap();
+        let mut cyclic_frag = cyclic_file;
+        cyclic_frag += entity! {
+            &dir_a @
+            metadata::tag: &KIND_DIRECTORY,
+            file::name: "a",
+            file::children*: [dir_b.id, cyclic_file_id],
+        };
+        cyclic_frag += entity! {
+            &dir_b @
+            metadata::tag: &KIND_DIRECTORY,
+            file::name: "b",
+            file::children: &dir_a,
+        };
+        cyclic_frag += entity! {
+            metadata::tag: &KIND_IMPORT,
+            file::root: &dir_a,
+            file::tag: "cyclic-tag",
+        };
+        files.publish(cyclic_frag).unwrap();
+        assert!(files
+            .list(&["cyclic-tag".to_owned()], None)
+            .unwrap()
+            .value
+            .contains("cyclic.txt"));
+        assert!(files
+            .search("cyclic-tag")
+            .unwrap()
+            .value
+            .contains("cyclic.txt"));
         storage.close().unwrap();
     }
 }
