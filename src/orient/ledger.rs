@@ -416,6 +416,52 @@ impl DeliveryLedger {
         self.write(&entry)
     }
 
+    /// Explicit operator reconciliation for an `Offered` delivery whose
+    /// original run is fenced with no custody and whose sidecar never left
+    /// `Prepared`. Acquires the ledger lock, verifies the exact original
+    /// `binding` (including its `run`), withdraws the sidecar first, and
+    /// records `Withdrawn` with `evidence`. An interruption after the sidecar
+    /// write leaves `(Withdrawn, Offered)` and retries cleanly to
+    /// `(Withdrawn, Withdrawn)`.
+    pub fn reconcile_fenced_prepared(
+        &self,
+        owner: &OwnerLock,
+        binding: &Binding,
+        delivery: Id,
+        evidence: &str,
+        withdraw_handoff: impl FnOnce(&DeliveryEntry) -> Result<()>,
+    ) -> Result<()> {
+        if owner.file().with_extension("deliveries") != self.dir {
+            bail!("only this ledger's owner reconciles its deliveries");
+        }
+        if binding.run.is_none() {
+            bail!("prepared reconciliation requires the original run");
+        }
+        if evidence.trim().is_empty() {
+            bail!("a withdrawal names the reconciliation evidence");
+        }
+        let _lock = self.lock()?;
+        let mut entry = self.owned(binding, delivery)?;
+        if entry.claim.observer != binding.persona {
+            bail!("delivery observer does not match binding persona");
+        }
+        match entry.state {
+            DeliveryState::Handled => bail!("independently handled delivery cannot be withdrawn"),
+            DeliveryState::Settled => bail!("a settled Orient delivery cannot be withdrawn"),
+            DeliveryState::Released => bail!("a released Orient delivery cannot be withdrawn"),
+            DeliveryState::Withdrawn => {
+                withdraw_handoff(&entry)?;
+                Ok(())
+            }
+            DeliveryState::Offered => {
+                withdraw_handoff(&entry)?;
+                entry.state = DeliveryState::Withdrawn;
+                entry.withdrawal = Some(evidence.to_owned());
+                self.write(&entry)
+            }
+        }
+    }
+
     fn owned(&self, binding: &Binding, delivery: Id) -> Result<DeliveryEntry> {
         match self.get(delivery)? {
             Some(entry) if entry.binding == *binding => Ok(entry),
@@ -886,5 +932,113 @@ mod tests {
         .unwrap();
         let error = ledger.get(offered.delivery).unwrap_err();
         assert!(format!("{error:#}").contains("missing run"), "{error:#}");
+    }
+
+    #[test]
+    fn reconcile_fenced_prepared_retries_across_interruption_and_refuses_mismatches() {
+        let dir = tempfile::tempdir().unwrap();
+        let pile = dir.path().join("self.pile");
+        std::fs::write(&pile, b"").unwrap();
+        let persona = *ufoid();
+        let owner = OwnerLock::acquire(dir.path(), &pile, persona).unwrap();
+        let ledger = DeliveryLedger::open(dir.path(), &pile, persona).unwrap();
+        let a = binding(*ufoid(), persona);
+        let offered = entry(&a);
+        ledger.offer(&offered).unwrap();
+
+        let handoff = crate::spawn::handoff::Handoff::new(dir.path(), "ledger-reconcile");
+        let run = a.run.unwrap();
+        handoff.open(run, 0).unwrap();
+        handoff
+            .deliver(crate::spawn::handoff::Offer {
+                delivery: offered.delivery,
+                binding: a.id,
+                run,
+                conversation: a.conversation.clone(),
+                from: 0,
+                report: offered.report.clone(),
+                state: crate::spawn::handoff::OfferState::Prepared,
+            })
+            .unwrap();
+        handoff.close(run).unwrap();
+
+        // Wrong binding refuses before touching sidecar.
+        let mut wrong_ws = a.clone();
+        wrong_ws.workspace = *ufoid();
+        assert!(ledger
+            .reconcile_fenced_prepared(&owner, &wrong_ws, offered.delivery, "ev", |_| {
+                panic!("must not call withdraw_handoff on wrong binding")
+            })
+            .is_err());
+        assert_eq!(
+            handoff.offer().unwrap().unwrap().state,
+            crate::spawn::handoff::OfferState::Prepared
+        );
+
+        // Simulate crash right after sidecar withdraws: sidecar = Withdrawn, ledger = Offered.
+        let crash = ledger.reconcile_fenced_prepared(&owner, &a, offered.delivery, "ev", |e| {
+            handoff.withdraw_fenced_prepared(
+                e.binding.id,
+                e.delivery,
+                e.binding.run.unwrap(),
+                &e.binding.conversation,
+                &e.report,
+            )?;
+            anyhow::bail!("simulated crash before ledger write")
+        });
+        assert!(crash.is_err());
+        assert_eq!(
+            handoff.offer().unwrap().unwrap().state,
+            crate::spawn::handoff::OfferState::Withdrawn
+        );
+        assert_eq!(
+            ledger.get(offered.delivery).unwrap().unwrap().state,
+            DeliveryState::Offered
+        );
+
+        // Retry reconciles (Withdrawn, Offered) -> (Withdrawn, Withdrawn).
+        let evidence = "explicit original-binding reconciliation";
+        ledger
+            .reconcile_fenced_prepared(&owner, &a, offered.delivery, evidence, |e| {
+                handoff.withdraw_fenced_prepared(
+                    e.binding.id,
+                    e.delivery,
+                    e.binding.run.unwrap(),
+                    &e.binding.conversation,
+                    &e.report,
+                )
+            })
+            .unwrap();
+
+        // Cold reopen confirms unresolved empty and evidence persisted.
+        let reopened = DeliveryLedger::open(dir.path(), &pile, persona).unwrap();
+        assert!(reopened.unresolved().unwrap().is_empty());
+        let final_entry = reopened.get(offered.delivery).unwrap().unwrap();
+        assert_eq!(final_entry.state, DeliveryState::Withdrawn);
+        assert_eq!(final_entry.withdrawal.as_deref(), Some(evidence));
+
+        // Idempotent repeat succeeds.
+        reopened
+            .reconcile_fenced_prepared(&owner, &a, offered.delivery, evidence, |e| {
+                handoff.withdraw_fenced_prepared(
+                    e.binding.id,
+                    e.delivery,
+                    e.binding.run.unwrap(),
+                    &e.binding.conversation,
+                    &e.report,
+                )
+            })
+            .unwrap();
+
+        // Settled delivery refuses without touching sidecar.
+        let b = binding(*ufoid(), persona);
+        let settled = entry(&b);
+        reopened.offer(&settled).unwrap();
+        reopened.settle(&b, settled.delivery, |_| Ok(())).unwrap();
+        assert!(reopened
+            .reconcile_fenced_prepared(&owner, &b, settled.delivery, evidence, |_| {
+                panic!("must not call withdraw_handoff on settled delivery")
+            })
+            .is_err());
     }
 }

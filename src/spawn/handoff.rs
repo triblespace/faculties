@@ -1143,6 +1143,51 @@ impl Handoff {
         })
     }
 
+    /// Explicit operator reconciliation for a fenced `Prepared` offer whose
+    /// original run holds no custody (`live.is_none()`). Refuses any live
+    /// custody, unfenced run, handed-off/accepted/handled offer, or tuple
+    /// mismatch. Idempotent on `OfferState::Withdrawn` so an interrupted
+    /// ledger write retries cleanly.
+    pub fn withdraw_fenced_prepared(
+        &self,
+        binding: Id,
+        delivery: Id,
+        run: Id,
+        conversation: &str,
+        report: &str,
+    ) -> Result<()> {
+        self.locked(|read| {
+            let Read::Found(sidecar) = read else {
+                bail!("missing handoff")
+            };
+            let offer = sidecar.offer.as_mut().context("missing prepared offer")?;
+            if sidecar.live.is_some() {
+                bail!("handoff still has live custody; cannot reconcile prepared offer");
+            }
+            if !sidecar.fenced.contains(&run) {
+                bail!("offer run is not fenced; cannot reconcile prepared offer");
+            }
+            if offer.run != run
+                || offer.binding != binding
+                || offer.delivery != delivery
+                || offer.conversation != conversation
+                || offer.report != report
+            {
+                bail!("handoff offer does not match the original binding tuple");
+            }
+            match offer.state {
+                OfferState::Withdrawn => Ok(((), false)),
+                OfferState::Prepared => {
+                    offer.state = OfferState::Withdrawn;
+                    Ok(((), true))
+                }
+                OfferState::Handing(_) | OfferState::Accepted(_) | OfferState::Handled => {
+                    bail!("handoff offer is not a prepared offer; cannot withdraw")
+                }
+            }
+        })
+    }
+
     /// The offer as it stands, for inspection; `Err` when the sidecar
     /// cannot be trusted.
     pub fn offer(&self) -> Result<Option<Offer>> {
@@ -3062,5 +3107,104 @@ mod tests {
             );
         }
         assert!(claude_recipient(dir.path(), serde_json::json!({"provider": "agy"})).is_err());
+    }
+
+    #[test]
+    fn withdraw_fenced_prepared_requires_exact_tuple_fence_and_no_custody() {
+        let dir = tempfile::tempdir().unwrap();
+        let handoff = Handoff::new(dir.path(), "reconcile-prepared");
+        let run1 = *ufoid();
+        let binding1 = *ufoid();
+        let delivery1 = *ufoid();
+        let report1 = "report for run1";
+        let conv1 = "conv-1";
+
+        handoff.open(run1, 0).unwrap();
+        let offer = Offer {
+            delivery: delivery1,
+            binding: binding1,
+            run: run1,
+            conversation: conv1.into(),
+            from: 0,
+            report: report1.into(),
+            state: OfferState::Prepared,
+        };
+        assert_eq!(handoff.deliver(offer.clone()).unwrap(), Answer::Pending);
+
+        // Live custody refuses.
+        assert!(handoff
+            .withdraw_fenced_prepared(binding1, delivery1, run1, conv1, report1)
+            .is_err());
+
+        // Close run1 (fenced, live = None).
+        handoff.close(run1).unwrap();
+
+        // Tuple mismatches refuse without mutating state.
+        assert!(handoff
+            .withdraw_fenced_prepared(*ufoid(), delivery1, run1, conv1, report1)
+            .is_err());
+        assert!(handoff
+            .withdraw_fenced_prepared(binding1, *ufoid(), run1, conv1, report1)
+            .is_err());
+        assert!(handoff
+            .withdraw_fenced_prepared(binding1, delivery1, *ufoid(), conv1, report1)
+            .is_err());
+        assert!(handoff
+            .withdraw_fenced_prepared(binding1, delivery1, run1, "other-conv", report1)
+            .is_err());
+        assert!(handoff
+            .withdraw_fenced_prepared(binding1, delivery1, run1, conv1, "other report")
+            .is_err());
+        assert_eq!(
+            handoff.offer().unwrap().unwrap().state,
+            OfferState::Prepared
+        );
+
+        // Another run holding custody also refuses even though run1 is fenced.
+        let run2 = *ufoid();
+        handoff.open(run2, 0).unwrap();
+        assert!(handoff
+            .withdraw_fenced_prepared(binding1, delivery1, run1, conv1, report1)
+            .is_err());
+        handoff.close(run2).unwrap();
+
+        // Exact original tuple succeeds and is idempotent on retry.
+        handoff
+            .withdraw_fenced_prepared(binding1, delivery1, run1, conv1, report1)
+            .unwrap();
+        assert_eq!(
+            handoff.offer().unwrap().unwrap().state,
+            OfferState::Withdrawn
+        );
+        handoff
+            .withdraw_fenced_prepared(binding1, delivery1, run1, conv1, report1)
+            .unwrap();
+
+        // Fresh run can now deliver cleanly.
+        let run3 = *ufoid();
+        handoff.open(run3, 0).unwrap();
+        let next = Offer {
+            delivery: *ufoid(),
+            binding: *ufoid(),
+            run: run3,
+            conversation: "conv-3".into(),
+            from: 0,
+            report: "fresh report".into(),
+            state: OfferState::Prepared,
+        };
+        assert_eq!(handoff.deliver(next.clone()).unwrap(), Answer::Pending);
+
+        // Handed-off offer refuses withdrawal even after fencing.
+        assert!(handoff.hand_off(run3, Path::Hook, |_| Ok(())).unwrap());
+        handoff.close(run3).unwrap();
+        assert!(handoff
+            .withdraw_fenced_prepared(
+                next.binding,
+                next.delivery,
+                next.run,
+                &next.conversation,
+                &next.report,
+            )
+            .is_err());
     }
 }
