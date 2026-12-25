@@ -279,10 +279,28 @@ pub fn rollout_file(state_dir: &Path, zooid: &str, run: Id, conversation: &str) 
     found
 }
 
+/// What a Codex rollout records about one delivered `nonce` after `from`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Delivery {
+    /// The exact user input at byte offset `at` followed by model output in the same turn.
+    Answered(u64),
+    /// The complete rollout ended on a `task_complete` whose `turn_id` matches the
+    /// unanswered user input's turn, with null `last_agent_message` and
+    /// `error.codex_error_info == "usage_limit_exceeded"`.
+    QuotaRefused,
+}
+
 /// The byte offset of the exact user input followed by model output. A
 /// terminal/aborted turn clears pending evidence so a later unrelated turn
 /// cannot answer an earlier failed input. Partial lines are never evidence.
 pub fn presented_at(path: &Path, from: u64, nonce: &str) -> Result<Option<u64>> {
+    Ok(match scan(path, from, nonce)? {
+        Some(Delivery::Answered(at)) => Some(at),
+        Some(Delivery::QuotaRefused) | None => None,
+    })
+}
+
+pub(super) fn scan(path: &Path, from: u64, nonce: &str) -> Result<Option<Delivery>> {
     let mut file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -292,28 +310,80 @@ pub fn presented_at(path: &Path, from: u64, nonce: &str) -> Result<Option<u64>> 
     let mut reader = std::io::BufReader::new(file);
     let mut at = from;
     let mut seen = None;
+    let mut seen_turn: Option<String> = None;
+    let mut current_turn: Option<String> = None;
+    let mut prior_unanswered = false;
+    let mut refused = false;
+    let mut complete = true;
     // A live snapshot can end inside the previous UTF-8 record. Read
     // bytes so its partial suffix cannot hide the next complete input.
     let mut line = Vec::new();
     loop {
         line.clear();
         let n = reader.read_until(b'\n', &mut line)?;
-        if n == 0 || !line.ends_with(b"\n") {
+        if n == 0 {
+            break;
+        }
+        if !line.ends_with(b"\n") {
+            complete = false;
             break;
         }
         let start = at;
         at += n as u64;
         let Ok(v) = serde_json::from_slice::<Value>(&line) else {
+            complete = false;
+            refused = false;
             continue;
         };
+        refused = false;
         let p = &v["payload"];
-        if v["type"] == "event_msg"
-            && matches!(
-                p["type"].as_str(),
-                Some("task_complete" | "turn_aborted" | "task_started")
-            )
-        {
-            seen = None;
+        if v["type"] == "event_msg" {
+            match p["type"].as_str() {
+                Some("task_started") => {
+                    if seen.is_some() {
+                        prior_unanswered = true;
+                    }
+                    seen = None;
+                    seen_turn = None;
+                    current_turn = p["turn_id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                }
+                Some("turn_aborted") => {
+                    if seen.is_some() {
+                        prior_unanswered = true;
+                    }
+                    seen = None;
+                    seen_turn = None;
+                    current_turn = None;
+                }
+                Some("task_complete") => {
+                    let matched_turn = seen.is_some()
+                        && seen_turn.is_some()
+                        && p["turn_id"].as_str() == seen_turn.as_deref();
+                    let quota = matched_turn
+                        && !prior_unanswered
+                        && p["last_agent_message"].is_null()
+                        && p["error"]["codex_error_info"] == "usage_limit_exceeded";
+                    if quota {
+                        refused = true;
+                    } else if seen.is_some() {
+                        prior_unanswered = true;
+                    }
+                    seen = None;
+                    seen_turn = None;
+                    current_turn = None;
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if v["type"] == "turn_context" {
+            if let Some(turn) = p["turn_id"].as_str().filter(|s| !s.is_empty()) {
+                current_turn = Some(turn.to_owned());
+            }
+            continue;
         }
         if v["type"] != "response_item" {
             continue;
@@ -326,6 +396,12 @@ pub fn presented_at(path: &Path, from: u64, nonce: &str) -> Result<Option<u64>> 
                 })
             }) {
                 seen = Some(start);
+                seen_turn = p["internal_chat_message_metadata_passthrough"]["turn_id"]
+                    .as_str()
+                    .or_else(|| v["metadata"]["retained_source"]["id"]["turn_id"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| current_turn.clone());
             }
         } else if seen.is_some()
             && ((p["type"] == "message" && p["role"] == "assistant")
@@ -334,10 +410,10 @@ pub fn presented_at(path: &Path, from: u64, nonce: &str) -> Result<Option<u64>> 
                     Some("function_call" | "custom_tool_call" | "reasoning")
                 ))
         {
-            return Ok(seen);
+            return Ok(seen.map(Delivery::Answered));
         }
     }
-    Ok(None)
+    Ok((complete && refused).then_some(Delivery::QuotaRefused))
 }
 
 pub fn last_reply(report: &str) -> Option<String> {

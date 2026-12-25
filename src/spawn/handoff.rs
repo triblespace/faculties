@@ -24,7 +24,7 @@
 //!   `prepared` record, or from a hook offer of a fenced run that agy's record
 //!   shows cut off by a checkpoint before any model call read it
 //!   ([`interrupted_step`]) or clipped before its nonce ([`clipped_hook`]).
-//!   A reaped Claude or agy run's matched quota refusal
+//!   A reaped Claude, Codex or agy run's matched quota refusal
 //!   also leaves a withdrawn offer for the successor. Each decision is
 //!   recorded under the lock. Other ambiguous offers stay held. So
 //!   `not_submitted` means the exact text never reached a model call, not that
@@ -874,6 +874,20 @@ impl Handoff {
             match claude_feed::scan(&path, offer.from, &delivery_line(offer.delivery), false) {
                 Ok(Some(Delivery::Answered(at))) => {
                     Some(OfferState::Accepted(format!("{session}:{at}")))
+                }
+                Ok(Some(Delivery::QuotaRefused)) => Some(OfferState::Withdrawn),
+                _ => None,
+            }
+        })
+    }
+
+    pub(super) fn finish_codex(&self, run: Id, state_dir: &FsPath, zooid: &str) -> Result<()> {
+        use super::codex_feed::{self, Delivery};
+        self.finish_stdin(run, |offer| {
+            let path = codex_feed::rollout_file(state_dir, zooid, run, &offer.conversation)?;
+            match codex_feed::scan(&path, offer.from, &delivery_line(offer.delivery)) {
+                Ok(Some(Delivery::Answered(at))) => {
+                    Some(OfferState::Accepted(format!("{}:{at}", offer.conversation)))
                 }
                 Ok(Some(Delivery::QuotaRefused)) => Some(OfferState::Withdrawn),
                 _ => None,

@@ -1089,6 +1089,193 @@ fn reaped_claude_leaves_the_offer_verdict_for_a_different_provider() {
     }
 }
 
+
+/// A Codex `usage_limit_exceeded` refusal on the final turn can happen right
+/// before a different provider replaces Codex. Reaping the run must record the
+/// verdict in the sidecar so the successor does not need a Codex reader.
+#[test]
+fn reaped_codex_leaves_the_offer_verdict_for_a_different_provider() {
+    use crate::spawn::handoff::{delivery_line, Evidence};
+    use serde_json::json;
+    for (ending, expected) in [
+        ("quota", "retry"),
+        ("steer_quota", "retry"),
+        ("retry", "accepted"),
+        ("other", "held"),
+        ("context", "held"),
+        ("unrelated", "held"),
+        ("missing_turn", "held"),
+        ("reply", "held"),
+        ("trailing", "held"),
+        ("prior_ambiguous", "held"),
+        ("lost", "held"),
+        ("torn", "held"),
+    ] {
+        let f = fixture();
+        let node = node(&f, Path::new("/unused"));
+        let name = "codex-quota";
+        let mut req = named(&f, "Read my news.", name, true);
+        req.provider = Provider::Codex;
+        let run = committed(&node, &LaunchRequest::Run(req)).run;
+        let session = "01a2a937-eb20-7ea2-98e6-c9c13e5d2b83".to_owned();
+        let offer = Offer {
+            conversation: session.clone(),
+            ..offer_of(run)
+        };
+        let handoff = Handoff::new(&node.launch.state_dir, name);
+        handoff.open(run, 0).unwrap();
+        handoff.deliver(offer.clone()).unwrap();
+        assert!(handoff.steer_from(run, 0, |_| Ok(())).unwrap());
+
+        let sessions_dir =
+            hosted::codex_home(&node.launch.state_dir, name, run).join("sessions/2026/12/25");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let path = sessions_dir.join(format!("rollout-2026-12-25T00-42-05-{session}.jsonl"));
+
+        let turn_id = "01a2aaa5-d85f-7d90-8741-d8e256bb9bd0";
+        let started = json!({
+            "type": "event_msg",
+            "payload": {"type": "task_started", "turn_id": turn_id}
+        });
+        let user = if ending == "steer_quota" {
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": delivery_line(offer.delivery)}],
+                    "internal_chat_message_metadata_passthrough": {"turn_id": turn_id}
+                }
+            })
+        } else {
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": delivery_line(offer.delivery)}]
+                }
+            })
+        };
+        let user_item = json!({
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "turn_id": turn_id,
+                "item": {"type": "UserMessage", "client_id": format!("{:x}", offer.delivery)}
+            }
+        });
+        let token_count = json!({
+            "type": "event_msg",
+            "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 100}}}
+        });
+        let complete_turn = match ending {
+            "unrelated" => json!("other-turn-id"),
+            "missing_turn" => json!(null),
+            _ => json!(turn_id),
+        };
+        let error_code = match ending {
+            "other" => "other",
+            "context" => "context_window_exceeded",
+            _ => "usage_limit_exceeded",
+        };
+        let last_msg = if ending == "reply" {
+            json!("partial answer")
+        } else {
+            json!(null)
+        };
+        let refusal = json!({
+            "type": "event_msg",
+            "payload": {
+                "type": "task_complete",
+                "turn_id": complete_turn,
+                "last_agent_message": last_msg,
+                "error": {
+                    "message": "You’ve hit your usage limit.",
+                    "codex_error_info": error_code
+                }
+            }
+        });
+
+        let mut transcript = String::new();
+        if ending == "prior_ambiguous" {
+            let prior_start = json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t0"}});
+            let prior_user = json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": delivery_line(offer.delivery)}]
+                }
+            });
+            let prior_abort = json!({"type": "event_msg", "payload": {"type": "turn_aborted"}});
+            transcript.push_str(&format!("{prior_start}
+{prior_user}
+{prior_abort}
+"));
+        }
+        if ending != "steer_quota" {
+            transcript.push_str(&format!("{started}
+"));
+        }
+        transcript.push_str(&format!("{user}
+{user_item}
+{token_count}
+{refusal}
+"));
+        if ending == "retry" {
+            let retry_start = json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t2"}});
+            let retry_user = json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": delivery_line(offer.delivery)}]
+                }
+            });
+            let retry_ans = json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "handled"}]
+                }
+            });
+            transcript.push_str(&format!("{retry_start}
+{retry_user}
+{retry_ans}
+"));
+        } else if ending == "trailing" {
+            transcript.push_str(r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"t2"}}"#);
+            transcript.push('\n');
+        } else if ending == "torn" {
+            transcript.push_str(r#"{"type":"event_msg""#);
+        }
+        std::fs::write(&path, transcript).unwrap();
+
+        let exit = if ending == "lost" {
+            ChildExit::Lost
+        } else {
+            ChildExit::Exited {
+                code: Some(0),
+                signal: None,
+            }
+        };
+        node.finish(name, run, exit).unwrap();
+        handoff.open(byte_id(42), 0).unwrap();
+        let status = handoff
+            .lookup_by(offer.binding, offer.delivery, true, |_| {
+                Ok(Evidence::Nothing)
+            })
+            .unwrap();
+        match expected {
+            "retry" => assert_eq!(status, Answer::NotSubmitted, "{ending}"),
+            "accepted" => assert!(matches!(status, Answer::Accepted { .. }), "{ending}: {status:?}"),
+            _ => assert_eq!(status, Answer::Held, "{ending}"),
+        }
+    }
+}
+
 #[test]
 fn agy_quota_refusal_releases_only_the_unanswered_final_stdin_offer() {
     use crate::spawn::handoff::Path as Ingress;

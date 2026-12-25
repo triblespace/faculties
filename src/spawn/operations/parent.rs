@@ -289,6 +289,9 @@ impl Spawn {
                 handoff.finish_claude(run, projects, &claude_session_for(run))?;
             }
         }
+        if matches!(exit, ChildExit::Exited { .. }) && context.provider == [Provider::Codex.name()] {
+            handoff.finish_codex(run, &self.launch.state_dir, name)?;
+        }
         if matches!(
             exit,
             ChildExit::Exited {
