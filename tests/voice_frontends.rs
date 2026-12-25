@@ -63,7 +63,7 @@ fn malformed_requests_and_discovery_do_not_acquire_models_or_storage() {
     let directory = tempfile::tempdir().unwrap();
     let pile = directory.path().join("absent.pile");
     let adapter = voice::mcp::Voice::new(pile.clone(), None);
-    assert_eq!(adapter.tools().len(), 3);
+    assert_eq!(adapter.tools().len(), 6);
     for (name, arguments) in [
         ("voice_synthesize", r#"{"text":"   "}"#),
         ("voice_synthesize", r#"{"text":"hi","direction":"  "}"#),
@@ -82,6 +82,18 @@ fn malformed_requests_and_discovery_do_not_acquire_models_or_storage() {
         ("voice_route_set", r#"{"channel":"room","devices":["x"]}"#),
         ("voice_route_set", r#"{"channel":"say","devices":[]}"#),
         ("voice_route_set", r#"{"channel":"say","devices":[" "]}"#),
+        ("voice_voiceprint_list", r#"{"extra":true}"#),
+        ("voice_voiceprint_enroll", r#"{"person":"   ","min_score":0.2,"path":"/tmp/x.vp03"}"#),
+        ("voice_voiceprint_enroll", r#"{"person":"JP","min_score":0.2}"#),
+        (
+            "voice_voiceprint_enroll",
+            r#"{"person":"JP","min_score":0.2,"file_id":"00000000000000000000000000000000","path":"/tmp/x.vp03"}"#,
+        ),
+        (
+            "voice_voiceprint_enroll",
+            r#"{"person":"JP","min_score":0.2,"format":"   ","path":"/tmp/x.vp03"}"#,
+        ),
+        ("voice_voiceprint_retire", r#"{"person":"   "}"#),
     ] {
         let error = adapter
             .call(

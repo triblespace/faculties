@@ -359,6 +359,9 @@ fn executable_stdio_exposes_native_faculties_without_opening_the_pile_or_drive()
         "diagnostics_scan",
         "viewer_capture",
         "voice_synthesize",
+        "voice_voiceprint_list",
+        "voice_voiceprint_enroll",
+        "voice_voiceprint_retire",
         "web_search",
         "world_look",
         "world_move_to",
@@ -392,6 +395,7 @@ fn executable_stdio_exposes_native_faculties_without_opening_the_pile_or_drive()
         "hear_prosody",
         "memory_image",
         "secrets_add",
+        "voice_voiceprint_enroll",
     ];
     for tool in tools {
         let properties = tool["inputSchema"]["properties"].as_object().unwrap();

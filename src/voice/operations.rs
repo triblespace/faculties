@@ -339,6 +339,48 @@ impl Voice {
             storage: &self.storage,
         }
     }
+
+    pub(crate) fn storage_handle(&self) -> &crate::storage::Storage {
+        &self.storage
+    }
+
+    /// Resolve a speaker selector (active Relations label, alias, or 32-hex ID)
+    /// into its canonical person anchor ID and display label. Refuses ambiguous,
+    /// missing, or (unless `allow_retired`) retired Relations entries. In a
+    /// routed workspace that omits the Relations role, an explicit 32-hex ID is
+    /// still accepted directly.
+    pub fn resolve_voiceprint_person(
+        &self,
+        selector: &str,
+        allow_retired: bool,
+    ) -> Result<(Id, Option<String>)> {
+        let trimmed = selector.trim();
+        ensure!(!trimmed.is_empty(), "person selector must not be empty");
+        let relations_routed = self
+            .storage
+            .collection_routes()
+            .is_none_or(|routes| routes.contains_key(&crate::schemas::relations::DEFAULT_SCOPE_ID));
+        if !relations_routed {
+            let id = Id::from_hex(trimmed).with_context(|| {
+                format!(
+                    "Relations role is not configured in this workspace; pass a 32-hex person ID instead of {trimmed:?}"
+                )
+            })?;
+            return Ok((id, None));
+        }
+        let relations = crate::relations::Relations::with_storage(self.storage.clone());
+        let state = relations
+            .person_state(trimmed)?
+            .ok_or_else(|| anyhow::anyhow!("no person matches {trimmed:?} in Relations"))?;
+        if !allow_retired && state.retired {
+            bail!("person {trimmed:?} ({:x}) is retired in Relations", state.person);
+        }
+        let label = relations
+            .label(state.person)
+            .ok()
+            .filter(|l| !l.trim().is_empty());
+        Ok((state.person, label))
+    }
     /// Every channel's policy, for display, read over what is here: a newer
     /// route set held in a foundation that could not be loaded would be
     /// missed, so the notes name each such foundation.
@@ -726,6 +768,238 @@ fn store_route(
     let generation = route_set_fragment(channel, devices, now_tai()?);
     session.commit(generation, "voice route set")?;
     Ok(())
+}
+
+/// Voxtral encoder sample rate (`16 kHz` mono) used for `Vox_L16` voiceprint fitting.
+#[cfg(feature = "discord-hearing")]
+pub const VOICEPRINT_SAMPLE_RATE: usize = 16_000;
+
+/// Voxtral `Vox_L16` encoder frame stride (`80 ms` = `1,280` samples at `16 kHz`).
+#[cfg(feature = "discord-hearing")]
+pub const VOICEPRINT_SAMPLES_PER_FRAME: usize = 1_280;
+
+/// Relative active-frame RMS cutoff matching Agy's verified living-room voiceprint studies.
+#[cfg(feature = "discord-hearing")]
+pub const VOICEPRINT_ACTIVE_RMS_THRESHOLD: f32 = 0.15;
+
+/// Default shrinkage-LDA regularization fraction (`alpha = 0.25 * mean_diag`).
+#[cfg(feature = "discord-hearing")]
+pub const VOICEPRINT_DEFAULT_SHRINK_FRAC: f64 = 0.25;
+
+/// Default conjugate-gradient iteration budget for `fit_discriminative_voiceprint`.
+#[cfg(feature = "discord-hearing")]
+pub const VOICEPRINT_DEFAULT_CG_ITERS: usize = 60;
+
+/// Summary statistics from fitting one `VP03` speaker voiceprint from audio clips.
+#[cfg(feature = "discord-hearing")]
+#[derive(Clone, Debug, PartialEq)]
+pub struct VoiceprintFitStats {
+    pub dim: usize,
+    pub positive_clips: usize,
+    pub background_speech_clips: usize,
+    pub background_nonspeech_clips: usize,
+    pub augmented_positive_clips: usize,
+    pub augmented_background_clips: usize,
+    pub living_room_augmented: bool,
+    pub discriminative: bool,
+    pub bytes: usize,
+}
+
+/// Complete receipt from fitting and committing a `VP03` voiceprint into `Voice`.
+#[cfg(feature = "discord-hearing")]
+#[derive(Clone, Debug, PartialEq)]
+pub struct VoiceprintEnrollmentSummary {
+    pub voiceprint_id: Id,
+    pub person: Id,
+    pub min_score: f64,
+    pub stats: VoiceprintFitStats,
+}
+
+/// Decode RIFF/WAVE bytes into finite `16 kHz` mono `f32` samples using the
+/// same `prosody::decode_wav` + `rodio` resampler path as `discord/hearing.rs`.
+#[cfg(feature = "discord-hearing")]
+pub fn decode_wav_16k_mono(bytes: &[u8]) -> Result<Vec<f32>> {
+    use std::num::NonZero;
+    let clip = crate::hear::prosody::decode_wav(bytes)?;
+    ensure!(clip.rate > 0, "WAV clip has zero sample rate");
+    ensure!(!clip.samples.is_empty(), "WAV clip has zero samples");
+    ensure!(
+        clip.samples.iter().all(|s| s.is_finite()),
+        "WAV clip contains non-finite samples"
+    );
+    if clip.rate as usize == VOICEPRINT_SAMPLE_RATE {
+        return Ok(clip.samples);
+    }
+    let mono = NonZero::new(1).expect("one channel");
+    let src_rate = NonZero::new(clip.rate).expect("positive source rate");
+    let dst_rate = NonZero::new(VOICEPRINT_SAMPLE_RATE as u32).expect("16 kHz");
+    let source = rodio::buffer::SamplesBuffer::new(mono, src_rate, clip.samples);
+    let resampled: Vec<f32> =
+        rodio::source::UniformSourceIterator::new(source, mono, dst_rate).collect();
+    ensure!(!resampled.is_empty(), "resampled WAV clip is empty");
+    Ok(resampled)
+}
+
+/// Fit a canonical `VP03` speaker voiceprint from `16 kHz` mono PCM clips using
+/// Agy's verified living-room RIR + 2-voice overlap augmentation and shrinkage-LDA
+/// (or positive-only `VoiceprintAccumulator` when no background clips are supplied).
+///
+/// `extract_frames` maps one `16 kHz` mono clip to `(frames, count, dim)` (e.g.,
+/// encoder-only `Vox_L16` activations with zero sampled tokens).
+#[cfg(feature = "discord-hearing")]
+pub fn fit_voiceprint_from_clips<F>(
+    positive_clips: &[Vec<f32>],
+    background_speech: &[Vec<f32>],
+    background_nonspeech: &[Vec<f32>],
+    living_room_augment: bool,
+    mut extract_frames: F,
+) -> Result<(Vec<u8>, VoiceprintFitStats)>
+where
+    F: FnMut(&[f32]) -> Result<(Vec<f32>, usize, usize)>,
+{
+    use mary::models::voxtral::voiceprint::{
+        VoiceprintAccumulator, active_frame_mask, augment_living_room_enrollment,
+        fit_discriminative_voiceprint,
+    };
+
+    ensure!(
+        !positive_clips.is_empty(),
+        "voiceprint fitting requires at least one positive audio clip"
+    );
+    let (pos_pcms, bg_pcms) = if living_room_augment {
+        ensure!(
+            background_speech.len() >= 2,
+            "living-room voiceprint augmentation requires at least 2 background speech clips"
+        );
+        augment_living_room_enrollment(
+            positive_clips,
+            background_speech,
+            background_nonspeech,
+            VOICEPRINT_SAMPLE_RATE,
+        )?
+    } else {
+        let mut bg = Vec::with_capacity(background_speech.len() + background_nonspeech.len());
+        bg.extend(background_speech.iter().cloned());
+        bg.extend(background_nonspeech.iter().cloned());
+        (positive_clips.to_vec(), bg)
+    };
+
+    let mut dim_opt: Option<usize> = None;
+    let mut extract_batch = |pcms: &[Vec<f32>], label: &str| -> Result<Vec<(Vec<f32>, usize, Vec<bool>)>> {
+        let mut out = Vec::with_capacity(pcms.len());
+        for (idx, pcm) in pcms.iter().enumerate() {
+            ensure!(!pcm.is_empty(), "{label} clip {idx} is empty");
+            let (frames, count, dim) = extract_frames(pcm)
+                .with_context(|| format!("extract encoder frames for {label} clip {idx}"))?;
+            ensure!(dim > 0 && count > 0, "{label} clip {idx} yielded zero frames");
+            ensure!(
+                frames.len() == count * dim,
+                "{label} clip {idx} frame length {} != {count} * {dim}",
+                frames.len()
+            );
+            if let Some(prev) = dim_opt {
+                ensure!(
+                    prev == dim,
+                    "{label} clip {idx} dim {dim} does not match earlier dim {prev}"
+                );
+            } else {
+                dim_opt = Some(dim);
+            }
+            let mask = active_frame_mask(
+                pcm,
+                count,
+                VOICEPRINT_SAMPLES_PER_FRAME,
+                VOICEPRINT_ACTIVE_RMS_THRESHOLD,
+            );
+            out.push((frames, count, mask));
+        }
+        Ok(out)
+    };
+
+    let pos_extracted = extract_batch(&pos_pcms, "positive")?;
+    let bg_extracted = extract_batch(&bg_pcms, "background")?;
+    let dim = dim_opt.context("no encoder frames extracted")?;
+
+    let discriminative = !bg_extracted.is_empty();
+    let voiceprint = if discriminative {
+        let pos_refs: Vec<(&[f32], usize, Option<&[bool]>)> = pos_extracted
+            .iter()
+            .map(|(f, c, m)| (f.as_slice(), *c, Some(m.as_slice())))
+            .collect();
+        let bg_refs: Vec<(&[f32], usize, Option<&[bool]>)> = bg_extracted
+            .iter()
+            .map(|(f, c, m)| (f.as_slice(), *c, Some(m.as_slice())))
+            .collect();
+        fit_discriminative_voiceprint(
+            &pos_refs,
+            &bg_refs,
+            dim,
+            VOICEPRINT_DEFAULT_SHRINK_FRAC,
+            VOICEPRINT_DEFAULT_CG_ITERS,
+        )?
+    } else {
+        let mut acc = VoiceprintAccumulator::new(dim)?;
+        for (frames, count, mask) in &pos_extracted {
+            acc.observe(frames, *count, Some(mask.as_slice()))?;
+        }
+        acc.finish()?
+    };
+
+    let bytes = voiceprint.to_le_bytes();
+    voice_model::validate_vp03_bytes(&bytes)?;
+    let stats = VoiceprintFitStats {
+        dim,
+        positive_clips: positive_clips.len(),
+        background_speech_clips: background_speech.len(),
+        background_nonspeech_clips: background_nonspeech.len(),
+        augmented_positive_clips: pos_pcms.len(),
+        augmented_background_clips: bg_pcms.len(),
+        living_room_augmented: living_room_augment,
+        discriminative,
+        bytes: bytes.len(),
+    };
+    Ok((bytes, stats))
+}
+
+#[cfg(feature = "discord-hearing")]
+impl Voice {
+    /// Fit a `VP03` speaker voiceprint from `16 kHz` mono PCM clips (optionally
+    /// with living-room RIR + 2-voice overlap augmentation) and enroll it into
+    /// the `Voice` collection for `person`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enroll_voiceprint_from_clips<F>(
+        &self,
+        person: Id,
+        positive_clips: &[Vec<f32>],
+        background_speech: &[Vec<f32>],
+        background_nonspeech: &[Vec<f32>],
+        living_room_augment: bool,
+        min_score: f64,
+        extract_frames: F,
+    ) -> Result<VoiceprintEnrollmentSummary>
+    where
+        F: FnMut(&[f32]) -> Result<(Vec<f32>, usize, usize)>,
+    {
+        let (bytes, stats) = fit_voiceprint_from_clips(
+            positive_clips,
+            background_speech,
+            background_nonspeech,
+            living_room_augment,
+            extract_frames,
+        )?;
+        let voiceprint_id = self.enroll_voiceprint(
+            person,
+            bytes,
+            min_score,
+            voice_model::VOICEPRINT_FORMAT_VP03,
+        )?;
+        Ok(VoiceprintEnrollmentSummary {
+            voiceprint_id,
+            person,
+            min_score,
+            stats,
+        })
+    }
 }
 
 // ── tests: device resolution + the privacy invariant (no audio is played) ──
@@ -1579,5 +1853,170 @@ mod residual_tests {
             } if person == jp && label == "JP" && m > 0.9
         ));
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "discord-hearing"))]
+mod voiceprint_enrollment_tests {
+    use super::*;
+
+    fn make_tone(freq_hz: f32, rate: usize, len_samples: usize) -> Vec<f32> {
+        (0..len_samples)
+            .map(|i| {
+                let t = i as f32 / rate as f32;
+                0.25 * (2.0 * std::f32::consts::PI * freq_hz * t).sin()
+            })
+            .collect()
+    }
+
+    fn make_wav_pcm16(samples: &[f32], rate: u32) -> Vec<u8> {
+        let data_len = (samples.len() * 2) as u32;
+        let mut wav = Vec::with_capacity(44 + samples.len() * 2);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for &s in samples {
+            let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            wav.extend_from_slice(&v.to_le_bytes());
+        }
+        wav
+    }
+
+    /// Deterministic encoder stub mapping frequency content into orthogonal 8-d features
+    /// so we can test living-room RIR augmentation + shrinkage-LDA + SpeakerBank end-to-end on CPU.
+    fn stub_extract_frames(pcm: &[f32]) -> Result<(Vec<f32>, usize, usize)> {
+        let dim = 8usize;
+        let n_frames = (pcm.len() / VOICEPRINT_SAMPLES_PER_FRAME).max(1);
+        let mut frames = Vec::with_capacity(n_frames * dim);
+        for t in 0..n_frames {
+            let s0 = (t * VOICEPRINT_SAMPLES_PER_FRAME).min(pcm.len());
+            let s1 = ((t + 1) * VOICEPRINT_SAMPLES_PER_FRAME).min(pcm.len());
+            let slice = &pcm[s0..s1];
+            // Zero-crossing rate separates low-freq target (~220 Hz) from high-freq bg (~900 Hz).
+            let mut zc = 0usize;
+            for w in slice.windows(2) {
+                if (w[0] >= 0.0) != (w[1] >= 0.0) {
+                    zc += 1;
+                }
+            }
+            let zcr = zc as f32 / slice.len().max(1) as f32;
+            let mut feat = [0.0f32; 8];
+            if zcr < 0.06 {
+                feat[0] = 1.0;
+                feat[1] = 0.25;
+            } else {
+                feat[2] = 1.0;
+                feat[3] = 0.25;
+            }
+            frames.extend_from_slice(&feat);
+        }
+        Ok((frames, n_frames, dim))
+    }
+
+    #[test]
+    fn enroll_voiceprint_from_clips_augments_fits_and_loads_into_speaker_bank() {
+        use mary::hear::ProsodyFrames;
+        use mary::models::voxtral::voiceprint::AttributionConfig;
+
+        // 1. WAV decoding & resampling (16 kHz identity + 48 kHz -> 16 kHz).
+        let raw_16k = make_tone(220.0, 16_000, 16_000);
+        let decoded_16k = decode_wav_16k_mono(&make_wav_pcm16(&raw_16k, 16_000)).unwrap();
+        assert_eq!(decoded_16k.len(), 16_000);
+        let raw_48k = make_tone(220.0, 48_000, 48_000);
+        let decoded_48k = decode_wav_16k_mono(&make_wav_pcm16(&raw_48k, 48_000)).unwrap();
+        assert!(
+            (decoded_48k.len() as isize - 16_000).abs() <= 64,
+            "48 kHz 1s clip should resample near 16,000 samples, got {}",
+            decoded_48k.len()
+        );
+
+        // 2. Living-room RIR + 2-voice overlap augmentation + shrinkage-LDA enrollment into Voice.
+        let dir = tempfile::tempdir().unwrap();
+        let pile = dir.path().join("voice.pile");
+        let key = dir.path().join("voice.key");
+        std::fs::File::create(&pile).unwrap();
+        crate::storage::initialize_signer(&pile, Some(&key)).unwrap();
+        let storage = crate::storage::Storage::new(pile, Some(key));
+        let voice = Voice::with_storage(storage.clone());
+        let person = crate::relations::Relations::with_storage(storage.clone())
+            .add(
+                crate::relations::ProfileInput {
+                    label: "JP".to_owned(),
+                    ..Default::default()
+                },
+                None,
+                &[],
+            )
+            .unwrap()
+            .person;
+
+        let pos = vec![
+            make_tone(200.0, 16_000, 16_000),
+            make_tone(230.0, 16_000, 16_000),
+        ];
+        let bg_speech = vec![
+            make_tone(900.0, 16_000, 16_000),
+            make_tone(1100.0, 16_000, 16_000),
+        ];
+        let bg_nonspeech = vec![make_tone(1600.0, 16_000, 16_000)];
+
+        let summary = voice
+            .enroll_voiceprint_from_clips(
+                person,
+                &pos,
+                &bg_speech,
+                &bg_nonspeech,
+                true,
+                0.20,
+                stub_extract_frames,
+            )
+            .unwrap();
+        assert!(summary.stats.living_room_augmented);
+        assert!(summary.stats.discriminative);
+        assert_eq!(summary.stats.dim, 8);
+        assert!(summary.stats.augmented_positive_clips > pos.len());
+        assert!(summary.stats.augmented_background_clips > bg_speech.len());
+
+        // 3. Reload through Voice::load_speaker_bank and attribute target vs orthogonal unknown.
+        let bank = voice.load_speaker_bank().unwrap().value;
+        let target_frames = ProsodyFrames {
+            frames: vec![1.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0].repeat(6),
+            count: 6,
+            dim: 8,
+        };
+        let hit = bank
+            .attribute_frames(&target_frames, None, AttributionConfig::default())
+            .unwrap();
+        assert!(
+            matches!(
+                hit,
+                crate::discord::SpeakerAttribution::Identified { person: p, ref label, .. }
+                if p == person && label == "JP"
+            ),
+            "expected Identified JP, got {hit:?}"
+        );
+        let unknown_frames = ProsodyFrames {
+            frames: vec![0.0, 0.0, 1.0, 0.25, 0.0, 0.0, 0.0, 0.0].repeat(6),
+            count: 6,
+            dim: 8,
+        };
+        let miss = bank
+            .attribute_frames(&unknown_frames, None, AttributionConfig::default())
+            .unwrap();
+        assert!(
+            matches!(miss, crate::discord::SpeakerAttribution::Unknown { .. }),
+            "expected Unknown on orthogonal background speaker, got {miss:?}"
+        );
+        storage.close().unwrap();
     }
 }

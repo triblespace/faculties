@@ -15,7 +15,11 @@ pub mod routing;
 pub mod stream;
 pub mod synthesis;
 #[cfg(feature = "discord-hearing")]
-pub use operations::LoadedSpeakerBank;
+pub use operations::{
+    decode_wav_16k_mono, fit_voiceprint_from_clips, LoadedSpeakerBank, VoiceprintEnrollmentSummary,
+    VoiceprintFitStats, VOICEPRINT_ACTIVE_RMS_THRESHOLD, VOICEPRINT_DEFAULT_CG_ITERS,
+    VOICEPRINT_DEFAULT_SHRINK_FRAC, VOICEPRINT_SAMPLE_RATE, VOICEPRINT_SAMPLES_PER_FRAME,
+};
 pub use operations::{Channel, EnrolledVoiceprint, RoutePolicy, RouteReceipt, Voice};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
