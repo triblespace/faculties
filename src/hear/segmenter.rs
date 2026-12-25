@@ -28,6 +28,15 @@ impl Default for VadConfig {
     }
 }
 
+/// Target active-speech RMS (`-24 dBFS`) for far-field room level control
+/// (`Goal 40c2901d`, Knowledge `68f4dee4`).
+#[allow(dead_code)]
+pub(crate) const ROOM_TARGET_RMS: f32 = 0.063;
+/// Maximum linear boost (`+24 dB` = `15.85x`) applied by [`normalize_room_segment_rms`]
+/// so digital silence or quiet room hum is never amplified into speech-level noise.
+#[allow(dead_code)]
+pub(crate) const ROOM_MAX_GAIN_DB: f32 = 24.0;
+
 impl VadConfig {
     /// Override only the silence needed to end a turn; retain all other VAD
     /// and final-tail rules. Transport-specific callers can choose a pause
@@ -36,6 +45,93 @@ impl VadConfig {
         self.hangover_ms = milliseconds;
         self
     }
+
+    /// Far-field room microphone profile (`Goal 40c2901d`, Knowledge `68f4dee4`):
+    /// lowers `abs_floor` from `0.008` (`-42 dBFS`) to `0.0018` (`-55 dBFS`) and
+    /// `ratio` from `3.5` (`+10.9 dB`) to `2.8` (`+8.9 dB`) so distant table
+    /// talkers sitting at `-45..-51 dBFS` open the segmenter cleanly while
+    /// preserving `VadConfig::default()` unchanged for close-mic streams.
+    #[allow(dead_code)]
+    pub(crate) fn room_far_field() -> Self {
+        Self {
+            ratio: 2.8,
+            abs_floor: 0.0018,
+            ..Self::default()
+        }
+    }
+}
+
+/// Soft-limited per-segment level control for far-field room speech
+/// (`Goal 40c2901d`, Knowledge `68f4dee4`).
+///
+/// Estimates active RMS over samples above `0.25 * whole_rms`, boosts quiet
+/// far-field segments toward `target_rms` (clamped at `<= max_gain_db`), and
+/// applies a smooth `0.95 * tanh(x / 0.95)` ceiling only when peaks exceed
+/// `0.95` so close talkers never hard-clip and near-silence stays quiet.
+#[allow(dead_code)]
+pub(crate) fn normalize_room_segment_rms(
+    samples: &[f32],
+    target_rms: f32,
+    max_gain_db: f32,
+) -> Vec<f32> {
+    if samples.is_empty()
+        || !target_rms.is_finite()
+        || target_rms <= 0.0
+        || !max_gain_db.is_finite()
+        || max_gain_db < 0.0
+    {
+        return samples.to_vec();
+    }
+    let mut sq = 0.0f64;
+    let mut finite_n = 0usize;
+    for &s in samples {
+        if s.is_finite() {
+            sq += f64::from(s) * f64::from(s);
+            finite_n += 1;
+        }
+    }
+    if finite_n == 0 {
+        return vec![0.0; samples.len()];
+    }
+    let whole_rms = (sq / (finite_n as f64)).sqrt() as f32;
+    if whole_rms < 1e-5 {
+        return samples.iter().map(|&s| if s.is_finite() { s } else { 0.0 }).collect();
+    }
+    let gate = 0.25 * whole_rms;
+    let mut act_sq = 0.0f64;
+    let mut act_n = 0usize;
+    for &s in samples {
+        if s.is_finite() && s.abs() >= gate {
+            act_sq += f64::from(s) * f64::from(s);
+            act_n += 1;
+        }
+    }
+    let active_rms = if act_n > 0 {
+        (act_sq / (act_n as f64)).sqrt() as f32
+    } else {
+        whole_rms
+    };
+    let max_gain = 10.0f32.powf(max_gain_db / 20.0);
+    let gain = (target_rms / active_rms.max(1e-6)).clamp(1.0 / max_gain, max_gain);
+
+    let peak_after = samples
+        .iter()
+        .filter(|s| s.is_finite())
+        .map(|&s| (s * gain).abs())
+        .fold(0.0f32, f32::max);
+    let soft_limit = peak_after > 0.95;
+
+    samples
+        .iter()
+        .map(|&s| {
+            let x = if s.is_finite() { s * gain } else { 0.0 };
+            if soft_limit {
+                0.95 * (x / 0.95).tanh()
+            } else {
+                x
+            }
+        })
+        .collect()
 }
 
 /// A finished utterance at the segmenter's native rate.
@@ -527,5 +623,53 @@ mod tests {
         // resampler.
         let same = to_hear_rate(&at_model, HEAR_RATE).unwrap();
         assert_eq!(same, at_model);
+    }
+
+    #[test]
+    fn room_far_field_vad_opens_on_minus_48_dbfs_speech_and_normalizes_safely() {
+        let sr = 16_000usize;
+        // 0.6 s of -68 dBFS room floor (amp ~ 0.00056), 0.8 s of -48 dBFS far speech
+        // (amp ~ 0.0056 -> RMS ~ 0.0040), 1.0 s of -68 dBFS room floor.
+        let mut audio = Vec::with_capacity(sr * 24 / 10);
+        for i in 0..(sr * 6 / 10) {
+            let n = if i % 2 == 0 { 0.0004 } else { -0.0004 };
+            audio.push(n);
+        }
+        for i in 0..(sr * 8 / 10) {
+            let tone = 0.0056 * (2.0 * std::f32::consts::PI * 240.0 * (i as f32) / sr as f32).sin();
+            audio.push(tone);
+        }
+        for i in 0..sr {
+            let n = if i % 2 == 0 { 0.0004 } else { -0.0004 };
+            audio.push(n);
+        }
+
+        // Default close-mic VAD (abs_floor = 0.008 ~ -42 dBFS) misses -48 dBFS far speech.
+        let mut def_seg = Segmenter::new(sr, VadConfig::default());
+        let mut def_out = Vec::new();
+        def_seg.push(&audio, &mut |s| def_out.push(s));
+        def_seg.flush(&mut |s| def_out.push(s));
+        assert!(def_out.is_empty(), "default close-mic VAD should stay closed at -48 dBFS");
+
+        // Far-field room VAD opens cleanly on the exact same -48 dBFS speech.
+        let mut room_seg = Segmenter::new(sr, VadConfig::room_far_field());
+        let mut room_out = Vec::new();
+        room_seg.push(&audio, &mut |s| room_out.push(s));
+        room_seg.flush(&mut |s| room_out.push(s));
+        assert_eq!(room_out.len(), 1, "room_far_field VAD must capture -48 dBFS speech");
+
+        // Normalization lifts far-field speech toward ROOM_TARGET_RMS (-24 dBFS) with zero clipping.
+        let norm = normalize_room_segment_rms(&room_out[0].samples, ROOM_TARGET_RMS, ROOM_MAX_GAIN_DB);
+        assert_eq!(norm.len(), room_out[0].samples.len());
+        let peak = norm.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        let rms = (norm.iter().map(|&s| f64::from(s) * f64::from(s)).sum::<f64>()
+            / norm.len() as f64)
+            .sqrt() as f32;
+        assert!(peak <= 0.95 && peak.is_finite(), "peak exceeded ceiling: {peak}");
+        assert!(rms > 0.035 && rms < 0.09, "normalized RMS out of sweet spot: {rms}");
+
+        // Digital silence stays untouched (never boosted into noise).
+        let silent = normalize_room_segment_rms(&vec![0.0; 1600], ROOM_TARGET_RMS, ROOM_MAX_GAIN_DB);
+        assert!(silent.iter().all(|&s| s == 0.0));
     }
 }
