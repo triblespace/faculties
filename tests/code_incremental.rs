@@ -262,6 +262,10 @@ fn bound_text(bound: &Bound) -> String {
             declaration.name.clone().unwrap_or_default(),
             declaration.site.label()
         ),
+        Bound::External(ext) => format!(
+            "external {} {}::{}",
+            ext.kind, ext.crate_name, ext.qualified
+        ),
         Bound::Unresolved(reason) => format!("unresolved: {reason}"),
     }
 }
@@ -1140,7 +1144,7 @@ fn multiple_occurrences_at_one_position_surface_both_answers_and_preserve_refs()
             .iter()
             .filter_map(|a| match &a.bound {
                 Bound::Declaration(d) => Some(d.id),
-                Bound::Unresolved(_) => None,
+                Bound::External(_) | Bound::Unresolved(_) => None,
             })
             .collect();
         assert_eq!(
