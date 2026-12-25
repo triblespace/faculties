@@ -526,9 +526,9 @@ fn read_warning_ledger(
             None
         };
         let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
-        let messages: TribleSet = reader.collection_acquiring(msg_root)?.view()?;
+        let messages = storage::stored_facts_with_residual(&reader, msg_root)?;
         let spawn_facts = match spawn_root {
-            Some(root) => Some(reader.collection_acquiring(root)?.view::<TribleSet>()?),
+            Some(root) => Some(storage::stored_facts_with_residual(&reader, root)?),
             None => None,
         };
         Ok((messages, spawn_facts))

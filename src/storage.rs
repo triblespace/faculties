@@ -60,7 +60,8 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
 use triblespace::core::blob::encodings::succinctarchive::{
-    OrderedUniverse, Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob, UnionArchive,
+    OrderedUniverse, Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchive, SuccinctArchiveBlob,
+    UnionArchive,
 };
 use triblespace::core::blob::encodings::UnknownBlob;
 use triblespace::core::blob::Blob;
@@ -3776,6 +3777,73 @@ mod tests {
     }
 
     #[test]
+    fn stored_facts_with_residual_uses_rank9_and_reads_only_unindexed_residual() {
+        use triblespace::core::repo::BlobStorePut;
+        use triblespace::prelude::{find, pattern};
+
+        let signer = SigningKey::from_bytes(&[0x5A; 32]);
+        let mut store = MemoryRepo::for_host(signer.verifying_key());
+        let source = crate::collection_names::open(
+            &mut store,
+            crate::schemas::wiki::DEFAULT_SCOPE_ID,
+            signer.verifying_key(),
+        )
+        .unwrap();
+        let (_succinct, _rank9) = attach_fact_indexes(&mut store, source).unwrap();
+
+        let tag = id(42);
+        let mut historical_blobs = BTreeSet::new();
+        for idx in 1..=3u8 {
+            let frag = entity! {
+                metadata::tag: &tag,
+                metadata::name: format!("item-{idx}").as_str(),
+            };
+            let data = store.commit(source, &signer, frag).unwrap().data();
+            historical_blobs.insert(data.raw);
+        }
+        let full = pollster::block_on(async {
+            drop(store.ensure(source, &signer).await.unwrap());
+            maintain_downstream(&mut store, source, &signer)
+                .await
+                .unwrap();
+            store.snapshot().unwrap()
+        });
+
+        // Copy all records and ONLY non-historical blobs into `local`: the 3
+        // historical SimpleArchive payload blobs are physically absent, so any
+        // attempt to read them fails hard.
+        let mut local = MemoryRepo::for_host(signer.verifying_key());
+        for blob in full.blobs() {
+            let handle = blob.unwrap().handle;
+            if !historical_blobs.contains(&handle.raw) {
+                local
+                    .put::<UnknownBlob, _>(full.get::<anybytes::Bytes, _>(handle).unwrap())
+                    .unwrap();
+            }
+        }
+        for record in full.records().unwrap() {
+            local.insert(record.unwrap()).unwrap();
+        }
+
+        // 1. Fully maintained Rank9: answers all 3 entities without touching any historical SimpleArchive.
+        let facts_3 = stored_facts_with_residual(&local.snapshot().unwrap(), source).unwrap();
+        let count_3 = find!(e: Id, pattern!(&facts_3, [{ ?e @ metadata::tag: &tag }])).count();
+        assert_eq!(count_3, 3);
+
+        // 2. Commit 1 un-indexed residual foundation (no maintain_downstream)
+        // while the 3 historical SimpleArchive blobs stay physically absent:
+        // reads ONLY the 1 residual blob and answers all 4 entities.
+        let frag4 = entity! {
+            metadata::tag: &tag,
+            metadata::name: "item-4",
+        };
+        local.commit(source, &signer, frag4).unwrap();
+        let facts_4 = stored_facts_with_residual(&local.snapshot().unwrap(), source).unwrap();
+        let count_4 = find!(e: Id, pattern!(&facts_4, [{ ?e @ metadata::tag: &tag }])).count();
+        assert_eq!(count_4, 4);
+    }
+
+    #[test]
     fn the_attached_pair_maintains_a_shard_preserving_rank9_view() {
         let signer = SigningKey::from_bytes(&[7; 32]);
         let mut store = MemoryRepo::for_host(signer.verifying_key());
@@ -4994,9 +5062,43 @@ where
     }
 }
 
+/// Read a collection's complete facts purely read-only (zero pile writes, zero
+/// descriptor registrations) through its stored Rank9 [`FactArchive`], folding
+/// ONLY any un-indexed residual `SimpleArchive` foundation blobs (typically 0
+/// on a maintained host) into one extra in-memory Rank9 shard.
+pub fn stored_facts_with_residual<R>(
+    reader: &R,
+    source: Collection<SimpleArchive>,
+) -> Result<FactArchive>
+where
+    R: StoreRead + Clone,
+{
+    let (facts, unread) = stored_facts_read(reader, source)?;
+    if unread.is_empty() {
+        return Ok(facts);
+    }
+    let mut residual = TribleSet::new();
+    for handle in unread.members() {
+        let chunk = reader
+            .get::<TribleSet, SimpleArchive>(handle)
+            .map_err(|error| {
+                anyhow!(
+                    "read residual foundation {}: {error}",
+                    hex::encode(handle.raw)
+                )
+            })?;
+        residual += chunk;
+    }
+    if residual.is_empty() {
+        return Ok(facts);
+    }
+    let shard: SuccinctArchive<OrderedUniverse> = (&residual).into();
+    Ok(facts.with_segments([shard]))
+}
+
 /// The facts of nothing: one empty shard, as an attached read over an empty
 /// cover answers.
-fn empty_facts() -> Result<FactArchive> {
+pub(crate) fn empty_facts() -> Result<FactArchive> {
     let empty = succinctarchive_union::empty()
         .try_from_blob()
         .map_err(|error| anyhow!("read the empty fact archive: {error:?}"))?;

@@ -829,7 +829,7 @@ fn routes_ready_for_observer(storage: &Storage) -> bool {
     })
 }
 
-fn slot_submitted_in(spawn_facts: &TribleSet, zooid: Id, slot: &str) -> bool {
+fn slot_submitted_in(spawn_facts: &impl TriblePattern, zooid: Id, slot: &str) -> bool {
     let slot_handle = crate::spawn::text_handle(slot);
     exists!(pattern!(spawn_facts, [{ _?occ @
         metadata::tag: KIND_OCCURRENCE,
@@ -847,7 +847,7 @@ fn slot_submitted_in(spawn_facts: &TribleSet, zooid: Id, slot: &str) -> bool {
 /// deadline is edited on the same date.
 fn due_satisfied_in(
     rules_facts: &TribleSet,
-    spawn_facts: &TribleSet,
+    spawn_facts: &impl TriblePattern,
     anchor: Id,
     zooid: Id,
     slot: &str,
@@ -878,7 +878,7 @@ pub fn list(storage: &Storage, now: Epoch) -> Result<Vec<ScheduleStatus>> {
     let (schedules, rules_facts, spawn_facts) = storage.with_authored(|writer, runtime| {
         let node = writer.key().id();
         let Some(place) = node.place() else {
-            return Ok((vec![], TribleSet::new(), TribleSet::new()));
+            return Ok((vec![], TribleSet::new(), crate::storage::empty_facts()?));
         };
         let host: HostKey = place.to_inline();
         let rules_root = storage.open_collection_read_as(writer.store(), RULES, &node, runtime)?;
@@ -891,8 +891,8 @@ pub fn list(storage: &Storage, now: Epoch) -> Result<Vec<ScheduleStatus>> {
         let facts: TribleSet = reader.collection_acquiring(rules_root)?.view()?;
         let active = active_schedules(&facts, &reader, host)?;
         let spawn_facts = match spawn_root {
-            Some(root) => reader.collection_acquiring(root)?.view::<TribleSet>()?,
-            None => TribleSet::new(),
+            Some(root) => crate::storage::stored_facts_with_residual(&reader, root)?,
+            None => crate::storage::empty_facts()?,
         };
         Ok((active, facts, spawn_facts))
     })?;
@@ -975,7 +975,7 @@ fn find_conclusion(facts: &TribleSet, anchor: Id, slot: &str, observation: Id) -
 }
 
 fn can_place_on_host(
-    spawn_facts: &TribleSet,
+    spawn_facts: &impl TriblePattern,
     reader: &impl BlobStoreGet,
     zooid: Id,
     host: HostKey,
@@ -1070,7 +1070,7 @@ impl Observer {
                     self.watched_at = Some(now_ns);
                     return Ok(None);
                 }
-                spawn_snapshot = Some((cur_spawn, selected_spawn.view::<TribleSet>()?));
+                spawn_snapshot = Some((cur_spawn, crate::storage::stored_facts_with_residual(&reader, spawn_root)?));
             }
             let rules_facts: TribleSet = selected_rules.view()?;
             let env_selected = environment_reading(&rules_facts)?.is_some_and(|env_id| {
@@ -1095,7 +1095,7 @@ impl Observer {
                     let selected_spawn = reader.collection_acquiring(spawn_root)?;
                     (
                         selected_spawn.cover().clone(),
-                        selected_spawn.view::<TribleSet>()?,
+                        crate::storage::stored_facts_with_residual(&reader, spawn_root)?,
                     )
                 }
             };
@@ -1187,7 +1187,7 @@ impl Observer {
                 ) {
                     return Ok(false);
                 }
-                let cur_spawn: TribleSet = reader.collection_acquiring(spawn_root)?.view()?;
+                let cur_spawn = crate::storage::stored_facts_with_residual(&reader, spawn_root)?;
                 if due_satisfied_in(&cur_rules, &cur_spawn, cfg.anchor, cfg.zooid, &due.slot) {
                     return Ok(false);
                 }
