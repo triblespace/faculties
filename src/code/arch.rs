@@ -122,6 +122,10 @@ impl ArchRule {
 pub struct ArchRequest {
     pub filter: Filter,
     pub rules: Vec<ArchRule>,
+    /// When `true`, emit a self-contained Lean 4 certificate module importing
+    /// `CodeArchCert` (`Files bf0099b8`) with the exact snapshot facts, rules,
+    /// and per-violation `evalExplanation ... = .accepted` + `DisallowedReaches` proofs.
+    pub lean_certificate: bool,
 }
 
 /// One direct violation where a disallowed unit references a restricted external item.
@@ -174,6 +178,9 @@ pub struct ArchReport {
     pub rustc_covered_units: usize,
     pub uncovered_rust_units: Vec<String>,
     pub rules: Vec<ArchRuleReport>,
+    /// Optional Lean 4 certificate module (`import CodeArchCert`) emitted when
+    /// `ArchRequest::lean_certificate` is `true`.
+    pub lean_certificate: Option<String>,
     pub notes: Vec<String>,
 }
 
@@ -248,7 +255,10 @@ fn parse_arch_rules() -> (TribleSet, Vec<Id>) {
         ("direct_violation_occ", attrs::direct_violation_occ.id()),
         ("direct_violation_pl", attrs::direct_violation_pl.id()),
         ("calls_pl", attrs::calls_pl.id()),
-        ("disallowed_reaches_rule", attrs::disallowed_reaches_rule.id()),
+        (
+            "disallowed_reaches_rule",
+            attrs::disallowed_reaches_rule.id(),
+        ),
     ];
     for var_name in ["u", "rule", "occ", "pl", "target", "caller", "callee"] {
         aliases.push((var_name, *ufoid()));
@@ -333,6 +343,7 @@ fn parse_arch_rules() -> (TribleSet, Vec<Id>) {
 #[derive(Clone, Debug)]
 struct PlacementInfo {
     id: Id,
+    unit: Id,
     path: String,
     span: (u64, u64, u64, u64),
     name: String,
@@ -384,7 +395,7 @@ fn shortest_call_witness(
     direct_holders: &BTreeSet<Id>,
     disallowed_reachable: &BTreeSet<Id>,
     pl_info: &HashMap<Id, PlacementInfo>,
-) -> Option<(Vec<String>, Id)> {
+) -> Option<(Vec<String>, Vec<Id>, Id)> {
     let mut queue: VecDeque<Id> = VecDeque::new();
     let mut parent: HashMap<Id, Id> = HashMap::new();
     queue.push_back(start);
@@ -436,7 +447,445 @@ fn shortest_call_witness(
             None => format!("{:x}", id)[..8].to_owned(),
         })
         .collect();
-    Some((labels, target))
+    let mut full_path = Vec::with_capacity(chain_ids.len() + 1);
+    full_path.push(start);
+    full_path.extend_from_slice(&chain_ids);
+    Some((labels, full_path, target))
+}
+
+fn lean_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn lean_string_list(items: &[String]) -> String {
+    let inner: Vec<String> = items.iter().map(|s| lean_string(s)).collect();
+    format!("[{}]", inner.join(", "))
+}
+
+struct LeanRuleWitness {
+    /// Direct violation witnesses: `(enclosing_pl_id, occ_id, sort_key_label)`.
+    direct: Vec<(Option<Id>, Id, String)>,
+    /// Transitive violation witnesses: `(full_pl_path, terminal_occ_id, sort_key_label)`.
+    transitive: Vec<(Vec<Id>, Id, String)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_lean_certificate(
+    scan: &ScanSummary,
+    facts: &FactArchive,
+    texts: &mut Texts<'_>,
+    rust_unit_paths: &BTreeMap<Id, String>,
+    covered_set: &BTreeSet<Id>,
+    pl_info: &HashMap<Id, PlacementInfo>,
+    occ_spans: &HashMap<Id, (Id, (u64, u64, u64, u64))>,
+    occ_enclosing: &HashMap<Id, Id>,
+    local_edges: &[(Id, Id)],
+    ext_by_occ: &HashMap<Id, Vec<ExternalBindingInfo>>,
+    rules: &[ArchRule],
+    witnesses: &[LeanRuleWitness],
+) -> String {
+    use std::fmt::Write as _;
+
+    // 1. Deterministic dense Nat IDs for all Rust units (preserving exact coverage counts).
+    let mut unit_rows: Vec<(String, Id, bool)> = rust_unit_paths
+        .iter()
+        .map(|(&u, p)| (p.clone(), u, covered_set.contains(&u)))
+        .collect();
+    unit_rows.sort();
+    let unit_nat: HashMap<Id, usize> = unit_rows
+        .iter()
+        .enumerate()
+        .map(|(i, (_, u, _))| (*u, i))
+        .collect();
+
+    // 2. Collect participating placements (enclosing any compiler-bound occ, or target of a local bind).
+    let mut used_pls: BTreeSet<Id> = BTreeSet::new();
+    for &pl in occ_enclosing.values() {
+        used_pls.insert(pl);
+    }
+    for &(_, target_pl) in local_edges {
+        used_pls.insert(target_pl);
+    }
+    for w in witnesses {
+        for &(enclosing, _, _) in &w.direct {
+            if let Some(pl) = enclosing {
+                used_pls.insert(pl);
+            }
+        }
+        for (chain, _, _) in &w.transitive {
+            for &pl in chain {
+                used_pls.insert(pl);
+            }
+        }
+    }
+
+    let mut pl_rows: Vec<(usize, (u64, u64, u64, u64), String, String, Id)> = Vec::new();
+    for pl in used_pls {
+        if let Some(info) = pl_info.get(&pl) {
+            if let Some(&uid) = unit_nat.get(&info.unit) {
+                pl_rows.push((uid, info.span, info.name.clone(), info.kind.clone(), pl));
+            }
+        }
+    }
+    pl_rows.sort();
+    let pl_nat: HashMap<Id, usize> = pl_rows
+        .iter()
+        .enumerate()
+        .map(|(i, (_, _, _, _, pl))| (*pl, i))
+        .collect();
+
+    // 3. Collect all compiler-bound occurrences (`local_edges` U `ext_by_occ` U witnesses).
+    let mut used_occs: BTreeSet<Id> = BTreeSet::new();
+    for &(occ, _) in local_edges {
+        used_occs.insert(occ);
+    }
+    for &occ in ext_by_occ.keys() {
+        used_occs.insert(occ);
+    }
+    for w in witnesses {
+        for &(_, occ, _) in &w.direct {
+            used_occs.insert(occ);
+        }
+        for (_, occ, _) in &w.transitive {
+            used_occs.insert(*occ);
+        }
+    }
+
+    let mut occ_rows: Vec<(
+        usize,
+        (u64, u64, u64, u64),
+        Id,
+        Option<usize>,
+        String,
+        String,
+    )> = Vec::new();
+    for occ in used_occs {
+        let Some(&(unit_id, span)) = occ_spans.get(&occ) else {
+            continue;
+        };
+        let Some(&uid) = unit_nat.get(&unit_id) else {
+            continue;
+        };
+        let enc = occ_enclosing
+            .get(&occ)
+            .and_then(|pl| pl_nat.get(pl).copied());
+        let (role, spelling) = if let Some(first_ext) = ext_by_occ.get(&occ).and_then(|v| v.first())
+        {
+            (first_ext.role.clone(), first_ext.spelling.clone())
+        } else {
+            let role = find!(
+                r_h: TextHandle,
+                pattern!(facts, [{ occ @ code_attrs::role: ?r_h }])
+            )
+            .next()
+            .and_then(|h| texts.get(h).ok())
+            .unwrap_or_else(|| "path".to_owned());
+            let spelling = find!(
+                s_h: TextHandle,
+                pattern!(facts, [{ occ @ code_attrs::mentions: ?s_h }])
+            )
+            .next()
+            .and_then(|h| texts.get(h).ok())
+            .unwrap_or_default();
+            (role, spelling)
+        };
+        occ_rows.push((uid, span, occ, enc, role, spelling));
+    }
+    occ_rows.sort();
+    let occ_nat: HashMap<Id, usize> = occ_rows
+        .iter()
+        .enumerate()
+        .map(|(i, (_, _, occ, _, _, _))| (*occ, i))
+        .collect();
+    let occ_enc_nat: HashMap<usize, usize> = occ_rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (_, _, _, enc, _, _))| enc.map(|p| (i, p)))
+        .collect();
+
+    // 4. Deterministic sorted localBinds and extBinds.
+    let mut local_bind_rows: Vec<(usize, usize)> = local_edges
+        .iter()
+        .filter_map(|&(occ, target_pl)| Some((*occ_nat.get(&occ)?, *pl_nat.get(&target_pl)?)))
+        .collect();
+    local_bind_rows.sort();
+    local_bind_rows.dedup();
+
+    let mut ext_bind_rows: Vec<(usize, String, String, String)> = Vec::new();
+    for (&occ, infos) in ext_by_occ {
+        let Some(&oid) = occ_nat.get(&occ) else {
+            continue;
+        };
+        for info in infos {
+            ext_bind_rows.push((
+                oid,
+                info.crate_name.clone(),
+                info.qualified.clone(),
+                info.target_kind.clone(),
+            ));
+        }
+    }
+    ext_bind_rows.sort();
+    ext_bind_rows.dedup();
+
+    let covered_count = unit_rows.iter().filter(|(_, _, c)| *c).count();
+    let mut out = String::new();
+    let _ = writeln!(out, "import CodeArchCert");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "/-!");
+    let _ = writeln!(
+        out,
+        "Auto-generated Lean 4 architecture violation certificate for `{}`.",
+        scan.label()
+    );
+    let _ = writeln!(
+        out,
+        "Coverage: {}/{} Rust units compiler-covered ({RESOLVER_RUSTC_V1_NAME}).",
+        covered_count,
+        unit_rows.len()
+    );
+    let _ = writeln!(
+        out,
+        "Epistemic boundary: proves positive violations under these exact named snapshot facts only;"
+    );
+    let _ = writeln!(
+        out,
+        "never establishes completeness of rustc extraction or absence of violations in uncovered/cfg-disabled units."
+    );
+    let _ = writeln!(out, "-/");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "namespace ArchExport");
+    let _ = writeln!(out, "open CodeArchCert");
+    let _ = writeln!(out);
+
+    let _ = writeln!(out, "def snapshot : ArchFacts where");
+    let _ = writeln!(out, "  units := [");
+    for (idx, (path, _, covered)) in unit_rows.iter().enumerate() {
+        let comma = if idx + 1 < unit_rows.len() { "," } else { "" };
+        let _ = writeln!(
+            out,
+            "    ⟨{}, {}, {}⟩{}",
+            idx,
+            lean_string(path),
+            covered,
+            comma
+        );
+    }
+    let _ = writeln!(out, "  ]");
+    let _ = writeln!(out, "  placements := [");
+    for (idx, (uid, _, name, kind, _)) in pl_rows.iter().enumerate() {
+        let comma = if idx + 1 < pl_rows.len() { "," } else { "" };
+        let _ = writeln!(
+            out,
+            "    ⟨{}, {}, {}, {}⟩{}",
+            idx,
+            uid,
+            lean_string(name),
+            lean_string(kind),
+            comma
+        );
+    }
+    let _ = writeln!(out, "  ]");
+    let _ = writeln!(out, "  occs := [");
+    for (idx, (uid, _, _, enc, role, spelling)) in occ_rows.iter().enumerate() {
+        let comma = if idx + 1 < occ_rows.len() { "," } else { "" };
+        let enc_str = match enc {
+            Some(p) => format!("some {p}"),
+            None => "none".to_owned(),
+        };
+        let _ = writeln!(
+            out,
+            "    ⟨{}, {}, {}, {}, {}⟩{}",
+            idx,
+            uid,
+            enc_str,
+            lean_string(role),
+            lean_string(spelling),
+            comma
+        );
+    }
+    let _ = writeln!(out, "  ]");
+    let _ = writeln!(out, "  localBinds := [");
+    for (idx, (oid, target_pl)) in local_bind_rows.iter().enumerate() {
+        let comma = if idx + 1 < local_bind_rows.len() {
+            ","
+        } else {
+            ""
+        };
+        let _ = writeln!(out, "    ⟨{}, {}⟩{}", oid, target_pl, comma);
+    }
+    let _ = writeln!(out, "  ]");
+    let _ = writeln!(out, "  extBinds := [");
+    for (idx, (oid, crate_name, qualified, target_kind)) in ext_bind_rows.iter().enumerate() {
+        let comma = if idx + 1 < ext_bind_rows.len() {
+            ","
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "    ⟨{}, {}, {}, {}⟩{}",
+            oid,
+            lean_string(crate_name),
+            lean_string(qualified),
+            lean_string(target_kind),
+            comma
+        );
+    }
+    let _ = writeln!(out, "  ]");
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "theorem snapshot_coherent : SnapshotCoherent snapshot :=\n  snapshotCoherent_of_bool (by decide)"
+    );
+
+    let mut audited: Vec<String> = vec!["snapshot_coherent".to_owned()];
+
+    for (r_idx, (rule, witness)) in rules.iter().zip(witnesses).enumerate() {
+        let _ = writeln!(out);
+        let sym_str = match rule.symbol_prefix.as_deref() {
+            Some(p) if !p.is_empty() => format!("some {}", lean_string(p)),
+            _ => "none".to_owned(),
+        };
+        let _ = writeln!(out, "-- Rule {r_idx}: {}", rule.label());
+        let _ = writeln!(
+            out,
+            "def rule_{r_idx} : ArchRule :=\n  {{ crateName := {}, symbolPrefix := {}, allow := {}, roles := {} }}",
+            lean_string(&rule.crate_name),
+            sym_str,
+            lean_string_list(&rule.allow),
+            lean_string_list(&rule.roles),
+        );
+
+        let mut dir_dedup: Vec<(Option<usize>, usize, String)> = witness
+            .direct
+            .iter()
+            .filter_map(|(pl_opt, occ, label)| {
+                let oid = *occ_nat.get(occ)?;
+                let p_opt = pl_opt.and_then(|pl| pl_nat.get(&pl).copied());
+                Some((p_opt, oid, label.clone()))
+            })
+            .collect();
+        dir_dedup.sort_by(|a, b| (&a.2, a.0, a.1).cmp(&(&b.2, b.0, b.1)));
+        dir_dedup.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+
+        for (d_idx, (pl_opt, oid, label)) in dir_dedup.iter().enumerate() {
+            let _ = writeln!(out, "-- direct violation {d_idx}: {label}");
+            if let Some(pid) = pl_opt {
+                let cname = format!("cert_r{r_idx}_d{d_idx}");
+                let aname = format!("{cname}_accepted");
+                let rname = format!("{cname}_reaches");
+                let _ = writeln!(out, "def {cname} : ArchCert := .direct {pid} {oid}");
+                let _ = writeln!(
+                    out,
+                    "theorem {aname} :\n    evalExplanation snapshot rule_{r_idx} ⟨[{pid}], {oid}⟩ = .accepted {cname} := by decide"
+                );
+                let _ = writeln!(
+                    out,
+                    "theorem {rname} :\n    DisallowedReaches snapshot rule_{r_idx} {pid} :=\n  (evalExplanation_accepted_sound {aname}).1"
+                );
+                audited.push(rname);
+            } else {
+                let oname = format!("cert_r{r_idx}_d{d_idx}_direct_occ");
+                let _ = writeln!(
+                    out,
+                    "theorem {oname} : DirectViolationOcc snapshot rule_{r_idx} {oid} := by\n  have hu : occUnitDisallowedB snapshot rule_{r_idx} {oid} = true := by decide\n  have hm : occMatchesRuleB snapshot rule_{r_idx} {oid} = true := by decide\n  rcases occUnitDisallowedB_iff.mp hu with ⟨uid, hiu, hdis⟩\n  exact ⟨uid, hiu, hdis, occMatchesRuleB_iff.mp hm⟩"
+                );
+                audited.push(oname);
+            }
+        }
+
+        let mut trans_dedup: Vec<(Vec<usize>, usize, String)> = witness
+            .transitive
+            .iter()
+            .filter_map(|(chain, term_occ, label)| {
+                let oid = *occ_nat.get(term_occ)?;
+                let mut pids = Vec::with_capacity(chain.len());
+                for pl in chain {
+                    pids.push(*pl_nat.get(pl)?);
+                }
+                if pids.len() < 2 {
+                    return None;
+                }
+                Some((pids, oid, label.clone()))
+            })
+            .collect();
+        trans_dedup.sort_by(|a, b| (&a.2, &a.0, a.1).cmp(&(&b.2, &b.0, b.1)));
+        trans_dedup.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+
+        for (t_idx, (pids, term_oid, label)) in trans_dedup.iter().enumerate() {
+            // Reconstruct the exact ArchCert that CodeArchCert.translateExplanation produces.
+            let mut cert_expr = format!(".direct {} {}", pids[pids.len() - 1], term_oid);
+            let mut hops_ok = true;
+            for pair in pids.windows(2).rev() {
+                let caller = pair[0];
+                let callee = pair[1];
+                let call_occ = local_bind_rows
+                    .iter()
+                    .find(|&&(o, target)| target == callee && occ_enc_nat.get(&o) == Some(&caller))
+                    .map(|&(o, _)| o);
+                if let Some(co) = call_occ {
+                    cert_expr = format!(".step {caller} {co} ({cert_expr})");
+                } else {
+                    hops_ok = false;
+                    break;
+                }
+            }
+            if !hops_ok {
+                continue;
+            }
+            let path_str = pids
+                .iter()
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let start_pid = pids[0];
+            let cname = format!("cert_r{r_idx}_t{t_idx}");
+            let aname = format!("{cname}_accepted");
+            let rname = format!("{cname}_reaches");
+            let iname = format!("{cname}_no_allowed");
+            let _ = writeln!(out, "-- transitive violation {t_idx}: {label}");
+            let _ = writeln!(out, "def {cname} : ArchCert := {cert_expr}");
+            let _ = writeln!(
+                out,
+                "theorem {aname} :\n    evalExplanation snapshot rule_{r_idx} ⟨[{path_str}], {term_oid}⟩ = .accepted {cname} := by decide"
+            );
+            let _ = writeln!(
+                out,
+                "theorem {rname} :\n    DisallowedReaches snapshot rule_{r_idx} {start_pid} :=\n  (evalExplanation_accepted_sound {aname}).1"
+            );
+            let _ = writeln!(
+                out,
+                "theorem {iname} :\n    ∀ pid ∈ {cname}.nodes, PlDisallowed snapshot rule_{r_idx} pid :=\n  no_allowed_unit_on_cert_path (by decide)"
+            );
+            audited.push(rname);
+            audited.push(iname);
+        }
+    }
+
+    let _ = writeln!(out);
+    for thm in &audited {
+        let _ = writeln!(out, "#print axioms {thm}");
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "end ArchExport");
+    out
 }
 
 impl Code {
@@ -538,6 +987,7 @@ impl Code {
                 .unwrap_or_else(|| "item".to_owned());
                 let info = PlacementInfo {
                     id: pl,
+                    unit,
                     path: path.clone(),
                     span,
                     name,
@@ -561,6 +1011,7 @@ impl Code {
 
         // Project scan-scoped compiler bindings (local calls + external crate refs).
         let mut occ_spans: HashMap<Id, (Id, (u64, u64, u64, u64))> = HashMap::new();
+        let mut occ_enclosing: HashMap<Id, Id> = HashMap::new();
         let occ_rows: Vec<(Id, Id, SpanValue)> = find!(
             (occ: Id, unit: Id, span: SpanValue),
             pattern!(&facts, [
@@ -587,12 +1038,14 @@ impl Code {
             insert_edge(&mut env_facts, occ, attrs::occ_unit.id(), unit);
             if let Some(pls) = unit_placements.get(&unit) {
                 if let Some(enclosing) = innermost_enclosing(pls, span) {
+                    occ_enclosing.entry(occ).or_insert(enclosing.id);
                     insert_edge(&mut env_facts, enclosing.id, attrs::encloses_occ.id(), occ);
                 }
             }
         }
 
         // Local compiler bindings (`occ -> target_occ`, excluding self-definition loops).
+        let mut local_edges: Vec<(Id, Id)> = Vec::new();
         let local_bindings: Vec<(Id, Id, Id, SpanValue)> = find!(
             (occ: Id, target: Id, t_unit: Id, t_span: SpanValue),
             pattern!(&facts, [
@@ -622,6 +1075,7 @@ impl Code {
             insert_edge(&mut env_facts, occ, attrs::occ_binds_local.id(), target);
             if let Some(pls) = unit_placements.get(&t_unit) {
                 if let Some(defining) = innermost_enclosing(pls, t_span) {
+                    local_edges.push((occ, defining.id));
                     insert_edge(&mut env_facts, defining.id, attrs::defines_occ.id(), target);
                 }
             }
@@ -747,6 +1201,7 @@ impl Code {
 
         // Extract per-rule direct and transitive violations.
         let mut rule_reports = Vec::with_capacity(request.rules.len());
+        let mut lean_witnesses = Vec::with_capacity(request.rules.len());
         for (idx, (rule, &rule_id)) in request.rules.iter().zip(&rule_ids).enumerate() {
             let direct_occs: BTreeSet<Id> = find!(
                 occ: Id,
@@ -765,7 +1220,8 @@ impl Code {
             .collect();
 
             let mut direct: Vec<DirectViolation> = Vec::new();
-            let mut pl_first_direct: HashMap<Id, (String, String)> = HashMap::new();
+            let mut direct_lean: Vec<(Option<Id>, Id, String)> = Vec::new();
+            let mut pl_first_direct: HashMap<Id, (String, String, Id)> = HashMap::new();
 
             for occ in direct_occs {
                 let Some(infos) = ext_by_occ.get(&occ) else {
@@ -781,22 +1237,32 @@ impl Code {
                     let enclosing = unit_placements
                         .get(&info.unit)
                         .and_then(|pls| innermost_enclosing(pls, info.span));
-                    let (enclosing_item, enclosing_kind) = match enclosing {
+                    let (enclosing_id, enclosing_item, enclosing_kind) = match enclosing {
                         Some(p) => {
                             let site_label = format!("{}:{}:{}", info.path, info.span.0, info.span.1);
                             pl_first_direct
                                 .entry(p.id)
                                 .and_modify(|cur| {
-                                    let cand = (site_label.clone(), info.qualified.clone());
+                                    let cand = (site_label.clone(), info.qualified.clone(), occ);
                                     if cand < *cur {
                                         *cur = cand;
                                     }
                                 })
-                                .or_insert((site_label, info.qualified.clone()));
-                            (p.name.clone(), p.kind.clone())
+                                .or_insert((site_label, info.qualified.clone(), occ));
+                            (Some(p.id), p.name.clone(), p.kind.clone())
                         }
-                        None => ("<file-level>".to_owned(), "unit".to_owned()),
+                        None => (None, "<file-level>".to_owned(), "unit".to_owned()),
                     };
+                    if request.lean_certificate {
+                        direct_lean.push((
+                            enclosing_id,
+                            occ,
+                            format!(
+                                "{}:{}:{} {} -> {}",
+                                info.path, info.span.0, info.span.1, enclosing_item, info.qualified
+                            ),
+                        ));
+                    }
                     direct.push(DirectViolation {
                         path: info.path.clone(),
                         line: info.span.0,
@@ -815,6 +1281,7 @@ impl Code {
             direct.dedup();
 
             let mut transitive: Vec<TransitiveViolation> = Vec::new();
+            let mut transitive_lean: Vec<(Vec<Id>, Id, String)> = Vec::new();
             if rule.transitive {
                 for &pl in &reachable_pls {
                     if direct_pls.contains(&pl) {
@@ -823,17 +1290,34 @@ impl Code {
                     let Some(info) = pl_info.get(&pl) else {
                         continue;
                     };
-                    if let Some((witness, terminal_pl)) = shortest_call_witness(
+                    if let Some((witness, full_path, terminal_pl)) = shortest_call_witness(
                         pl,
                         &call_adj,
                         &direct_pls,
                         &reachable_pls,
                         &pl_info,
                     ) {
-                        let (terminal_site, terminal_qualified) = pl_first_direct
+                        let (terminal_site, terminal_qualified, terminal_occ) = pl_first_direct
                             .get(&terminal_pl)
                             .cloned()
-                            .unwrap_or_else(|| ("?".to_owned(), rule.crate_name.clone()));
+                            .map(|(s, q, o)| (s, q, Some(o)))
+                            .unwrap_or_else(|| ("?".to_owned(), rule.crate_name.clone(), None));
+                        if request.lean_certificate {
+                            if let Some(term_occ) = terminal_occ {
+                                transitive_lean.push((
+                                    full_path,
+                                    term_occ,
+                                    format!(
+                                        "{}:{} {} via {} -> {}",
+                                        info.path,
+                                        info.span.0,
+                                        info.name,
+                                        witness.join(" -> "),
+                                        terminal_qualified
+                                    ),
+                                ));
+                            }
+                        }
                         transitive.push(TransitiveViolation {
                             path: info.path.clone(),
                             line: info.span.0,
@@ -849,6 +1333,10 @@ impl Code {
                 transitive.dedup();
             }
 
+            lean_witnesses.push(LeanRuleWitness {
+                direct: direct_lean,
+                transitive: transitive_lean,
+            });
             rule_reports.push(ArchRuleReport {
                 rule: rule.clone(),
                 allowed_uses: allowed_counts[idx],
@@ -856,6 +1344,25 @@ impl Code {
                 transitive,
             });
         }
+
+        let lean_certificate = if request.lean_certificate {
+            Some(build_lean_certificate(
+                &scan,
+                &facts,
+                &mut texts,
+                &rust_unit_paths,
+                &covered_set,
+                &pl_info,
+                &occ_spans,
+                &occ_enclosing,
+                &local_edges,
+                &ext_by_occ,
+                &request.rules,
+                &lean_witnesses,
+            ))
+        } else {
+            None
+        };
 
         Ok(ArchReport {
             scan,
@@ -866,6 +1373,7 @@ impl Code {
             rustc_covered_units,
             uncovered_rust_units,
             rules: rule_reports,
+            lean_certificate,
             notes,
         })
         })
@@ -953,6 +1461,11 @@ pub fn render_arch(report: &ArchReport, out: &mut Out<'_>) -> Result<()> {
             }
         }
     }
+    if let Some(cert) = &report.lean_certificate {
+        out.line("")?;
+        out.line("lean certificate (import CodeArchCert):")?;
+        out.line(cert.trim_end())?;
+    }
     Ok(())
 }
 
@@ -986,7 +1499,10 @@ mod tests {
             Some("axum::serve")
         ));
         assert!(!symbol_matches("axum::server", Some("axum::serve")));
-        assert!(!symbol_matches("axum::http::StatusCode", Some("axum::serve")));
+        assert!(!symbol_matches(
+            "axum::http::StatusCode",
+            Some("axum::serve")
+        ));
     }
 
     #[test]

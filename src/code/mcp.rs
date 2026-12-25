@@ -12,11 +12,11 @@ use anybytes::Bytes;
 use anyhow::{bail, Result};
 use serde::Deserialize;
 
+use super::arch::{render_arch, ArchRequest, ArchRule};
 use super::index::Tier;
 use super::operations::{Code as Operations, Filter, IngestOptions, Revision};
 use super::render;
 use super::share::{LineRange, ShareRequest};
-use super::arch::{render_arch, ArchRequest, ArchRule};
 use super::upward::{render_structure, StructureRequest};
 use crate::mcp::{decode_arguments, invalid_arguments, Faculty, Tool};
 use crate::out::Out;
@@ -122,8 +122,8 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "code_arch",
-        description: "Check compiler-backed architecture boundary rules over ONE catalogued revision via stratified positive Avalanche rules: e.g. only importer modules may use `serde_json`, or only MCP modules may use `axum`. Uses rustc-v1 canonical external crate identities (immune to `--extern` / `use ... as ...` renames, `pub use` re-exports, and same-named local modules), separates direct uses from transitive calls through disallowed code (stopping at allowed boundary modules), refuses scans with no rustc-v1 mark, and reports uncovered Rust units explicitly as unknown.",
-        input_schema: r#"{"type":"object","properties":{"rules":{"type":"array","minItems":1,"items":{"type":"object","properties":{"crate":{"type":"string","minLength":1,"description":"Canonical external crate name (e.g. serde_json, axum)."},"symbol_prefix":{"type":"string","description":"Optional qualified symbol prefix inside the crate (e.g. axum::serve)."},"allow":{"type":"array","items":{"type":"string"},"description":"Repo-relative file or directory prefixes permitted to use this crate; empty forbids everywhere."},"roles":{"type":"array","items":{"type":"string"},"description":"Optional occurrence role filter (e.g. call, method, type, import); empty matches all roles."},"transitive":{"type":"boolean","default":true,"description":"Also trace transitive calls through disallowed items (stopping at allowed boundary modules)."}},"required":["crate"],"additionalProperties":false}},"repo":{"type":"string"},"at":{"type":"string","description":"Single revision to inspect: <repo>@<commit prefix>, worktree, a bare commit prefix, or [<repo>@]ref:<name>."}},"required":["rules"],"additionalProperties":false}"#,
+        description: "Check compiler-backed architecture boundary rules over ONE catalogued revision via stratified positive Avalanche rules: e.g. only importer modules may use `serde_json`, or only MCP modules may use `axum`. Uses rustc-v1 canonical external crate identities (immune to `--extern` / `use ... as ...` renames, `pub use` re-exports, and same-named local modules), separates direct uses from transitive calls through disallowed code (stopping at allowed boundary modules), refuses scans with no rustc-v1 mark, reports uncovered Rust units explicitly as unknown, and optionally emits a Lean 4 certificate module (`lean_certificate: true`) checkable by `CodeArchCert.lean`.",
+        input_schema: r#"{"type":"object","properties":{"rules":{"type":"array","minItems":1,"items":{"type":"object","properties":{"crate":{"type":"string","minLength":1,"description":"Canonical external crate name (e.g. serde_json, axum)."},"symbol_prefix":{"type":"string","description":"Optional qualified symbol prefix inside the crate (e.g. axum::serve)."},"allow":{"type":"array","items":{"type":"string"},"description":"Repo-relative file or directory prefixes permitted to use this crate; empty forbids everywhere."},"roles":{"type":"array","items":{"type":"string"},"description":"Optional occurrence role filter (e.g. call, method, type, import); empty matches all roles."},"transitive":{"type":"boolean","default":true,"description":"Also trace transitive calls through disallowed items (stopping at allowed boundary modules)."}},"required":["crate"],"additionalProperties":false}},"lean_certificate":{"type":"boolean","default":false,"description":"Emit a Lean 4 certificate module (`import CodeArchCert`) encoding the exact snapshot facts, rules, and per-violation proofs."},"repo":{"type":"string"},"at":{"type":"string","description":"Single revision to inspect: <repo>@<commit prefix>, worktree, a bare commit prefix, or [<repo>@]ref:<name>."}},"required":["rules"],"additionalProperties":false}"#,
     },
 ];
 
@@ -320,6 +320,8 @@ struct ArchRuleArg {
 #[serde(deny_unknown_fields)]
 struct Arch {
     rules: Vec<ArchRuleArg>,
+    #[serde(default)]
+    lean_certificate: bool,
     repo: Option<String>,
     at: Option<String>,
 }
@@ -590,6 +592,7 @@ impl Faculty for Code {
                 let report = self.operations.arch(&ArchRequest {
                     filter: filter(None, request.repo, request.at),
                     rules,
+                    lean_certificate: request.lean_certificate,
                 })?;
                 render_arch(&report, out)
             }

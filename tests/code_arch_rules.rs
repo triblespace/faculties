@@ -37,7 +37,10 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
         args,
         String::from_utf8_lossy(&out.stderr)
     );
-    String::from_utf8(out.stdout).expect("utf8").trim().to_owned()
+    String::from_utf8(out.stdout)
+        .expect("utf8")
+        .trim()
+        .to_owned()
 }
 
 fn unit_id(repo_name: &str, rel_path: &str, bytes: &[u8]) -> Id {
@@ -120,6 +123,7 @@ fn arch_rules_refuse_without_rustc_v1_and_enforce_direct_transitive_and_coverage
                 roles: vec![],
                 transitive: true,
             }],
+            lean_certificate: false,
         })
         .expect_err("must refuse without rustc-v1 coverage");
     assert!(
@@ -130,7 +134,11 @@ fn arch_rules_refuse_without_rustc_v1_and_enforce_direct_transitive_and_coverage
     // 2. Obtain exact scan ID and unit IDs, then record compiler-backed facts
     //    (attesting 5/6 Rust units, deliberately leaving src/dead_cfg.rs uncovered).
     let probe_sel = Selection::parse("src/helper.rs:1:8").expect("parse select");
-    let scan = code.definition(&probe_sel, &filter).expect("probe def").scan.id;
+    let scan = code
+        .definition(&probe_sel, &filter)
+        .expect("probe def")
+        .scan
+        .id;
 
     let u_imp = unit_id("demo", "src/importer/json.rs", imp_src.as_bytes());
     let u_mcp = unit_id("demo", "src/mcp/http.rs", mcp_src.as_bytes());
@@ -331,7 +339,7 @@ fn arch_rules_refuse_without_rustc_v1_and_enforce_direct_transitive_and_coverage
         other => panic!("expected Bound::External, got {other:?}"),
     }
 
-    // 4. Evaluate 3 architecture rules at once via `Code::arch`.
+    // 4. Evaluate 3 architecture rules at once via `Code::arch` (with Lean certificate export).
     let report = code
         .arch(&ArchRequest {
             filter: filter.clone(),
@@ -358,8 +366,33 @@ fn arch_rules_refuse_without_rustc_v1_and_enforce_direct_transitive_and_coverage
                     transitive: true,
                 },
             ],
+            lean_certificate: true,
         })
         .expect("arch check");
+
+    let cert = report
+        .lean_certificate
+        .as_deref()
+        .expect("lean certificate emitted");
+    assert!(cert.contains("import CodeArchCert"), "{cert}");
+    assert!(cert.contains("def snapshot : ArchFacts where"), "{cert}");
+    assert!(
+        cert.contains("theorem snapshot_coherent : SnapshotCoherent snapshot"),
+        "{cert}"
+    );
+    assert!(cert.contains("theorem cert_r0_d0_accepted :"), "{cert}");
+    assert!(cert.contains("theorem cert_r0_d2_accepted :"), "{cert}");
+    assert!(cert.contains("theorem cert_r0_t0_accepted :"), "{cert}");
+    assert!(cert.contains("theorem cert_r0_t0_no_allowed :"), "{cert}");
+    assert!(cert.contains("theorem cert_r1_d0_accepted :"), "{cert}");
+    assert!(
+        !cert.contains("theorem cert_r2_"),
+        "clean rule_2 must emit zero violation certs: {cert}"
+    );
+    assert!(
+        cert.contains("\"src/dead_cfg.rs\", false"),
+        "uncovered unit must be marked covered=false: {cert}"
+    );
 
     assert!(matches!(
         report.verdict,
@@ -375,7 +408,13 @@ fn arch_rules_refuse_without_rustc_v1_and_enforce_direct_transitive_and_coverage
     let direct_items: Vec<(&str, &str, &str)> = r_json
         .direct
         .iter()
-        .map(|d| (d.path.as_str(), d.enclosing_item.as_str(), d.spelling.as_str()))
+        .map(|d| {
+            (
+                d.path.as_str(),
+                d.enclosing_item.as_str(),
+                d.spelling.as_str(),
+            )
+        })
         .collect();
     assert_eq!(
         direct_items,
@@ -414,7 +453,8 @@ fn arch_rules_refuse_without_rustc_v1_and_enforce_direct_transitive_and_coverage
     assert!(r_serve.direct.is_empty());
     assert!(r_serve.transitive.is_empty());
 
-    // 5. MCP `code_arch` dispatch renders coverage, uncovered units, direct, and transitive cleanly.
+    // 5. MCP `code_arch` dispatch (default `lean_certificate: false`) renders coverage,
+    //    uncovered units, direct, and transitive cleanly without leaking safe items.
     let mcp = CodeMcp::new(pile, Some(key));
     let mut rendered = String::new();
     {
@@ -440,6 +480,10 @@ fn arch_rules_refuse_without_rustc_v1_and_enforce_direct_transitive_and_coverage
             .expect("mcp code_arch");
     }
     assert!(
+        !rendered.contains("lean certificate (import CodeArchCert):"),
+        "default code_arch must omit Lean certificate: {rendered}"
+    );
+    assert!(
         rendered.contains("coverage: 5/6 Rust units compiler-covered (rustc-v1)"),
         "{rendered}"
     );
@@ -452,7 +496,8 @@ fn arch_rules_refuse_without_rustc_v1_and_enforce_direct_transitive_and_coverage
         "{rendered}"
     );
     assert!(
-        rendered.contains("bad_transitive  via leaky_parse (src/helper.rs:5) -> serde_json::from_str"),
+        rendered
+            .contains("bad_transitive  via leaky_parse (src/helper.rs:5) -> serde_json::from_str"),
         "{rendered}"
     );
     assert!(
@@ -474,5 +519,43 @@ fn arch_rules_refuse_without_rustc_v1_and_enforce_direct_transitive_and_coverage
     assert!(
         !rendered.contains("local_shadow"),
         "same-named local module must not appear: {rendered}"
+    );
+
+    // 6. MCP `code_arch` with `lean_certificate: true` appends the verbatim CodeArchCert module.
+    let mut rendered_lean = String::new();
+    {
+        let mut emit = |part: Part| -> anyhow::Result<()> {
+            if let Part::Text { text } = part {
+                rendered_lean.push_str(&text);
+            }
+            Ok(())
+        };
+        let mut out = Out::new(&mut emit);
+        let args = anybytes::Bytes::from_source(
+            serde_json::to_vec(&json!({
+                "repo": "demo",
+                "at": commit,
+                "lean_certificate": true,
+                "rules": [
+                    {"crate": "serde_json", "allow": ["src/importer"]},
+                    {"crate": "axum", "symbol_prefix": "axum::serve", "allow": ["src/mcp"]}
+                ]
+            }))
+            .expect("encode args"),
+        );
+        mcp.call("code_arch", args, &mut out)
+            .expect("mcp code_arch with lean_certificate");
+    }
+    assert!(
+        rendered_lean.contains("lean certificate (import CodeArchCert):"),
+        "{rendered_lean}"
+    );
+    assert!(
+        rendered_lean.contains("evalExplanation snapshot rule_0"),
+        "{rendered_lean}"
+    );
+    assert!(
+        rendered_lean.contains("#print axioms cert_r0_t0_no_allowed"),
+        "{rendered_lean}"
     );
 }
